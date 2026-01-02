@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use core::net::SocketAddr;
 use polling::{Event, Events, Poller};
 use pqcrypto::{
@@ -5,27 +6,61 @@ use pqcrypto::{
     sign::mldsa65,
     traits::{
         kem::{Ciphertext, PublicKey as MlkemPublicKey, SharedSecret},
-        sign::DetachedSignature,
-        sign::PublicKey as MldsaPublicKey,
+        sign::{DetachedSignature, PublicKey as MldsaPublicKey, SecretKey},
     },
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use std::{
     cmp::min,
     collections::BTreeMap,
+    fs,
     io::ErrorKind,
     net::{Ipv6Addr, UdpSocket},
+    path::PathBuf,
     str::FromStr,
     time::{Duration, SystemTime},
 };
 use tun_rs::DeviceBuilder;
 
+mod certificate;
 mod config;
 mod transcript;
 
 use config::Config;
 
-use crate::transcript::Transcript;
+use crate::{
+    certificate::{Certificate, CertificateOptions, decode_pem, encode_pem},
+    transcript::Transcript,
+};
+
+use clap::Parser;
+use clap::Subcommand;
+
+#[derive(Parser)]
+#[command(name = "overlay")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    Run {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    Ca,
+    Sign {
+        #[arg(long)]
+        ip: String,
+        #[arg(long)]
+        duration: u32,
+    },
+    Print {
+        #[arg(long)]
+        path: String,
+    },
+}
 
 struct Ipv6Packet {
     src_addr: Ipv6Addr,
@@ -257,8 +292,7 @@ impl Tunnel {
         fragment: &[u8],
         socket: &UdpSocket,
         addr: SocketAddr,
-        public_signing_key: &mldsa65::PublicKey,
-        secret_signing_key: &mldsa65::SecretKey,
+        config: &Config,
     ) {
         let incoming_packet = match self.incoming.add_fragment(fragment) {
             None => {
@@ -275,9 +309,8 @@ impl Tunnel {
                 // we are responder, encapsulate a key
                 let public_key = mlkem768::PublicKey::from_bytes(&incoming_packet.data).unwrap();
                 self.transcript.update(public_key.as_bytes());
+
                 let (shared_secret, ciphertext) = mlkem768::encapsulate(&public_key);
-                self.transcript.update(ciphertext.as_bytes());
-                self.transcript.update(public_signing_key.as_bytes());
                 println!(
                     "Encapsulated secret {:?} for local tunnel {}, remote tunnel {}",
                     shared_secret.as_bytes(),
@@ -285,11 +318,18 @@ impl Tunnel {
                     incoming_packet.tunnel_id
                 );
                 let mut packet = Vec::new();
+
                 packet.extend_from_slice(ciphertext.as_bytes());
-                packet.extend_from_slice(public_signing_key.as_bytes());
-                let transcript_signature = self.transcript.sign(secret_signing_key);
+                self.transcript.update(ciphertext.as_bytes());
+
+                packet.extend_from_slice(config.pki.certificate.as_bytes());
+                self.transcript.update(config.pki.certificate.as_bytes());
+
+                let transcript_signature = self.transcript.sign(&config.pki.key);
+
                 packet.extend_from_slice(transcript_signature.as_bytes());
                 self.transcript.update(transcript_signature.as_bytes());
+
                 let outgoing = OutgoingPacket {
                     data: packet,
                     tunnel_id: self.local_tunnel_id,
@@ -298,6 +338,7 @@ impl Tunnel {
                     last_transmit: SystemTime::now(),
                     timeout: Duration::from_secs(1),
                 };
+
                 outgoing.send(socket, addr);
                 self.outgoing = Some(outgoing);
                 self.handshake_state = HandshakeState::Respond { shared_secret };
@@ -314,25 +355,28 @@ impl Tunnel {
                 )
                 .unwrap();
                 self.transcript.update(ciphertext.as_bytes());
+
                 let mut offset = mlkem768::ciphertext_bytes();
-                let remote_public_signing_key = mldsa65::PublicKey::from_bytes(
-                    &incoming_packet.data[offset..offset + mldsa65::public_key_bytes()],
-                )
-                .unwrap();
-                self.transcript.update(remote_public_signing_key.as_bytes());
-                offset += mldsa65::public_key_bytes();
+                let remote_certificate = Certificate::from_bytes(
+                    &incoming_packet.data[offset..offset + Certificate::bytes()],
+                    &config.pki.ca,
+                );
+                self.transcript.update(remote_certificate.as_bytes());
+
+                offset += Certificate::bytes();
                 let remote_transcript_signature = mldsa65::DetachedSignature::from_bytes(
                     &incoming_packet.data[offset..offset + mldsa65::signature_bytes()],
                 )
                 .unwrap();
-                if !self
-                    .transcript
-                    .is_valid_signature(&remote_transcript_signature, &remote_public_signing_key)
-                {
+                if !self.transcript.is_valid_signature(
+                    &remote_transcript_signature,
+                    &remote_certificate.public_key,
+                ) {
                     panic!("invalid transcript signature from responder");
                 }
                 self.transcript
                     .update(remote_transcript_signature.as_bytes());
+
                 let shared_secret = mlkem768::decapsulate(&ciphertext, &secret_key);
                 println!(
                     "Decapsulated secret {:?} for local tunnel {}, remote tunnel {}",
@@ -340,19 +384,24 @@ impl Tunnel {
                     self.local_tunnel_id,
                     self.remote_tunnel_id.unwrap()
                 );
+
                 let mut packet = Vec::new();
-                packet.extend_from_slice(public_signing_key.as_bytes());
-                self.transcript.update(public_signing_key.as_bytes());
-                let transcript_signature = self.transcript.sign(&secret_signing_key);
+
+                packet.extend_from_slice(config.pki.certificate.as_bytes());
+                self.transcript.update(config.pki.certificate.as_bytes());
+
+                let transcript_signature = self.transcript.sign(&config.pki.key);
                 packet.extend_from_slice(transcript_signature.as_bytes());
+
                 let outgoing = OutgoingPacket {
-                    data: packet, // TODO: this will also contain the initiator certificate
-                    tag: 3,       // handshake finish
+                    data: packet,
+                    tag: 3, // handshake finish
                     tunnel_id: self.remote_tunnel_id.unwrap(),
                     handshake_id: self.handshake_id,
                     last_transmit: SystemTime::now(),
                     timeout: Duration::from_secs(1),
                 };
+
                 outgoing.send(socket, addr);
                 self.outgoing = Some(outgoing);
                 self.handshake_state = HandshakeState::Finish { shared_secret };
@@ -362,21 +411,22 @@ impl Tunnel {
                     // not a finish packet, ignore
                     return;
                 }
-                let offset = mldsa65::public_key_bytes();
-                let remote_public_signing_key =
-                    mldsa65::PublicKey::from_bytes(&incoming_packet.data[0..offset]).unwrap();
+                let offset = Certificate::bytes();
+                let remote_certificate =
+                    Certificate::from_bytes(&incoming_packet.data[0..offset], &config.pki.ca);
+                self.transcript.update(remote_certificate.as_bytes());
+
                 let remote_transcript_signature = mldsa65::DetachedSignature::from_bytes(
                     &incoming_packet.data[offset..offset + mldsa65::signature_bytes()],
                 )
                 .unwrap();
-                self.transcript.update(remote_public_signing_key.as_bytes());
-                if !self
-                    .transcript
-                    .is_valid_signature(&remote_transcript_signature, &remote_public_signing_key)
-                {
+                if !self.transcript.is_valid_signature(
+                    &remote_transcript_signature,
+                    &remote_certificate.public_key,
+                ) {
                     panic!("invalid transcript signature from initiator");
                 }
-                // TODO: validate initiator certificate
+
                 self.send_ready(self.handshake_id, socket, addr);
                 println!(
                     "Finished handshake for local tunnel {}, remote tunnel {} (responder)",
@@ -435,9 +485,49 @@ fn generate_handshake_id() -> u128 {
 }
 
 fn main() {
-    let (public_signing_key, secret_signing_key) = mldsa65::keypair();
-    let args: Vec<String> = std::env::args().collect();
-    let config = Config::load(&args[1]);
+    let cli = Cli::parse();
+    let config_path = match cli.command {
+        Command::Ca => {
+            let (public_key, secret_key) = mldsa65::keypair();
+            fs::write("ca.key", encode_pem(secret_key.as_bytes(), "SECRET KEY")).unwrap();
+            fs::write("ca.crt", encode_pem(public_key.as_bytes(), "CA")).unwrap();
+            return;
+        }
+        Command::Sign { ip, duration } => {
+            let (public_key, secret_key) = mldsa65::keypair();
+            let ca_secret_key_content =
+                decode_pem(&fs::read_to_string("ca.key").unwrap(), "SECRET KEY");
+            let ca_secret_key = mldsa65::SecretKey::from_bytes(&ca_secret_key_content).unwrap();
+            let cert = Certificate::sign(
+                CertificateOptions {
+                    ip: Ipv6Addr::from_str(&ip).unwrap(),
+                    not_after: SystemTime::now() + Duration::from_secs(duration as u64),
+                    public_key,
+                },
+                &ca_secret_key,
+            );
+            fs::write("out.key", encode_pem(secret_key.as_bytes(), "SECRET KEY")).unwrap();
+            fs::write("out.crt", encode_pem(&cert, "CERTIFICATE")).unwrap();
+            return;
+        }
+        Command::Print { path } => {
+            let ca = mldsa65::PublicKey::from_bytes(&decode_pem(
+                &fs::read_to_string("ca.crt").unwrap(),
+                "CA",
+            ))
+            .unwrap();
+            let certificate = Certificate::from_bytes(
+                &decode_pem(&fs::read_to_string(path).unwrap(), "CERTIFICATE"),
+                &ca,
+            );
+            let not_after: DateTime<Utc> = certificate.not_after.into();
+            println!("IP: {}", certificate.ip);
+            println!("Not After: {:?}", not_after);
+            return;
+        }
+        Command::Run { config } => config,
+    };
+    let config = Config::load(&config_path.to_str().unwrap());
     let poller = Poller::new().unwrap();
     let udp = UdpSocket::bind(config.listen).unwrap();
     udp.set_nonblocking(true).unwrap();
@@ -481,7 +571,6 @@ fn main() {
         for ev in events.iter() {
             match ev.key {
                 UDP_KEY => {
-                    println!("Woke up due to UDP activity");
                     let mut buf = [0u8; 1400];
                     loop {
                         match udp.recv_from(&mut buf) {
@@ -536,13 +625,7 @@ fn main() {
                                 };
                                 let tunnel = tunnels.get_mut(&local_tunnel_id).unwrap();
                                 // TODO: we should probably validate the src_addr here
-                                tunnel.add_fragment(
-                                    &buf[0..len],
-                                    &udp,
-                                    src_addr,
-                                    &public_signing_key,
-                                    &secret_signing_key,
-                                );
+                                tunnel.add_fragment(&buf[0..len], &udp, src_addr, &config);
                             }
                             Err(e) => {
                                 if e.kind() == ErrorKind::WouldBlock {
