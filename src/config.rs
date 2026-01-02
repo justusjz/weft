@@ -34,7 +34,6 @@ struct RawPkiConfig {
 
 #[derive(Deserialize)]
 struct RawConfig {
-    ip: String,
     pki: RawPkiConfig,
     listen: ListenConfig,
     static_host_map: BTreeMap<String, StaticHost>,
@@ -47,7 +46,6 @@ pub struct PkiConfig {
 }
 
 pub struct Config {
-    pub ip: Ipv6Addr,
     pub pki: PkiConfig,
     pub listen: SocketAddrV4,
     pub static_host_map: BTreeMap<Ipv6Addr, SocketAddr>,
@@ -75,7 +73,6 @@ impl Config {
         ))
         .unwrap();
         Config {
-            ip: Ipv6Addr::from_str(&raw.ip).unwrap(),
             listen: SocketAddrV4::new(
                 Ipv4Addr::from_str(&raw.listen.host).unwrap(),
                 raw.listen.port,

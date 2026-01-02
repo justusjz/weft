@@ -9,7 +9,11 @@ use pqcrypto::{
         sign::{DetachedSignature, PublicKey as MldsaPublicKey, SecretKey},
     },
 };
-use ring::rand::{SecureRandom, SystemRandom};
+use ring::{
+    aead::{self, CHACHA20_POLY1305, LessSafeKey, UnboundKey},
+    hkdf::{self, HKDF_SHA512},
+    rand::{SecureRandom, SystemRandom},
+};
 use std::{
     cmp::min,
     collections::BTreeMap,
@@ -62,17 +66,31 @@ enum Command {
     },
 }
 
-struct Ipv6Packet {
+struct Ipv6Packet<'a> {
     src_addr: Ipv6Addr,
     dst_addr: Ipv6Addr,
+    basic_header: &'a [u8],
+    content: &'a [u8],
 }
 
-impl Ipv6Packet {
-    fn parse(packet: &[u8]) -> Ipv6Packet {
+impl<'a> Ipv6Packet<'a> {
+    fn parse(packet: &'a [u8]) -> Ipv6Packet<'a> {
         Ipv6Packet {
             src_addr: Ipv6Addr::from_octets(packet[8..24].try_into().unwrap()),
             dst_addr: Ipv6Addr::from_octets(packet[24..40].try_into().unwrap()),
+            basic_header: &packet[0..8],
+            content: &packet[40..],
         }
+    }
+
+    fn as_bytes(&self) -> Vec<u8> {
+        let mut packet = Vec::new();
+        packet.resize(40 + self.content.len(), 0);
+        packet[0..8].copy_from_slice(self.basic_header);
+        packet[8..24].copy_from_slice(&self.src_addr.octets());
+        packet[24..40].copy_from_slice(&self.dst_addr.octets());
+        packet[40..].copy_from_slice(self.content);
+        packet
     }
 }
 
@@ -93,12 +111,8 @@ enum HandshakeState {
     Respond {
         shared_secret: mlkem768::SharedSecret,
     },
-    Finish {
-        shared_secret: mlkem768::SharedSecret,
-    },
-    Ready {
-        shared_secret: mlkem768::SharedSecret,
-    },
+    Finish,
+    Ready,
 }
 
 struct OutgoingPacket {
@@ -166,7 +180,6 @@ enum IncomingPacket {
 struct FullIncomingPacket {
     tag: u8,
     tunnel_id: u32,
-    handshake_id: u128,
     data: Vec<u8>,
 }
 
@@ -184,7 +197,6 @@ impl IncomingPacket {
             return Some(FullIncomingPacket {
                 tag: 4,
                 tunnel_id,
-                handshake_id,
                 data,
             });
         }
@@ -198,7 +210,6 @@ impl IncomingPacket {
                     return Some(FullIncomingPacket {
                         tag: new_tag,
                         tunnel_id,
-                        handshake_id,
                         data,
                     });
                 }
@@ -246,7 +257,6 @@ impl IncomingPacket {
                     Some(FullIncomingPacket {
                         tag,
                         tunnel_id,
-                        handshake_id,
                         data: result,
                     })
                 } else {
@@ -257,8 +267,51 @@ impl IncomingPacket {
     }
 }
 
+struct TunnelSharedSecret {
+    local_key: LessSafeKey,
+    remote_key: LessSafeKey,
+    counter: u64,
+    remote_addr: Ipv6Addr,
+}
+
+fn derive_key(role: &[u8], prk: &hkdf::Prk) -> LessSafeKey {
+    let info = [role];
+    let okm = prk.expand(&info, &CHACHA20_POLY1305).unwrap();
+    let mut buffer = Vec::new();
+    buffer.resize(CHACHA20_POLY1305.key_len(), 0);
+    okm.fill(&mut buffer).unwrap();
+    LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &buffer).unwrap())
+}
+
+impl TunnelSharedSecret {
+    fn new(
+        shared_secret: &mlkem768::SharedSecret,
+        certificate: &Certificate,
+        role: TunnelRole,
+    ) -> TunnelSharedSecret {
+        let salt = hkdf::Salt::new(HKDF_SHA512, &[]);
+        let prk = salt.extract(shared_secret.as_bytes());
+        let initiator_key = derive_key(b"initiator", &prk);
+        let responder_key = derive_key(b"responder", &prk);
+        if role == TunnelRole::Initiator {
+            TunnelSharedSecret {
+                local_key: initiator_key,
+                remote_key: responder_key,
+                counter: 0,
+                remote_addr: certificate.ip,
+            }
+        } else {
+            TunnelSharedSecret {
+                local_key: responder_key,
+                remote_key: initiator_key,
+                counter: 0,
+                remote_addr: certificate.ip,
+            }
+        }
+    }
+}
+
 struct Tunnel {
-    expires_at: Option<SystemTime>,
     role: TunnelRole,
     handshake_state: HandshakeState,
     underlay_addr: SocketAddr,
@@ -268,6 +321,7 @@ struct Tunnel {
     incoming: IncomingPacket,
     outgoing: Option<OutgoingPacket>,
     transcript: Transcript,
+    shared_secret: Option<TunnelSharedSecret>,
 }
 
 impl Tunnel {
@@ -404,7 +458,12 @@ impl Tunnel {
 
                 outgoing.send(socket, addr);
                 self.outgoing = Some(outgoing);
-                self.handshake_state = HandshakeState::Finish { shared_secret };
+                self.handshake_state = HandshakeState::Finish;
+                self.shared_secret = Some(TunnelSharedSecret::new(
+                    &shared_secret,
+                    &remote_certificate,
+                    TunnelRole::Initiator,
+                ));
             }
             HandshakeState::Respond { shared_secret } => {
                 if incoming_packet.tag != 3 {
@@ -434,9 +493,14 @@ impl Tunnel {
                     self.remote_tunnel_id.unwrap()
                 );
                 self.outgoing = None;
-                self.handshake_state = HandshakeState::Ready { shared_secret };
+                self.handshake_state = HandshakeState::Ready;
+                self.shared_secret = Some(TunnelSharedSecret::new(
+                    &shared_secret,
+                    &remote_certificate,
+                    TunnelRole::Responder,
+                ));
             }
-            HandshakeState::Finish { shared_secret } => {
+            HandshakeState::Finish => {
                 if incoming_packet.tag != 4 {
                     // not a ready packet, ignore
                     return;
@@ -447,9 +511,9 @@ impl Tunnel {
                     self.remote_tunnel_id.unwrap()
                 );
                 self.outgoing = None;
-                self.handshake_state = HandshakeState::Ready { shared_secret };
+                self.handshake_state = HandshakeState::Ready {};
             }
-            HandshakeState::Ready { shared_secret: _ } => {
+            HandshakeState::Ready => {
                 if self.role == TunnelRole::Responder {
                     // send ready to prevent any further messages
                     self.send_ready(self.handshake_id, socket, addr);
@@ -532,7 +596,7 @@ fn main() {
     let udp = UdpSocket::bind(config.listen).unwrap();
     udp.set_nonblocking(true).unwrap();
     let tun = DeviceBuilder::new()
-        .ipv6(Ipv6Addr::from_str("fd8d:e4a5:781e:5d80::1").unwrap(), 64)
+        .ipv6(config.pki.certificate.ip, 64)
         .mtu(1400)
         .build_sync()
         .unwrap();
@@ -581,12 +645,34 @@ fn main() {
                                 if tag == 5 {
                                     // data packet, transmit via tunnel directly
                                     let tunnel = tunnels.get(&tunnel_id).unwrap();
-                                    // TODO: actually transmit the packet
+                                    let shared_secret = match &tunnel.shared_secret {
+                                        Some(shared_secret) => shared_secret,
+                                        None => {
+                                            println!("handshake not yet complete, dropping packet");
+                                            continue;
+                                        }
+                                    };
+                                    let counter =
+                                        u64::from_le_bytes(buf[8..16].try_into().unwrap());
+                                    let mut nonce_bytes = [0u8; 12];
+                                    nonce_bytes[4..12].copy_from_slice(&u64::to_le_bytes(counter));
+                                    let nonce = aead::Nonce::assume_unique_for_key(nonce_bytes);
+                                    let mut content = buf[16..len].to_vec();
+                                    let decrypted_content = shared_secret
+                                        .remote_key
+                                        .open_in_place(nonce, aead::Aad::empty(), &mut content)
+                                        .unwrap();
+                                    let packet = Ipv6Packet {
+                                        src_addr: shared_secret.remote_addr,
+                                        dst_addr: config.pki.certificate.ip,
+                                        basic_header: &decrypted_content[0..8],
+                                        content: &decrypted_content[8..],
+                                    };
+                                    tun.send(&packet.as_bytes()).unwrap();
                                     continue;
                                 }
                                 let handshake_id =
                                     u128::from_le_bytes(buf[8..24].try_into().unwrap());
-                                if tag == 1 {}
                                 let local_tunnel_id = match tunnel_handshakes.get(&handshake_id) {
                                     // tunnel already created
                                     Some(local_tunnel_id) => *local_tunnel_id,
@@ -603,11 +689,6 @@ fn main() {
                                         tunnels.insert(
                                             local_tunnel_id,
                                             Tunnel {
-                                                expires_at: Some(
-                                                    SystemTime::now()
-                                                        .checked_add(Duration::from_secs(10))
-                                                        .unwrap(),
-                                                ),
                                                 role: TunnelRole::Responder,
                                                 handshake_state: HandshakeState::Pending,
                                                 underlay_addr: src_addr,
@@ -617,6 +698,7 @@ fn main() {
                                                 local_tunnel_id,
                                                 remote_tunnel_id: Some(tunnel_id),
                                                 transcript: Transcript::new(),
+                                                shared_secret: None,
                                             },
                                         );
                                         tunnel_handshakes.insert(handshake_id, local_tunnel_id);
@@ -646,7 +728,48 @@ fn main() {
                                 let packet = Ipv6Packet::parse(&buf[0..len]);
                                 if let Some(tunnel_id) = tunnel_ids.get(&packet.dst_addr) {
                                     // tunnel already open
-                                    let tunnel = tunnels.get(tunnel_id).unwrap();
+                                    let tunnel = tunnels.get_mut(tunnel_id).unwrap();
+                                    let shared_secret = match &mut tunnel.shared_secret {
+                                        Some(shared_secret) => shared_secret,
+                                        None => {
+                                            println!("handshake not yet complete, dropping packet");
+                                            continue;
+                                        }
+                                    };
+                                    let counter = shared_secret.counter;
+                                    shared_secret.counter += 1;
+                                    let mut nonce_bytes = [0u8; 12];
+                                    nonce_bytes[4..12].copy_from_slice(&u64::to_le_bytes(counter));
+                                    let nonce = aead::Nonce::assume_unique_for_key(nonce_bytes);
+                                    let mut content = Vec::new();
+                                    content.extend_from_slice(packet.basic_header);
+                                    content.extend_from_slice(packet.content);
+                                    // TODO: this might not work
+                                    content.reserve(16);
+                                    shared_secret
+                                        .local_key
+                                        .seal_in_place_append_tag(
+                                            nonce,
+                                            aead::Aad::empty(),
+                                            &mut content,
+                                        )
+                                        .unwrap();
+                                    let mut packet = Vec::<u8>::new();
+                                    // packet type
+                                    packet.push(5);
+                                    // reserved
+                                    packet.push(0);
+                                    packet.push(0);
+                                    packet.push(0);
+                                    // tunnel ID
+                                    packet.extend_from_slice(&u32::to_le_bytes(
+                                        tunnel.remote_tunnel_id.unwrap(),
+                                    ));
+                                    // nonce
+                                    packet.extend_from_slice(&u64::to_le_bytes(counter));
+                                    // actual data
+                                    packet.extend_from_slice(&content);
+                                    udp.send_to(&packet, tunnel.underlay_addr).unwrap();
                                 } else {
                                     let underlay_addr = match config
                                         .get_underlay_addr(&packet.dst_addr)
@@ -680,11 +803,6 @@ fn main() {
                                     tunnels.insert(
                                         tunnel_id,
                                         Tunnel {
-                                            expires_at: Some(
-                                                SystemTime::now()
-                                                    .checked_add(Duration::from_secs(10))
-                                                    .unwrap(),
-                                            ),
                                             role: TunnelRole::Initiator,
                                             handshake_state: HandshakeState::Initiate {
                                                 secret_key,
@@ -696,6 +814,7 @@ fn main() {
                                             local_tunnel_id: tunnel_id,
                                             remote_tunnel_id: None,
                                             transcript,
+                                            shared_secret: None,
                                         },
                                     );
                                     tunnel_ids.insert(packet.dst_addr, tunnel_id);
