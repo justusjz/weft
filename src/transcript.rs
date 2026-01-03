@@ -1,4 +1,4 @@
-use pqcrypto::sign::mldsa65;
+use crate::hybrid;
 
 pub struct Transcript {
     message: Vec<u8>,
@@ -17,15 +17,15 @@ impl Transcript {
         self.message.extend_from_slice(data);
     }
 
-    pub fn sign(&self, secret_key: &mldsa65::SecretKey) -> mldsa65::DetachedSignature {
-        mldsa65::detached_sign(&self.message, secret_key)
+    pub fn sign(&self, secret_key: &hybrid::SignatureSecretKey) -> Vec<u8> {
+        secret_key.sign(&self.message)
     }
 
     pub fn is_valid_signature(
         &self,
-        signature: &mldsa65::DetachedSignature,
-        public_key: &mldsa65::PublicKey,
+        signature: &[u8],
+        public_key: &hybrid::SignaturePublicKey,
     ) -> bool {
-        mldsa65::verify_detached_signature(signature, &self.message, public_key).is_ok()
+        public_key.verify(signature, &self.message).is_ok()
     }
 }

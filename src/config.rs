@@ -5,13 +5,12 @@ use std::{
     str::FromStr,
 };
 
-use pqcrypto::{
-    sign::mldsa65,
-    traits::sign::{PublicKey, SecretKey},
-};
 use serde::Deserialize;
 
-use crate::certificate::{Certificate, decode_pem};
+use crate::{
+    certificate::{Certificate, decode_pem},
+    hybrid,
+};
 
 #[derive(Deserialize)]
 struct StaticHost {
@@ -40,9 +39,9 @@ struct RawConfig {
 }
 
 pub struct PkiConfig {
-    pub ca: mldsa65::PublicKey,
+    pub ca: hybrid::SignaturePublicKey,
     pub certificate: Certificate,
-    pub key: mldsa65::SecretKey,
+    pub key: hybrid::SignatureSecretKey,
 }
 
 pub struct Config {
@@ -55,11 +54,10 @@ impl Config {
     pub fn load(path: &str) -> Config {
         let content = fs::read_to_string(path).unwrap();
         let raw: RawConfig = serde_json::from_str(&content).unwrap();
-        let ca = mldsa65::PublicKey::from_bytes(&decode_pem(
+        let ca = hybrid::SignaturePublicKey::from_bytes(&decode_pem(
             &fs::read_to_string(&raw.pki.ca).unwrap(),
             "CA",
-        ))
-        .unwrap();
+        ));
         let certificate = Certificate::from_bytes(
             &decode_pem(
                 &fs::read_to_string(&raw.pki.certificate).unwrap(),
@@ -67,11 +65,10 @@ impl Config {
             ),
             &ca,
         );
-        let key = mldsa65::SecretKey::from_bytes(&decode_pem(
+        let key = hybrid::SignatureSecretKey::from_bytes(&decode_pem(
             &fs::read_to_string(&raw.pki.key).unwrap(),
             "SECRET KEY",
-        ))
-        .unwrap();
+        ));
         Config {
             listen: SocketAddrV4::new(
                 Ipv4Addr::from_str(&raw.listen.host).unwrap(),

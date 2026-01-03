@@ -5,34 +5,31 @@ use std::{
 };
 
 use base64::{Engine, prelude::BASE64_STANDARD};
-use pqcrypto::{
-    sign::mldsa65,
-    traits::sign::{DetachedSignature, PublicKey},
-};
+
+use crate::{hybrid, reader::Reader};
 
 pub struct Certificate {
     raw: Vec<u8>,
     pub ip: Ipv6Addr,
     pub not_after: SystemTime,
-    pub public_key: mldsa65::PublicKey,
+    pub public_key: hybrid::SignaturePublicKey,
 }
 
 pub struct CertificateOptions {
     pub ip: Ipv6Addr,
     pub not_after: SystemTime,
-    pub public_key: mldsa65::PublicKey,
+    pub public_key: hybrid::SignaturePublicKey,
 }
 
 impl Certificate {
-    pub fn bytes() -> usize {
-        return 24 + mldsa65::public_key_bytes() + mldsa65::signature_bytes();
-    }
-
     pub fn as_bytes(&self) -> &[u8] {
         &self.raw
     }
 
-    pub fn sign(options: CertificateOptions, ca_secret_key: &mldsa65::SecretKey) -> Vec<u8> {
+    pub fn sign(
+        options: CertificateOptions,
+        ca_secret_key: &hybrid::SignatureSecretKey,
+    ) -> Vec<u8> {
         let mut result = Vec::new();
         result.extend_from_slice(&options.ip.octets());
         result.extend_from_slice(&u64::to_le_bytes(
@@ -42,28 +39,26 @@ impl Certificate {
                 .unwrap()
                 .as_secs(),
         ));
-        result.extend_from_slice(options.public_key.as_bytes());
-        let signature = mldsa65::detached_sign(&result, ca_secret_key);
-        result.extend_from_slice(signature.as_bytes());
+        result.extend_from_slice(&options.public_key.as_bytes());
+        let signature = ca_secret_key.sign(&result);
+        result.extend_from_slice(&signature);
         result
     }
 
-    pub fn from_bytes(bytes: &[u8], ca_public_key: &mldsa65::PublicKey) -> Certificate {
-        let ip = Ipv6Addr::from_octets(bytes[0..16].try_into().unwrap());
+    pub fn from_bytes(bytes: &[u8], ca_public_key: &hybrid::SignaturePublicKey) -> Certificate {
+        let mut reader = Reader::new(bytes);
+        let ip = Ipv6Addr::from_octets(reader.read(16).try_into().unwrap());
         let not_after = SystemTime::UNIX_EPOCH
-            + Duration::from_secs(u64::from_le_bytes(bytes[16..24].try_into().unwrap()));
-        let mut offset = 24;
+            + Duration::from_secs(u64::from_le_bytes(reader.read(8).try_into().unwrap()));
+        if not_after.lt(&SystemTime::now()) {
+            panic!("certificate is expired")
+        }
         let public_key =
-            mldsa65::PublicKey::from_bytes(&bytes[offset..offset + mldsa65::public_key_bytes()])
-                .unwrap();
-        offset += mldsa65::public_key_bytes();
-        let signature = mldsa65::DetachedSignature::from_bytes(
-            &bytes[offset..offset + mldsa65::signature_bytes()],
-        )
-        .unwrap();
-        if !mldsa65::verify_detached_signature(&signature, &bytes[0..offset], ca_public_key).is_ok()
-        {
-            panic!("invalid certificate signature");
+            hybrid::SignaturePublicKey::from_bytes(reader.read(hybrid::public_key_bytes()));
+        let tbs = reader.read_up_to_here();
+        let signature = reader.read(hybrid::signature_bytes());
+        if !ca_public_key.verify(signature, tbs).is_ok() {
+            panic!("invalid certificate signature")
         }
         Certificate {
             raw: bytes.to_vec(),

@@ -1,19 +1,10 @@
+use chacha20poly1305::{KeyInit, aead::Aead};
 use chrono::{DateTime, Utc};
 use core::net::SocketAddr;
+use hkdf::Hkdf;
 use polling::{Event, Events, Poller};
-use pqcrypto::{
-    kem::mlkem768,
-    sign::mldsa65,
-    traits::{
-        kem::{Ciphertext, PublicKey as MlkemPublicKey, SharedSecret},
-        sign::{DetachedSignature, PublicKey as MldsaPublicKey, SecretKey},
-    },
-};
-use ring::{
-    aead::{self, CHACHA20_POLY1305, LessSafeKey, UnboundKey},
-    hkdf::{self, HKDF_SHA512},
-    rand::{SecureRandom, SystemRandom},
-};
+use rand_core::RngCore;
+use sha2::Sha256;
 use std::{
     cmp::min,
     collections::BTreeMap,
@@ -28,12 +19,15 @@ use tun_rs::DeviceBuilder;
 
 mod certificate;
 mod config;
+mod hybrid;
+mod reader;
 mod transcript;
 
 use config::Config;
 
 use crate::{
     certificate::{Certificate, CertificateOptions, decode_pem, encode_pem},
+    reader::Reader,
     transcript::Transcript,
 };
 
@@ -105,12 +99,8 @@ enum TunnelRole {
 
 enum HandshakeState {
     Pending,
-    Initiate {
-        secret_key: mlkem768::SecretKey,
-    },
-    Respond {
-        shared_secret: mlkem768::SharedSecret,
-    },
+    Initiate { secret_key: hybrid::KemSecretKey },
+    Respond { hkdf: Hkdf<Sha256> },
     Finish,
     Ready,
 }
@@ -268,31 +258,20 @@ impl IncomingPacket {
 }
 
 struct TunnelSharedSecret {
-    local_key: LessSafeKey,
-    remote_key: LessSafeKey,
+    local_key: chacha20poly1305::Key,
+    remote_key: chacha20poly1305::Key,
     counter: u64,
     remote_addr: Ipv6Addr,
 }
 
-fn derive_key(role: &[u8], prk: &hkdf::Prk) -> LessSafeKey {
-    let info = [role];
-    let okm = prk.expand(&info, &CHACHA20_POLY1305).unwrap();
-    let mut buffer = Vec::new();
-    buffer.resize(CHACHA20_POLY1305.key_len(), 0);
-    okm.fill(&mut buffer).unwrap();
-    LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &buffer).unwrap())
-}
-
 impl TunnelSharedSecret {
-    fn new(
-        shared_secret: &mlkem768::SharedSecret,
-        certificate: &Certificate,
-        role: TunnelRole,
-    ) -> TunnelSharedSecret {
-        let salt = hkdf::Salt::new(HKDF_SHA512, &[]);
-        let prk = salt.extract(shared_secret.as_bytes());
-        let initiator_key = derive_key(b"initiator", &prk);
-        let responder_key = derive_key(b"responder", &prk);
+    fn new(hkdf: &Hkdf<Sha256>, certificate: &Certificate, role: TunnelRole) -> TunnelSharedSecret {
+        let mut initiator_key_raw = [0u8; 32];
+        let mut responder_key_raw = [0u8; 32];
+        hkdf.expand(b"initiator", &mut initiator_key_raw).unwrap();
+        hkdf.expand(b"responder", &mut responder_key_raw).unwrap();
+        let initiator_key = chacha20poly1305::Key::clone_from_slice(&initiator_key_raw);
+        let responder_key = chacha20poly1305::Key::clone_from_slice(&responder_key_raw);
         if role == TunnelRole::Initiator {
             TunnelSharedSecret {
                 local_key: initiator_key,
@@ -347,6 +326,7 @@ impl Tunnel {
         socket: &UdpSocket,
         addr: SocketAddr,
         config: &Config,
+        tunnel_ids: &mut BTreeMap<Ipv6Addr, u32>,
     ) {
         let incoming_packet = match self.incoming.add_fragment(fragment) {
             None => {
@@ -354,35 +334,27 @@ impl Tunnel {
             }
             Some(packet) => packet,
         };
-        match self.handshake_state {
+        match &self.handshake_state {
             HandshakeState::Pending => {
                 if incoming_packet.tag != 1 {
                     // not an init packet, ignore
                     return;
                 }
                 // we are responder, encapsulate a key
-                let public_key = mlkem768::PublicKey::from_bytes(&incoming_packet.data).unwrap();
-                self.transcript.update(public_key.as_bytes());
+                let public_key = hybrid::KemPublicKey::from_bytes(&incoming_packet.data);
+                self.transcript.update(&public_key.as_bytes());
 
-                let (shared_secret, ciphertext) = mlkem768::encapsulate(&public_key);
-                println!(
-                    "Encapsulated secret {:?} for local tunnel {}, remote tunnel {}",
-                    shared_secret.as_bytes(),
-                    self.local_tunnel_id,
-                    incoming_packet.tunnel_id
-                );
+                let (hkdf, ciphertext) = public_key.encapsulate();
                 let mut packet = Vec::new();
 
-                packet.extend_from_slice(ciphertext.as_bytes());
-                self.transcript.update(ciphertext.as_bytes());
-
-                packet.extend_from_slice(config.pki.certificate.as_bytes());
+                self.transcript.update(&ciphertext);
                 self.transcript.update(config.pki.certificate.as_bytes());
-
                 let transcript_signature = self.transcript.sign(&config.pki.key);
+                self.transcript.update(&transcript_signature);
 
-                packet.extend_from_slice(transcript_signature.as_bytes());
-                self.transcript.update(transcript_signature.as_bytes());
+                packet.extend_from_slice(&ciphertext);
+                packet.extend_from_slice(&transcript_signature);
+                packet.extend_from_slice(config.pki.certificate.as_bytes());
 
                 let outgoing = OutgoingPacket {
                     data: packet,
@@ -395,7 +367,7 @@ impl Tunnel {
 
                 outgoing.send(socket, addr);
                 self.outgoing = Some(outgoing);
-                self.handshake_state = HandshakeState::Respond { shared_secret };
+                self.handshake_state = HandshakeState::Respond { hkdf };
             }
             HandshakeState::Initiate { secret_key } => {
                 if incoming_packet.tag != 2 {
@@ -403,49 +375,31 @@ impl Tunnel {
                     return;
                 }
                 self.remote_tunnel_id = Some(incoming_packet.tunnel_id);
-                // we are initiator, decapsulate the key
-                let ciphertext = mlkem768::Ciphertext::from_bytes(
-                    &incoming_packet.data[0..mlkem768::ciphertext_bytes()],
-                )
-                .unwrap();
-                self.transcript.update(ciphertext.as_bytes());
 
-                let mut offset = mlkem768::ciphertext_bytes();
-                let remote_certificate = Certificate::from_bytes(
-                    &incoming_packet.data[offset..offset + Certificate::bytes()],
-                    &config.pki.ca,
-                );
+                let mut reader = Reader::new(&incoming_packet.data);
+                let ciphertext = reader.read(hybrid::kem_ciphertext_bytes());
+                let remote_transcript_signature = reader.read(hybrid::signature_bytes());
+                let remote_certificate = Certificate::from_bytes(reader.read_all(), &config.pki.ca);
+
+                self.transcript.update(ciphertext);
                 self.transcript.update(remote_certificate.as_bytes());
 
-                offset += Certificate::bytes();
-                let remote_transcript_signature = mldsa65::DetachedSignature::from_bytes(
-                    &incoming_packet.data[offset..offset + mldsa65::signature_bytes()],
-                )
-                .unwrap();
-                if !self.transcript.is_valid_signature(
-                    &remote_transcript_signature,
-                    &remote_certificate.public_key,
-                ) {
+                if !self
+                    .transcript
+                    .is_valid_signature(remote_transcript_signature, &remote_certificate.public_key)
+                {
                     panic!("invalid transcript signature from responder");
                 }
-                self.transcript
-                    .update(remote_transcript_signature.as_bytes());
+                self.transcript.update(remote_transcript_signature);
 
-                let shared_secret = mlkem768::decapsulate(&ciphertext, &secret_key);
-                println!(
-                    "Decapsulated secret {:?} for local tunnel {}, remote tunnel {}",
-                    shared_secret.as_bytes(),
-                    self.local_tunnel_id,
-                    self.remote_tunnel_id.unwrap()
-                );
+                let hkdf = secret_key.decapsulate(&ciphertext);
+
+                self.transcript.update(config.pki.certificate.as_bytes());
+                let transcript_signature = self.transcript.sign(&config.pki.key);
 
                 let mut packet = Vec::new();
-
+                packet.extend_from_slice(&transcript_signature);
                 packet.extend_from_slice(config.pki.certificate.as_bytes());
-                self.transcript.update(config.pki.certificate.as_bytes());
-
-                let transcript_signature = self.transcript.sign(&config.pki.key);
-                packet.extend_from_slice(transcript_signature.as_bytes());
 
                 let outgoing = OutgoingPacket {
                     data: packet,
@@ -460,31 +414,29 @@ impl Tunnel {
                 self.outgoing = Some(outgoing);
                 self.handshake_state = HandshakeState::Finish;
                 self.shared_secret = Some(TunnelSharedSecret::new(
-                    &shared_secret,
+                    &hkdf,
                     &remote_certificate,
                     TunnelRole::Initiator,
                 ));
             }
-            HandshakeState::Respond { shared_secret } => {
+            HandshakeState::Respond { hkdf } => {
                 if incoming_packet.tag != 3 {
                     // not a finish packet, ignore
                     return;
                 }
-                let offset = Certificate::bytes();
-                let remote_certificate =
-                    Certificate::from_bytes(&incoming_packet.data[0..offset], &config.pki.ca);
-                self.transcript.update(remote_certificate.as_bytes());
+                let mut reader = Reader::new(&incoming_packet.data);
+                let remote_transcript_signature = reader.read(hybrid::signature_bytes());
+                let remote_certificate = Certificate::from_bytes(reader.read_all(), &config.pki.ca);
 
-                let remote_transcript_signature = mldsa65::DetachedSignature::from_bytes(
-                    &incoming_packet.data[offset..offset + mldsa65::signature_bytes()],
-                )
-                .unwrap();
-                if !self.transcript.is_valid_signature(
-                    &remote_transcript_signature,
-                    &remote_certificate.public_key,
-                ) {
+                self.transcript.update(remote_certificate.as_bytes());
+                if !self
+                    .transcript
+                    .is_valid_signature(remote_transcript_signature, &remote_certificate.public_key)
+                {
                     panic!("invalid transcript signature from initiator");
                 }
+
+                tunnel_ids.insert(remote_certificate.ip, self.remote_tunnel_id.unwrap());
 
                 self.send_ready(self.handshake_id, socket, addr);
                 println!(
@@ -493,12 +445,12 @@ impl Tunnel {
                     self.remote_tunnel_id.unwrap()
                 );
                 self.outgoing = None;
-                self.handshake_state = HandshakeState::Ready;
                 self.shared_secret = Some(TunnelSharedSecret::new(
-                    &shared_secret,
+                    &hkdf,
                     &remote_certificate,
                     TunnelRole::Responder,
                 ));
+                self.handshake_state = HandshakeState::Ready;
             }
             HandshakeState::Finish => {
                 if incoming_packet.tag != 4 {
@@ -542,9 +494,8 @@ impl Tunnel {
 const RELIABLE_CHUNK_SIZE: usize = 200;
 
 fn generate_handshake_id() -> u128 {
-    let sys_rand = SystemRandom::new();
     let mut bytes = [0u8; 16];
-    sys_rand.fill(&mut bytes).unwrap();
+    rand_core::OsRng.fill_bytes(&mut bytes);
     u128::from_le_bytes(bytes)
 }
 
@@ -552,16 +503,16 @@ fn main() {
     let cli = Cli::parse();
     let config_path = match cli.command {
         Command::Ca => {
-            let (public_key, secret_key) = mldsa65::keypair();
-            fs::write("ca.key", encode_pem(secret_key.as_bytes(), "SECRET KEY")).unwrap();
-            fs::write("ca.crt", encode_pem(public_key.as_bytes(), "CA")).unwrap();
+            let (public_key, secret_key) = hybrid::generate_signature_keypair();
+            fs::write("ca.key", encode_pem(&secret_key.as_bytes(), "SECRET KEY")).unwrap();
+            fs::write("ca.crt", encode_pem(&public_key.as_bytes(), "CA")).unwrap();
             return;
         }
         Command::Sign { ip, duration } => {
-            let (public_key, secret_key) = mldsa65::keypair();
+            let (public_key, secret_key) = hybrid::generate_signature_keypair();
             let ca_secret_key_content =
                 decode_pem(&fs::read_to_string("ca.key").unwrap(), "SECRET KEY");
-            let ca_secret_key = mldsa65::SecretKey::from_bytes(&ca_secret_key_content).unwrap();
+            let ca_secret_key = hybrid::SignatureSecretKey::from_bytes(&ca_secret_key_content);
             let cert = Certificate::sign(
                 CertificateOptions {
                     ip: Ipv6Addr::from_str(&ip).unwrap(),
@@ -570,16 +521,15 @@ fn main() {
                 },
                 &ca_secret_key,
             );
-            fs::write("out.key", encode_pem(secret_key.as_bytes(), "SECRET KEY")).unwrap();
+            fs::write("out.key", encode_pem(&secret_key.as_bytes(), "SECRET KEY")).unwrap();
             fs::write("out.crt", encode_pem(&cert, "CERTIFICATE")).unwrap();
             return;
         }
         Command::Print { path } => {
-            let ca = mldsa65::PublicKey::from_bytes(&decode_pem(
+            let ca = hybrid::SignaturePublicKey::from_bytes(&decode_pem(
                 &fs::read_to_string("ca.crt").unwrap(),
                 "CA",
-            ))
-            .unwrap();
+            ));
             let certificate = Certificate::from_bytes(
                 &decode_pem(&fs::read_to_string(path).unwrap(), "CERTIFICATE"),
                 &ca,
@@ -652,21 +602,20 @@ fn main() {
                                             continue;
                                         }
                                     };
+                                    let cipher = chacha20poly1305::ChaCha20Poly1305::new(
+                                        &shared_secret.remote_key,
+                                    );
                                     let counter =
                                         u64::from_le_bytes(buf[8..16].try_into().unwrap());
                                     let mut nonce_bytes = [0u8; 12];
                                     nonce_bytes[4..12].copy_from_slice(&u64::to_le_bytes(counter));
-                                    let nonce = aead::Nonce::assume_unique_for_key(nonce_bytes);
-                                    let mut content = buf[16..len].to_vec();
-                                    let decrypted_content = shared_secret
-                                        .remote_key
-                                        .open_in_place(nonce, aead::Aad::empty(), &mut content)
-                                        .unwrap();
+                                    let nonce = chacha20poly1305::Nonce::from_slice(&nonce_bytes);
+                                    let content = cipher.decrypt(nonce, &buf[16..len]).unwrap();
                                     let packet = Ipv6Packet {
                                         src_addr: shared_secret.remote_addr,
                                         dst_addr: config.pki.certificate.ip,
-                                        basic_header: &decrypted_content[0..8],
-                                        content: &decrypted_content[8..],
+                                        basic_header: &content[0..8],
+                                        content: &content[8..],
                                     };
                                     tun.send(&packet.as_bytes()).unwrap();
                                     continue;
@@ -706,8 +655,13 @@ fn main() {
                                     }
                                 };
                                 let tunnel = tunnels.get_mut(&local_tunnel_id).unwrap();
-                                // TODO: we should probably validate the src_addr here
-                                tunnel.add_fragment(&buf[0..len], &udp, src_addr, &config);
+                                tunnel.add_fragment(
+                                    &buf[0..len],
+                                    &udp,
+                                    src_addr,
+                                    &config,
+                                    &mut tunnel_ids,
+                                );
                             }
                             Err(e) => {
                                 if e.kind() == ErrorKind::WouldBlock {
@@ -736,24 +690,19 @@ fn main() {
                                             continue;
                                         }
                                     };
+                                    let cipher = chacha20poly1305::ChaCha20Poly1305::new(
+                                        &shared_secret.local_key,
+                                    );
                                     let counter = shared_secret.counter;
                                     shared_secret.counter += 1;
                                     let mut nonce_bytes = [0u8; 12];
                                     nonce_bytes[4..12].copy_from_slice(&u64::to_le_bytes(counter));
-                                    let nonce = aead::Nonce::assume_unique_for_key(nonce_bytes);
+                                    let nonce = chacha20poly1305::Nonce::from_slice(&nonce_bytes);
                                     let mut content = Vec::new();
                                     content.extend_from_slice(packet.basic_header);
                                     content.extend_from_slice(packet.content);
-                                    // TODO: this might not work
-                                    content.reserve(16);
-                                    shared_secret
-                                        .local_key
-                                        .seal_in_place_append_tag(
-                                            nonce,
-                                            aead::Aad::empty(),
-                                            &mut content,
-                                        )
-                                        .unwrap();
+                                    let encrypted =
+                                        cipher.encrypt(nonce, content.as_ref()).unwrap();
                                     let mut packet = Vec::<u8>::new();
                                     // packet type
                                     packet.push(5);
@@ -768,7 +717,7 @@ fn main() {
                                     // nonce
                                     packet.extend_from_slice(&u64::to_le_bytes(counter));
                                     // actual data
-                                    packet.extend_from_slice(&content);
+                                    packet.extend_from_slice(&encrypted);
                                     udp.send_to(&packet, tunnel.underlay_addr).unwrap();
                                 } else {
                                     let underlay_addr = match config
@@ -788,11 +737,12 @@ fn main() {
                                     let tunnel_id = tunnel_id_counter;
                                     tunnel_id_counter += 1;
                                     let handshake_id = generate_handshake_id();
-                                    let (public_key, secret_key) = mlkem768::keypair();
+                                    let (public_key, secret_key) = hybrid::generate_kem_keypair();
                                     let mut transcript = Transcript::new();
-                                    transcript.update(public_key.as_bytes());
+                                    let public_key_bytes = public_key.as_bytes();
+                                    transcript.update(&public_key_bytes);
                                     let outgoing_packet = OutgoingPacket {
-                                        data: public_key.as_bytes().to_vec(),
+                                        data: public_key_bytes,
                                         tag: 1, // handshake init
                                         handshake_id,
                                         tunnel_id,
