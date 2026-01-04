@@ -1,4 +1,3 @@
-use chacha20poly1305::{KeyInit, aead::Aead};
 use chrono::{DateTime, Utc};
 use core::net::SocketAddr;
 use hkdf::Hkdf;
@@ -19,6 +18,7 @@ use tun_rs::DeviceBuilder;
 
 mod certificate;
 mod config;
+mod encapsulation;
 mod hybrid;
 mod pem;
 mod reader;
@@ -28,6 +28,7 @@ use config::Config;
 
 use crate::{
     certificate::{Certificate, CertificateOptions},
+    encapsulation::{decapsulate_packet, encapsulate_packet},
     reader::Reader,
     transcript::Transcript,
 };
@@ -258,7 +259,7 @@ impl IncomingPacket {
     }
 }
 
-struct TunnelSharedSecret {
+pub struct TunnelSharedSecret {
     local_key: chacha20poly1305::Key,
     remote_key: chacha20poly1305::Key,
     counter: u64,
@@ -302,6 +303,7 @@ struct Tunnel {
     outgoing: Option<OutgoingPacket>,
     transcript: Transcript,
     shared_secret: Option<TunnelSharedSecret>,
+    outgoing_queue: Vec<Vec<u8>>,
 }
 
 impl Tunnel {
@@ -419,6 +421,19 @@ impl Tunnel {
                     &remote_certificate,
                     TunnelRole::Initiator,
                 ));
+                let shared_secret = self.shared_secret.as_mut().unwrap();
+
+                // we now have the shared_secret, so we can process the outgoing packet queue
+                for packet in &self.outgoing_queue {
+                    encapsulate_packet(
+                        packet,
+                        socket,
+                        shared_secret,
+                        self.underlay_addr,
+                        self.remote_tunnel_id.unwrap(),
+                    );
+                }
+                self.outgoing_queue.clear();
             }
             HandshakeState::Respond { hkdf } => {
                 if incoming_packet.tag != 3 {
@@ -492,7 +507,7 @@ impl Tunnel {
     }
 }
 
-const RELIABLE_CHUNK_SIZE: usize = 200;
+const RELIABLE_CHUNK_SIZE: usize = 1000;
 
 fn generate_handshake_id() -> u128 {
     let mut bytes = [0u8; 16];
@@ -587,7 +602,7 @@ fn main() {
                                 println!("Received packet with tag {} from {}", tag, src_addr);
                                 let tunnel_id = u32::from_le_bytes(buf[4..8].try_into().unwrap());
                                 if tag == 5 {
-                                    // data packet, transmit via tunnel directly
+                                    // data packet, transmit via TUN directly
                                     let tunnel = tunnels.get(&tunnel_id).unwrap();
                                     let shared_secret = match &tunnel.shared_secret {
                                         Some(shared_secret) => shared_secret,
@@ -596,22 +611,12 @@ fn main() {
                                             continue;
                                         }
                                     };
-                                    let cipher = chacha20poly1305::ChaCha20Poly1305::new(
-                                        &shared_secret.remote_key,
+                                    decapsulate_packet(
+                                        &buf[0..len],
+                                        &tun,
+                                        shared_secret,
+                                        config.pki.certificate.ip,
                                     );
-                                    let counter =
-                                        u64::from_le_bytes(buf[8..16].try_into().unwrap());
-                                    let mut nonce_bytes = [0u8; 12];
-                                    nonce_bytes[4..12].copy_from_slice(&u64::to_le_bytes(counter));
-                                    let nonce = chacha20poly1305::Nonce::from_slice(&nonce_bytes);
-                                    let content = cipher.decrypt(nonce, &buf[16..len]).unwrap();
-                                    let packet = Ipv6Packet {
-                                        src_addr: shared_secret.remote_addr,
-                                        dst_addr: config.pki.certificate.ip,
-                                        basic_header: &content[0..8],
-                                        content: &content[8..],
-                                    };
-                                    tun.send(&packet.as_bytes()).unwrap();
                                     continue;
                                 }
                                 let handshake_id =
@@ -642,6 +647,7 @@ fn main() {
                                                 remote_tunnel_id: Some(tunnel_id),
                                                 transcript: Transcript::new(),
                                                 shared_secret: None,
+                                                outgoing_queue: Vec::new(),
                                             },
                                         );
                                         tunnel_handshakes.insert(handshake_id, local_tunnel_id);
@@ -674,45 +680,28 @@ fn main() {
                             Ok(len) => {
                                 // transmit this packet via UDP
                                 let packet = Ipv6Packet::parse(&buf[0..len]);
+                                let mut content = Vec::new();
+                                content.extend_from_slice(packet.basic_header);
+                                content.extend_from_slice(packet.content);
                                 if let Some(tunnel_id) = tunnel_ids.get(&packet.dst_addr) {
                                     // tunnel already open
                                     let tunnel = tunnels.get_mut(tunnel_id).unwrap();
                                     let shared_secret = match &mut tunnel.shared_secret {
                                         Some(shared_secret) => shared_secret,
                                         None => {
-                                            println!("handshake not yet complete, dropping packet");
+                                            // handshake still pending, queue packet
+                                            // TODO: limit length maybe?
+                                            tunnel.outgoing_queue.push(content);
                                             continue;
                                         }
                                     };
-                                    let cipher = chacha20poly1305::ChaCha20Poly1305::new(
-                                        &shared_secret.local_key,
-                                    );
-                                    let counter = shared_secret.counter;
-                                    shared_secret.counter += 1;
-                                    let mut nonce_bytes = [0u8; 12];
-                                    nonce_bytes[4..12].copy_from_slice(&u64::to_le_bytes(counter));
-                                    let nonce = chacha20poly1305::Nonce::from_slice(&nonce_bytes);
-                                    let mut content = Vec::new();
-                                    content.extend_from_slice(packet.basic_header);
-                                    content.extend_from_slice(packet.content);
-                                    let encrypted =
-                                        cipher.encrypt(nonce, content.as_ref()).unwrap();
-                                    let mut packet = Vec::<u8>::new();
-                                    // packet type
-                                    packet.push(5);
-                                    // reserved
-                                    packet.push(0);
-                                    packet.push(0);
-                                    packet.push(0);
-                                    // tunnel ID
-                                    packet.extend_from_slice(&u32::to_le_bytes(
+                                    encapsulate_packet(
+                                        &content,
+                                        &udp,
+                                        shared_secret,
+                                        tunnel.underlay_addr,
                                         tunnel.remote_tunnel_id.unwrap(),
-                                    ));
-                                    // nonce
-                                    packet.extend_from_slice(&u64::to_le_bytes(counter));
-                                    // actual data
-                                    packet.extend_from_slice(&encrypted);
-                                    udp.send_to(&packet, tunnel.underlay_addr).unwrap();
+                                    );
                                 } else {
                                     let underlay_addr = match config
                                         .get_underlay_addr(&packet.dst_addr)
@@ -759,6 +748,7 @@ fn main() {
                                             remote_tunnel_id: None,
                                             transcript,
                                             shared_secret: None,
+                                            outgoing_queue: vec![content],
                                         },
                                     );
                                     tunnel_ids.insert(packet.dst_addr, tunnel_id);
