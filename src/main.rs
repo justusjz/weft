@@ -22,6 +22,7 @@ mod encapsulation;
 mod hybrid;
 mod pem;
 mod reader;
+mod replay;
 mod transcript;
 
 use config::Config;
@@ -30,6 +31,7 @@ use crate::{
     certificate::{Certificate, CertificateOptions},
     encapsulation::{decapsulate_packet, encapsulate_packet},
     reader::Reader,
+    replay::ReplayWindow,
     transcript::Transcript,
 };
 
@@ -304,6 +306,7 @@ struct Tunnel {
     transcript: Transcript,
     shared_secret: Option<TunnelSharedSecret>,
     outgoing_queue: Vec<Vec<u8>>,
+    replay_window: ReplayWindow,
 }
 
 impl Tunnel {
@@ -603,7 +606,7 @@ fn main() {
                                 let tunnel_id = u32::from_le_bytes(buf[4..8].try_into().unwrap());
                                 if tag == 5 {
                                     // data packet, transmit via TUN directly
-                                    let tunnel = tunnels.get(&tunnel_id).unwrap();
+                                    let tunnel = tunnels.get_mut(&tunnel_id).unwrap();
                                     let shared_secret = match &tunnel.shared_secret {
                                         Some(shared_secret) => shared_secret,
                                         None => {
@@ -616,6 +619,7 @@ fn main() {
                                         &tun,
                                         shared_secret,
                                         config.pki.certificate.ip,
+                                        &mut tunnel.replay_window,
                                     );
                                     continue;
                                 }
@@ -648,6 +652,7 @@ fn main() {
                                                 transcript: Transcript::new(),
                                                 shared_secret: None,
                                                 outgoing_queue: Vec::new(),
+                                                replay_window: ReplayWindow::new(),
                                             },
                                         );
                                         tunnel_handshakes.insert(handshake_id, local_tunnel_id);
@@ -749,6 +754,7 @@ fn main() {
                                             transcript,
                                             shared_secret: None,
                                             outgoing_queue: vec![content],
+                                            replay_window: ReplayWindow::new(),
                                         },
                                     );
                                     tunnel_ids.insert(packet.dst_addr, tunnel_id);

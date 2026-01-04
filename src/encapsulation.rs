@@ -3,7 +3,7 @@ use std::net::{Ipv6Addr, SocketAddr, UdpSocket};
 use chacha20poly1305::{KeyInit, aead::Aead};
 use tun_rs::SyncDevice;
 
-use crate::{Ipv6Packet, TunnelSharedSecret};
+use crate::{Ipv6Packet, TunnelSharedSecret, replay::ReplayWindow};
 
 pub fn encapsulate_packet(
     packet: &[u8],
@@ -40,9 +40,13 @@ pub fn decapsulate_packet(
     tun: &SyncDevice,
     shared_secret: &TunnelSharedSecret,
     local_overlay_ip: Ipv6Addr,
+    replay_window: &mut ReplayWindow,
 ) {
-    let cipher = chacha20poly1305::ChaCha20Poly1305::new(&shared_secret.remote_key);
     let counter = u64::from_le_bytes(packet[8..16].try_into().unwrap());
+    if !replay_window.is_fresh(counter) {
+        return;
+    }
+    let cipher = chacha20poly1305::ChaCha20Poly1305::new(&shared_secret.remote_key);
     let mut nonce_bytes = [0u8; 12];
     nonce_bytes[4..12].copy_from_slice(&u64::to_le_bytes(counter));
     let nonce = chacha20poly1305::Nonce::from_slice(&nonce_bytes);
@@ -54,4 +58,5 @@ pub fn decapsulate_packet(
         content: &content[8..],
     };
     tun.send(&packet.as_bytes()).unwrap();
+    replay_window.mark(counter);
 }
