@@ -10,6 +10,8 @@ use pqcrypto::{
 };
 use sha2::Sha256;
 
+use crate::pem::{decode_pem, encode_pem};
+
 pub struct SignatureSecretKey {
     eddsa: ed25519_dalek::SigningKey,
     mldsa: mldsa65::SecretKey,
@@ -24,7 +26,8 @@ pub fn public_key_bytes() -> usize {
 }
 
 impl SignatureSecretKey {
-    pub fn from_bytes(bytes: &[u8]) -> SignatureSecretKey {
+    pub fn from_pem(pem: &str) -> SignatureSecretKey {
+        let bytes = decode_pem(pem, "SECRET KEY");
         let eddsa = ed25519_dalek::SigningKey::from_bytes(
             bytes[0..ed25519_dalek::SECRET_KEY_LENGTH]
                 .try_into()
@@ -35,11 +38,11 @@ impl SignatureSecretKey {
         SignatureSecretKey { eddsa, mldsa }
     }
 
-    pub fn as_bytes(&self) -> Vec<u8> {
-        let mut result = Vec::new();
-        result.extend_from_slice(self.eddsa.as_bytes());
-        result.extend_from_slice(self.mldsa.as_bytes());
-        result
+    pub fn as_pem(&self) -> String {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(self.eddsa.as_bytes());
+        bytes.extend_from_slice(self.mldsa.as_bytes());
+        encode_pem(&bytes, "SECRET KEY")
     }
 
     pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
@@ -79,6 +82,14 @@ impl SignaturePublicKey {
         result.extend_from_slice(self.eddsa.as_bytes());
         result.extend_from_slice(self.mldsa.as_bytes());
         result
+    }
+
+    pub fn from_pem(pem: &str) -> SignaturePublicKey {
+        SignaturePublicKey::from_bytes(&decode_pem(pem, "CA"))
+    }
+
+    pub fn as_pem(&self) -> String {
+        encode_pem(&self.as_bytes(), "CA")
     }
 
     pub fn verify(&self, sig: &[u8], msg: &[u8]) -> Result<(), SignatureError> {

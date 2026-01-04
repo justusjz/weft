@@ -7,10 +7,7 @@ use std::{
 
 use serde::Deserialize;
 
-use crate::{
-    certificate::{Certificate, decode_pem},
-    hybrid,
-};
+use crate::{certificate::Certificate, hybrid};
 
 #[derive(Deserialize)]
 struct StaticHost {
@@ -54,21 +51,10 @@ impl Config {
     pub fn load(path: &str) -> Config {
         let content = fs::read_to_string(path).unwrap();
         let raw: RawConfig = serde_json::from_str(&content).unwrap();
-        let ca = hybrid::SignaturePublicKey::from_bytes(&decode_pem(
-            &fs::read_to_string(&raw.pki.ca).unwrap(),
-            "CA",
-        ));
-        let certificate = Certificate::from_bytes(
-            &decode_pem(
-                &fs::read_to_string(&raw.pki.certificate).unwrap(),
-                "CERTIFICATE",
-            ),
-            &ca,
-        );
-        let key = hybrid::SignatureSecretKey::from_bytes(&decode_pem(
-            &fs::read_to_string(&raw.pki.key).unwrap(),
-            "SECRET KEY",
-        ));
+        let ca = hybrid::SignaturePublicKey::from_pem(&fs::read_to_string(&raw.pki.ca).unwrap());
+        let certificate =
+            Certificate::from_pem(&fs::read_to_string(&raw.pki.certificate).unwrap(), &ca);
+        let key = hybrid::SignatureSecretKey::from_pem(&fs::read_to_string(&raw.pki.key).unwrap());
         Config {
             listen: SocketAddrV4::new(
                 Ipv4Addr::from_str(&raw.listen.host).unwrap(),

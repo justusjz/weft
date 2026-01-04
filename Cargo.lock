@@ -805,27 +805,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
-name = "overlay"
-version = "0.1.0"
-dependencies = [
- "base64",
- "chacha20poly1305",
- "chrono",
- "clap",
- "ed25519-dalek",
- "hkdf",
- "polling",
- "pqcrypto",
- "rand_core",
- "serde",
- "serde_json",
- "sha2",
- "tun-rs",
- "x25519-dalek",
- "zeroize",
-]
-
-[[package]]
 name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1349,6 +1328,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cbc538057e648b67f72a982e708d485b2efa771e1ac05fec311f9f63e5800db4"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "weft"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "chacha20poly1305",
+ "chrono",
+ "clap",
+ "ed25519-dalek",
+ "hkdf",
+ "polling",
+ "pqcrypto",
+ "rand_core",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tun-rs",
+ "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]

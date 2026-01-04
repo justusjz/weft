@@ -1,12 +1,13 @@
 use std::{
-    cmp::min,
     net::Ipv6Addr,
     time::{Duration, SystemTime},
 };
 
-use base64::{Engine, prelude::BASE64_STANDARD};
-
-use crate::{hybrid, reader::Reader};
+use crate::{
+    hybrid,
+    pem::{decode_pem, encode_pem},
+    reader::Reader,
+};
 
 pub struct Certificate {
     raw: Vec<u8>,
@@ -29,7 +30,7 @@ impl Certificate {
     pub fn sign(
         options: CertificateOptions,
         ca_secret_key: &hybrid::SignatureSecretKey,
-    ) -> Vec<u8> {
+    ) -> Certificate {
         let mut result = Vec::new();
         result.extend_from_slice(&options.ip.octets());
         result.extend_from_slice(&u64::to_le_bytes(
@@ -42,7 +43,12 @@ impl Certificate {
         result.extend_from_slice(&options.public_key.as_bytes());
         let signature = ca_secret_key.sign(&result);
         result.extend_from_slice(&signature);
-        result
+        Certificate {
+            ip: options.ip,
+            not_after: options.not_after,
+            public_key: options.public_key,
+            raw: result,
+        }
     }
 
     pub fn from_bytes(bytes: &[u8], ca_public_key: &hybrid::SignaturePublicKey) -> Certificate {
@@ -67,27 +73,12 @@ impl Certificate {
             public_key,
         }
     }
-}
 
-pub fn encode_pem(data: &[u8], label: &str) -> String {
-    let raw = BASE64_STANDARD.encode(data);
-    let mut result = format!("----- BEGIN OVERLAY {} -----\n", label);
-    let mut index = 0;
-    while index < raw.len() {
-        let chunk = &raw[index..min(index + 64, raw.len())];
-        result += &format!("{}\n", chunk);
-        index += 64;
+    pub fn from_pem(pem: &str, ca_public_key: &hybrid::SignaturePublicKey) -> Certificate {
+        Certificate::from_bytes(&decode_pem(pem, "CERTIFICATE"), ca_public_key)
     }
-    result += &format!("----- END OVERLAY {} -----\n", label);
-    result
-}
 
-pub fn decode_pem(data: &str, label: &str) -> Vec<u8> {
-    let begin = format!("----- BEGIN OVERLAY {} -----\n", label);
-    let end = format!("----- END OVERLAY {} -----\n", label);
-    if !data.starts_with(&begin) || !data.ends_with(&end) {
-        panic!("invalid PEM input: expected {}", label)
+    pub fn as_pem(&self) -> String {
+        encode_pem(&self.as_bytes(), "CERTIFICATE")
     }
-    let stripped = &data[begin.len()..data.len() - end.len()].replace("\n", "");
-    BASE64_STANDARD.decode(&stripped).unwrap()
 }

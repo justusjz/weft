@@ -20,13 +20,14 @@ use tun_rs::DeviceBuilder;
 mod certificate;
 mod config;
 mod hybrid;
+mod pem;
 mod reader;
 mod transcript;
 
 use config::Config;
 
 use crate::{
-    certificate::{Certificate, CertificateOptions, decode_pem, encode_pem},
+    certificate::{Certificate, CertificateOptions},
     reader::Reader,
     transcript::Transcript,
 };
@@ -504,15 +505,14 @@ fn main() {
     let config_path = match cli.command {
         Command::Ca => {
             let (public_key, secret_key) = hybrid::generate_signature_keypair();
-            fs::write("ca.key", encode_pem(&secret_key.as_bytes(), "SECRET KEY")).unwrap();
-            fs::write("ca.crt", encode_pem(&public_key.as_bytes(), "CA")).unwrap();
+            fs::write("ca.key", secret_key.as_pem()).unwrap();
+            fs::write("ca.crt", public_key.as_pem()).unwrap();
             return;
         }
         Command::Sign { ip, duration } => {
             let (public_key, secret_key) = hybrid::generate_signature_keypair();
-            let ca_secret_key_content =
-                decode_pem(&fs::read_to_string("ca.key").unwrap(), "SECRET KEY");
-            let ca_secret_key = hybrid::SignatureSecretKey::from_bytes(&ca_secret_key_content);
+            let ca_secret_key =
+                hybrid::SignatureSecretKey::from_pem(&fs::read_to_string("ca.key").unwrap());
             let cert = Certificate::sign(
                 CertificateOptions {
                     ip: Ipv6Addr::from_str(&ip).unwrap(),
@@ -521,19 +521,13 @@ fn main() {
                 },
                 &ca_secret_key,
             );
-            fs::write("out.key", encode_pem(&secret_key.as_bytes(), "SECRET KEY")).unwrap();
-            fs::write("out.crt", encode_pem(&cert, "CERTIFICATE")).unwrap();
+            fs::write("out.key", secret_key.as_pem()).unwrap();
+            fs::write("out.crt", cert.as_pem()).unwrap();
             return;
         }
         Command::Print { path } => {
-            let ca = hybrid::SignaturePublicKey::from_bytes(&decode_pem(
-                &fs::read_to_string("ca.crt").unwrap(),
-                "CA",
-            ));
-            let certificate = Certificate::from_bytes(
-                &decode_pem(&fs::read_to_string(path).unwrap(), "CERTIFICATE"),
-                &ca,
-            );
+            let ca = hybrid::SignaturePublicKey::from_pem(&fs::read_to_string("ca.crt").unwrap());
+            let certificate = Certificate::from_pem(&fs::read_to_string(path).unwrap(), &ca);
             let not_after: DateTime<Utc> = certificate.not_after.into();
             println!("IP: {}", certificate.ip);
             println!("Not After: {:?}", not_after);
