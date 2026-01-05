@@ -59,8 +59,9 @@ impl Certificate {
         if not_after.lt(&SystemTime::now()) {
             panic!("certificate is expired")
         }
-        let public_key =
-            hybrid::SignaturePublicKey::from_bytes(reader.read(hybrid::public_key_bytes()));
+        let public_key = hybrid::SignaturePublicKey::from_bytes(
+            reader.read(hybrid::signature_public_key_bytes()),
+        );
         let tbs = reader.read_up_to_here();
         let signature = reader.read(hybrid::signature_bytes());
         if !ca_public_key.verify(signature, tbs).is_ok() {

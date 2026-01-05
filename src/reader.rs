@@ -14,6 +14,22 @@ impl<'a> Reader<'a> {
         &self.buffer[begin..self.index]
     }
 
+    pub fn read_u8(&mut self) -> u8 {
+        self.read(1)[0]
+    }
+
+    pub fn read_u32(&mut self) -> u32 {
+        u32::from_le_bytes(self.read(4).try_into().unwrap())
+    }
+
+    pub fn read_u64(&mut self) -> u64 {
+        u64::from_le_bytes(self.read(8).try_into().unwrap())
+    }
+
+    pub fn read_u128(&mut self) -> u128 {
+        u128::from_le_bytes(self.read(16).try_into().unwrap())
+    }
+
     pub fn read_all(&mut self) -> &'a [u8] {
         let begin = self.index;
         self.index = self.buffer.len();

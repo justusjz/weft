@@ -21,7 +21,7 @@ pub fn signature_bytes() -> usize {
     ed25519_dalek::SIGNATURE_LENGTH + mldsa65::signature_bytes()
 }
 
-pub fn public_key_bytes() -> usize {
+pub fn signature_public_key_bytes() -> usize {
     ed25519_dalek::PUBLIC_KEY_LENGTH + mldsa65::public_key_bytes()
 }
 
@@ -160,6 +160,10 @@ impl KemSecretKey {
 pub struct KemPublicKey {
     x25519: x25519_dalek::PublicKey,
     mlkem: mlkem768::PublicKey,
+}
+
+pub const fn kem_public_key_bytes() -> usize {
+    32 + mlkem768::public_key_bytes()
 }
 
 pub const fn kem_ciphertext_bytes() -> usize {
