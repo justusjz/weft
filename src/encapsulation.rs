@@ -3,18 +3,17 @@ use std::net::{Ipv6Addr, SocketAddr, UdpSocket};
 use chacha20poly1305::{KeyInit, aead::Aead};
 use tun_rs::SyncDevice;
 
-use crate::{Ipv6Packet, TunnelSharedSecret, replay::ReplayWindow};
+use crate::{HandshakeReadyState, Ipv6Packet, replay::ReplayWindow};
 
 pub fn encapsulate_packet(
     packet: &[u8],
     udp: &UdpSocket,
-    shared_secret: &mut TunnelSharedSecret,
+    ready_state: &mut HandshakeReadyState,
     underlay_addr: SocketAddr,
-    remote_tunnel_id: u32,
 ) {
-    let cipher = chacha20poly1305::ChaCha20Poly1305::new(&shared_secret.local_key);
-    let counter = shared_secret.counter;
-    shared_secret.counter += 1;
+    let cipher = chacha20poly1305::ChaCha20Poly1305::new(&ready_state.local_key);
+    let counter = ready_state.counter;
+    ready_state.counter += 1;
     let mut nonce_bytes = [0u8; 12];
     nonce_bytes[4..12].copy_from_slice(&u64::to_le_bytes(counter));
     let nonce = chacha20poly1305::Nonce::from_slice(&nonce_bytes);
@@ -27,7 +26,7 @@ pub fn encapsulate_packet(
     packet.push(0);
     packet.push(0);
     // tunnel ID
-    packet.extend_from_slice(&u32::to_le_bytes(remote_tunnel_id));
+    packet.extend_from_slice(&u32::to_le_bytes(ready_state.remote_tunnel_id));
     // nonce
     packet.extend_from_slice(&u64::to_le_bytes(counter));
     // actual data
@@ -38,7 +37,7 @@ pub fn encapsulate_packet(
 pub fn decapsulate_packet(
     packet: &[u8],
     tun: &SyncDevice,
-    shared_secret: &TunnelSharedSecret,
+    ready_state: &HandshakeReadyState,
     local_overlay_ip: Ipv6Addr,
     replay_window: &mut ReplayWindow,
 ) {
@@ -46,13 +45,13 @@ pub fn decapsulate_packet(
     if !replay_window.is_fresh(counter) {
         return;
     }
-    let cipher = chacha20poly1305::ChaCha20Poly1305::new(&shared_secret.remote_key);
+    let cipher = chacha20poly1305::ChaCha20Poly1305::new(&ready_state.remote_key);
     let mut nonce_bytes = [0u8; 12];
     nonce_bytes[4..12].copy_from_slice(&u64::to_le_bytes(counter));
     let nonce = chacha20poly1305::Nonce::from_slice(&nonce_bytes);
     let content = cipher.decrypt(nonce, &packet[16..]).unwrap();
     let packet = Ipv6Packet {
-        src_addr: shared_secret.remote_addr,
+        src_addr: ready_state.remote_ip,
         dst_addr: local_overlay_ip,
         basic_header: &content[0..8],
         content: &content[8..],

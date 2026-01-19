@@ -5,7 +5,6 @@ use polling::{Event, Events, Poller};
 use rand_core::RngCore;
 use sha2::Sha256;
 use std::{
-    cmp::max,
     collections::BTreeMap,
     fs,
     io::ErrorKind,
@@ -97,53 +96,43 @@ impl<'a> Ipv6Packet<'a> {
 const UDP_KEY: usize = 1;
 const TUN_KEY: usize = 2;
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum TunnelRole {
     Initiator,
     Responder,
+}
+
+struct HandshakeReadyState {
+    local_key: chacha20poly1305::Key,
+    remote_key: chacha20poly1305::Key,
+    counter: u64,
+    remote_tunnel_id: u32,
+    remote_ip: Ipv6Addr,
 }
 
 enum HandshakeState {
     Pending,
     Initiate {
         secret_key: hybrid::KemSecretKey,
-        local_timestamp: u64,
+        transcript: Transcript,
     },
-    Respond {
-        hkdf: Hkdf<Sha256>,
-        remote_tunnel_id: u32,
-        timestamp: u64,
-        unauthenticated_ip: Ipv6Addr,
-    },
-    Finish,
-    Ready,
+    Ready(HandshakeReadyState),
 }
 
-pub struct TunnelSharedSecret {
-    local_key: chacha20poly1305::Key,
-    remote_key: chacha20poly1305::Key,
-    counter: u64,
-    remote_addr: Ipv6Addr,
-    remote_tunnel_id: u32,
-    /// the combined timestamp from both peers
-    timestamp: u64,
-}
-
-impl TunnelSharedSecret {
+impl HandshakeReadyState {
     fn new(
         hkdf: &Hkdf<Sha256>,
-        certificate: &Certificate,
         role: TunnelRole,
         remote_tunnel_id: u32,
-        timestamp: u64,
-    ) -> TunnelSharedSecret {
+        remote_cert: &Certificate,
+    ) -> HandshakeReadyState {
         let mut initiator_key_raw = [0u8; 32];
         let mut responder_key_raw = [0u8; 32];
         hkdf.expand(b"initiator", &mut initiator_key_raw).unwrap();
         hkdf.expand(b"responder", &mut responder_key_raw).unwrap();
         let initiator_key = chacha20poly1305::Key::clone_from_slice(&initiator_key_raw);
         let responder_key = chacha20poly1305::Key::clone_from_slice(&responder_key_raw);
-        TunnelSharedSecret {
+        HandshakeReadyState {
             local_key: if role == TunnelRole::Initiator {
                 initiator_key
             } else {
@@ -155,9 +144,8 @@ impl TunnelSharedSecret {
                 initiator_key
             },
             counter: 0,
-            remote_addr: certificate.ip,
             remote_tunnel_id,
-            timestamp,
+            remote_ip: remote_cert.ip,
         }
     }
 }
@@ -170,11 +158,6 @@ struct Tunnel {
     handshake_id: u128,
     incoming: PartialIncomingPacket,
     outgoing: Option<OutgoingPacket>,
-    transcript: Transcript,
-    // TODO: this should potentially be more of a
-    // general finished tunnel state, including the
-    // shared secret, but also the tunnel IDs and more
-    shared_secret: Option<TunnelSharedSecret>,
     outgoing_queue: Vec<Vec<u8>>,
     replay_window: ReplayWindow,
 }
@@ -203,7 +186,6 @@ impl Tunnel {
         addr: SocketAddr,
         config: &Config,
         tunnel_ids: &mut BTreeMap<Ipv6Addr, u32>,
-        handshake_timestamps: &mut HandshakeTimestamps,
     ) {
         let incoming_packet = match self.incoming.add_fragment(fragment) {
             None => {
@@ -211,7 +193,7 @@ impl Tunnel {
             }
             Some(packet) => packet,
         };
-        match &self.handshake_state {
+        match &mut self.handshake_state {
             HandshakeState::Pending => {
                 if incoming_packet.tag != 1 {
                     // not an init packet, ignore
@@ -219,175 +201,93 @@ impl Tunnel {
                 }
                 let mut reader = Reader::new(&incoming_packet.data);
                 let remote_tunnel_id = reader.read_u32();
-                let remote_handshake_timestamp = reader.read_u64();
-                let unauthenticated_ip = Ipv6Addr::from_octets(reader.read(16).try_into().unwrap());
-                let public_key =
+
+                let remote_public_key =
                     hybrid::KemPublicKey::from_bytes(reader.read(hybrid::kem_public_key_bytes()));
-
-                self.transcript
-                    .update(&u128::to_le_bytes(incoming_packet.handshake_id));
-                self.transcript
-                    .update(&u64::to_le_bytes(remote_handshake_timestamp));
-                self.transcript.update(&unauthenticated_ip.octets());
-                self.transcript.update(&public_key.as_bytes());
-
-                let (hkdf, ciphertext) = public_key.encapsulate();
-                let mut packet = Vec::new();
-
-                let handshake_timestamp = handshake_timestamps.get(unauthenticated_ip);
-
-                self.transcript
-                    .update(&u64::to_le_bytes(handshake_timestamp));
-                self.transcript.update(&ciphertext);
-                self.transcript.update(config.pki.certificate.as_bytes());
-                let transcript_signature = self.transcript.sign(&config.pki.key);
-                self.transcript.update(&transcript_signature);
-
-                packet.extend_from_slice(&u32::to_le_bytes(self.local_tunnel_id));
-                packet.extend_from_slice(&u64::to_le_bytes(handshake_timestamp));
-
-                packet.extend_from_slice(&ciphertext);
-                packet.extend_from_slice(&transcript_signature);
-                packet.extend_from_slice(config.pki.certificate.as_bytes());
-
-                let outgoing = OutgoingPacket::new(packet, 2, self.handshake_id, socket, addr);
-                self.outgoing = Some(outgoing);
-                self.handshake_state = HandshakeState::Respond {
-                    hkdf,
-                    remote_tunnel_id,
-                    timestamp: max(remote_handshake_timestamp, handshake_timestamp),
-                    unauthenticated_ip,
-                };
-            }
-            HandshakeState::Initiate {
-                secret_key,
-                local_timestamp,
-            } => {
-                if incoming_packet.tag != 2 {
-                    // not a respond packet, ignore
-                    return;
-                }
-                let local_timestamp = *local_timestamp;
-                let mut reader = Reader::new(&incoming_packet.data);
-
-                let remote_tunnel_id = reader.read_u32();
-                let remote_handshake_timestamp = reader.read_u64();
-
-                let ciphertext = reader.read(hybrid::kem_ciphertext_bytes());
                 let remote_transcript_signature = reader.read(hybrid::signature_bytes());
                 let remote_certificate = Certificate::from_bytes(reader.read_all(), &config.pki.ca);
 
-                self.transcript
-                    .update(&u64::to_le_bytes(remote_handshake_timestamp));
-                self.transcript.update(ciphertext);
-                self.transcript.update(remote_certificate.as_bytes());
+                let mut transcript = Transcript::new();
 
-                if !self
-                    .transcript
-                    .is_valid_signature(remote_transcript_signature, &remote_certificate.public_key)
-                {
-                    panic!("invalid transcript signature from responder");
-                }
-                self.transcript.update(remote_transcript_signature);
+                transcript.update(&u128::to_le_bytes(incoming_packet.handshake_id));
+                transcript.update(&remote_public_key.as_bytes());
+                transcript.update(remote_certificate.as_bytes());
 
-                let hkdf = secret_key.decapsulate(&ciphertext);
-
-                self.transcript.update(config.pki.certificate.as_bytes());
-                let transcript_signature = self.transcript.sign(&config.pki.key);
-
-                let mut packet = Vec::new();
-                packet.extend_from_slice(&transcript_signature);
-                packet.extend_from_slice(config.pki.certificate.as_bytes());
-
-                let outgoing = OutgoingPacket::new(packet, 3, self.handshake_id, socket, addr);
-                self.outgoing = Some(outgoing);
-
-                let handshake_timestamp = max(remote_handshake_timestamp, local_timestamp);
-                handshake_timestamps.update(remote_certificate.ip, handshake_timestamp);
-
-                self.handshake_state = HandshakeState::Finish;
-                self.shared_secret = Some(TunnelSharedSecret::new(
-                    &hkdf,
-                    &remote_certificate,
-                    TunnelRole::Initiator,
-                    remote_tunnel_id,
-                    handshake_timestamp,
-                ));
-                let shared_secret = self.shared_secret.as_mut().unwrap();
-
-                // we now have the shared_secret, so we can process the outgoing packet queue
-                for packet in &self.outgoing_queue {
-                    encapsulate_packet(
-                        packet,
-                        socket,
-                        shared_secret,
-                        self.underlay_addr,
-                        shared_secret.remote_tunnel_id,
-                    );
-                }
-                self.outgoing_queue.clear();
-            }
-            HandshakeState::Respond {
-                hkdf,
-                remote_tunnel_id,
-                timestamp,
-                unauthenticated_ip,
-            } => {
-                if incoming_packet.tag != 3 {
-                    // not a finish packet, ignore
-                    return;
-                }
-                let mut reader = Reader::new(&incoming_packet.data);
-                let remote_transcript_signature = reader.read(hybrid::signature_bytes());
-                let remote_certificate = Certificate::from_bytes(reader.read_all(), &config.pki.ca);
-
-                self.transcript.update(remote_certificate.as_bytes());
-                if !self
-                    .transcript
+                if !transcript
                     .is_valid_signature(remote_transcript_signature, &remote_certificate.public_key)
                 {
                     panic!("invalid transcript signature from initiator");
                 }
 
-                if *unauthenticated_ip != remote_certificate.ip {
-                    panic!("certificate contains different IP than init message");
-                }
+                transcript.update(remote_transcript_signature);
 
-                handshake_timestamps.update(remote_certificate.ip, *timestamp);
+                let (hkdf, ciphertext) = remote_public_key.encapsulate();
+                let mut packet = Vec::new();
 
-                /*
-                 * TODO: only do this if the handshake timestamp is actually larger
-                 * than the current one! also, make sure that we update the tunnel
-                 * ID even as the initiator, since they can initiate new tunnels
-                 * while still keeping the old one as primary, too
-                 */
-                tunnel_ids.insert(remote_certificate.ip, *remote_tunnel_id);
+                transcript.update(&ciphertext);
+                transcript.update(config.pki.certificate.as_bytes());
+                let local_transcript_signature = transcript.sign(&config.pki.key);
 
-                self.send_ready(self.handshake_id, socket, addr);
-                println!(
-                    "Finished handshake for local tunnel {}, remote tunnel {} (responder)",
-                    self.local_tunnel_id, *remote_tunnel_id
-                );
-                self.outgoing = None;
-                self.shared_secret = Some(TunnelSharedSecret::new(
+                packet.extend_from_slice(&u32::to_le_bytes(self.local_tunnel_id));
+
+                packet.extend_from_slice(&ciphertext);
+                packet.extend_from_slice(&local_transcript_signature);
+                packet.extend_from_slice(config.pki.certificate.as_bytes());
+
+                let outgoing = OutgoingPacket::new(packet, 2, self.handshake_id, socket, addr);
+                self.outgoing = Some(outgoing);
+                self.handshake_state = HandshakeState::Ready(HandshakeReadyState::new(
                     &hkdf,
+                    self.role,
+                    remote_tunnel_id,
                     &remote_certificate,
-                    TunnelRole::Responder,
-                    *remote_tunnel_id,
-                    *timestamp,
                 ));
-                self.handshake_state = HandshakeState::Ready;
             }
-            HandshakeState::Finish => {
-                if incoming_packet.tag != 4 {
-                    // not a ready packet, ignore
+            HandshakeState::Initiate {
+                secret_key,
+                transcript,
+            } => {
+                if incoming_packet.tag != 2 {
+                    // not a respond packet, ignore
                     return;
                 }
-                self.outgoing = None;
-                self.handshake_state = HandshakeState::Ready {};
+                let mut reader = Reader::new(&incoming_packet.data);
+
+                let remote_tunnel_id = reader.read_u32();
+
+                let ciphertext = reader.read(hybrid::kem_ciphertext_bytes());
+                let remote_transcript_signature = reader.read(hybrid::signature_bytes());
+                let remote_certificate = Certificate::from_bytes(reader.read_all(), &config.pki.ca);
+
+                transcript.update(ciphertext);
+                transcript.update(remote_certificate.as_bytes());
+
+                if !transcript
+                    .is_valid_signature(remote_transcript_signature, &remote_certificate.public_key)
+                {
+                    panic!("invalid transcript signature from responder");
+                }
+
+                let hkdf = secret_key.decapsulate(&ciphertext);
+
+                self.send_ready(self.handshake_id, socket, addr);
+
+                let mut ready_state = HandshakeReadyState::new(
+                    &hkdf,
+                    self.role,
+                    remote_tunnel_id,
+                    &remote_certificate,
+                );
+                // we now have the shared_secret, so we can process the outgoing packet queue
+                for packet in &self.outgoing_queue {
+                    encapsulate_packet(packet, socket, &mut ready_state, self.underlay_addr);
+                }
+                self.outgoing_queue.clear();
+                self.handshake_state = HandshakeState::Ready(ready_state);
             }
-            HandshakeState::Ready => {
-                if self.role == TunnelRole::Responder {
+            HandshakeState::Ready(_) => {
+                // TODO: I think we might want to authenticate these ready messages?
+                if self.role == TunnelRole::Initiator {
                     // send ready to prevent any further messages
                     self.send_ready(self.handshake_id, socket, addr);
                 }
@@ -411,64 +311,6 @@ fn generate_handshake_id() -> u128 {
     let mut bytes = [0u8; 16];
     rand_core::OsRng.fill_bytes(&mut bytes);
     u128::from_le_bytes(bytes)
-}
-
-struct HandshakeTimestamps {
-    counters: BTreeMap<Ipv6Addr, u64>,
-}
-
-impl HandshakeTimestamps {
-    fn new() -> HandshakeTimestamps {
-        HandshakeTimestamps {
-            counters: BTreeMap::new(),
-        }
-    }
-
-    /// Get the handshake timestamp to use for responding
-    /// to a handshake initiation. These timestamps are
-    /// guaranteed to be larger than any timestamp used
-    /// for initiation and any timestamp of a completed
-    /// handshake, but NOT larger than any timestamp
-    /// used for responding.
-    fn get(&self, addr: Ipv6Addr) -> u64 {
-        match self.counters.get(&addr) {
-            Some(counter) => *counter,
-            None => 0,
-        }
-    }
-
-    /// Get the handshake timestamp to use for responding
-    /// to a handshake initiation. These timestamps are
-    /// guaranteed to be larger than any timestamp used
-    /// for initiation and any timestamp of a completed
-    /// handshake, but NOT larger than any timestamp
-    /// used for responding.
-    fn get_initiation(&mut self, addr: Ipv6Addr) -> u64 {
-        match self.counters.get_mut(&addr) {
-            Some(counter) => {
-                let result = *counter;
-                *counter += 1;
-                result
-            }
-            None => {
-                self.counters.insert(addr, 1);
-                0
-            }
-        }
-    }
-
-    /// Update the timestamp to something greater than the
-    /// timestamp of a completed handshake.
-    fn update(&mut self, addr: Ipv6Addr, other: u64) {
-        match self.counters.get_mut(&addr) {
-            Some(counter) => {
-                *counter = max(*counter, other) + 1;
-            }
-            None => {
-                self.counters.insert(addr, other + 1);
-            }
-        }
-    }
 }
 
 fn main() {
@@ -524,7 +366,6 @@ fn main() {
     let mut tunnel_ids: BTreeMap<Ipv6Addr, u32> = BTreeMap::new();
     let mut tunnel_handshakes: BTreeMap<u128, u32> = BTreeMap::new();
     let mut tunnel_id_counter = 0;
-    let mut handshake_timestamps = HandshakeTimestamps::new();
     loop {
         let mut events = Events::new();
         let mut next_wakeup = None;
@@ -561,9 +402,9 @@ fn main() {
                                         u32::from_le_bytes(buf[4..8].try_into().unwrap());
                                     // data packet, transmit via TUN directly
                                     let tunnel = tunnels.get_mut(&tunnel_id).unwrap();
-                                    let shared_secret = match &tunnel.shared_secret {
-                                        Some(shared_secret) => shared_secret,
-                                        None => {
+                                    let ready_state = match &tunnel.handshake_state {
+                                        HandshakeState::Ready(ready_state) => ready_state,
+                                        _ => {
                                             println!("handshake not yet complete, dropping packet");
                                             continue;
                                         }
@@ -571,7 +412,7 @@ fn main() {
                                     decapsulate_packet(
                                         &buf[0..len],
                                         &tun,
-                                        shared_secret,
+                                        ready_state,
                                         config.pki.certificate.ip,
                                         &mut tunnel.replay_window,
                                     );
@@ -602,8 +443,6 @@ fn main() {
                                                 outgoing: None,
                                                 incoming: PartialIncomingPacket::Empty,
                                                 local_tunnel_id,
-                                                transcript: Transcript::new(),
-                                                shared_secret: None,
                                                 outgoing_queue: Vec::new(),
                                                 replay_window: ReplayWindow::new(),
                                             },
@@ -619,7 +458,6 @@ fn main() {
                                     src_addr,
                                     &config,
                                     &mut tunnel_ids,
-                                    &mut handshake_timestamps,
                                 );
                             }
                             Err(e) => {
@@ -645,9 +483,9 @@ fn main() {
                                 if let Some(tunnel_id) = tunnel_ids.get(&packet.dst_addr) {
                                     // tunnel already open
                                     let tunnel = tunnels.get_mut(tunnel_id).unwrap();
-                                    let shared_secret = match &mut tunnel.shared_secret {
-                                        Some(shared_secret) => shared_secret,
-                                        None => {
+                                    let ready_state = match &mut tunnel.handshake_state {
+                                        HandshakeState::Ready(ready_state) => ready_state,
+                                        _ => {
                                             // handshake still pending, queue packet
                                             // TODO: limit length maybe?
                                             tunnel.outgoing_queue.push(content);
@@ -657,9 +495,8 @@ fn main() {
                                     encapsulate_packet(
                                         &content,
                                         &udp,
-                                        shared_secret,
+                                        ready_state,
                                         tunnel.underlay_addr,
-                                        shared_secret.remote_tunnel_id,
                                     );
                                 } else {
                                     let underlay_addr = match config
@@ -679,9 +516,6 @@ fn main() {
                                     let tunnel_id = tunnel_id_counter;
                                     tunnel_id_counter += 1;
 
-                                    let handshake_timestamp =
-                                        handshake_timestamps.get_initiation(packet.dst_addr);
-
                                     let handshake_id = generate_handshake_id();
                                     let (public_key, secret_key) = hybrid::generate_kem_keypair();
                                     let mut transcript = Transcript::new();
@@ -689,17 +523,20 @@ fn main() {
                                     let public_key_bytes = public_key.as_bytes();
 
                                     transcript.update(&u128::to_le_bytes(handshake_id));
-                                    transcript.update(&u64::to_le_bytes(handshake_timestamp));
-                                    transcript.update(&config.pki.certificate.ip.octets());
                                     transcript.update(&public_key_bytes);
+                                    transcript.update(config.pki.certificate.as_bytes());
+
+                                    let transcript_signature = transcript.sign(&config.pki.key);
+
+                                    transcript.update(&transcript_signature);
 
                                     let mut packet_data = Vec::new();
                                     packet_data.extend_from_slice(&u32::to_le_bytes(tunnel_id));
-                                    packet_data
-                                        .extend_from_slice(&u64::to_le_bytes(handshake_timestamp));
-                                    packet_data
-                                        .extend_from_slice(&config.pki.certificate.ip.octets());
                                     packet_data.extend_from_slice(&public_key_bytes);
+                                    packet_data.extend_from_slice(&transcript_signature);
+                                    packet_data
+                                        .extend_from_slice(config.pki.certificate.as_bytes());
+
                                     let outgoing_packet = OutgoingPacket::new(
                                         packet_data,
                                         1,
@@ -713,15 +550,13 @@ fn main() {
                                             role: TunnelRole::Initiator,
                                             handshake_state: HandshakeState::Initiate {
                                                 secret_key,
-                                                local_timestamp: handshake_timestamp,
+                                                transcript,
                                             },
                                             underlay_addr,
                                             handshake_id,
                                             outgoing: Some(outgoing_packet),
                                             incoming: PartialIncomingPacket::Empty,
                                             local_tunnel_id: tunnel_id,
-                                            transcript,
-                                            shared_secret: None,
                                             outgoing_queue: vec![content],
                                             replay_window: ReplayWindow::new(),
                                         },
