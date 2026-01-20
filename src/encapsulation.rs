@@ -37,19 +37,23 @@ pub fn encapsulate_packet(
 pub fn decapsulate_packet(
     packet: &[u8],
     tun: &SyncDevice,
-    ready_state: &HandshakeReadyState,
+    ready_state: &mut HandshakeReadyState,
     local_overlay_ip: Ipv6Addr,
-    replay_window: &mut ReplayWindow,
-) {
+) -> bool {
     let counter = u64::from_le_bytes(packet[8..16].try_into().unwrap());
-    if !replay_window.is_fresh(counter) {
-        return;
+    if !ready_state.replay_window.is_fresh(counter) {
+        return true;
     }
     let cipher = chacha20poly1305::ChaCha20Poly1305::new(&ready_state.remote_key);
     let mut nonce_bytes = [0u8; 12];
     nonce_bytes[4..12].copy_from_slice(&u64::to_le_bytes(counter));
     let nonce = chacha20poly1305::Nonce::from_slice(&nonce_bytes);
     let content = cipher.decrypt(nonce, &packet[16..]).unwrap();
+    if content.len() == 0 {
+        // keepalive packet
+        println!("debug: received keepalive from {}", ready_state.remote_ip);
+        return true;
+    }
     let packet = Ipv6Packet {
         src_addr: ready_state.remote_ip,
         dst_addr: local_overlay_ip,
@@ -57,5 +61,6 @@ pub fn decapsulate_packet(
         content: &content[8..],
     };
     tun.send(&packet.as_bytes()).unwrap();
-    replay_window.mark(counter);
+    ready_state.replay_window.mark(counter);
+    return false;
 }
