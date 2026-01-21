@@ -176,6 +176,7 @@ struct Tunnel {
     incoming: PartialIncomingPacket,
     outgoing: Option<OutgoingPacket>,
     outgoing_queue: Vec<Vec<u8>>,
+    timestamp: Option<u64>,
 }
 
 impl Tunnel {
@@ -263,7 +264,7 @@ impl Tunnel {
         socket: &UdpSocket,
         addr: SocketAddr,
         config: &Config,
-        tunnel_ids: &mut BTreeMap<Ipv6Addr, u32>,
+        tunnel_ids: &mut TunnelIdTracker,
     ) {
         let incoming_packet = match self.incoming.add_fragment(fragment) {
             None => {
@@ -279,15 +280,25 @@ impl Tunnel {
                 }
                 let mut reader = Reader::new(&incoming_packet.data);
                 let remote_tunnel_id = reader.read_u32();
-
+                let remote_timestamp = reader.read_u64();
                 let remote_public_key =
                     hybrid::KemPublicKey::from_bytes(reader.read(hybrid::kem_public_key_bytes()));
                 let remote_transcript_signature = reader.read(hybrid::signature_bytes());
                 let remote_certificate = Certificate::from_bytes(reader.read_all(), &config.pki.ca);
 
+                let now = SystemTime::now();
+                if (SystemTime::UNIX_EPOCH + Duration::from_secs(remote_timestamp))
+                    .duration_since(now)
+                    .unwrap_or_else(|e| e.duration())
+                    > Duration::from_secs(60)
+                {
+                    panic!("handshake timestamp is off by more than 60 seconds");
+                }
+
                 let mut transcript = Transcript::new();
 
                 transcript.update(&u128::to_le_bytes(incoming_packet.handshake_id));
+                transcript.update(&u64::to_le_bytes(remote_timestamp));
                 transcript.update(&remote_public_key.as_bytes());
                 transcript.update(remote_certificate.as_bytes());
 
@@ -320,8 +331,9 @@ impl Tunnel {
                     remote_tunnel_id,
                     &remote_certificate,
                 ));
+                self.timestamp = Some(remote_timestamp);
 
-                tunnel_ids.insert(remote_certificate.ip, self.local_tunnel_id);
+                tunnel_ids.add(remote_certificate.ip, self.local_tunnel_id);
             }
             HandshakeState::Initiate {
                 secret_key,
@@ -396,6 +408,44 @@ fn generate_handshake_id() -> u128 {
     u128::from_le_bytes(bytes)
 }
 
+struct TunnelIdTracker {
+    tunnel_ids: BTreeMap<Ipv6Addr, Vec<u32>>,
+}
+
+impl TunnelIdTracker {
+    pub fn new() -> TunnelIdTracker {
+        TunnelIdTracker {
+            tunnel_ids: BTreeMap::new(),
+        }
+    }
+
+    pub fn add(&mut self, addr: Ipv6Addr, tunnel_id: u32) {
+        self.tunnel_ids.entry(addr).or_default().push(tunnel_id);
+    }
+
+    pub fn get(&self, addr: &Ipv6Addr, tunnels: &BTreeMap<u32, Tunnel>) -> Option<u32> {
+        let tunnel_ids = self.tunnel_ids.get(addr)?;
+        tunnel_ids
+            .iter()
+            .map(|tunnel_id| (tunnel_id, tunnels.get(tunnel_id).unwrap()))
+            .filter(|(_, tunnel)| tunnel.timestamp.is_some())
+            .max_by(|(_, left), (_, right)| {
+                left.timestamp
+                    .unwrap()
+                    .cmp(&right.timestamp.unwrap())
+                    .then(left.handshake_id.cmp(&right.handshake_id))
+            })
+            .and_then(|(tunnel_id, _)| Some(*tunnel_id))
+    }
+
+    pub fn cleanup(&mut self, tunnels: &BTreeMap<u32, Tunnel>) {
+        self.tunnel_ids.retain(|_addr, ids| {
+            ids.retain(|id| tunnels.contains_key(id));
+            ids.len() > 0
+        });
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     let config_path = match cli.command {
@@ -445,8 +495,11 @@ fn main() {
         poller.add(&udp, Event::readable(UDP_KEY)).unwrap();
         poller.add(&tun, Event::readable(TUN_KEY)).unwrap();
     }
+    // all tunnels that are currently alive
     let mut tunnels: BTreeMap<u32, Tunnel> = BTreeMap::new();
-    let mut tunnel_ids: BTreeMap<Ipv6Addr, u32> = BTreeMap::new();
+    // mapping from overlay IPs to tunnel IDs
+    let mut tunnel_ids = TunnelIdTracker::new();
+    // mapping from handshake IDs to tunnel IDs
     let mut tunnel_handshakes: BTreeMap<u128, u32> = BTreeMap::new();
     let mut tunnel_id_counter = 0;
     loop {
@@ -528,6 +581,7 @@ fn main() {
                                                 incoming: PartialIncomingPacket::Empty,
                                                 local_tunnel_id,
                                                 outgoing_queue: Vec::new(),
+                                                timestamp: None,
                                             },
                                         );
                                         tunnel_handshakes.insert(handshake_id, local_tunnel_id);
@@ -563,9 +617,10 @@ fn main() {
                                 let mut content = Vec::new();
                                 content.extend_from_slice(packet.basic_header);
                                 content.extend_from_slice(packet.content);
-                                if let Some(tunnel_id) = tunnel_ids.get(&packet.dst_addr) {
+                                if let Some(tunnel_id) = tunnel_ids.get(&packet.dst_addr, &tunnels)
+                                {
                                     // tunnel already open
-                                    let tunnel = tunnels.get_mut(tunnel_id).unwrap();
+                                    let tunnel = tunnels.get_mut(&tunnel_id).unwrap();
                                     tunnel.send_packet(&content, &udp);
                                 } else {
                                     let underlay_addr = match config
@@ -586,12 +641,17 @@ fn main() {
                                     tunnel_id_counter += 1;
 
                                     let handshake_id = generate_handshake_id();
+                                    let timestamp = SystemTime::now()
+                                        .duration_since(SystemTime::UNIX_EPOCH)
+                                        .unwrap()
+                                        .as_secs();
                                     let (public_key, secret_key) = hybrid::generate_kem_keypair();
                                     let mut transcript = Transcript::new();
 
                                     let public_key_bytes = public_key.as_bytes();
 
                                     transcript.update(&u128::to_le_bytes(handshake_id));
+                                    transcript.update(&u64::to_le_bytes(timestamp));
                                     transcript.update(&public_key_bytes);
                                     transcript.update(config.pki.certificate.as_bytes());
 
@@ -601,6 +661,7 @@ fn main() {
 
                                     let mut packet_data = Vec::new();
                                     packet_data.extend_from_slice(&u32::to_le_bytes(tunnel_id));
+                                    packet_data.extend_from_slice(&u64::to_le_bytes(timestamp));
                                     packet_data.extend_from_slice(&public_key_bytes);
                                     packet_data.extend_from_slice(&transcript_signature);
                                     packet_data
@@ -627,9 +688,10 @@ fn main() {
                                             incoming: PartialIncomingPacket::Empty,
                                             local_tunnel_id: tunnel_id,
                                             outgoing_queue: vec![content],
+                                            timestamp: Some(timestamp),
                                         },
                                     );
-                                    tunnel_ids.insert(packet.dst_addr, tunnel_id);
+                                    tunnel_ids.add(packet.dst_addr, tunnel_id);
                                     tunnel_handshakes.insert(handshake_id, tunnel_id);
                                 }
                             }
@@ -647,7 +709,7 @@ fn main() {
             }
         }
         tunnels.retain(|_id, tunnel| tunnel.handle_timeout(&udp));
-        tunnel_ids.retain(|_addr, id| tunnels.contains_key(id));
+        tunnel_ids.cleanup(&tunnels);
         tunnel_handshakes.retain(|_handshake_id, tunnel_id| tunnels.contains_key(tunnel_id));
     }
 }

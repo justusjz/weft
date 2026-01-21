@@ -3,7 +3,7 @@ use std::net::{Ipv6Addr, SocketAddr, UdpSocket};
 use chacha20poly1305::{KeyInit, aead::Aead};
 use tun_rs::SyncDevice;
 
-use crate::{HandshakeReadyState, Ipv6Packet, replay::ReplayWindow};
+use crate::{HandshakeReadyState, Ipv6Packet};
 
 pub fn encapsulate_packet(
     packet: &[u8],
