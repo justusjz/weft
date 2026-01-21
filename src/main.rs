@@ -4,11 +4,13 @@ use hkdf::Hkdf;
 use polling::{Event, Events, Poller};
 use rand_core::RngCore;
 use sha2::Sha256;
+use signal_hook::consts::SIGHUP;
 use std::{
     collections::BTreeMap,
     fs,
-    io::ErrorKind,
+    io::{ErrorKind, Read},
     net::{Ipv6Addr, UdpSocket},
+    os::unix::net::UnixStream,
     path::PathBuf,
     str::FromStr,
     time::{Duration, SystemTime},
@@ -95,6 +97,7 @@ impl<'a> Ipv6Packet<'a> {
 
 const UDP_KEY: usize = 1;
 const TUN_KEY: usize = 2;
+const SIGNAL_KEY: usize = 3;
 
 #[derive(Clone, Copy, PartialEq)]
 enum TunnelRole {
@@ -177,6 +180,7 @@ struct Tunnel {
     outgoing: Option<OutgoingPacket>,
     outgoing_queue: Vec<Vec<u8>>,
     timestamp: Option<u64>,
+    deprecated: bool,
 }
 
 impl Tunnel {
@@ -189,7 +193,7 @@ impl Tunnel {
         };
         // we got a packet, our tunnel is alive
         ready_state.recv_keepalive_timeout = None;
-        if !is_keepalive && ready_state.send_keepalive_timeout.is_none() {
+        if !is_keepalive && !self.deprecated && ready_state.send_keepalive_timeout.is_none() {
             // we have to send a packet within 5 seconds
             ready_state.send_keepalive_timeout = Some(SystemTime::now() + Duration::from_secs(5));
         }
@@ -428,8 +432,8 @@ impl TunnelIdTracker {
         tunnel_ids
             .iter()
             .map(|tunnel_id| (tunnel_id, tunnels.get(tunnel_id).unwrap()))
-            .filter(|(_, tunnel)| tunnel.timestamp.is_some())
             .max_by(|(_, left), (_, right)| {
+                // tunnels are only added to this struct once the timestamp is known
                 left.timestamp
                     .unwrap()
                     .cmp(&right.timestamp.unwrap())
@@ -444,9 +448,20 @@ impl TunnelIdTracker {
             ids.len() > 0
         });
     }
+
+    /// Clear the entire tunnel ID tracker. This is useful when changing
+    /// the certificate, since all tunnels are deprecated then and should
+    /// not be used anymore for sending packets.
+    pub fn clear(&mut self) {
+        self.tunnel_ids.clear();
+    }
 }
 
 fn main() {
+    let (mut signal_read_end, signal_write_end) = UnixStream::pair().unwrap();
+    signal_read_end.set_nonblocking(true).unwrap();
+    signal_hook::low_level::pipe::register(SIGHUP, signal_write_end).unwrap();
+
     let cli = Cli::parse();
     let config_path = match cli.command {
         Command::Ca => {
@@ -481,7 +496,7 @@ fn main() {
         }
         Command::Run { config } => config,
     };
-    let config = Config::load(&config_path.to_str().unwrap());
+    let mut config = Config::load(&config_path.to_str().unwrap());
     let poller = Poller::new().unwrap();
     let udp = UdpSocket::bind(config.listen).unwrap();
     udp.set_nonblocking(true).unwrap();
@@ -494,6 +509,9 @@ fn main() {
     unsafe {
         poller.add(&udp, Event::readable(UDP_KEY)).unwrap();
         poller.add(&tun, Event::readable(TUN_KEY)).unwrap();
+        poller
+            .add(&signal_read_end, Event::readable(SIGNAL_KEY))
+            .unwrap();
     }
     // all tunnels that are currently alive
     let mut tunnels: BTreeMap<u32, Tunnel> = BTreeMap::new();
@@ -582,6 +600,7 @@ fn main() {
                                                 local_tunnel_id,
                                                 outgoing_queue: Vec::new(),
                                                 timestamp: None,
+                                                deprecated: false,
                                             },
                                         );
                                         tunnel_handshakes.insert(handshake_id, local_tunnel_id);
@@ -689,6 +708,7 @@ fn main() {
                                             local_tunnel_id: tunnel_id,
                                             outgoing_queue: vec![content],
                                             timestamp: Some(timestamp),
+                                            deprecated: false,
                                         },
                                     );
                                     tunnel_ids.add(packet.dst_addr, tunnel_id);
@@ -704,6 +724,34 @@ fn main() {
                         }
                     }
                     poller.modify(&tun, Event::readable(TUN_KEY)).unwrap();
+                }
+                SIGNAL_KEY => {
+                    let mut buf = [0u8; 10];
+                    loop {
+                        match signal_read_end.read(&mut buf) {
+                            Ok(_) => {
+                                println!("received SIGHUP, reloading config...");
+                                if config.reload() {
+                                    println!("certificate changed, deprecated all tunnels");
+                                    // mark all tunnels as deprecated so no keepalives are sent anymore
+                                    for tunnel in tunnels.values_mut() {
+                                        tunnel.deprecated = true;
+                                    }
+                                    // remove all IP to tunnel mappings
+                                    tunnel_ids.clear();
+                                }
+                            }
+                            Err(e) => {
+                                if e.kind() == ErrorKind::WouldBlock {
+                                    break;
+                                }
+                                panic!("error while reading signal pipe: {}", e);
+                            }
+                        }
+                    }
+                    poller
+                        .modify(&signal_read_end, Event::readable(SIGNAL_KEY))
+                        .unwrap();
                 }
                 _ => panic!("invalid poller key {}", ev.key),
             }

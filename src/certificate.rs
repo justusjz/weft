@@ -9,6 +9,7 @@ use crate::{
     reader::Reader,
 };
 
+#[derive(PartialEq)]
 pub struct Certificate {
     raw: Vec<u8>,
     pub ip: Ipv6Addr,

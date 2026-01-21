@@ -55,6 +55,7 @@ impl SignatureSecretKey {
     }
 }
 
+#[derive(PartialEq)]
 pub struct SignaturePublicKey {
     eddsa: ed25519_dalek::VerifyingKey,
     mldsa: mldsa65::PublicKey,
