@@ -99,6 +99,13 @@ const UDP_KEY: usize = 1;
 const TUN_KEY: usize = 2;
 const SIGNAL_KEY: usize = 3;
 
+// the amount of time until a handshake is given up
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_mins(1);
+// HANDSHAKE_TIMEOUT + TUNNEL_TIMEOUT is the absolute maximum lifetime of a tunnel
+const TUNNEL_TIMEOUT: Duration = Duration::from_mins(14);
+// the amount of time before the tunnel death that a rekey is attempted by the initiator
+const REKEY_AT: Duration = Duration::from_mins(1);
+
 #[derive(Clone, Copy, PartialEq)]
 enum TunnelRole {
     Initiator,
@@ -181,9 +188,78 @@ struct Tunnel {
     outgoing_queue: Vec<Vec<u8>>,
     timestamp: Option<u64>,
     deprecated: bool,
+    death_time: SystemTime,
+    has_rekeyed: bool,
 }
 
 impl Tunnel {
+    pub fn initiate(
+        config: &Config,
+        tunnel_id_counter: &mut u32,
+        overlay_ip: Ipv6Addr,
+        underlay_addr: SocketAddr,
+        queue: Vec<Vec<u8>>,
+        udp: &UdpSocket,
+        tunnels: &mut BTreeMap<u32, Tunnel>,
+        tunnel_ids: &mut TunnelIdTracker,
+        tunnel_handshakes: &mut BTreeMap<u128, u32>,
+    ) {
+        println!("creating new tunnel to {}", overlay_ip);
+        let tunnel_id = *tunnel_id_counter;
+        *tunnel_id_counter += 1;
+
+        let handshake_id = generate_handshake_id();
+        let timestamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let (public_key, secret_key) = hybrid::generate_kem_keypair();
+        let mut transcript = Transcript::new();
+
+        let public_key_bytes = public_key.as_bytes();
+
+        transcript.update(&u128::to_le_bytes(handshake_id));
+        transcript.update(&u64::to_le_bytes(timestamp));
+        transcript.update(&public_key_bytes);
+        transcript.update(config.pki.certificate.as_bytes());
+
+        let transcript_signature = transcript.sign(&config.pki.key);
+
+        transcript.update(&transcript_signature);
+
+        let mut packet_data = Vec::new();
+        packet_data.extend_from_slice(&u32::to_le_bytes(tunnel_id));
+        packet_data.extend_from_slice(&u64::to_le_bytes(timestamp));
+        packet_data.extend_from_slice(&public_key_bytes);
+        packet_data.extend_from_slice(&transcript_signature);
+        packet_data.extend_from_slice(config.pki.certificate.as_bytes());
+
+        let outgoing_packet =
+            OutgoingPacket::new(packet_data, 1, handshake_id, &udp, underlay_addr);
+        tunnels.insert(
+            tunnel_id,
+            Tunnel {
+                role: TunnelRole::Initiator,
+                handshake_state: HandshakeState::Initiate {
+                    secret_key,
+                    transcript,
+                },
+                underlay_addr,
+                handshake_id,
+                outgoing: Some(outgoing_packet),
+                incoming: PartialIncomingPacket::Empty,
+                local_tunnel_id: tunnel_id,
+                outgoing_queue: queue,
+                timestamp: Some(timestamp),
+                deprecated: false,
+                death_time: SystemTime::now() + HANDSHAKE_TIMEOUT,
+                has_rekeyed: false,
+            },
+        );
+        tunnel_ids.add(overlay_ip, tunnel_id);
+        tunnel_handshakes.insert(handshake_id, tunnel_id);
+    }
+
     fn notify_received_packet(&mut self, is_keepalive: bool) {
         let ready_state = match &mut self.handshake_state {
             HandshakeState::Ready(ready_state) => ready_state,
@@ -199,30 +275,53 @@ impl Tunnel {
         }
     }
 
-    fn send_packet(&mut self, content: &[u8], udp: &UdpSocket) {
+    /// Send a packet over this tunnel.
+    /// Returns true if a rekey should be performed. A rekey will never be
+    /// requested when sending keepalive packets.
+    fn send_packet(&mut self, content: &[u8], udp: &UdpSocket) -> bool {
         let ready_state = match &mut self.handshake_state {
             HandshakeState::Ready(ready_state) => ready_state,
             _ => {
                 // handshake still pending, queue packet
                 // TODO: limit length maybe?
                 self.outgoing_queue.push(content.to_vec());
-                return;
+                return false;
             }
         };
+        encapsulate_packet(&content, &udp, ready_state, self.underlay_addr);
         // we sent a packet, we don't need to send another one for now
         ready_state.send_keepalive_timeout = None;
-        if ready_state.recv_keepalive_timeout.is_none() && content.len() > 0 {
-            // we sent a non-keepalive packet, expect a packet within 10 seconds
-            ready_state.recv_keepalive_timeout = Some(SystemTime::now() + Duration::from_secs(10));
+        if content.len() > 0 {
+            if ready_state.recv_keepalive_timeout.is_none() {
+                // we sent a non-keepalive packet, expect a packet within 10 seconds
+                ready_state.recv_keepalive_timeout =
+                    Some(SystemTime::now() + Duration::from_secs(10));
+            }
+            let time_left = self
+                .death_time
+                .duration_since(SystemTime::now())
+                .unwrap_or(Duration::ZERO);
+            if !self.has_rekeyed && time_left < REKEY_AT && self.role == TunnelRole::Initiator {
+                // request rekey
+                self.has_rekeyed = true;
+                return true;
+            }
         }
-        encapsulate_packet(&content, &udp, ready_state, self.underlay_addr);
+        false
     }
 
-    fn get_timeout(&self) -> Option<SystemTime> {
-        self.outgoing
-            .as_ref()
-            .and_then(|o| Some(o.get_next_timeout()))
-            .min(self.handshake_state.get_timeout())
+    fn get_timeout(&self) -> SystemTime {
+        *[
+            self.outgoing
+                .as_ref()
+                .and_then(|o| Some(o.get_next_timeout())),
+            self.handshake_state.get_timeout(),
+            Some(self.death_time),
+        ]
+        .iter()
+        .flatten()
+        .min()
+        .unwrap()
     }
 
     /// Process pending timeouts.
@@ -230,6 +329,13 @@ impl Tunnel {
     /// immediately.
     fn handle_timeout(&mut self, udp: &UdpSocket) -> bool {
         let now = SystemTime::now();
+        if self.death_time.le(&now) {
+            match &self.handshake_state {
+                HandshakeState::Ready(_) => println!("tunnel died after maximum time"),
+                _ => println!("handshake timed out"),
+            }
+            return false;
+        }
         match &mut self.outgoing {
             Some(outgoing) => {
                 if outgoing.get_next_timeout().le(&now) {
@@ -336,6 +442,7 @@ impl Tunnel {
                     &remote_certificate,
                 ));
                 self.timestamp = Some(remote_timestamp);
+                self.death_time += TUNNEL_TIMEOUT;
 
                 tunnel_ids.add(remote_certificate.ip, self.local_tunnel_id);
             }
@@ -380,6 +487,7 @@ impl Tunnel {
                 }
                 self.outgoing_queue.clear();
                 self.handshake_state = HandshakeState::Ready(ready_state);
+                self.death_time += TUNNEL_TIMEOUT;
 
                 self.outgoing = None;
             }
@@ -522,19 +630,7 @@ fn main() {
     let mut tunnel_id_counter = 0;
     loop {
         let mut events = Events::new();
-        let mut next_wakeup = None;
-        for tunnel in tunnels.values() {
-            if let Some(timeout) = tunnel.get_timeout() {
-                match next_wakeup {
-                    None => {
-                        next_wakeup = Some(timeout);
-                    }
-                    Some(next_wakeup_time) => {
-                        next_wakeup = Some(next_wakeup_time.min(timeout));
-                    }
-                }
-            }
-        }
+        let next_wakeup = tunnels.values().map(|t| t.get_timeout()).min();
         poller
             .wait(
                 &mut events,
@@ -601,6 +697,8 @@ fn main() {
                                                 outgoing_queue: Vec::new(),
                                                 timestamp: None,
                                                 deprecated: false,
+                                                death_time: SystemTime::now() + HANDSHAKE_TIMEOUT,
+                                                has_rekeyed: false,
                                             },
                                         );
                                         tunnel_handshakes.insert(handshake_id, local_tunnel_id);
@@ -640,7 +738,26 @@ fn main() {
                                 {
                                     // tunnel already open
                                     let tunnel = tunnels.get_mut(&tunnel_id).unwrap();
-                                    tunnel.send_packet(&content, &udp);
+                                    let perform_rekey = tunnel.send_packet(&content, &udp);
+                                    if perform_rekey {
+                                        let ready_state = match &tunnel.handshake_state {
+                                            HandshakeState::Ready(ready_state) => ready_state,
+                                            _ => panic!(
+                                                "attempted rekey on tunnel that is not alive"
+                                            ),
+                                        };
+                                        Tunnel::initiate(
+                                            &config,
+                                            &mut tunnel_id_counter,
+                                            ready_state.remote_ip,
+                                            tunnel.underlay_addr,
+                                            vec![],
+                                            &udp,
+                                            &mut tunnels,
+                                            &mut tunnel_ids,
+                                            &mut tunnel_handshakes,
+                                        );
+                                    }
                                 } else {
                                     let underlay_addr = match config
                                         .get_underlay_addr(&packet.dst_addr)
@@ -655,64 +772,17 @@ fn main() {
                                         }
                                     };
                                     // create a new tunnel
-                                    println!("creating new tunnel to {}", packet.dst_addr);
-                                    let tunnel_id = tunnel_id_counter;
-                                    tunnel_id_counter += 1;
-
-                                    let handshake_id = generate_handshake_id();
-                                    let timestamp = SystemTime::now()
-                                        .duration_since(SystemTime::UNIX_EPOCH)
-                                        .unwrap()
-                                        .as_secs();
-                                    let (public_key, secret_key) = hybrid::generate_kem_keypair();
-                                    let mut transcript = Transcript::new();
-
-                                    let public_key_bytes = public_key.as_bytes();
-
-                                    transcript.update(&u128::to_le_bytes(handshake_id));
-                                    transcript.update(&u64::to_le_bytes(timestamp));
-                                    transcript.update(&public_key_bytes);
-                                    transcript.update(config.pki.certificate.as_bytes());
-
-                                    let transcript_signature = transcript.sign(&config.pki.key);
-
-                                    transcript.update(&transcript_signature);
-
-                                    let mut packet_data = Vec::new();
-                                    packet_data.extend_from_slice(&u32::to_le_bytes(tunnel_id));
-                                    packet_data.extend_from_slice(&u64::to_le_bytes(timestamp));
-                                    packet_data.extend_from_slice(&public_key_bytes);
-                                    packet_data.extend_from_slice(&transcript_signature);
-                                    packet_data
-                                        .extend_from_slice(config.pki.certificate.as_bytes());
-
-                                    let outgoing_packet = OutgoingPacket::new(
-                                        packet_data,
-                                        1,
-                                        handshake_id,
-                                        &udp,
+                                    Tunnel::initiate(
+                                        &config,
+                                        &mut tunnel_id_counter,
+                                        packet.dst_addr,
                                         underlay_addr,
+                                        vec![content],
+                                        &udp,
+                                        &mut tunnels,
+                                        &mut tunnel_ids,
+                                        &mut tunnel_handshakes,
                                     );
-                                    tunnels.insert(
-                                        tunnel_id,
-                                        Tunnel {
-                                            role: TunnelRole::Initiator,
-                                            handshake_state: HandshakeState::Initiate {
-                                                secret_key,
-                                                transcript,
-                                            },
-                                            underlay_addr,
-                                            handshake_id,
-                                            outgoing: Some(outgoing_packet),
-                                            incoming: PartialIncomingPacket::Empty,
-                                            local_tunnel_id: tunnel_id,
-                                            outgoing_queue: vec![content],
-                                            timestamp: Some(timestamp),
-                                            deprecated: false,
-                                        },
-                                    );
-                                    tunnel_ids.add(packet.dst_addr, tunnel_id);
-                                    tunnel_handshakes.insert(handshake_id, tunnel_id);
                                 }
                             }
                             Err(e) => {
