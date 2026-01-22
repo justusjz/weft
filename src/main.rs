@@ -118,6 +118,7 @@ struct HandshakeReadyState {
     counter: u64,
     remote_tunnel_id: u32,
     remote_ip: Ipv6Addr,
+    remote_certificate_not_after: SystemTime,
     replay_window: ReplayWindow,
     send_keepalive_timeout: Option<SystemTime>,
     recv_keepalive_timeout: Option<SystemTime>,
@@ -170,6 +171,7 @@ impl HandshakeReadyState {
             counter: 0,
             remote_tunnel_id,
             remote_ip: remote_cert.ip,
+            remote_certificate_not_after: remote_cert.not_after,
             recv_keepalive_timeout: None,
             send_keepalive_timeout: None,
             replay_window: ReplayWindow::new(),
@@ -190,6 +192,7 @@ struct Tunnel {
     deprecated: bool,
     death_time: SystemTime,
     has_rekeyed: bool,
+    is_dead: bool,
 }
 
 impl Tunnel {
@@ -254,6 +257,7 @@ impl Tunnel {
                 deprecated: false,
                 death_time: SystemTime::now() + HANDSHAKE_TIMEOUT,
                 has_rekeyed: false,
+                is_dead: false,
             },
         );
         tunnel_ids.add(overlay_ip, tunnel_id);
@@ -288,6 +292,10 @@ impl Tunnel {
                 return false;
             }
         };
+        if ready_state.remote_certificate_not_after < SystemTime::now() {
+            self.is_dead = true;
+            return false;
+        }
         encapsulate_packet(&content, &udp, ready_state, self.underlay_addr);
         // we sent a packet, we don't need to send another one for now
         ready_state.send_keepalive_timeout = None;
@@ -325,25 +333,17 @@ impl Tunnel {
     }
 
     /// Process pending timeouts.
-    /// If it returns false, the tunnel is dead and should be removed
-    /// immediately.
-    fn handle_timeout(&mut self, udp: &UdpSocket) -> bool {
+    /// Afterwards, check tunnel.is_dead to determine whether to remove the tunnel.
+    fn handle_timeout(&mut self, udp: &UdpSocket) {
         let now = SystemTime::now();
         if self.death_time.le(&now) {
             match &self.handshake_state {
                 HandshakeState::Ready(_) => println!("tunnel died after maximum time"),
                 _ => println!("handshake timed out"),
             }
-            return false;
+            self.is_dead = true;
+            return;
         }
-        match &mut self.outgoing {
-            Some(outgoing) => {
-                if outgoing.get_next_timeout().le(&now) {
-                    outgoing.retransmit(udp, self.underlay_addr);
-                }
-            }
-            None => {}
-        };
         match &mut self.handshake_state {
             HandshakeState::Ready(ready_state) => {
                 if ready_state
@@ -352,7 +352,8 @@ impl Tunnel {
                 {
                     // we didn't receive a packet within 10 seconds, terminate the tunnel
                     println!("tunnel with {} is dead", ready_state.remote_ip);
-                    return false;
+                    self.is_dead = true;
+                    return;
                 }
                 if ready_state
                     .send_keepalive_timeout
@@ -365,7 +366,14 @@ impl Tunnel {
             }
             _ => {}
         }
-        return true;
+        match &mut self.outgoing {
+            Some(outgoing) => {
+                if outgoing.get_next_timeout().le(&now) {
+                    outgoing.retransmit(udp, self.underlay_addr);
+                }
+            }
+            None => {}
+        };
     }
 
     fn add_fragment(
@@ -699,6 +707,7 @@ fn main() {
                                                 deprecated: false,
                                                 death_time: SystemTime::now() + HANDSHAKE_TIMEOUT,
                                                 has_rekeyed: false,
+                                                is_dead: false,
                                             },
                                         );
                                         tunnel_handshakes.insert(handshake_id, local_tunnel_id);
@@ -826,7 +835,10 @@ fn main() {
                 _ => panic!("invalid poller key {}", ev.key),
             }
         }
-        tunnels.retain(|_id, tunnel| tunnel.handle_timeout(&udp));
+        tunnels.retain(|_id, tunnel| {
+            tunnel.handle_timeout(&udp);
+            !tunnel.is_dead
+        });
         tunnel_ids.cleanup(&tunnels);
         tunnel_handshakes.retain(|_handshake_id, tunnel_id| tunnels.contains_key(tunnel_id));
     }
