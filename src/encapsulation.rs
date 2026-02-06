@@ -1,9 +1,8 @@
-use std::net::{Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{SocketAddr, UdpSocket};
 
 use chacha20poly1305::{KeyInit, aead::Aead};
-use tun_rs::SyncDevice;
 
-use crate::{HandshakeReadyState, Ipv6Packet};
+use crate::tunnel::HandshakeReadyState;
 
 pub fn encapsulate_packet(
     packet: &[u8],
@@ -34,33 +33,21 @@ pub fn encapsulate_packet(
     udp.send_to(&packet, underlay_addr).unwrap();
 }
 
-pub fn decapsulate_packet(
-    packet: &[u8],
-    tun: &SyncDevice,
-    ready_state: &mut HandshakeReadyState,
-    local_overlay_ip: Ipv6Addr,
-) -> bool {
+pub fn decapsulate_packet(packet: &[u8], ready_state: &mut HandshakeReadyState) -> Option<Vec<u8>> {
     let counter = u64::from_le_bytes(packet[8..16].try_into().unwrap());
     if !ready_state.replay_window.is_fresh(counter) {
-        return true;
+        return None;
     }
     let cipher = chacha20poly1305::ChaCha20Poly1305::new(&ready_state.remote_key);
     let mut nonce_bytes = [0u8; 12];
     nonce_bytes[4..12].copy_from_slice(&u64::to_le_bytes(counter));
     let nonce = chacha20poly1305::Nonce::from_slice(&nonce_bytes);
-    let content = cipher.decrypt(nonce, &packet[16..]).unwrap();
-    if content.len() == 0 {
-        // keepalive packet
-        println!("debug: received keepalive from {}", ready_state.remote_ip);
-        return true;
-    }
-    let packet = Ipv6Packet {
-        src_addr: ready_state.remote_ip,
-        dst_addr: local_overlay_ip,
-        basic_header: &content[0..8],
-        content: &content[8..],
+    let content = match cipher.decrypt(nonce, &packet[16..]) {
+        Ok(content) => content,
+        _ => {
+            return None;
+        }
     };
-    tun.send(&packet.as_bytes()).unwrap();
     ready_state.replay_window.mark(counter);
-    return false;
+    Some(content)
 }

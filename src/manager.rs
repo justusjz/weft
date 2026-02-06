@@ -1,0 +1,362 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::{Ipv6Addr, SocketAddr, UdpSocket},
+    str::FromStr,
+    time::{Duration, SystemTime},
+};
+
+use tun_rs::SyncDevice;
+
+use crate::tunnel::HANDSHAKE_TIMEOUT;
+use crate::{
+    Ipv6Packet,
+    reliable::PartialIncomingPacket,
+    tunnel::{Tunnel, TunnelRole, UnderlayConnection},
+};
+use crate::{config::Config, tunnel::HandshakeState};
+
+pub struct TunnelIdTracker {
+    tunnel_ids: BTreeMap<Ipv6Addr, BTreeSet<u32>>,
+}
+
+impl TunnelIdTracker {
+    pub fn new() -> TunnelIdTracker {
+        TunnelIdTracker {
+            tunnel_ids: BTreeMap::new(),
+        }
+    }
+
+    pub fn add(&mut self, addr: Ipv6Addr, local_tunnel_id: u32) {
+        self.tunnel_ids
+            .entry(addr)
+            .or_default()
+            .insert(local_tunnel_id);
+    }
+
+    pub fn get(&self, addr: &Ipv6Addr, tunnels: &BTreeMap<u32, Tunnel>) -> Option<u32> {
+        let tunnel_ids = self.tunnel_ids.get(addr)?;
+        tunnel_ids
+            .iter()
+            .map(|local_tunnel_id| (local_tunnel_id, tunnels.get(local_tunnel_id).unwrap()))
+            .max_by(|(_, left), (_, right)| {
+                // tunnels are only added to this struct once the timestamp is known
+                left.timestamp
+                    .unwrap()
+                    .cmp(&right.timestamp.unwrap())
+                    .then(left.handshake_id.cmp(&right.handshake_id))
+            })
+            .and_then(|(local_tunnel_id, _)| Some(*local_tunnel_id))
+    }
+
+    pub fn cleanup(&mut self, tunnels: &BTreeMap<u32, Tunnel>) {
+        self.tunnel_ids.retain(|_addr, ids| {
+            ids.retain(|id| tunnels.contains_key(id));
+            ids.len() > 0
+        });
+    }
+
+    /// Clear the entire tunnel ID tracker. This is useful when changing
+    /// the certificate, since all tunnels are deprecated then and should
+    /// not be used anymore for sending packets.
+    pub fn clear(&mut self) {
+        self.tunnel_ids.clear();
+    }
+}
+
+pub struct TunnelManager {
+    hostmap: BTreeMap<Ipv6Addr, SocketAddr>,
+    tunnels: BTreeMap<u32, Tunnel>,
+    tunnel_ids: TunnelIdTracker,
+    tunnel_handshakes: BTreeMap<u128, u32>,
+    tunnel_id_counter: u32,
+    next_lighthouse_ping: Option<SystemTime>,
+}
+
+pub const OUTER_PACKET_TYPE_INITIATE: u8 = 1;
+pub const OUTER_PACKET_TYPE_RESPOND: u8 = 2;
+pub const OUTER_PACKET_TYPE_READY: u8 = 4;
+const OUTER_PACKET_TYPE_DATA: u8 = 5;
+
+const INNER_PACKET_TYPE_DATA: u8 = 0;
+const INNER_PACKET_TYPE_PING: u8 = 1;
+const INNER_PACKET_TYPE_QUERY: u8 = 2;
+const INNER_PACKET_TYPE_RESPONSE: u8 = 3;
+
+const LIGHTHOUSE_PING_INTERVAL: Duration = Duration::from_secs(10);
+
+impl TunnelManager {
+    pub fn new(config: &Config) -> TunnelManager {
+        TunnelManager {
+            hostmap: BTreeMap::new(),
+            tunnels: BTreeMap::new(),
+            tunnel_ids: TunnelIdTracker::new(),
+            tunnel_handshakes: BTreeMap::new(),
+            tunnel_id_counter: 0,
+            next_lighthouse_ping: if config.lighthouse.am_lighthouse {
+                None
+            } else {
+                Some(SystemTime::now() + Duration::from_secs(1))
+            },
+        }
+    }
+
+    pub fn get_timeout(&self) -> Option<SystemTime> {
+        [
+            self.next_lighthouse_ping,
+            self.tunnels.values().map(|t| t.get_timeout()).min(),
+        ]
+        .iter()
+        .flatten()
+        .min()
+        .and_then(|s| Some(*s))
+    }
+
+    pub fn notify_cert_reload(&mut self) {
+        // mark all tunnels as deprecated, so we don't send keepalives anymore
+        for tunnel in self.tunnels.values_mut() {
+            tunnel.deprecated = true;
+        }
+        self.tunnel_ids.clear();
+    }
+
+    pub fn handle_timeout(&mut self, udp: &UdpSocket, config: &Config) {
+        if let Some(next_lighthouse_ping) = self.next_lighthouse_ping {
+            if next_lighthouse_ping.le(&SystemTime::now()) {
+                println!("Lighthouse ping");
+                let mut packet = Vec::new();
+                packet.push(INNER_PACKET_TYPE_PING);
+                for lighthouse in &config.lighthouse.hosts {
+                    self.send_packet(lighthouse, &packet, false, udp, config);
+                }
+                self.next_lighthouse_ping = Some(SystemTime::now() + LIGHTHOUSE_PING_INTERVAL)
+            }
+        }
+        let mut pending_lighthouse_queries = BTreeSet::new();
+        // handle timeouts for all tunnels
+        for tunnel in self.tunnels.values_mut() {
+            if tunnel.handle_timeout(udp) {
+                match tunnel.role {
+                    TunnelRole::Initiator { desired_ip } => {
+                        pending_lighthouse_queries.insert(desired_ip);
+                    }
+                    _ => panic!("tunnel with role responder asked for lighthouse query"),
+                }
+            }
+        }
+        // resend expired lighthouse queries
+        for desired_ip in pending_lighthouse_queries {
+            self.send_query(&desired_ip, udp, config);
+        }
+        // remove all dead tunnels
+        self.tunnels.retain(|_id, tunnel| !tunnel.is_dead);
+        // remove dangling overlay IP -> tunnel ID mappings
+        self.tunnel_ids.cleanup(&self.tunnels);
+        // remove dangling tunnel handshakes
+        self.tunnel_handshakes
+            .retain(|_handshake_id, local_tunnel_id| self.tunnels.contains_key(local_tunnel_id));
+    }
+
+    fn rekey(
+        &mut self,
+        local_tunnel_id: u32,
+        overlay_ip: Ipv6Addr,
+        config: &Config,
+        udp: &UdpSocket,
+    ) {
+        let tunnel = self.tunnels.get_mut(&local_tunnel_id).unwrap();
+        let underlay_addr = tunnel.underlay.as_ref().unwrap().underlay_addr;
+        // initiate new tunnel
+        let local_tunnel_id = Tunnel::initiate_new(
+            &mut self.tunnel_id_counter,
+            &mut self.tunnels,
+            &mut self.tunnel_handshakes,
+            overlay_ip,
+            Vec::new(),
+        );
+        // fake lighthouse response, since we know the result already
+        self.tunnels
+            .get_mut(&local_tunnel_id)
+            .unwrap()
+            .handle_lighthouse_response(overlay_ip, underlay_addr, config, udp);
+    }
+
+    pub fn send_packet(
+        &mut self,
+        overlay_ip: &Ipv6Addr,
+        packet: &[u8],
+        allow_lookup: bool,
+        udp: &UdpSocket,
+        config: &Config,
+    ) {
+        if *overlay_ip == Ipv6Addr::from_str("ff02::2").unwrap() {
+            // drop all routers request
+            return;
+        }
+        if let Some(local_tunnel_id) = self.tunnel_ids.get(overlay_ip, &self.tunnels) {
+            // we already have a tunnel to this destination
+            let tunnel = self.tunnels.get_mut(&local_tunnel_id).unwrap();
+            let perform_rekey = tunnel.send_packet(packet, udp);
+            if perform_rekey {
+                self.rekey(local_tunnel_id, *overlay_ip, config, udp);
+            }
+        } else {
+            // otherwise, create a new tunnel
+            let local_tunnel_id = Tunnel::initiate_new(
+                &mut self.tunnel_id_counter,
+                &mut self.tunnels,
+                &mut self.tunnel_handshakes,
+                *overlay_ip,
+                vec![packet.to_vec()],
+            );
+            if let Some(underlay_addr) = config.get_static_underlay_addr(overlay_ip) {
+                // fake lighthouse response, since the target has a static underlay address
+                self.tunnels
+                    .get_mut(&local_tunnel_id)
+                    .unwrap()
+                    .handle_lighthouse_response(*overlay_ip, underlay_addr, config, udp);
+            } else if config.lighthouse.am_lighthouse
+                && let Some(underlay_addr) = self.hostmap.get(overlay_ip)
+            {
+                // we're a lighthouse, and the peer already reported to us
+                // fake lighthouse response
+                self.tunnels
+                    .get_mut(&local_tunnel_id)
+                    .unwrap()
+                    .handle_lighthouse_response(*overlay_ip, *underlay_addr, config, udp);
+            } else if !config.lighthouse.am_lighthouse && allow_lookup {
+                // send query to lighthouses (can only be done by non-lighthouses)
+                self.send_query(overlay_ip, udp, config);
+            } else {
+                panic!(
+                    "no underlay address in config for {}, but lookup is forbidden",
+                    overlay_ip
+                );
+            };
+            // this is the only tunnel to the destination, use it for queueing
+            // despite it not being ready yet
+            self.tunnel_ids.add(*overlay_ip, local_tunnel_id);
+        }
+    }
+
+    fn send_query(&mut self, query_overlay_ip: &Ipv6Addr, udp: &UdpSocket, config: &Config) {
+        if config.lighthouse.am_lighthouse {
+            panic!("cannot call send_query for lighthouses");
+        }
+        if config.lighthouse.hosts.len() == 0 {
+            panic!("cannot call send_query when lighthouse.hosts is empty");
+        }
+        let mut packet = Vec::new();
+        packet.push(INNER_PACKET_TYPE_QUERY);
+        packet.extend_from_slice(&query_overlay_ip.octets());
+        for lighthouse in &config.lighthouse.hosts {
+            self.send_packet(lighthouse, &packet, false, udp, config);
+        }
+    }
+
+    pub fn handle_incoming_packet(
+        &mut self,
+        src_addr: SocketAddr,
+        packet: &[u8],
+        udp: &UdpSocket,
+        tun: &SyncDevice,
+        config: &Config,
+    ) {
+        let outer_type = packet[0];
+        if outer_type == OUTER_PACKET_TYPE_DATA {
+            let local_tunnel_id = u32::from_le_bytes(packet[4..8].try_into().unwrap());
+            let tunnel = self.tunnels.get_mut(&local_tunnel_id).unwrap();
+            let content = match tunnel.recv_packet(packet) {
+                Some(content) => content,
+                None => return,
+            };
+            let message_type = content[0];
+            let overlay_ip = tunnel.get_remote_ip();
+            if message_type == INNER_PACKET_TYPE_DATA {
+                let packet = Ipv6Packet {
+                    src_addr: overlay_ip,
+                    dst_addr: config.pki.certificate.ip,
+                    basic_header: &content[1..9],
+                    content: &content[9..],
+                };
+                tun.send(&packet.as_bytes()).unwrap();
+            } else if message_type == INNER_PACKET_TYPE_PING {
+                // save underlay address to dynamic hostmap
+                println!("Received ping from {}, underlay {}", overlay_ip, src_addr);
+                self.hostmap.insert(overlay_ip, src_addr);
+            } else if message_type == INNER_PACKET_TYPE_QUERY {
+                // respond with underlay address from dynamic hostmap
+                if !config.lighthouse.am_lighthouse {
+                    println!(
+                        "received lighthouse query from {}, but I am not a lighthouse",
+                        overlay_ip
+                    );
+                    return;
+                }
+                let parsed_ip = Ipv6Addr::from_octets(content[1..17].try_into().unwrap());
+                let underlay_addr = self.hostmap.get(&parsed_ip).unwrap();
+                let mut response_packet = Vec::new();
+                response_packet.push(INNER_PACKET_TYPE_RESPONSE);
+                response_packet.extend_from_slice(&parsed_ip.octets());
+                // TODO: we might want to choose a different encoding?
+                response_packet.extend_from_slice(underlay_addr.to_string().as_bytes());
+                let rekey = tunnel.send_packet(&response_packet, udp);
+                if rekey {
+                    self.rekey(local_tunnel_id, overlay_ip, config, udp);
+                }
+            } else if message_type == INNER_PACKET_TYPE_RESPONSE {
+                if !config.lighthouse.hosts.contains(&overlay_ip) {
+                    panic!("received lighthouse response from non-lighthouse host");
+                }
+                let query_overlay_ip = Ipv6Addr::from_octets(content[1..17].try_into().unwrap());
+                let underlay_addr =
+                    SocketAddr::from_str(str::from_utf8(&content[17..]).unwrap()).unwrap();
+                for tunnel in self.tunnels.values_mut() {
+                    tunnel.handle_lighthouse_response(query_overlay_ip, underlay_addr, config, udp);
+                }
+            }
+            return;
+        }
+        // otherwise, it's a handshake packet
+        let handshake_id = u128::from_le_bytes(packet[4..20].try_into().unwrap());
+        let local_tunnel_id = match self.tunnel_handshakes.get(&handshake_id) {
+            // tunnel already created
+            Some(local_tunnel_id) => *local_tunnel_id,
+            None => {
+                if outer_type != OUTER_PACKET_TYPE_INITIATE {
+                    panic!(
+                        "cannot create a new tunnel for fragment with outer type {}",
+                        outer_type
+                    );
+                }
+                // initiate packet, create new tunnel
+                let local_tunnel_id = self.tunnel_id_counter;
+                self.tunnel_id_counter += 1;
+                self.tunnels.insert(
+                    local_tunnel_id,
+                    Tunnel {
+                        role: TunnelRole::Responder,
+                        handshake_state: HandshakeState::Pending,
+                        underlay: Some(UnderlayConnection {
+                            incoming: PartialIncomingPacket::Empty,
+                            outgoing: None,
+                            underlay_addr: src_addr,
+                        }),
+                        handshake_id,
+                        local_tunnel_id,
+                        outgoing_queue: Vec::new(),
+                        timestamp: None,
+                        deprecated: false,
+                        death_time: SystemTime::now() + HANDSHAKE_TIMEOUT,
+                        retry_lighthouse_query: None,
+                        has_rekeyed: false,
+                        is_dead: false,
+                    },
+                );
+                self.tunnel_handshakes.insert(handshake_id, local_tunnel_id);
+                local_tunnel_id
+            }
+        };
+        let tunnel = self.tunnels.get_mut(&local_tunnel_id).unwrap();
+        tunnel.add_fragment(packet, udp, src_addr, config, &mut self.tunnel_ids);
+    }
+}

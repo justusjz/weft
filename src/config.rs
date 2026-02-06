@@ -1,19 +1,13 @@
 use std::{
     collections::BTreeMap,
     fs,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
     str::FromStr,
 };
 
 use serde::Deserialize;
 
 use crate::{certificate::Certificate, hybrid};
-
-#[derive(Deserialize)]
-struct StaticHost {
-    host: String,
-    port: u16,
-}
 
 #[derive(Deserialize)]
 struct ListenConfig {
@@ -29,10 +23,17 @@ struct RawPkiConfig {
 }
 
 #[derive(Deserialize)]
+struct RawLighthouseConfig {
+    am_lighthouse: bool,
+    hosts: Vec<String>,
+}
+
+#[derive(Deserialize)]
 struct RawConfig {
     pki: RawPkiConfig,
     listen: ListenConfig,
-    static_host_map: BTreeMap<String, StaticHost>,
+    lighthouse: RawLighthouseConfig,
+    static_host_map: BTreeMap<String, Vec<String>>,
 }
 
 pub struct PkiConfig {
@@ -41,11 +42,17 @@ pub struct PkiConfig {
     pub key: hybrid::SignatureSecretKey,
 }
 
+pub struct LighthouseConfig {
+    pub am_lighthouse: bool,
+    pub hosts: Vec<Ipv6Addr>,
+}
+
 pub struct Config {
     path: String,
     pub pki: PkiConfig,
     pub listen: SocketAddrV4,
-    pub static_host_map: BTreeMap<Ipv6Addr, SocketAddr>,
+    pub lighthouse: LighthouseConfig,
+    pub static_host_map: BTreeMap<Ipv6Addr, Vec<SocketAddr>>,
 }
 
 impl Config {
@@ -77,22 +84,31 @@ impl Config {
             static_host_map: raw
                 .static_host_map
                 .iter()
-                .map(|(addr, host)| {
+                .map(|(addr, hosts)| {
                     (
                         Ipv6Addr::from_str(&addr).unwrap(),
-                        SocketAddr::new(
-                            IpAddr::V4(Ipv4Addr::from_str(&host.host).unwrap()),
-                            host.port,
-                        ),
+                        hosts
+                            .iter()
+                            .map(|host| SocketAddr::from_str(host).unwrap())
+                            .collect(),
                     )
                 })
                 .collect(),
+            lighthouse: LighthouseConfig {
+                am_lighthouse: raw.lighthouse.am_lighthouse,
+                hosts: raw
+                    .lighthouse
+                    .hosts
+                    .iter()
+                    .map(|host| Ipv6Addr::from_str(host).unwrap())
+                    .collect(),
+            },
         }
     }
 
-    pub fn get_underlay_addr(&self, overlay_ip: &Ipv6Addr) -> Option<SocketAddr> {
+    pub fn get_static_underlay_addr(&self, overlay_ip: &Ipv6Addr) -> Option<SocketAddr> {
         self.static_host_map
             .get(overlay_ip)
-            .and_then(|s| Some(s.clone()))
+            .and_then(|hosts| Some(hosts[0].clone()))
     }
 }

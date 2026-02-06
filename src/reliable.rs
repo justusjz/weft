@@ -87,6 +87,11 @@ pub struct IncomingPacket {
     pub data: Vec<u8>,
 }
 
+/*
+ * TODO: we need to make sure that we don't get confused by duplicate packets
+ * when reassembling
+ */
+
 impl PartialIncomingPacket {
     pub fn add_fragment(&mut self, fragment: &[u8]) -> Option<IncomingPacket> {
         let mut reader = Reader::new(fragment);
