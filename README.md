@@ -15,5 +15,4 @@ authority. Peers discover each other using lighthouses.
 - [ ] Firewall
 - [ ] Performance optimization and parallelization
 - [ ] DNS integration
-- [ ] Anycast-style load balancing and failover
 - [ ] Underlay path selection

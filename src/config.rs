@@ -66,10 +66,12 @@ impl Config {
     pub fn load(path: &str) -> Config {
         let content = fs::read_to_string(path).unwrap();
         let raw: RawConfig = serde_json::from_str(&content).unwrap();
-        let ca = hybrid::SignaturePublicKey::from_pem(&fs::read_to_string(&raw.pki.ca).unwrap());
+        let ca = hybrid::SignaturePublicKey::from_pem(&fs::read_to_string(&raw.pki.ca).unwrap())
+            .unwrap();
         let certificate =
-            Certificate::from_pem(&fs::read_to_string(&raw.pki.certificate).unwrap(), &ca);
-        let key = hybrid::SignatureSecretKey::from_pem(&fs::read_to_string(&raw.pki.key).unwrap());
+            Certificate::from_pem(&fs::read_to_string(&raw.pki.certificate).unwrap(), &ca).unwrap();
+        let key = hybrid::SignatureSecretKey::from_pem(&fs::read_to_string(&raw.pki.key).unwrap())
+            .unwrap();
         Config {
             path: path.to_owned(),
             listen: SocketAddrV4::new(

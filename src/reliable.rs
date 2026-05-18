@@ -4,7 +4,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use crate::reader::Reader;
+use crate::{manager::OUTER_PACKET_TYPE_DATA, reader::Reader};
 
 pub struct OutgoingPacket {
     data: Vec<u8>,
@@ -73,7 +73,10 @@ impl OutgoingPacket {
 }
 
 pub enum PartialIncomingPacket {
-    Empty,
+    Blocked,
+    Empty {
+        expected_tag: u8,
+    },
     Incoming {
         tag: u8,
         total_fragments: usize,
@@ -87,35 +90,45 @@ pub struct IncomingPacket {
     pub data: Vec<u8>,
 }
 
-/*
- * TODO: we need to make sure that we don't get confused by duplicate packets
- * when reassembling
- */
-
 impl PartialIncomingPacket {
     pub fn add_fragment(&mut self, fragment: &[u8]) -> Option<IncomingPacket> {
+        let expected_tag = match self {
+            PartialIncomingPacket::Blocked => {
+                // we are not expecting a packet at the moment
+                return None;
+            }
+            PartialIncomingPacket::Empty { expected_tag } => *expected_tag,
+            // if we already accepted one fragment, we're only accepting
+            // further fragments with the same tag
+            PartialIncomingPacket::Incoming {
+                tag,
+                total_fragments: _,
+                fragments: _,
+            } => *tag,
+        };
         let mut reader = Reader::new(fragment);
-        let new_tag = reader.read_u8();
-        let seq = reader.read_u8() as usize;
-        let total = reader.read_u8() as usize;
+        let new_tag = reader.read_u8()?;
+        if new_tag != expected_tag {
+            // unexpected handshake packet tag
+            return None;
+        }
+        if new_tag == OUTER_PACKET_TYPE_DATA {
+            panic!("cannot reassemble data packet")
+        }
+        let seq = reader.read_u8()? as usize;
+        let total = reader.read_u8()? as usize;
+        if seq >= total {
+            println!("unexpected seq {} greater than total {}", seq, total);
+            return None;
+        }
         // skip reserved
-        reader.read_u8();
-        let handshake_id = reader.read_u128();
+        reader.read_u8()?;
+        let handshake_id = reader.read_u128()?;
         let data = reader.read_all().to_vec();
-        if new_tag == 4 {
-            println!("Received ready for handshake {}", handshake_id);
-            // ready packet, this is always just a single packet
-            return Some(IncomingPacket {
-                tag: 4,
-                handshake_id,
-                data,
-            });
-        }
-        if new_tag == 5 {
-            panic!("attempted to reassemble data packet");
-        }
         match self {
-            PartialIncomingPacket::Empty => {
+            // already handled above
+            PartialIncomingPacket::Blocked => unreachable!(),
+            PartialIncomingPacket::Empty { expected_tag: _ } => {
                 if total == 1 {
                     // this is the only packet, we're already done
                     return Some(IncomingPacket {
@@ -140,10 +153,8 @@ impl PartialIncomingPacket {
             } => {
                 let tag = *tag;
                 if *total_fragments != total {
-                    panic!("total fragment mismatch");
-                }
-                if tag != new_tag {
-                    panic!("fragment tag mismatch");
+                    // illegal fragment, there should not be fragment count mismatches
+                    return None;
                 }
                 fragments[seq] = Some(data);
                 if fragments.iter().all(|f| f.is_some()) {
@@ -151,7 +162,8 @@ impl PartialIncomingPacket {
                     for frag in fragments {
                         result.extend_from_slice(frag.as_ref().unwrap());
                     }
-                    *self = PartialIncomingPacket::Empty;
+                    // stop further packet receiving for now
+                    *self = PartialIncomingPacket::Blocked;
                     // all fragments received
                     Some(IncomingPacket {
                         tag,

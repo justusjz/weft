@@ -33,6 +33,8 @@ impl TunnelIdTracker {
             .insert(local_tunnel_id);
     }
 
+    /// Retrieve the tunnel ID with the highest timestamp (and then handshake ID)
+    /// for this overlay IP address.
     pub fn get(&self, addr: &Ipv6Addr, tunnels: &BTreeMap<u32, Tunnel>) -> Option<u32> {
         let tunnel_ids = self.tunnel_ids.get(addr)?;
         tunnel_ids
@@ -75,7 +77,7 @@ pub struct TunnelManager {
 pub const OUTER_PACKET_TYPE_INITIATE: u8 = 1;
 pub const OUTER_PACKET_TYPE_RESPOND: u8 = 2;
 pub const OUTER_PACKET_TYPE_READY: u8 = 4;
-const OUTER_PACKET_TYPE_DATA: u8 = 5;
+pub const OUTER_PACKET_TYPE_DATA: u8 = 5;
 
 const INNER_PACKET_TYPE_DATA: u8 = 0;
 const INNER_PACKET_TYPE_PING: u8 = 1;
@@ -134,6 +136,7 @@ impl TunnelManager {
         let mut pending_lighthouse_queries = BTreeSet::new();
         // handle timeouts for all tunnels
         for tunnel in self.tunnels.values_mut() {
+            // `handle_timeout` returns true if the lighthouse query timer for this tunnel expired
             if tunnel.handle_timeout(udp) {
                 match tunnel.role {
                     TunnelRole::Initiator { desired_ip } => {
@@ -156,6 +159,9 @@ impl TunnelManager {
             .retain(|_handshake_id, local_tunnel_id| self.tunnels.contains_key(local_tunnel_id));
     }
 
+    /// Perform a rekey of the specified tunnel ID. A rekey simply creates
+    /// a new tunnel with the same peer, but starts fresh. The old tunnel
+    /// keeps working.
     fn rekey(
         &mut self,
         local_tunnel_id: u32,
@@ -178,6 +184,8 @@ impl TunnelManager {
             .get_mut(&local_tunnel_id)
             .unwrap()
             .handle_lighthouse_response(overlay_ip, underlay_addr, config, udp);
+        // the tunnel is not yet added to the tunnel ID tracker, so we keep using
+        // the old tunnel until this is ready
     }
 
     pub fn send_packet(
@@ -192,9 +200,13 @@ impl TunnelManager {
             // drop all routers request
             return;
         }
+        // check the tunnel ID map, find the tunnel ID with the highest rank (highest
+        // timestamp, then highest handshake ID as tiebreaker)
         if let Some(local_tunnel_id) = self.tunnel_ids.get(overlay_ip, &self.tunnels) {
             // we already have a tunnel to this destination
             let tunnel = self.tunnels.get_mut(&local_tunnel_id).unwrap();
+            // `send_packet` returns true if a rekey is necessary, which is the case
+            // if the tunnel has been open too long (> 14 minutes)
             let perform_rekey = tunnel.send_packet(packet, udp);
             if perform_rekey {
                 self.rekey(local_tunnel_id, *overlay_ip, config, udp);
@@ -206,10 +218,11 @@ impl TunnelManager {
                 &mut self.tunnels,
                 &mut self.tunnel_handshakes,
                 *overlay_ip,
+                // queue the current packet immediately
                 vec![packet.to_vec()],
             );
             if let Some(underlay_addr) = config.get_static_underlay_addr(overlay_ip) {
-                // fake lighthouse response, since the target has a static underlay address
+                // fake the lighthouse response, since the target has a static underlay address
                 self.tunnels
                     .get_mut(&local_tunnel_id)
                     .unwrap()
@@ -238,6 +251,8 @@ impl TunnelManager {
         }
     }
 
+    /// Query the lighthouse to learn the underlay IP address of the peer
+    /// identified by `query_overlay_ip`.
     fn send_query(&mut self, query_overlay_ip: &Ipv6Addr, udp: &UdpSocket, config: &Config) {
         if config.lighthouse.am_lighthouse {
             panic!("cannot call send_query for lighthouses");
@@ -263,6 +278,7 @@ impl TunnelManager {
     ) {
         let outer_type = packet[0];
         if outer_type == OUTER_PACKET_TYPE_DATA {
+            // this is a data packet, look up the tunnel and decrypt
             let local_tunnel_id = u32::from_le_bytes(packet[4..8].try_into().unwrap());
             let tunnel = self.tunnels.get_mut(&local_tunnel_id).unwrap();
             let content = match tunnel.recv_packet(packet) {
@@ -272,6 +288,7 @@ impl TunnelManager {
             let message_type = content[0];
             let overlay_ip = tunnel.get_remote_ip();
             if message_type == INNER_PACKET_TYPE_DATA {
+                // just a data packet, deliver to TUN directly
                 let packet = Ipv6Packet {
                     src_addr: overlay_ip,
                     dst_addr: config.pki.certificate.ip,
@@ -280,8 +297,17 @@ impl TunnelManager {
                 };
                 tun.send(&packet.as_bytes()).unwrap();
             } else if message_type == INNER_PACKET_TYPE_PING {
-                // save underlay address to dynamic hostmap
+                // we received a lighthouse ping
+                if !config.lighthouse.am_lighthouse {
+                    println!(
+                        "received lighthouse ping from {}, but I am not a lighthouse",
+                        overlay_ip
+                    );
+                    return;
+                }
+                // save underlay address to dynamic hostmap for future lookups
                 println!("Received ping from {}, underlay {}", overlay_ip, src_addr);
+                // TODO: what about dual IPv4/IPv6?
                 self.hostmap.insert(overlay_ip, src_addr);
             } else if message_type == INNER_PACKET_TYPE_QUERY {
                 // respond with underlay address from dynamic hostmap
@@ -304,12 +330,36 @@ impl TunnelManager {
                     self.rekey(local_tunnel_id, overlay_ip, config, udp);
                 }
             } else if message_type == INNER_PACKET_TYPE_RESPONSE {
+                // we received a response to one of our lighthouse queries
                 if !config.lighthouse.hosts.contains(&overlay_ip) {
-                    panic!("received lighthouse response from non-lighthouse host");
+                    println!(
+                        "received lighthouse response from non-lighthouse host {}",
+                        overlay_ip
+                    );
+                    return;
                 }
+                if content.len() < 18 {
+                    println!("lighthouse response was too short");
+                    return;
+                }
+                // this unwrap is safe, content always has length 18 at least
                 let query_overlay_ip = Ipv6Addr::from_octets(content[1..17].try_into().unwrap());
-                let underlay_addr =
-                    SocketAddr::from_str(str::from_utf8(&content[17..]).unwrap()).unwrap();
+                let underlay_addr_raw = match str::from_utf8(&content[17..]) {
+                    Ok(addr) => addr,
+                    Err(_) => {
+                        println!("lighthouse response contained illegal underlay address");
+                        return;
+                    }
+                };
+                let underlay_addr = match SocketAddr::from_str(underlay_addr_raw) {
+                    Ok(addr) => addr,
+                    Err(_) => {
+                        println!("lighthouse response contained illegal underlay address");
+                        return;
+                    }
+                };
+                // let every tunnel handle this lighthouse response, they check themselves
+                // if they expected this response
                 for tunnel in self.tunnels.values_mut() {
                     tunnel.handle_lighthouse_response(query_overlay_ip, underlay_addr, config, udp);
                 }
@@ -323,10 +373,11 @@ impl TunnelManager {
             Some(local_tunnel_id) => *local_tunnel_id,
             None => {
                 if outer_type != OUTER_PACKET_TYPE_INITIATE {
-                    panic!(
-                        "cannot create a new tunnel for fragment with outer type {}",
+                    println!(
+                        "received unexpected handshake packet with outer type {}",
                         outer_type
                     );
+                    return;
                 }
                 // initiate packet, create new tunnel
                 let local_tunnel_id = self.tunnel_id_counter;
@@ -337,7 +388,9 @@ impl TunnelManager {
                         role: TunnelRole::Responder,
                         handshake_state: HandshakeState::Pending,
                         underlay: Some(UnderlayConnection {
-                            incoming: PartialIncomingPacket::Empty,
+                            incoming: PartialIncomingPacket::Empty {
+                                expected_tag: OUTER_PACKET_TYPE_INITIATE,
+                            },
                             outgoing: None,
                             underlay_addr: src_addr,
                         }),
@@ -357,6 +410,8 @@ impl TunnelManager {
             }
         };
         let tunnel = self.tunnels.get_mut(&local_tunnel_id).unwrap();
+        // the tunnel handles the fragment itself, reassembles it, and performs
+        // the necessary handshake steps
         tunnel.add_fragment(packet, udp, src_addr, config, &mut self.tunnel_ids);
     }
 }

@@ -108,7 +108,8 @@ fn main() {
         Command::Sign { ip, duration } => {
             let (public_key, secret_key) = hybrid::generate_signature_keypair();
             let ca_secret_key =
-                hybrid::SignatureSecretKey::from_pem(&fs::read_to_string("ca.key").unwrap());
+                hybrid::SignatureSecretKey::from_pem(&fs::read_to_string("ca.key").unwrap())
+                    .unwrap();
             let cert = Certificate::sign(
                 CertificateOptions {
                     ip: Ipv6Addr::from_str(&ip).unwrap(),
@@ -122,8 +123,10 @@ fn main() {
             return;
         }
         Command::Print { path } => {
-            let ca = hybrid::SignaturePublicKey::from_pem(&fs::read_to_string("ca.crt").unwrap());
-            let certificate = Certificate::from_pem(&fs::read_to_string(path).unwrap(), &ca);
+            let ca = hybrid::SignaturePublicKey::from_pem(&fs::read_to_string("ca.crt").unwrap())
+                .unwrap();
+            let certificate =
+                Certificate::from_pem(&fs::read_to_string(path).unwrap(), &ca).unwrap();
             let not_after: DateTime<Utc> = certificate.not_after.into();
             println!("IP: {}", certificate.ip);
             println!("Not After: {:?}", not_after);

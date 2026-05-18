@@ -4,6 +4,8 @@ use chacha20poly1305::{KeyInit, aead::Aead};
 
 use crate::tunnel::HandshakeReadyState;
 
+/// Encapsulate `packet` using the keys in `ready_state` and send it
+/// to `underlay_addr` via the `udp` socket.
 pub fn encapsulate_packet(
     packet: &[u8],
     udp: &UdpSocket,

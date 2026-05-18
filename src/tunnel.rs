@@ -9,7 +9,7 @@ use rand_core::RngCore;
 use sha2::Sha256;
 
 use crate::{
-    certificate::Certificate,
+    certificate::{Certificate, CertificateError},
     config::Config,
     encapsulation::{decapsulate_packet, encapsulate_packet},
     hybrid,
@@ -23,46 +23,87 @@ use crate::{
     transcript::Transcript,
 };
 
+/// Generate a secure 128 bit number for use as a handshake ID
 fn generate_handshake_id() -> u128 {
     let mut bytes = [0u8; 16];
     rand_core::OsRng.fill_bytes(&mut bytes);
     u128::from_le_bytes(bytes)
 }
 
-// the amount of time until a handshake is given up
+/// The amount of time until a handshake is given up.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_mins(1);
-// HANDSHAKE_TIMEOUT + TUNNEL_TIMEOUT is the absolute maximum lifetime of a tunnel
+/// HANDSHAKE_TIMEOUT + TUNNEL_TIMEOUT is the absolute maximum lifetime of a tunnel.
 const TUNNEL_TIMEOUT: Duration = Duration::from_mins(14);
-// the amount of time before the tunnel death that a rekey is attempted by the initiator
+/// The amount of time before the tunnel death that a rekey is attempted by the initiator.
 const REKEY_AT: Duration = Duration::from_mins(1);
-// the amount of time before a lighthouse query is retried
+/// The amount of time before a lighthouse query is retried.
 const LIGHTHOUSE_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum TunnelRole {
-    Initiator { desired_ip: Ipv6Addr },
+    Initiator {
+        /// The overlay IP address the initiator wants to talk to.
+        /// If we peer returns a certificate that does not match
+        /// this IP, we cancel the handshake.
+        /// TODO: check that this is actually verified!
+        desired_ip: Ipv6Addr,
+    },
     Responder,
 }
 
 pub struct HandshakeReadyState {
+    /// The shared secret key used for encrypting inbound packets
+    /// by our peer, which we can use to decrypt packets again.
     pub local_key: chacha20poly1305::Key,
+    /// The shared secret key we use for encrypting outbound packets
+    /// we want to send to our peer.
     pub remote_key: chacha20poly1305::Key,
+    /// Nonce counter for packets we're sending.
     pub counter: u64,
     pub remote_tunnel_id: u32,
+    /// The overlay IP address of our peer, validated with the certificate
+    /// they included in the handshake.
     remote_ip: Ipv6Addr,
     remote_certificate_not_after: SystemTime,
+    /// Replay window to detect duplicates in received data.
     pub replay_window: ReplayWindow,
+    /// The amount of time until we need to send a keepalive to keep
+    /// the tunnel open. This is set only when we receive a non-keepalive
+    /// packet from our peer, and is cleared immediately once we send a
+    /// packet again (keepalive or not). When this expires, we send a
+    /// keepalive. Always `None` for deprecated tunnels.
     send_keepalive_timeout: Option<SystemTime>,
+    /// The amount of time until we need to receive a packet/keepalive
+    /// from our peer. This is set only when we send a non-keepalive packet
+    /// to our peer. If this expires, we consider the tunnel to be dead.
+    /// This is set for deprecated tunnels like normal.
     recv_keepalive_timeout: Option<SystemTime>,
 }
 
 pub enum HandshakeState {
+    /// The handshake has not started yet, we're waiting on
+    /// response to our lighthouse query to learn the underlay
+    /// IP address. This state is only valid for the initiator
+    /// role.
     Discovering,
+    /// We detected a packet for this handshake, but we haven't
+    /// yet received a full handshake message, and are just
+    /// waiting. This state is only valid for the responder role.
     Pending,
+    /// We sent off the initiate message, with the following secret
+    /// key and current transcript, and are waiting for response
+    /// from the responder. This state is only valid for the
+    /// initiator role.
     Initiate {
+        /// The ephemeral KEM secret key we use to secure this handshake.
         secret_key: hybrid::KemSecretKey,
+        /// The transcript containing our handshake message until now,
+        /// used to later verify that the responder received everything
+        /// correctly.
         transcript: Transcript,
     },
+    /// The handshake is complete, and we can start sending data. This
+    /// state is valid for both initiator and responder roles.
     Ready(HandshakeReadyState),
 }
 
@@ -83,6 +124,9 @@ impl HandshakeState {
 }
 
 impl HandshakeReadyState {
+    /// Construct the handshake ready state data from an HKDF,
+    /// which is derived from the exchanged shared secrets during
+    /// the handshake.
     fn new(
         hkdf: &Hkdf<Sha256>,
         role: TunnelRole,
@@ -108,6 +152,8 @@ impl HandshakeReadyState {
             remote_tunnel_id,
             remote_ip: remote_cert.ip,
             remote_certificate_not_after: remote_cert.not_after,
+            // initially, the tunnel is assumed to be alive, we don't
+            // need to send any keepalives
             recv_keepalive_timeout: None,
             send_keepalive_timeout: None,
             replay_window: ReplayWindow::new(),
@@ -116,8 +162,15 @@ impl HandshakeReadyState {
 }
 
 pub struct UnderlayConnection {
+    /// The underlay IP address of the peer we're
+    /// communicating with.
     pub underlay_addr: SocketAddr,
+    /// A partial incoming packet. We have only received
+    /// some fragments, not the full packet yet.
     pub incoming: PartialIncomingPacket,
+    /// A pending outgoing handshake packet that has
+    /// been sent already, but not yet acknowledged.
+    /// We keep sending this regularly.
     pub outgoing: Option<OutgoingPacket>,
 }
 
@@ -126,11 +179,22 @@ pub struct Tunnel {
     pub handshake_state: HandshakeState,
     pub local_tunnel_id: u32,
     pub handshake_id: u128,
+    /// Packets that should be sent from our host as soon as the
+    /// tunnel is open. These are not yet encrypted or similar.
     pub outgoing_queue: Vec<Vec<u8>>,
     pub retry_lighthouse_query: Option<SystemTime>,
     pub timestamp: Option<u64>,
+    /// Whether the tunnel is deprecated. If it is deprecated, we
+    /// don't send keepalives anymore (and don't send any normal
+    /// packets through it either), which causes our peer to drop
+    /// the tunnel (and potentially re-negotiate another one).
     pub deprecated: bool,
+    /// After this time, the tunnel is considered dead. Increases
+    /// after a successful handshake to 15 minutes after initiation
+    /// (on the initiator's side).
     pub death_time: SystemTime,
+    /// Whether a rekey has already been initiated. Afterwards, a
+    /// rekey is not attempted a second time.
     pub has_rekeyed: bool,
     pub is_dead: bool,
     pub underlay: Option<UnderlayConnection>,
@@ -172,6 +236,9 @@ impl Tunnel {
         local_tunnel_id
     }
 
+    /// Handle the lighthouse's response to our query. This starts the
+    /// handshake. Only has an effect if called on the initiator while
+    /// in state `HandshakeState::Discovering`.
     pub fn handle_lighthouse_response(
         &mut self,
         overlay_ip: Ipv6Addr,
@@ -197,6 +264,7 @@ impl Tunnel {
 
                 let public_key_bytes = public_key.as_bytes();
 
+                // TODO: why are we not storing the local tunnel ID here?
                 transcript.update(&u128::to_le_bytes(self.handshake_id));
                 transcript.update(&u64::to_le_bytes(self.timestamp.unwrap()));
                 transcript.update(&public_key_bytes);
@@ -214,10 +282,12 @@ impl Tunnel {
                 packet_data.extend_from_slice(config.pki.certificate.as_bytes());
                 self.underlay = Some(UnderlayConnection {
                     underlay_addr,
-                    incoming: PartialIncomingPacket::Empty,
+                    incoming: PartialIncomingPacket::Empty {
+                        expected_tag: OUTER_PACKET_TYPE_RESPOND,
+                    },
                     outgoing: Some(OutgoingPacket::new(
                         packet_data,
-                        1,
+                        OUTER_PACKET_TYPE_INITIATE,
                         self.handshake_id,
                         udp,
                         underlay_addr,
@@ -227,6 +297,7 @@ impl Tunnel {
                     secret_key,
                     transcript,
                 };
+                // we don't need to query the lighthouse a second time
                 self.retry_lighthouse_query = None;
             }
             _ => {
@@ -252,6 +323,8 @@ impl Tunnel {
             }
         };
         if ready_state.remote_certificate_not_after < SystemTime::now() {
+            // the peer's certificate expired, drop this packet and mark
+            // the tunnel as dead
             self.is_dead = true;
             return None;
         }
@@ -287,7 +360,10 @@ impl Tunnel {
             }
         };
         if ready_state.remote_certificate_not_after < SystemTime::now() {
+            // remote certificate expired, do not send this packet
             self.is_dead = true;
+            // also do not request a rekey, that is the task of the peer
+            // (they would trigger a rekey anyways if their certificate changed)
             return false;
         }
         encapsulate_packet(
@@ -304,6 +380,7 @@ impl Tunnel {
                 ready_state.recv_keepalive_timeout =
                     Some(SystemTime::now() + Duration::from_secs(10));
             }
+            // check whether we should request a rekey
             let time_left = self
                 .death_time
                 .duration_since(SystemTime::now())
@@ -317,6 +394,8 @@ impl Tunnel {
                 return true;
             }
         }
+        // rekeys are never requested for keepalives, otherwise the tunnel
+        // would possibly be renewed by accident
         false
     }
 
@@ -375,11 +454,14 @@ impl Tunnel {
                     println!("debug: sending keepalive!");
                     // this is a keepalive, it can never trigger a rekey
                     let _ = self.send_packet(&[], udp);
+                    // we don't need to reset `send_keepalive_timeout` here, that's
+                    // handled by `send_packet` already
                 }
             }
+            // no keepalives for tunnels that haven't finished the handshake
             _ => {}
         }
-        // handle reliable packets
+        // handle reliable handshake packet sending
         match self.underlay.as_mut() {
             Some(underlay) => {
                 let underlay_addr = underlay.underlay_addr;
@@ -411,6 +493,7 @@ impl Tunnel {
             None => return,
         };
         let underlay_addr = underlay.underlay_addr;
+        // `underlay.incoming` handles reassembly of the handshake packet
         let incoming_packet = match underlay.incoming.add_fragment(fragment) {
             Some(packet) => packet,
             None => return,
@@ -427,12 +510,46 @@ impl Tunnel {
                 }
                 println!("Received handshake step 1");
                 let mut reader = Reader::new(&incoming_packet.data);
-                let remote_tunnel_id = reader.read_u32();
-                let remote_timestamp = reader.read_u64();
+                let remote_tunnel_id = match reader.read_u32() {
+                    Some(id) => id,
+                    None => return,
+                };
+                let remote_timestamp = match reader.read_u64() {
+                    Some(timestamp) => timestamp,
+                    None => return,
+                };
+                let remote_kem_public_key_bytes = match reader.read(hybrid::kem_public_key_bytes())
+                {
+                    Some(bytes) => bytes,
+                    None => return,
+                };
                 let remote_public_key =
-                    hybrid::KemPublicKey::from_bytes(reader.read(hybrid::kem_public_key_bytes()));
-                let remote_transcript_signature = reader.read(hybrid::signature_bytes());
-                let remote_certificate = Certificate::from_bytes(reader.read_all(), &config.pki.ca);
+                    match hybrid::KemPublicKey::from_bytes(remote_kem_public_key_bytes) {
+                        Ok(pk) => pk,
+                        Err(_) => return,
+                    };
+                let remote_transcript_signature = match reader.read(hybrid::signature_bytes()) {
+                    Some(bytes) => bytes,
+                    None => return,
+                };
+                let remote_certificate =
+                    match Certificate::from_bytes(reader.read_all(), &config.pki.ca) {
+                        Ok(cert) => cert,
+                        Err(err) => {
+                            match err {
+                                CertificateError::Expired => {
+                                    println!("remote certificate of peer is expired")
+                                }
+                                CertificateError::InvalidEncoding => {
+                                    println!("remote certificate of peer is invalid")
+                                }
+                                CertificateError::InvalidSignature => println!(
+                                    "remote certificate of peer does not have a valid signature"
+                                ),
+                            }
+                            return;
+                        }
+                    };
 
                 let now = SystemTime::now();
                 if (SystemTime::UNIX_EPOCH + Duration::from_secs(remote_timestamp))
@@ -440,7 +557,8 @@ impl Tunnel {
                     .unwrap_or_else(|e| e.duration())
                     > Duration::from_secs(60)
                 {
-                    panic!("handshake timestamp is off by more than 60 seconds");
+                    println!("received handshake timestamp that is off by more than 60 seconds");
+                    return;
                 }
 
                 let mut transcript = Transcript::new();
@@ -453,7 +571,8 @@ impl Tunnel {
                 if !transcript
                     .is_valid_signature(remote_transcript_signature, &remote_certificate.public_key)
                 {
-                    panic!("invalid transcript signature from initiator");
+                    println!("invalid transcript signature from initiator");
+                    return;
                 }
 
                 transcript.update(remote_transcript_signature);
@@ -471,8 +590,17 @@ impl Tunnel {
                 packet.extend_from_slice(&local_transcript_signature);
                 packet.extend_from_slice(config.pki.certificate.as_bytes());
 
-                let outgoing = OutgoingPacket::new(packet, 2, self.handshake_id, socket, addr);
+                let outgoing = OutgoingPacket::new(
+                    packet,
+                    OUTER_PACKET_TYPE_RESPOND,
+                    self.handshake_id,
+                    socket,
+                    addr,
+                );
                 underlay.outgoing = Some(outgoing);
+                underlay.incoming = PartialIncomingPacket::Empty {
+                    expected_tag: OUTER_PACKET_TYPE_READY,
+                };
                 self.handshake_state = HandshakeState::Ready(HandshakeReadyState::new(
                     &hkdf,
                     self.role,
@@ -497,11 +625,36 @@ impl Tunnel {
                 underlay.outgoing = None;
                 let mut reader = Reader::new(&incoming_packet.data);
 
-                let remote_tunnel_id = reader.read_u32();
-
-                let ciphertext = reader.read(hybrid::kem_ciphertext_bytes());
-                let remote_transcript_signature = reader.read(hybrid::signature_bytes());
-                let remote_certificate = Certificate::from_bytes(reader.read_all(), &config.pki.ca);
+                let remote_tunnel_id = match reader.read_u32() {
+                    Some(id) => id,
+                    None => return,
+                };
+                let ciphertext = match reader.read(hybrid::kem_ciphertext_bytes()) {
+                    Some(bytes) => bytes,
+                    None => return,
+                };
+                let remote_transcript_signature = match reader.read(hybrid::signature_bytes()) {
+                    Some(bytes) => bytes,
+                    None => return,
+                };
+                let remote_certificate =
+                    match Certificate::from_bytes(reader.read_all(), &config.pki.ca) {
+                        Ok(cert) => cert,
+                        Err(err) => {
+                            match err {
+                                CertificateError::Expired => {
+                                    println!("remote certificate of peer is expired")
+                                }
+                                CertificateError::InvalidEncoding => {
+                                    println!("remote certificate of peer is invalid")
+                                }
+                                CertificateError::InvalidSignature => println!(
+                                    "remote certificate of peer does not have a valid signature"
+                                ),
+                            }
+                            return;
+                        }
+                    };
 
                 transcript.update(ciphertext);
                 transcript.update(remote_certificate.as_bytes());
@@ -522,7 +675,10 @@ impl Tunnel {
                     );
                 }
 
-                let hkdf = secret_key.decapsulate(&ciphertext);
+                let hkdf = match secret_key.decapsulate(&ciphertext) {
+                    Ok(hkdf) => hkdf,
+                    Err(_) => return,
+                };
 
                 self.send_ready(self.handshake_id, socket, addr);
 
@@ -564,7 +720,7 @@ impl Tunnel {
         let mut buf = Vec::new();
         buf.push(OUTER_PACKET_TYPE_READY); // ready packet
         buf.push(0);
-        buf.push(0);
+        buf.push(1);
         buf.push(0);
         buf.extend_from_slice(&u128::to_le_bytes(handshake_id));
         socket.send_to(&buf, addr).unwrap();
