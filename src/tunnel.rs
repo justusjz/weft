@@ -9,7 +9,7 @@ use rand_core::RngCore;
 use sha2::Sha256;
 
 use crate::{
-    certificate::{Certificate, CertificateError},
+    certificate::{Certificate, CertificateError, CertificateTBS},
     config::Config,
     encapsulation::{decapsulate_packet, encapsulate_packet},
     hybrid,
@@ -131,7 +131,7 @@ impl HandshakeReadyState {
         hkdf: &Hkdf<Sha256>,
         role: TunnelRole,
         remote_tunnel_id: u32,
-        remote_cert: &Certificate,
+        remote_cert: &CertificateTBS,
     ) -> HandshakeReadyState {
         let mut initiator_key_raw = [0u8; 32];
         let mut responder_key_raw = [0u8; 32];
@@ -268,7 +268,7 @@ impl Tunnel {
                 transcript.update(&u128::to_le_bytes(self.handshake_id));
                 transcript.update(&u64::to_le_bytes(self.timestamp.unwrap()));
                 transcript.update(&public_key_bytes);
-                transcript.update(config.pki.certificate.as_bytes());
+                transcript.update(&config.pki.certificate_bytes);
 
                 let transcript_signature = transcript.sign(&config.pki.key);
 
@@ -279,7 +279,7 @@ impl Tunnel {
                 packet_data.extend_from_slice(&u64::to_le_bytes(self.timestamp.unwrap()));
                 packet_data.extend_from_slice(&public_key_bytes);
                 packet_data.extend_from_slice(&transcript_signature);
-                packet_data.extend_from_slice(config.pki.certificate.as_bytes());
+                packet_data.extend_from_slice(&config.pki.certificate_bytes);
                 self.underlay = Some(UnderlayConnection {
                     underlay_addr,
                     incoming: PartialIncomingPacket::Empty {
@@ -532,8 +532,9 @@ impl Tunnel {
                     Some(bytes) => bytes,
                     None => return,
                 };
+                let remote_cert_bytes = reader.read_all();
                 let remote_certificate =
-                    match Certificate::from_bytes(reader.read_all(), &config.pki.ca) {
+                    match Certificate::from_bytes(remote_cert_bytes, &config.pki.ca) {
                         Ok(cert) => cert,
                         Err(err) => {
                             match err {
@@ -566,7 +567,7 @@ impl Tunnel {
                 transcript.update(&u128::to_le_bytes(incoming_packet.handshake_id));
                 transcript.update(&u64::to_le_bytes(remote_timestamp));
                 transcript.update(&remote_public_key.as_bytes());
-                transcript.update(remote_certificate.as_bytes());
+                transcript.update(remote_cert_bytes);
 
                 if !transcript
                     .is_valid_signature(remote_transcript_signature, &remote_certificate.public_key)
@@ -581,14 +582,14 @@ impl Tunnel {
                 let mut packet = Vec::new();
 
                 transcript.update(&ciphertext);
-                transcript.update(config.pki.certificate.as_bytes());
+                transcript.update(&config.pki.certificate_bytes);
                 let local_transcript_signature = transcript.sign(&config.pki.key);
 
                 packet.extend_from_slice(&u32::to_le_bytes(self.local_tunnel_id));
 
                 packet.extend_from_slice(&ciphertext);
                 packet.extend_from_slice(&local_transcript_signature);
-                packet.extend_from_slice(config.pki.certificate.as_bytes());
+                packet.extend_from_slice(&config.pki.certificate_bytes);
 
                 let outgoing = OutgoingPacket::new(
                     packet,
@@ -637,8 +638,9 @@ impl Tunnel {
                     Some(bytes) => bytes,
                     None => return,
                 };
+                let remote_cert_bytes = reader.read_all();
                 let remote_certificate =
-                    match Certificate::from_bytes(reader.read_all(), &config.pki.ca) {
+                    match Certificate::from_bytes(remote_cert_bytes, &config.pki.ca) {
                         Ok(cert) => cert,
                         Err(err) => {
                             match err {
@@ -657,7 +659,7 @@ impl Tunnel {
                     };
 
                 transcript.update(ciphertext);
-                transcript.update(remote_certificate.as_bytes());
+                transcript.update(remote_cert_bytes);
 
                 if !transcript
                     .is_valid_signature(remote_transcript_signature, &remote_certificate.public_key)

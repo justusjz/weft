@@ -27,7 +27,7 @@ mod tunnel;
 use config::Config;
 
 use crate::{
-    certificate::{Certificate, CertificateOptions},
+    certificate::{Certificate, CertificateTBS},
     manager::TunnelManager,
 };
 
@@ -111,10 +111,11 @@ fn main() {
                 hybrid::SignatureSecretKey::from_pem(&fs::read_to_string("ca.key").unwrap())
                     .unwrap();
             let cert = Certificate::sign(
-                CertificateOptions {
+                CertificateTBS {
                     ip: Ipv6Addr::from_str(&ip).unwrap(),
                     not_after: SystemTime::now() + Duration::from_secs(duration as u64),
                     public_key,
+                    groups: vec![],
                 },
                 &ca_secret_key,
             );
@@ -139,7 +140,7 @@ fn main() {
     let udp = UdpSocket::bind(config.listen).unwrap();
     udp.set_nonblocking(true).unwrap();
     let tun = DeviceBuilder::new()
-        .ipv6(config.pki.certificate.ip, 64)
+        .ipv6(config.pki.certificate_tbs.ip, 64)
         .mtu(1400)
         .build_sync()
         .unwrap();

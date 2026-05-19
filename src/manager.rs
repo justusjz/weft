@@ -291,7 +291,7 @@ impl TunnelManager {
                 // just a data packet, deliver to TUN directly
                 let packet = Ipv6Packet {
                     src_addr: overlay_ip,
-                    dst_addr: config.pki.certificate.ip,
+                    dst_addr: config.pki.certificate_tbs.ip,
                     basic_header: &content[1..9],
                     content: &content[9..],
                 };

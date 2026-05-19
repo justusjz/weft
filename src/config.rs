@@ -7,7 +7,11 @@ use std::{
 
 use serde::Deserialize;
 
-use crate::{certificate::Certificate, hybrid};
+use crate::{
+    certificate::{Certificate, CertificateTBS},
+    hybrid,
+    pem::decode_pem,
+};
 
 #[derive(Deserialize)]
 struct ListenConfig {
@@ -38,7 +42,8 @@ struct RawConfig {
 
 pub struct PkiConfig {
     pub ca: hybrid::SignaturePublicKey,
-    pub certificate: Certificate,
+    pub certificate_bytes: Vec<u8>,
+    pub certificate_tbs: CertificateTBS,
     pub key: hybrid::SignatureSecretKey,
 }
 
@@ -60,7 +65,7 @@ impl Config {
     /// Returns true if the certificate changed, which requires recreating all tunnels.
     pub fn reload(&mut self) -> bool {
         let old_config = std::mem::replace(self, Config::load(&self.path));
-        return old_config.pki.certificate != self.pki.certificate;
+        return old_config.pki.certificate_bytes != self.pki.certificate_bytes;
     }
 
     pub fn load(path: &str) -> Config {
@@ -68,8 +73,12 @@ impl Config {
         let raw: RawConfig = serde_json::from_str(&content).unwrap();
         let ca = hybrid::SignaturePublicKey::from_pem(&fs::read_to_string(&raw.pki.ca).unwrap())
             .unwrap();
-        let certificate =
-            Certificate::from_pem(&fs::read_to_string(&raw.pki.certificate).unwrap(), &ca).unwrap();
+        let certificate_bytes = decode_pem(
+            &fs::read_to_string(&raw.pki.certificate).unwrap(),
+            "CERTIFICATE",
+        )
+        .unwrap();
+        let certificate_tbs = Certificate::from_bytes(&certificate_bytes, &ca).unwrap();
         let key = hybrid::SignatureSecretKey::from_pem(&fs::read_to_string(&raw.pki.key).unwrap())
             .unwrap();
         Config {
@@ -80,7 +89,8 @@ impl Config {
             ),
             pki: PkiConfig {
                 ca,
-                certificate,
+                certificate_bytes,
+                certificate_tbs,
                 key,
             },
             static_host_map: raw

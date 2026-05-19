@@ -50,9 +50,4 @@ impl<'a> Reader<'a> {
         self.index = self.buffer.len();
         &self.buffer[begin..self.index]
     }
-
-    /// Read all bytes from the reader again that have already been read.
-    pub fn read_up_to_here(&self) -> &'a [u8] {
-        &self.buffer[0..self.index]
-    }
 }

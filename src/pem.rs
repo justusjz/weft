@@ -18,6 +18,7 @@ pub fn encode_pem(data: &[u8], label: &str) -> String {
 }
 
 /// A generic error that occurs during PEM decoding.
+#[derive(Debug)]
 pub struct PemDecodeError {}
 
 /// Decode PEM-encoded binary data. If the data does not begin and end with
