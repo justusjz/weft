@@ -12,8 +12,8 @@ authentication).
 > [!CAUTION]
 > Weft is not ready for use yet. There are many sharp edges (like terrible logging),
 > and there are several cases where the client still panics. There has not been any
-> significant security review of Weft, and it is very unoptimized. Some features are
-> also incomplete, e.g., there is no conntracking for firewall rules yet.
+> significant security review of Weft, and it is very unoptimized. DO NOT USE IT for
+> anything that matters!
 
 ## Roadmap
 

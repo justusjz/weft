@@ -13,6 +13,7 @@ use tun_rs::DeviceBuilder;
 
 mod certificate;
 mod config;
+mod conntrack;
 mod encapsulation;
 mod firewall;
 mod hybrid;

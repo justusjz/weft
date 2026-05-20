@@ -9,6 +9,8 @@ use tun_rs::SyncDevice;
 
 use crate::{
     Ipv6Packet,
+    conntrack::Conntrack,
+    firewall::PacketConnData,
     reliable::PartialIncomingPacket,
     tunnel::{Tunnel, TunnelRole, UnderlayConnection},
 };
@@ -72,6 +74,7 @@ pub struct TunnelManager {
     tunnel_handshakes: BTreeMap<u128, u32>,
     tunnel_id_counter: u32,
     next_lighthouse_ping: Option<SystemTime>,
+    conntrack: Conntrack,
 }
 
 pub const OUTER_PACKET_TYPE_INITIATE: u8 = 1;
@@ -99,6 +102,7 @@ impl TunnelManager {
             } else {
                 Some(SystemTime::now() + Duration::from_secs(1))
             },
+            conntrack: Conntrack::new(),
         }
     }
 
@@ -200,6 +204,12 @@ impl TunnelManager {
             // drop all routers request
             return;
         }
+        if packet[0] == INNER_PACKET_TYPE_DATA {
+            self.conntrack.insert_outgoing(
+                *overlay_ip,
+                PacketConnData::extract(&packet[1..9], &packet[9..]),
+            );
+        }
         // check the tunnel ID map, find the tunnel ID with the highest rank (highest
         // timestamp, then highest handshake ID as tiebreaker)
         if let Some(local_tunnel_id) = self.tunnel_ids.get(overlay_ip, &self.tunnels) {
@@ -280,6 +290,7 @@ impl TunnelManager {
         if outer_type == OUTER_PACKET_TYPE_DATA {
             // this is a data packet, look up the tunnel and decrypt
             let local_tunnel_id = u32::from_le_bytes(packet[4..8].try_into().unwrap());
+            // TODO: this unwrap can panic in some cases
             let tunnel = self.tunnels.get_mut(&local_tunnel_id).unwrap();
             let result = match tunnel.recv_packet(packet) {
                 Some(content) => content,
@@ -294,6 +305,7 @@ impl TunnelManager {
                     result.remote_cert,
                     &result.content[1..9],
                     &result.content[9..],
+                    &self.conntrack,
                 ) {
                     // packet doesn't pass firewall
                     println!("packet from peer {} did not pass firewall", remote_ip);
