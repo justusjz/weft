@@ -12,7 +12,12 @@ authority. Peers discover each other using lighthouses.
 ## Roadmap
 
 - [ ] Hardening and security review
-- [ ] Firewall
 - [ ] Performance optimization and parallelization
 - [ ] DNS integration
 - [ ] Underlay path selection
+
+## Testing in Docker
+
+```
+sudo docker run -it --rm --volume=/dev/net/tun:/dev/net/tun --cap-add=NET_ADMIN --volume .:/weft debian bash
+```

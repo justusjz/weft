@@ -1,4 +1,3 @@
-use chrono::{DateTime, Utc};
 use polling::{Event, Events, Poller};
 use signal_hook::consts::SIGHUP;
 use std::{
@@ -15,6 +14,7 @@ use tun_rs::DeviceBuilder;
 mod certificate;
 mod config;
 mod encapsulation;
+mod firewall;
 mod hybrid;
 mod manager;
 mod pem;
@@ -53,6 +53,10 @@ enum Command {
         ip: String,
         #[arg(long)]
         duration: u32,
+        #[arg(long)]
+        output: String,
+        #[arg(long)]
+        groups: String,
     },
     Print {
         #[arg(long)]
@@ -105,7 +109,12 @@ fn main() {
             fs::write("ca.crt", public_key.as_pem()).unwrap();
             return;
         }
-        Command::Sign { ip, duration } => {
+        Command::Sign {
+            ip,
+            duration,
+            output,
+            groups,
+        } => {
             let (public_key, secret_key) = hybrid::generate_signature_keypair();
             let ca_secret_key =
                 hybrid::SignatureSecretKey::from_pem(&fs::read_to_string("ca.key").unwrap())
@@ -115,12 +124,12 @@ fn main() {
                     ip: Ipv6Addr::from_str(&ip).unwrap(),
                     not_after: SystemTime::now() + Duration::from_secs(duration as u64),
                     public_key,
-                    groups: vec![],
+                    groups: groups.split(",").map(|g| g.to_owned()).collect(),
                 },
                 &ca_secret_key,
             );
-            fs::write("out.key", secret_key.as_pem()).unwrap();
-            fs::write("out.crt", cert.as_pem()).unwrap();
+            fs::write(format!("{}.key", output), secret_key.as_pem()).unwrap();
+            fs::write(format!("{}.crt", output), cert.as_pem()).unwrap();
             return;
         }
         Command::Print { path } => {
@@ -128,9 +137,9 @@ fn main() {
                 .unwrap();
             let certificate =
                 Certificate::from_pem(&fs::read_to_string(path).unwrap(), &ca).unwrap();
-            let not_after: DateTime<Utc> = certificate.not_after.into();
             println!("IP: {}", certificate.ip);
-            println!("Not After: {:?}", not_after);
+            println!("Not After: {:?}", certificate.not_after);
+            println!("Groups: {}", certificate.groups.join(","));
             return;
         }
         Command::Run { config } => config,
@@ -231,6 +240,7 @@ fn main() {
                                 if config.reload() {
                                     println!("certificate changed, deprecated all tunnels");
                                     tunnel_manager.notify_cert_reload();
+                                    // TODO: shouldn't we also update our IP on the TUN device?
                                 }
                             }
                             Err(e) => {

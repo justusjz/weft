@@ -7,13 +7,13 @@ use std::{
 
 use tun_rs::SyncDevice;
 
-use crate::tunnel::HANDSHAKE_TIMEOUT;
 use crate::{
     Ipv6Packet,
     reliable::PartialIncomingPacket,
     tunnel::{Tunnel, TunnelRole, UnderlayConnection},
 };
 use crate::{config::Config, tunnel::HandshakeState};
+use crate::{firewall::evaluate_firewall, tunnel::HANDSHAKE_TIMEOUT};
 
 pub struct TunnelIdTracker {
     tunnel_ids: BTreeMap<Ipv6Addr, BTreeSet<u32>>,
@@ -281,19 +281,30 @@ impl TunnelManager {
             // this is a data packet, look up the tunnel and decrypt
             let local_tunnel_id = u32::from_le_bytes(packet[4..8].try_into().unwrap());
             let tunnel = self.tunnels.get_mut(&local_tunnel_id).unwrap();
-            let content = match tunnel.recv_packet(packet) {
+            let result = match tunnel.recv_packet(packet) {
                 Some(content) => content,
                 None => return,
             };
-            let message_type = content[0];
-            let overlay_ip = tunnel.get_remote_ip();
+            let remote_ip = result.remote_cert.ip;
+            let message_type = result.content[0];
             if message_type == INNER_PACKET_TYPE_DATA {
+                // TODO: this can actually panic
+                if !evaluate_firewall(
+                    &config.firewall.inbound,
+                    result.remote_cert,
+                    &result.content[1..9],
+                    &result.content[9..],
+                ) {
+                    // packet doesn't pass firewall
+                    println!("packet from peer {} did not pass firewall", remote_ip);
+                    return;
+                }
                 // just a data packet, deliver to TUN directly
                 let packet = Ipv6Packet {
-                    src_addr: overlay_ip,
+                    src_addr: remote_ip,
                     dst_addr: config.pki.certificate_tbs.ip,
-                    basic_header: &content[1..9],
-                    content: &content[9..],
+                    basic_header: &result.content[1..9],
+                    content: &result.content[9..],
                 };
                 tun.send(&packet.as_bytes()).unwrap();
             } else if message_type == INNER_PACKET_TYPE_PING {
@@ -301,24 +312,24 @@ impl TunnelManager {
                 if !config.lighthouse.am_lighthouse {
                     println!(
                         "received lighthouse ping from {}, but I am not a lighthouse",
-                        overlay_ip
+                        remote_ip
                     );
                     return;
                 }
                 // save underlay address to dynamic hostmap for future lookups
-                println!("Received ping from {}, underlay {}", overlay_ip, src_addr);
+                println!("Received ping from {}, underlay {}", remote_ip, src_addr);
                 // TODO: what about dual IPv4/IPv6?
-                self.hostmap.insert(overlay_ip, src_addr);
+                self.hostmap.insert(remote_ip, src_addr);
             } else if message_type == INNER_PACKET_TYPE_QUERY {
                 // respond with underlay address from dynamic hostmap
                 if !config.lighthouse.am_lighthouse {
                     println!(
                         "received lighthouse query from {}, but I am not a lighthouse",
-                        overlay_ip
+                        remote_ip
                     );
                     return;
                 }
-                let parsed_ip = Ipv6Addr::from_octets(content[1..17].try_into().unwrap());
+                let parsed_ip = Ipv6Addr::from_octets(result.content[1..17].try_into().unwrap());
                 let underlay_addr = self.hostmap.get(&parsed_ip).unwrap();
                 let mut response_packet = Vec::new();
                 response_packet.push(INNER_PACKET_TYPE_RESPONSE);
@@ -327,24 +338,25 @@ impl TunnelManager {
                 response_packet.extend_from_slice(underlay_addr.to_string().as_bytes());
                 let rekey = tunnel.send_packet(&response_packet, udp);
                 if rekey {
-                    self.rekey(local_tunnel_id, overlay_ip, config, udp);
+                    self.rekey(local_tunnel_id, remote_ip, config, udp);
                 }
             } else if message_type == INNER_PACKET_TYPE_RESPONSE {
                 // we received a response to one of our lighthouse queries
-                if !config.lighthouse.hosts.contains(&overlay_ip) {
+                if !config.lighthouse.hosts.contains(&remote_ip) {
                     println!(
                         "received lighthouse response from non-lighthouse host {}",
-                        overlay_ip
+                        remote_ip
                     );
                     return;
                 }
-                if content.len() < 18 {
+                if result.content.len() < 18 {
                     println!("lighthouse response was too short");
                     return;
                 }
                 // this unwrap is safe, content always has length 18 at least
-                let query_overlay_ip = Ipv6Addr::from_octets(content[1..17].try_into().unwrap());
-                let underlay_addr_raw = match str::from_utf8(&content[17..]) {
+                let query_overlay_ip =
+                    Ipv6Addr::from_octets(result.content[1..17].try_into().unwrap());
+                let underlay_addr_raw = match str::from_utf8(&result.content[17..]) {
                     Ok(addr) => addr,
                     Err(_) => {
                         println!("lighthouse response contained illegal underlay address");

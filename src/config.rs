@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    fmt::Display,
     fs,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
     str::FromStr,
@@ -32,12 +33,48 @@ struct RawLighthouseConfig {
     hosts: Vec<String>,
 }
 
+#[derive(Deserialize, PartialEq, Copy, Clone)]
+pub enum FirewallProtocol {
+    #[serde(rename = "any")]
+    Any,
+    #[serde(rename = "icmp")]
+    Icmp,
+    #[serde(rename = "udp")]
+    Udp,
+    #[serde(rename = "tcp")]
+    Tcp,
+}
+
+impl Display for FirewallProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self {
+            FirewallProtocol::Any => write!(f, "any"),
+            FirewallProtocol::Icmp => write!(f, "icmp"),
+            FirewallProtocol::Udp => write!(f, "udp"),
+            FirewallProtocol::Tcp => write!(f, "tcp"),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct FirewallRule {
+    pub port: Option<u16>,
+    pub proto: FirewallProtocol,
+    pub groups: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub struct FirewallConfig {
+    pub inbound: Vec<FirewallRule>,
+}
+
 #[derive(Deserialize)]
 struct RawConfig {
     pki: RawPkiConfig,
     listen: ListenConfig,
     lighthouse: RawLighthouseConfig,
     static_host_map: BTreeMap<String, Vec<String>>,
+    firewall: FirewallConfig,
 }
 
 pub struct PkiConfig {
@@ -58,6 +95,7 @@ pub struct Config {
     pub listen: SocketAddrV4,
     pub lighthouse: LighthouseConfig,
     pub static_host_map: BTreeMap<Ipv6Addr, Vec<SocketAddr>>,
+    pub firewall: FirewallConfig,
 }
 
 impl Config {
@@ -115,6 +153,7 @@ impl Config {
                     .map(|host| Ipv6Addr::from_str(host).unwrap())
                     .collect(),
             },
+            firewall: raw.firewall,
         }
     }
 

@@ -61,10 +61,7 @@ pub struct HandshakeReadyState {
     /// Nonce counter for packets we're sending.
     pub counter: u64,
     pub remote_tunnel_id: u32,
-    /// The overlay IP address of our peer, validated with the certificate
-    /// they included in the handshake.
-    remote_ip: Ipv6Addr,
-    remote_certificate_not_after: SystemTime,
+    pub remote_cert: CertificateTBS,
     /// Replay window to detect duplicates in received data.
     pub replay_window: ReplayWindow,
     /// The amount of time until we need to send a keepalive to keep
@@ -131,7 +128,7 @@ impl HandshakeReadyState {
         hkdf: &Hkdf<Sha256>,
         role: TunnelRole,
         remote_tunnel_id: u32,
-        remote_cert: &CertificateTBS,
+        remote_cert: CertificateTBS,
     ) -> HandshakeReadyState {
         let mut initiator_key_raw = [0u8; 32];
         let mut responder_key_raw = [0u8; 32];
@@ -150,8 +147,7 @@ impl HandshakeReadyState {
             },
             counter: 0,
             remote_tunnel_id,
-            remote_ip: remote_cert.ip,
-            remote_certificate_not_after: remote_cert.not_after,
+            remote_cert,
             // initially, the tunnel is assumed to be alive, we don't
             // need to send any keepalives
             recv_keepalive_timeout: None,
@@ -198,6 +194,11 @@ pub struct Tunnel {
     pub has_rekeyed: bool,
     pub is_dead: bool,
     pub underlay: Option<UnderlayConnection>,
+}
+
+pub struct RecvPacketResult<'a> {
+    pub content: Vec<u8>,
+    pub remote_cert: &'a CertificateTBS,
 }
 
 impl Tunnel {
@@ -307,14 +308,7 @@ impl Tunnel {
         }
     }
 
-    pub fn get_remote_ip(&self) -> Ipv6Addr {
-        match &self.handshake_state {
-            HandshakeState::Ready(ready_state) => ready_state.remote_ip,
-            _ => panic!("tunnel is not yet ready"),
-        }
-    }
-
-    pub fn recv_packet(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
+    pub fn recv_packet<'a>(&'a mut self, packet: &[u8]) -> Option<RecvPacketResult<'a>> {
         let ready_state = match &mut self.handshake_state {
             HandshakeState::Ready(ready_state) => ready_state,
             _ => {
@@ -322,7 +316,7 @@ impl Tunnel {
                 return None;
             }
         };
-        if ready_state.remote_certificate_not_after < SystemTime::now() {
+        if ready_state.remote_cert.not_after < SystemTime::now() {
             // the peer's certificate expired, drop this packet and mark
             // the tunnel as dead
             self.is_dead = true;
@@ -342,7 +336,14 @@ impl Tunnel {
             // we have to send a packet within 5 seconds
             ready_state.send_keepalive_timeout = Some(SystemTime::now() + Duration::from_secs(5));
         }
-        if is_keepalive { None } else { Some(content) }
+        if is_keepalive {
+            None
+        } else {
+            Some(RecvPacketResult {
+                content,
+                remote_cert: &ready_state.remote_cert,
+            })
+        }
     }
 
     /// Send a packet over this tunnel.
@@ -359,7 +360,7 @@ impl Tunnel {
                 return false;
             }
         };
-        if ready_state.remote_certificate_not_after < SystemTime::now() {
+        if ready_state.remote_cert.not_after < SystemTime::now() {
             // remote certificate expired, do not send this packet
             self.is_dead = true;
             // also do not request a rekey, that is the task of the peer
@@ -442,7 +443,7 @@ impl Tunnel {
                     .is_some_and(|t| t.le(&now))
                 {
                     // we didn't receive a packet within 10 seconds, terminate the tunnel
-                    println!("tunnel with {} is dead", ready_state.remote_ip);
+                    println!("tunnel with {} is dead", ready_state.remote_cert.ip);
                     self.is_dead = true;
                     return false;
                 }
@@ -602,16 +603,17 @@ impl Tunnel {
                 underlay.incoming = PartialIncomingPacket::Empty {
                     expected_tag: OUTER_PACKET_TYPE_READY,
                 };
+                let remote_ip = remote_certificate.ip;
                 self.handshake_state = HandshakeState::Ready(HandshakeReadyState::new(
                     &hkdf,
                     self.role,
                     remote_tunnel_id,
-                    &remote_certificate,
+                    remote_certificate,
                 ));
                 self.timestamp = Some(remote_timestamp);
                 self.death_time += TUNNEL_TIMEOUT;
 
-                tunnel_ids.add(remote_certificate.ip, self.local_tunnel_id);
+                tunnel_ids.add(remote_ip, self.local_tunnel_id);
             }
             HandshakeState::Initiate {
                 secret_key,
@@ -683,12 +685,12 @@ impl Tunnel {
                 };
 
                 self.send_ready(self.handshake_id, socket, addr);
-
+                let remote_ip = remote_certificate.ip;
                 let mut ready_state = HandshakeReadyState::new(
                     &hkdf,
                     self.role,
                     remote_tunnel_id,
-                    &remote_certificate,
+                    remote_certificate,
                 );
                 // we now have the shared_secret, so we can process the outgoing packet queue
                 for packet in &self.outgoing_queue {
@@ -698,7 +700,7 @@ impl Tunnel {
                 self.handshake_state = HandshakeState::Ready(ready_state);
                 self.death_time += TUNNEL_TIMEOUT;
                 // this tunnel is ready for sending
-                tunnel_ids.add(remote_certificate.ip, self.local_tunnel_id);
+                tunnel_ids.add(remote_ip, self.local_tunnel_id);
             }
             HandshakeState::Ready(ready_state) => {
                 // TODO: I think we might want to authenticate these ready messages?
@@ -708,7 +710,7 @@ impl Tunnel {
                     // handshake is complete, stop retransmitting
                     underlay.outgoing = None;
                     // this tunnel is ready for sending
-                    tunnel_ids.add(ready_state.remote_ip, ready_state.remote_tunnel_id);
+                    tunnel_ids.add(ready_state.remote_cert.ip, ready_state.remote_tunnel_id);
                 }
                 if let TunnelRole::Initiator { desired_ip: _ } = self.role {
                     // send ready to prevent any further messages
