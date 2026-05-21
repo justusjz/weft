@@ -11,11 +11,13 @@ use sha2::Sha256;
 use crate::{
     certificate::{Certificate, CertificateError, CertificateTBS},
     config::Config,
+    conntrack::Conntrack,
     encapsulation::{decapsulate_packet, encapsulate_packet},
+    firewall::{PacketConnData, passes_firewall, passes_static_firewall},
     hybrid,
     manager::{
-        OUTER_PACKET_TYPE_INITIATE, OUTER_PACKET_TYPE_READY, OUTER_PACKET_TYPE_RESPOND,
-        TunnelIdTracker,
+        INNER_PACKET_TYPE_DATA, OUTER_PACKET_TYPE_INITIATE, OUTER_PACKET_TYPE_READY,
+        OUTER_PACKET_TYPE_RESPOND, TunnelIdTracker,
     },
     reader::Reader,
     reliable::{OutgoingPacket, PartialIncomingPacket},
@@ -308,7 +310,12 @@ impl Tunnel {
         }
     }
 
-    pub fn recv_packet<'a>(&'a mut self, packet: &[u8]) -> Option<RecvPacketResult<'a>> {
+    pub fn recv_packet<'a>(
+        &'a mut self,
+        packet: &[u8],
+        conntrack: &mut Conntrack,
+        config: &Config,
+    ) -> Option<RecvPacketResult<'a>> {
         let ready_state = match &mut self.handshake_state {
             HandshakeState::Ready(ready_state) => ready_state,
             _ => {
@@ -336,6 +343,24 @@ impl Tunnel {
             // we have to send a packet within 5 seconds
             ready_state.send_keepalive_timeout = Some(SystemTime::now() + Duration::from_secs(5));
         }
+        // check firewall, be careful with keepalives
+        if !is_keepalive && content[0] == INNER_PACKET_TYPE_DATA {
+            // TODO: this could panic
+            let conn_data = PacketConnData::extract(&content[1..9], &content[9..]);
+            if !passes_firewall(
+                &config.firewall.inbound,
+                &ready_state.remote_cert,
+                conn_data,
+                conntrack,
+            ) {
+                // packet doesn't pass firewall
+                println!(
+                    "packet from peer {} did not pass firewall",
+                    ready_state.remote_cert.ip
+                );
+                return None;
+            }
+        }
         if is_keepalive {
             None
         } else {
@@ -346,11 +371,43 @@ impl Tunnel {
         }
     }
 
+    fn send_packet_internal(
+        packet: &[u8],
+        udp: &UdpSocket,
+        ready_state: &mut HandshakeReadyState,
+        underlay_addr: SocketAddr,
+        conntrack: &mut Conntrack,
+        config: &Config,
+    ) {
+        // pay attention to keepalives
+        if packet.len() > 0 && packet[0] == INNER_PACKET_TYPE_DATA {
+            // TODO: this may panic
+            let conn_data = PacketConnData::extract(&packet[1..9], &packet[9..]);
+            // check if return packet would pass through static firewall
+            if !passes_static_firewall(
+                &config.firewall.inbound,
+                &ready_state.remote_cert,
+                conn_data.swap(),
+            ) {
+                // otherwise, add a conntrack rule
+                conntrack.insert_outgoing(ready_state.remote_cert.ip, conn_data);
+            }
+        }
+
+        encapsulate_packet(packet, udp, ready_state, underlay_addr);
+    }
+
     /// Send a packet over this tunnel.
     /// Returns true if a rekey should be performed. A rekey will never be
     /// requested when sending keepalive packets.
     #[must_use]
-    pub fn send_packet(&mut self, content: &[u8], udp: &UdpSocket) -> bool {
+    pub fn send_packet(
+        &mut self,
+        content: &[u8],
+        udp: &UdpSocket,
+        conntrack: &mut Conntrack,
+        config: &Config,
+    ) -> bool {
         let ready_state = match &mut self.handshake_state {
             HandshakeState::Ready(ready_state) => ready_state,
             _ => {
@@ -367,11 +424,13 @@ impl Tunnel {
             // (they would trigger a rekey anyways if their certificate changed)
             return false;
         }
-        encapsulate_packet(
+        Tunnel::send_packet_internal(
             &content,
             &udp,
             ready_state,
             self.underlay.as_ref().unwrap().underlay_addr,
+            conntrack,
+            config,
         );
         // we sent a packet, we don't need to send a keepalive for now
         ready_state.send_keepalive_timeout = None;
@@ -424,7 +483,12 @@ impl Tunnel {
     /// Afterwards, check tunnel.is_dead to determine whether to remove the tunnel.
     /// Returns true if the lighthouse query timer expired.
     #[must_use]
-    pub fn handle_timeout(&mut self, udp: &UdpSocket) -> bool {
+    pub fn handle_timeout(
+        &mut self,
+        udp: &UdpSocket,
+        conntrack: &mut Conntrack,
+        config: &Config,
+    ) -> bool {
         let now = SystemTime::now();
         // handle tunnel timeouts
         if self.death_time.le(&now) {
@@ -454,7 +518,7 @@ impl Tunnel {
                     // we don't have real traffic to send, send a keepalive
                     println!("debug: sending keepalive!");
                     // this is a keepalive, it can never trigger a rekey
-                    let _ = self.send_packet(&[], udp);
+                    let _ = self.send_packet(&[], udp, conntrack, config);
                     // we don't need to reset `send_keepalive_timeout` here, that's
                     // handled by `send_packet` already
                 }
@@ -488,6 +552,7 @@ impl Tunnel {
         addr: SocketAddr,
         config: &Config,
         tunnel_ids: &mut TunnelIdTracker,
+        conntrack: &mut Conntrack,
     ) {
         let underlay = match self.underlay.as_mut() {
             Some(underlay) => underlay,
@@ -694,7 +759,14 @@ impl Tunnel {
                 );
                 // we now have the shared_secret, so we can process the outgoing packet queue
                 for packet in &self.outgoing_queue {
-                    encapsulate_packet(packet, socket, &mut ready_state, underlay_addr);
+                    Tunnel::send_packet_internal(
+                        packet,
+                        socket,
+                        &mut ready_state,
+                        underlay_addr,
+                        conntrack,
+                        config,
+                    );
                 }
                 self.outgoing_queue.clear();
                 self.handshake_state = HandshakeState::Ready(ready_state);

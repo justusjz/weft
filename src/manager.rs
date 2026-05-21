@@ -7,15 +7,14 @@ use std::{
 
 use tun_rs::SyncDevice;
 
+use crate::tunnel::HANDSHAKE_TIMEOUT;
 use crate::{
     Ipv6Packet,
     conntrack::Conntrack,
-    firewall::PacketConnData,
     reliable::PartialIncomingPacket,
     tunnel::{Tunnel, TunnelRole, UnderlayConnection},
 };
 use crate::{config::Config, tunnel::HandshakeState};
-use crate::{firewall::evaluate_firewall, tunnel::HANDSHAKE_TIMEOUT};
 
 pub struct TunnelIdTracker {
     tunnel_ids: BTreeMap<Ipv6Addr, BTreeSet<u32>>,
@@ -82,7 +81,7 @@ pub const OUTER_PACKET_TYPE_RESPOND: u8 = 2;
 pub const OUTER_PACKET_TYPE_READY: u8 = 4;
 pub const OUTER_PACKET_TYPE_DATA: u8 = 5;
 
-const INNER_PACKET_TYPE_DATA: u8 = 0;
+pub const INNER_PACKET_TYPE_DATA: u8 = 0;
 const INNER_PACKET_TYPE_PING: u8 = 1;
 const INNER_PACKET_TYPE_QUERY: u8 = 2;
 const INNER_PACKET_TYPE_RESPONSE: u8 = 3;
@@ -142,7 +141,7 @@ impl TunnelManager {
         // handle timeouts for all tunnels
         for tunnel in self.tunnels.values_mut() {
             // `handle_timeout` returns true if the lighthouse query timer for this tunnel expired
-            if tunnel.handle_timeout(udp) {
+            if tunnel.handle_timeout(udp, &mut self.conntrack, config) {
                 match tunnel.role {
                     TunnelRole::Initiator { desired_ip } => {
                         pending_lighthouse_queries.insert(desired_ip);
@@ -207,15 +206,6 @@ impl TunnelManager {
             // drop all routers request
             return;
         }
-        if packet[0] == INNER_PACKET_TYPE_DATA {
-            // TODO: only do this if there is no static firewall rule allowing
-            // response packets to this already, otherwise we're just trashing
-            // our conntrack table
-            self.conntrack.insert_outgoing(
-                *overlay_ip,
-                PacketConnData::extract(&packet[1..9], &packet[9..]),
-            );
-        }
         // check the tunnel ID map, find the tunnel ID with the highest rank (highest
         // timestamp, then highest handshake ID as tiebreaker)
         if let Some(local_tunnel_id) = self.tunnel_ids.get(overlay_ip, &self.tunnels) {
@@ -223,7 +213,7 @@ impl TunnelManager {
             let tunnel = self.tunnels.get_mut(&local_tunnel_id).unwrap();
             // `send_packet` returns true if a rekey is necessary, which is the case
             // if the tunnel has been open too long (> 14 minutes)
-            let perform_rekey = tunnel.send_packet(packet, udp);
+            let perform_rekey = tunnel.send_packet(packet, udp, &mut self.conntrack, config);
             if perform_rekey {
                 self.rekey(local_tunnel_id, *overlay_ip, config, udp);
             }
@@ -298,25 +288,13 @@ impl TunnelManager {
             let local_tunnel_id = u32::from_le_bytes(packet[4..8].try_into().unwrap());
             // TODO: this unwrap can panic in some cases
             let tunnel = self.tunnels.get_mut(&local_tunnel_id).unwrap();
-            let result = match tunnel.recv_packet(packet) {
+            let result = match tunnel.recv_packet(packet, &mut self.conntrack, config) {
                 Some(content) => content,
                 None => return,
             };
             let remote_ip = result.remote_cert.ip;
             let message_type = result.content[0];
             if message_type == INNER_PACKET_TYPE_DATA {
-                // TODO: this can actually panic
-                if !evaluate_firewall(
-                    &config.firewall.inbound,
-                    result.remote_cert,
-                    &result.content[1..9],
-                    &result.content[9..],
-                    &self.conntrack,
-                ) {
-                    // packet doesn't pass firewall
-                    println!("packet from peer {} did not pass firewall", remote_ip);
-                    return;
-                }
                 // just a data packet, deliver to TUN directly
                 let packet = Ipv6Packet {
                     src_addr: remote_ip,
@@ -354,7 +332,7 @@ impl TunnelManager {
                 response_packet.extend_from_slice(&parsed_ip.octets());
                 // TODO: we might want to choose a different encoding?
                 response_packet.extend_from_slice(underlay_addr.to_string().as_bytes());
-                let rekey = tunnel.send_packet(&response_packet, udp);
+                let rekey = tunnel.send_packet(&response_packet, udp, &mut self.conntrack, config);
                 if rekey {
                     self.rekey(local_tunnel_id, remote_ip, config, udp);
                 }
@@ -442,6 +420,13 @@ impl TunnelManager {
         let tunnel = self.tunnels.get_mut(&local_tunnel_id).unwrap();
         // the tunnel handles the fragment itself, reassembles it, and performs
         // the necessary handshake steps
-        tunnel.add_fragment(packet, udp, src_addr, config, &mut self.tunnel_ids);
+        tunnel.add_fragment(
+            packet,
+            udp,
+            src_addr,
+            config,
+            &mut self.tunnel_ids,
+            &mut self.conntrack,
+        );
     }
 }

@@ -50,20 +50,13 @@ impl PacketConnData {
     }
 }
 
-pub fn evaluate_firewall(
+pub fn passes_static_firewall(
     rules: &Vec<FirewallRule>,
     remote_cert: &CertificateTBS,
-    basic_header: &[u8],
-    content: &[u8],
-    conntrack: &Conntrack,
+    conn_data: PacketConnData,
 ) -> bool {
-    let result = PacketConnData::extract(basic_header, content);
-    if conntrack.is_allowed(remote_cert.ip, result) {
-        // allow any packet that belongs to an existing connection
-        return true;
-    }
     for rule in rules {
-        match result {
+        match conn_data {
             PacketConnData::Icmp => {
                 if rule.proto != FirewallProtocol::Any && rule.proto != FirewallProtocol::Icmp {
                     // proto mismatch
@@ -116,4 +109,17 @@ pub fn evaluate_firewall(
         }
     }
     return false;
+}
+
+pub fn passes_firewall(
+    rules: &Vec<FirewallRule>,
+    remote_cert: &CertificateTBS,
+    conn_data: PacketConnData,
+    conntrack: &Conntrack,
+) -> bool {
+    if conntrack.is_allowed(remote_cert.ip, conn_data) {
+        // allow any packet that belongs to an existing connection
+        return true;
+    }
+    passes_static_firewall(rules, remote_cert, conn_data)
 }
