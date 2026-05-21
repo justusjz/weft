@@ -110,6 +110,7 @@ impl TunnelManager {
         [
             self.next_lighthouse_ping,
             self.tunnels.values().map(|t| t.get_timeout()).min(),
+            Some(self.conntrack.get_timeout()),
         ]
         .iter()
         .flatten()
@@ -154,6 +155,8 @@ impl TunnelManager {
         for desired_ip in pending_lighthouse_queries {
             self.send_query(&desired_ip, udp, config);
         }
+        // handle expired conntrack entries
+        self.conntrack.handle_timeout();
         // remove all dead tunnels
         self.tunnels.retain(|_id, tunnel| !tunnel.is_dead);
         // remove dangling overlay IP -> tunnel ID mappings
@@ -205,6 +208,9 @@ impl TunnelManager {
             return;
         }
         if packet[0] == INNER_PACKET_TYPE_DATA {
+            // TODO: only do this if there is no static firewall rule allowing
+            // response packets to this already, otherwise we're just trashing
+            // our conntrack table
             self.conntrack.insert_outgoing(
                 *overlay_ip,
                 PacketConnData::extract(&packet[1..9], &packet[9..]),

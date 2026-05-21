@@ -17,12 +17,15 @@ authentication).
 
 ## Roadmap
 
-- [ ] Firewall connection tracking
+- [ ] Packet format refactor
+- [ ] External routes
+- [ ] Explicit Congestion Notification Support
+- [ ] Relays
 - [ ] Hardening and security review
 - [ ] Performance optimization and parallelization
 
 ## Testing in Docker
 
 ```
-sudo docker run -it --rm --volume=/dev/net/tun:/dev/net/tun --cap-add=NET_ADMIN --volume .:/weft debian bash
+sudo docker run -it --rm --volume=/dev/net/tun:/dev/net/tun --cap-add=NET_ADMIN -w /weft -v .:/weft debian bash
 ```

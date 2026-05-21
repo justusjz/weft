@@ -4,7 +4,7 @@ use crate::{
     conntrack::Conntrack,
 };
 
-#[derive(PartialEq, Eq, Debug, Copy, Clone, PartialOrd, Ord)]
+#[derive(PartialEq, Eq, Debug, Copy, Clone, PartialOrd, Ord, Hash)]
 pub enum PacketConnData {
     Invalid,
     Icmp,
