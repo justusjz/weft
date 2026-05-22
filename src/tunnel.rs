@@ -16,9 +16,10 @@ use crate::{
     firewall::{PacketConnData, passes_firewall, passes_static_firewall},
     handshake::{HandshakeInit, HandshakeRespond},
     hybrid,
-    manager::{
+    manager::TunnelIdTracker,
+    packet::{
         INNER_PACKET_TYPE_DATA, OUTER_PACKET_TYPE_INITIATE, OUTER_PACKET_TYPE_READY,
-        OUTER_PACKET_TYPE_RESPOND, TunnelIdTracker,
+        OUTER_PACKET_TYPE_RESPOND,
     },
     reliable::{OutgoingPacket, PartialIncomingPacket},
     replay::ReplayWindow,
@@ -332,7 +333,7 @@ impl Tunnel {
         // check firewall, be careful with keepalives
         if !is_keepalive && content[0] == INNER_PACKET_TYPE_DATA {
             // TODO: this could panic
-            let conn_data = PacketConnData::extract(&content[1..9], &content[9..]);
+            let conn_data = PacketConnData::extract(&content[0..8], &content[8..]);
             if !passes_firewall(
                 &config.firewall.inbound,
                 &ready_state.remote_cert,
@@ -368,7 +369,7 @@ impl Tunnel {
         // pay attention to keepalives
         if packet.len() > 0 && packet[0] == INNER_PACKET_TYPE_DATA {
             // TODO: this may panic
-            let conn_data = PacketConnData::extract(&packet[1..9], &packet[9..]);
+            let conn_data = PacketConnData::extract(&packet[0..8], &packet[8..]);
             // check if return packet would pass through static firewall
             if !passes_static_firewall(
                 &config.firewall.inbound,

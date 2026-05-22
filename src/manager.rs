@@ -7,14 +7,21 @@ use std::{
 
 use tun_rs::SyncDevice;
 
-use crate::tunnel::HANDSHAKE_TIMEOUT;
 use crate::{
     Ipv6Packet,
     conntrack::Conntrack,
+    packet::{
+        INNER_PACKET_TYPE_DATA, INNER_PACKET_TYPE_RESPONSE, MASK_INNER_PACKET_TYPE,
+        MASK_OUTER_PACKET_TYPE, OUTER_PACKET_TYPE_INITIATE,
+    },
     reliable::PartialIncomingPacket,
     tunnel::{Tunnel, TunnelRole, UnderlayConnection},
 };
 use crate::{config::Config, tunnel::HandshakeState};
+use crate::{
+    packet::{INNER_PACKET_TYPE_PING, INNER_PACKET_TYPE_QUERY, OUTER_PACKET_TYPE_DATA},
+    tunnel::HANDSHAKE_TIMEOUT,
+};
 
 pub struct TunnelIdTracker {
     tunnel_ids: BTreeMap<Ipv6Addr, BTreeSet<u32>>,
@@ -75,16 +82,6 @@ pub struct TunnelManager {
     next_lighthouse_ping: Option<SystemTime>,
     conntrack: Conntrack,
 }
-
-pub const OUTER_PACKET_TYPE_INITIATE: u8 = 1;
-pub const OUTER_PACKET_TYPE_RESPOND: u8 = 2;
-pub const OUTER_PACKET_TYPE_READY: u8 = 4;
-pub const OUTER_PACKET_TYPE_DATA: u8 = 5;
-
-pub const INNER_PACKET_TYPE_DATA: u8 = 0;
-const INNER_PACKET_TYPE_PING: u8 = 1;
-const INNER_PACKET_TYPE_QUERY: u8 = 2;
-const INNER_PACKET_TYPE_RESPONSE: u8 = 3;
 
 const LIGHTHOUSE_PING_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -282,7 +279,7 @@ impl TunnelManager {
         tun: &SyncDevice,
         config: &Config,
     ) {
-        let outer_type = packet[0];
+        let outer_type = packet[0] & MASK_OUTER_PACKET_TYPE;
         if outer_type == OUTER_PACKET_TYPE_DATA {
             // this is a data packet, look up the tunnel and decrypt
             let local_tunnel_id = u32::from_le_bytes(packet[4..8].try_into().unwrap());
@@ -293,14 +290,14 @@ impl TunnelManager {
                 None => return,
             };
             let remote_ip = result.remote_cert.ip;
-            let message_type = result.content[0];
+            let message_type = result.content[0] & MASK_INNER_PACKET_TYPE;
             if message_type == INNER_PACKET_TYPE_DATA {
                 // just a data packet, deliver to TUN directly
                 let packet = Ipv6Packet {
                     src_addr: remote_ip,
                     dst_addr: config.pki.certificate_tbs.ip,
-                    basic_header: &result.content[1..9],
-                    content: &result.content[9..],
+                    basic_header: &result.content[0..8],
+                    content: &result.content[8..],
                 };
                 tun.send(&packet.as_bytes()).unwrap();
             } else if message_type == INNER_PACKET_TYPE_PING {

@@ -4,7 +4,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use crate::{manager::OUTER_PACKET_TYPE_DATA, reader::Reader};
+use crate::packet::{MASK_OUTER_PACKET_TYPE, OUTER_PACKET_TYPE_DATA};
 
 pub struct OutgoingPacket {
     data: Vec<u8>,
@@ -105,37 +105,36 @@ impl PartialIncomingPacket {
                 fragments: _,
             } => *tag,
         };
-        let mut reader = Reader::new(fragment);
-        let new_tag = reader.read_u8()?;
-        if new_tag != expected_tag {
+        let new_outer_type = fragment[0] & MASK_OUTER_PACKET_TYPE;
+        if new_outer_type != expected_tag {
             // unexpected handshake packet tag
             return None;
         }
-        if new_tag == OUTER_PACKET_TYPE_DATA {
+        if new_outer_type == OUTER_PACKET_TYPE_DATA {
             panic!("cannot reassemble data packet")
         }
-        let seq = reader.read_u8()? as usize;
-        let total = reader.read_u8()? as usize;
+        let seq = fragment[1] as usize;
+        let total = fragment[2] as usize;
         if seq >= total {
             println!("unexpected seq {} greater than total {}", seq, total);
             return None;
         }
-        // skip reserved
-        reader.read_u8()?;
-        let _ = reader.read_u128()?;
-        let data = reader.read_all().to_vec();
+        let data = &fragment[20..];
         match self {
             // already handled above
             PartialIncomingPacket::Blocked => unreachable!(),
             PartialIncomingPacket::Empty { expected_tag: _ } => {
                 if total == 1 {
                     // this is the only packet, we're already done
-                    return Some(IncomingPacket { tag: new_tag, data });
+                    return Some(IncomingPacket {
+                        tag: new_outer_type,
+                        data: data.to_owned(),
+                    });
                 }
                 let mut fragments = vec![None; total];
-                fragments[seq] = Some(data);
+                fragments[seq] = Some(data.to_owned());
                 *self = PartialIncomingPacket::Incoming {
-                    tag: new_tag,
+                    tag: new_outer_type,
                     total_fragments: total,
                     fragments: fragments,
                 };
@@ -151,8 +150,10 @@ impl PartialIncomingPacket {
                     // illegal fragment, there should not be fragment count mismatches
                     return None;
                 }
-                fragments[seq] = Some(data);
+                fragments[seq] = Some(data.to_owned());
+                // check if we have all fragments
                 if fragments.iter().all(|f| f.is_some()) {
+                    // if so, reassemble packet
                     let mut result = Vec::new();
                     for frag in fragments {
                         result.extend_from_slice(frag.as_ref().unwrap());

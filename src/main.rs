@@ -19,8 +19,8 @@ mod firewall;
 mod handshake;
 mod hybrid;
 mod manager;
+mod packet;
 mod pem;
-mod reader;
 mod reliable;
 mod replay;
 mod tunnel;
@@ -30,6 +30,7 @@ use config::Config;
 use crate::{
     certificate::{Certificate, CertificateTBS},
     manager::TunnelManager,
+    packet::{INNER_PACKET_TYPE_DATA, MASK_INNER_PACKET_TYPE},
 };
 
 use clap::Parser;
@@ -83,12 +84,17 @@ impl<'a> Ipv6Packet<'a> {
     }
 
     fn as_bytes(&self) -> Vec<u8> {
+        if self.basic_header[0] & MASK_INNER_PACKET_TYPE != INNER_PACKET_TYPE_DATA {
+            panic!("expected inner packet type of data when encoding IPv6 packet")
+        }
         let mut packet = Vec::new();
         packet.resize(40 + self.content.len(), 0);
         packet[0..8].copy_from_slice(self.basic_header);
         packet[8..24].copy_from_slice(&self.src_addr.octets());
         packet[24..40].copy_from_slice(&self.dst_addr.octets());
         packet[40..].copy_from_slice(self.content);
+        // add IPv6 version back
+        packet[0] = 96 | (packet[0] & !MASK_INNER_PACKET_TYPE);
         packet
     }
 }
@@ -211,8 +217,11 @@ fn main() {
                                 // transmit this packet via UDP
                                 let packet = Ipv6Packet::parse(&buf[0..len]);
                                 let mut content = Vec::new();
-                                content.push(0); // TODO: this should probably not be here
-                                content.extend_from_slice(packet.basic_header);
+                                content.push(
+                                    INNER_PACKET_TYPE_DATA
+                                        | (packet.basic_header[0] & !MASK_INNER_PACKET_TYPE),
+                                );
+                                content.extend_from_slice(&packet.basic_header[1..]);
                                 content.extend_from_slice(packet.content);
                                 tunnel_manager.send_packet(
                                     &packet.dst_addr,

@@ -2,7 +2,7 @@ use std::net::{SocketAddr, UdpSocket};
 
 use chacha20poly1305::{KeyInit, aead::Aead};
 
-use crate::tunnel::HandshakeReadyState;
+use crate::{packet::OUTER_PACKET_TYPE_DATA, tunnel::HandshakeReadyState};
 
 /// Encapsulate `packet` using the keys in `ready_state` and send it
 /// to `underlay_addr` via the `udp` socket.
@@ -21,16 +21,17 @@ pub fn encapsulate_packet(
     let encrypted = cipher.encrypt(nonce, packet.as_ref()).unwrap();
     let mut packet = Vec::<u8>::new();
     // packet type
-    packet.push(5);
+    packet.push(OUTER_PACKET_TYPE_DATA);
     // reserved
     packet.push(0);
     packet.push(0);
     packet.push(0);
     // tunnel ID
-    packet.extend_from_slice(&u32::to_le_bytes(ready_state.remote_tunnel_id));
+    packet.extend_from_slice(&ready_state.remote_tunnel_id.to_le_bytes());
     // nonce
-    packet.extend_from_slice(&u64::to_le_bytes(counter));
+    packet.extend_from_slice(&counter.to_le_bytes());
     // actual data
+    // TODO: we can eliminate this copy here
     packet.extend_from_slice(&encrypted);
     udp.send_to(&packet, underlay_addr).unwrap();
 }
