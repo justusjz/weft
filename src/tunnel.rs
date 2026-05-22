@@ -561,7 +561,6 @@ impl Tunnel {
                     // not an init packet, ignore
                     return;
                 }
-                println!("Received handshake step 1");
                 let init = match HandshakeInit::parse(
                     &incoming_packet.data,
                     &config.pki.ca,
@@ -614,7 +613,6 @@ impl Tunnel {
                     // not a respond packet, ignore
                     return;
                 }
-                println!("Received handshake step 2");
                 // our initiation was received
                 underlay.outgoing = None;
                 let respond = match HandshakeRespond::parse(

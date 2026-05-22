@@ -17,7 +17,6 @@ authentication).
 
 ## Roadmap
 
-- [ ] Packet format refactor
 - [ ] External routes
 - [ ] Explicit Congestion Notification Support
 - [ ] Relays

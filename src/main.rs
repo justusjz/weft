@@ -14,6 +14,7 @@ use tun_rs::DeviceBuilder;
 mod certificate;
 mod config;
 mod conntrack;
+mod control;
 mod encapsulation;
 mod firewall;
 mod handshake;

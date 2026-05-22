@@ -10,18 +10,16 @@ use tun_rs::SyncDevice;
 use crate::{
     Ipv6Packet,
     conntrack::Conntrack,
+    control::ControlMessage,
     packet::{
-        INNER_PACKET_TYPE_DATA, INNER_PACKET_TYPE_RESPONSE, MASK_INNER_PACKET_TYPE,
+        INNER_PACKET_TYPE_DATA, INNER_PACKET_TYPE_MSG, MASK_INNER_PACKET_TYPE,
         MASK_OUTER_PACKET_TYPE, OUTER_PACKET_TYPE_INITIATE,
     },
     reliable::PartialIncomingPacket,
     tunnel::{Tunnel, TunnelRole, UnderlayConnection},
 };
 use crate::{config::Config, tunnel::HandshakeState};
-use crate::{
-    packet::{INNER_PACKET_TYPE_PING, INNER_PACKET_TYPE_QUERY, OUTER_PACKET_TYPE_DATA},
-    tunnel::HANDSHAKE_TIMEOUT,
-};
+use crate::{packet::OUTER_PACKET_TYPE_DATA, tunnel::HANDSHAKE_TIMEOUT};
 
 pub struct TunnelIdTracker {
     tunnel_ids: BTreeMap<Ipv6Addr, BTreeSet<u32>>,
@@ -126,8 +124,7 @@ impl TunnelManager {
         if let Some(next_lighthouse_ping) = self.next_lighthouse_ping {
             if next_lighthouse_ping.le(&SystemTime::now()) {
                 println!("Lighthouse ping");
-                let mut packet = Vec::new();
-                packet.push(INNER_PACKET_TYPE_PING);
+                let packet = ControlMessage::LighthousePing.encode();
                 for lighthouse in &config.lighthouse.hosts {
                     self.send_packet(lighthouse, &packet, false, udp, config);
                 }
@@ -263,9 +260,10 @@ impl TunnelManager {
         if config.lighthouse.hosts.len() == 0 {
             panic!("cannot call send_query when lighthouse.hosts is empty");
         }
-        let mut packet = Vec::new();
-        packet.push(INNER_PACKET_TYPE_QUERY);
-        packet.extend_from_slice(&query_overlay_ip.octets());
+        let packet = ControlMessage::LighthouseQuery {
+            overlay_ip: *query_overlay_ip,
+        }
+        .encode();
         for lighthouse in &config.lighthouse.hosts {
             self.send_packet(lighthouse, &packet, false, udp, config);
         }
@@ -300,73 +298,70 @@ impl TunnelManager {
                     content: &result.content[8..],
                 };
                 tun.send(&packet.as_bytes()).unwrap();
-            } else if message_type == INNER_PACKET_TYPE_PING {
-                // we received a lighthouse ping
-                if !config.lighthouse.am_lighthouse {
-                    println!(
-                        "received lighthouse ping from {}, but I am not a lighthouse",
-                        remote_ip
-                    );
-                    return;
-                }
-                // save underlay address to dynamic hostmap for future lookups
-                println!("Received ping from {}, underlay {}", remote_ip, src_addr);
-                // TODO: what about dual IPv4/IPv6?
-                self.hostmap.insert(remote_ip, src_addr);
-            } else if message_type == INNER_PACKET_TYPE_QUERY {
-                // respond with underlay address from dynamic hostmap
-                if !config.lighthouse.am_lighthouse {
-                    println!(
-                        "received lighthouse query from {}, but I am not a lighthouse",
-                        remote_ip
-                    );
-                    return;
-                }
-                let parsed_ip = Ipv6Addr::from_octets(result.content[1..17].try_into().unwrap());
-                let underlay_addr = self.hostmap.get(&parsed_ip).unwrap();
-                let mut response_packet = Vec::new();
-                response_packet.push(INNER_PACKET_TYPE_RESPONSE);
-                response_packet.extend_from_slice(&parsed_ip.octets());
-                // TODO: we might want to choose a different encoding?
-                response_packet.extend_from_slice(underlay_addr.to_string().as_bytes());
-                let rekey = tunnel.send_packet(&response_packet, udp, &mut self.conntrack, config);
-                if rekey {
-                    self.rekey(local_tunnel_id, remote_ip, config, udp);
-                }
-            } else if message_type == INNER_PACKET_TYPE_RESPONSE {
-                // we received a response to one of our lighthouse queries
-                if !config.lighthouse.hosts.contains(&remote_ip) {
-                    println!(
-                        "received lighthouse response from non-lighthouse host {}",
-                        remote_ip
-                    );
-                    return;
-                }
-                if result.content.len() < 18 {
-                    println!("lighthouse response was too short");
-                    return;
-                }
-                // this unwrap is safe, content always has length 18 at least
-                let query_overlay_ip =
-                    Ipv6Addr::from_octets(result.content[1..17].try_into().unwrap());
-                let underlay_addr_raw = match str::from_utf8(&result.content[17..]) {
-                    Ok(addr) => addr,
-                    Err(_) => {
-                        println!("lighthouse response contained illegal underlay address");
-                        return;
-                    }
+            } else if message_type == INNER_PACKET_TYPE_MSG {
+                // we received a control message
+                let msg = match ControlMessage::decode(&result.content[1..]) {
+                    Ok(msg) => msg,
+                    Err(_) => return,
                 };
-                let underlay_addr = match SocketAddr::from_str(underlay_addr_raw) {
-                    Ok(addr) => addr,
-                    Err(_) => {
-                        println!("lighthouse response contained illegal underlay address");
-                        return;
+                match msg {
+                    ControlMessage::LighthousePing => {
+                        // we received a lighthouse ping
+                        if !config.lighthouse.am_lighthouse {
+                            println!(
+                                "received lighthouse ping from {}, but I am not a lighthouse",
+                                remote_ip
+                            );
+                            return;
+                        }
+                        // save underlay address to dynamic hostmap for future lookups
+                        println!("Received ping from {}, underlay {}", remote_ip, src_addr);
+                        // TODO: what about dual IPv4/IPv6?
+                        self.hostmap.insert(remote_ip, src_addr);
                     }
-                };
-                // let every tunnel handle this lighthouse response, they check themselves
-                // if they expected this response
-                for tunnel in self.tunnels.values_mut() {
-                    tunnel.handle_lighthouse_response(query_overlay_ip, underlay_addr, config, udp);
+                    ControlMessage::LighthouseQuery { overlay_ip } => {
+                        if !config.lighthouse.am_lighthouse {
+                            println!(
+                                "received lighthouse query from {}, but I am not a lighthouse",
+                                remote_ip
+                            );
+                            return;
+                        }
+                        // respond with underlay address from dynamic hostmap
+                        let underlay_addr = self.hostmap.get(&overlay_ip).unwrap();
+                        let response_packet = ControlMessage::LighthouseResponse {
+                            overlay_ip,
+                            addrs: vec![*underlay_addr],
+                        }
+                        .encode();
+                        let rekey =
+                            tunnel.send_packet(&response_packet, udp, &mut self.conntrack, config);
+                        if rekey {
+                            self.rekey(local_tunnel_id, remote_ip, config, udp);
+                        }
+                    }
+                    ControlMessage::LighthouseResponse { overlay_ip, addrs } => {
+                        // we received a response to one of our lighthouse queries
+                        if !config.lighthouse.hosts.contains(&remote_ip) {
+                            println!(
+                                "received lighthouse response from non-lighthouse host {}",
+                                remote_ip
+                            );
+                            return;
+                        }
+                        if addrs.len() != 1 {
+                            println!(
+                                "received {} underlay addresses from lighthouse, but expected 1",
+                                addrs.len()
+                            );
+                            return;
+                        }
+                        // let every tunnel handle this lighthouse response, they check themselves
+                        // if they expected this response
+                        for tunnel in self.tunnels.values_mut() {
+                            tunnel.handle_lighthouse_response(overlay_ip, addrs[0], config, udp);
+                        }
+                    }
                 }
             }
             return;
