@@ -26,18 +26,6 @@ impl<'a> Reader<'a> {
         Some(self.read(1)?[0])
     }
 
-    /// Read a u32 from this reader. If there are too few bytes left,
-    /// it returns `None`.
-    pub fn read_u32(&mut self) -> Option<u32> {
-        Some(u32::from_le_bytes(self.read(4)?.try_into().unwrap()))
-    }
-
-    /// Read a u64 from this reader. If there are too few bytes left,
-    /// it returns `None`.
-    pub fn read_u64(&mut self) -> Option<u64> {
-        Some(u64::from_le_bytes(self.read(8)?.try_into().unwrap()))
-    }
-
     /// Read a u128 from this reader. If there are too few bytes left,
     /// it returns `None`.
     pub fn read_u128(&mut self) -> Option<u128> {

@@ -86,7 +86,6 @@ pub enum PartialIncomingPacket {
 
 pub struct IncomingPacket {
     pub tag: u8,
-    pub handshake_id: u128,
     pub data: Vec<u8>,
 }
 
@@ -123,7 +122,7 @@ impl PartialIncomingPacket {
         }
         // skip reserved
         reader.read_u8()?;
-        let handshake_id = reader.read_u128()?;
+        let _ = reader.read_u128()?;
         let data = reader.read_all().to_vec();
         match self {
             // already handled above
@@ -131,11 +130,7 @@ impl PartialIncomingPacket {
             PartialIncomingPacket::Empty { expected_tag: _ } => {
                 if total == 1 {
                     // this is the only packet, we're already done
-                    return Some(IncomingPacket {
-                        tag: new_tag,
-                        handshake_id,
-                        data,
-                    });
+                    return Some(IncomingPacket { tag: new_tag, data });
                 }
                 let mut fragments = vec![None; total];
                 fragments[seq] = Some(data);
@@ -165,11 +160,7 @@ impl PartialIncomingPacket {
                     // stop further packet receiving for now
                     *self = PartialIncomingPacket::Blocked;
                     // all fragments received
-                    Some(IncomingPacket {
-                        tag,
-                        handshake_id,
-                        data: result,
-                    })
+                    Some(IncomingPacket { tag, data: result })
                 } else {
                     None
                 }

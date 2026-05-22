@@ -16,13 +16,13 @@ mod config;
 mod conntrack;
 mod encapsulation;
 mod firewall;
+mod handshake;
 mod hybrid;
 mod manager;
 mod pem;
 mod reader;
 mod reliable;
 mod replay;
-mod transcript;
 mod tunnel;
 
 use config::Config;
