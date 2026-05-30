@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use crate::{
     certificate::{Certificate, CertificateTBS},
-    hybrid,
+    crypto,
     pem::decode_pem,
 };
 
@@ -78,10 +78,10 @@ struct RawConfig {
 }
 
 pub struct PkiConfig {
-    pub ca: hybrid::SignaturePublicKey,
+    pub ca: crypto::SignaturePublicKey,
     pub certificate_bytes: Vec<u8>,
     pub certificate_tbs: CertificateTBS,
-    pub key: hybrid::SignatureSecretKey,
+    pub key: crypto::SignatureSecretKey,
 }
 
 pub struct LighthouseConfig {
@@ -109,7 +109,7 @@ impl Config {
     pub fn load(path: &str) -> Config {
         let content = fs::read_to_string(path).unwrap();
         let raw: RawConfig = serde_json::from_str(&content).unwrap();
-        let ca = hybrid::SignaturePublicKey::from_pem(&fs::read_to_string(&raw.pki.ca).unwrap())
+        let ca = crypto::SignaturePublicKey::from_pem(&fs::read_to_string(&raw.pki.ca).unwrap())
             .unwrap();
         let certificate_bytes = decode_pem(
             &fs::read_to_string(&raw.pki.certificate).unwrap(),
@@ -117,7 +117,7 @@ impl Config {
         )
         .unwrap();
         let certificate_tbs = Certificate::from_bytes(&certificate_bytes, &ca).unwrap();
-        let key = hybrid::SignatureSecretKey::from_pem(&fs::read_to_string(&raw.pki.key).unwrap())
+        let key = crypto::SignatureSecretKey::from_pem(&fs::read_to_string(&raw.pki.key).unwrap())
             .unwrap();
         Config {
             path: path.to_owned(),

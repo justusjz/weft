@@ -1,3 +1,4 @@
+use base64::{Engine, prelude::BASE64_STANDARD};
 use polling::{Event, Events, Poller};
 use signal_hook::consts::SIGHUP;
 use std::{
@@ -15,10 +16,10 @@ mod certificate;
 mod config;
 mod conntrack;
 mod control;
+mod crypto;
 mod encapsulation;
 mod firewall;
 mod handshake;
-mod hybrid;
 mod manager;
 mod packet;
 mod pem;
@@ -50,7 +51,10 @@ enum Command {
         #[arg(long)]
         config: PathBuf,
     },
-    Ca,
+    Ca {
+        #[arg(long)]
+        sigtype: Option<String>,
+    },
     Sign {
         #[arg(long)]
         ip: String,
@@ -60,8 +64,14 @@ enum Command {
         output: String,
         #[arg(long)]
         groups: String,
+        #[arg(long)]
+        sigtype: Option<String>,
     },
     Print {
+        #[arg(long)]
+        path: String,
+    },
+    Debug {
         #[arg(long)]
         path: String,
     },
@@ -104,15 +114,25 @@ const UDP_KEY: usize = 1;
 const TUN_KEY: usize = 2;
 const SIGNAL_KEY: usize = 3;
 
+fn parse_sigtype(sigtype: Option<String>) -> u32 {
+    if sigtype == Some("ed25519".to_string()) {
+        crypto::SIG_TYPE_ED25519
+    } else if sigtype.is_none() || sigtype == Some("mldsa65ed25519".to_string()) {
+        crypto::SIG_TYPE_MLDSA65ED25519
+    } else {
+        panic!("sigtype must be one of 'ed25519', 'mldsa65ed25519'")
+    }
+}
+
 fn main() {
     let (mut signal_read_end, signal_write_end) = UnixStream::pair().unwrap();
     signal_read_end.set_nonblocking(true).unwrap();
     signal_hook::low_level::pipe::register(SIGHUP, signal_write_end).unwrap();
-
     let cli = Cli::parse();
     let config_path = match cli.command {
-        Command::Ca => {
-            let (public_key, secret_key) = hybrid::generate_signature_keypair();
+        Command::Ca { sigtype } => {
+            let (public_key, secret_key) =
+                crypto::generate_signature_keypair(parse_sigtype(sigtype));
             fs::write("ca.key", secret_key.as_pem()).unwrap();
             fs::write("ca.crt", public_key.as_pem()).unwrap();
             return;
@@ -122,10 +142,12 @@ fn main() {
             duration,
             output,
             groups,
+            sigtype,
         } => {
-            let (public_key, secret_key) = hybrid::generate_signature_keypair();
+            let (public_key, secret_key) =
+                crypto::generate_signature_keypair(parse_sigtype(sigtype));
             let ca_secret_key =
-                hybrid::SignatureSecretKey::from_pem(&fs::read_to_string("ca.key").unwrap())
+                crypto::SignatureSecretKey::from_pem(&fs::read_to_string("ca.key").unwrap())
                     .unwrap();
             let cert = Certificate::sign(
                 CertificateTBS {
@@ -141,7 +163,7 @@ fn main() {
             return;
         }
         Command::Print { path } => {
-            let ca = hybrid::SignaturePublicKey::from_pem(&fs::read_to_string("ca.crt").unwrap())
+            let ca = crypto::SignaturePublicKey::from_pem(&fs::read_to_string("ca.crt").unwrap())
                 .unwrap();
             let certificate =
                 Certificate::from_pem(&fs::read_to_string(path).unwrap(), &ca).unwrap();
@@ -151,6 +173,18 @@ fn main() {
             return;
         }
         Command::Run { config } => config,
+        Command::Debug { path } => {
+            let lines: Vec<String> = fs::read_to_string(path)
+                .unwrap()
+                .split("\n")
+                .map(|s| s.to_owned())
+                .collect();
+            let pem = &lines[1..lines.len() - 2];
+            let bytes = BASE64_STANDARD.decode(pem.join("")).unwrap();
+            let raw: ciborium::Value = ciborium::from_reader(bytes.as_slice()).unwrap();
+            println!("{}", serde_json::to_string_pretty(&raw).unwrap());
+            return;
+        }
     };
     let mut config = Config::load(&config_path.to_str().unwrap());
     let poller = Poller::new().unwrap();

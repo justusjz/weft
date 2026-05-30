@@ -12,10 +12,10 @@ use crate::{
     certificate::CertificateTBS,
     config::Config,
     conntrack::Conntrack,
+    crypto,
     encapsulation::{decapsulate_packet, encapsulate_packet},
     firewall::{PacketConnData, passes_firewall, passes_static_firewall},
     handshake::{HandshakeInit, HandshakeRespond},
-    hybrid,
     manager::TunnelIdTracker,
     packet::{
         INNER_PACKET_TYPE_DATA, OUTER_PACKET_TYPE_INITIATE, OUTER_PACKET_TYPE_READY,
@@ -95,7 +95,7 @@ pub enum HandshakeState {
     /// initiator role.
     Initiate {
         /// The ephemeral KEM secret key we use to secure this handshake.
-        secret_key: hybrid::KemSecretKey,
+        secret_key: crypto::KemSecretKey,
         /// The hash of the handshake init message, used later to verify
         /// that the responder received everything correctly.
         init_hash: Vec<u8>,
@@ -257,7 +257,7 @@ impl Tunnel {
                 );
 
                 // start the handshake
-                let (public_key, secret_key) = hybrid::generate_kem_keypair();
+                let (public_key, secret_key) = crypto::generate_kem_keypair();
                 let public_key_bytes = public_key.as_bytes();
 
                 let init_msg = HandshakeInit::encode(
@@ -567,8 +567,15 @@ impl Tunnel {
                     self.handshake_id,
                 ) {
                     Ok(init) => init,
-                    Err(_) => return,
+                    Err(_) => {
+                        return;
+                    }
                 };
+                println!(
+                    "received handshake request from {} ({} bytes)",
+                    init.certificate.ip,
+                    incoming_packet.data.len()
+                );
                 let init_hash = Sha256::digest(&incoming_packet.data);
 
                 let (hkdf, ciphertext) = init.kem_public_key.encapsulate();
@@ -622,8 +629,16 @@ impl Tunnel {
                     self.handshake_id,
                 ) {
                     Ok(respond) => respond,
-                    Err(_) => return,
+                    Err(_) => {
+                        println!("handshake respond parsing failed");
+                        return;
+                    }
                 };
+                println!(
+                    "received handshake response from {} ({} bytes)",
+                    respond.certificate.ip,
+                    incoming_packet.data.len()
+                );
                 let desired_ip = match self.role {
                     TunnelRole::Initiator { desired_ip } => desired_ip,
                     _ => panic!("cannot be in handshake state initiate with different tunnel role"),

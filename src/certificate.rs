@@ -3,11 +3,9 @@ use std::{net::Ipv6Addr, time::SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    hybrid,
+    crypto,
     pem::{decode_pem, encode_pem},
 };
-
-const CERTIFICATE_V1: u8 = 1;
 
 #[derive(Serialize, Deserialize)]
 pub struct RawCertificateTBS {
@@ -22,12 +20,11 @@ pub struct CertificateTBS {
     pub ip: Ipv6Addr,
     pub not_after: SystemTime,
     pub groups: Vec<String>,
-    pub public_key: hybrid::SignaturePublicKey,
+    pub public_key: crypto::SignaturePublicKey,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct Certificate {
-    pub envelope_version: u8,
     #[serde(with = "serde_bytes")]
     pub tbs: Vec<u8>,
     #[serde(with = "serde_bytes")]
@@ -53,7 +50,7 @@ impl Certificate {
     /// to construct a signed certificate.
     pub fn sign(
         options: CertificateTBS,
-        ca_secret_key: &hybrid::SignatureSecretKey,
+        ca_secret_key: &crypto::SignatureSecretKey,
     ) -> Certificate {
         let mut tbs = Vec::new();
         ciborium::into_writer(
@@ -67,25 +64,21 @@ impl Certificate {
         )
         .unwrap();
         let signature = ca_secret_key.sign(&tbs);
-        Certificate {
-            envelope_version: CERTIFICATE_V1,
-            tbs,
-            signature,
-        }
+        Certificate { tbs, signature }
     }
 
     /// Parse `bytes` as a certificate, and validate it using `ca_public_key`. If the certificate
     /// does not have a valid signature or is expired, this function panics.
     pub fn from_bytes(
         bytes: &[u8],
-        ca_public_key: &hybrid::SignaturePublicKey,
+        ca_public_key: &crypto::SignaturePublicKey,
     ) -> Result<CertificateTBS, CertificateError> {
         let cert: Certificate = match ciborium::from_reader(bytes) {
             Ok(cert) => cert,
             Err(_) => return Err(CertificateError::InvalidEncoding),
         };
         // verify the certificate's signature against the CA public key
-        if !ca_public_key.verify(&cert.signature, &cert.tbs).is_ok() {
+        if !ca_public_key.verify(&cert.signature, &cert.tbs) {
             return Err(CertificateError::InvalidSignature);
         }
         let tbs: RawCertificateTBS = match ciborium::from_reader(&cert.tbs as &[u8]) {
@@ -95,9 +88,9 @@ impl Certificate {
         if tbs.not_after.lt(&SystemTime::now()) {
             return Err(CertificateError::Expired);
         }
-        let public_key = match hybrid::SignaturePublicKey::from_bytes(&tbs.public_key) {
-            Ok(pk) => pk,
-            Err(_) => return Err(CertificateError::InvalidEncoding),
+        let public_key = match crypto::SignaturePublicKey::from_bytes(&tbs.public_key) {
+            Some(pk) => pk,
+            None => return Err(CertificateError::InvalidEncoding),
         };
         Ok(CertificateTBS {
             ip: tbs.ip,
@@ -110,11 +103,11 @@ impl Certificate {
     /// Parse a PEM-encoded certificate. Panics if the certificate is not valid or expired.
     pub fn from_pem(
         pem: &str,
-        ca_public_key: &hybrid::SignaturePublicKey,
+        ca_public_key: &crypto::SignaturePublicKey,
     ) -> Result<CertificateTBS, CertificateError> {
         let bytes = match decode_pem(pem, "CERTIFICATE") {
-            Ok(bytes) => bytes,
-            Err(_) => return Err(CertificateError::InvalidEncoding),
+            Some(bytes) => bytes,
+            None => return Err(CertificateError::InvalidEncoding),
         };
         Certificate::from_bytes(&bytes, ca_public_key)
     }

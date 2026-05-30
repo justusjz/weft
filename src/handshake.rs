@@ -5,14 +5,11 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     certificate::{Certificate, CertificateTBS},
-    hybrid,
+    crypto,
 };
-
-const MLDSA65ED25519: u32 = 1;
 
 #[derive(Serialize, Deserialize)]
 struct HandshakeEnvelope {
-    pub sig_type: u32,
     #[serde(with = "serde_bytes")]
     pub sig: Vec<u8>,
     #[serde(with = "serde_bytes")]
@@ -36,7 +33,7 @@ struct RawHandshakeInit {
 pub struct HandshakeInit {
     pub tunnel_id: u32,
     pub timestamp: SystemTime,
-    pub kem_public_key: hybrid::KemPublicKey,
+    pub kem_public_key: crypto::KemPublicKey,
     pub certificate: CertificateTBS,
 }
 
@@ -64,7 +61,7 @@ impl HandshakeInit {
         timestamp: SystemTime,
         kem_public_key: Vec<u8>,
         certificate: Vec<u8>,
-        signature_secret_key: &hybrid::SignatureSecretKey,
+        signature_secret_key: &crypto::SignatureSecretKey,
         handshake_id: u128,
     ) -> Vec<u8> {
         let mut msg = Vec::new();
@@ -84,21 +81,13 @@ impl HandshakeInit {
             .finalize();
         let sig = signature_secret_key.sign(&transcript_hash);
         let mut envelope = Vec::new();
-        ciborium::into_writer(
-            &HandshakeEnvelope {
-                msg,
-                sig,
-                sig_type: MLDSA65ED25519,
-            },
-            &mut envelope,
-        )
-        .unwrap();
+        ciborium::into_writer(&HandshakeEnvelope { msg, sig }, &mut envelope).unwrap();
         envelope
     }
 
     pub fn parse(
         bytes: &[u8],
-        ca_public_key: &hybrid::SignaturePublicKey,
+        ca_public_key: &crypto::SignaturePublicKey,
         handshake_id: u128,
     ) -> Result<HandshakeInit, ()> {
         let envelope: HandshakeEnvelope = match ciborium::from_reader(bytes) {
@@ -131,11 +120,10 @@ impl HandshakeInit {
         if !certificate
             .public_key
             .verify(&envelope.sig, &transcript_hash)
-            .is_ok()
         {
             return Err(());
         }
-        let kem_public_key = match hybrid::KemPublicKey::from_bytes(&handshake_init.kem_public_key)
+        let kem_public_key = match crypto::KemPublicKey::from_bytes(&handshake_init.kem_public_key)
         {
             Ok(pk) => pk,
             Err(_) => return Err(()),
@@ -155,7 +143,7 @@ impl HandshakeRespond {
         kem_ciphertext: Vec<u8>,
         certificate: Vec<u8>,
         init_hash: &[u8],
-        signature_secret_key: &hybrid::SignatureSecretKey,
+        signature_secret_key: &crypto::SignatureSecretKey,
         handshake_id: u128,
     ) -> Vec<u8> {
         let mut msg = Vec::new();
@@ -175,21 +163,13 @@ impl HandshakeRespond {
             .finalize();
         let sig = signature_secret_key.sign(&transcript_hash);
         let mut envelope = Vec::new();
-        ciborium::into_writer(
-            &HandshakeEnvelope {
-                msg,
-                sig,
-                sig_type: MLDSA65ED25519,
-            },
-            &mut envelope,
-        )
-        .unwrap();
+        ciborium::into_writer(&HandshakeEnvelope { msg, sig }, &mut envelope).unwrap();
         envelope
     }
 
     pub fn parse(
         bytes: &[u8],
-        ca_public_key: &hybrid::SignaturePublicKey,
+        ca_public_key: &crypto::SignaturePublicKey,
         init_hash: &[u8],
         handshake_id: u128,
     ) -> Result<HandshakeRespond, ()> {
@@ -215,7 +195,6 @@ impl HandshakeRespond {
         if !certificate
             .public_key
             .verify(&envelope.sig, &transcript_hash)
-            .is_ok()
         {
             return Err(());
         }

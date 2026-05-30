@@ -2,175 +2,181 @@ use ed25519_dalek::ed25519::signature::Signer;
 use hkdf::Hkdf;
 use pqcrypto::{
     kem::mlkem768,
-    sign::mldsa65::{self},
-    traits::{
-        kem::{Ciphertext, PublicKey, SharedSecret},
-        sign::{DetachedSignature, PublicKey as SignPublicKey, SecretKey},
-    },
+    traits::kem::{Ciphertext, PublicKey, SharedSecret},
 };
+use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
 use crate::pem::{decode_pem, encode_pem};
 
-/// Stores a parsed hybrid signature secret key.
-pub struct SignatureSecretKey {
-    eddsa: ed25519_dalek::SigningKey,
-    mldsa: mldsa65::SecretKey,
+mod mldsa65ed25519;
+
+pub const SIG_TYPE_MLDSA65ED25519: u32 = 1;
+pub const SIG_TYPE_ED25519: u32 = 2;
+
+pub enum SignatureSecretKey {
+    Mldsa65Ed25519(mldsa65ed25519::SecretKey),
+    /// WARNING: Not secure against quantum computers
+    Ed25519(ed25519_dalek::SigningKey),
 }
 
-/// Returns the number of bytes in a hybrid signature. Always 3373.
-pub const fn signature_bytes() -> usize {
-    ed25519_dalek::SIGNATURE_LENGTH + mldsa65::signature_bytes()
+#[derive(Serialize, Deserialize)]
+struct RawSignatureSecretKey {
+    sig_type: u32,
+    #[serde(with = "serde_bytes")]
+    secret_key: Vec<u8>,
 }
 
-/// Returns the number of bytes in a hybrid signature public key. Always 1984.
-pub const fn signature_public_key_bytes() -> usize {
-    ed25519_dalek::PUBLIC_KEY_LENGTH + mldsa65::public_key_bytes()
+impl SignatureSecretKey {
+    pub fn from_pem(pem: &str) -> Option<SignatureSecretKey> {
+        let bytes = decode_pem(pem, "SECRET KEY")?;
+        let raw: RawSignatureSecretKey = match ciborium::from_reader(bytes.as_slice()) {
+            Ok(raw) => raw,
+            Err(_) => return None,
+        };
+        match raw.sig_type {
+            SIG_TYPE_MLDSA65ED25519 => mldsa65ed25519::SecretKey::from_bytes(&raw.secret_key)
+                .map(|sk| SignatureSecretKey::Mldsa65Ed25519(sk)),
+            SIG_TYPE_ED25519 => {
+                if raw.secret_key.len() == ed25519_dalek::SECRET_KEY_LENGTH {
+                    Some(SignatureSecretKey::Ed25519(
+                        // unwrap here is safe due to the above length check
+                        ed25519_dalek::SigningKey::from_bytes(raw.secret_key.as_array().unwrap()),
+                    ))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn as_pem(&self) -> String {
+        let (sig_type, secret_key) = match self {
+            SignatureSecretKey::Ed25519(sk) => (SIG_TYPE_ED25519, sk.as_bytes().to_vec()),
+            SignatureSecretKey::Mldsa65Ed25519(sk) => (SIG_TYPE_MLDSA65ED25519, sk.as_bytes()),
+        };
+        let mut result = Vec::new();
+        ciborium::into_writer(
+            &RawSignatureSecretKey {
+                sig_type,
+                secret_key,
+            },
+            &mut result,
+        )
+        .unwrap();
+        encode_pem(&result, "SECRET KEY")
+    }
+
+    pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
+        match self {
+            SignatureSecretKey::Ed25519(sk) => sk.sign(msg).to_vec(),
+            SignatureSecretKey::Mldsa65Ed25519(sk) => sk.sign(msg),
+        }
+    }
 }
 
 #[derive(Debug)]
-pub struct KeyDecodeError {}
-
-impl SignatureSecretKey {
-    /// Parse a PEM-encoded hybrid signature secret key.
-    pub fn from_pem(pem: &str) -> Result<SignatureSecretKey, KeyDecodeError> {
-        let bytes = match decode_pem(pem, "SECRET KEY") {
-            Ok(bytes) => bytes,
-            Err(_) => return Err(KeyDecodeError {}),
-        };
-        if bytes.len() != ed25519_dalek::SECRET_KEY_LENGTH + mldsa65::secret_key_bytes() {
-            return Err(KeyDecodeError {});
-        }
-        let eddsa = ed25519_dalek::SigningKey::from_bytes(
-            bytes[0..ed25519_dalek::SECRET_KEY_LENGTH]
-                .try_into()
-                // this can't panic, since the slice above definitely has length 32
-                .unwrap(),
-        );
-        let mldsa = match mldsa65::SecretKey::from_bytes(&bytes[ed25519_dalek::SECRET_KEY_LENGTH..])
-        {
-            Ok(sk) => sk,
-            Err(_) => return Err(KeyDecodeError {}),
-        };
-        Ok(SignatureSecretKey { eddsa, mldsa })
-    }
-
-    /// Encode the hybrid signature secret key as PEM, useful for storing
-    /// in a somewhat human-readable format.
-    pub fn as_pem(&self) -> String {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(self.eddsa.as_bytes());
-        bytes.extend_from_slice(self.mldsa.as_bytes());
-        encode_pem(&bytes, "SECRET KEY")
-    }
-
-    /// Sign a message using this hybrid signature secret key.
-    pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
-        let mldsa_sig = mldsa65::detached_sign(msg, &self.mldsa);
-        let eddsa_sig = self.eddsa.sign(msg);
-        let mut result = Vec::new();
-        result.extend_from_slice(&eddsa_sig.to_bytes());
-        result.extend_from_slice(mldsa_sig.as_bytes());
-        result
-    }
+pub enum SignaturePublicKey {
+    Mldsa65Ed25519(mldsa65ed25519::PublicKey),
+    Ed25519(ed25519_dalek::VerifyingKey),
 }
 
-/// A parsed hybrid signature public key.
-#[derive(PartialEq)]
-pub struct SignaturePublicKey {
-    eddsa: ed25519_dalek::VerifyingKey,
-    mldsa: mldsa65::PublicKey,
+#[derive(Serialize, Deserialize)]
+pub struct RawSignaturePublicKey {
+    sig_type: u32,
+    #[serde(with = "serde_bytes")]
+    public_key: Vec<u8>,
 }
-
-pub struct SignatureError {}
 
 impl SignaturePublicKey {
-    /// Parse a raw hybrid signature public key.
-    pub fn from_bytes(bytes: &[u8]) -> Result<SignaturePublicKey, KeyDecodeError> {
-        if bytes.len() != signature_public_key_bytes() {
-            return Err(KeyDecodeError {});
+    pub fn from_bytes(bytes: &[u8]) -> Option<SignaturePublicKey> {
+        let raw: RawSignaturePublicKey = match ciborium::from_reader(bytes) {
+            Ok(raw) => raw,
+            Err(_) => return None,
+        };
+        match raw.sig_type {
+            SIG_TYPE_MLDSA65ED25519 => mldsa65ed25519::PublicKey::from_bytes(&raw.public_key)
+                .map(|pk| SignaturePublicKey::Mldsa65Ed25519(pk)),
+            SIG_TYPE_ED25519 => {
+                if raw.public_key.len() == ed25519_dalek::PUBLIC_KEY_LENGTH {
+                    // unwrap here is safe due to the above length check
+                    let pk =
+                        ed25519_dalek::VerifyingKey::from_bytes(raw.public_key.as_array().unwrap());
+                    if let Ok(pk) = pk {
+                        Some(SignaturePublicKey::Ed25519(pk))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
         }
-        let eddsa = match ed25519_dalek::VerifyingKey::from_bytes(
-            bytes[0..ed25519_dalek::PUBLIC_KEY_LENGTH]
-                .try_into()
-                // this is safe, the slice definitely has length 32
-                .unwrap(),
-        ) {
-            Ok(pk) => pk,
-            Err(_) => return Err(KeyDecodeError {}),
-        };
-        let mldsa = match mldsa65::PublicKey::from_bytes(&bytes[32..]) {
-            Ok(pk) => pk,
-            Err(_) => return Err(KeyDecodeError {}),
-        };
-        Ok(SignaturePublicKey { eddsa, mldsa })
     }
 
-    /// Serialize a hybrid signature public key as raw bytes.
     pub fn as_bytes(&self) -> Vec<u8> {
+        let (sig_type, public_key) = match self {
+            SignaturePublicKey::Ed25519(pk) => (SIG_TYPE_ED25519, pk.as_bytes().to_vec()),
+            SignaturePublicKey::Mldsa65Ed25519(pk) => (SIG_TYPE_MLDSA65ED25519, pk.as_bytes()),
+        };
         let mut result = Vec::new();
-        result.extend_from_slice(self.eddsa.as_bytes());
-        result.extend_from_slice(self.mldsa.as_bytes());
+        ciborium::into_writer(
+            &RawSignaturePublicKey {
+                sig_type,
+                public_key,
+            },
+            &mut result,
+        )
+        .unwrap();
         result
     }
 
-    /// Parse a PEM-encoded hybrid signature public key.
-    /// Expects `----- BEGIN/END WEFT CA -----` headers.
-    pub fn from_pem(pem: &str) -> Result<SignaturePublicKey, KeyDecodeError> {
-        let bytes = match decode_pem(pem, "CA") {
-            Ok(bytes) => bytes,
-            Err(_) => return Err(KeyDecodeError {}),
-        };
-        SignaturePublicKey::from_bytes(&bytes)
+    pub fn verify(&self, sig: &[u8], msg: &[u8]) -> bool {
+        match self {
+            SignaturePublicKey::Ed25519(pk) => {
+                if sig.len() == ed25519_dalek::SIGNATURE_LENGTH {
+                    // safe due to the above length check
+                    let sig = &ed25519_dalek::Signature::from_bytes(sig.try_into().unwrap());
+                    pk.verify_strict(msg, sig).is_ok()
+                } else {
+                    false
+                }
+            }
+            SignaturePublicKey::Mldsa65Ed25519(pk) => pk.verify(sig, msg),
+        }
     }
 
-    /// Encode hybrid signature public key as PEM. The PEM header is
-    /// always `CA`, because this is intended for use with CA
-    /// certificates.
+    pub fn from_pem(pem: &str) -> Option<SignaturePublicKey> {
+        decode_pem(pem, "CA").and_then(|bytes| SignaturePublicKey::from_bytes(&bytes))
+    }
+
     pub fn as_pem(&self) -> String {
         encode_pem(&self.as_bytes(), "CA")
-    }
-
-    /// Verify that the given `sig` is a valid signature for this `msg` and hybrid
-    /// signature public key.
-    pub fn verify(&self, sig: &[u8], msg: &[u8]) -> Result<(), SignatureError> {
-        if sig.len() != signature_bytes() {
-            return Err(SignatureError {});
-        }
-        let eddsa_sig = ed25519_dalek::Signature::from_bytes(
-            // this is safe, because the slice always has length 64
-            sig[0..ed25519_dalek::SIGNATURE_LENGTH].try_into().unwrap(),
-        );
-        let mldsa_sig =
-            match mldsa65::DetachedSignature::from_bytes(&sig[ed25519_dalek::SIGNATURE_LENGTH..]) {
-                Ok(sig) => sig,
-                Err(_) => return Err(SignatureError {}),
-            };
-        if self.eddsa.verify_strict(msg, &eddsa_sig).is_ok()
-            && mldsa65::verify_detached_signature(&mldsa_sig, msg, &self.mldsa).is_ok()
-        {
-            Ok(())
-        } else {
-            Err(SignatureError {})
-        }
     }
 }
 
 /// Generate a fresh hybrid signature keypair, consisting of one public key and one
 /// secret key.
-pub fn generate_signature_keypair() -> (SignaturePublicKey, SignatureSecretKey) {
-    let (mldsa_public_key, mldsa_secret_key) = mldsa65::keypair();
-    let eddsa_secret_key = ed25519_dalek::SigningKey::generate(&mut rand_core::OsRng);
-    (
-        SignaturePublicKey {
-            eddsa: eddsa_secret_key.verifying_key(),
-            mldsa: mldsa_public_key,
-        },
-        SignatureSecretKey {
-            eddsa: eddsa_secret_key,
-            mldsa: mldsa_secret_key,
-        },
-    )
+pub fn generate_signature_keypair(sig_type: u32) -> (SignaturePublicKey, SignatureSecretKey) {
+    match sig_type {
+        SIG_TYPE_ED25519 => {
+            let sk = ed25519_dalek::SigningKey::generate(&mut rand_core::OsRng);
+            (
+                SignaturePublicKey::Ed25519(sk.verifying_key()),
+                SignatureSecretKey::Ed25519(sk),
+            )
+        }
+        SIG_TYPE_MLDSA65ED25519 => {
+            let (pk, sk) = mldsa65ed25519::generate_signature_keypair();
+            (
+                SignaturePublicKey::Mldsa65Ed25519(pk),
+                SignatureSecretKey::Mldsa65Ed25519(sk),
+            )
+        }
+        _ => panic!("invalid sig type {}", sig_type),
+    }
 }
 
 /// A parsed hybrid KEM secret key.

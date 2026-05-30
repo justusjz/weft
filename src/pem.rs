@@ -17,23 +17,19 @@ pub fn encode_pem(data: &[u8], label: &str) -> String {
     result
 }
 
-/// A generic error that occurs during PEM decoding.
-#[derive(Debug)]
-pub struct PemDecodeError {}
-
 /// Decode PEM-encoded binary data. If the data does not begin and end with
 /// `----- BEGIN/END WEFT <label> ----`, an error is returned. Similarly if
 /// the included data is not correctly Base64-encoded.
-pub fn decode_pem(data: &str, label: &str) -> Result<Vec<u8>, PemDecodeError> {
+pub fn decode_pem(data: &str, label: &str) -> Option<Vec<u8>> {
     let begin = format!("----- BEGIN WEFT {} -----\n", label);
     let end = format!("----- END WEFT {} -----\n", label);
     if !data.starts_with(&begin) || !data.ends_with(&end) {
-        Err(PemDecodeError {})
+        None
     } else {
         let stripped = &data[begin.len()..data.len() - end.len()].replace("\n", "");
         match BASE64_STANDARD.decode(&stripped) {
-            Ok(decoded) => Ok(decoded),
-            Err(_) => Err(PemDecodeError {}),
+            Ok(decoded) => Some(decoded),
+            Err(_) => None,
         }
     }
 }
