@@ -1,5 +1,8 @@
+use std::fmt::Display;
+
 use ed25519_dalek::ed25519::signature::Signer;
 use hkdf::Hkdf;
+use oqs::sig;
 use pqcrypto::{
     kem::mlkem768,
     traits::kem::{Ciphertext, PublicKey, SharedSecret},
@@ -10,19 +13,46 @@ use sha2::Sha256;
 use crate::pem::{decode_pem, encode_pem};
 
 mod mldsa65ed25519;
+mod oqs_ed25519;
 
-pub const SIG_TYPE_MLDSA65ED25519: u32 = 1;
-pub const SIG_TYPE_ED25519: u32 = 2;
+#[derive(Serialize, Deserialize, Clone, Copy)]
+pub enum SigType {
+    Mldsa65Ed25519 = 1,
+    Ed25519 = 2,
+    Mayo3Ed25519 = 3,
+}
+
+impl SigType {
+    pub fn from_str(sig_type: &str) -> Option<SigType> {
+        match sig_type.to_lowercase().as_str() {
+            "mldsa" | "mldsa65" | "mldsa65ed25519" => Some(SigType::Mldsa65Ed25519),
+            "ed25519" => Some(SigType::Ed25519),
+            "mayo" | "mayo3" | "mayo3ed25519" => Some(SigType::Mayo3Ed25519),
+            _ => None,
+        }
+    }
+}
+
+impl Display for SigType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SigType::Mldsa65Ed25519 => write!(f, "mldsa65ed25519"),
+            SigType::Ed25519 => write!(f, "ed25519"),
+            SigType::Mayo3Ed25519 => write!(f, "mayo3ed25519"),
+        }
+    }
+}
 
 pub enum SignatureSecretKey {
     Mldsa65Ed25519(mldsa65ed25519::SecretKey),
     /// WARNING: Not secure against quantum computers
     Ed25519(ed25519_dalek::SigningKey),
+    OqsEd25519(oqs_ed25519::SecretKey, SigType),
 }
 
 #[derive(Serialize, Deserialize)]
 struct RawSignatureSecretKey {
-    sig_type: u32,
+    sig_type: SigType,
     #[serde(with = "serde_bytes")]
     secret_key: Vec<u8>,
 }
@@ -35,9 +65,9 @@ impl SignatureSecretKey {
             Err(_) => return None,
         };
         match raw.sig_type {
-            SIG_TYPE_MLDSA65ED25519 => mldsa65ed25519::SecretKey::from_bytes(&raw.secret_key)
+            SigType::Mldsa65Ed25519 => mldsa65ed25519::SecretKey::from_bytes(&raw.secret_key)
                 .map(|sk| SignatureSecretKey::Mldsa65Ed25519(sk)),
-            SIG_TYPE_ED25519 => {
+            SigType::Ed25519 => {
                 if raw.secret_key.len() == ed25519_dalek::SECRET_KEY_LENGTH {
                     Some(SignatureSecretKey::Ed25519(
                         // unwrap here is safe due to the above length check
@@ -47,14 +77,18 @@ impl SignatureSecretKey {
                     None
                 }
             }
-            _ => None,
+            SigType::Mayo3Ed25519 => {
+                oqs_ed25519::SecretKey::from_bytes(&raw.secret_key, sig::Algorithm::Mayo3)
+                    .map(|sk| SignatureSecretKey::OqsEd25519(sk, SigType::Mayo3Ed25519))
+            }
         }
     }
 
     pub fn as_pem(&self) -> String {
         let (sig_type, secret_key) = match self {
-            SignatureSecretKey::Ed25519(sk) => (SIG_TYPE_ED25519, sk.as_bytes().to_vec()),
-            SignatureSecretKey::Mldsa65Ed25519(sk) => (SIG_TYPE_MLDSA65ED25519, sk.as_bytes()),
+            SignatureSecretKey::Ed25519(sk) => (SigType::Ed25519, sk.as_bytes().to_vec()),
+            SignatureSecretKey::Mldsa65Ed25519(sk) => (SigType::Mldsa65Ed25519, sk.as_bytes()),
+            SignatureSecretKey::OqsEd25519(sk, sig_type) => (*sig_type, sk.as_bytes()),
         };
         let mut result = Vec::new();
         ciborium::into_writer(
@@ -72,19 +106,20 @@ impl SignatureSecretKey {
         match self {
             SignatureSecretKey::Ed25519(sk) => sk.sign(msg).to_vec(),
             SignatureSecretKey::Mldsa65Ed25519(sk) => sk.sign(msg),
+            SignatureSecretKey::OqsEd25519(sk, _sig_type) => sk.sign(msg),
         }
     }
 }
 
-#[derive(Debug)]
 pub enum SignaturePublicKey {
     Mldsa65Ed25519(mldsa65ed25519::PublicKey),
     Ed25519(ed25519_dalek::VerifyingKey),
+    OqsEd25519(oqs_ed25519::PublicKey, SigType),
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct RawSignaturePublicKey {
-    sig_type: u32,
+    sig_type: SigType,
     #[serde(with = "serde_bytes")]
     public_key: Vec<u8>,
 }
@@ -96,9 +131,9 @@ impl SignaturePublicKey {
             Err(_) => return None,
         };
         match raw.sig_type {
-            SIG_TYPE_MLDSA65ED25519 => mldsa65ed25519::PublicKey::from_bytes(&raw.public_key)
+            SigType::Mldsa65Ed25519 => mldsa65ed25519::PublicKey::from_bytes(&raw.public_key)
                 .map(|pk| SignaturePublicKey::Mldsa65Ed25519(pk)),
-            SIG_TYPE_ED25519 => {
+            SigType::Ed25519 => {
                 if raw.public_key.len() == ed25519_dalek::PUBLIC_KEY_LENGTH {
                     // unwrap here is safe due to the above length check
                     let pk =
@@ -112,14 +147,18 @@ impl SignaturePublicKey {
                     None
                 }
             }
-            _ => None,
+            SigType::Mayo3Ed25519 => {
+                oqs_ed25519::PublicKey::from_bytes(&raw.public_key, sig::Algorithm::Mayo3)
+                    .map(|pk| SignaturePublicKey::OqsEd25519(pk, SigType::Mayo3Ed25519))
+            }
         }
     }
 
     pub fn as_bytes(&self) -> Vec<u8> {
         let (sig_type, public_key) = match self {
-            SignaturePublicKey::Ed25519(pk) => (SIG_TYPE_ED25519, pk.as_bytes().to_vec()),
-            SignaturePublicKey::Mldsa65Ed25519(pk) => (SIG_TYPE_MLDSA65ED25519, pk.as_bytes()),
+            SignaturePublicKey::Ed25519(pk) => (SigType::Ed25519, pk.as_bytes().to_vec()),
+            SignaturePublicKey::Mldsa65Ed25519(pk) => (SigType::Mldsa65Ed25519, pk.as_bytes()),
+            SignaturePublicKey::OqsEd25519(pk, sig_type) => (*sig_type, pk.as_bytes()),
         };
         let mut result = Vec::new();
         ciborium::into_writer(
@@ -145,6 +184,7 @@ impl SignaturePublicKey {
                 }
             }
             SignaturePublicKey::Mldsa65Ed25519(pk) => pk.verify(sig, msg),
+            SignaturePublicKey::OqsEd25519(pk, _sig_type) => pk.verify(sig, msg),
         }
     }
 
@@ -159,23 +199,29 @@ impl SignaturePublicKey {
 
 /// Generate a fresh hybrid signature keypair, consisting of one public key and one
 /// secret key.
-pub fn generate_signature_keypair(sig_type: u32) -> (SignaturePublicKey, SignatureSecretKey) {
+pub fn generate_signature_keypair(sig_type: SigType) -> (SignaturePublicKey, SignatureSecretKey) {
     match sig_type {
-        SIG_TYPE_ED25519 => {
+        SigType::Ed25519 => {
             let sk = ed25519_dalek::SigningKey::generate(&mut rand_core::OsRng);
             (
                 SignaturePublicKey::Ed25519(sk.verifying_key()),
                 SignatureSecretKey::Ed25519(sk),
             )
         }
-        SIG_TYPE_MLDSA65ED25519 => {
+        SigType::Mldsa65Ed25519 => {
             let (pk, sk) = mldsa65ed25519::generate_signature_keypair();
             (
                 SignaturePublicKey::Mldsa65Ed25519(pk),
                 SignatureSecretKey::Mldsa65Ed25519(sk),
             )
         }
-        _ => panic!("invalid sig type {}", sig_type),
+        SigType::Mayo3Ed25519 => {
+            let (pk, sk) = oqs_ed25519::generate_signature_keypair(sig::Algorithm::Mayo3);
+            (
+                SignaturePublicKey::OqsEd25519(pk, SigType::Mayo3Ed25519),
+                SignatureSecretKey::OqsEd25519(sk, SigType::Mayo3Ed25519),
+            )
+        }
     }
 }
 

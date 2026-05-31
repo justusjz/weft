@@ -31,6 +31,7 @@ use config::Config;
 
 use crate::{
     certificate::{Certificate, CertificateTBS},
+    crypto::SigType,
     manager::TunnelManager,
     packet::{INNER_PACKET_TYPE_DATA, MASK_INNER_PACKET_TYPE},
 };
@@ -114,16 +115,6 @@ const UDP_KEY: usize = 1;
 const TUN_KEY: usize = 2;
 const SIGNAL_KEY: usize = 3;
 
-fn parse_sigtype(sigtype: Option<String>) -> u32 {
-    if sigtype == Some("ed25519".to_string()) {
-        crypto::SIG_TYPE_ED25519
-    } else if sigtype.is_none() || sigtype == Some("mldsa65ed25519".to_string()) {
-        crypto::SIG_TYPE_MLDSA65ED25519
-    } else {
-        panic!("sigtype must be one of 'ed25519', 'mldsa65ed25519'")
-    }
-}
-
 fn main() {
     let (mut signal_read_end, signal_write_end) = UnixStream::pair().unwrap();
     signal_read_end.set_nonblocking(true).unwrap();
@@ -131,8 +122,9 @@ fn main() {
     let cli = Cli::parse();
     let config_path = match cli.command {
         Command::Ca { sigtype } => {
-            let (public_key, secret_key) =
-                crypto::generate_signature_keypair(parse_sigtype(sigtype));
+            let (public_key, secret_key) = crypto::generate_signature_keypair(
+                SigType::from_str(&sigtype.unwrap_or("mldsa65ed25519".to_owned())).unwrap(),
+            );
             fs::write("ca.key", secret_key.as_pem()).unwrap();
             fs::write("ca.crt", public_key.as_pem()).unwrap();
             return;
@@ -144,8 +136,9 @@ fn main() {
             groups,
             sigtype,
         } => {
-            let (public_key, secret_key) =
-                crypto::generate_signature_keypair(parse_sigtype(sigtype));
+            let (public_key, secret_key) = crypto::generate_signature_keypair(
+                SigType::from_str(&sigtype.unwrap_or("mldsa65ed25519".to_owned())).unwrap(),
+            );
             let ca_secret_key =
                 crypto::SignatureSecretKey::from_pem(&fs::read_to_string("ca.key").unwrap())
                     .unwrap();
