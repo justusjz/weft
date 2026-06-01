@@ -6,7 +6,7 @@ use std::{
 
 use hkdf::Hkdf;
 use rand_core::RngCore;
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 
 use crate::{
     certificate::CertificateTBS,
@@ -268,7 +268,7 @@ impl Tunnel {
                     &config.pki.key,
                     self.handshake_id,
                 );
-                let init_hash = Sha256::digest(&init_msg);
+                let init_hash = config.pki.key.hasher().update(&init_msg).finalize();
 
                 self.underlay = Some(UnderlayConnection {
                     underlay_addr,
@@ -576,7 +576,13 @@ impl Tunnel {
                     init.certificate.ip,
                     incoming_packet.data.len()
                 );
-                let init_hash = Sha256::digest(&incoming_packet.data);
+
+                let init_hash = init
+                    .certificate
+                    .public_key
+                    .hasher()
+                    .update(&incoming_packet.data)
+                    .finalize();
 
                 let (hkdf, ciphertext) = init.kem_public_key.encapsulate();
 
@@ -586,7 +592,6 @@ impl Tunnel {
                     config.pki.certificate_bytes.clone(),
                     &init_hash,
                     &config.pki.key,
-                    self.handshake_id,
                 );
 
                 let outgoing = OutgoingPacket::new(
@@ -626,7 +631,6 @@ impl Tunnel {
                     &incoming_packet.data,
                     &config.pki.ca,
                     &init_hash,
-                    self.handshake_id,
                 ) {
                     Ok(respond) => respond,
                     Err(_) => {

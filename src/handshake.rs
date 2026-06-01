@@ -1,7 +1,6 @@
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::{
     certificate::{Certificate, CertificateTBS},
@@ -75,9 +74,10 @@ impl HandshakeInit {
             &mut msg,
         )
         .unwrap();
-        let transcript_hash = Sha256::new()
-            .chain_update(&msg)
-            .chain_update(handshake_id.to_le_bytes())
+        let transcript_hash = signature_secret_key
+            .hasher()
+            .update(&msg)
+            .update(&handshake_id.to_le_bytes())
             .finalize();
         let sig = signature_secret_key.sign(&transcript_hash);
         let mut envelope = Vec::new();
@@ -113,9 +113,11 @@ impl HandshakeInit {
             Ok(cert) => cert,
             Err(_) => return Err(()),
         };
-        let transcript_hash = &Sha256::new()
-            .chain_update(&envelope.msg)
-            .chain_update(handshake_id.to_le_bytes())
+        let transcript_hash = certificate
+            .public_key
+            .hasher()
+            .update(&envelope.msg)
+            .update(&handshake_id.to_le_bytes())
             .finalize();
         if !certificate
             .public_key
@@ -144,7 +146,6 @@ impl HandshakeRespond {
         certificate: Vec<u8>,
         init_hash: &[u8],
         signature_secret_key: &crypto::SignatureSecretKey,
-        handshake_id: u128,
     ) -> Vec<u8> {
         let mut msg = Vec::new();
         ciborium::into_writer(
@@ -156,10 +157,10 @@ impl HandshakeRespond {
             &mut msg,
         )
         .unwrap();
-        let transcript_hash = Sha256::new()
-            .chain_update(init_hash)
-            .chain_update(&msg)
-            .chain_update(handshake_id.to_le_bytes())
+        let transcript_hash = signature_secret_key
+            .hasher()
+            .update(init_hash)
+            .update(&msg)
             .finalize();
         let sig = signature_secret_key.sign(&transcript_hash);
         let mut envelope = Vec::new();
@@ -171,7 +172,6 @@ impl HandshakeRespond {
         bytes: &[u8],
         ca_public_key: &crypto::SignaturePublicKey,
         init_hash: &[u8],
-        handshake_id: u128,
     ) -> Result<HandshakeRespond, ()> {
         let envelope: HandshakeEnvelope = match ciborium::from_reader(bytes) {
             Ok(envelope) => envelope,
@@ -187,10 +187,11 @@ impl HandshakeRespond {
                 Ok(cert) => cert,
                 Err(_) => return Err(()),
             };
-        let transcript_hash = sha2::Sha256::new()
-            .chain_update(init_hash)
-            .chain_update(&envelope.msg)
-            .chain_update(handshake_id.to_le_bytes())
+        let transcript_hash = certificate
+            .public_key
+            .hasher()
+            .update(init_hash)
+            .update(&envelope.msg)
             .finalize();
         if !certificate
             .public_key

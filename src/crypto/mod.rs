@@ -9,6 +9,7 @@ use pqcrypto::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use sha3::Digest;
 
 use crate::pem::{decode_pem, encode_pem};
 
@@ -39,6 +40,27 @@ impl Display for SigType {
             SigType::Mldsa65Ed25519 => write!(f, "mldsa65ed25519"),
             SigType::Ed25519 => write!(f, "ed25519"),
             SigType::Mayo3Ed25519 => write!(f, "mayo3ed25519"),
+        }
+    }
+}
+
+pub enum Hasher {
+    Sha3_256(sha3::Sha3_256),
+    Sha3_384(sha3::Sha3_384),
+}
+
+impl Hasher {
+    pub fn update(self, msg: &[u8]) -> Hasher {
+        match self {
+            Hasher::Sha3_256(hasher) => Hasher::Sha3_256(hasher.chain_update(msg)),
+            Hasher::Sha3_384(hasher) => Hasher::Sha3_384(hasher.chain_update(msg)),
+        }
+    }
+
+    pub fn finalize(self) -> Vec<u8> {
+        match self {
+            Hasher::Sha3_256(hasher) => hasher.finalize().to_vec(),
+            Hasher::Sha3_384(hasher) => hasher.finalize().to_vec(),
         }
     }
 }
@@ -107,6 +129,19 @@ impl SignatureSecretKey {
             SignatureSecretKey::Ed25519(sk) => sk.sign(msg).to_vec(),
             SignatureSecretKey::Mldsa65Ed25519(sk) => sk.sign(msg),
             SignatureSecretKey::OqsEd25519(sk, _sig_type) => sk.sign(msg),
+        }
+    }
+
+    /// Get a hash with appropriate security level
+    /// for this signature secret key.
+    pub fn hasher(&self) -> Hasher {
+        match self {
+            SignatureSecretKey::Ed25519(_) => Hasher::Sha3_256(sha3::Sha3_256::new()),
+            SignatureSecretKey::Mldsa65Ed25519(_) => Hasher::Sha3_384(sha3::Sha3_384::new()),
+            SignatureSecretKey::OqsEd25519(_, sig_type) => match sig_type {
+                SigType::Mayo3Ed25519 => Hasher::Sha3_384(sha3::Sha3_384::new()),
+                _ => unreachable!(),
+            },
         }
     }
 }
@@ -194,6 +229,19 @@ impl SignaturePublicKey {
 
     pub fn as_pem(&self) -> String {
         encode_pem(&self.as_bytes(), "CA")
+    }
+
+    /// Get a hash with appropriate security level
+    /// for this signature public key.
+    pub fn hasher(&self) -> Hasher {
+        match self {
+            SignaturePublicKey::Ed25519(_) => Hasher::Sha3_256(sha3::Sha3_256::new()),
+            SignaturePublicKey::Mldsa65Ed25519(_) => Hasher::Sha3_384(sha3::Sha3_384::new()),
+            SignaturePublicKey::OqsEd25519(_, sig_type) => match sig_type {
+                SigType::Mayo3Ed25519 => Hasher::Sha3_384(sha3::Sha3_384::new()),
+                _ => unreachable!(),
+            },
+        }
     }
 }
 
