@@ -1,4 +1,10 @@
-use base64::{Engine, prelude::BASE64_STANDARD};
+mod util;
+
+fn main() {
+    println!("Hello, world!");
+}
+
+/*use base64::{Engine, prelude::BASE64_STANDARD};
 use polling::{Event, Events, Poller};
 use signal_hook::consts::SIGHUP;
 use std::{
@@ -26,6 +32,7 @@ mod pem;
 mod reliable;
 mod replay;
 mod tunnel;
+mod util;
 
 use config::Config;
 
@@ -298,4 +305,4 @@ fn main() {
         }
         tunnel_manager.handle_timeout(&udp, &config);
     }
-}
+}*/
