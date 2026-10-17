@@ -1,6 +1,8 @@
 # Weft Wire Format
 
-This document describes how Weft encodes all packets it sends.
+This document describes how Weft encodes all packets it sends. When alignment and compactness
+matters (i.e., the hot path), packets use binary packing. For everything else, Weft uses CBOR
+to serialize data.
 
 ## Outer Packet Type
 
@@ -20,7 +22,8 @@ CBOR-encoded payload.
 Initiate payload:
 
 ```
-tunnel_id: u32,
+handshake_id: u128,       // 16-byte random ID for this handshake
+tunnel_id: u32,           // the tunnel ID on the initiator side
 timestamp: SystemTime,
 kem_public_key: Vec<u8>,
 certificate: Vec<u8>,
@@ -29,7 +32,8 @@ certificate: Vec<u8>,
 Respond Payload:
 
 ```
-tunnel_id: u32,
+handshake_id: u128,       // 16-byte random ID for this handshake
+tunnel_id: u32,           // the tunnel ID on the responder side
 kem_ciphertext: Vec<u8>,
 certificate: Vec<u8>,
 ```
@@ -41,9 +45,8 @@ an open tunnel. They can have different types internally, but that is not visibl
 The format of all data packets is this:
 
 - Packet Identifier (1 byte)
-- Reserved (3 bytes)
-- Tunnel ID (4 bytes)
-- Counter (8 bytes)
+- Tunnel ID (3 bytes)
+- Counter (4 bytes)
 - Payload (encrypted, arbitrarily long)
 - Authentication Tag (16 bytes)
 

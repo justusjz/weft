@@ -2,3 +2,9 @@
 name = "weft"
 version = "0.1.0"
 edition = "2024"
+
+[dependencies]
+polling = "3.11.0"
+signal-hook = "0.4.5"
+socket2 = { version = "0.6.5", features = ["all"] }
+tun-rs = "2.8.12"

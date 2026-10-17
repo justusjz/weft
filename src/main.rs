@@ -1,7 +1,44 @@
+use std::thread;
+
+use signal_hook::{
+    consts::{SIGHUP, SIGINT, SIGTERM},
+    iterator::Signals,
+};
+use tun_rs::DeviceBuilder;
+
+use crate::worker::run_worker;
+
 mod util;
+mod worker;
 
 fn main() {
-    println!("Hello, world!");
+    let concurrency = 4;
+    let tun = DeviceBuilder::new()
+        .ipv6("fd00::1", 64)
+        .mtu(1400)
+        .multi_queue(true)
+        .build_sync()
+        .unwrap();
+    // spawn workers, each with their own TUN queue
+    let mut handles = Vec::new();
+    for id in 0..concurrency - 1 {
+        let new_tun = tun.try_clone().unwrap();
+        handles.push(thread::spawn(move || {
+            run_worker(id, new_tun);
+        }));
+    }
+    handles.push(thread::spawn(move || {
+        run_worker(concurrency - 1, tun);
+    }));
+    // handle signals on the main thread
+    let mut signals = Signals::new([SIGHUP, SIGINT, SIGTERM]).unwrap();
+    for sig in signals.forever() {
+        match sig {
+            SIGHUP => panic!("SIGHUP handling not yet implemented"),
+            SIGINT | SIGTERM => panic!("SIGINT/SIGTERM handling not yet implemented"),
+            _ => panic!("received invalid signal {}", sig),
+        }
+    }
 }
 
 /*use base64::{Engine, prelude::BASE64_STANDARD};
