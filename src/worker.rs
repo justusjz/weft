@@ -32,7 +32,7 @@ pub fn run_worker(_id: usize, tun: SyncDevice) {
         poller.add(&tun, Event::readable(TUN_KEY)).unwrap();
     }
     let mut events = Events::new();
-    let next_wakeup = tunnel_manager.get_timeout();
+    /*let next_wakeup = tunnel_manager.get_timeout();
     poller
         .wait(
             &mut events,
@@ -129,5 +129,5 @@ pub fn run_worker(_id: usize, tun: SyncDevice) {
             _ => panic!("invalid poller key {}", ev.key),
         }
     }
-    tunnel_manager.handle_timeout(&udp, &config);
+    tunnel_manager.handle_timeout(&udp, &config);*/
 }

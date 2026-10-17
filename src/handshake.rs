@@ -2,19 +2,6 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    certificate::{Certificate, CertificateTBS},
-    crypto,
-};
-
-#[derive(Serialize, Deserialize)]
-struct HandshakeEnvelope {
-    #[serde(with = "serde_bytes")]
-    pub sig: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    pub msg: Vec<u8>,
-}
-
 #[derive(Serialize, Deserialize)]
 struct RawHandshakeInit {
     /// The tunnel ID that should be used in data packets to the initiator.

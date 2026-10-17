@@ -8,6 +8,8 @@ use tun_rs::DeviceBuilder;
 
 use crate::worker::run_worker;
 
+mod crypto;
+mod proto;
 mod util;
 mod worker;
 
