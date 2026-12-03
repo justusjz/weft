@@ -20,7 +20,9 @@ use crate::dataplane::{
     gro::Coalescer,
     pipeline::{ControlEvent, MessageMeta, Output, Work},
     table::TunnelTable,
-    tunnel::{DataTunnel, OUTER_PACKET_TYPE_DATA, RecvError, decode_header},
+    tunnel::{
+        DataTunnel, OUTER_PACKET_TYPE_DATA, OUTER_PACKET_TYPE_PUNCH, RecvError, decode_header,
+    },
 };
 
 /// Length of the virtio-net header in front of every TUN read and write
@@ -51,6 +53,8 @@ pub struct RxStats {
     pub coalesced: u64,
     /// Queued for a tunnel that is still being established.
     pub early: u64,
+    /// Hole punching packets (dropped).
+    pub punches: u64,
 }
 
 pub struct RxContext<'a> {
@@ -113,6 +117,10 @@ pub(crate) fn handle_datagram(
             if ctx.control.try_send(event).is_err() {
                 ctx.stats.control_dropped += 1;
             }
+            return;
+        }
+        Some(&OUTER_PACKET_TYPE_PUNCH) => {
+            ctx.stats.punches += 1;
             return;
         }
         _ => {

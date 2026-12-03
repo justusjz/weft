@@ -2,7 +2,7 @@
 //! and receive path) against each other on a simulated link, with a clock
 //! the test controls. Only TUN and sockets are replaced.
 
-use std::sync::Mutex;
+use std::{collections::HashSet, sync::Mutex};
 
 use crossbeam_channel::bounded;
 
@@ -36,7 +36,7 @@ struct Collected {
 struct TestIo(Arc<Mutex<Collected>>);
 
 impl ControlIo for TestIo {
-    fn send_handshake(&self, packet: &[u8], to: SocketAddr) {
+    fn send_udp(&self, packet: &[u8], to: SocketAddr) {
         self.0.lock().unwrap().handshake.push((packet.to_vec(), to));
     }
 
@@ -61,6 +61,10 @@ struct Node {
     addr: SocketAddr,
     /// The address behind a NAT shows up as this public one.
     public: Option<SocketAddr>,
+    /// A port-restricted NAT only lets packets in from addresses the node
+    /// sent to before.
+    restricted: bool,
+    opened: HashSet<SocketAddr>,
     overlay: Ipv6Addr,
     control: Control,
     shared: &'static Shared,
@@ -99,6 +103,7 @@ struct NodeSpec {
     hosts: Vec<(&'static str, Vec<&'static str>)>,
     lighthouse: Lighthouses,
     public: Option<&'static str>,
+    restricted: bool,
     timers: Timers,
     accepted_suites: Vec<Suite>,
 }
@@ -115,6 +120,7 @@ fn spec(
         hosts: vec![(peer, vec![peer_addr])],
         lighthouse: Lighthouses::default(),
         public: None,
+        restricted: false,
         timers: Timers::default(),
         accepted_suites: vec![Suite::MlKem768X25519],
     }
@@ -168,6 +174,8 @@ fn make_node(ca: &SigningKey, spec: NodeSpec, start: Instant) -> Node {
     Node {
         addr: spec.addr.parse().unwrap(),
         public: spec.public.map(|p| p.parse().unwrap()),
+        restricted: spec.restricted,
+        opened: HashSet::new(),
         overlay,
         control: Control::new(
             identity,
@@ -241,6 +249,7 @@ impl Sim {
 
     fn schedule(&mut self, from: usize, to_addr: SocketAddr, wire: Wire) {
         let elapsed = self.elapsed();
+        self.nodes[from].opened.insert(to_addr);
         if self.drop.as_mut().is_some_and(|f| f(from, &wire, elapsed)) {
             return;
         }
@@ -274,7 +283,12 @@ impl Sim {
     fn collect(&mut self, i: usize) {
         let collected = std::mem::take(&mut *self.nodes[i].io.0.lock().unwrap());
         for (packet, to) in collected.handshake {
-            self.schedule(i, to, Wire::Handshake(packet));
+            let wire = if packet.first() == Some(&OUTER_PACKET_TYPE_PUNCH) {
+                Wire::Data(packet)
+            } else {
+                Wire::Handshake(packet)
+            };
+            self.schedule(i, to, wire);
         }
         self.send_groups(i, collected.data);
         for record in collected.tun {
@@ -328,6 +342,10 @@ impl Sim {
     }
 
     fn deliver(&mut self, to: usize, src: SocketAddr, wire: Wire) {
+        let node = &self.nodes[to];
+        if node.restricted && !node.opened.contains(&src) {
+            return;
+        }
         match wire {
             Wire::Handshake(packet) => {
                 let now = self.now;
@@ -668,7 +686,7 @@ fn handshake_survives_heavy_loss() {
 // --- lighthouses ---------------------------------------------------------
 
 /// A lighthouse L (fd00::1) and nodes A (fd00::2) and B (fd00::3) behind
-/// NATs, which only know the lighthouse.
+/// port-restricted NATs, which only know the lighthouse.
 fn lighthouse_net(f: impl Fn(usize, &mut NodeSpec)) -> Sim {
     let lighthouses = || Lighthouses {
         lighthouses: vec!["fd00::1".parse().unwrap()],
@@ -686,11 +704,13 @@ fn lighthouse_net(f: impl Fn(usize, &mut NodeSpec)) -> Sim {
         NodeSpec {
             lighthouse: lighthouses(),
             public: Some("198.51.100.2:30002"),
+            restricted: true,
             ..spec("fd00::2", "192.168.2.10:4242", "fd00::1", "10.0.0.1:4242")
         },
         NodeSpec {
             lighthouse: lighthouses(),
             public: Some("198.51.100.3:30003"),
+            restricted: true,
             ..spec("fd00::3", "192.168.3.10:4242", "fd00::1", "10.0.0.1:4242")
         },
     ];
@@ -790,4 +810,33 @@ fn lighthouse_tunnels_stay_up_and_reports_expire() {
     sim.drop = Some(Box::new(|from, _, _| from == 2));
     sim.advance(Duration::from_secs(100));
     assert!(sim.nodes[0].control.locate(b).is_empty());
+}
+
+#[test]
+fn hole_punching_opens_the_nat() {
+    let mut sim = lighthouse_net(|_, _| {});
+    sim.advance(Duration::from_secs(1));
+    sim.send(1, 2, b"through the NAT");
+    sim.advance(Duration::from_secs(3));
+    assert_eq!(sim.payloads(2), [b"through the NAT".to_vec()]);
+    assert!(sim.nodes[1].rx.punches > 0);
+    // all punches were sent
+    sim.advance(Duration::from_secs(3));
+    assert!(sim.nodes[2].control.punches.is_empty());
+}
+
+#[test]
+fn without_punches_the_nat_stays_closed() {
+    // checks the NAT model: if B doesn't punch, A can't get in (a lost
+    // punch would still have opened B's NAT on its way out)
+    let mut sim = lighthouse_net(|i, s| {
+        if i == 2 {
+            s.timers.punches = 0;
+        }
+    });
+    sim.advance(Duration::from_secs(1));
+    sim.send(1, 2, b"blocked");
+    sim.advance(Duration::from_secs(10));
+    assert!(sim.payloads(2).is_empty());
+    assert_eq!(sim.tunnels(1, 2), 0);
 }

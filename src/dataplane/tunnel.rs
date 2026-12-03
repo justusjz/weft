@@ -20,6 +20,8 @@ use crate::{
 };
 
 pub const OUTER_PACKET_TYPE_DATA: u8 = 3;
+/// Hole punching: opens NAT mappings, dropped on receipt.
+pub const OUTER_PACKET_TYPE_PUNCH: u8 = 4;
 /// type (1) | reserved (3) | tunnel ID (4) | counter (8)
 pub const HEADER_LEN: usize = 16;
 /// Header plus authentication tag.

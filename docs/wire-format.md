@@ -10,6 +10,8 @@ The first byte of any packet is the outer packet type:
 
 - HANDSHAKE (1)
 - DATA (3)
+- PUNCH (4): hole punching (see Lighthouses); the rest of the packet is ignored, and receivers
+  drop it
 
 The value 2 was used by an earlier version of the handshake and is unused. Packets with any other
 value are dropped.
@@ -424,6 +426,7 @@ of unknown types are dropped.
 | 1    | Report   | `addrs`            | node → lighthouse   |
 | 2    | Query    | `overlay`          | node → lighthouse   |
 | 3    | Answer   | `overlay`, `addrs` | lighthouse → node   |
+| 4    | Punch    | `overlay`, `addrs` | lighthouse → node   |
 
 A message is malformed (and dropped) if a field its type needs is missing or has the wrong
 encoding.
@@ -445,3 +448,20 @@ configured; an empty list means it doesn't know the peer. The node takes the fir
 Answer and tries all of its addresses at once (see Endpoints), and gives up once all lighthouses
 answered with an empty list. Nodes only accept Answers from lighthouses, and only lighthouses
 accept Reports and Queries.
+
+### Hole Punching
+
+A NAT usually only lets packets in from addresses the node behind it has sent packets to. So
+when a lighthouse answers a Query for a node it has a tunnel to, it also sends that node a Punch:
+`overlay` and `addrs` are the requester's overlay address and its addresses (as in an Answer). The
+node then sends a few PUNCH packets to each address (recommended: 3, one second apart), unless it
+already has a tunnel to the requester. They open its NAT for the requester's handshake, which the
+requester retransmits in the meantime; the requester's own NAT is already open, since it sent
+message 1 to the node first. Nodes only accept Punch messages from lighthouses, and limit how many
+addresses they punch at once.
+
+This relies on timing: each side's first packet must leave its own NAT before the other side's
+first packet arrives there, since many NATs (Linux among them) otherwise remember the unanswered
+inbound packet and give the outgoing one a different port. The lighthouse sends the Punch right
+after the Answer, so both sides start within roughly the difference of their latencies to the
+lighthouse, which is at most their latency to each other.

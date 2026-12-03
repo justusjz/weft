@@ -16,6 +16,7 @@ const KEY_ADDRS: u64 = 2;
 const TYPE_REPORT: u64 = 1;
 const TYPE_QUERY: u64 = 2;
 const TYPE_ANSWER: u64 = 3;
+const TYPE_PUNCH: u64 = 4;
 
 /// Encoded size of an underlay address: IPv6 (IPv4 as IPv4-mapped) and
 /// the port in big endian.
@@ -34,6 +35,12 @@ pub enum Message {
     /// Lighthouse → node: `overlay` can be reached at `addrs` (empty if
     /// unknown).
     Answer {
+        overlay: Ipv6Addr,
+        addrs: Vec<SocketAddr>,
+    },
+    /// Lighthouse → node: `overlay` at `addrs` is about to contact you;
+    /// send it a few packets so that your NAT lets its handshake in.
+    Punch {
         overlay: Ipv6Addr,
         addrs: Vec<SocketAddr>,
     },
@@ -91,8 +98,13 @@ impl Message {
                 field(KEY_TYPE, TYPE_QUERY.into());
                 field(KEY_OVERLAY, Value::Bytes(overlay.octets().to_vec()));
             }
-            Message::Answer { overlay, addrs } => {
-                field(KEY_TYPE, TYPE_ANSWER.into());
+            Message::Answer { overlay, addrs } | Message::Punch { overlay, addrs } => {
+                let kind = if matches!(self, Message::Answer { .. }) {
+                    TYPE_ANSWER
+                } else {
+                    TYPE_PUNCH
+                };
+                field(KEY_TYPE, kind.into());
                 field(KEY_OVERLAY, Value::Bytes(overlay.octets().to_vec()));
                 field(KEY_ADDRS, encode_addrs(addrs));
             }
@@ -122,6 +134,10 @@ impl Message {
                 overlay: decode_overlay(get(KEY_OVERLAY))?,
             },
             TYPE_ANSWER => Message::Answer {
+                overlay: decode_overlay(get(KEY_OVERLAY))?,
+                addrs: decode_addrs(get(KEY_ADDRS))?,
+            },
+            TYPE_PUNCH => Message::Punch {
                 overlay: decode_overlay(get(KEY_OVERLAY))?,
                 addrs: decode_addrs(get(KEY_ADDRS))?,
             },
@@ -155,6 +171,10 @@ mod tests {
         });
         roundtrip(Message::Answer {
             overlay: "fd00::7".parse().unwrap(),
+            addrs: addrs.clone(),
+        });
+        roundtrip(Message::Punch {
+            overlay: "fd00::8".parse().unwrap(),
             addrs,
         });
     }

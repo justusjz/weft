@@ -29,7 +29,7 @@ use crate::{
         rx::{RxContext, RxStats, handle_datagram},
         table::IdAllocator,
         tun::TunSink,
-        tunnel::{DataTunnel, DataTunnelParams, TunnelId},
+        tunnel::{DataTunnel, DataTunnelParams, OUTER_PACKET_TYPE_PUNCH, TunnelId},
         tx::{TxContext, TxStats, process_tun_message, seal_payload},
         udp::{UdpSink, to_socket},
         worker::{Shared, TICK},
@@ -62,6 +62,10 @@ pub struct Timers {
     pub query_retry: Duration,
     /// How long a lookup waits for an answer.
     pub lookup_timeout: Duration,
+    /// How many hole punching packets to send to each address, and how far
+    /// apart.
+    pub punches: u32,
+    pub punch_interval: Duration,
 }
 
 impl Default for Timers {
@@ -78,6 +82,8 @@ impl Default for Timers {
             report_expiry: Duration::from_secs(90),
             query_retry: Duration::from_secs(1),
             lookup_timeout: Duration::from_secs(5),
+            punches: 3,
+            punch_interval: Duration::from_secs(1),
         }
     }
 }
@@ -111,6 +117,16 @@ pub struct Lighthouses {
 struct Record {
     addrs: Vec<SocketAddr>,
     updated: Instant,
+}
+
+/// At most this many addresses are being punched at once.
+const MAX_PUNCHES: usize = 1024;
+
+/// Hole punching packets still to send to an address.
+struct Punch {
+    addr: SocketAddr,
+    next: Instant,
+    left: u32,
 }
 
 /// Asking the lighthouses for a peer's endpoints.
@@ -206,8 +222,8 @@ struct Peer {
 /// Where the control thread's packets go. In production, that's the UDP
 /// socket and the TUN device; tests collect them instead.
 pub trait ControlIo: Send {
-    /// Send a handshake packet.
-    fn send_handshake(&self, packet: &[u8], to: SocketAddr);
+    /// Send a single UDP packet (handshake or hole punching).
+    fn send_udp(&self, packet: &[u8], to: SocketAddr);
     /// Send encrypted data (send groups, as built by the send path).
     fn send_data(&self, output: Output);
     /// Deliver decrypted packets to TUN (records with virtio-net headers).
@@ -232,9 +248,9 @@ impl NetIo {
 }
 
 impl ControlIo for NetIo {
-    fn send_handshake(&self, packet: &[u8], to: SocketAddr) {
+    fn send_udp(&self, packet: &[u8], to: SocketAddr) {
         if let Err(e) = self.socket.send_to(packet, to_socket(to)) {
-            eprintln!("handshake: sending to {to} failed: {e}");
+            eprintln!("sending to {to} failed: {e}");
         }
     }
 
@@ -268,6 +284,7 @@ pub struct Control {
     records: HashMap<Ipv6Addr, Record>,
     /// Node: lookups in progress.
     lookups: HashMap<Ipv6Addr, Lookup>,
+    punches: Vec<Punch>,
     next_report: Instant,
     tx_stats: TxStats,
     rx_stats: RxStats,
@@ -294,6 +311,7 @@ impl Control {
             next_scan: now + timers.scan,
             records: HashMap::new(),
             lookups: HashMap::new(),
+            punches: Vec::new(),
             // connect to the lighthouses right away
             next_report: now,
             timers,
@@ -342,6 +360,7 @@ impl Control {
             )
             .chain(self.lookups.values().map(|l| l.next_query.min(l.deadline)))
             .chain(self.reports_lighthouses().then_some(self.next_report))
+            .chain(self.punches.iter().map(|p| p.next))
             .fold(self.next_scan, Instant::min)
     }
 
@@ -365,7 +384,7 @@ impl Control {
     // --- handshakes ---------------------------------------------------
 
     fn send_packet(&self, packet: &[u8], endpoint: SocketAddr) {
-        self.io.send_handshake(packet, endpoint);
+        self.io.send_udp(packet, endpoint);
     }
 
     fn flush(&mut self, id: &HandshakeId) {
@@ -378,7 +397,7 @@ impl Control {
         }
         for packet in packets {
             for &endpoint in &session.endpoints {
-                self.io.send_handshake(&packet, endpoint);
+                self.io.send_udp(&packet, endpoint);
             }
         }
     }
@@ -953,10 +972,29 @@ impl Control {
             }
             Message::Query { overlay } if self.lighthouse.am_lighthouse => {
                 let addrs = self.locate(overlay);
+                let known = !addrs.is_empty();
                 self.send_message(from, &Message::Answer { overlay, addrs }, now);
+                // the requester's handshake is on its way: let the target
+                // open its NAT for it
+                if known && overlay != self.shared.our_overlay {
+                    let addrs = self.locate(from);
+                    self.send_message(
+                        overlay,
+                        &Message::Punch {
+                            overlay: from,
+                            addrs,
+                        },
+                        now,
+                    );
+                }
             }
             Message::Answer { overlay, addrs } if self.lighthouse.lighthouses.contains(&from) => {
                 self.handle_answer(from, overlay, addrs, now);
+            }
+            Message::Punch { overlay, addrs } if self.lighthouse.lighthouses.contains(&from) => {
+                if self.shared.table.with_overlay(&overlay, |_| ()).is_none() {
+                    self.punch(addrs, now);
+                }
             }
             _ => {}
         }
@@ -1028,6 +1066,35 @@ impl Control {
         self.start_handshake(overlay, addrs, now);
     }
 
+    /// Schedule hole punching packets to `addrs`.
+    fn punch(&mut self, addrs: Vec<SocketAddr>, now: Instant) {
+        for addr in addrs {
+            if self.punches.len() >= MAX_PUNCHES {
+                break;
+            }
+            if self.punches.iter().any(|p| p.addr == addr) {
+                continue;
+            }
+            self.punches.push(Punch {
+                addr,
+                next: now,
+                left: self.timers.punches,
+            });
+        }
+        self.send_punches(now);
+    }
+
+    fn send_punches(&mut self, now: Instant) {
+        for p in &mut self.punches {
+            if now >= p.next && p.left > 0 {
+                self.io.send_udp(&[OUTER_PACKET_TYPE_PUNCH], p.addr);
+                p.left -= 1;
+                p.next = now + self.timers.punch_interval;
+            }
+        }
+        self.punches.retain(|p| p.left > 0);
+    }
+
     fn report_to(&mut self, lighthouse: Ipv6Addr, now: Instant) {
         let addrs = self.lighthouse.advertise.clone();
         self.send_message(lighthouse, &Message::Report { addrs }, now);
@@ -1065,6 +1132,7 @@ impl Control {
         for overlay in retry {
             self.query(overlay, now);
         }
+        self.send_punches(now);
         let expiry = self.timers.report_expiry;
         self.records.retain(|_, r| now < r.updated + expiry);
     }
