@@ -1,9 +1,8 @@
 use hkdf::Hkdf;
 use ml_dsa::KeyExport;
-use ml_kem::{ArraySize, Decapsulate, Encapsulate};
-use rand::SeedableRng;
+use ml_kem::{Decapsulate, Encapsulate};
 use serde::{Deserialize, Serialize};
-use sha3::{Sha3_256, Sha3_384, Sha3_512};
+use sha3::Sha3_256;
 
 #[repr(u8)]
 #[derive(Serialize, Deserialize)]

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::crypto::VerifyingKeyEnum::Mldsa44Ed25519;
 
-mod kem;
+pub mod kem;
 
 #[derive(Clone)]
 enum VerifyingKeyEnum {
