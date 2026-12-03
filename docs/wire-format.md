@@ -55,46 +55,39 @@ format of all data packets is this (all integers little-endian):
 
 That makes 32 bytes of overhead on top of UDP. The ciphertext starts at a 16-byte aligned offset.
 
-The symmetric AEAD is negotiated per tunnel during the handshake (currently ChaCha20-Poly1305 or
-AES-256-GCM). The 12-byte AEAD nonce is 4 zero bytes followed by the counter. The 16-byte header
-(bytes 0..16) is passed as associated data, so the reserved bytes are authenticated as well.
+The symmetric AEAD is negotiated per tunnel during the handshake. Currently, this is always
+ChaCha20-Poly1305; AES-256-GCM may be added later. The 12-byte AEAD nonce is 4 zero bytes
+followed by the counter. The 16-byte header (bytes 0..16) is passed as associated data, so the
+reserved bytes are authenticated as well.
 
 The counter is unique per tunnel direction. Senders start it at 0 and increase it monotonically.
 Packets may still arrive out of order, because senders encrypt in parallel and the network
 reorders. The receiver uses the counter to drop replayed packets. No counter value may be reused.
 The ciphertext of a single data packet must not exceed 64 KiB.
 
-### Key Ratchet
-
-The key used for a packet is determined by its counter. Counters are grouped into epochs of
-2^24 packets:
-
-```
-epoch = counter >> 24
-K_0   = initial key from the handshake
-K_i+1 = HKDF-Expand(K_i, "weft ratchet")
-```
-
-Packets with counter `c` are encrypted with `K_(c >> 24)`. No coordination between the peers
-is needed: the sender switches keys exactly at the epoch boundary, and the receiver takes the
-epoch from the (authenticated) counter.
-
-The epoch size bounds how much data is encrypted under a single key. With at most 64 KiB
-(2^12 AES blocks) per packet, an epoch is at most 2^36 blocks, which keeps AES-GCM's
-confidentiality bound at 2^-57 or below. ChaCha20-Poly1305 does not need this, but uses the
-same ratchet for simplicity.
-
-The receiver keeps the keys for epochs `e - 1`, `e` and `e + 1`, where `e` is its current epoch,
-and drops any packet from another epoch before doing any cryptographic work. It moves `e` forward
-only after a packet from epoch `e + 1` authenticated successfully, and then deletes the key for
-the oldest epoch. Old keys can't be derived from newer ones, so deleting them gives forward
-secrecy within a tunnel. The ratchet does not provide post-compromise security: anyone who
-learns `K_i` can derive all later keys. That requires a new handshake.
-
 The tunnel ID identifies which tunnel (and therefore which key) a packet belongs to. Each peer
 assigns its own local tunnel IDs, and a sender always uses the receiver's ID, so the two
 directions of a tunnel carry different IDs. How tunnel IDs are allocated is
 implementation-dependent.
+
+### Key Limits
+
+Each tunnel uses a single key per direction for its whole lifetime. Rekeying always means a new
+handshake, which establishes a new tunnel alongside the old one (make-before-break). Besides
+time-based rekeying, each AEAD imposes limits on how much a single key may be used:
+
+- Encryption: the sender must not exceed the AEAD's limit for the data encrypted under a key.
+  For ChaCha20-Poly1305 there is no practical limit beyond the 64-bit counter. For AES-256-GCM
+  (if added), the limit is 2^36 AES blocks per key, which keeps the confidentiality bound at
+  2^-57. Since the ciphertext of a data packet is at most 64 KiB, a sender can enforce this
+  exactly through the counter, by deriving a packet limit from the largest packets it sends.
+- Decryption: the receiver counts packets that fail authentication. Once the AEAD's limit
+  is reached (2^36 for ChaCha20-Poly1305, 2^52 for AES-256-GCM), the key must not be used anymore.
+
+Implementations should start a new handshake well before a limit is reached, and must stop
+using the key once it is reached.
+
+### Payload
 
 The payload is the interesting portion. The most signficant nibble of the first byte is the inner
 packet type. If the most significant bit of that is `0`, this is a true data packet. What follows
