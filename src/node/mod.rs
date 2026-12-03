@@ -5,11 +5,176 @@ pub mod cli;
 pub mod config;
 pub mod files;
 
-use std::{io, path::Path};
+use std::{
+    io,
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
 
-/// Run a node with the given configuration file.
-pub fn run(config: &Path) -> io::Result<()> {
-    let config = config::Config::load(config).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let _ = config;
-    Err(io::Error::new(io::ErrorKind::Unsupported, "running a node is not implemented yet"))
+use crossbeam_channel::bounded;
+use signal_hook::{
+    consts::{SIGINT, SIGTERM},
+    iterator::Signals,
+};
+
+use crate::{
+    controlplane::{
+        cert::TrustAnchors,
+        control::{Control, Timers},
+        handshake::Identity,
+        kem::Suite,
+    },
+    dataplane::{
+        aead::TAG_LEN,
+        buffer::{BufferPool, OUTPUT_BUF_SIZE, RECV_BUF_SIZE},
+        pending::PendingTable,
+        pipeline::Pipeline,
+        table::TunnelTable,
+        tun::{TunInput, TunSink, create_device},
+        udp::{UdpInput, UdpSink, bind_sockets},
+        worker::{self, Shared},
+    },
+    node::{
+        config::Config,
+        files::{LABEL_PRIVATE_KEY, decode_ca, decode_certificate, decode_key, read},
+    },
+};
+
+/// Capacity of every reorder ring, in work items.
+const RING_CAPACITY: usize = 256;
+const PENDING_BUFFERS: usize = 256;
+const PENDING_PER_PEER: usize = 16;
+
+fn invalid(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg.into())
+}
+
+/// Load our identity: certificate, key and CAs. Checks that they fit
+/// together, so that misconfigurations show up at startup.
+fn load_identity(config: &Config) -> io::Result<Identity> {
+    let certificate = decode_certificate(&read(&config.certificate)?)?;
+    let key = decode_key(LABEL_PRIVATE_KEY, &read(&config.key)?)?;
+    let anchors = config
+        .ca
+        .iter()
+        .map(|path| decode_ca(&read(path)?))
+        .collect::<io::Result<Vec<_>>>()?;
+    let anchors = TrustAnchors::new(anchors);
+    certificate
+        .verify(&anchors, cli::now())
+        .map_err(|e| invalid(format!("our own certificate is not valid: {e:?}")))?;
+    if certificate.tbs().public_key != *key.public_key() {
+        return Err(invalid("the key doesn't belong to the certificate"));
+    }
+    Ok(Identity {
+        certificate,
+        key,
+        anchors,
+        accepted_suites: vec![Suite::MlKem768X25519],
+    })
+}
+
+/// Run a node with the given configuration file, until SIGINT or SIGTERM.
+pub fn run(config_path: &Path) -> io::Result<()> {
+    let config = Config::load(config_path).map_err(invalid)?;
+    let identity = load_identity(&config)?;
+    let our_overlay = identity.certificate.tbs().address;
+    eprintln!(
+        "{} ({our_overlay}), groups: {}",
+        identity.certificate.tbs().name,
+        identity.certificate.tbs().groups.join(", ")
+    );
+
+    let devices = create_device(
+        config.tun_name.as_deref(),
+        our_overlay,
+        config.prefix,
+        config.mtu,
+        config.tun_queues,
+    )?;
+    let sockets = bind_sockets(config.listen, config.udp_sockets)?;
+    eprintln!(
+        "listening on port {}, TUN device {}",
+        sockets[0].local_addr()?.port(),
+        devices[0].name()?
+    );
+
+    let inputs = config.udp_sockets + config.tun_queues;
+    // every I/O thread holds up to 32 receive buffers, plus work in flight
+    let recv_pool = BufferPool::new(512 + 64 * inputs, RECV_BUF_SIZE);
+    // enough for every ring slot plus one per worker and the control thread,
+    // so outputs never run out
+    let output_pool = BufferPool::new(inputs * RING_CAPACITY + config.threads + 1, OUTPUT_BUF_SIZE);
+    let (work_tx, work_rx) = bounded(inputs * RING_CAPACITY);
+    let (control_tx, control_rx) = bounded(1024);
+
+    let shared: &'static Shared = Box::leak(Box::new(Shared {
+        table: TunnelTable::new(),
+        pending: PendingTable::new(
+            BufferPool::new(PENDING_BUFFERS, RECV_BUF_SIZE),
+            PENDING_PER_PEER,
+        ),
+        output_pool,
+        control: control_tx,
+        our_overlay,
+        epoch: Instant::now(),
+    }));
+
+    // UDP socket i writes received packets to TUN queue i % tun_queues,
+    // TUN queue j sends through socket j % udp_sockets
+    for (i, socket) in sockets.iter().enumerate() {
+        let sink = TunSink::new(devices[i % devices.len()].clone());
+        let (pipeline, producer) = Pipeline::new(RING_CAPACITY, Box::new(sink));
+        let input = UdpInput::new(
+            socket.try_clone()?,
+            recv_pool,
+            pipeline,
+            producer,
+            work_tx.clone(),
+        );
+        thread::Builder::new()
+            .name(format!("udp-{i}"))
+            .spawn(move || input.run().expect("UDP I/O thread failed"))?;
+    }
+    for (j, device) in devices.iter().enumerate() {
+        let sink = UdpSink::new(sockets[j % sockets.len()].try_clone()?);
+        let (pipeline, producer) = Pipeline::new(RING_CAPACITY, Box::new(sink));
+        let input = TunInput::new(
+            device.clone(),
+            recv_pool,
+            pipeline,
+            producer,
+            work_tx.clone(),
+        );
+        thread::Builder::new()
+            .name(format!("tun-{j}"))
+            .spawn(move || input.run().expect("TUN I/O thread failed"))?;
+    }
+    drop(work_tx);
+
+    for id in 0..config.threads {
+        let work_rx = work_rx.clone();
+        thread::Builder::new()
+            .name(format!("worker-{id}"))
+            .spawn(move || worker::run(id, work_rx, shared, None))?;
+    }
+
+    let control = Control::new(
+        identity,
+        shared,
+        sockets[0].try_clone()?,
+        config.hosts.clone(),
+        Timers::with_lifetime(Duration::from_secs(config.tunnel_lifetime)),
+        usize::from(config.mtu) + TAG_LEN,
+    )?;
+    thread::Builder::new()
+        .name("control".into())
+        .spawn(move || control.run(control_rx))?;
+
+    let mut signals = Signals::new([SIGINT, SIGTERM])?;
+    if let Some(signal) = signals.forever().next() {
+        eprintln!("received signal {signal}, exiting");
+    }
+    Ok(())
 }

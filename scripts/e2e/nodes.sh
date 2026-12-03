@@ -1,0 +1,59 @@
+#!/bin/sh
+# End-to-end test with real handshakes: a CA, two nodes with certificates
+# and TOML configs, each in its own network namespace, connected by a veth
+# pair. Needs no root, only user namespaces:
+#
+#   cargo build --release
+#   unshare -Urn scripts/e2e/nodes.sh target/release/weft [THREADS] [SECONDS] [LIFETIME]
+#
+# This shell's network namespace is A; B is a child namespace.
+set -e
+BIN=$(realpath "$1"); THREADS=${2:-1}; SECS=${3:-5}; LIFETIME=${4:-900}
+DIR=$(dirname "$(realpath "$0")")
+WORK=$(mktemp -d)
+cd "$WORK"
+"$BIN" ca --name "e2e CA" >/dev/null
+"$BIN" sign --ca-key ca.key --name a --address fd00::1 --groups test >/dev/null
+"$BIN" sign --ca-key ca.key --name b --address fd00::2 --groups test >/dev/null
+for n in a b; do
+  if [ $n = a ]; then peer=fd00::2; peer_ip=10.9.0.2; else peer=fd00::1; peer_ip=10.9.0.1; fi
+  cat > $n.toml <<CONF
+listen = "[::]:4242"
+certificate = "$WORK/$n.crt"
+key = "$WORK/$n.key"
+ca = ["$WORK/ca.pub"]
+threads = $THREADS
+tunnel_lifetime = $LIFETIME
+
+[hosts]
+"$peer" = ["$peer_ip:4242"]
+CONF
+done
+
+unshare -n sleep 1000 &
+BPID=$!
+sleep 0.2
+inb() { nsenter -t $BPID -n -- "$@"; }
+ip link add va type veth peer name vb
+ip link set vb netns $BPID
+ip addr add 10.9.0.1/24 dev va; ip link set va up; ip link set lo up
+inb ip addr add 10.9.0.2/24 dev vb; inb ip link set vb up; inb ip link set lo up
+"$BIN" run --config a.toml 2>a.log &
+A=$!
+inb "$BIN" run --config b.toml 2>b.log &
+B=$!
+sleep 1
+# the first ping triggers the handshake
+ping -6 -c 5 -i 0.2 fd00::2 | tail -2
+inb python3 -I "$DIR/tput.py" server 5001 &
+S=$!
+sleep 0.5
+python3 -I "$DIR/tput.py" client fd00::2 5001 "$SECS"
+sleep 0.5
+# the bracket keeps these patterns from matching the shell running them
+kill $S $A $B 2>/dev/null || true
+pkill -f "[t]put.py server" || true
+pkill -f "[w]eft run --config" || true
+kill $BPID 2>/dev/null || true
+wait 2>/dev/null || true
+echo "--- a.log"; cat a.log; echo "--- b.log"; cat b.log

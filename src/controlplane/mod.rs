@@ -1,4 +1,5 @@
 pub mod cert;
+pub mod control;
 pub mod cookie;
 pub mod handshake;
 pub mod kem;

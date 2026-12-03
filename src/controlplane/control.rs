@@ -1,0 +1,789 @@
+//! The control thread: runs handshakes, installs and removes tunnels, and
+//! manages their lifecycle (see `docs/wire-format.md`, "Handshake").
+//!
+//! It is the only writer of the tunnel table. Workers pass it handshake
+//! packets, control messages and requests for tunnels through a channel;
+//! everything else is driven by timers.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    net::{Ipv6Addr, SocketAddr, UdpSocket},
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use crossbeam_channel::{Receiver, RecvTimeoutError};
+
+use crate::{
+    controlplane::{
+        cookie::CookieJar,
+        handshake::{Established, Identity, Initiator, Responder, respond},
+        kem::Suite,
+        packet::{Body, HandshakeId, Header, NO_COOKIE, NO_RESPONDER_ID, Packet, ResponderId},
+        transport::{self, HandshakeTransport},
+    },
+    dataplane::{
+        pipeline::{ControlEvent, Output, Sink},
+        table::IdAllocator,
+        tunnel::{DataTunnel, DataTunnelParams, TunnelId},
+        tx::{TxContext, TxStats, process_tun_message, seal_payload},
+        udp::{UdpSink, to_socket},
+        worker::{Shared, TICK},
+    },
+};
+
+/// Timers and limits of the tunnel lifecycle.
+#[derive(Clone, Debug)]
+pub struct Timers {
+    /// How long a tunnel lives.
+    pub lifetime: Duration,
+    /// How long before the end of its lifetime the initiator rekeys; a
+    /// tunnel counts as used if it carried data within this time.
+    pub rekey_margin: Duration,
+    /// Send a keepalive if data was received but nothing sent for this long.
+    pub keepalive: Duration,
+    /// A tunnel is dead if sent data stays unanswered for this long.
+    pub dead: Duration,
+    /// How often the lifecycle of all tunnels is checked.
+    pub scan: Duration,
+    /// How long a finished responder handshake keeps answering duplicates.
+    pub linger: Duration,
+    /// Above this many incomplete responder handshakes, cookies are demanded.
+    pub max_responders: usize,
+}
+
+impl Default for Timers {
+    fn default() -> Self {
+        Timers {
+            lifetime: Duration::from_secs(15 * 60),
+            rekey_margin: Duration::from_secs(60),
+            keepalive: Duration::from_secs(10),
+            dead: Duration::from_secs(15),
+            scan: Duration::from_secs(1),
+            linger: Duration::from_secs(10),
+            max_responders: 1024,
+        }
+    }
+}
+
+impl Timers {
+    /// Default timers with a different tunnel lifetime. The rekey margin is
+    /// at most a quarter of the lifetime.
+    pub fn with_lifetime(lifetime: Duration) -> Timers {
+        let default = Timers::default();
+        Timers {
+            lifetime,
+            rekey_margin: default.rekey_margin.min(lifetime / 4),
+            ..default
+        }
+    }
+}
+
+fn ticks(d: Duration) -> u64 {
+    (d.as_nanos() / TICK.as_nanos()) as u64
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock before 1970")
+        .as_secs()
+}
+
+fn random_id() -> [u8; 8] {
+    loop {
+        let mut id = [0u8; 8];
+        aws_lc_rs::rand::fill(&mut id).expect("system randomness unavailable");
+        if id != [0; 8] {
+            return id;
+        }
+    }
+}
+
+enum Role {
+    Initiating {
+        initiator: Option<Initiator>,
+        peer: Ipv6Addr,
+        /// Endpoints to try, in order, and the one this attempt uses.
+        endpoints: Vec<SocketAddr>,
+        index: usize,
+    },
+    Responding {
+        responder: Option<Responder>,
+    },
+}
+
+struct Session {
+    transport: HandshakeTransport,
+    endpoint: SocketAddr,
+    role: Role,
+    /// Our tunnel ID, until the tunnel is installed.
+    tunnel_id: Option<TunnelId>,
+    finished_at: Option<Instant>,
+}
+
+struct TunnelInfo {
+    tunnel: Arc<DataTunnel>,
+    timestamp: u64,
+    handshake_id: HandshakeId,
+    initiator: bool,
+    established: Instant,
+    rekeyed: bool,
+    peer_not_after: u64,
+    /// Since when sent data is unanswered (in ticks), for dead peer
+    /// detection.
+    unanswered_since: Option<u64>,
+    /// Whether the peer is known to have the tunnel. The initiator only
+    /// sends through a tunnel once the responder confirmed message 3 (by
+    /// acknowledging it, or by sending data), so that packets can't overtake
+    /// message 3 on the responder and get dropped.
+    confirmed: bool,
+}
+
+impl TunnelInfo {
+    /// The order for choosing the sending tunnel.
+    fn rank(&self) -> (u64, u64) {
+        (self.timestamp, u64::from_be_bytes(self.handshake_id))
+    }
+}
+
+#[derive(Default)]
+struct Peer {
+    tunnels: Vec<TunnelInfo>,
+    /// The handshake we're running as initiator, if any.
+    initiating: Option<HandshakeId>,
+}
+
+pub struct Control {
+    identity: Identity,
+    shared: &'static Shared,
+    /// For handshake packets.
+    socket: UdpSocket,
+    /// For keepalives and queued packets.
+    sink: UdpSink,
+    hosts: BTreeMap<Ipv6Addr, Vec<SocketAddr>>,
+    timers: Timers,
+    transport_config: transport::Config,
+    max_ciphertext_len: usize,
+    sessions: HashMap<HandshakeId, Session>,
+    peers: HashMap<Ipv6Addr, Peer>,
+    allocator: IdAllocator,
+    cookies: CookieJar,
+    next_scan: Instant,
+    tx_stats: TxStats,
+}
+
+impl Control {
+    pub fn new(
+        identity: Identity,
+        shared: &'static Shared,
+        socket: UdpSocket,
+        hosts: BTreeMap<Ipv6Addr, Vec<SocketAddr>>,
+        timers: Timers,
+        max_ciphertext_len: usize,
+    ) -> std::io::Result<Control> {
+        let now = Instant::now();
+        let sink = UdpSink::new(socket.try_clone()?);
+        Ok(Control {
+            identity,
+            shared,
+            socket,
+            sink,
+            hosts,
+            next_scan: now + timers.scan,
+            timers,
+            transport_config: transport::Config::default(),
+            max_ciphertext_len,
+            sessions: HashMap::new(),
+            peers: HashMap::new(),
+            allocator: IdAllocator::new(),
+            cookies: CookieJar::new(now),
+            tx_stats: TxStats::default(),
+        })
+    }
+
+    /// Handle events and timers until the event channel is closed.
+    pub fn run(mut self, events: Receiver<ControlEvent>) {
+        loop {
+            match events.recv_deadline(self.next_deadline()) {
+                Ok(event) => self.handle_event(event, Instant::now()),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            self.handle_timeouts(Instant::now());
+        }
+    }
+
+    fn next_deadline(&self) -> Instant {
+        self.sessions
+            .values()
+            .filter_map(|s| s.transport.next_deadline())
+            .chain(
+                self.sessions
+                    .values()
+                    .filter_map(|s| s.finished_at.map(|t| t + self.timers.linger)),
+            )
+            .fold(self.next_scan, Instant::min)
+    }
+
+    pub fn handle_event(&mut self, event: ControlEvent, now: Instant) {
+        match event {
+            ControlEvent::Handshake { src, packet } => {
+                self.handle_handshake_packet(src, &packet, now)
+            }
+            ControlEvent::NeedTunnel { overlay } => self.need_tunnel(overlay, now),
+            // lighthouse messages come with the next milestone
+            ControlEvent::Message { .. } => {}
+        }
+    }
+
+    // --- handshakes ---------------------------------------------------
+
+    fn send_packet(&self, packet: &[u8], endpoint: SocketAddr) {
+        if let Err(e) = self.socket.send_to(packet, to_socket(endpoint)) {
+            eprintln!("handshake: sending to {endpoint} failed: {e}");
+        }
+    }
+
+    fn flush(&mut self, id: &HandshakeId) {
+        let Some(session) = self.sessions.get_mut(id) else {
+            return;
+        };
+        let endpoint = session.endpoint;
+        let mut packets = Vec::new();
+        while let Some(packet) = session.transport.poll_transmit() {
+            packets.push(packet);
+        }
+        for packet in packets {
+            self.send_packet(&packet, endpoint);
+        }
+    }
+
+    fn handle_handshake_packet(&mut self, src: SocketAddr, bytes: &[u8], now: Instant) {
+        let Some(packet) = Packet::parse(bytes) else {
+            return;
+        };
+        let id = packet.header.handshake_id;
+        if !self.sessions.contains_key(&id) {
+            if !self.accept_new(src, &packet, now) {
+                return;
+            }
+        }
+        let session = self.sessions.get_mut(&id).unwrap();
+        if session.endpoint != src {
+            return;
+        }
+        if let Body::Reject { reason } = packet.body {
+            if matches!(
+                session.role,
+                Role::Initiating {
+                    initiator: Some(_),
+                    ..
+                }
+            ) && packet.header.responder_id == NO_RESPONDER_ID
+            {
+                eprintln!("handshake with {src} rejected (reason {reason})");
+                self.fail(&id, now);
+            }
+            return;
+        }
+        let received = session.transport.handle_packet(bytes, now);
+        // handle a completed message before sending anything: the
+        // acknowledgement of message 3 must only go out once the tunnel is
+        // installed, since the initiator starts sending when it arrives
+        if let Some(received) = received {
+            self.handle_message(&id, received.message, &received.data, now);
+        }
+        self.flush(&id);
+    }
+
+    /// Decide whether an unknown handshake ID starts a new responder
+    /// handshake. Returns `true` if a session was created.
+    fn accept_new(&mut self, src: SocketAddr, packet: &Packet, now: Instant) -> bool {
+        if !matches!(packet.body, Body::Fragment { .. }) || packet.header.message != 1 {
+            return false;
+        }
+        let id = packet.header.handshake_id;
+        let responding = self
+            .sessions
+            .values()
+            .filter(|s| matches!(s.role, Role::Responding { .. }) && s.finished_at.is_none())
+            .count();
+        if responding >= self.timers.max_responders
+            && !self.cookies.check(now, src, &id, &packet.header.cookie)
+        {
+            let cookie = self.cookies.make(now, src, &id);
+            let reply = Packet {
+                header: Header {
+                    message: 1,
+                    handshake_id: id,
+                    responder_id: NO_RESPONDER_ID,
+                    cookie,
+                },
+                body: Body::Cookie,
+            };
+            self.send_packet(&reply.to_vec(), src);
+            return false;
+        }
+        let responder_id: ResponderId = random_id();
+        self.sessions.insert(
+            id,
+            Session {
+                transport: HandshakeTransport::responder(
+                    id,
+                    responder_id,
+                    self.transport_config.clone(),
+                    now,
+                ),
+                endpoint: src,
+                role: Role::Responding { responder: None },
+                tunnel_id: None,
+                finished_at: None,
+            },
+        );
+        true
+    }
+
+    fn send_reject(&self, id: HandshakeId, reason: u8, endpoint: SocketAddr) {
+        let packet = Packet {
+            header: Header {
+                message: 1,
+                handshake_id: id,
+                responder_id: NO_RESPONDER_ID,
+                cookie: NO_COOKIE,
+            },
+            body: Body::Reject { reason },
+        };
+        self.send_packet(&packet.to_vec(), endpoint);
+    }
+
+    fn handle_message(&mut self, id: &HandshakeId, message: u8, data: &[u8], now: Instant) {
+        let unix = unix_now();
+        let Some(session) = self.sessions.get_mut(id) else {
+            return;
+        };
+        let endpoint = session.endpoint;
+        match (&mut session.role, message) {
+            (Role::Responding { responder }, 1) => {
+                let allocator = &mut self.allocator;
+                let mut allocated = None;
+                let result = respond(
+                    &self.identity,
+                    data,
+                    unix,
+                    |_| true,
+                    || {
+                        let id = allocator.allocate()?;
+                        allocated = Some(id);
+                        Some(id.raw())
+                    },
+                );
+                match result {
+                    Ok((state, message_2)) => {
+                        *responder = Some(state);
+                        session.tunnel_id = allocated;
+                        session.transport.send(message_2, now);
+                        self.flush(id);
+                    }
+                    Err(e) => {
+                        eprintln!("handshake from {endpoint} failed: {e:?}");
+                        if let Some(reason) = e.reject_reason() {
+                            self.send_reject(*id, reason, endpoint);
+                        }
+                        self.sessions.remove(id);
+                    }
+                }
+            }
+            (
+                Role::Initiating {
+                    initiator, peer, ..
+                },
+                2,
+            ) => {
+                let Some(state) = initiator.take() else {
+                    return;
+                };
+                let peer = *peer;
+                match state.handle_message_2(&self.identity, data, unix) {
+                    Ok((message_3, established)) => {
+                        session.transport.send(message_3, now);
+                        let tunnel_id = session.tunnel_id.take().unwrap();
+                        self.flush(id);
+                        // installed for receiving; sending starts once the
+                        // responder confirmed (see `confirm`)
+                        self.install(established, tunnel_id, endpoint, *id, true, now);
+                    }
+                    Err(e) => {
+                        eprintln!("handshake with {peer} at {endpoint} failed: {e:?}");
+                        self.fail(id, now);
+                    }
+                }
+            }
+            (Role::Responding { responder }, 3) => {
+                let Some(state) = responder.take() else {
+                    return;
+                };
+                match state.handle_message_3(data) {
+                    Ok(established) => {
+                        let tunnel_id = session.tunnel_id.take().unwrap();
+                        session.finished_at = Some(now);
+                        self.flush(id);
+                        self.install(established, tunnel_id, endpoint, *id, false, now);
+                    }
+                    Err(e) => {
+                        eprintln!("handshake from {endpoint} failed: {e:?}");
+                        if let Some(tunnel_id) = session.tunnel_id.take() {
+                            self.allocator.release(tunnel_id);
+                        }
+                        self.sessions.remove(id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A handshake completed. For the initiator, that means the responder
+    /// acknowledged message 3, so the tunnel can be used for sending.
+    fn finish(&mut self, id: &HandshakeId) {
+        let Some(session) = self.sessions.remove(id) else {
+            return;
+        };
+        if let Role::Initiating { peer, .. } = session.role {
+            if let Some(p) = self.peers.get_mut(&peer)
+                && p.initiating == Some(*id)
+            {
+                p.initiating = None;
+            }
+            self.confirm(peer, *id);
+        }
+    }
+
+    /// Abort a handshake. An initiator tries the next endpoint, if any.
+    fn fail(&mut self, id: &HandshakeId, now: Instant) {
+        let Some(session) = self.sessions.remove(id) else {
+            return;
+        };
+        if let Some(tunnel_id) = session.tunnel_id {
+            self.allocator.release(tunnel_id);
+        }
+        if let Role::Initiating {
+            peer,
+            endpoints,
+            index,
+            ..
+        } = session.role
+        {
+            if let Some(p) = self.peers.get_mut(&peer) {
+                p.initiating = None;
+            }
+            if index + 1 < endpoints.len() {
+                self.start_handshake(peer, endpoints, index + 1, now);
+            } else if self.peers.get(&peer).is_none_or(|p| p.tunnels.is_empty()) {
+                eprintln!("no tunnel to {peer}: all endpoints failed");
+                drop(self.shared.pending.take(&peer));
+            }
+        }
+    }
+
+    fn need_tunnel(&mut self, peer: Ipv6Addr, now: Instant) {
+        if self
+            .peers
+            .get(&peer)
+            .is_some_and(|p| p.initiating.is_some())
+        {
+            return;
+        }
+        let endpoints = self.hosts.get(&peer).cloned().unwrap_or_default();
+        if endpoints.is_empty() {
+            eprintln!("no tunnel to {peer}: no known endpoint");
+            drop(self.shared.pending.take(&peer));
+            return;
+        }
+        self.start_handshake(peer, endpoints, 0, now);
+    }
+
+    fn start_handshake(
+        &mut self,
+        peer: Ipv6Addr,
+        endpoints: Vec<SocketAddr>,
+        index: usize,
+        now: Instant,
+    ) {
+        let Some(tunnel_id) = self.allocator.allocate() else {
+            eprintln!("no tunnel to {peer}: out of tunnel IDs");
+            return;
+        };
+        let (initiator, message_1) = Initiator::start(
+            &self.identity,
+            Suite::MlKem768X25519,
+            peer,
+            tunnel_id.raw(),
+            unix_now(),
+        );
+        let id = random_id();
+        self.sessions.insert(
+            id,
+            Session {
+                transport: HandshakeTransport::initiator(
+                    id,
+                    message_1,
+                    self.transport_config.clone(),
+                    now,
+                ),
+                endpoint: endpoints[index],
+                role: Role::Initiating {
+                    initiator: Some(initiator),
+                    peer,
+                    endpoints,
+                    index,
+                },
+                tunnel_id: Some(tunnel_id),
+                finished_at: None,
+            },
+        );
+        self.peers.entry(peer).or_default().initiating = Some(id);
+        self.flush(&id);
+    }
+
+    // --- tunnels -------------------------------------------------------
+
+    fn install(
+        &mut self,
+        established: Established,
+        tunnel_id: TunnelId,
+        endpoint: SocketAddr,
+        handshake_id: HandshakeId,
+        initiator: bool,
+        now: Instant,
+    ) {
+        let peer = established.peer.address;
+        let tunnel = Arc::new(DataTunnel::new(DataTunnelParams {
+            id: tunnel_id,
+            remote_id: TunnelId::from_raw(established.remote_tunnel_id),
+            peer_overlay: peer,
+            endpoint,
+            algorithm: established.aead,
+            send_key: established.send_key,
+            recv_key: established.recv_key,
+            max_ciphertext_len: self.max_ciphertext_len,
+        }));
+        // the handshake counts as activity in both directions
+        let tick = self.shared.tick();
+        tunnel.touch_rx(tick, false);
+        tunnel.touch_tx(tick, false);
+        self.shared.table.insert(tunnel.clone());
+        self.peers
+            .entry(peer)
+            .or_default()
+            .tunnels
+            .push(TunnelInfo {
+                tunnel,
+                timestamp: established.timestamp,
+                handshake_id,
+                initiator,
+                established: now,
+                rekeyed: false,
+                peer_not_after: established.peer.not_after,
+                unanswered_since: None,
+                // the responder installs after verifying message 3, so it
+                // knows the initiator has the tunnel too
+                confirmed: !initiator,
+            });
+        eprintln!(
+            "tunnel to {peer} ({}) at {endpoint} established as {}",
+            established.peer.name,
+            if initiator { "initiator" } else { "responder" }
+        );
+        if !initiator {
+            self.update_route(peer);
+            self.flush_pending(peer);
+        }
+    }
+
+    /// The responder confirmed a tunnel we initiated: start sending through
+    /// it.
+    fn confirm(&mut self, peer: Ipv6Addr, handshake_id: HandshakeId) {
+        let Some(info) = self.peers.get_mut(&peer).and_then(|p| {
+            p.tunnels
+                .iter_mut()
+                .find(|t| t.handshake_id == handshake_id)
+        }) else {
+            return;
+        };
+        if info.confirmed {
+            return;
+        }
+        info.confirmed = true;
+        self.update_route(peer);
+        self.flush_pending(peer);
+    }
+
+    /// Send through the tunnel with the highest (timestamp, handshake ID).
+    fn update_route(&mut self, peer: Ipv6Addr) {
+        if let Some(best) = self.peers.get(&peer).and_then(|p| {
+            p.tunnels
+                .iter()
+                .filter(|t| t.confirmed)
+                .max_by_key(|t| t.rank())
+        }) {
+            self.shared.table.route(best.tunnel.clone());
+        }
+    }
+
+    fn remove_tunnel(&mut self, peer: Ipv6Addr, index: usize, why: &str) {
+        let Some(p) = self.peers.get_mut(&peer) else {
+            return;
+        };
+        let info = p.tunnels.swap_remove(index);
+        let id = info.tunnel.id();
+        self.shared.table.remove(id);
+        self.allocator.release(id);
+        eprintln!("tunnel to {peer} removed: {why}");
+        self.update_route(peer);
+        if self
+            .peers
+            .get(&peer)
+            .is_some_and(|p| p.tunnels.is_empty() && p.initiating.is_none())
+        {
+            self.peers.remove(&peer);
+        }
+    }
+
+    /// Send packets that were queued while there was no tunnel.
+    fn flush_pending(&mut self, peer: Ipv6Addr) {
+        let tick = self.shared.tick();
+        for mut buf in self.shared.pending.take(&peer) {
+            let Some(mut output) = Output::new(self.shared.output_pool) else {
+                break;
+            };
+            process_tun_message(
+                &mut buf,
+                &mut output,
+                &mut TxContext {
+                    table: &self.shared.table,
+                    pending: &self.shared.pending,
+                    output_pool: self.shared.output_pool,
+                    control: &self.shared.control,
+                    our_overlay: self.shared.our_overlay,
+                    tick,
+                    stats: &mut self.tx_stats,
+                },
+            );
+            self.sink.write(&mut std::iter::once(output));
+        }
+    }
+
+    // --- timers --------------------------------------------------------
+
+    pub fn handle_timeouts(&mut self, now: Instant) {
+        let ids: Vec<HandshakeId> = self.sessions.keys().copied().collect();
+        for id in ids {
+            let session = self.sessions.get_mut(&id).unwrap();
+            session.transport.handle_timeout(now);
+            let failed = session.transport.has_failed();
+            let finished = match session.role {
+                Role::Initiating { .. } => session.transport.is_done(),
+                Role::Responding { .. } => session
+                    .finished_at
+                    .is_some_and(|t| now >= t + self.timers.linger),
+            };
+            self.flush(&id);
+            if failed {
+                self.fail(&id, now);
+            } else if finished {
+                self.finish(&id);
+            }
+        }
+        if now >= self.next_scan {
+            self.scan(now);
+            self.next_scan = now + self.timers.scan;
+        }
+    }
+
+    /// Check the lifecycle of all tunnels.
+    fn scan(&mut self, now: Instant) {
+        let unix = unix_now();
+        let tick = self.shared.tick();
+        let keepalive = ticks(self.timers.keepalive);
+        let dead = ticks(self.timers.dead);
+        let margin = ticks(self.timers.rekey_margin);
+        let peers: Vec<Ipv6Addr> = self.peers.keys().copied().collect();
+        for peer in peers {
+            let mut index = self.peers.get(&peer).map_or(0, |p| p.tunnels.len());
+            while index > 0 {
+                index -= 1;
+                let Some(p) = self.peers.get_mut(&peer) else {
+                    break;
+                };
+                let initiating = p.initiating.is_some();
+                let info = &mut p.tunnels[index];
+                let t = info.tunnel.clone();
+
+                if now >= info.established + self.timers.lifetime {
+                    self.remove_tunnel(peer, index, "expired");
+                    continue;
+                }
+                if unix > info.peer_not_after {
+                    self.remove_tunnel(peer, index, "peer certificate expired");
+                    continue;
+                }
+                if t.is_closed() {
+                    self.remove_tunnel(peer, index, "closed");
+                    continue;
+                }
+                // data from the responder confirms the tunnel too, in case
+                // its acknowledgement of message 3 got lost
+                if !info.confirmed && t.last_rx_data() > 0 {
+                    let handshake_id = info.handshake_id;
+                    if let Some(session) = self.sessions.get_mut(&handshake_id) {
+                        session.transport.confirm();
+                        self.finish(&handshake_id);
+                    } else {
+                        self.confirm(peer, handshake_id);
+                    }
+                    continue;
+                }
+
+                // dead peer detection: data sent, but nothing came back
+                if t.last_tx_data() > t.last_rx() {
+                    let since = *info.unanswered_since.get_or_insert(tick);
+                    if tick >= since + dead {
+                        self.remove_tunnel(peer, index, "peer not responding");
+                        continue;
+                    }
+                } else {
+                    info.unanswered_since = None;
+                }
+
+                // keepalive: data received, but we've been silent
+                if t.last_rx_data() > t.last_tx() && tick >= t.last_tx() + keepalive {
+                    if let Some(mut output) = Output::new(self.shared.output_pool)
+                        && seal_payload(&t, &[], &mut output, tick)
+                    {
+                        self.sink.write(&mut std::iter::once(output));
+                    }
+                }
+
+                // rekey: the initiator, shortly before the end, if used
+                let ending =
+                    now + self.timers.rekey_margin >= info.established + self.timers.lifetime;
+                let used = t.last_rx_data().max(t.last_tx_data()) + margin >= tick;
+                if info.initiator
+                    && !info.rekeyed
+                    && !initiating
+                    && ((ending && used) || t.needs_rekey())
+                {
+                    info.rekeyed = true;
+                    let mut endpoints = vec![t.endpoint()];
+                    for e in self.hosts.get(&peer).into_iter().flatten() {
+                        if !endpoints.contains(e) {
+                            endpoints.push(*e);
+                        }
+                    }
+                    self.start_handshake(peer, endpoints, 0, now);
+                }
+            }
+        }
+    }
+}
