@@ -50,6 +50,9 @@ struct Message1 {
     aeads: Vec<u16>,
     timestamp: u64,
     tunnel_id: u32,
+    /// The overlay address the initiator wants to reach (16 bytes).
+    #[serde(with = "serde_bytes")]
+    responder: Vec<u8>,
     #[serde(with = "serde_bytes")]
     ephemeral_key: Vec<u8>,
     #[serde(with = "serde_bytes")]
@@ -101,6 +104,8 @@ pub enum HandshakeError {
     Certificate(CertError),
     /// The certificate is valid, but local policy rejects the peer.
     PeerNotAllowed,
+    /// Message 1 is meant for a different overlay address than ours.
+    NotRequestedPeer,
     /// The responder's certificate isn't for the address we wanted to reach.
     WrongPeer,
     /// The chosen AEAD wasn't offered, or none of the offered ones is usable.
@@ -115,6 +120,7 @@ pub enum HandshakeError {
 pub const REJECT_UNKNOWN_VERSION: u8 = 1;
 pub const REJECT_SUITE: u8 = 2;
 pub const REJECT_CERTIFICATE: u8 = 3;
+pub const REJECT_NOT_REQUESTED_PEER: u8 = 4;
 
 impl HandshakeError {
     /// The reason to send in a `REJECT` packet, if this error is one the
@@ -126,6 +132,7 @@ impl HandshakeError {
             HandshakeError::Certificate(_) | HandshakeError::PeerNotAllowed => {
                 Some(REJECT_CERTIFICATE)
             }
+            HandshakeError::NotRequestedPeer => Some(REJECT_NOT_REQUESTED_PEER),
             _ => None,
         }
     }
@@ -188,6 +195,7 @@ impl Initiator {
             aeads: SUPPORTED_AEADS.to_vec(),
             timestamp,
             tunnel_id: local_tunnel_id,
+            responder: peer.octets().to_vec(),
             ephemeral_key,
             certificate: identity.certificate.as_bytes().to_vec(),
         });
@@ -293,6 +301,9 @@ pub fn respond(
         .filter(|s| identity.accepted_suites.contains(s))
         .ok_or(HandshakeError::SuiteNotAccepted)?;
     // the cheap checks come before any expensive work
+    if m1.responder != identity.certificate.tbs().address.octets() {
+        return Err(HandshakeError::NotRequestedPeer);
+    }
     let peer = verify_certificate(&m1.certificate, identity, now)?;
     if !allow(&peer) {
         return Err(HandshakeError::PeerNotAllowed);

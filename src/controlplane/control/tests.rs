@@ -585,7 +585,7 @@ fn rejected_handshake_is_abandoned() {
 }
 
 #[test]
-fn falls_back_to_the_next_endpoint() {
+fn tries_all_endpoints_at_once() {
     let mut sim = Sim::new(vec![
         NodeSpec {
             hosts: vec![("fd00::2", vec!["10.0.0.99:4242", "10.0.0.2:4242"])],
@@ -593,11 +593,32 @@ fn falls_back_to_the_next_endpoint() {
         },
         spec("fd00::2", "10.0.0.2:4242", "fd00::1", "10.0.0.1:4242"),
     ]);
-    sim.send(0, 1, b"patient");
-    sim.advance(Duration::from_secs(40));
-    // the first endpoint timed out after 30 s, the second one worked, and
-    // the queued packet survived
-    assert_eq!(sim.payloads(1), [b"patient".to_vec()]);
+    sim.send(0, 1, b"quick");
+    sim.advance(Duration::from_secs(1));
+    // the dead first endpoint didn't delay anything
+    assert_eq!(sim.payloads(1), [b"quick".to_vec()]);
+    assert!(sim.route(0, 1).is_some());
+}
+
+#[test]
+fn wrong_node_behind_an_endpoint_is_skipped() {
+    // a stale address of B now belongs to C, which rejects message 1
+    let mut sim = Sim::new(vec![
+        NodeSpec {
+            hosts: vec![("fd00::2", vec!["10.0.0.3:4242", "10.0.0.2:4242"])],
+            ..spec("fd00::1", "10.0.0.1:4242", "fd00::2", "10.0.0.2:4242")
+        },
+        spec("fd00::2", "10.0.0.2:4242", "fd00::1", "10.0.0.1:4242"),
+        spec("fd00::3", "10.0.0.3:4242", "fd00::1", "10.0.0.1:4242"),
+    ]);
+    sim.send(0, 1, b"for B");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(1), [b"for B".to_vec()]);
+    assert!(sim.payloads(2).is_empty());
+    assert_eq!(sim.tunnels(0, 2), 0);
+    // C kept no state, and A needed only one handshake
+    assert!(sim.nodes[2].control.sessions.is_empty());
+    assert_eq!(sim.tunnels(0, 1), 1);
 }
 
 #[test]

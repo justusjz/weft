@@ -196,9 +196,16 @@ fn initiator_checks_the_responder() {
     let a = identity(&ca, "fd00::1");
     let b = identity(&ca, "fd00::2");
 
-    // we wanted to reach fd00::3
+    // we wanted to reach fd00::3: B rejects right away
     let (initiator, m1) = Initiator::start(&a, SUITE, ip("fd00::3"), 1, NOW);
-    let (_, m2) = respond(&b, &m1, NOW, allow_all, || Some(2)).unwrap();
+    let err = respond(&b, &m1, NOW, allow_all, || panic!("allocated"))
+        .err()
+        .unwrap();
+    assert_eq!(err, HandshakeError::NotRequestedPeer);
+    assert_eq!(err.reject_reason(), Some(REJECT_NOT_REQUESTED_PEER));
+    // and if B answered anyway (here: to a modified message 1), we notice
+    let modified = modify_m1(&m1, |m| m.responder = ip("fd00::2").octets().to_vec());
+    let (_, m2) = respond(&b, &modified, NOW, allow_all, || Some(2)).unwrap();
     assert_eq!(
         initiator.handle_message_2(&a, &m2, NOW).err(),
         Some(HandshakeError::WrongPeer)

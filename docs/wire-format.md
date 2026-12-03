@@ -92,6 +92,20 @@ Recommended timers: an initial retransmission timeout of 500 ms; after the first
 the measured round trip time (at least 50 ms); doubled on every timeout, up to 4 s, and reset
 whenever an acknowledgement shows progress. A handshake is abandoned after 30 s.
 
+### Endpoints
+
+A peer may have several candidate endpoints (from the configuration or a lighthouse), most of
+which may not work. The initiator sends message 1 to all of them at once, with the same handshake
+ID, and from the first packet that comes back on, only uses the endpoint it came from. A responder
+answers a handshake ID only at the endpoint its first packet came from.
+
+Message 1 names the overlay address the initiator wants to reach, so another node behind a stale
+address rejects it right away (reason 4). A rejection that arrives before any other packet of the
+handshake just removes that candidate; the handshake continues with the others. If the chosen
+endpoint turns out to be wrong later (a rejection after all, or a message 2 that fails
+verification), the initiator starts a new handshake with the remaining candidates. Neither changes
+any parameters of the handshake, so it is no downgrade.
+
 ### Amplification Limit
 
 Until the initiator has proven its address, the responder sends at most three times as many bytes
@@ -122,6 +136,7 @@ single reason byte:
 - 1: unknown handshake version
 - 2: KEM suite not accepted
 - 3: certificate rejected (expired, unknown CA, or not allowed by policy)
+- 4: not the requested peer (`responder` in message 1 isn't the responder's overlay address)
 
 Rejections are not authenticated. The initiator only uses them to abort early and to log the
 reason; it must never react to one by retrying with a different suite or other parameters, since
@@ -225,6 +240,7 @@ Message 1 (I → R) {
     aeads: [uint],              // AEADs the initiator offers
     timestamp: uint,            // Unix seconds, see Tunnel Selection
     tunnel_id: uint,            // the initiator's local tunnel ID (32 bits)
+    responder: bstr,            // overlay address the initiator wants to reach (16 bytes)
     ephemeral_key: bstr,        // the suite's ephemeral public key
     certificate: bstr,          // the initiator's certificate
 }
@@ -259,9 +275,11 @@ With `H` the suite's hash, and messages as the exact bytes that were sent:
 The responder, on message 1:
 
 1. Rejects unknown versions (reason 1) and suites it doesn't accept (reason 2).
-2. Checks the initiator's certificate, including its own policy (reason 3). This happens before
+2. Rejects message 1 if `responder` isn't its own overlay address (reason 4), e.g. because the
+   initiator reached it through a stale address of another node (see Endpoints).
+3. Checks the initiator's certificate, including its own policy (reason 3). This happens before
    any expensive work.
-3. Chooses the AEAD, allocates a tunnel ID, encapsulates to the ephemeral key, and signs.
+4. Chooses the AEAD, allocates a tunnel ID, encapsulates to the ephemeral key, and signs.
 
 The initiator, on message 2:
 

@@ -107,9 +107,9 @@ enum Role {
     Initiating {
         initiator: Option<Initiator>,
         peer: Ipv6Addr,
-        /// Endpoints to try, in order, and the one this attempt uses.
-        endpoints: Vec<SocketAddr>,
-        index: usize,
+        /// All candidate endpoints, for retrying without one that turned
+        /// out to be wrong.
+        candidates: Vec<SocketAddr>,
     },
     Responding {
         responder: Option<Responder>,
@@ -118,7 +118,13 @@ enum Role {
 
 struct Session {
     transport: HandshakeTransport,
-    endpoint: SocketAddr,
+    /// Where the handshake's packets go. An initiator sends message 1 to
+    /// all candidate endpoints of the peer at once; the first one that
+    /// answers is the only one from then on. A responder has exactly one.
+    endpoints: Vec<SocketAddr>,
+    /// Whether a packet (other than a rejection) came back, which fixed the
+    /// endpoint.
+    locked: bool,
     role: Role,
     /// Our tunnel ID, until the tunnel is installed.
     tunnel_id: Option<TunnelId>,
@@ -307,13 +313,14 @@ impl Control {
         let Some(session) = self.sessions.get_mut(id) else {
             return;
         };
-        let endpoint = session.endpoint;
         let mut packets = Vec::new();
         while let Some(packet) = session.transport.poll_transmit() {
             packets.push(packet);
         }
         for packet in packets {
-            self.send_packet(&packet, endpoint);
+            for &endpoint in &session.endpoints {
+                self.io.send_handshake(&packet, endpoint);
+            }
         }
     }
 
@@ -328,7 +335,7 @@ impl Control {
             }
         }
         let session = self.sessions.get_mut(&id).unwrap();
-        if session.endpoint != src {
+        if !session.endpoints.contains(&src) {
             return;
         }
         if let Body::Reject { reason } = packet.body {
@@ -341,10 +348,21 @@ impl Control {
             ) && packet.header.responder_id == NO_RESPONDER_ID
             {
                 eprintln!("handshake with {src} rejected (reason {reason})");
-                self.fail(&id, now);
+                if !session.locked && session.endpoints.len() > 1 {
+                    // just a wrong candidate: go on with the others
+                    session.endpoints.retain(|&e| e != src);
+                    if let Role::Initiating { candidates, .. } = &mut session.role {
+                        candidates.retain(|&c| c != src);
+                    }
+                } else {
+                    self.fail(&id, Some(src), now);
+                }
             }
             return;
         }
+        // the first answer decides the endpoint
+        session.endpoints = vec![src];
+        session.locked = true;
         let received = session.transport.handle_packet(bytes, now);
         // handle a completed message before sending anything: the
         // acknowledgement of message 3 must only go out once the tunnel is
@@ -393,7 +411,8 @@ impl Control {
                     self.transport_config.clone(),
                     now,
                 ),
-                endpoint: src,
+                endpoints: vec![src],
+                locked: true,
                 role: Role::Responding { responder: None },
                 tunnel_id: None,
                 finished_at: None,
@@ -420,7 +439,7 @@ impl Control {
         let Some(session) = self.sessions.get_mut(id) else {
             return;
         };
-        let endpoint = session.endpoint;
+        let endpoint = session.endpoints[0];
         match (&mut session.role, message) {
             (Role::Responding { responder }, 1) => {
                 let allocator = &mut self.allocator;
@@ -474,7 +493,7 @@ impl Control {
                     }
                     Err(e) => {
                         eprintln!("handshake with {peer} at {endpoint} failed: {e:?}");
-                        self.fail(id, now);
+                        self.fail(id, Some(endpoint), now);
                     }
                 }
             }
@@ -520,20 +539,19 @@ impl Control {
         }
     }
 
-    /// Abort a handshake. An initiator tries the next endpoint, if any.
-    fn fail(&mut self, id: &HandshakeId, now: Instant) {
+    /// Abort a handshake. If an initiator's handshake failed because of a
+    /// `bad` endpoint (a rejection, or an invalid message 2, e.g. from a
+    /// different node behind a stale address), it starts over with the
+    /// remaining candidates.
+    fn fail(&mut self, id: &HandshakeId, bad: Option<SocketAddr>, now: Instant) {
         // the initiator's tunnel is installed once it sent message 3; if
         // the acknowledgement never arrives, the tunnel's own lifecycle
         // takes care of a dead peer
-        if self.sessions.get(id).is_some_and(|s| {
-            matches!(
-                s.role,
-                Role::Initiating {
-                    initiator: None,
-                    ..
-                }
-            )
-        }) {
+        if self
+            .sessions
+            .get(id)
+            .is_some_and(|s| matches!(s.role, Role::Initiating { .. }) && s.tunnel_id.is_none())
+        {
             self.finish(id);
             return;
         }
@@ -547,19 +565,20 @@ impl Control {
             self.allocator.release(tunnel_id);
         }
         if let Role::Initiating {
-            peer,
-            endpoints,
-            index,
-            ..
+            peer, candidates, ..
         } = session.role
         {
             if let Some(p) = self.peers.get_mut(&peer) {
                 p.initiating = None;
             }
-            if index + 1 < endpoints.len() {
-                self.start_handshake(peer, endpoints, index + 1, now);
+            let remaining: Vec<SocketAddr> = match bad {
+                Some(bad) => candidates.into_iter().filter(|&c| c != bad).collect(),
+                None => Vec::new(),
+            };
+            if !remaining.is_empty() {
+                self.start_handshake(peer, remaining, now);
             } else if self.peers.get(&peer).is_none_or(|p| p.tunnels.is_empty()) {
-                eprintln!("no tunnel to {peer}: all endpoints failed");
+                eprintln!("no tunnel to {peer}: handshake failed");
                 drop(self.shared.pending.take(&peer));
             }
         }
@@ -579,16 +598,10 @@ impl Control {
             drop(self.shared.pending.take(&peer));
             return;
         }
-        self.start_handshake(peer, endpoints, 0, now);
+        self.start_handshake(peer, endpoints, now);
     }
 
-    fn start_handshake(
-        &mut self,
-        peer: Ipv6Addr,
-        endpoints: Vec<SocketAddr>,
-        index: usize,
-        now: Instant,
-    ) {
+    fn start_handshake(&mut self, peer: Ipv6Addr, endpoints: Vec<SocketAddr>, now: Instant) {
         let Some(tunnel_id) = self.allocator.allocate() else {
             eprintln!("no tunnel to {peer}: out of tunnel IDs");
             return;
@@ -610,12 +623,12 @@ impl Control {
                     self.transport_config.clone(),
                     now,
                 ),
-                endpoint: endpoints[index],
+                endpoints: endpoints.clone(),
+                locked: false,
                 role: Role::Initiating {
                     initiator: Some(initiator),
                     peer,
-                    endpoints,
-                    index,
+                    candidates: endpoints,
                 },
                 tunnel_id: Some(tunnel_id),
                 finished_at: None,
@@ -802,7 +815,7 @@ impl Control {
             };
             self.flush(&id);
             if failed {
-                self.fail(&id, now);
+                self.fail(&id, None, now);
             } else if finished {
                 self.finish(&id);
             }
@@ -895,7 +908,7 @@ impl Control {
                             endpoints.push(*e);
                         }
                     }
-                    self.start_handshake(peer, endpoints, 0, now);
+                    self.start_handshake(peer, endpoints, now);
                 }
             }
         }
