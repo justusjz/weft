@@ -89,39 +89,24 @@ using the key once it is reached.
 
 ### Payload
 
-The payload is the interesting portion. The most signficant nibble of the first byte is the inner
-packet type. If the most significant bit of that is `0`, this is a true data packet. What follows
-is a normal IP packet. The inner packet type takes the place of the IP version, so the latter has
-to be reconstructed from the inner packet type.
+The decrypted payload is either an IP packet or an internal message. They are distinguished by the
+most significant nibble of the first byte, which for IP packets is the IP version. All other
+values are used for internal messages:
 
-The inner packet type for data looks like this:
+| High nibble | Meaning                                                              |
+|-------------|----------------------------------------------------------------------|
+| `4`         | IPv4 packet, unmodified                                              |
+| `6`         | IPv6 packet, unmodified                                              |
+| `1`         | Control message: the first byte is `0x10`, followed by a CBOR payload |
+| `0`         | Reserved for IPv6 packets with compressed headers                    |
+| `2`, `3`    | Reserved for relaying                                                |
 
-```
-0 c v 0
-```
+All other values are invalid, and such packets are dropped. For control messages, the low nibble
+of the first byte must be zero.
 
-`c` indicates that the IP header is compressed. Specifically, this means that the source and
-destination addresses are elided, and must be inferred from the tunnel endpoints. That is only
-possible when not using external routes.
-
-`v` indicates the IP version in use. `0` indicates IPv4, while `1` indicates IPv6.
-
-If the most significant bit of the inner packet type is `1`, we have a different kind of inner
-packet.
-
-`1000` (16) indicates that the packet is a control message. In this case, the inner packet type
-byte is followed immediately by a CBOR-encoded payload, described in the next section.
-
-`1001` (17) indicates that the packet should be relayed elsewhere. What follows is the 15
-byte mesh address of the peer that should be relayed to, and then finally another packet, which
-again starts with its outer packet type byte.
-
-`1002` (18) indicates that the packet was relayed. It's followed by a 15 byte mesh address of the
-peer that should be relayed to, and then finally the real packet that is being relayed, which again
-starts with its outer packet type byte.
-
-Both of these use a compressed IPv6 mesh address, eliding the first byte. This restricts possible
-mesh addresses to the `fd00::/8` ULA space.
+The receiver must check that the source address of an IP packet is allowed for the tunnel it
+arrived on (currently only the peer's overlay address), and drop it otherwise. Without this
+check, a peer could inject packets with arbitrary source addresses.
 
 ## Control Messages
 
