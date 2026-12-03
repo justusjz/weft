@@ -77,6 +77,9 @@ impl Into<RawEncapsulationKey> for EncapsulationKey {
     }
 }
 
+// TODO(handshake): the combiner only hashes the two shared secrets. The X25519
+// half is not IND-CCA on its own, so its ciphertext and public key should be
+// bound into the KDF input as well (cf. X-Wing). Fix together with the handshake.
 fn create_hkdf(
     mlkem_shared_secret: ml_kem::SharedKey,
     ecdh_shared_secret: x25519_dalek::SharedSecret,
@@ -136,6 +139,8 @@ impl DecapsulationKey {
         match self.key {
             DecapsulationKeyEnum::Mlkem768X25519(mlkem, ecdh) => {
                 if ciphertext.len() != MLKEM768_CT_LEN + X25519_CT_LEN {
+                    // TODO(handshake): message and lengths below refer to the
+                    // encapsulation key, should be MLKEM768_CT_LEN + X25519_CT_LEN.
                     return Err(format!(
                         "Expected encapsulation key of length {} but got length {}",
                         MLKEM768_EK_LEN + X25519_EK_LEN,
@@ -147,6 +152,9 @@ impl DecapsulationKey {
                     ciphertext[0..MLKEM768_CT_LEN].try_into().unwrap();
                 let mlkem_ciphertext =
                     ml_kem::Ciphertext::<ml_kem::MlKem768>::from(mlkem_ciphertext_bytes);
+                // BUG(handshake): this reads the first 32 bytes of the ML-KEM
+                // ciphertext instead of the X25519 share; must be
+                // ciphertext[MLKEM768_CT_LEN..]. Both sides will derive different keys.
                 let ecdh_ciphertext_bytes: [u8; X25519_CT_LEN] =
                     ciphertext[0..X25519_CT_LEN].try_into().unwrap();
                 let ecdh_ciphertext = x25519_dalek::PublicKey::from(ecdh_ciphertext_bytes);

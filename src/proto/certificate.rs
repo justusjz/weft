@@ -36,6 +36,8 @@ impl Certificate {
         }
         let tbs: CertificateTBS =
             ciborium::from_reader(self.tbs.as_slice()).map_err(|e| e.to_string())?;
+        // BUG(handshake): comparison is inverted, this rejects valid and accepts
+        // expired certificates. Must be `tbs.not_after < SystemTime::now()`.
         if tbs.not_after > SystemTime::now() {
             return Err("Certificate expired".to_owned());
         }
