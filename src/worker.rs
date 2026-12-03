@@ -58,8 +58,10 @@ impl ReceiveTunnel {
             // tunnel expired or packet too short
             return false;
         }
+        // TODO: still the old 8-byte header with a 32-bit counter; moves to the
+        // 16-byte header with a 64-bit counter (docs/wire-format.md) in the data plane rework
         let counter = u32::from_le_bytes(data[4..8].try_into().unwrap());
-        if !self.replay_window.is_fresh(counter) {
+        if !self.replay_window.is_fresh(u64::from(counter)) {
             // packet with this counter was already received, drop it
             // this is just a cheap pre-check to prevent unnecessary work
             return false;
@@ -75,7 +77,7 @@ impl ReceiveTunnel {
             Ok(()) => {}
             Err(_) => return false,
         };
-        if !self.replay_window.mark(counter) {
+        if !self.replay_window.mark(u64::from(counter)) {
             // packet with this counter was already received, drop it
             return false;
         }
