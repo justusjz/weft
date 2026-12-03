@@ -7,7 +7,9 @@
 //! packets and control messages are passed on to the control thread.
 //!
 //! Coalescing into TUN superpackets (GRO) is not implemented yet; every
-//! packet is written on its own, with a "no segmentation" header.
+//! packet is written on its own, with a "no segmentation" header. Since
+//! packets are authenticated, the header marks their checksums as valid, so
+//! the kernel doesn't verify them again.
 
 use std::net::{Ipv6Addr, SocketAddr};
 
@@ -15,7 +17,7 @@ use crossbeam_channel::Sender;
 
 use crate::dataplane::{
     buffer::BufferPool,
-    pipeline::{MessageMeta, Output, Work},
+    pipeline::{ControlEvent, MessageMeta, Output, Work},
     table::TunnelTable,
     tunnel::{DataTunnel, OUTER_PACKET_TYPE_DATA, RecvError, decode_header},
 };
@@ -23,21 +25,13 @@ use crate::dataplane::{
 /// Length of the virtio-net header in front of every TUN read and write
 /// (`struct virtio_net_hdr`, without `num_buffers`).
 pub const VIRTIO_NET_HDR_LEN: usize = 10;
+/// virtio-net header flag: the packet's checksums are known to be valid.
+const VIRTIO_NET_HDR_F_DATA_VALID: u8 = 2;
 
 const OUTER_PACKET_TYPE_INITIATE: u8 = 1;
 const OUTER_PACKET_TYPE_RESPOND: u8 = 2;
 
 const IPV6_HEADER_LEN: usize = 40;
-
-/// Messages for the control thread, produced by workers.
-#[derive(Debug, PartialEq, Eq)]
-pub enum ControlEvent {
-    /// A handshake packet (unauthenticated), with the address it came from.
-    Handshake { src: SocketAddr, packet: Vec<u8> },
-    /// A control message received over an established tunnel. `message` is
-    /// the CBOR payload, after the `0x10` type byte.
-    Message { tunnel: u32, message: Vec<u8> },
-}
 
 /// Per-worker drop counters. Not shared, so counting costs nothing.
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -160,8 +154,11 @@ fn deliver(tunnel: &DataTunnel, payload: &[u8], output: &mut Output, ctx: &mut R
             };
             match output.push(VIRTIO_NET_HDR_LEN + packet.len()) {
                 Some(record) => {
-                    // all zero: no checksum offload, no segmentation
+                    // No segmentation. The packet was authenticated, so only
+                    // the peer could have produced it: tell the kernel not to
+                    // verify its checksums again.
                     record[..VIRTIO_NET_HDR_LEN].fill(0);
+                    record[0] = VIRTIO_NET_HDR_F_DATA_VALID;
                     record[VIRTIO_NET_HDR_LEN..].copy_from_slice(packet);
                     ctx.stats.delivered += 1;
                 }
@@ -364,6 +361,7 @@ mod tests {
 
     fn with_vnet_header(packet: &[u8]) -> Vec<u8> {
         let mut r = vec![0u8; VIRTIO_NET_HDR_LEN];
+        r[0] = VIRTIO_NET_HDR_F_DATA_VALID;
         r.extend_from_slice(packet);
         r
     }

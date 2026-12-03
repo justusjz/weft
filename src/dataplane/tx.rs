@@ -1,0 +1,757 @@
+//! Send path: packets read from TUN → encrypted UDP datagrams.
+//!
+//! Every TUN read starts with a virtio-net header. If it's a TSO/USO
+//! superpacket, `gso_split` cuts it into segments (fixing up headers and
+//! checksums) directly into the output buffer, leaving room for our header
+//! in front of each segment. Single packets whose checksum was left to us
+//! get it computed here. Each segment is then encrypted in place, with
+//! counters reserved once per superpacket.
+//!
+//! The output consists of send groups, one record each: a send header
+//! (destination and segment size) followed by datagrams of exactly that
+//! size, except possibly the last. The UDP sink sends each group with a
+//! single `sendmsg` using UDP GSO (`UDP_SEGMENT`).
+
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+
+use arrayvec::ArrayVec;
+use crossbeam_channel::Sender;
+use tun_rs::{VirtioNetHdr, gso_split};
+
+use crate::dataplane::{
+    buffer::BufferPool,
+    pending::PendingTable,
+    pipeline::{ControlEvent, MessageMeta, Output, Work},
+    rx::VIRTIO_NET_HDR_LEN,
+    table::TunnelTable,
+    tunnel::{DataTunnel, HEADER_LEN, OVERHEAD},
+};
+
+const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
+const VIRTIO_NET_HDR_GSO_NONE: u8 = 0;
+const VIRTIO_NET_HDR_GSO_ECN: u8 = 0x80;
+
+const IPV6_HEADER_LEN: usize = 40;
+
+/// Length of the send header in front of every send group.
+pub const SEND_HEADER_LEN: usize = 24;
+/// The kernel's limit on segments per UDP GSO send.
+const MAX_GSO_SEGMENTS: usize = 64;
+/// The largest UDP payload of a single GSO send (IPv4: 65535 minus IP
+/// and UDP headers; IPv6 allows slightly more, we use the smaller limit).
+const MAX_GSO_BYTES: usize = 65_507;
+/// Upper bound on segments per superpacket. A 64 KiB superpacket only
+/// exceeds this with absurdly small segment sizes; those are dropped.
+const MAX_SEGMENTS: usize = 1024;
+/// Upper bound on send groups per superpacket.
+const MAX_GROUPS: usize = 32;
+
+/// A send group, as parsed by the UDP sink from an output record.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SendGroup<'a> {
+    pub dst: SocketAddr,
+    /// The size of every datagram except possibly the last.
+    pub segment_size: u16,
+    /// The datagrams, back to back.
+    pub datagrams: &'a [u8],
+}
+
+impl<'a> SendGroup<'a> {
+    pub fn parse(record: &'a [u8]) -> SendGroup<'a> {
+        let (header, datagrams) = record.split_at(SEND_HEADER_LEN);
+        let port = u16::from_le_bytes([header[1], header[2]]);
+        let addr: [u8; 16] = header[3..19].try_into().unwrap();
+        let ip = match header[0] {
+            4 => IpAddr::from([addr[0], addr[1], addr[2], addr[3]]),
+            _ => IpAddr::from(addr),
+        };
+        SendGroup {
+            dst: SocketAddr::new(ip, port),
+            segment_size: u16::from_le_bytes([header[19], header[20]]),
+            datagrams,
+        }
+    }
+}
+
+fn write_send_header(header: &mut [u8], dst: SocketAddr, segment_size: usize) {
+    header.fill(0);
+    match dst.ip() {
+        IpAddr::V4(ip) => {
+            header[0] = 4;
+            header[3..7].copy_from_slice(&ip.octets());
+        }
+        IpAddr::V6(ip) => {
+            header[0] = 6;
+            header[3..19].copy_from_slice(&ip.octets());
+        }
+    }
+    header[1..3].copy_from_slice(&dst.port().to_le_bytes());
+    header[19..21].copy_from_slice(&(segment_size as u16).to_le_bytes());
+}
+
+/// Per-worker counters for the send path.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct TxStats {
+    /// Datagrams encrypted (one per segment).
+    pub sent: u64,
+    /// Packets queued because there's no tunnel yet.
+    pub pending: u64,
+    /// Packets dropped because the pending queue was full or out of buffers.
+    pub pending_dropped: u64,
+    /// Invalid virtio-net header or IP packet.
+    pub malformed: u64,
+    /// Source address isn't our overlay address.
+    pub bad_source: u64,
+    /// IPv4, which isn't routable through the overlay yet.
+    pub unsupported: u64,
+    /// The tunnel is closed or reached its packet limit.
+    pub closed: u64,
+    /// Output buffer pool exhausted or output full.
+    pub no_space: u64,
+    pub control_dropped: u64,
+}
+
+pub struct TxContext<'a> {
+    pub table: &'a TunnelTable,
+    pub pending: &'a PendingTable,
+    pub output_pool: &'static BufferPool,
+    pub control: &'a Sender<ControlEvent>,
+    pub our_overlay: Ipv6Addr,
+    pub tick: u64,
+    pub stats: &'a mut TxStats,
+}
+
+/// Process a work item of TUN messages and complete it in its pipeline.
+pub fn handle_tun_work(work: Work, ctx: &mut TxContext) {
+    let Work {
+        pipeline,
+        ticket,
+        mut messages,
+    } = work;
+    let Some(mut output) = Output::new(ctx.output_pool) else {
+        // see handle_udp_work: waiting could deadlock
+        ctx.stats.no_space += messages.len() as u64;
+        pipeline.complete(ticket, None);
+        return;
+    };
+    for message in messages.iter_mut() {
+        debug_assert!(matches!(message.meta, MessageMeta::Tun));
+        process_tun_message(&mut message.buf, &mut output, ctx);
+    }
+    drop(messages);
+    pipeline.complete(ticket, Some(output));
+}
+
+/// Encrypt one TUN read (virtio-net header plus packet) into send groups
+/// appended to `output`. Also used by the control thread to send queued
+/// packets once their tunnel is up.
+pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut TxContext) {
+    if message.len() < VIRTIO_NET_HDR_LEN + IPV6_HEADER_LEN {
+        ctx.stats.malformed += 1;
+        return;
+    }
+    let Ok(hdr) = VirtioNetHdr::decode(message) else {
+        ctx.stats.malformed += 1;
+        return;
+    };
+    let packet = &message[VIRTIO_NET_HDR_LEN..];
+    if packet[0] >> 4 != 6 {
+        ctx.stats.unsupported += 1;
+        return;
+    }
+    let src = Ipv6Addr::from_octets(packet[8..24].try_into().unwrap());
+    let dst = Ipv6Addr::from_octets(packet[24..40].try_into().unwrap());
+    if src != ctx.our_overlay {
+        ctx.stats.bad_source += 1;
+        return;
+    }
+    let (table, tick) = (ctx.table, ctx.tick);
+    let stats = &mut *ctx.stats;
+    let packet = &mut message[VIRTIO_NET_HDR_LEN..];
+    let routed = table.with_overlay(&dst, |tunnel| {
+        if let Some(segments) = send_via(tunnel, &hdr, packet, output, stats) {
+            stats.sent += segments as u64;
+            tunnel.touch_tx(tick);
+        }
+    });
+    if routed.is_none() {
+        let result = ctx.pending.enqueue(dst, message);
+        if result.queued {
+            ctx.stats.pending += 1;
+        } else {
+            ctx.stats.pending_dropped += 1;
+        }
+        if result.evicted {
+            ctx.stats.pending_dropped += 1;
+        }
+        if result.new_peer
+            && ctx
+                .control
+                .try_send(ControlEvent::NeedTunnel { overlay: dst })
+                .is_err()
+        {
+            ctx.stats.control_dropped += 1;
+        }
+    }
+}
+
+/// Segment and encrypt `packet` for `tunnel`. Returns the number of
+/// datagrams produced, or `None` if the packet was dropped (and counted).
+fn send_via(
+    tunnel: &DataTunnel,
+    hdr: &VirtioNetHdr,
+    packet: &mut [u8],
+    output: &mut Output,
+    stats: &mut TxStats,
+) -> Option<usize> {
+    let gso_type = hdr.gso_type & !VIRTIO_NET_HDR_GSO_ECN;
+    let dst = tunnel.endpoint();
+
+    if gso_type == VIRTIO_NET_HDR_GSO_NONE {
+        if hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0
+            && !finish_checksum(packet, hdr.csum_start.into(), hdr.csum_offset.into())
+        {
+            stats.malformed += 1;
+            return None;
+        }
+        let datagram_len = OVERHEAD + packet.len();
+        if datagram_len > MAX_GSO_BYTES {
+            stats.malformed += 1;
+            return None;
+        }
+        let Some(counter) = tunnel.reserve_counters(1) else {
+            stats.closed += 1;
+            return None;
+        };
+        let Some(record) = output.push(SEND_HEADER_LEN + datagram_len) else {
+            stats.no_space += 1;
+            return None;
+        };
+        let (header, datagram) = record.split_at_mut(SEND_HEADER_LEN);
+        write_send_header(header, dst, datagram_len);
+        datagram[HEADER_LEN..HEADER_LEN + packet.len()].copy_from_slice(packet);
+        tunnel.seal(counter, datagram);
+        return Some(1);
+    }
+
+    // a superpacket: hdr_len bytes of headers, then the payload, which is
+    // cut into gso_size chunks
+    let hdr_len = usize::from(hdr.hdr_len);
+    let gso_size = usize::from(hdr.gso_size);
+    if gso_size == 0 || hdr_len >= packet.len() {
+        stats.malformed += 1;
+        return None;
+    }
+    let payload_len = packet.len() - hdr_len;
+    let segments = payload_len.div_ceil(gso_size);
+    let full_datagram = OVERHEAD + hdr_len + gso_size;
+    let last_datagram = OVERHEAD + hdr_len + (payload_len - (segments - 1) * gso_size);
+    let per_group = MAX_GSO_SEGMENTS.min(MAX_GSO_BYTES / full_datagram);
+    if segments > MAX_SEGMENTS || per_group == 0 || segments.div_ceil(per_group) > MAX_GROUPS {
+        stats.malformed += 1;
+        return None;
+    }
+    // every slot is allocated at full size, since gso_split requires that
+    // even for the last segment; the last record is shrunk afterwards
+    let mut lens = ArrayVec::<usize, MAX_GROUPS>::new();
+    let mut remaining = segments;
+    while remaining > 0 {
+        let count = remaining.min(per_group);
+        lens.push(SEND_HEADER_LEN + count * full_datagram);
+        remaining -= count;
+    }
+    let Some(counter) = tunnel.reserve_counters(segments as u64) else {
+        stats.closed += 1;
+        return None;
+    };
+    let mark = output.mark();
+    let Some(mut records) = output.push_many::<MAX_GROUPS>(&lens) else {
+        stats.no_space += 1;
+        return None;
+    };
+    let mut slots = ArrayVec::<&mut [u8], MAX_SEGMENTS>::new();
+    for record in records.iter_mut() {
+        let (header, datagrams) = record.split_at_mut(SEND_HEADER_LEN);
+        write_send_header(header, dst, full_datagram);
+        slots.extend(datagrams.chunks_mut(full_datagram));
+    }
+    let mut sizes = [0usize; MAX_SEGMENTS];
+    let split = gso_split(
+        packet,
+        *hdr,
+        &mut slots[..],
+        &mut sizes[..],
+        HEADER_LEN,
+        true,
+    );
+    let valid = match split {
+        Ok(n) => {
+            n == segments
+                && sizes[..n].iter().enumerate().all(|(i, &size)| {
+                    let expected = if i + 1 == n {
+                        last_datagram
+                    } else {
+                        full_datagram
+                    };
+                    OVERHEAD + size == expected
+                })
+        }
+        Err(_) => false,
+    };
+    if !valid {
+        drop(slots);
+        drop(records);
+        output.truncate(mark);
+        stats.malformed += 1;
+        return None;
+    }
+    for (i, slot) in slots.iter_mut().enumerate() {
+        let len = OVERHEAD + sizes[i];
+        tunnel.seal(counter + i as u64, &mut slot[..len]);
+    }
+    drop(slots);
+    drop(records);
+    output.shrink_last(full_datagram - last_datagram);
+    Some(segments)
+}
+
+/// Compute a checksum the kernel left to us (`VIRTIO_NET_HDR_F_NEEDS_CSUM`):
+/// the field at `start + offset` holds the pseudo-header sum, and the
+/// checksum covers everything from `start` to the end of the packet.
+fn finish_checksum(packet: &mut [u8], start: usize, offset: usize) -> bool {
+    let at = start + offset;
+    if start >= packet.len() || at + 2 > packet.len() {
+        return false;
+    }
+    let initial = u16::from_be_bytes([packet[at], packet[at + 1]]);
+    packet[at..at + 2].fill(0);
+    let mut sum = u64::from(initial);
+    let mut chunks = packet[start..].chunks_exact(2);
+    for pair in &mut chunks {
+        sum += u64::from(u16::from_be_bytes([pair[0], pair[1]]));
+    }
+    if let [last] = chunks.remainder() {
+        sum += u64::from(*last) << 8;
+    }
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    // a computed checksum of 0 is sent as 0xffff (equivalent in ones'
+    // complement, and required for UDP, where 0 means "no checksum")
+    let checksum = match !(sum as u16) {
+        0 => 0xffff,
+        c => c,
+    };
+    packet[at..at + 2].copy_from_slice(&checksum.to_be_bytes());
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        dataplane::{
+            aead::{AeadAlgorithm, KEY_LEN},
+            buffer::{OUTPUT_BUF_SIZE, RECV_BUF_SIZE},
+            pipeline::{MAX_MESSAGES, Message, Pipeline, Sink},
+            tunnel::{DataTunnelParams, TunnelId, decode_header},
+        },
+        util::reorder::Producer,
+    };
+    use crossbeam_channel::{Receiver, bounded};
+    use std::sync::{Arc, Mutex};
+    use zeroize::Zeroizing;
+
+    const US: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+    const PEER: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+    const OUR_ID: TunnelId = TunnelId::from_raw(7);
+    const PEER_ID: TunnelId = TunnelId::from_raw(9);
+
+    #[derive(Clone, Default)]
+    struct CaptureSink(Arc<Mutex<Vec<Vec<u8>>>>);
+
+    impl Sink for CaptureSink {
+        fn write(&self, outputs: &mut dyn Iterator<Item = Output>) {
+            let mut written = self.0.lock().unwrap();
+            for output in outputs {
+                written.extend(output.records().map(|r| r.to_vec()));
+            }
+        }
+    }
+
+    struct Setup {
+        table: TunnelTable,
+        pending: PendingTable,
+        /// The peer's side, for decrypting what we send.
+        peer: DataTunnel,
+        recv_pool: &'static BufferPool,
+        output_pool: &'static BufferPool,
+        pipeline: &'static Pipeline,
+        producer: Producer<Output>,
+        captured: CaptureSink,
+        control_tx: Sender<ControlEvent>,
+        control_rx: Receiver<ControlEvent>,
+        stats: TxStats,
+    }
+
+    fn endpoint() -> SocketAddr {
+        "[2001:db8::2]:4242".parse().unwrap()
+    }
+
+    fn tunnel_params(
+        id: TunnelId,
+        remote_id: TunnelId,
+        overlay: Ipv6Addr,
+        send: u8,
+        recv: u8,
+    ) -> DataTunnelParams {
+        DataTunnelParams {
+            id,
+            remote_id,
+            peer_overlay: overlay,
+            endpoint: endpoint(),
+            algorithm: AeadAlgorithm::ChaCha20Poly1305,
+            send_key: Zeroizing::new([send; KEY_LEN]),
+            recv_key: Zeroizing::new([recv; KEY_LEN]),
+            max_ciphertext_len: 1500,
+        }
+    }
+
+    fn setup() -> Setup {
+        let table = TunnelTable::new();
+        let ours = Arc::new(DataTunnel::new(tunnel_params(OUR_ID, PEER_ID, PEER, 1, 2)));
+        table.insert(ours.clone());
+        table.route(ours);
+        let captured = CaptureSink::default();
+        let (pipeline, producer) = Pipeline::new(16, Box::new(captured.clone()));
+        let (control_tx, control_rx) = bounded(16);
+        Setup {
+            table,
+            pending: PendingTable::new(BufferPool::new(8, RECV_BUF_SIZE), 4),
+            peer: DataTunnel::new(tunnel_params(PEER_ID, OUR_ID, US, 2, 1)),
+            recv_pool: BufferPool::new(8, RECV_BUF_SIZE),
+            output_pool: BufferPool::new(4, OUTPUT_BUF_SIZE),
+            pipeline,
+            producer,
+            captured,
+            control_tx,
+            control_rx,
+            stats: TxStats::default(),
+        }
+    }
+
+    fn vnet_header(hdr: VirtioNetHdr) -> [u8; VIRTIO_NET_HDR_LEN] {
+        let mut b = [0u8; VIRTIO_NET_HDR_LEN];
+        b[0] = hdr.flags;
+        b[1] = hdr.gso_type;
+        b[2..4].copy_from_slice(&hdr.hdr_len.to_ne_bytes());
+        b[4..6].copy_from_slice(&hdr.gso_size.to_ne_bytes());
+        b[6..8].copy_from_slice(&hdr.csum_start.to_ne_bytes());
+        b[8..10].copy_from_slice(&hdr.csum_offset.to_ne_bytes());
+        b
+    }
+
+    fn no_offload() -> VirtioNetHdr {
+        VirtioNetHdr {
+            flags: 0,
+            gso_type: 0,
+            hdr_len: 0,
+            gso_size: 0,
+            csum_start: 0,
+            csum_offset: 0,
+        }
+    }
+
+    /// Ones' complement sum, for building and verifying checksums.
+    fn sum16(data: &[u8], mut sum: u64) -> u64 {
+        let mut chunks = data.chunks_exact(2);
+        for pair in &mut chunks {
+            sum += u64::from(u16::from_be_bytes([pair[0], pair[1]]));
+        }
+        if let [last] = chunks.remainder() {
+            sum += u64::from(*last) << 8;
+        }
+        sum
+    }
+
+    fn fold(mut sum: u64) -> u16 {
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        sum as u16
+    }
+
+    fn pseudo_header_sum(packet: &[u8], proto: u8, transport_len: usize) -> u64 {
+        let mut sum = sum16(&packet[8..40], 0);
+        sum += transport_len as u64;
+        sum += u64::from(proto);
+        sum
+    }
+
+    /// A transport checksum is valid if the sum over pseudo-header and
+    /// transport data (including the checksum) is all ones.
+    fn transport_checksum_valid(packet: &[u8]) -> bool {
+        let transport = &packet[IPV6_HEADER_LEN..];
+        fold(sum16(
+            transport,
+            pseudo_header_sum(packet, packet[6], transport.len()),
+        )) == 0xffff
+    }
+
+    fn ipv6(src: Ipv6Addr, dst: Ipv6Addr, proto: u8, transport: &[u8]) -> Vec<u8> {
+        let mut p = vec![0u8; IPV6_HEADER_LEN];
+        p[0] = 0x60;
+        p[4..6].copy_from_slice(&(transport.len() as u16).to_be_bytes());
+        p[6] = proto;
+        p[7] = 64;
+        p[8..24].copy_from_slice(&src.octets());
+        p[24..40].copy_from_slice(&dst.octets());
+        p.extend_from_slice(transport);
+        p
+    }
+
+    /// A UDP packet whose checksum field holds only the pseudo-header sum,
+    /// as the kernel hands it to us with NEEDS_CSUM.
+    fn udp_partial_checksum(body: &[u8]) -> Vec<u8> {
+        let len = 8 + body.len();
+        let mut udp = vec![0u8; 8];
+        udp[0..2].copy_from_slice(&1000u16.to_be_bytes());
+        udp[2..4].copy_from_slice(&2000u16.to_be_bytes());
+        udp[4..6].copy_from_slice(&(len as u16).to_be_bytes());
+        udp.extend_from_slice(body);
+        let mut p = ipv6(US, PEER, 17, &udp);
+        let partial = fold(pseudo_header_sum(&p, 17, len));
+        p[46..48].copy_from_slice(&partial.to_be_bytes());
+        p
+    }
+
+    /// A TCP superpacket (20-byte TCP header) with `payload` to be cut into
+    /// `mss` sized segments.
+    fn tcp_superpacket(payload: &[u8], mss: u16) -> (VirtioNetHdr, Vec<u8>) {
+        let mut tcp = vec![0u8; 20];
+        tcp[0..2].copy_from_slice(&1000u16.to_be_bytes());
+        tcp[2..4].copy_from_slice(&2000u16.to_be_bytes());
+        tcp[4..8].copy_from_slice(&5000u32.to_be_bytes()); // sequence number
+        tcp[12] = 5 << 4; // data offset
+        tcp[13] = 0x18; // PSH | ACK
+        tcp.extend_from_slice(payload);
+        let packet = ipv6(US, PEER, 6, &tcp);
+        let hdr = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: tun_rs::VIRTIO_NET_HDR_GSO_TCPV6,
+            hdr_len: 60,
+            gso_size: mss,
+            csum_start: 40,
+            csum_offset: 16,
+        };
+        (hdr, packet)
+    }
+
+    fn run(s: &mut Setup, messages: &[(VirtioNetHdr, Vec<u8>)]) {
+        let mut batch = ArrayVec::<Message, MAX_MESSAGES>::new();
+        for (hdr, packet) in messages {
+            let mut buf = s.recv_pool.get().unwrap();
+            let bytes = [&vnet_header(*hdr)[..], packet].concat();
+            buf.spare_mut()[..bytes.len()].copy_from_slice(&bytes);
+            buf.set_len(bytes.len());
+            batch.push(Message {
+                buf,
+                meta: MessageMeta::Tun,
+            });
+        }
+        let work = Work {
+            pipeline: s.pipeline,
+            ticket: s.producer.reserve().unwrap(),
+            messages: batch,
+        };
+        let mut ctx = TxContext {
+            table: &s.table,
+            pending: &s.pending,
+            output_pool: s.output_pool,
+            control: &s.control_tx,
+            our_overlay: US,
+            tick: 3,
+            stats: &mut s.stats,
+        };
+        handle_tun_work(work, &mut ctx);
+    }
+
+    /// Decrypt everything sent, as the peer would. Returns (counter, inner
+    /// packet) per datagram, and checks the send group layout.
+    fn received(s: &Setup) -> Vec<(u64, Vec<u8>)> {
+        let mut out = Vec::new();
+        for record in s.captured.0.lock().unwrap().iter() {
+            let group = SendGroup::parse(record);
+            assert_eq!(group.dst, endpoint());
+            let size = group.segment_size as usize;
+            let chunks: Vec<&[u8]> = group.datagrams.chunks(size).collect();
+            assert!(chunks.len() <= MAX_GSO_SEGMENTS);
+            assert!(group.datagrams.len() <= MAX_GSO_BYTES);
+            for chunk in chunks {
+                let mut d = chunk.to_vec();
+                let (_, counter) = decode_header(&d).unwrap();
+                let inner = s.peer.open(&mut d).expect("peer can decrypt").to_vec();
+                out.push((counter, inner));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn single_packet() {
+        let mut s = setup();
+        let p = ipv6(US, PEER, 59, b"no next header");
+        run(&mut s, &[(no_offload(), p.clone())]);
+        assert_eq!(received(&s), [(0, p)]);
+        assert_eq!(s.stats.sent, 1);
+        assert_eq!(s.table.with_overlay(&PEER, |t| t.last_tx()), Some(3));
+    }
+
+    #[test]
+    fn finishes_partial_checksum() {
+        let mut s = setup();
+        let p = udp_partial_checksum(b"hello, odd length");
+        assert!(!transport_checksum_valid(&p));
+        let hdr = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            csum_start: 40,
+            csum_offset: 6,
+            ..no_offload()
+        };
+        run(&mut s, &[(hdr, p)]);
+        let got = received(&s);
+        assert_eq!(got.len(), 1);
+        assert!(transport_checksum_valid(&got[0].1));
+    }
+
+    #[test]
+    fn splits_tcp_superpacket() {
+        let mut s = setup();
+        let payload: Vec<u8> = (0..10_000u32).map(|i| i as u8).collect();
+        let (hdr, packet) = tcp_superpacket(&payload, 1360);
+        run(&mut s, &[(hdr, packet)]);
+        let got = received(&s);
+        // 10000 / 1360 = 7 full segments plus one of 480 bytes
+        assert_eq!(got.len(), 8);
+        let mut reassembled = Vec::new();
+        for (i, (counter, segment)) in got.iter().enumerate() {
+            assert_eq!(*counter, i as u64, "counters are consecutive");
+            assert!(transport_checksum_valid(segment), "segment {i} checksum");
+            let seq = u32::from_be_bytes(segment[44..48].try_into().unwrap());
+            assert_eq!(seq, 5000 + 1360 * i as u32);
+            let flags = segment[53];
+            let last = i == got.len() - 1;
+            assert_eq!(flags & 0x08 != 0, last, "PSH only on the last segment");
+            let ip_payload_len = u16::from_be_bytes([segment[4], segment[5]]) as usize;
+            assert_eq!(ip_payload_len, segment.len() - IPV6_HEADER_LEN);
+            reassembled.extend_from_slice(&segment[60..]);
+        }
+        assert_eq!(reassembled, payload);
+        // all in one group, with the short datagram last
+        let captured = s.captured.0.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        let group = SendGroup::parse(&captured[0]);
+        assert_eq!(group.segment_size as usize, OVERHEAD + 60 + 1360);
+        assert_eq!(
+            group.datagrams.len(),
+            7 * (OVERHEAD + 1420) + OVERHEAD + 60 + 480
+        );
+    }
+
+    #[test]
+    fn large_superpacket_is_split_into_groups() {
+        let mut s = setup();
+        // close to the 64 KiB limit with a typical MSS
+        let payload = vec![0xabu8; 65_000];
+        let (hdr, packet) = tcp_superpacket(&payload, 1360);
+        run(&mut s, &[(hdr, packet)]);
+        let got = received(&s);
+        assert_eq!(got.len(), 65_000usize.div_ceil(1360));
+        assert!(s.captured.0.lock().unwrap().len() >= 2);
+        let counters: Vec<u64> = got.iter().map(|(c, _)| *c).collect();
+        assert_eq!(counters, (0..got.len() as u64).collect::<Vec<_>>());
+        assert!(got.iter().all(|(_, seg)| transport_checksum_valid(seg)));
+    }
+
+    #[test]
+    fn several_messages_in_one_work_item() {
+        let mut s = setup();
+        let a = ipv6(US, PEER, 59, b"a");
+        let (hdr, big) = tcp_superpacket(&[7u8; 3000], 1000);
+        let b = ipv6(US, PEER, 59, b"b");
+        run(
+            &mut s,
+            &[
+                (no_offload(), a.clone()),
+                (hdr, big),
+                (no_offload(), b.clone()),
+            ],
+        );
+        let got = received(&s);
+        assert_eq!(got.len(), 5);
+        assert_eq!(got[0].1, a);
+        assert_eq!(got[4].1, b);
+        let counters: Vec<u64> = got.iter().map(|(c, _)| *c).collect();
+        assert_eq!(counters, [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn queues_packets_without_tunnel() {
+        let mut s = setup();
+        let other: Ipv6Addr = "fd00::3".parse().unwrap();
+        let p1 = ipv6(US, other, 59, b"1");
+        let p2 = ipv6(US, other, 59, b"2");
+        run(
+            &mut s,
+            &[(no_offload(), p1.clone()), (no_offload(), p2.clone())],
+        );
+        assert!(received(&s).is_empty());
+        assert_eq!(s.stats.pending, 2);
+        // exactly one notification for the new peer
+        assert_eq!(
+            s.control_rx.try_recv(),
+            Ok(ControlEvent::NeedTunnel { overlay: other })
+        );
+        assert!(s.control_rx.try_recv().is_err());
+        // queued as read from TUN, virtio-net header included
+        let queued: Vec<Vec<u8>> = s.pending.take(&other).iter().map(|b| b.to_vec()).collect();
+        assert_eq!(queued[0][VIRTIO_NET_HDR_LEN..], p1[..]);
+        assert_eq!(queued[1][VIRTIO_NET_HDR_LEN..], p2[..]);
+    }
+
+    #[test]
+    fn drops_bad_source_ipv4_and_garbage() {
+        let mut s = setup();
+        let spoofed = ipv6("fd00::66".parse().unwrap(), PEER, 59, b"x");
+        let mut v4 = vec![0u8; 60];
+        v4[0] = 0x45;
+        let bad_gso = VirtioNetHdr {
+            gso_type: tun_rs::VIRTIO_NET_HDR_GSO_TCPV6,
+            gso_size: 0,
+            ..no_offload()
+        };
+        let p = ipv6(US, PEER, 59, b"y");
+        run(
+            &mut s,
+            &[(no_offload(), spoofed), (no_offload(), v4), (bad_gso, p)],
+        );
+        assert!(received(&s).is_empty());
+        assert_eq!(s.stats.bad_source, 1);
+        assert_eq!(s.stats.unsupported, 1);
+        assert_eq!(s.stats.malformed, 1);
+        // nothing was reserved for dropped packets
+        assert_eq!(
+            s.table.with_overlay(&PEER, |t| t.reserve_counters(1)),
+            Some(Some(0))
+        );
+    }
+
+    #[test]
+    fn checksum_helper_matches_reference() {
+        // RFC 1071 example: words 0x0001 0xf203 0xf4f5 0xf6f7 sum to 0xddf2
+        let mut data = vec![0, 0, 0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7];
+        assert!(finish_checksum(&mut data, 0, 0));
+        assert_eq!(u16::from_be_bytes([data[0], data[1]]), !0xddf2);
+        assert!(!finish_checksum(&mut data, 0, 9));
+    }
+}

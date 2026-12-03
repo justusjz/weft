@@ -8,7 +8,10 @@
 //! a reorder ring, plus the sink its drainer writes to. Results from the
 //! UDP input go to TUN and vice versa.
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::{Ipv6Addr, SocketAddr},
+    sync::Arc,
+};
 
 use arrayvec::ArrayVec;
 
@@ -43,6 +46,19 @@ pub struct Work {
     pub messages: ArrayVec<Message, MAX_MESSAGES>,
 }
 
+/// Messages for the control thread, produced by workers.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ControlEvent {
+    /// A handshake packet (unauthenticated), with the address it came from.
+    Handshake { src: SocketAddr, packet: Vec<u8> },
+    /// A control message received over an established tunnel. `message` is
+    /// the CBOR payload, after the `0x10` type byte.
+    Message { tunnel: u32, message: Vec<u8> },
+    /// Packets for this overlay address are waiting in the pending table,
+    /// but there is no tunnel yet. Sent once per new pending entry.
+    NeedTunnel { overlay: Ipv6Addr },
+}
+
 /// Length prefix of each record in an `Output` (internal, never sent).
 const RECORD_PREFIX: usize = 4;
 
@@ -52,25 +68,78 @@ const RECORD_PREFIX: usize = 4;
 /// never allocates.
 pub struct Output {
     buf: Buffer,
+    /// Offset of the last record's length prefix.
+    last_record: usize,
 }
 
 impl Output {
     pub fn new(pool: &'static BufferPool) -> Option<Output> {
-        Some(Output { buf: pool.get()? })
+        Some(Output {
+            buf: pool.get()?,
+            last_record: 0,
+        })
     }
 
     /// Append a record of `len` bytes and return it for writing, or `None`
     /// if it doesn't fit anymore.
     pub fn push(&mut self, len: usize) -> Option<&mut [u8]> {
-        let start = self.buf.len();
-        let end = start.checked_add(RECORD_PREFIX + len)?;
-        if end > self.buf.capacity() || len > u32::MAX as usize {
+        self.push_many::<1>(&[len])?.pop()
+    }
+
+    /// Append several records at once and return them as separate slices,
+    /// or `None` (appending nothing) if they don't all fit.
+    pub fn push_many<const N: usize>(&mut self, lens: &[usize]) -> Option<ArrayVec<&mut [u8], N>> {
+        if lens.is_empty() || lens.len() > N {
             return None;
         }
-        let spare = self.buf.spare_mut();
-        spare[start..start + RECORD_PREFIX].copy_from_slice(&(len as u32).to_le_bytes());
+        let start = self.buf.len();
+        let mut end = start;
+        for &len in lens {
+            if len > u32::MAX as usize {
+                return None;
+            }
+            end = end.checked_add(RECORD_PREFIX + len)?;
+        }
+        if end > self.buf.capacity() {
+            return None;
+        }
         self.buf.set_len(end);
-        Some(&mut self.buf[start + RECORD_PREFIX..end])
+        let mut records = ArrayVec::new();
+        let mut rest = &mut self.buf[start..end];
+        let mut offset = start;
+        for &len in lens {
+            let (record, tail) = rest.split_at_mut(RECORD_PREFIX + len);
+            record[..RECORD_PREFIX].copy_from_slice(&(len as u32).to_le_bytes());
+            self.last_record = offset;
+            offset += RECORD_PREFIX + len;
+            records.push(&mut record[RECORD_PREFIX..]);
+            rest = tail;
+        }
+        Some(records)
+    }
+
+    /// Shorten the last record by `by` bytes.
+    pub fn shrink_last(&mut self, by: usize) {
+        let at = self.last_record;
+        let len = u32::from_le_bytes(self.buf[at..at + RECORD_PREFIX].try_into().unwrap()) as usize;
+        assert!(by <= len, "shrinking record beyond its length");
+        self.buf[at..at + RECORD_PREFIX].copy_from_slice(&((len - by) as u32).to_le_bytes());
+        let new_len = self.buf.len() - by;
+        self.buf.set_len(new_len);
+    }
+
+    /// The current end of the output, to roll back to with `truncate`.
+    pub fn mark(&self) -> OutputMark {
+        OutputMark {
+            len: self.buf.len(),
+            last_record: self.last_record,
+        }
+    }
+
+    /// Remove all records appended after `mark` was taken.
+    pub fn truncate(&mut self, mark: OutputMark) {
+        self.buf.set_len(mark.len);
+        self.last_record = mark.last_record;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -81,6 +150,12 @@ impl Output {
     pub fn records(&self) -> Records<'_> {
         Records { rest: &self.buf }
     }
+}
+
+#[derive(Clone, Copy)]
+pub struct OutputMark {
+    len: usize,
+    last_record: usize,
 }
 
 pub struct Records<'a> {
@@ -147,5 +222,30 @@ mod tests {
         // 3 + 0 + 5 bytes plus 3 prefixes = 20; 13 bytes left, minus a prefix
         assert!(out.push(10).is_none());
         assert!(out.push(8).is_some());
+    }
+
+    #[test]
+    fn push_many_shrink_and_truncate() {
+        let pool = BufferPool::new(1, 64);
+        let mut out = Output::new(pool).unwrap();
+        out.push(2).unwrap().copy_from_slice(b"ab");
+        let mark = out.mark();
+        {
+            let mut records = out.push_many::<4>(&[3, 4]).unwrap();
+            records[0].copy_from_slice(b"cde");
+            records[1].copy_from_slice(b"fghi");
+        }
+        out.shrink_last(2);
+        let records: Vec<&[u8]> = out.records().collect();
+        assert_eq!(records, [&b"ab"[..], b"cde", b"fg"]);
+        // all or nothing
+        assert!(out.push_many::<4>(&[10, 100]).is_none());
+        assert_eq!(out.records().count(), 3);
+        out.truncate(mark);
+        let records: Vec<&[u8]> = out.records().collect();
+        assert_eq!(records, [&b"ab"[..]]);
+        // shrinking now applies to "ab" again
+        out.shrink_last(1);
+        assert_eq!(out.records().collect::<Vec<_>>(), [&b"a"[..]]);
     }
 }
