@@ -1248,6 +1248,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
  "hkdf",
+ "libc",
  "ml-dsa",
  "ml-kem",
  "papaya",

@@ -73,7 +73,7 @@ impl<'a> SendGroup<'a> {
     }
 }
 
-fn write_send_header(header: &mut [u8], dst: SocketAddr, segment_size: usize) {
+pub(crate) fn write_send_header(header: &mut [u8], dst: SocketAddr, segment_size: usize) {
     header.fill(0);
     match dst.ip() {
         IpAddr::V4(ip) => {
