@@ -495,7 +495,7 @@ impl Sim {
                     tick,
                     stats: &mut node.rx,
                 };
-                handle_datagram(src, &mut datagram, &mut output, &mut gro, &mut ctx);
+                handle_datagram(src, false, &mut datagram, &mut output, &mut gro, &mut ctx);
                 let forward = ctx.forward.take();
                 for record in output.records() {
                     node.delivered.push(record[VIRTIO_NET_HDR_LEN..].to_vec());

@@ -560,7 +560,7 @@ impl Control {
                         return None;
                     };
                     let mut output = Output::new(self.shared.output_pool)?;
-                    push_wrapped(&mut output, tunnel, dst, FORWARD, peer, packet, tick)
+                    push_wrapped(&mut output, tunnel, dst, FORWARD, peer, packet, false, tick)
                         .then_some(output)
                 });
                 if let Some(Some(output)) = sent {
@@ -1144,8 +1144,10 @@ impl Control {
             stats: &mut self.rx_stats,
         };
         for mut packet in packets {
+            // the ECN mark of early packets isn't kept
             handle_datagram(
                 packet.src,
+                false,
                 &mut packet.datagram,
                 &mut output,
                 &mut gro,

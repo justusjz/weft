@@ -395,6 +395,12 @@ mod tests {
             let (records, coalesced) = run(&[base().build(), case.build()]);
             assert_eq!((records.len(), coalesced), (2, 0), "case {i}");
         }
+        // a congestion mark (CE in the traffic class) must neither get lost
+        // nor spread to other segments
+        let mut marked = tcp(200, &[2; 100]).build();
+        marked[1] |= 0x30;
+        let (records, coalesced) = run(&[base().build(), marked]);
+        assert_eq!((records.len(), coalesced), (2, 0), "CE");
     }
 
     #[test]

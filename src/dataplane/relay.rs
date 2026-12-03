@@ -19,7 +19,8 @@ use crate::dataplane::{
     pipeline::Output,
     table::TunnelTable,
     tunnel::{DataTunnel, HEADER_LEN},
-    tx::{MAX_GSO_BYTES, SEND_HEADER_LEN, disable_gso, write_send_header},
+    tx::{MAX_GSO_BYTES, SEND_HEADER_LEN, disable_gso, set_ecn, write_send_header},
+    udp::ECN_CE,
 };
 
 /// Payload type: forward the datagram to the overlay address that follows.
@@ -212,6 +213,7 @@ pub fn push_wrapped(
     kind: u8,
     peer: Ipv6Addr,
     inner: &[u8],
+    ce: bool,
     tick: u64,
 ) -> bool {
     let len = inner.len() + OVERHEAD;
@@ -227,6 +229,9 @@ pub fn push_wrapped(
     let (header, datagram) = record.split_at_mut(SEND_HEADER_LEN);
     write_send_header(header, dst, len);
     disable_gso(header);
+    if ce {
+        set_ecn(header, ECN_CE);
+    }
     datagram[PREFIX..PREFIX + inner.len()].copy_from_slice(inner);
     seal_for_relay(relay, kind, peer, datagram, inner.len(), counter);
     relay.touch_tx(tick, true);

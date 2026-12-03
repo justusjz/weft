@@ -15,6 +15,11 @@
 //! packets to a peer are sent from that address again. On a host with
 //! several addresses, the kernel would otherwise choose the source by
 //! route, and NATs or firewalls in front of the peer would drop replies.
+//!
+//! ECN: every datagram is sent as ECT(0), whatever the packet inside says,
+//! so that the outer header reveals nothing about it (relays may ask for CE
+//! per send group). The ECN field of received datagrams is passed on, so
+//! that congestion marks reach the packets inside (see `rx`).
 
 use std::{
     io,
@@ -51,6 +56,11 @@ const WORK_ITEM_BYTES: usize = 64 * 1024;
 /// exhausted. The kernel's socket buffer absorbs traffic meanwhile.
 const BACKOFF: Duration = Duration::from_micros(50);
 const SOCKET_BUFFER_SIZE: usize = 8 << 20;
+
+/// ECN codepoints (the two low bits of the traffic class / TOS byte).
+pub const ECN_NOT_ECT: u8 = 0;
+pub const ECN_ECT0: u8 = 2;
+pub const ECN_CE: u8 = 3;
 
 /// Convert an IPv4 address to its IPv4-mapped IPv6 form for our sockets.
 pub(crate) fn to_socket(addr: SocketAddr) -> SocketAddrV6 {
@@ -119,6 +129,12 @@ fn bind_one(addr: SocketAddrV6) -> io::Result<UdpSocket> {
     set_buffer_size(fd, libc::SO_SNDBUFFORCE, libc::SO_SNDBUF)?;
     setsockopt_int(fd, libc::SOL_UDP, libc::UDP_GRO, 1)?;
     setsockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO, 1)?;
+    // send as ECT(0) by default, and receive the ECN field, for IPv6 and
+    // for IPv4 (as IPv4-mapped addresses on this socket)
+    setsockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_TCLASS, ECN_ECT0.into())?;
+    setsockopt_int(fd, libc::IPPROTO_IP, libc::IP_TOS, ECN_ECT0.into())?;
+    setsockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS, 1)?;
+    setsockopt_int(fd, libc::IPPROTO_IP, libc::IP_RECVTOS, 1)?;
     socket.bind(&SockAddr::from(addr))?;
     Ok(socket.into())
 }
@@ -142,7 +158,8 @@ pub fn bind_sockets(addr: SocketAddr, count: usize) -> io::Result<Vec<UdpSocket>
 struct RecvBatch {
     bufs: [Option<Buffer>; RECV_BATCH],
     names: [MaybeUninit<libc::sockaddr_in6>; RECV_BATCH],
-    // u64 for alignment of the cmsghdr; room for UDP_GRO and IPV6_PKTINFO
+    // u64 for alignment of the cmsghdr; room for UDP_GRO, IPV6_PKTINFO and
+    // the traffic class
     controls: [[u64; 16]; RECV_BATCH],
 }
 
@@ -151,6 +168,7 @@ struct Received {
     buf: Buffer,
     src: UdpEndpoint,
     segment_size: u16,
+    ecn: u8,
 }
 
 /// The I/O thread for one UDP socket: receives messages and dispatches them
@@ -275,7 +293,7 @@ impl UdpInput {
             );
             buf.set_len(len);
             // SAFETY: the control buffer was filled by the kernel
-            let (segment_size, local) = unsafe { parse_control(hdr) };
+            let (segment_size, local, ecn) = unsafe { parse_control(hdr) };
             let segment_size = segment_size.unwrap_or(len);
             if segment_size == 0 || segment_size > u16::MAX as usize {
                 self.dropped += 1;
@@ -285,6 +303,7 @@ impl UdpInput {
                 buf,
                 src: UdpEndpoint::new(from_socket(src), local),
                 segment_size: segment_size as u16,
+                ecn,
             });
         }
         Ok(received)
@@ -307,6 +326,7 @@ impl UdpInput {
                 meta: MessageMeta::Udp {
                     src: r.src,
                     segment_size: r.segment_size,
+                    ecn: r.ecn,
                 },
             });
         }
@@ -340,14 +360,16 @@ impl UdpInput {
     }
 }
 
-/// Read the `UDP_GRO` segment size and the `IPV6_PKTINFO` local address
-/// from the control messages.
+/// Read the `UDP_GRO` segment size, the `IPV6_PKTINFO` local address and
+/// the ECN field from the control messages. The kernel only coalesces
+/// datagrams with the same ECN field, so one per message is enough.
 ///
 /// # Safety
 /// `hdr` must be a msghdr filled in by `recvmsg`/`recvmmsg`.
-unsafe fn parse_control(hdr: &libc::msghdr) -> (Option<usize>, Option<IpAddr>) {
+unsafe fn parse_control(hdr: &libc::msghdr) -> (Option<usize>, Option<IpAddr>, u8) {
     let mut segment_size = None;
     let mut local = None;
+    let mut ecn = ECN_NOT_ECT;
     unsafe {
         let mut cmsg = libc::CMSG_FIRSTHDR(hdr);
         while !cmsg.is_null() {
@@ -362,12 +384,20 @@ unsafe fn parse_control(hdr: &libc::msghdr) -> (Option<usize>, Option<IpAddr>) {
                         .read_unaligned();
                     local = Some(canonical_ip(Ipv6Addr::from_octets(info.ipi6_addr.s6_addr)));
                 }
+                (libc::IPPROTO_IPV6, libc::IPV6_TCLASS) => {
+                    let tclass = libc::CMSG_DATA(cmsg).cast::<libc::c_int>().read_unaligned();
+                    ecn = (tclass & 3) as u8;
+                }
+                // IPv4: a single byte
+                (libc::IPPROTO_IP, libc::IP_TOS) => {
+                    ecn = libc::CMSG_DATA(cmsg).read() & 3;
+                }
                 _ => {}
             }
             cmsg = libc::CMSG_NXTHDR(hdr, cmsg);
         }
     }
-    (segment_size, local)
+    (segment_size, local, ecn)
 }
 
 /// Counters of the UDP sink, shared by all threads that drain into it.
@@ -393,6 +423,8 @@ struct Outgoing<'a> {
     dst: UdpEndpoint,
     data: &'a [u8],
     segment_size: Option<u16>,
+    /// An ECN field other than the socket's default ECT(0).
+    ecn: Option<u8>,
 }
 
 impl UdpSink {
@@ -411,6 +443,7 @@ impl UdpSink {
             dst,
             data,
             segment_size: None,
+            ecn: None,
         });
         self.send_batch(&mut batch);
     }
@@ -433,6 +466,7 @@ impl UdpSink {
                     dst: group.dst,
                     data: group.datagrams,
                     segment_size: (group.datagrams.len() > size).then_some(group.segment_size),
+                    ecn: group.ecn,
                 });
             } else {
                 for datagram in group.datagrams.chunks(size) {
@@ -443,6 +477,7 @@ impl UdpSink {
                         dst: group.dst,
                         data: datagram,
                         segment_size: None,
+                        ecn: group.ecn,
                     });
                 }
             }
@@ -456,8 +491,8 @@ impl UdpSink {
         // SAFETY: all-zero is a valid value for these C structs
         let mut names: [libc::sockaddr_in6; SEND_BATCH] = unsafe { mem::zeroed() };
         let mut iovs: [libc::iovec; SEND_BATCH] = unsafe { mem::zeroed() };
-        // room for UDP_SEGMENT and IPV6_PKTINFO
-        let mut controls = [[0u64; 8]; SEND_BATCH];
+        // room for UDP_SEGMENT, IPV6_PKTINFO and the traffic class
+        let mut controls = [[0u64; 12]; SEND_BATCH];
         let mut msgs: [libc::mmsghdr; SEND_BATCH] = unsafe { mem::zeroed() };
         for (i, out) in batch.iter().enumerate() {
             let dst = to_socket(out.dst.remote);
@@ -475,14 +510,16 @@ impl UdpSink {
             hdr.msg_iov = &raw mut iovs[i];
             hdr.msg_iovlen = 1;
             // SAFETY: CMSG_SPACE is a pure size computation
-            let (segment_space, pktinfo_space) = unsafe {
+            let (segment_space, pktinfo_space, ecn_space) = unsafe {
                 (
                     libc::CMSG_SPACE(mem::size_of::<u16>() as u32) as usize,
                     libc::CMSG_SPACE(mem::size_of::<libc::in6_pktinfo>() as u32) as usize,
+                    libc::CMSG_SPACE(mem::size_of::<libc::c_int>() as u32) as usize,
                 )
             };
             let len = out.segment_size.map_or(0, |_| segment_space)
-                + out.dst.local.map_or(0, |_| pktinfo_space);
+                + out.dst.local.map_or(0, |_| pktinfo_space)
+                + out.ecn.map_or(0, |_| ecn_space);
             if len > 0 {
                 debug_assert!(len <= mem::size_of_val(&controls[i]));
                 hdr.msg_control = controls[i].as_mut_ptr().cast();
@@ -511,6 +548,21 @@ impl UdpSink {
                         libc::CMSG_DATA(cmsg)
                             .cast::<libc::in6_pktinfo>()
                             .write_unaligned(info);
+                        cmsg = libc::CMSG_NXTHDR(hdr, cmsg);
+                    }
+                    if let Some(ecn) = out.ecn {
+                        // IPv4 destinations go through the IPv4 stack
+                        let (level, kind) = if out.dst.remote.is_ipv4() {
+                            (libc::IPPROTO_IP, libc::IP_TOS)
+                        } else {
+                            (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
+                        };
+                        (*cmsg).cmsg_level = level;
+                        (*cmsg).cmsg_type = kind;
+                        (*cmsg).cmsg_len = libc::CMSG_LEN(mem::size_of::<libc::c_int>() as u32) as _;
+                        libc::CMSG_DATA(cmsg)
+                            .cast::<libc::c_int>()
+                            .write_unaligned(ecn.into());
                     }
                 }
             }
@@ -547,6 +599,7 @@ impl UdpSink {
                         dst: out.dst.remote.into(),
                         data: out.data,
                         segment_size: out.segment_size,
+                        ecn: out.ecn,
                     });
                     self.send_batch(&mut retry);
                 }
@@ -564,6 +617,7 @@ impl UdpSink {
                             dst: out.dst,
                             data: datagram,
                             segment_size: None,
+                            ecn: out.ecn,
                         });
                     }
                     if !single.is_empty() {
@@ -676,16 +730,33 @@ mod tests {
 
     /// Receive until `expected` datagrams arrived, splitting GRO messages.
     fn receive_datagrams(lb: &mut Loopback, expected: usize) -> Vec<(UdpEndpoint, Vec<u8>)> {
+        receive_with_ecn(lb, expected)
+            .into_iter()
+            .map(|(src, ecn, d)| {
+                // we always send ECT(0)
+                assert_eq!(ecn, ECN_ECT0);
+                (src, d)
+            })
+            .collect()
+    }
+
+    /// Like `receive_datagrams`, with each datagram's ECN field.
+    fn receive_with_ecn(lb: &mut Loopback, expected: usize) -> Vec<(UdpEndpoint, u8, Vec<u8>)> {
         let mut got = Vec::new();
         while got.len() < expected {
             assert!(lb.input.run_once().unwrap());
             while let Ok(work) = lb.work.try_recv() {
                 for m in work.messages.iter() {
-                    let MessageMeta::Udp { src, segment_size } = m.meta else {
+                    let MessageMeta::Udp {
+                        src,
+                        segment_size,
+                        ecn,
+                    } = m.meta
+                    else {
                         panic!()
                     };
                     for d in m.buf.chunks(segment_size as usize) {
-                        got.push((src, d.to_vec()));
+                        got.push((src, ecn, d.to_vec()));
                     }
                 }
                 work.pipeline.complete(work.ticket, None);
@@ -768,6 +839,22 @@ mod tests {
         check_roundtrip_from("127.0.0.1", false, Some(alias), Some(alias));
         let v6: IpAddr = "::1".parse().unwrap();
         check_roundtrip_from("[::1]", true, Some(v6), Some(v6));
+    }
+
+    #[test]
+    fn ecn_marks_per_send_group() {
+        for ip in ["127.0.0.1", "[::1]"] {
+            let mut lb = loopback(ip);
+            let plain = output(lb.output_pool, lb.dst.into(), &datagrams(3, 500, 100));
+            let mut marked = output(lb.output_pool, lb.dst.into(), &datagrams(3, 500, 100));
+            crate::dataplane::tx::set_ecn(&mut marked.last_mut().unwrap()[..SEND_HEADER_LEN], ECN_CE);
+            lb.sink.write(&mut [plain, marked].into_iter());
+            let ecns: Vec<u8> = receive_with_ecn(&mut lb, 6)
+                .into_iter()
+                .map(|(_, ecn, _)| ecn)
+                .collect();
+            assert_eq!(ecns, [ECN_ECT0, ECN_ECT0, ECN_ECT0, ECN_CE, ECN_CE, ECN_CE], "{ip}");
+        }
     }
 
     #[test]

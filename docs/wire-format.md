@@ -378,6 +378,22 @@ assigns its own local tunnel IDs, and a sender always uses the receiver's ID, so
 directions of a tunnel carry different IDs. How tunnel IDs are allocated is
 implementation-dependent.
 
+### ECN
+
+Data packets (and all other packets) are always sent with ECN-capable transport, ECT(0), in the
+outer IP header, whatever the packet inside says: copying the inner ECN field outwards, as RFC 6040
+specifies for tunnels, would reveal whether the inner flow is ECN-capable. ECT(0) rather than
+ECT(1), since ECT(1) identifies L4S flows (RFC 9331), which L4S-aware routers mark much earlier than
+classic congestion control can handle.
+
+When a data packet arrives marked CE (congestion experienced) in its outer header, the receiver
+passes the mark on to the IP packet inside if that is ECN-capable (ECT(0) or ECT(1)), and drops it
+otherwise, as RFC 6040 requires: the congested router would have dropped it, had it known. A relay
+that receives a relayed datagram marked CE sends it on marked CE as well.
+
+This costs a little efficiency for flows that aren't ECN-capable: their packets are dropped
+behind the bottleneck instead of at it.
+
 ### Key Limits
 
 Each tunnel uses a single key per direction for its whole lifetime. Rekeying always means a new

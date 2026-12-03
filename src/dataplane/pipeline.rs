@@ -34,7 +34,12 @@ pub enum MessageMeta {
     /// A UDP message. If the kernel coalesced several datagrams (GRO), they
     /// are all `segment_size` long, except possibly the last one. Otherwise,
     /// `segment_size` is the length of the single datagram.
-    Udp { src: UdpEndpoint, segment_size: u16 },
+    /// `ecn` is the outer ECN field.
+    Udp {
+        src: UdpEndpoint,
+        segment_size: u16,
+        ecn: u8,
+    },
     /// A TUN read, starting with a virtio-net header.
     Tun,
 }
