@@ -89,8 +89,8 @@ arrived for a short time (recommended: 10 ms). When it receives fragments of a m
 already completed, it acknowledges that message in full again.
 
 Recommended timers: an initial retransmission timeout of 500 ms; after the first reply, twice
-the measured round trip time (at least 50 ms); doubled on every timeout, up to 4 s. A handshake is
-abandoned after 30 s.
+the measured round trip time (at least 50 ms); doubled on every timeout, up to 4 s, and reset
+whenever an acknowledgement shows progress. A handshake is abandoned after 30 s.
 
 ### Amplification Limit
 

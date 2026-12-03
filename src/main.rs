@@ -1,3 +1,4 @@
+mod controlplane;
 mod crypto;
 mod dataplane;
 mod proto;
