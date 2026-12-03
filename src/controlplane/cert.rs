@@ -183,6 +183,21 @@ impl Certificate {
         &self.tbs
     }
 
+    /// Until when (Unix seconds) the certificate stays valid with these
+    /// CAs: its own expiry or its CA's, whichever comes first. Assumes it
+    /// was verified with them.
+    pub fn valid_until(&self, anchors: &TrustAnchors) -> u64 {
+        let ca = anchors
+            .by_fingerprint
+            .get(&self.issuer)
+            .into_iter()
+            .flatten()
+            .map(|ca| ca.not_after.unwrap_or(u64::MAX))
+            .max()
+            .unwrap_or(0);
+        self.tbs.not_after.min(ca)
+    }
+
     pub fn issuer(&self) -> &Fingerprint {
         &self.issuer
     }

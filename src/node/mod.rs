@@ -7,6 +7,7 @@ pub mod files;
 
 use std::{
     io,
+    net::Ipv6Addr,
     path::Path,
     thread,
     time::{Duration, Instant},
@@ -14,14 +15,14 @@ use std::{
 
 use crossbeam_channel::bounded;
 use signal_hook::{
-    consts::{SIGINT, SIGTERM},
+    consts::{SIGHUP, SIGINT, SIGTERM},
     iterator::Signals,
 };
 
 use crate::{
     controlplane::{
         cert::TrustAnchors,
-        control::{Control, Lighthouses, NetIo, Settings, Timers},
+        control::{Control, Lighthouses, NetIo, Reload, Settings, Timers},
         handshake::Identity,
         kem::Suite,
     },
@@ -169,26 +170,76 @@ pub fn run(config_path: &Path) -> io::Result<()> {
         identity,
         shared,
         Box::new(io),
-        Settings {
-            hosts: config.hosts.clone(),
-            lighthouse: Lighthouses {
-                lighthouses: config.lighthouses.clone(),
-                am_lighthouse: config.am_lighthouse,
-                advertise: config.advertise.clone(),
-            },
-            rules: config.rules(),
-            timers: Timers::with_lifetime(Duration::from_secs(config.tunnel_lifetime)),
-            max_ciphertext_len: usize::from(config.mtu) + TAG_LEN,
-        },
+        settings(&config),
         Instant::now(),
     );
+    let (reload_tx, reload_rx) = bounded(1);
     thread::Builder::new()
         .name("control".into())
-        .spawn(move || control.run(control_rx))?;
+        .spawn(move || control.run(control_rx, reload_rx))?;
 
-    let mut signals = Signals::new([SIGINT, SIGTERM])?;
-    if let Some(signal) = signals.forever().next() {
-        eprintln!("received signal {signal}, exiting");
+    let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
+    for signal in signals.forever() {
+        if signal != SIGHUP {
+            eprintln!("received signal {signal}, exiting");
+            break;
+        }
+        match reload(config_path, &config, our_overlay) {
+            Ok(reload) => {
+                if reload_tx.send(reload).is_err() {
+                    break;
+                }
+            }
+            Err(e) => eprintln!("reload failed, keeping the current configuration: {e}"),
+        }
     }
     Ok(())
+}
+
+/// The control thread's settings from the configuration.
+fn settings(config: &Config) -> Settings {
+    Settings {
+        hosts: config.hosts.clone(),
+        lighthouse: Lighthouses {
+            lighthouses: config.lighthouses.clone(),
+            am_lighthouse: config.am_lighthouse,
+            advertise: config.advertise.clone(),
+        },
+        rules: config.rules(),
+        timers: Timers::with_lifetime(Duration::from_secs(config.tunnel_lifetime)),
+        max_ciphertext_len: usize::from(config.mtu) + TAG_LEN,
+    }
+}
+
+/// Read the configuration and identity again (on SIGHUP). `running` is
+/// the configuration the node was started with, with `our_overlay` as its
+/// address: settings that only take effect on a restart are reported, and
+/// keep their old values.
+fn reload(path: &Path, running: &Config, our_overlay: Ipv6Addr) -> io::Result<Reload> {
+    let config = Config::load(path).map_err(invalid)?;
+    let identity = load_identity(&config)?;
+    let address = identity.certificate.tbs().address;
+    if address != our_overlay {
+        return Err(invalid(format!(
+            "the new certificate is for {address}; changing the overlay address needs a restart"
+        )));
+    }
+    let restart = [
+        ("listen", config.listen != running.listen),
+        ("tun_name", config.tun_name != running.tun_name),
+        ("mtu", config.mtu != running.mtu),
+        ("prefix", config.prefix != running.prefix),
+        ("threads", config.threads != running.threads),
+        ("udp_sockets", config.udp_sockets != running.udp_sockets),
+        ("tun_queues", config.tun_queues != running.tun_queues),
+    ];
+    for (name, changed) in restart {
+        if changed {
+            eprintln!("{name} changed: this only takes effect on a restart");
+        }
+    }
+    Ok(Reload {
+        identity,
+        settings: settings(&config),
+    })
 }

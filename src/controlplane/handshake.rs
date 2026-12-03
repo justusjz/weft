@@ -150,7 +150,7 @@ pub struct Identity {
 /// The parameters of an established tunnel.
 pub struct Established {
     /// The peer's certificate, already verified.
-    pub peer: Tbs,
+    pub peer: Certificate,
     pub local_tunnel_id: u32,
     pub remote_tunnel_id: u32,
     pub aead: AeadAlgorithm,
@@ -160,12 +160,16 @@ pub struct Established {
     pub timestamp: u64,
 }
 
-fn verify_certificate(bytes: &[u8], identity: &Identity, now: u64) -> Result<Tbs, HandshakeError> {
+fn verify_certificate(
+    bytes: &[u8],
+    identity: &Identity,
+    now: u64,
+) -> Result<Certificate, HandshakeError> {
     let certificate = Certificate::decode(bytes).map_err(HandshakeError::Certificate)?;
-    let tbs = certificate
+    certificate
         .verify(&identity.anchors, now)
         .map_err(HandshakeError::Certificate)?;
-    Ok(tbs.clone())
+    Ok(certificate)
 }
 
 /// The initiator's state between messages 1 and 2.
@@ -223,7 +227,7 @@ impl Initiator {
         let outer: Message2 = decode(message_2)?;
         let body: Body2 = decode(&outer.body)?;
         let peer = verify_certificate(&body.certificate, identity, now)?;
-        if peer.address != self.peer {
+        if peer.tbs().address != self.peer {
             return Err(HandshakeError::WrongPeer);
         }
         let aead = aead_algorithm(body.aead)
@@ -233,6 +237,7 @@ impl Initiator {
         // responder didn't sign
         let signed = self.suite.hash(&[&self.message_1, &outer.body]);
         if !peer
+            .tbs()
             .public_key
             .verify(RESPONDER_CONTEXT, &signed, &outer.signature)
         {
@@ -268,7 +273,7 @@ pub struct Responder {
     secrets: SharedSecrets,
     message_1: Vec<u8>,
     message_2: Vec<u8>,
-    peer: Tbs,
+    peer: Certificate,
     local_tunnel_id: u32,
     remote_tunnel_id: u32,
     aead: AeadAlgorithm,
@@ -305,7 +310,7 @@ pub fn respond(
         return Err(HandshakeError::NotRequestedPeer);
     }
     let peer = verify_certificate(&m1.certificate, identity, now)?;
-    if !allow(&peer) {
+    if !allow(peer.tbs()) {
         return Err(HandshakeError::PeerNotAllowed);
     }
     let aead_id = AEAD_PRIORITY
@@ -350,6 +355,7 @@ impl Responder {
         let signed = self.suite.hash(&[&self.message_1, &self.message_2]);
         if !self
             .peer
+            .tbs()
             .public_key
             .verify(INITIATOR_CONTEXT, &signed, &m3.signature)
         {
@@ -374,7 +380,7 @@ impl Responder {
 
     /// The peer's verified certificate.
     pub fn peer(&self) -> &Tbs {
-        &self.peer
+        self.peer.tbs()
     }
 }
 

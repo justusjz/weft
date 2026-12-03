@@ -12,10 +12,11 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use crossbeam_channel::{Receiver, RecvTimeoutError};
+use crossbeam_channel::Receiver;
 
 use crate::{
     controlplane::{
+        cert::Certificate,
         cookie::CookieJar,
         handshake::{Established, Identity, Initiator, Responder, respond},
         kem::Suite,
@@ -130,6 +131,12 @@ pub struct Settings {
     pub max_ciphertext_len: usize,
 }
 
+/// A new configuration for `Control::reload`.
+pub struct Reload {
+    pub identity: Identity,
+    pub settings: Settings,
+}
+
 /// A node's report, kept by a lighthouse.
 struct Record {
     addrs: Vec<SocketAddr>,
@@ -211,7 +218,14 @@ struct TunnelInfo {
     initiator: bool,
     established: Instant,
     rekeyed: bool,
-    peer_not_after: u64,
+    /// The peer's certificate, to check it again when the CAs change.
+    peer_certificate: Certificate,
+    /// Unix seconds: the end of the certificate's or its CA's validity.
+    valid_until: u64,
+    /// The tunnel lifetime when it was established.
+    lifetime: Duration,
+    /// The rekey margin for that lifetime.
+    rekey_margin: Duration,
     /// Since when sent data is unanswered (in ticks), for dead peer
     /// detection.
     unanswered_since: Option<u64>,
@@ -360,15 +374,106 @@ impl Control {
     }
 
     /// Handle events and timers until the event channel is closed.
-    pub fn run(mut self, events: Receiver<ControlEvent>) {
+    /// Handle events, reloads and timers until the event channel is closed.
+    pub fn run(mut self, events: Receiver<ControlEvent>, mut reloads: Receiver<Reload>) {
         loop {
-            match events.recv_deadline(self.next_deadline()) {
-                Ok(event) => self.handle_event(event, Instant::now()),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
+            let timeout = self.next_deadline().saturating_duration_since(Instant::now());
+            crossbeam_channel::select! {
+                recv(events) -> event => match event {
+                    Ok(event) => self.handle_event(event, Instant::now()),
+                    Err(_) => return,
+                },
+                recv(reloads) -> reload => match reload {
+                    Ok(reload) => self.reload(reload, Instant::now()),
+                    Err(_) => reloads = crossbeam_channel::never(),
+                },
+                default(timeout) => {}
             }
             self.handle_timeouts(Instant::now());
         }
+    }
+
+    /// Apply a new configuration. Settings that need a restart (the
+    /// largest ciphertext, from the MTU) are ignored.
+    pub fn reload(&mut self, reload: Reload, now: Instant) {
+        let Reload { identity, settings } = reload;
+        let Settings {
+            hosts,
+            lighthouse,
+            rules,
+            timers,
+            max_ciphertext_len: _,
+        } = settings;
+        let certificate_changed =
+            identity.certificate.as_bytes() != self.identity.certificate.as_bytes();
+        let lighthouses_changed = lighthouse.lighthouses != self.lighthouse.lighthouses
+            || lighthouse.am_lighthouse != self.lighthouse.am_lighthouse
+            || lighthouse.advertise != self.lighthouse.advertise;
+        self.identity = identity;
+        self.hosts = hosts;
+        self.rules = rules;
+        // existing tunnels keep their lifetime
+        self.timers = timers;
+        if lighthouses_changed {
+            if !lighthouse.am_lighthouse {
+                self.records.clear();
+            }
+            // report to the (new) lighthouses right away
+            self.next_report = now;
+        }
+        self.lighthouse = lighthouse;
+
+        // check every peer again: its certificate may not be valid with
+        // the new CAs anymore, and its rules may have changed
+        let unix = self.unix(now);
+        let peers: Vec<Ipv6Addr> = self.peers.keys().copied().collect();
+        for peer in peers {
+            let count = self.peers[&peer].tunnels.len();
+            for index in (0..count).rev() {
+                let info = &mut self.peers.get_mut(&peer).unwrap().tunnels[index];
+                let certificate = &info.peer_certificate;
+                if let Err(e) = certificate.verify(&self.identity.anchors, unix) {
+                    let why = format!("peer certificate no longer valid ({e:?})");
+                    self.remove_tunnel(peer, index, &why);
+                    continue;
+                }
+                info.valid_until = certificate.valid_until(&self.identity.anchors);
+                let groups = &certificate.tbs().groups;
+                info.tunnel.set_rules(self.rules.for_peer(peer, groups));
+            }
+        }
+
+        // peers only learn our new certificate from a handshake
+        if certificate_changed {
+            let peers: Vec<Ipv6Addr> = self.peers.keys().copied().collect();
+            for peer in peers {
+                let p = self.peers.get_mut(&peer).unwrap();
+                if p.initiating.is_some() || p.tunnels.is_empty() {
+                    continue;
+                }
+                for info in &mut p.tunnels {
+                    info.rekeyed = true;
+                }
+                let mut endpoints = Vec::new();
+                if let Some(endpoint) = self.shared.table.with_overlay(&peer, |t| t.endpoint()) {
+                    endpoints.push(endpoint);
+                }
+                for &e in self.hosts.get(&peer).into_iter().flatten() {
+                    if !endpoints.iter().any(|x| x.remote == e) {
+                        endpoints.push(e.into());
+                    }
+                }
+                self.start_handshake(peer, endpoints, now);
+            }
+        }
+        eprintln!(
+            "configuration reloaded{}",
+            if certificate_changed {
+                ", rekeying all tunnels for the new certificate"
+            } else {
+                ""
+            }
+        );
     }
 
     pub fn next_deadline(&self) -> Instant {
@@ -770,7 +875,7 @@ impl Control {
         initiator: bool,
         now: Instant,
     ) {
-        let peer = established.peer.address;
+        let peer = established.peer.tbs().address;
         let rekey = self
             .peers
             .get(&peer)
@@ -784,7 +889,7 @@ impl Control {
             send_key: established.send_key,
             recv_key: established.recv_key,
             max_ciphertext_len: self.max_ciphertext_len,
-            rules: self.rules.for_peer(peer, &established.peer.groups),
+            rules: self.rules.for_peer(peer, &established.peer.tbs().groups),
         }));
         // the handshake counts as activity in both directions
         let tick = self.tick(now);
@@ -802,13 +907,16 @@ impl Control {
                 initiator,
                 established: now,
                 rekeyed: false,
-                peer_not_after: established.peer.not_after,
+                valid_until: established.peer.valid_until(&self.identity.anchors),
+                lifetime: self.timers.lifetime,
+                rekey_margin: self.timers.rekey_margin,
+                peer_certificate: established.peer.clone(),
                 unanswered_since: None,
                 confirmed: !(initiator && rekey),
             });
         eprintln!(
             "tunnel to {peer} ({}) at {endpoint} established as {}",
-            established.peer.name,
+            established.peer.tbs().name,
             if initiator { "initiator" } else { "responder" }
         );
         self.update_route(peer);
@@ -1175,7 +1283,6 @@ impl Control {
         let tick = self.tick(now);
         let keepalive = ticks(self.timers.keepalive);
         let dead = ticks(self.timers.dead);
-        let margin = ticks(self.timers.rekey_margin);
         let peers: Vec<Ipv6Addr> = self.peers.keys().copied().collect();
         for peer in peers {
             let mut index = self.peers.get(&peer).map_or(0, |p| p.tunnels.len());
@@ -1188,11 +1295,11 @@ impl Control {
                 let info = &mut p.tunnels[index];
                 let t = info.tunnel.clone();
 
-                if now >= info.established + self.timers.lifetime {
+                if now >= info.established + info.lifetime {
                     self.remove_tunnel(peer, index, "expired");
                     continue;
                 }
-                if unix > info.peer_not_after {
+                if unix > info.valid_until {
                     self.remove_tunnel(peer, index, "peer certificate expired");
                     continue;
                 }
@@ -1237,8 +1344,8 @@ impl Control {
 
                 // rekey: the initiator, shortly before the end, if used
                 let ending =
-                    now + self.timers.rekey_margin >= info.established + self.timers.lifetime;
-                let used = t.last_rx_data().max(t.last_tx_data()) + margin >= tick;
+                    now + info.rekey_margin >= info.established + info.lifetime;
+                let used = t.last_rx_data().max(t.last_tx_data()) + ticks(info.rekey_margin) >= tick;
                 if info.initiator
                     && !info.rekeyed
                     && !initiating

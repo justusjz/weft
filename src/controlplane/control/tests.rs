@@ -59,6 +59,8 @@ impl ControlIo for TestIo {
 }
 
 struct Node {
+    /// What the node was made from (for reloads).
+    spec: NodeSpec,
     /// The node's main address: where packets come from unless the sender
     /// chooses a local address.
     addr: SocketAddr,
@@ -91,6 +93,8 @@ enum Wire {
 type DropFn = Box<dyn FnMut(usize, &Wire, Duration) -> bool>;
 
 struct Sim {
+    /// Two CAs; by default, nodes are issued by the first and trust both.
+    cas: [SigningKey; 2],
     start: Instant,
     now: Instant,
     nodes: Vec<Node>,
@@ -101,6 +105,7 @@ struct Sim {
     drop: Option<DropFn>,
 }
 
+#[derive(Clone)]
 struct NodeSpec {
     overlay: &'static str,
     addr: &'static str,
@@ -111,6 +116,10 @@ struct NodeSpec {
     restricted: bool,
     aliases: Vec<&'static str>,
     groups: Vec<&'static str>,
+    /// The CA (index into `Sim::cas`) that issues the node's certificate.
+    issuer: usize,
+    /// The CAs the node trusts, with their expiry.
+    trusted: Vec<(usize, Option<u64>)>,
     rules: Rules,
     timers: Timers,
     accepted_suites: Vec<Suite>,
@@ -142,13 +151,16 @@ fn spec(
         restricted: false,
         aliases: vec![],
         groups: vec!["test"],
+        issuer: 0,
+        trusted: vec![(0, None), (1, None)],
         rules: allow_all(),
         timers: Timers::default(),
         accepted_suites: vec![Suite::MlKem768X25519],
     }
 }
 
-fn make_node(ca: &SigningKey, spec: NodeSpec, start: Instant) -> Node {
+/// A new key and certificate for a node.
+fn make_identity(cas: &[SigningKey], spec: &NodeSpec) -> Identity {
     let overlay: Ipv6Addr = spec.overlay.parse().unwrap();
     let key = SigningKey::generate();
     let real_now = unix_now();
@@ -161,18 +173,43 @@ fn make_node(ca: &SigningKey, spec: NodeSpec, start: Instant) -> Node {
             not_after: real_now + 10 * 86_400,
             public_key: key.public_key().clone(),
         },
-        ca,
+        &cas[spec.issuer],
     );
-    let identity = Identity {
+    Identity {
         certificate,
         key,
-        anchors: TrustAnchors::new([TrustAnchor {
-            public_key: ca.public_key().clone(),
+        anchors: TrustAnchors::new(spec.trusted.iter().map(|&(ca, not_after)| TrustAnchor {
+            public_key: cas[ca].public_key().clone(),
             name: None,
-            not_after: None,
-        }]),
-        accepted_suites: spec.accepted_suites,
-    };
+            not_after,
+        })),
+        accepted_suites: spec.accepted_suites.clone(),
+    }
+}
+
+fn make_settings(spec: &NodeSpec) -> Settings {
+    let hosts = spec
+        .hosts
+        .iter()
+        .map(|(o, eps)| {
+            (
+                o.parse().unwrap(),
+                eps.iter().map(|e| e.parse().unwrap()).collect(),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    Settings {
+        hosts,
+        lighthouse: spec.lighthouse.clone(),
+        rules: spec.rules.clone(),
+        timers: spec.timers.clone(),
+        max_ciphertext_len: MTU + TAG_LEN,
+    }
+}
+
+fn make_node(cas: &[SigningKey], spec: NodeSpec, start: Instant) -> Node {
+    let overlay: Ipv6Addr = spec.overlay.parse().unwrap();
+    let identity = make_identity(cas, &spec);
     let (control_tx, control_rx) = bounded(1024);
     let shared: &'static Shared = Box::leak(Box::new(Shared {
         table: TunnelTable::new(),
@@ -184,16 +221,6 @@ fn make_node(ca: &SigningKey, spec: NodeSpec, start: Instant) -> Node {
         epoch: start,
     }));
     let io = TestIo::default();
-    let hosts = spec
-        .hosts
-        .into_iter()
-        .map(|(o, eps)| {
-            (
-                o.parse().unwrap(),
-                eps.into_iter().map(|e| e.parse().unwrap()).collect(),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
     Node {
         addr: spec.addr.parse().unwrap(),
         aliases: spec.aliases.iter().map(|a| a.parse().unwrap()).collect(),
@@ -205,15 +232,10 @@ fn make_node(ca: &SigningKey, spec: NodeSpec, start: Instant) -> Node {
             identity,
             shared,
             Box::new(io.clone()),
-            Settings {
-                hosts,
-                lighthouse: spec.lighthouse,
-                rules: spec.rules,
-                timers: spec.timers,
-                max_ciphertext_len: MTU + TAG_LEN,
-            },
+            make_settings(&spec),
             start,
         ),
+        spec,
         shared,
         events: control_rx,
         io,
@@ -241,15 +263,16 @@ fn ipv6_with(next: u8, src: Ipv6Addr, dst: Ipv6Addr, payload: &[u8]) -> Vec<u8> 
 
 impl Sim {
     fn new(specs: Vec<NodeSpec>) -> Sim {
-        let ca = SigningKey::generate();
+        let cas = [SigningKey::generate(), SigningKey::generate()];
         let start = Instant::now();
         Sim {
             start,
             now: start,
             nodes: specs
                 .into_iter()
-                .map(|s| make_node(&ca, s, start))
+                .map(|s| make_node(&cas, s, start))
                 .collect(),
+            cas,
             in_flight: Vec::new(),
             latency: Duration::from_millis(10),
             handshake_delay: Duration::ZERO,
@@ -268,6 +291,33 @@ impl Sim {
         f(&mut a);
         f(&mut b);
         Sim::new(vec![a, b])
+    }
+
+    /// Reload node `i` with a changed configuration. With `new_certificate`,
+    /// it also gets a new key and certificate (as from `spec`).
+    fn reload(&mut self, i: usize, new_certificate: bool, f: impl FnOnce(&mut NodeSpec)) {
+        let mut spec = self.nodes[i].spec.clone();
+        f(&mut spec);
+        let node = &self.nodes[i];
+        let identity = if new_certificate {
+            make_identity(&self.cas, &spec)
+        } else {
+            // same certificate and key, possibly different CAs
+            let current = &node.control.identity;
+            Identity {
+                certificate: current.certificate.clone(),
+                key: SigningKey::from_seeds(current.key.public_key().algorithm(), current.key.seeds())
+                    .unwrap(),
+                anchors: make_identity(&self.cas, &spec).anchors,
+                accepted_suites: spec.accepted_suites.clone(),
+            }
+        };
+        let settings = make_settings(&spec);
+        let now = self.now;
+        let node = &mut self.nodes[i];
+        node.spec = spec;
+        node.control.reload(Reload { identity, settings }, now);
+        self.pump(i);
     }
 
     fn elapsed(&self) -> Duration {
@@ -1063,4 +1113,109 @@ fn outbound_rules() {
     sim.send_tcp(0, 2, (22, 50001), b"elsewhere");
     sim.advance(Duration::from_secs(1));
     assert_eq!(tcp_payloads(&sim, 2), [b"ssh reply".to_vec()]);
+}
+
+// --- reload --------------------------------------------------------------
+
+#[test]
+fn reload_applies_new_rules_to_existing_tunnels() {
+    let mut sim = Sim::pair();
+    sim.send_tcp(0, 1, (40000, 22), b"before");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(tcp_payloads(&sim, 1), [b"before".to_vec()]);
+    // B now only allows HTTP
+    sim.reload(1, false, |s| {
+        s.rules = Rules {
+            inbound: vec![tcp_rule(80, Peers::All)],
+            outbound: vec![],
+        }
+    });
+    sim.send_tcp(0, 1, (40001, 22), b"ssh");
+    sim.send_tcp(0, 1, (40001, 80), b"http");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(
+        tcp_payloads(&sim, 1),
+        [b"before".to_vec(), b"http".to_vec()]
+    );
+    // the same tunnel
+    assert_eq!(sim.tunnels(1, 0), 1);
+}
+
+#[test]
+fn reload_closes_tunnels_to_peers_that_are_no_longer_trusted() {
+    // C is issued by the second CA, which B stops trusting
+    let mut sim = Sim::new(vec![
+        NodeSpec {
+            issuer: 0,
+            ..spec("fd00::1", "10.0.0.1:4242", "fd00::2", "10.0.0.2:4242")
+        },
+        NodeSpec {
+            hosts: vec![],
+            ..spec("fd00::2", "10.0.0.2:4242", "fd00::1", "10.0.0.1:4242")
+        },
+        NodeSpec {
+            issuer: 1,
+            ..spec("fd00::3", "10.0.0.3:4242", "fd00::2", "10.0.0.2:4242")
+        },
+    ]);
+    sim.send(0, 1, b"from A");
+    sim.send(2, 1, b"from C");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(1).len(), 2);
+    sim.reload(1, false, |s| s.trusted = vec![(0, None)]);
+    // immediately, without waiting for a scan
+    assert_eq!(sim.tunnels(1, 2), 0);
+    assert!(sim.route(1, 2).is_none());
+    assert_eq!(sim.tunnels(1, 0), 1);
+    // C can't get back in
+    sim.send(2, 1, b"again from C");
+    sim.advance(Duration::from_secs(2));
+    assert_eq!(sim.payloads(1).len(), 2);
+}
+
+#[test]
+fn tunnels_close_when_the_ca_expires() {
+    // B trusts C's CA only for another 100 seconds
+    let ca_expiry = unix_now() + 100;
+    let mut sim = Sim::new(vec![
+        NodeSpec {
+            trusted: vec![(0, None), (1, Some(ca_expiry))],
+            ..spec("fd00::2", "10.0.0.2:4242", "fd00::3", "10.0.0.3:4242")
+        },
+        NodeSpec {
+            issuer: 1,
+            ..spec("fd00::3", "10.0.0.3:4242", "fd00::2", "10.0.0.2:4242")
+        },
+    ]);
+    sim.send(1, 0, b"hello");
+    sim.advance(Duration::from_secs(50));
+    assert_eq!(sim.tunnels(0, 1), 1);
+    sim.advance(Duration::from_secs(60));
+    assert_eq!(sim.tunnels(0, 1), 0);
+}
+
+#[test]
+fn reload_with_a_new_certificate_rekeys() {
+    // A only accepts SSH from the group "ops", which B joins with a new
+    // certificate
+    let mut sim = Sim::new(vec![
+        NodeSpec {
+            rules: Rules {
+                inbound: vec![tcp_rule(22, Peers::Groups(vec!["ops".into()]))],
+                outbound: vec![],
+            },
+            ..spec("fd00::1", "10.0.0.1:4242", "fd00::2", "10.0.0.2:4242")
+        },
+        spec("fd00::2", "10.0.0.2:4242", "fd00::1", "10.0.0.1:4242"),
+    ]);
+    sim.send_tcp(1, 0, (40000, 22), b"not yet");
+    sim.advance(Duration::from_secs(1));
+    assert!(sim.payloads(0).is_empty());
+    let before = sim.route(1, 0).unwrap();
+    sim.reload(1, true, |s| s.groups = vec!["test", "ops"]);
+    sim.advance(Duration::from_secs(1));
+    assert_ne!(sim.route(1, 0).unwrap(), before);
+    sim.send_tcp(1, 0, (40000, 22), b"now");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(tcp_payloads(&sim, 0), [b"now".to_vec()]);
 }

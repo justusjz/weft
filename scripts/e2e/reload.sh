@@ -1,0 +1,78 @@
+#!/bin/sh
+# End-to-end test of reloading on SIGHUP, with two nodes like nodes.sh:
+#
+# 1. B allows pings: they pass.
+# 2. B's rules change to no longer allow them: they're dropped, on the
+#    same tunnel.
+# 3. B gets a new certificate (with a new key), and pings are allowed
+#    again: B rekeys, and pings pass.
+# 4. B's config gets a setting that needs a restart: B warns.
+# 5. B's config is broken: B keeps running with the old one.
+#
+# Needs no root, only user namespaces:
+#
+#   cargo build --release
+#   unshare -Urn scripts/e2e/reload.sh target/release/weft
+set -e
+BIN=$(realpath "$1")
+WORK=$(mktemp -d)
+cd "$WORK"
+"$BIN" ca --name "e2e CA" >/dev/null
+"$BIN" sign --ca-key ca.key --name a --address fd00::1 --groups test >/dev/null
+"$BIN" sign --ca-key ca.key --name b --address fd00::2 --groups test >/dev/null
+# B's next certificate
+"$BIN" sign --ca-key ca.key --name b --address fd00::2 --groups test,new --out b2 >/dev/null
+config() {
+  n=$1; crt=$2; peer=$3; peer_ip=$4; rules=$5
+  cat <<CONF
+listen = "[::]:4242"
+certificate = "$WORK/$crt.crt"
+key = "$WORK/$crt.key"
+ca = ["$WORK/ca.pub"]
+$6
+
+[hosts]
+"$peer" = ["$peer_ip:4242"]
+$rules
+CONF
+}
+ICMP='[[inbound]]
+proto = "icmp"'
+config a a fd00::2 10.9.0.2 "" > a.toml
+config b b fd00::1 10.9.0.1 "$ICMP" > b.toml
+
+unshare -n sleep 1000 &
+BPID=$!
+sleep 0.2
+inb() { nsenter -t $BPID -n -- "$@"; }
+ip link add va type veth peer name vb
+ip link set vb netns $BPID
+ip addr add 10.9.0.1/24 dev va; ip link set va up; ip link set lo up
+inb ip addr add 10.9.0.2/24 dev vb; inb ip link set vb up; inb ip link set lo up
+"$BIN" run --config a.toml 2>a.log &
+A=$!
+inb "$BIN" run --config b.toml 2>b.log &
+B=$!
+sleep 1
+# $B is the shell running nsenter; signals must go to weft itself (the
+# bracket keeps the pattern from matching this shell)
+WEFT_B=$(pgrep -f "[w]eft run --config b.toml")
+ping_b() { echo "--- $1"; ping -6 -c 5 -i 0.2 -W 1 fd00::2 | grep "packet loss" || true; }
+
+ping_b "1. pings allowed"
+config b b fd00::1 10.9.0.1 "" > b.toml
+kill -HUP $WEFT_B; sleep 0.5
+ping_b "2. pings no longer allowed"
+config b b2 fd00::1 10.9.0.1 "$ICMP" > b.toml
+kill -HUP $WEFT_B; sleep 0.5
+ping_b "3. new certificate, pings allowed again"
+config b b2 fd00::1 10.9.0.1 "$ICMP" "mtu = 1300" > b.toml
+kill -HUP $WEFT_B; sleep 0.5
+echo "this is not TOML" > b.toml
+kill -HUP $WEFT_B; sleep 0.5
+ping_b "5. broken config: the old one stays"
+
+kill $A $WEFT_B 2>/dev/null || true
+kill $BPID 2>/dev/null || true
+wait 2>/dev/null || true
+echo "--- a.log"; cat a.log; echo "--- b.log"; cat b.log
