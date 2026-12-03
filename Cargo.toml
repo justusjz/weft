@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 arc-swap = "1.9.5"
 arrayvec = "0.7.9"
-chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+aws-lc-rs = "1.19.0"
 ciborium = "0.2.2"
 clap = { version = "4.6.10", features = ["derive"] }
 crossbeam-channel = "0.5.17"

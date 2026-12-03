@@ -213,7 +213,7 @@ impl UdpInput {
             hdr.msg_iov = &raw mut iovs[i];
             hdr.msg_iovlen = 1;
             hdr.msg_control = self.batch.controls[i].as_mut_ptr().cast();
-            hdr.msg_controllen = mem::size_of_val(&self.batch.controls[i]);
+            hdr.msg_controllen = mem::size_of_val(&self.batch.controls[i]) as _;
         }
         let n = loop {
             // SAFETY: every msghdr points to live buffers of the given sizes
@@ -222,7 +222,7 @@ impl UdpInput {
                     self.socket.as_raw_fd(),
                     msgs.as_mut_ptr(),
                     RECV_BATCH as libc::c_uint,
-                    libc::MSG_WAITFORONE,
+                    libc::MSG_WAITFORONE as _,
                     std::ptr::null_mut(),
                 )
             };
@@ -433,14 +433,14 @@ impl UdpSink {
                 hdr.msg_control = controls[i].as_mut_ptr().cast();
                 // SAFETY: CMSG_SPACE is a pure size computation
                 hdr.msg_controllen =
-                    unsafe { libc::CMSG_SPACE(mem::size_of::<u16>() as u32) } as usize;
+                    unsafe { libc::CMSG_SPACE(mem::size_of::<u16>() as u32) } as _;
                 // SAFETY: the control buffer is large enough for one cmsg
                 // carrying a u16, and suitably aligned
                 unsafe {
                     let cmsg = libc::CMSG_FIRSTHDR(hdr);
                     (*cmsg).cmsg_level = libc::SOL_UDP;
                     (*cmsg).cmsg_type = libc::UDP_SEGMENT;
-                    (*cmsg).cmsg_len = libc::CMSG_LEN(mem::size_of::<u16>() as u32) as usize;
+                    (*cmsg).cmsg_len = libc::CMSG_LEN(mem::size_of::<u16>() as u32) as _;
                     libc::CMSG_DATA(cmsg)
                         .cast::<u16>()
                         .write_unaligned(segment_size);
