@@ -14,6 +14,8 @@
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
+use crate::dataplane::endpoint::Endpoint;
+
 use arrayvec::ArrayVec;
 use crossbeam_channel::Sender;
 use tun_rs::{VirtioNetHdr, gso_split};
@@ -33,8 +35,18 @@ const VIRTIO_NET_HDR_GSO_ECN: u8 = 0x80;
 
 const IPV6_HEADER_LEN: usize = 40;
 
-/// Length of the send header in front of every send group.
-pub const SEND_HEADER_LEN: usize = 24;
+/// Length of the send header in front of every send group:
+///
+/// | Offset | Size | Field                                         |
+/// |--------|------|-----------------------------------------------|
+/// | 0      | 1    | destination family: 4 or 6                    |
+/// | 1      | 2    | destination port (LE)                         |
+/// | 3      | 16   | destination address (IPv4 in the first four)  |
+/// | 19     | 2    | segment size (LE)                             |
+/// | 21     | 1    | local address family: 0 (none), 4 or 6        |
+/// | 22     | 2    | zero                                          |
+/// | 24     | 16   | local address (IPv4 in the first four)        |
+pub const SEND_HEADER_LEN: usize = 40;
 /// The kernel's limit on segments per UDP GSO send.
 const MAX_GSO_SEGMENTS: usize = 64;
 /// The largest UDP payload of a single GSO send (IPv4: 65535 minus IP
@@ -49,7 +61,7 @@ const MAX_GROUPS: usize = 32;
 /// A send group, as parsed by the UDP sink from an output record.
 #[derive(Debug, PartialEq, Eq)]
 pub struct SendGroup<'a> {
-    pub dst: SocketAddr,
+    pub dst: Endpoint,
     /// The size of every datagram except possibly the last.
     pub segment_size: u16,
     /// The datagrams, back to back.
@@ -60,33 +72,45 @@ impl<'a> SendGroup<'a> {
     pub fn parse(record: &'a [u8]) -> SendGroup<'a> {
         let (header, datagrams) = record.split_at(SEND_HEADER_LEN);
         let port = u16::from_le_bytes([header[1], header[2]]);
-        let addr: [u8; 16] = header[3..19].try_into().unwrap();
-        let ip = match header[0] {
-            4 => IpAddr::from([addr[0], addr[1], addr[2], addr[3]]),
-            _ => IpAddr::from(addr),
+        let ip = |family: u8, addr: &[u8]| {
+            let addr: [u8; 16] = addr.try_into().unwrap();
+            match family {
+                4 => Some(IpAddr::from([addr[0], addr[1], addr[2], addr[3]])),
+                6 => Some(IpAddr::from(addr)),
+                _ => None,
+            }
         };
+        let remote = SocketAddr::new(ip(header[0], &header[3..19]).unwrap(), port);
         SendGroup {
-            dst: SocketAddr::new(ip, port),
+            dst: Endpoint::new(remote, ip(header[21], &header[24..40])),
             segment_size: u16::from_le_bytes([header[19], header[20]]),
             datagrams,
         }
     }
 }
 
-pub(crate) fn write_send_header(header: &mut [u8], dst: SocketAddr, segment_size: usize) {
-    header.fill(0);
-    match dst.ip() {
-        IpAddr::V4(ip) => {
-            header[0] = 4;
-            header[3..7].copy_from_slice(&ip.octets());
-        }
-        IpAddr::V6(ip) => {
-            header[0] = 6;
-            header[3..19].copy_from_slice(&ip.octets());
+pub(crate) fn write_send_header(header: &mut [u8], dst: Endpoint, segment_size: usize) {
+    fn write_ip(family: &mut u8, addr: &mut [u8], ip: IpAddr) {
+        match ip {
+            IpAddr::V4(ip) => {
+                *family = 4;
+                addr[..4].copy_from_slice(&ip.octets());
+            }
+            IpAddr::V6(ip) => {
+                *family = 6;
+                addr.copy_from_slice(&ip.octets());
+            }
         }
     }
-    header[1..3].copy_from_slice(&dst.port().to_le_bytes());
+    header.fill(0);
+    let (family, rest) = header.split_first_mut().unwrap();
+    write_ip(family, &mut rest[2..18], dst.remote.ip());
+    header[1..3].copy_from_slice(&dst.remote.port().to_le_bytes());
     header[19..21].copy_from_slice(&(segment_size as u16).to_le_bytes());
+    if let Some(local) = dst.local {
+        let (family, rest) = header[21..].split_first_mut().unwrap();
+        write_ip(family, &mut rest[2..18], local);
+    }
 }
 
 /// Per-worker counters for the send path.
@@ -417,8 +441,11 @@ mod tests {
         stats: TxStats,
     }
 
-    fn endpoint() -> SocketAddr {
-        "[2001:db8::2]:4242".parse().unwrap()
+    fn endpoint() -> Endpoint {
+        Endpoint::new(
+            "[2001:db8::2]:4242".parse().unwrap(),
+            Some("2001:db8::1".parse().unwrap()),
+        )
     }
 
     fn tunnel_params(

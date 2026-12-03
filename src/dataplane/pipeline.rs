@@ -8,8 +8,9 @@
 //! a reorder ring, plus the sink its drainer writes to. Results from the
 //! UDP input go to TUN and vice versa.
 
+use crate::dataplane::endpoint::Endpoint;
 use std::{
-    net::{Ipv6Addr, SocketAddr},
+    net::Ipv6Addr,
     sync::Arc,
 };
 
@@ -33,7 +34,7 @@ pub enum MessageMeta {
     /// A UDP message. If the kernel coalesced several datagrams (GRO), they
     /// are all `segment_size` long, except possibly the last one. Otherwise,
     /// `segment_size` is the length of the single datagram.
-    Udp { src: SocketAddr, segment_size: u16 },
+    Udp { src: Endpoint, segment_size: u16 },
     /// A TUN read, starting with a virtio-net header.
     Tun,
 }
@@ -50,7 +51,7 @@ pub struct Work {
 #[derive(Debug, PartialEq, Eq)]
 pub enum ControlEvent {
     /// A handshake packet (unauthenticated), with the address it came from.
-    Handshake { src: SocketAddr, packet: Vec<u8> },
+    Handshake { src: Endpoint, packet: Vec<u8> },
     /// A control message received over an established tunnel. `message` is
     /// the CBOR payload, after the `0x10` type byte.
     Message { tunnel: u32, message: Vec<u8> },

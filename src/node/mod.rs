@@ -160,7 +160,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
             .spawn(move || worker::run(id, work_rx, shared, None))?;
     }
 
-    let io = NetIo::new(sockets[0].try_clone()?, TunSink::new(devices[0].clone()))?;
+    let io = NetIo::new(sockets[0].try_clone()?, TunSink::new(devices[0].clone()));
     let control = Control::new(
         identity,
         shared,

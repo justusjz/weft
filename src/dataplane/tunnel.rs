@@ -5,8 +5,9 @@
 //! tunnel. Everything that changes while packets flow (counter, replay
 //! window, timestamps) is atomic, so workers never take a lock.
 
+use crate::dataplane::endpoint::Endpoint;
 use std::{
-    net::{Ipv6Addr, SocketAddr},
+    net::Ipv6Addr,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
@@ -103,7 +104,7 @@ pub struct DataTunnelParams {
     pub id: TunnelId,
     pub remote_id: TunnelId,
     pub peer_overlay: Ipv6Addr,
-    pub endpoint: SocketAddr,
+    pub endpoint: Endpoint,
     pub algorithm: AeadAlgorithm,
     pub send_key: Zeroizing<[u8; KEY_LEN]>,
     pub recv_key: Zeroizing<[u8; KEY_LEN]>,
@@ -136,7 +137,7 @@ pub struct DataTunnel {
     peer_overlay: Ipv6Addr,
     algorithm: AeadAlgorithm,
     /// The peer's underlay address. Changes when the peer roams.
-    endpoint: ArcSwap<SocketAddr>,
+    endpoint: ArcSwap<Endpoint>,
     // sending and receiving are done by different workers, so keep their
     // hot state on separate cache lines
     send: CachePadded<SendState>,
@@ -200,11 +201,11 @@ impl DataTunnel {
         self.algorithm
     }
 
-    pub fn endpoint(&self) -> SocketAddr {
+    pub fn endpoint(&self) -> Endpoint {
         **self.endpoint.load()
     }
 
-    pub fn set_endpoint(&self, endpoint: SocketAddr) {
+    pub fn set_endpoint(&self, endpoint: Endpoint) {
         self.endpoint.store(endpoint.into());
     }
 
@@ -356,7 +357,7 @@ mod tests {
             id,
             remote_id,
             peer_overlay: Ipv6Addr::LOCALHOST,
-            endpoint: "[::1]:4242".parse().unwrap(),
+            endpoint: "[::1]:4242".parse::<std::net::SocketAddr>().unwrap().into(),
             algorithm: AeadAlgorithm::ChaCha20Poly1305,
             send_key: send.clone(),
             recv_key: recv.clone(),

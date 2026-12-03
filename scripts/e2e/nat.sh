@@ -27,10 +27,9 @@ threads = $THREADS
 CONF
 done
 echo 'am_lighthouse = true' >> l.toml
-# L answers from the address of the interface a packet came in on, so
-# each side addresses it by that one
-printf 'lighthouses = ["fd00::1"]\n[hosts]\n"fd00::1" = ["10.9.1.1:4242"]\n' >> a.toml
-printf 'lighthouses = ["fd00::1"]\n[hosts]\n"fd00::1" = ["10.9.2.1:4242"]\n' >> b.toml
+for n in a b; do
+  printf 'lighthouses = ["fd00::1"]\n[hosts]\n"fd00::1" = ["10.9.0.1:4242"]\n' >> $n.toml
+done
 
 ns() { unshare -n sleep 1000 >/dev/null 2>&1 & echo $!; }
 RA=$(ns); RB=$(ns); A=$(ns); B=$(ns)
@@ -38,10 +37,12 @@ sleep 0.2
 inns() { pid=$1; shift; nsenter -t "$pid" -n -- "$@"; }
 ip link set lo up
 echo 1 > /proc/sys/net/ipv4/ip_forward
-# the internet: L at 10.9.1.1 and 10.9.2.1, routers A and B at 10.9.1.2
-# and 10.9.2.2
+# the internet: L at 10.9.0.1 (on lo, reached through its interfaces
+# 10.9.1.1 and 10.9.2.1, so it must answer from the address packets
+# arrived at), routers A and B at 10.9.1.2 and 10.9.2.2
 ip link add l-ra type veth peer name ra-wan; ip link set ra-wan netns $RA
 ip link add l-rb type veth peer name rb-wan; ip link set rb-wan netns $RB
+ip addr add 10.9.0.1/32 dev lo
 ip addr add 10.9.1.1/24 dev l-ra; ip link set l-ra up
 ip addr add 10.9.2.1/24 dev l-rb; ip link set l-rb up
 for side in a b; do

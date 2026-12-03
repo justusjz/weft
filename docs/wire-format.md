@@ -101,6 +101,10 @@ which may not work. The initiator sends message 1 to all of them at once, with t
 ID, and from the first packet that comes back on, only uses the endpoint it came from. A responder
 answers a handshake ID only at the endpoint its first packet came from.
 
+Both sides send packets to a peer from the local address that the peer's packets arrive at, not
+from whatever address the routing table would choose. Otherwise, a host with several addresses
+answers from an address the peer (or a NAT or firewall in front of it) doesn't expect.
+
 Message 1 names the overlay address the initiator wants to reach, so another node behind a stale
 address rejects it right away (reason 4). A rejection that arrives before any other packet of the
 handshake just removes that candidate; the handshake continues with the others. If the chosen

@@ -27,7 +27,7 @@ const MTU: usize = 1420;
 
 #[derive(Default)]
 struct Collected {
-    handshake: Vec<(Vec<u8>, SocketAddr)>,
+    handshake: Vec<(Vec<u8>, Endpoint)>,
     data: Vec<Vec<u8>>,
     tun: Vec<Vec<u8>>,
 }
@@ -36,7 +36,7 @@ struct Collected {
 struct TestIo(Arc<Mutex<Collected>>);
 
 impl ControlIo for TestIo {
-    fn send_udp(&self, packet: &[u8], to: SocketAddr) {
+    fn send_udp(&self, packet: &[u8], to: Endpoint) {
         self.0.lock().unwrap().handshake.push((packet.to_vec(), to));
     }
 
@@ -58,7 +58,11 @@ impl ControlIo for TestIo {
 }
 
 struct Node {
+    /// The node's main address: where packets come from unless the sender
+    /// chooses a local address.
     addr: SocketAddr,
+    /// Further addresses of the node (same port).
+    aliases: Vec<SocketAddr>,
     /// The address behind a NAT shows up as this public one.
     public: Option<SocketAddr>,
     /// A port-restricted NAT only lets packets in from addresses the node
@@ -89,7 +93,7 @@ struct Sim {
     start: Instant,
     now: Instant,
     nodes: Vec<Node>,
-    in_flight: Vec<(Instant, usize, SocketAddr, Wire)>,
+    in_flight: Vec<(Instant, usize, Endpoint, Wire)>,
     latency: Duration,
     /// Extra delay for handshake packets, so that data can overtake them.
     handshake_delay: Duration,
@@ -104,6 +108,7 @@ struct NodeSpec {
     lighthouse: Lighthouses,
     public: Option<&'static str>,
     restricted: bool,
+    aliases: Vec<&'static str>,
     timers: Timers,
     accepted_suites: Vec<Suite>,
 }
@@ -121,6 +126,7 @@ fn spec(
         lighthouse: Lighthouses::default(),
         public: None,
         restricted: false,
+        aliases: vec![],
         timers: Timers::default(),
         accepted_suites: vec![Suite::MlKem768X25519],
     }
@@ -173,6 +179,7 @@ fn make_node(ca: &SigningKey, spec: NodeSpec, start: Instant) -> Node {
         .collect();
     Node {
         addr: spec.addr.parse().unwrap(),
+        aliases: spec.aliases.iter().map(|a| a.parse().unwrap()).collect(),
         public: spec.public.map(|p| p.parse().unwrap()),
         restricted: spec.restricted,
         opened: HashSet::new(),
@@ -247,20 +254,39 @@ impl Sim {
         ticks(self.elapsed())
     }
 
-    fn schedule(&mut self, from: usize, to_addr: SocketAddr, wire: Wire) {
+    fn schedule(&mut self, from: usize, to: Endpoint, wire: Wire) {
+        let to_addr = to.remote;
         let elapsed = self.elapsed();
-        self.nodes[from].opened.insert(to_addr);
+        let sender = &mut self.nodes[from];
+        sender.opened.insert(to_addr);
+        // the source: the chosen local address (which must be one of ours),
+        // else the main one; a NAT replaces it with the public one
+        let src = match to.local {
+            Some(ip) => {
+                let own = std::iter::once(sender.addr).chain(sender.aliases.iter().copied());
+                let addr = own.into_iter().find(|a| a.ip() == ip);
+                addr.expect("sending from an address the node doesn't have")
+            }
+            None => sender.addr,
+        };
+        let src = sender.public.unwrap_or(src);
         if self.drop.as_mut().is_some_and(|f| f(from, &wire, elapsed)) {
             return;
         }
         // packets to unknown addresses are lost; a NAT forwards everything
         // (full cone)
-        if let Some(to) = self
-            .nodes
-            .iter()
-            .position(|n| n.addr == to_addr || n.public == Some(to_addr))
-        {
-            let src = self.nodes[from].public.unwrap_or(self.nodes[from].addr);
+        if let Some(to) = self.nodes.iter().position(|n| {
+            n.addr == to_addr || n.public == Some(to_addr) || n.aliases.contains(&to_addr)
+        }) {
+            // the local address the packet arrives at (behind a NAT: the
+            // node's own)
+            let node = &self.nodes[to];
+            let local = if node.public == Some(to_addr) {
+                node.addr.ip()
+            } else {
+                to_addr.ip()
+            };
+            let src = Endpoint::new(src, Some(local));
             let delay = match wire {
                 Wire::Handshake(_) => self.latency + self.handshake_delay,
                 Wire::Data(_) => self.latency,
@@ -341,9 +367,9 @@ impl Sim {
         self.pump(from);
     }
 
-    fn deliver(&mut self, to: usize, src: SocketAddr, wire: Wire) {
+    fn deliver(&mut self, to: usize, src: Endpoint, wire: Wire) {
         let node = &self.nodes[to];
-        if node.restricted && !node.opened.contains(&src) {
+        if node.restricted && !node.opened.contains(&src.remote) {
             return;
         }
         match wire {
@@ -739,7 +765,7 @@ fn lighthouse_introduces_peers() {
         .shared
         .table
         .with_overlay(&sim.nodes[2].overlay, |t| t.endpoint());
-    assert_eq!(endpoint, Some(addr("198.51.100.3:30003")));
+    assert_eq!(endpoint.map(|e| e.remote), Some(addr("198.51.100.3:30003")));
     assert!(sim.nodes[1].control.lookups.is_empty());
 }
 
@@ -839,4 +865,34 @@ fn without_punches_the_nat_stays_closed() {
     sim.advance(Duration::from_secs(10));
     assert!(sim.payloads(2).is_empty());
     assert_eq!(sim.tunnels(1, 2), 0);
+}
+
+#[test]
+fn replies_leave_from_the_address_they_arrived_at() {
+    // B has a second address, and A only knows that one: B's replies must
+    // come from it, or A wouldn't recognize them
+    let mut sim = Sim::new(vec![
+        spec("fd00::1", "10.0.0.1:4242", "fd00::2", "10.0.0.22:4242"),
+        NodeSpec {
+            aliases: vec!["10.0.0.22:4242"],
+            ..spec("fd00::2", "10.0.0.2:4242", "fd00::1", "10.0.0.1:4242")
+        },
+    ]);
+    sim.send(0, 1, b"to the alias");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(1), [b"to the alias".to_vec()]);
+    sim.send(1, 0, b"back from the alias");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(0), [b"back from the alias".to_vec()]);
+    let endpoint = sim.nodes[1]
+        .shared
+        .table
+        .with_overlay(&sim.nodes[0].overlay, |t| t.endpoint());
+    assert_eq!(endpoint.and_then(|e| e.local), Some("10.0.0.22".parse().unwrap()));
+    // A sees B at the alias only
+    let endpoint = sim.nodes[0]
+        .shared
+        .table
+        .with_overlay(&sim.nodes[1].overlay, |t| t.endpoint());
+    assert_eq!(endpoint.map(|e| e.remote), Some(addr("10.0.0.22:4242")));
 }

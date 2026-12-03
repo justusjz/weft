@@ -24,6 +24,7 @@ use crate::{
         transport::{self, HandshakeTransport},
     },
     dataplane::{
+        endpoint::Endpoint,
         gro::Coalescer,
         pipeline::{ControlEvent, Output, Sink},
         rx::{RxContext, RxStats, handle_datagram},
@@ -31,7 +32,7 @@ use crate::{
         tun::TunSink,
         tunnel::{DataTunnel, DataTunnelParams, OUTER_PACKET_TYPE_PUNCH, TunnelId},
         tx::{TxContext, TxStats, process_tun_message, seal_payload},
-        udp::{UdpSink, to_socket},
+        udp::UdpSink,
         worker::{Shared, TICK},
     },
 };
@@ -175,8 +176,9 @@ struct Session {
     transport: HandshakeTransport,
     /// Where the handshake's packets go. An initiator sends message 1 to
     /// all candidate endpoints of the peer at once; the first one that
-    /// answers is the only one from then on. A responder has exactly one.
-    endpoints: Vec<SocketAddr>,
+    /// answers is the only one from then on (with the local address its
+    /// answer arrived at). A responder has exactly one.
+    endpoints: Vec<Endpoint>,
     /// Whether a packet (other than a rejection) came back, which fixed the
     /// endpoint.
     locked: bool,
@@ -223,7 +225,7 @@ struct Peer {
 /// socket and the TUN device; tests collect them instead.
 pub trait ControlIo: Send {
     /// Send a single UDP packet (handshake or hole punching).
-    fn send_udp(&self, packet: &[u8], to: SocketAddr);
+    fn send_udp(&self, packet: &[u8], to: Endpoint);
     /// Send encrypted data (send groups, as built by the send path).
     fn send_data(&self, output: Output);
     /// Deliver decrypted packets to TUN (records with virtio-net headers).
@@ -232,26 +234,22 @@ pub trait ControlIo: Send {
 
 /// The production I/O: a UDP socket and a TUN queue.
 pub struct NetIo {
-    socket: UdpSocket,
     sink: UdpSink,
     tun: TunSink,
 }
 
 impl NetIo {
-    pub fn new(socket: UdpSocket, tun: TunSink) -> std::io::Result<NetIo> {
-        Ok(NetIo {
-            sink: UdpSink::new(socket.try_clone()?),
-            socket,
+    pub fn new(socket: UdpSocket, tun: TunSink) -> NetIo {
+        NetIo {
+            sink: UdpSink::new(socket),
             tun,
-        })
+        }
     }
 }
 
 impl ControlIo for NetIo {
-    fn send_udp(&self, packet: &[u8], to: SocketAddr) {
-        if let Err(e) = self.socket.send_to(packet, to_socket(to)) {
-            eprintln!("sending to {to} failed: {e}");
-        }
+    fn send_udp(&self, packet: &[u8], to: Endpoint) {
+        self.sink.send_datagram(packet, to);
     }
 
     fn send_data(&self, output: Output) {
@@ -383,7 +381,7 @@ impl Control {
 
     // --- handshakes ---------------------------------------------------
 
-    fn send_packet(&self, packet: &[u8], endpoint: SocketAddr) {
+    fn send_packet(&self, packet: &[u8], endpoint: Endpoint) {
         self.io.send_udp(packet, endpoint);
     }
 
@@ -402,7 +400,7 @@ impl Control {
         }
     }
 
-    fn handle_handshake_packet(&mut self, src: SocketAddr, bytes: &[u8], now: Instant) {
+    fn handle_handshake_packet(&mut self, src: Endpoint, bytes: &[u8], now: Instant) {
         let Some(packet) = Packet::parse(bytes) else {
             return;
         };
@@ -413,7 +411,7 @@ impl Control {
             }
         }
         let session = self.sessions.get_mut(&id).unwrap();
-        if !session.endpoints.contains(&src) {
+        if !session.endpoints.iter().any(|e| e.remote == src.remote) {
             return;
         }
         if let Body::Reject { reason } = packet.body {
@@ -428,12 +426,12 @@ impl Control {
                 eprintln!("handshake with {src} rejected (reason {reason})");
                 if !session.locked && session.endpoints.len() > 1 {
                     // just a wrong candidate: go on with the others
-                    session.endpoints.retain(|&e| e != src);
+                    session.endpoints.retain(|e| e.remote != src.remote);
                     if let Role::Initiating { candidates, .. } = &mut session.role {
-                        candidates.retain(|&c| c != src);
+                        candidates.retain(|&c| c != src.remote);
                     }
                 } else {
-                    self.fail(&id, Some(src), now);
+                    self.fail(&id, Some(src.remote), now);
                 }
             }
             return;
@@ -453,7 +451,7 @@ impl Control {
 
     /// Decide whether an unknown handshake ID starts a new responder
     /// handshake. Returns `true` if a session was created.
-    fn accept_new(&mut self, src: SocketAddr, packet: &Packet, now: Instant) -> bool {
+    fn accept_new(&mut self, src: Endpoint, packet: &Packet, now: Instant) -> bool {
         if !matches!(packet.body, Body::Fragment { .. }) || packet.header.message != 1 {
             return false;
         }
@@ -464,9 +462,9 @@ impl Control {
             .filter(|s| matches!(s.role, Role::Responding { .. }) && s.finished_at.is_none())
             .count();
         if responding >= self.timers.max_responders
-            && !self.cookies.check(now, src, &id, &packet.header.cookie)
+            && !self.cookies.check(now, src.remote, &id, &packet.header.cookie)
         {
-            let cookie = self.cookies.make(now, src, &id);
+            let cookie = self.cookies.make(now, src.remote, &id);
             let reply = Packet {
                 header: Header {
                     message: 1,
@@ -499,7 +497,7 @@ impl Control {
         true
     }
 
-    fn send_reject(&self, id: HandshakeId, reason: u8, endpoint: SocketAddr) {
+    fn send_reject(&self, id: HandshakeId, reason: u8, endpoint: Endpoint) {
         let packet = Packet {
             header: Header {
                 message: 1,
@@ -571,7 +569,7 @@ impl Control {
                     }
                     Err(e) => {
                         eprintln!("handshake with {peer} at {endpoint} failed: {e:?}");
-                        self.fail(id, Some(endpoint), now);
+                        self.fail(id, Some(endpoint.remote), now);
                     }
                 }
             }
@@ -654,6 +652,7 @@ impl Control {
                 None => Vec::new(),
             };
             if !remaining.is_empty() {
+                let remaining = remaining.into_iter().map(Endpoint::from).collect();
                 self.start_handshake(peer, remaining, now);
             } else if self.peers.get(&peer).is_none_or(|p| p.tunnels.is_empty()) {
                 eprintln!("no tunnel to {peer}: handshake failed");
@@ -679,6 +678,7 @@ impl Control {
             }
         }
         if !endpoints.is_empty() {
+            let endpoints = endpoints.into_iter().map(Endpoint::from).collect();
             self.start_handshake(peer, endpoints, now);
         } else if self.reports_lighthouses() && !self.lighthouse.lighthouses.contains(&peer) {
             if !self.lookups.contains_key(&peer) {
@@ -698,7 +698,7 @@ impl Control {
         }
     }
 
-    fn start_handshake(&mut self, peer: Ipv6Addr, endpoints: Vec<SocketAddr>, now: Instant) {
+    fn start_handshake(&mut self, peer: Ipv6Addr, endpoints: Vec<Endpoint>, now: Instant) {
         let Some(tunnel_id) = self.allocator.allocate() else {
             eprintln!("no tunnel to {peer}: out of tunnel IDs");
             return;
@@ -720,13 +720,13 @@ impl Control {
                     self.transport_config.clone(),
                     now,
                 ),
-                endpoints: endpoints.clone(),
                 locked: false,
                 role: Role::Initiating {
                     initiator: Some(initiator),
                     peer,
-                    candidates: endpoints,
+                    candidates: endpoints.iter().map(|e| e.remote).collect(),
                 },
+                endpoints,
                 tunnel_id: Some(tunnel_id),
                 finished_at: None,
             },
@@ -741,7 +741,7 @@ impl Control {
         &mut self,
         established: Established,
         tunnel_id: TunnelId,
-        endpoint: SocketAddr,
+        endpoint: Endpoint,
         handshake_id: HandshakeId,
         initiator: bool,
         now: Instant,
@@ -1011,7 +1011,7 @@ impl Control {
             }
         };
         if let Some(endpoint) = self.shared.table.with_overlay(&overlay, |t| t.endpoint()) {
-            add(endpoint);
+            add(endpoint.remote);
         }
         for &addr in self.records.get(&overlay).into_iter().flat_map(|r| &r.addrs) {
             add(addr);
@@ -1063,6 +1063,7 @@ impl Control {
             self.flush_pending(overlay, now);
             return;
         }
+        let addrs = addrs.into_iter().map(Endpoint::from).collect();
         self.start_handshake(overlay, addrs, now);
     }
 
@@ -1087,7 +1088,7 @@ impl Control {
     fn send_punches(&mut self, now: Instant) {
         for p in &mut self.punches {
             if now >= p.next && p.left > 0 {
-                self.io.send_udp(&[OUTER_PACKET_TYPE_PUNCH], p.addr);
+                self.io.send_udp(&[OUTER_PACKET_TYPE_PUNCH], p.addr.into());
                 p.left -= 1;
                 p.next = now + self.timers.punch_interval;
             }
@@ -1213,10 +1214,11 @@ impl Control {
                     && ((ending && used) || t.needs_rekey())
                 {
                     info.rekeyed = true;
+                    // the current endpoint keeps its local address
                     let mut endpoints = vec![t.endpoint()];
-                    for e in self.hosts.get(&peer).into_iter().flatten() {
-                        if !endpoints.contains(e) {
-                            endpoints.push(*e);
+                    for &e in self.hosts.get(&peer).into_iter().flatten() {
+                        if !endpoints.iter().any(|x| x.remote == e) {
+                            endpoints.push(e.into());
                         }
                     }
                     self.start_handshake(peer, endpoints, now);

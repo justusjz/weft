@@ -11,7 +11,9 @@
 //! authenticated, their header marks their checksums as valid, so the
 //! kernel doesn't verify them again.
 
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::Ipv6Addr;
+
+use crate::dataplane::endpoint::Endpoint;
 
 use crossbeam_channel::Sender;
 
@@ -101,7 +103,7 @@ pub fn handle_udp_work(work: Work, ctx: &mut RxContext) {
 /// Handle one received datagram. Also used by the control thread for data
 /// that arrived before its tunnel was installed.
 pub(crate) fn handle_datagram(
-    src: SocketAddr,
+    src: Endpoint,
     datagram: &mut [u8],
     output: &mut Output,
     gro: &mut Coalescer,
@@ -275,8 +277,11 @@ mod tests {
         stats: RxStats,
     }
 
-    fn endpoint() -> SocketAddr {
-        "[2001:db8::2]:4242".parse().unwrap()
+    fn endpoint() -> Endpoint {
+        Endpoint::new(
+            "[2001:db8::2]:4242".parse().unwrap(),
+            Some("2001:db8::1".parse().unwrap()),
+        )
     }
 
     fn setup() -> Setup {
@@ -343,7 +348,7 @@ mod tests {
 
     /// One message per entry; entries are concatenated like GRO would if
     /// `segment_size` is given.
-    fn run(s: &mut Setup, src: SocketAddr, datagrams: &[Vec<u8>], segment_size: Option<usize>) {
+    fn run(s: &mut Setup, src: Endpoint, datagrams: &[Vec<u8>], segment_size: Option<usize>) {
         let mut messages = ArrayVec::<Message, MAX_MESSAGES>::new();
         let mut push = |bytes: &[u8], seg: usize| {
             let mut buf = s.recv_pool.get().unwrap();
@@ -557,10 +562,16 @@ mod tests {
     #[test]
     fn updates_endpoint_on_roaming() {
         let mut s = setup();
-        let roamed: SocketAddr = "[2001:db8::3]:5000".parse().unwrap();
+        let roamed = Endpoint::new("[2001:db8::3]:5000".parse().unwrap(), endpoint().local);
         let d = [seal(&s, &ipv6_packet(PEER, b"x"))];
         run(&mut s, roamed, &d, None);
         assert_eq!(s.table.with_id(OUR_ID, |t| t.endpoint()), Some(roamed));
+        // arriving at a different local address moves it, too
+        let rehomed = Endpoint::new(roamed.remote, Some("2001:db8::99".parse().unwrap()));
+        let d = [seal(&s, &ipv6_packet(PEER, b"z"))];
+        run(&mut s, rehomed, &d, None);
+        assert_eq!(s.table.with_id(OUR_ID, |t| t.endpoint()), Some(rehomed));
+        let roamed = rehomed;
         // a forged packet from elsewhere does not move the endpoint
         let mut forged = seal(&s, &ipv6_packet(PEER, b"y"));
         forged[HEADER_LEN] ^= 1;

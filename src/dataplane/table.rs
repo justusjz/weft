@@ -11,9 +11,10 @@
 //! Readers never bump a reference count: both lookups hand the tunnel to a
 //! closure while a guard keeps it alive.
 
+use crate::dataplane::endpoint::Endpoint;
 use std::{
     collections::VecDeque,
-    net::{Ipv6Addr, SocketAddr},
+    net::Ipv6Addr,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
@@ -46,7 +47,7 @@ const EARLY_BYTES: usize = 64 * 1024;
 
 /// Data that arrived before its tunnel was installed.
 pub struct EarlyPacket {
-    pub src: SocketAddr,
+    pub src: Endpoint,
     pub datagram: Vec<u8>,
 }
 
@@ -86,7 +87,7 @@ impl TunnelTable {
 
     /// Queue a data packet for a reserved tunnel ID. Returns `false` if the
     /// ID isn't reserved or its queue is full.
-    pub fn push_early(&self, id: TunnelId, src: SocketAddr, datagram: &[u8]) -> bool {
+    pub fn push_early(&self, id: TunnelId, src: Endpoint, datagram: &[u8]) -> bool {
         let early = self.early.pin();
         let Some(queue) = early.get(&id) else {
             return false;
@@ -249,7 +250,7 @@ mod tests {
             id,
             remote_id: TunnelId::from_raw(1),
             peer_overlay: Ipv6Addr::from_bits(overlay),
-            endpoint: "[::1]:4242".parse().unwrap(),
+            endpoint: "[::1]:4242".parse::<std::net::SocketAddr>().unwrap().into(),
             algorithm: AeadAlgorithm::ChaCha20Poly1305,
             send_key: Zeroizing::new([0; 32]),
             recv_key: Zeroizing::new([0; 32]),
@@ -314,7 +315,7 @@ mod tests {
     fn early_queue() {
         let table = TunnelTable::new();
         let id = TunnelId::new(3, 0);
-        let src: SocketAddr = "[::1]:1".parse().unwrap();
+        let src: Endpoint = "[::1]:1".parse::<std::net::SocketAddr>().unwrap().into();
         // not reserved: nothing is queued
         assert!(!table.push_early(id, src, b"x"));
         table.reserve_early(id);
@@ -337,7 +338,7 @@ mod tests {
     fn early_queue_is_bounded() {
         let table = TunnelTable::new();
         let id = TunnelId::new(3, 0);
-        let src: SocketAddr = "[::1]:1".parse().unwrap();
+        let src: Endpoint = "[::1]:1".parse::<std::net::SocketAddr>().unwrap().into();
         table.reserve_early(id);
         let mut queued = 0;
         while table.push_early(id, src, &[0; 1500]) {
