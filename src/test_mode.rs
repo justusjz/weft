@@ -13,7 +13,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use clap::Parser;
 use crossbeam_channel::bounded;
 use hkdf::Hkdf;
 use sha3::Sha3_256;
@@ -40,9 +39,8 @@ const RING_CAPACITY: usize = 256;
 const PENDING_BUFFERS: usize = 256;
 const PENDING_PER_PEER: usize = 16;
 
-#[derive(Parser)]
-#[command(about = "Weft data plane test mode (INSECURE static keys)")]
-struct Args {
+#[derive(clap::Args)]
+pub struct Args {
     /// Our overlay address.
     #[arg(long)]
     overlay: Ipv6Addr,
@@ -92,8 +90,7 @@ fn derive_key(passphrase: &str, from: Ipv6Addr, to: Ipv6Addr) -> Zeroizing<[u8; 
     key
 }
 
-pub fn main() -> io::Result<()> {
-    let args = Args::parse();
+pub fn run(args: Args) -> io::Result<()> {
     let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidInput, msg.to_owned());
     if args.udp_sockets == 0 || args.tun_queues == 0 || args.threads == 0 {
         return Err(invalid(

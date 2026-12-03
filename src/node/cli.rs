@@ -1,0 +1,172 @@
+//! Command line interface.
+
+use std::{
+    io,
+    net::Ipv6Addr,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use clap::{Parser, Subcommand};
+
+use crate::{
+    controlplane::{
+        cert::{Certificate, Tbs, TrustAnchor},
+        sign::{Fingerprint, SigningKey},
+    },
+    node::files::{self, LABEL_CA, LABEL_CA_PRIVATE_KEY, LABEL_CERTIFICATE, LABEL_PRIVATE_KEY},
+};
+
+#[derive(Parser)]
+#[command(name = "weft", about = "A post-quantum overlay network", version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Create a new CA: writes <OUT>.key (secret) and <OUT>.pub (the trust anchor)
+    Ca {
+        #[arg(long)]
+        name: String,
+        /// Optional expiry of the CA, in days from now
+        #[arg(long)]
+        days: Option<u64>,
+        #[arg(long, default_value = "ca")]
+        out: PathBuf,
+    },
+    /// Issue a certificate with a fresh key pair: writes <OUT>.key and <OUT>.crt
+    Sign {
+        #[arg(long)]
+        ca_key: PathBuf,
+        #[arg(long)]
+        name: String,
+        /// Overlay IPv6 address
+        #[arg(long)]
+        address: Ipv6Addr,
+        /// Comma-separated groups
+        #[arg(long, value_delimiter = ',')]
+        groups: Vec<String>,
+        /// Validity in days from now
+        #[arg(long, default_value_t = 365)]
+        days: u64,
+        /// Output file name without extension (default: the name)
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Show a certificate or CA file
+    Print { file: PathBuf },
+    /// Run a node
+    Run {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// INSECURE static-key test mode for benchmarking the data plane
+    #[cfg(feature = "insecure-test-mode")]
+    TestMode(crate::test_mode::Args),
+}
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock before 1970")
+        .as_secs()
+}
+
+fn with_extension(base: &Path, extension: &str) -> PathBuf {
+    let mut path = base.as_os_str().to_owned();
+    path.push(".");
+    path.push(extension);
+    PathBuf::from(path)
+}
+
+fn hex(bytes: &Fingerprint) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn main() -> io::Result<()> {
+    match Cli::parse().command {
+        Command::Ca { name, days, out } => {
+            let key = SigningKey::generate();
+            let anchor = TrustAnchor {
+                public_key: key.public_key().clone(),
+                name: Some(name),
+                not_after: days.map(|d| now() + d * 86_400),
+            };
+            let key_path = with_extension(&out, "key");
+            let pub_path = with_extension(&out, "pub");
+            files::write_new(
+                &key_path,
+                &files::encode_key(LABEL_CA_PRIVATE_KEY, &key),
+                true,
+            )?;
+            files::write_new(&pub_path, &files::encode_ca(&anchor), false)?;
+            println!("wrote {} and {}", key_path.display(), pub_path.display());
+            println!("fingerprint: {}", hex(&anchor.public_key.fingerprint()));
+            Ok(())
+        }
+        Command::Sign {
+            ca_key,
+            name,
+            address,
+            groups,
+            days,
+            out,
+        } => {
+            let ca = files::decode_key(LABEL_CA_PRIVATE_KEY, &files::read(&ca_key)?)?;
+            let key = SigningKey::generate();
+            let now = now();
+            let certificate = Certificate::issue(
+                Tbs {
+                    name: name.clone(),
+                    address,
+                    groups: groups.into_iter().filter(|g| !g.is_empty()).collect(),
+                    not_before: now,
+                    not_after: now + days * 86_400,
+                    public_key: key.public_key().clone(),
+                },
+                &ca,
+            );
+            let base = out.unwrap_or_else(|| PathBuf::from(&name));
+            let key_path = with_extension(&base, "key");
+            let crt_path = with_extension(&base, "crt");
+            files::write_new(&key_path, &files::encode_key(LABEL_PRIVATE_KEY, &key), true)?;
+            files::write_new(&crt_path, &files::encode_certificate(&certificate), false)?;
+            println!("wrote {} and {}", key_path.display(), crt_path.display());
+            Ok(())
+        }
+        Command::Print { file } => {
+            let text = files::read(&file)?;
+            if text.contains(&format!("BEGIN {LABEL_CERTIFICATE}-")) {
+                let cert = files::decode_certificate(&text)?;
+                let tbs = cert.tbs();
+                println!("certificate {}", tbs.name);
+                println!("  address:    {}", tbs.address);
+                println!("  groups:     {}", tbs.groups.join(", "));
+                println!("  not before: {}", files::format_time(tbs.not_before));
+                println!("  not after:  {}", files::format_time(tbs.not_after));
+                println!("  algorithm:  {}", tbs.public_key.algorithm());
+                println!("  key:        {}", hex(&tbs.public_key.fingerprint()));
+                println!("  issuer:     {}", hex(cert.issuer()));
+            } else if text.contains(&format!("BEGIN {LABEL_CA}-")) {
+                let ca = files::decode_ca(&text)?;
+                println!("CA {}", ca.name.as_deref().unwrap_or("(unnamed)"));
+                if let Some(t) = ca.not_after {
+                    println!("  not after:   {}", files::format_time(t));
+                }
+                println!("  algorithm:   {}", ca.public_key.algorithm());
+                println!("  fingerprint: {}", hex(&ca.public_key.fingerprint()));
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "neither a certificate nor a CA file",
+                ));
+            }
+            Ok(())
+        }
+        Command::Run { config } => crate::node::run(&config),
+        #[cfg(feature = "insecure-test-mode")]
+        Command::TestMode(args) => crate::test_mode::run(args),
+    }
+}
