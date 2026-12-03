@@ -13,6 +13,7 @@ getrandom = { version = "0.4.3"}
 hkdf = "0.13.0"
 ml-dsa = "0.1.1"
 ml-kem = "0.3.2"
+papaya = "0.2.5"
 polling = "3.11.0"
 portable-atomic = "1.15.0"
 rand = { version = "0.10.3", features = ["std"] }

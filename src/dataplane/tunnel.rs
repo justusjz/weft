@@ -320,7 +320,10 @@ mod tests {
     fn pair() -> (DataTunnel, DataTunnel) {
         let k1 = Zeroizing::new([1u8; KEY_LEN]);
         let k2 = Zeroizing::new([2u8; KEY_LEN]);
-        let params = |id, remote_id, send: &Zeroizing<[u8; KEY_LEN]>, recv: &Zeroizing<[u8; KEY_LEN]>| DataTunnelParams {
+        let params = |id,
+                      remote_id,
+                      send: &Zeroizing<[u8; KEY_LEN]>,
+                      recv: &Zeroizing<[u8; KEY_LEN]>| DataTunnelParams {
             id,
             remote_id,
             peer_overlay: Ipv6Addr::LOCALHOST,

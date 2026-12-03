@@ -269,7 +269,12 @@ mod tests {
         let t4 = p.reserve().unwrap();
         let t5 = p.reserve().unwrap();
         assert!(p.reserve().is_none());
-        for (i, t) in [(2, tickets.next()), (3, tickets.next()), (4, Some(t4)), (5, Some(t5))] {
+        for (i, t) in [
+            (2, tickets.next()),
+            (3, tickets.next()),
+            (4, Some(t4)),
+            (5, Some(t5)),
+        ] {
             ring.complete(t.unwrap(), Some(i), collect(&mut out));
         }
         assert_eq!(out, (0..6).collect::<Vec<_>>());
