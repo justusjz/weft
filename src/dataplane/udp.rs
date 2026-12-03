@@ -637,7 +637,10 @@ mod tests {
         assert_eq!(lb.sink.stats.errors.load(Ordering::Relaxed), 0);
         // with GSO, the whole group went out as a single message
         let expected_messages = if gso { 1 } else { sent.len() as u64 };
-        assert_eq!(lb.sink.stats.sent_groups.load(Ordering::Relaxed), expected_messages);
+        assert_eq!(
+            lb.sink.stats.sent_groups.load(Ordering::Relaxed),
+            expected_messages
+        );
     }
 
     #[test]

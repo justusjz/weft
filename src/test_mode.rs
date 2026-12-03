@@ -1,0 +1,212 @@
+//! Static-key test mode: runs the data plane with a single, preconfigured
+//! tunnel, so it can be benchmarked before the control plane is ported.
+//!
+//! INSECURE: both peers derive their keys from a shared passphrase, there
+//! is no handshake, no forward secrecy and no rekeying. Only built with the
+//! `insecure-test-mode` feature.
+
+use std::{
+    io,
+    net::{Ipv6Addr, SocketAddr},
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+
+use clap::Parser;
+use crossbeam_channel::bounded;
+use hkdf::Hkdf;
+use sha3::Sha3_256;
+use signal_hook::{
+    consts::{SIGINT, SIGTERM},
+    iterator::Signals,
+};
+use zeroize::Zeroizing;
+
+use crate::dataplane::{
+    aead::{AeadAlgorithm, KEY_LEN, TAG_LEN},
+    buffer::{BufferPool, OUTPUT_BUF_SIZE, RECV_BUF_SIZE},
+    pending::PendingTable,
+    pipeline::Pipeline,
+    table::TunnelTable,
+    tun::{TunInput, TunSink, create_device},
+    tunnel::{DataTunnel, DataTunnelParams, TunnelId},
+    udp::{UdpInput, UdpSink, bind_sockets},
+    worker::{self, Shared},
+};
+
+/// Capacity of every reorder ring, in work items.
+const RING_CAPACITY: usize = 256;
+const PENDING_BUFFERS: usize = 256;
+const PENDING_PER_PEER: usize = 16;
+
+#[derive(Parser)]
+#[command(about = "Weft data plane test mode (INSECURE static keys)")]
+struct Args {
+    /// Our overlay address.
+    #[arg(long)]
+    overlay: Ipv6Addr,
+    /// Prefix length of the overlay network.
+    #[arg(long, default_value_t = 64)]
+    prefix: u8,
+    /// The peer's overlay address.
+    #[arg(long)]
+    peer: Ipv6Addr,
+    /// The peer's underlay address.
+    #[arg(long)]
+    peer_endpoint: SocketAddr,
+    /// Local underlay address to listen on.
+    #[arg(long, default_value = "[::]:4242")]
+    listen: SocketAddr,
+    /// Passphrase both peers derive their keys from. INSECURE.
+    #[arg(long)]
+    insecure_static_key: String,
+    /// Number of UDP sockets (and UDP I/O threads), sharing the port.
+    #[arg(long, default_value_t = 1)]
+    udp_sockets: usize,
+    /// Number of TUN queues (and TUN I/O threads).
+    #[arg(long, default_value_t = 1)]
+    tun_queues: usize,
+    /// Number of worker threads.
+    #[arg(long, default_value_t = 1)]
+    threads: usize,
+    /// MTU of the TUN device.
+    #[arg(long, default_value_t = 1420)]
+    mtu: u16,
+    /// Name of the TUN device.
+    #[arg(long)]
+    tun_name: Option<String>,
+    /// Print worker counters every this many seconds.
+    #[arg(long)]
+    stats: Option<u64>,
+}
+
+/// Derive the key for packets sent from `from` to `to`.
+fn derive_key(passphrase: &str, from: Ipv6Addr, to: Ipv6Addr) -> Zeroizing<[u8; KEY_LEN]> {
+    let hkdf = Hkdf::<Sha3_256>::new(None, passphrase.as_bytes());
+    let mut info = b"weft insecure test mode key".to_vec();
+    info.extend_from_slice(&from.octets());
+    info.extend_from_slice(&to.octets());
+    let mut key = Zeroizing::new([0u8; KEY_LEN]);
+    hkdf.expand(&info, key.as_mut()).expect("valid key length");
+    key
+}
+
+pub fn main() -> io::Result<()> {
+    let args = Args::parse();
+    let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidInput, msg.to_owned());
+    if args.udp_sockets == 0 || args.tun_queues == 0 || args.threads == 0 {
+        return Err(invalid(
+            "--udp-sockets, --tun-queues and --threads must be at least 1",
+        ));
+    }
+    if args.overlay == args.peer {
+        return Err(invalid("--overlay and --peer must differ"));
+    }
+    eprintln!("WARNING: running in insecure test mode with static keys");
+
+    let devices = create_device(
+        args.tun_name.as_deref(),
+        args.overlay,
+        args.prefix,
+        args.mtu,
+        args.tun_queues,
+    )?;
+    let sockets = bind_sockets(args.listen, args.udp_sockets)?;
+    eprintln!(
+        "listening on port {}, TUN device {}",
+        sockets[0].local_addr()?.port(),
+        devices[0].name()?
+    );
+
+    let inputs = args.udp_sockets + args.tun_queues;
+    // every I/O thread holds up to 32 receive buffers, plus work in flight
+    let recv_pool = BufferPool::new(512 + 64 * inputs, RECV_BUF_SIZE);
+    // enough for every ring slot plus one per worker, so outputs never run out
+    let output_pool = BufferPool::new(inputs * RING_CAPACITY + args.threads, OUTPUT_BUF_SIZE);
+    let (work_tx, work_rx) = bounded(inputs * RING_CAPACITY);
+    let (control_tx, control_rx) = bounded(1024);
+
+    // the single static tunnel, with the same fixed ID on both sides
+    let id = TunnelId::new(1, 0);
+    let tunnel = Arc::new(DataTunnel::new(DataTunnelParams {
+        id,
+        remote_id: id,
+        peer_overlay: args.peer,
+        endpoint: args.peer_endpoint,
+        algorithm: AeadAlgorithm::ChaCha20Poly1305,
+        send_key: derive_key(&args.insecure_static_key, args.overlay, args.peer),
+        recv_key: derive_key(&args.insecure_static_key, args.peer, args.overlay),
+        max_ciphertext_len: args.mtu as usize + TAG_LEN,
+    }));
+    let table = TunnelTable::new();
+    table.insert(tunnel.clone());
+    table.route(tunnel);
+
+    let shared: &'static Shared = Box::leak(Box::new(Shared {
+        table,
+        pending: PendingTable::new(
+            BufferPool::new(PENDING_BUFFERS, RECV_BUF_SIZE),
+            PENDING_PER_PEER,
+        ),
+        output_pool,
+        control: control_tx,
+        our_overlay: args.overlay,
+        epoch: Instant::now(),
+    }));
+
+    // UDP socket i writes received packets to TUN queue i % tun_queues,
+    // TUN queue j sends through socket j % udp_sockets
+    for (i, socket) in sockets.iter().enumerate() {
+        let sink = TunSink::new(devices[i % devices.len()].clone());
+        let (pipeline, producer) = Pipeline::new(RING_CAPACITY, Box::new(sink));
+        let input = UdpInput::new(
+            socket.try_clone()?,
+            recv_pool,
+            pipeline,
+            producer,
+            work_tx.clone(),
+        );
+        thread::Builder::new()
+            .name(format!("udp-{i}"))
+            .spawn(move || input.run().expect("UDP I/O thread failed"))?;
+    }
+    for (j, device) in devices.iter().enumerate() {
+        let sink = UdpSink::new(sockets[j % sockets.len()].try_clone()?);
+        let (pipeline, producer) = Pipeline::new(RING_CAPACITY, Box::new(sink));
+        let input = TunInput::new(
+            device.clone(),
+            recv_pool,
+            pipeline,
+            producer,
+            work_tx.clone(),
+        );
+        thread::Builder::new()
+            .name(format!("tun-{j}"))
+            .spawn(move || input.run().expect("TUN I/O thread failed"))?;
+    }
+    drop(work_tx);
+
+    let report = args.stats.map(Duration::from_secs);
+    for id in 0..args.threads {
+        let work_rx = work_rx.clone();
+        thread::Builder::new()
+            .name(format!("worker-{id}"))
+            .spawn(move || worker::run(id, work_rx, shared, report))?;
+    }
+
+    // placeholder control thread: there's no control plane in test mode
+    thread::Builder::new()
+        .name("control".into())
+        .spawn(move || {
+            for event in control_rx.iter() {
+                eprintln!("control event (ignored in test mode): {event:?}");
+            }
+        })?;
+
+    let mut signals = Signals::new([SIGINT, SIGTERM])?;
+    if let Some(signal) = signals.forever().next() {
+        eprintln!("received signal {signal}, exiting");
+    }
+    Ok(())
+}

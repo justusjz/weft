@@ -1,0 +1,80 @@
+//! Worker threads: take work items from the shared queue and process them.
+
+use std::{
+    net::Ipv6Addr,
+    time::{Duration, Instant},
+};
+
+use crossbeam_channel::{Receiver, Sender};
+
+use crate::dataplane::{
+    buffer::BufferPool,
+    pending::PendingTable,
+    pipeline::{ControlEvent, MessageMeta, Work},
+    rx::{RxContext, RxStats, handle_udp_work},
+    table::TunnelTable,
+    tx::{TxContext, TxStats, handle_tun_work},
+};
+
+/// Resolution of the coarse timestamps stored in tunnels.
+pub const TICK: Duration = Duration::from_millis(100);
+
+/// State shared by all workers.
+pub struct Shared {
+    pub table: TunnelTable,
+    pub pending: PendingTable,
+    pub output_pool: &'static BufferPool,
+    pub control: Sender<ControlEvent>,
+    pub our_overlay: Ipv6Addr,
+    /// Ticks are counted from here.
+    pub epoch: Instant,
+}
+
+impl Shared {
+    pub fn tick(&self) -> u64 {
+        (self.epoch.elapsed().as_nanos() / TICK.as_nanos()) as u64
+    }
+}
+
+/// Process work until the queue is closed. If `report` is set, the
+/// worker's counters are printed to stderr at that interval.
+pub fn run(id: usize, work: Receiver<Work>, shared: &Shared, report: Option<Duration>) {
+    let mut rx = RxStats::default();
+    let mut tx = TxStats::default();
+    let mut last_report = Instant::now();
+    for item in work.iter() {
+        let tick = shared.tick();
+        match item.messages.first().map(|m| &m.meta) {
+            Some(MessageMeta::Udp { .. }) => handle_udp_work(
+                item,
+                &mut RxContext {
+                    table: &shared.table,
+                    output_pool: shared.output_pool,
+                    control: &shared.control,
+                    tick,
+                    stats: &mut rx,
+                },
+            ),
+            Some(MessageMeta::Tun) => handle_tun_work(
+                item,
+                &mut TxContext {
+                    table: &shared.table,
+                    pending: &shared.pending,
+                    output_pool: shared.output_pool,
+                    control: &shared.control,
+                    our_overlay: shared.our_overlay,
+                    tick,
+                    stats: &mut tx,
+                },
+            ),
+            None => item.pipeline.complete(item.ticket, None),
+        }
+        if let Some(interval) = report
+            && last_report.elapsed() >= interval
+        {
+            eprintln!("worker {id}: rx {rx:?}");
+            eprintln!("worker {id}: tx {tx:?}");
+            last_report = Instant::now();
+        }
+    }
+}

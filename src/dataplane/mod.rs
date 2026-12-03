@@ -4,6 +4,8 @@ pub mod pending;
 pub mod pipeline;
 pub mod rx;
 pub mod table;
+pub mod tun;
 pub mod tunnel;
 pub mod tx;
 pub mod udp;
+pub mod worker;
