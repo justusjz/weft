@@ -21,7 +21,7 @@ use signal_hook::{
 use crate::{
     controlplane::{
         cert::TrustAnchors,
-        control::{Control, NetIo, Timers},
+        control::{Control, Lighthouses, NetIo, Timers},
         handshake::Identity,
         kem::Suite,
     },
@@ -166,6 +166,11 @@ pub fn run(config_path: &Path) -> io::Result<()> {
         shared,
         Box::new(io),
         config.hosts.clone(),
+        Lighthouses {
+            lighthouses: config.lighthouses.clone(),
+            am_lighthouse: config.am_lighthouse,
+            advertise: config.advertise.clone(),
+        },
         Timers::with_lifetime(Duration::from_secs(config.tunnel_lifetime)),
         usize::from(config.mtu) + TAG_LEN,
         Instant::now(),

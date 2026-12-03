@@ -6,7 +6,7 @@
 //! everything else is driven by timers.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     net::{Ipv6Addr, SocketAddr, UdpSocket},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -19,6 +19,7 @@ use crate::{
         cookie::CookieJar,
         handshake::{Established, Identity, Initiator, Responder, respond},
         kem::Suite,
+        message::{MAX_ADDRS, Message},
         packet::{Body, HandshakeId, Header, NO_COOKIE, NO_RESPONDER_ID, Packet, ResponderId},
         transport::{self, HandshakeTransport},
     },
@@ -53,6 +54,14 @@ pub struct Timers {
     pub linger: Duration,
     /// Above this many incomplete responder handshakes, cookies are demanded.
     pub max_responders: usize,
+    /// How often nodes report to the lighthouses.
+    pub report: Duration,
+    /// How long a lighthouse keeps a node's report.
+    pub report_expiry: Duration,
+    /// How often a lookup queries the lighthouses again.
+    pub query_retry: Duration,
+    /// How long a lookup waits for an answer.
+    pub lookup_timeout: Duration,
 }
 
 impl Default for Timers {
@@ -65,6 +74,10 @@ impl Default for Timers {
             scan: Duration::from_secs(1),
             linger: Duration::from_secs(10),
             max_responders: 1024,
+            report: Duration::from_secs(30),
+            report_expiry: Duration::from_secs(90),
+            query_retry: Duration::from_secs(1),
+            lookup_timeout: Duration::from_secs(5),
         }
     }
 }
@@ -80,6 +93,32 @@ impl Timers {
             ..default
         }
     }
+}
+
+/// Lighthouse configuration.
+#[derive(Clone, Debug, Default)]
+pub struct Lighthouses {
+    /// Overlay addresses of the lighthouses.
+    pub lighthouses: Vec<Ipv6Addr>,
+    /// Whether we are a lighthouse ourselves.
+    pub am_lighthouse: bool,
+    /// Underlay addresses we report in addition to the one the lighthouses
+    /// see (e.g. port forwardings).
+    pub advertise: Vec<SocketAddr>,
+}
+
+/// A node's report, kept by a lighthouse.
+struct Record {
+    addrs: Vec<SocketAddr>,
+    updated: Instant,
+}
+
+/// Asking the lighthouses for a peer's endpoints.
+struct Lookup {
+    deadline: Instant,
+    next_query: Instant,
+    /// Lighthouses that answered they don't know the peer.
+    unknown_to: BTreeSet<Ipv6Addr>,
 }
 
 fn ticks(d: Duration) -> u64 {
@@ -216,6 +255,7 @@ pub struct Control {
     /// from the `now` passed in, so that tests can control them.
     clock: (Instant, u64),
     hosts: BTreeMap<Ipv6Addr, Vec<SocketAddr>>,
+    lighthouse: Lighthouses,
     timers: Timers,
     transport_config: transport::Config,
     max_ciphertext_len: usize,
@@ -224,6 +264,11 @@ pub struct Control {
     allocator: IdAllocator,
     cookies: CookieJar,
     next_scan: Instant,
+    /// Lighthouse: the latest report of every node.
+    records: HashMap<Ipv6Addr, Record>,
+    /// Node: lookups in progress.
+    lookups: HashMap<Ipv6Addr, Lookup>,
+    next_report: Instant,
     tx_stats: TxStats,
     rx_stats: RxStats,
 }
@@ -234,6 +279,7 @@ impl Control {
         shared: &'static Shared,
         io: Box<dyn ControlIo>,
         hosts: BTreeMap<Ipv6Addr, Vec<SocketAddr>>,
+        lighthouse: Lighthouses,
         timers: Timers,
         max_ciphertext_len: usize,
         now: Instant,
@@ -244,7 +290,12 @@ impl Control {
             io,
             clock: (now, unix_now()),
             hosts,
+            lighthouse,
             next_scan: now + timers.scan,
+            records: HashMap::new(),
+            lookups: HashMap::new(),
+            // connect to the lighthouses right away
+            next_report: now,
             timers,
             transport_config: transport::Config::default(),
             max_ciphertext_len,
@@ -289,7 +340,14 @@ impl Control {
                     .values()
                     .filter_map(|s| s.finished_at.map(|t| t + self.timers.linger)),
             )
+            .chain(self.lookups.values().map(|l| l.next_query.min(l.deadline)))
+            .chain(self.reports_lighthouses().then_some(self.next_report))
             .fold(self.next_scan, Instant::min)
+    }
+
+    /// Whether we report to lighthouses (and query them).
+    fn reports_lighthouses(&self) -> bool {
+        !self.lighthouse.am_lighthouse && !self.lighthouse.lighthouses.is_empty()
     }
 
     pub fn handle_event(&mut self, event: ControlEvent, now: Instant) {
@@ -298,8 +356,9 @@ impl Control {
                 self.handle_handshake_packet(src, &packet, now)
             }
             ControlEvent::NeedTunnel { overlay } => self.need_tunnel(overlay, now),
-            // lighthouse messages come with the next milestone
-            ControlEvent::Message { .. } => {}
+            ControlEvent::Message { tunnel, message } => {
+                self.handle_message_event(TunnelId::from_raw(tunnel), &message, now)
+            }
         }
     }
 
@@ -592,13 +651,32 @@ impl Control {
         {
             return;
         }
-        let endpoints = self.hosts.get(&peer).cloned().unwrap_or_default();
-        if endpoints.is_empty() {
+        let mut endpoints = self.hosts.get(&peer).cloned().unwrap_or_default();
+        if self.lighthouse.am_lighthouse {
+            for addr in self.locate(peer) {
+                if !endpoints.contains(&addr) {
+                    endpoints.push(addr);
+                }
+            }
+        }
+        if !endpoints.is_empty() {
+            self.start_handshake(peer, endpoints, now);
+        } else if self.reports_lighthouses() && !self.lighthouse.lighthouses.contains(&peer) {
+            if !self.lookups.contains_key(&peer) {
+                self.lookups.insert(
+                    peer,
+                    Lookup {
+                        deadline: now + self.timers.lookup_timeout,
+                        next_query: now,
+                        unknown_to: BTreeSet::new(),
+                    },
+                );
+                self.query(peer, now);
+            }
+        } else {
             eprintln!("no tunnel to {peer}: no known endpoint");
             drop(self.shared.pending.take(&peer));
-            return;
         }
-        self.start_handshake(peer, endpoints, now);
     }
 
     fn start_handshake(&mut self, peer: Ipv6Addr, endpoints: Vec<SocketAddr>, now: Instant) {
@@ -691,6 +769,13 @@ impl Control {
         );
         self.update_route(peer);
         self.flush_pending(peer, now);
+        if !rekey && self.reports_lighthouses() && self.lighthouse.lighthouses.contains(&peer) {
+            self.report_to(peer, now);
+            let waiting: Vec<Ipv6Addr> = self.lookups.keys().copied().collect();
+            for overlay in waiting {
+                self.send_message(peer, &Message::Query { overlay }, now);
+            }
+        }
     }
 
     /// Send through the confirmed tunnel with the highest (timestamp,
@@ -820,10 +905,168 @@ impl Control {
                 self.finish(&id);
             }
         }
+        self.lighthouse_timeouts(now);
         if now >= self.next_scan {
             self.scan(now);
             self.next_scan = now + self.timers.scan;
         }
+    }
+
+    // --- lighthouses ----------------------------------------------------
+
+    /// Send a control message through the current tunnel to `peer`.
+    /// Returns `false` if there is none.
+    fn send_message(&mut self, peer: Ipv6Addr, message: &Message, now: Instant) -> bool {
+        let tick = self.tick(now);
+        let payload = message.encode();
+        let Some(mut output) = Output::new(self.shared.output_pool) else {
+            return false;
+        };
+        let sealed = self
+            .shared
+            .table
+            .with_overlay(&peer, |t| seal_payload(t, &payload, &mut output, tick));
+        if sealed == Some(true) {
+            self.io.send_data(output);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn handle_message_event(&mut self, tunnel: TunnelId, body: &[u8], now: Instant) {
+        let Some(from) = self.shared.table.with_id(tunnel, |t| t.peer_overlay()) else {
+            return;
+        };
+        let Some(message) = Message::decode(body) else {
+            return;
+        };
+        match message {
+            Message::Report { addrs } if self.lighthouse.am_lighthouse => {
+                self.records.insert(
+                    from,
+                    Record {
+                        addrs,
+                        updated: now,
+                    },
+                );
+            }
+            Message::Query { overlay } if self.lighthouse.am_lighthouse => {
+                let addrs = self.locate(overlay);
+                self.send_message(from, &Message::Answer { overlay, addrs }, now);
+            }
+            Message::Answer { overlay, addrs } if self.lighthouse.lighthouses.contains(&from) => {
+                self.handle_answer(from, overlay, addrs, now);
+            }
+            _ => {}
+        }
+    }
+
+    /// Lighthouse: where a node can be reached. First the endpoint of our
+    /// tunnel to it (what its NAT shows to the world), then its reported
+    /// addresses, then static ones.
+    fn locate(&self, overlay: Ipv6Addr) -> Vec<SocketAddr> {
+        let mut addrs = Vec::new();
+        let mut add = |addr: SocketAddr| {
+            if !addrs.contains(&addr) && addrs.len() < MAX_ADDRS {
+                addrs.push(addr);
+            }
+        };
+        if let Some(endpoint) = self.shared.table.with_overlay(&overlay, |t| t.endpoint()) {
+            add(endpoint);
+        }
+        for &addr in self.records.get(&overlay).into_iter().flat_map(|r| &r.addrs) {
+            add(addr);
+        }
+        for &addr in self.hosts.get(&overlay).into_iter().flatten() {
+            add(addr);
+        }
+        addrs
+    }
+
+    /// Ask all lighthouses for `overlay`; connect to those we have no
+    /// tunnel to (the query is sent once the tunnel is up).
+    fn query(&mut self, overlay: Ipv6Addr, now: Instant) {
+        if let Some(lookup) = self.lookups.get_mut(&overlay) {
+            lookup.next_query = now + self.timers.query_retry;
+        }
+        for lighthouse in self.lighthouse.lighthouses.clone() {
+            if !self.send_message(lighthouse, &Message::Query { overlay }, now) {
+                self.need_tunnel(lighthouse, now);
+            }
+        }
+    }
+
+    fn handle_answer(
+        &mut self,
+        lighthouse: Ipv6Addr,
+        overlay: Ipv6Addr,
+        addrs: Vec<SocketAddr>,
+        now: Instant,
+    ) {
+        let Some(lookup) = self.lookups.get_mut(&overlay) else {
+            return;
+        };
+        if addrs.is_empty() {
+            lookup.unknown_to.insert(lighthouse);
+            if lookup.unknown_to.len() == self.lighthouse.lighthouses.len() {
+                self.lookups.remove(&overlay);
+                eprintln!("no tunnel to {overlay}: unknown to the lighthouses");
+                drop(self.shared.pending.take(&overlay));
+            }
+            return;
+        }
+        self.lookups.remove(&overlay);
+        if self.peers.get(&overlay).is_some_and(|p| p.initiating.is_some()) {
+            return;
+        }
+        if self.shared.table.with_overlay(&overlay, |_| ()).is_some() {
+            // the peer contacted us in the meantime
+            self.flush_pending(overlay, now);
+            return;
+        }
+        self.start_handshake(overlay, addrs, now);
+    }
+
+    fn report_to(&mut self, lighthouse: Ipv6Addr, now: Instant) {
+        let addrs = self.lighthouse.advertise.clone();
+        self.send_message(lighthouse, &Message::Report { addrs }, now);
+    }
+
+    fn lighthouse_timeouts(&mut self, now: Instant) {
+        if self.reports_lighthouses() && now >= self.next_report {
+            self.next_report = now + self.timers.report;
+            for lighthouse in self.lighthouse.lighthouses.clone() {
+                if self.shared.table.with_overlay(&lighthouse, |_| ()).is_some() {
+                    self.report_to(lighthouse, now);
+                } else {
+                    // reported once the tunnel is up
+                    self.need_tunnel(lighthouse, now);
+                }
+            }
+        }
+        let expired: Vec<Ipv6Addr> = self
+            .lookups
+            .iter()
+            .filter(|(_, l)| now >= l.deadline)
+            .map(|(&o, _)| o)
+            .collect();
+        for overlay in expired {
+            self.lookups.remove(&overlay);
+            eprintln!("no tunnel to {overlay}: no answer from the lighthouses");
+            drop(self.shared.pending.take(&overlay));
+        }
+        let retry: Vec<Ipv6Addr> = self
+            .lookups
+            .iter()
+            .filter(|(_, l)| now >= l.next_query)
+            .map(|(&o, _)| o)
+            .collect();
+        for overlay in retry {
+            self.query(overlay, now);
+        }
+        let expiry = self.timers.report_expiry;
+        self.records.retain(|_, r| now < r.updated + expiry);
     }
 
     /// Check the lifecycle of all tunnels.

@@ -59,6 +59,8 @@ impl ControlIo for TestIo {
 
 struct Node {
     addr: SocketAddr,
+    /// The address behind a NAT shows up as this public one.
+    public: Option<SocketAddr>,
     overlay: Ipv6Addr,
     control: Control,
     shared: &'static Shared,
@@ -95,6 +97,8 @@ struct NodeSpec {
     addr: &'static str,
     /// Static host map entries: (overlay, endpoints).
     hosts: Vec<(&'static str, Vec<&'static str>)>,
+    lighthouse: Lighthouses,
+    public: Option<&'static str>,
     timers: Timers,
     accepted_suites: Vec<Suite>,
 }
@@ -109,6 +113,8 @@ fn spec(
         overlay,
         addr,
         hosts: vec![(peer, vec![peer_addr])],
+        lighthouse: Lighthouses::default(),
+        public: None,
         timers: Timers::default(),
         accepted_suites: vec![Suite::MlKem768X25519],
     }
@@ -161,12 +167,14 @@ fn make_node(ca: &SigningKey, spec: NodeSpec, start: Instant) -> Node {
         .collect();
     Node {
         addr: spec.addr.parse().unwrap(),
+        public: spec.public.map(|p| p.parse().unwrap()),
         overlay,
         control: Control::new(
             identity,
             shared,
             Box::new(io.clone()),
             hosts,
+            spec.lighthouse,
             spec.timers,
             MTU + TAG_LEN,
             start,
@@ -236,9 +244,14 @@ impl Sim {
         if self.drop.as_mut().is_some_and(|f| f(from, &wire, elapsed)) {
             return;
         }
-        // packets to unknown addresses are lost
-        if let Some(to) = self.nodes.iter().position(|n| n.addr == to_addr) {
-            let src = self.nodes[from].addr;
+        // packets to unknown addresses are lost; a NAT forwards everything
+        // (full cone)
+        if let Some(to) = self
+            .nodes
+            .iter()
+            .position(|n| n.addr == to_addr || n.public == Some(to_addr))
+        {
+            let src = self.nodes[from].public.unwrap_or(self.nodes[from].addr);
             let delay = match wire {
                 Wire::Handshake(_) => self.latency + self.handshake_delay,
                 Wire::Data(_) => self.latency,
@@ -285,8 +298,13 @@ impl Sim {
     /// An application on node `from` sends a packet to node `to`, through
     /// TUN and the send path.
     fn send(&mut self, from: usize, to: usize, payload: &[u8]) {
+        let overlay = self.nodes[to].overlay;
+        self.send_to(from, overlay, payload);
+    }
+
+    fn send_to(&mut self, from: usize, to: Ipv6Addr, payload: &[u8]) {
         let tick = self.tick();
-        let packet = ipv6(self.nodes[from].overlay, self.nodes[to].overlay, payload);
+        let packet = ipv6(self.nodes[from].overlay, to, payload);
         let mut message = vec![0u8; VIRTIO_NET_HDR_LEN];
         message.extend_from_slice(&packet);
         let node = &mut self.nodes[from];
@@ -645,4 +663,131 @@ fn handshake_survives_heavy_loss() {
         sim.advance(Duration::from_secs(20));
         assert_eq!(sim.payloads(1), [b"x".to_vec()], "seed {seed}");
     }
+}
+
+// --- lighthouses ---------------------------------------------------------
+
+/// A lighthouse L (fd00::1) and nodes A (fd00::2) and B (fd00::3) behind
+/// NATs, which only know the lighthouse.
+fn lighthouse_net(f: impl Fn(usize, &mut NodeSpec)) -> Sim {
+    let lighthouses = || Lighthouses {
+        lighthouses: vec!["fd00::1".parse().unwrap()],
+        ..Lighthouses::default()
+    };
+    let mut specs = vec![
+        NodeSpec {
+            hosts: vec![],
+            lighthouse: Lighthouses {
+                am_lighthouse: true,
+                ..Lighthouses::default()
+            },
+            ..spec("fd00::1", "10.0.0.1:4242", "fd00::1", "10.0.0.1:4242")
+        },
+        NodeSpec {
+            lighthouse: lighthouses(),
+            public: Some("198.51.100.2:30002"),
+            ..spec("fd00::2", "192.168.2.10:4242", "fd00::1", "10.0.0.1:4242")
+        },
+        NodeSpec {
+            lighthouse: lighthouses(),
+            public: Some("198.51.100.3:30003"),
+            ..spec("fd00::3", "192.168.3.10:4242", "fd00::1", "10.0.0.1:4242")
+        },
+    ];
+    for (i, spec) in specs.iter_mut().enumerate() {
+        f(i, spec);
+    }
+    Sim::new(specs)
+}
+
+fn addr(s: &str) -> SocketAddr {
+    s.parse().unwrap()
+}
+
+#[test]
+fn lighthouse_introduces_peers() {
+    let mut sim = lighthouse_net(|_, _| {});
+    // nodes connect and report on startup
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.tunnels(1, 0), 1);
+    assert_eq!(sim.tunnels(2, 0), 1);
+    sim.send(1, 2, b"hello B");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(2), [b"hello B".to_vec()]);
+    // A reached B at the address the lighthouse saw
+    let endpoint = sim.nodes[1]
+        .shared
+        .table
+        .with_overlay(&sim.nodes[2].overlay, |t| t.endpoint());
+    assert_eq!(endpoint, Some(addr("198.51.100.3:30003")));
+    assert!(sim.nodes[1].control.lookups.is_empty());
+}
+
+#[test]
+fn lookup_before_the_lighthouse_tunnel_is_up() {
+    let mut sim = lighthouse_net(|_, _| {});
+    // right away: the query waits for the tunnel to the lighthouse, but B
+    // must have reported by the time it arrives
+    sim.nodes[2].control.handle_timeouts(sim.now);
+    sim.collect(2);
+    sim.send(1, 2, b"early");
+    sim.advance(Duration::from_secs(2));
+    assert_eq!(sim.payloads(2), [b"early".to_vec()]);
+}
+
+#[test]
+fn advertised_addresses_are_reported() {
+    let mut sim = lighthouse_net(|i, s| {
+        if i == 2 {
+            s.lighthouse.advertise = vec![addr("192.0.2.7:4242")];
+        }
+    });
+    sim.advance(Duration::from_secs(1));
+    let b = sim.nodes[2].overlay;
+    assert_eq!(
+        sim.nodes[0].control.locate(b),
+        [addr("198.51.100.3:30003"), addr("192.0.2.7:4242")]
+    );
+}
+
+#[test]
+fn unknown_peer_is_given_up_right_away() {
+    let mut sim = lighthouse_net(|_, _| {});
+    sim.advance(Duration::from_secs(1));
+    sim.send_to(1, "fd00::9".parse().unwrap(), b"nobody");
+    assert_eq!(sim.nodes[1].control.lookups.len(), 1);
+    // one round trip to the lighthouse, not the full timeout
+    sim.advance(Duration::from_millis(100));
+    assert!(sim.nodes[1].control.lookups.is_empty());
+    assert!(sim.nodes[1].shared.pending.take(&"fd00::9".parse().unwrap()).is_empty());
+}
+
+#[test]
+fn lookup_times_out_without_a_lighthouse() {
+    let mut sim = lighthouse_net(|_, _| {});
+    // the lighthouse is unreachable
+    sim.drop = Some(Box::new(|from, _, _| from == 0));
+    sim.send(1, 2, b"lost");
+    sim.advance(Duration::from_secs(4));
+    assert_eq!(sim.nodes[1].control.lookups.len(), 1);
+    sim.advance(Duration::from_secs(2));
+    assert!(sim.nodes[1].control.lookups.is_empty());
+    assert!(sim.payloads(2).is_empty());
+}
+
+#[test]
+fn lighthouse_tunnels_stay_up_and_reports_expire() {
+    let mut sim = lighthouse_net(|_, s| short_lifetime(s));
+    let b = sim.nodes[2].overlay;
+    // several lifetimes without any traffic: the reports keep the tunnels
+    // to the lighthouse in use, so they are rekeyed
+    for _ in 0..30 {
+        sim.advance(Duration::from_secs(10));
+        assert!(sim.route(1, 0).is_some() && sim.route(2, 0).is_some());
+    }
+    assert!(!sim.nodes[0].control.locate(b).is_empty());
+    // B disappears: the lighthouse forgets it
+    sim.drop = Some(Box::new(|from, _, _| from == 2));
+    sim.advance(Duration::from_secs(100));
+    assert!(sim.nodes[0].control.locate(b).is_empty());
 }

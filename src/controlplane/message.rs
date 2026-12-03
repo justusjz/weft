@@ -1,0 +1,209 @@
+//! Control messages sent through tunnels (see `docs/wire-format.md`,
+//! "Control Messages"): a payload starting with the type byte `0x10`,
+//! followed by a CBOR map with integer keys.
+
+use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
+
+use ciborium::Value;
+
+/// The first payload byte of a control message.
+pub const PAYLOAD_TYPE: u8 = 0x10;
+
+const KEY_TYPE: u64 = 0;
+const KEY_OVERLAY: u64 = 1;
+const KEY_ADDRS: u64 = 2;
+
+const TYPE_REPORT: u64 = 1;
+const TYPE_QUERY: u64 = 2;
+const TYPE_ANSWER: u64 = 3;
+
+/// Encoded size of an underlay address: IPv6 (IPv4 as IPv4-mapped) and
+/// the port in big endian.
+const ADDR_LEN: usize = 18;
+/// At most this many addresses per message, so that it always fits into a
+/// single packet.
+pub const MAX_ADDRS: usize = 32;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Message {
+    /// Node → lighthouse: underlay addresses we can be reached at, in
+    /// addition to the one the lighthouse sees.
+    Report { addrs: Vec<SocketAddr> },
+    /// Node → lighthouse: where can `overlay` be reached?
+    Query { overlay: Ipv6Addr },
+    /// Lighthouse → node: `overlay` can be reached at `addrs` (empty if
+    /// unknown).
+    Answer {
+        overlay: Ipv6Addr,
+        addrs: Vec<SocketAddr>,
+    },
+}
+
+fn encode_addr(addr: &SocketAddr) -> Value {
+    let ip = match addr {
+        SocketAddr::V4(a) => a.ip().to_ipv6_mapped(),
+        SocketAddr::V6(a) => *a.ip(),
+    };
+    let mut bytes = Vec::with_capacity(ADDR_LEN);
+    bytes.extend_from_slice(&ip.octets());
+    bytes.extend_from_slice(&addr.port().to_be_bytes());
+    Value::Bytes(bytes)
+}
+
+fn decode_addr(value: &Value) -> Option<SocketAddr> {
+    let bytes: &[u8; ADDR_LEN] = value.as_bytes()?.as_slice().try_into().ok()?;
+    let ip = Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[..16]).unwrap());
+    let port = u16::from_be_bytes([bytes[16], bytes[17]]);
+    Some(match ip.to_ipv4_mapped() {
+        Some(v4) => SocketAddr::new(v4.into(), port),
+        None => SocketAddrV6::new(ip, port, 0, 0).into(),
+    })
+}
+
+fn encode_addrs(addrs: &[SocketAddr]) -> Value {
+    Value::Array(addrs.iter().take(MAX_ADDRS).map(encode_addr).collect())
+}
+
+fn decode_addrs(value: Option<&Value>) -> Option<Vec<SocketAddr>> {
+    let array = value?.as_array()?;
+    if array.len() > MAX_ADDRS {
+        return None;
+    }
+    array.iter().map(decode_addr).collect()
+}
+
+fn decode_overlay(value: Option<&Value>) -> Option<Ipv6Addr> {
+    let bytes: [u8; 16] = value?.as_bytes()?.as_slice().try_into().ok()?;
+    Some(Ipv6Addr::from(bytes))
+}
+
+impl Message {
+    /// The full payload, including the type byte.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut fields = Vec::new();
+        let mut field = |key: u64, value: Value| fields.push((Value::from(key), value));
+        match self {
+            Message::Report { addrs } => {
+                field(KEY_TYPE, TYPE_REPORT.into());
+                field(KEY_ADDRS, encode_addrs(addrs));
+            }
+            Message::Query { overlay } => {
+                field(KEY_TYPE, TYPE_QUERY.into());
+                field(KEY_OVERLAY, Value::Bytes(overlay.octets().to_vec()));
+            }
+            Message::Answer { overlay, addrs } => {
+                field(KEY_TYPE, TYPE_ANSWER.into());
+                field(KEY_OVERLAY, Value::Bytes(overlay.octets().to_vec()));
+                field(KEY_ADDRS, encode_addrs(addrs));
+            }
+        }
+        let mut out = vec![PAYLOAD_TYPE];
+        ciborium::into_writer(&Value::Map(fields), &mut out)
+            .expect("CBOR encoding into a Vec can't fail");
+        out
+    }
+
+    /// Decode a message from the payload after the type byte. Returns `None`
+    /// for malformed messages and unknown types; unknown keys are ignored.
+    pub fn decode(body: &[u8]) -> Option<Message> {
+        let value: Value = ciborium::from_reader(body).ok()?;
+        let map = value.as_map()?;
+        let get = |key: u64| {
+            map.iter()
+                .find(|(k, _)| k.as_integer().is_some_and(|k| u64::try_from(k) == Ok(key)))
+                .map(|(_, v)| v)
+        };
+        let kind = u64::try_from(get(KEY_TYPE)?.as_integer()?).ok()?;
+        Some(match kind {
+            TYPE_REPORT => Message::Report {
+                addrs: decode_addrs(get(KEY_ADDRS))?,
+            },
+            TYPE_QUERY => Message::Query {
+                overlay: decode_overlay(get(KEY_OVERLAY))?,
+            },
+            TYPE_ANSWER => Message::Answer {
+                overlay: decode_overlay(get(KEY_OVERLAY))?,
+                addrs: decode_addrs(get(KEY_ADDRS))?,
+            },
+            _ => return None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn roundtrip(m: Message) {
+        let bytes = m.encode();
+        assert_eq!(bytes[0], PAYLOAD_TYPE);
+        assert_eq!(Message::decode(&bytes[1..]), Some(m));
+    }
+
+    #[test]
+    fn roundtrips() {
+        let addrs: Vec<SocketAddr> = vec![
+            "192.0.2.1:4242".parse().unwrap(),
+            "[2001:db8::1]:4243".parse().unwrap(),
+        ];
+        roundtrip(Message::Report {
+            addrs: addrs.clone(),
+        });
+        roundtrip(Message::Report { addrs: vec![] });
+        roundtrip(Message::Query {
+            overlay: "fd00::7".parse().unwrap(),
+        });
+        roundtrip(Message::Answer {
+            overlay: "fd00::7".parse().unwrap(),
+            addrs,
+        });
+    }
+
+    #[test]
+    fn layout() {
+        let bytes = Message::Query {
+            overlay: "fd00::7".parse().unwrap(),
+        }
+        .encode();
+        // 0x10, map(2), 0: 2, 1: bytes(16)
+        assert_eq!(&bytes[..6], &[0x10, 0xa2, 0x00, 0x02, 0x01, 0x50]);
+        assert_eq!(bytes.len(), 6 + 16);
+    }
+
+    fn encode_map(fields: Vec<(Value, Value)>) -> Vec<u8> {
+        let mut out = Vec::new();
+        ciborium::into_writer(&Value::Map(fields), &mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn rejects_malformed_and_ignores_unknown_keys() {
+        let overlay = Value::Bytes(vec![0xfd; 16]);
+        // unknown key: fine
+        let m = encode_map(vec![
+            (0.into(), 2.into()),
+            (1.into(), overlay.clone()),
+            (99.into(), "future".into()),
+        ]);
+        assert!(matches!(Message::decode(&m), Some(Message::Query { .. })));
+        // unknown type, missing field, wrong lengths
+        for fields in [
+            vec![(0.into(), 9.into()), (1.into(), overlay.clone())],
+            vec![(0.into(), 2.into())],
+            vec![(0.into(), 2.into()), (1.into(), Value::Bytes(vec![0; 4]))],
+            vec![
+                (0.into(), 1.into()),
+                (2.into(), Value::Array(vec![Value::Bytes(vec![0; 17])])),
+            ],
+        ] {
+            assert_eq!(Message::decode(&encode_map(fields)), None);
+        }
+        // too many addresses
+        let many = Value::Array(vec![Value::Bytes(vec![0; ADDR_LEN]); MAX_ADDRS + 1]);
+        assert_eq!(
+            Message::decode(&encode_map(vec![(0.into(), 1.into()), (2.into(), many)])),
+            None
+        );
+        assert_eq!(Message::decode(b"\xff"), None);
+    }
+}

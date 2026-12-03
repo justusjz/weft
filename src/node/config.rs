@@ -8,6 +8,8 @@ use std::{
 
 use serde::Deserialize;
 
+use crate::controlplane::message::MAX_ADDRS;
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -28,6 +30,10 @@ pub struct Config {
     pub lighthouses: Vec<Ipv6Addr>,
     #[serde(default)]
     pub am_lighthouse: bool,
+    /// Underlay addresses to report to the lighthouses, in addition to the
+    /// one they see (e.g. port forwardings).
+    #[serde(default)]
+    pub advertise: Vec<SocketAddr>,
     #[serde(default = "one")]
     pub threads: usize,
     #[serde(default = "one")]
@@ -37,7 +43,7 @@ pub struct Config {
     /// How long a tunnel lives before it's replaced, in seconds.
     #[serde(default = "default_tunnel_lifetime")]
     pub tunnel_lifetime: u64,
-    /// Static underlay addresses of peers, tried in order.
+    /// Static underlay addresses of peers (all are tried at once).
     #[serde(default)]
     pub hosts: BTreeMap<Ipv6Addr, Vec<SocketAddr>>,
     /// Inbound firewall rules.
@@ -103,6 +109,9 @@ impl Config {
         if self.threads == 0 || self.udp_sockets == 0 || self.tun_queues == 0 {
             return Err("threads, udp_sockets and tun_queues must be at least 1".into());
         }
+        if self.advertise.len() > MAX_ADDRS {
+            return Err(format!("at most {MAX_ADDRS} addresses can be advertised"));
+        }
         if !self.am_lighthouse {
             for lighthouse in &self.lighthouses {
                 if !self.hosts.contains_key(lighthouse) {
@@ -137,6 +146,7 @@ tun_name = "weft0"
 mtu = 1420
 lighthouses = ["fd00::1"]
 am_lighthouse = false
+advertise = ["203.0.113.5:4242"]
 threads = 4
 udp_sockets = 1
 tun_queues = 1
@@ -162,6 +172,7 @@ groups = ["servers", "admins"]
         assert_eq!(c.ca, [PathBuf::from("/etc/weft/ca.pub")]);
         assert_eq!(c.threads, 4);
         assert_eq!(c.lighthouses, ["fd00::1".parse::<Ipv6Addr>().unwrap()]);
+        assert_eq!(c.advertise, ["203.0.113.5:4242".parse().unwrap()]);
         assert_eq!(c.hosts[&"fd00::2".parse().unwrap()].len(), 2);
         assert_eq!(
             c.inbound[0],

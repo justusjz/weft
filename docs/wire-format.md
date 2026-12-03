@@ -409,27 +409,39 @@ check, a peer could inject packets with arbitrary source addresses.
 
 ## Control Messages
 
-Control messages are those messages sent over an established tunnel (meaning they are encrypted)
-and indistinguishable from other data packets, but are used for tunnel control purposes:
+Control messages travel through tunnels like IP packets (see Payload): the byte `0x10`, followed
+by a CBOR map with integer keys. Key 0 is the message type; unknown keys are ignored, and messages
+of unknown types are dropped.
 
-- Lighthouse Ping: A node sends its current information to the lighthouse, so the lighthouse knows
-  where to find it
-- Lighthouse Query: A node queries information about another node from the lighthouse
-- Lighthouse Response: The lighthouse responds to a query with information about another node
-- Keepalive: Kind of, just an empty packet?
+| Key | Field     | Encoding                                                                 |
+|-----|-----------|--------------------------------------------------------------------------|
+| 0   | `type`    | uint                                                                     |
+| 1   | `overlay` | bstr, an overlay address (16 bytes)                                      |
+| 2   | `addrs`   | array of bstr, underlay addresses: IPv6 address (IPv4 as IPv4-mapped) and port in big endian (18 bytes each), at most 32 |
 
-They are encoded with CBOR, using the following schema:
+| Type | Message  | Fields             | Direction           |
+|------|----------|--------------------|---------------------|
+| 1    | Report   | `addrs`            | node → lighthouse   |
+| 2    | Query    | `overlay`          | node → lighthouse   |
+| 3    | Answer   | `overlay`, `addrs` | lighthouse → node   |
 
-```
-pub enum ControlMessage {
-    #[serde(rename = "lighthouse-ping")]
-    LighthousePing,
-    #[serde(rename = "lighthouse-query")]
-    LighthouseQuery { overlay_ip: Ipv6Addr },
-    #[serde(rename = "lighthouse-response")]
-    LighthouseResponse {
-        overlay_ip: Ipv6Addr,
-        addrs: Vec<SocketAddr>,
-    },
-}
-```
+A message is malformed (and dropped) if a field its type needs is missing or has the wrong
+encoding.
+
+### Lighthouses
+
+Lighthouses tell nodes where to reach other nodes. Every node keeps a tunnel to each lighthouse
+and sends it a Report as soon as the tunnel is up, then periodically (recommended: every 30 s;
+this also keeps the tunnel in use, so it is rekeyed). The Report lists underlay addresses the
+node can be reached at in addition to the one the lighthouse sees, e.g. port forwardings; it is
+often empty. The lighthouse attributes it to the peer of the tunnel it arrived on, so that nodes
+can only report addresses for themselves, and forgets it after a while without a new one
+(recommended: 90 s).
+
+To reach a peer it has no address for, a node sends a Query to all lighthouses (recommended:
+again every second, for up to 5 s). A lighthouse answers with the endpoint of its tunnel to the
+peer first (the address the peer's NAT shows), then the reported addresses, then any it has
+configured; an empty list means it doesn't know the peer. The node takes the first non-empty
+Answer and tries all of its addresses at once (see Endpoints), and gives up once all lighthouses
+answered with an empty list. Nodes only accept Answers from lighthouses, and only lighthouses
+accept Reports and Queries.
