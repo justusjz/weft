@@ -40,20 +40,61 @@ certificate: Vec<u8>,
 
 ## Data Packets
 
-Data packets are packets are packets with the outer packet type `DATA`, and are transmitted across
-an open tunnel. They can have different types internally, but that is not visible from the outside.
-The format of all data packets is this:
+Data packets are packets with the outer packet type `DATA`, and are transmitted across an open
+tunnel. They can have different types internally, but that is not visible from the outside. The
+format of all data packets is this (all integers little-endian):
 
-- Packet Identifier (1 byte)
-- Tunnel ID (3 bytes)
-- Counter (4 bytes)
-- Payload (encrypted, arbitrarily long)
-- Authentication Tag (16 bytes)
+| Offset | Size | Field                                 |
+|--------|------|---------------------------------------|
+| 0      | 1    | Outer packet type (`DATA`)            |
+| 1      | 3    | Reserved, must be zero                |
+| 4      | 4    | Tunnel ID (receiver's local ID)       |
+| 8      | 8    | Counter (u64)                         |
+| 16     | n    | Payload (encrypted)                   |
+| 16 + n | 16   | Authentication tag                    |
 
-The counter is used as the nonce for ChaCha20Poly1305, which produces the encrypted payload and the
-authentication tag. Additionally, it's used for dropping replayed packets. The tunnel ID is used to
-identify which key should be used. It does not need to be the same for both peers, so each
-direction has its own tunnel ID. How tunnel IDs are computed is implementation-dependent.
+That makes 32 bytes of overhead on top of UDP. The ciphertext starts at a 16-byte aligned offset.
+
+The symmetric AEAD is negotiated per tunnel during the handshake (currently ChaCha20-Poly1305 or
+AES-256-GCM). The 12-byte AEAD nonce is 4 zero bytes followed by the counter. The 16-byte header
+(bytes 0..16) is passed as associated data, so the reserved bytes are authenticated as well.
+
+The counter is unique per tunnel direction. Senders start it at 0 and increase it monotonically.
+Packets may still arrive out of order, because senders encrypt in parallel and the network
+reorders. The receiver uses the counter to drop replayed packets. No counter value may be reused.
+The ciphertext of a single data packet must not exceed 64 KiB.
+
+### Key Ratchet
+
+The key used for a packet is determined by its counter. Counters are grouped into epochs of
+2^24 packets:
+
+```
+epoch = counter >> 24
+K_0   = initial key from the handshake
+K_i+1 = HKDF-Expand(K_i, "weft ratchet")
+```
+
+Packets with counter `c` are encrypted with `K_(c >> 24)`. No coordination between the peers
+is needed: the sender switches keys exactly at the epoch boundary, and the receiver takes the
+epoch from the (authenticated) counter.
+
+The epoch size bounds how much data is encrypted under a single key. With at most 64 KiB
+(2^12 AES blocks) per packet, an epoch is at most 2^36 blocks, which keeps AES-GCM's
+confidentiality bound at 2^-57 or below. ChaCha20-Poly1305 does not need this, but uses the
+same ratchet for simplicity.
+
+The receiver keeps the keys for epochs `e - 1`, `e` and `e + 1`, where `e` is its current epoch,
+and drops any packet from another epoch before doing any cryptographic work. It moves `e` forward
+only after a packet from epoch `e + 1` authenticated successfully, and then deletes the key for
+the oldest epoch. Old keys can't be derived from newer ones, so deleting them gives forward
+secrecy within a tunnel. The ratchet does not provide post-compromise security: anyone who
+learns `K_i` can derive all later keys. That requires a new handshake.
+
+The tunnel ID identifies which tunnel (and therefore which key) a packet belongs to. Each peer
+assigns its own local tunnel IDs, and a sender always uses the receiver's ID, so the two
+directions of a tunnel carry different IDs. How tunnel IDs are allocated is
+implementation-dependent.
 
 The payload is the interesting portion. The most signficant nibble of the first byte is the inner
 packet type. If the most significant bit of that is `0`, this is a true data packet. What follows
