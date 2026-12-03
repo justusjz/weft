@@ -1,0 +1,517 @@
+//! Per-tunnel data plane state, shared by all worker threads.
+//!
+//! A `DataTunnel` is created by the control thread once a handshake is
+//! complete and never changes its keys afterwards; rekeying creates a new
+//! tunnel. Everything that changes while packets flow (counter, replay
+//! window, timestamps) is atomic, so workers never take a lock.
+
+use std::{
+    net::{Ipv6Addr, SocketAddr},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+};
+
+use arc_swap::ArcSwap;
+use crossbeam_utils::CachePadded;
+use zeroize::Zeroizing;
+
+use crate::{
+    dataplane::aead::{AeadAlgorithm, AeadKey, KEY_LEN, TAG_LEN},
+    util::replay::ReplayWindow,
+};
+
+pub const OUTER_PACKET_TYPE_DATA: u8 = 3;
+/// type (1) | reserved (3) | tunnel ID (4) | counter (8)
+pub const HEADER_LEN: usize = 16;
+/// Header plus authentication tag.
+pub const OVERHEAD: usize = HEADER_LEN + TAG_LEN;
+/// The maximum ciphertext length of a single data packet.
+pub const MAX_CIPHERTEXT_LEN: usize = 64 * 1024;
+
+/// A local tunnel ID: the lower `INDEX_BITS` select a slot in the tunnel
+/// table, the upper `GENERATION_BITS` change whenever a slot is reused, so
+/// late packets for a previous tunnel in the same slot are recognized
+/// without decrypting them. The split is local; peers treat IDs as opaque.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct TunnelId(u32);
+
+impl TunnelId {
+    pub const INDEX_BITS: u32 = 20;
+    pub const GENERATION_BITS: u32 = 32 - Self::INDEX_BITS;
+    pub const MAX_INDEX: u32 = (1 << Self::INDEX_BITS) - 1;
+    pub const MAX_GENERATION: u32 = (1 << Self::GENERATION_BITS) - 1;
+
+    pub fn new(index: u32, generation: u32) -> TunnelId {
+        assert!(index <= Self::MAX_INDEX && generation <= Self::MAX_GENERATION);
+        TunnelId((generation << Self::INDEX_BITS) | index)
+    }
+
+    pub fn from_raw(raw: u32) -> TunnelId {
+        TunnelId(raw)
+    }
+
+    pub fn raw(self) -> u32 {
+        self.0
+    }
+
+    pub fn index(self) -> u32 {
+        self.0 & Self::MAX_INDEX
+    }
+
+    pub fn generation(self) -> u32 {
+        self.0 >> Self::INDEX_BITS
+    }
+}
+
+/// Encode a data packet header. The reserved bytes are always zero.
+pub fn encode_header(remote_id: TunnelId, counter: u64) -> [u8; HEADER_LEN] {
+    let mut header = [0u8; HEADER_LEN];
+    header[0] = OUTER_PACKET_TYPE_DATA;
+    header[4..8].copy_from_slice(&remote_id.raw().to_le_bytes());
+    header[8..16].copy_from_slice(&counter.to_le_bytes());
+    header
+}
+
+/// Decode the tunnel ID and counter of a data packet. Returns `None` if
+/// this is not a data packet or too short to hold header and tag. Reserved
+/// bytes are not checked here: they are authenticated as associated data.
+pub fn decode_header(packet: &[u8]) -> Option<(TunnelId, u64)> {
+    if packet.len() < OVERHEAD || packet[0] != OUTER_PACKET_TYPE_DATA {
+        return None;
+    }
+    let id = u32::from_le_bytes(packet[4..8].try_into().unwrap());
+    let counter = u64::from_le_bytes(packet[8..16].try_into().unwrap());
+    Some((TunnelId(id), counter))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RecvError {
+    /// Not a well-formed data packet.
+    Malformed,
+    /// The tunnel was closed, or its key reached the failed decryption limit.
+    Closed,
+    /// The counter was already seen, or is too far behind the replay window.
+    Replayed,
+    /// Authentication failed.
+    AuthFailed,
+}
+
+/// Everything needed to construct a tunnel's data plane state. Raw keys are
+/// zeroized once they're expanded.
+pub struct DataTunnelParams {
+    pub id: TunnelId,
+    pub remote_id: TunnelId,
+    pub peer_overlay: Ipv6Addr,
+    pub endpoint: SocketAddr,
+    pub algorithm: AeadAlgorithm,
+    pub send_key: Zeroizing<[u8; KEY_LEN]>,
+    pub recv_key: Zeroizing<[u8; KEY_LEN]>,
+    /// The largest ciphertext this node will send, used to derive the
+    /// AEAD's packet limit.
+    pub max_ciphertext_len: usize,
+}
+
+struct SendState {
+    key: AeadKey,
+    /// The next counter to use.
+    counter: AtomicU64,
+    /// Hard limit: counters at or above this are never used.
+    max_packets: u64,
+    /// Soft limit: from here on, the tunnel asks for a rekey.
+    rekey_packets: u64,
+}
+
+struct RecvState {
+    key: AeadKey,
+    replay: ReplayWindow,
+    failed: AtomicU64,
+    max_failed: u64,
+    rekey_failed: u64,
+}
+
+pub struct DataTunnel {
+    id: TunnelId,
+    remote_id: TunnelId,
+    peer_overlay: Ipv6Addr,
+    algorithm: AeadAlgorithm,
+    /// The peer's underlay address. Changes when the peer roams.
+    endpoint: ArcSwap<SocketAddr>,
+    // sending and receiving are done by different workers, so keep their
+    // hot state on separate cache lines
+    send: CachePadded<SendState>,
+    recv: CachePadded<RecvState>,
+    /// Coarse timestamps (in caller-defined ticks) of the last packet
+    /// received / sent, for keepalives and dead peer detection.
+    last_rx: CachePadded<AtomicU64>,
+    last_tx: CachePadded<AtomicU64>,
+    closed: AtomicBool,
+}
+
+/// Rekey once 3/4 of a limit is used up.
+fn soft_limit(limit: u64) -> u64 {
+    limit - limit / 4
+}
+
+impl DataTunnel {
+    pub fn new(params: DataTunnelParams) -> DataTunnel {
+        assert!(params.max_ciphertext_len <= MAX_CIPHERTEXT_LEN);
+        let algorithm = params.algorithm;
+        let max_packets = algorithm.max_packets(params.max_ciphertext_len);
+        let max_failed = algorithm.max_failed_decryptions();
+        DataTunnel {
+            id: params.id,
+            remote_id: params.remote_id,
+            peer_overlay: params.peer_overlay,
+            algorithm,
+            endpoint: ArcSwap::from_pointee(params.endpoint),
+            send: CachePadded::new(SendState {
+                key: algorithm.key(&params.send_key),
+                counter: AtomicU64::new(0),
+                max_packets,
+                rekey_packets: soft_limit(max_packets),
+            }),
+            recv: CachePadded::new(RecvState {
+                key: algorithm.key(&params.recv_key),
+                replay: ReplayWindow::new(),
+                failed: AtomicU64::new(0),
+                max_failed,
+                rekey_failed: soft_limit(max_failed),
+            }),
+            last_rx: CachePadded::new(AtomicU64::new(0)),
+            last_tx: CachePadded::new(AtomicU64::new(0)),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    pub fn id(&self) -> TunnelId {
+        self.id
+    }
+
+    pub fn remote_id(&self) -> TunnelId {
+        self.remote_id
+    }
+
+    pub fn peer_overlay(&self) -> Ipv6Addr {
+        self.peer_overlay
+    }
+
+    pub fn algorithm(&self) -> AeadAlgorithm {
+        self.algorithm
+    }
+
+    pub fn endpoint(&self) -> SocketAddr {
+        **self.endpoint.load()
+    }
+
+    pub fn set_endpoint(&self, endpoint: SocketAddr) {
+        self.endpoint.store(endpoint.into());
+    }
+
+    /// Reserve `n` consecutive counters for sending, e.g. one per segment
+    /// of a superpacket. Returns the first counter, or `None` if the tunnel
+    /// is closed or the reservation would exceed the AEAD's packet limit.
+    pub fn reserve_counters(&self, n: u64) -> Option<u64> {
+        if self.is_closed() {
+            return None;
+        }
+        // counters past the limit are simply burnt; with the limit at most
+        // 2^63 the counter can't wrap in practice
+        let start = self.send.counter.fetch_add(n, Ordering::Relaxed);
+        if start.checked_add(n)? > self.send.max_packets {
+            return None;
+        }
+        Some(start)
+    }
+
+    /// Encrypt a data packet in place. `packet` must be laid out as
+    /// `[header space | plaintext | tag space]`, i.e. `HEADER_LEN` bytes,
+    /// the plaintext, and `TAG_LEN` bytes. Header and tag are written here.
+    /// `counter` must come from `reserve_counters` and be used only once.
+    pub fn seal(&self, counter: u64, packet: &mut [u8]) {
+        assert!(packet.len() >= OVERHEAD);
+        assert!(packet.len() - HEADER_LEN <= MAX_CIPHERTEXT_LEN);
+        let (header, rest) = packet.split_at_mut(HEADER_LEN);
+        header.copy_from_slice(&encode_header(self.remote_id, counter));
+        let (payload, tag) = rest.split_at_mut(rest.len() - TAG_LEN);
+        tag.copy_from_slice(&self.send.key.seal(counter, header, payload));
+    }
+
+    /// Authenticate and decrypt a data packet in place. The caller has
+    /// already looked up this tunnel by the ID in the header. On success,
+    /// returns the decrypted payload (between header and tag).
+    pub fn open<'a>(&self, packet: &'a mut [u8]) -> Result<&'a mut [u8], RecvError> {
+        let (id, counter) = decode_header(packet).ok_or(RecvError::Malformed)?;
+        if id != self.id || packet.len() - HEADER_LEN > MAX_CIPHERTEXT_LEN {
+            return Err(RecvError::Malformed);
+        }
+        if self.is_closed() {
+            return Err(RecvError::Closed);
+        }
+        // cheap pre-check, so obvious duplicates don't cost a decryption
+        if !self.recv.replay.is_fresh(counter) {
+            return Err(RecvError::Replayed);
+        }
+        let (header, rest) = packet.split_at_mut(HEADER_LEN);
+        let (payload, tag) = rest.split_at_mut(rest.len() - TAG_LEN);
+        let tag: &[u8; TAG_LEN] = (&*tag).try_into().unwrap();
+        if self.recv.key.open(counter, header, payload, tag).is_err() {
+            let failed = self.recv.failed.fetch_add(1, Ordering::Relaxed) + 1;
+            if failed >= self.recv.max_failed {
+                self.close();
+            }
+            return Err(RecvError::AuthFailed);
+        }
+        // only authenticated counters may move the replay window
+        if !self.recv.replay.mark(counter) {
+            return Err(RecvError::Replayed);
+        }
+        Ok(payload)
+    }
+
+    /// Whether the tunnel should be replaced by a new handshake soon,
+    /// because one of the AEAD limits is getting close.
+    pub fn needs_rekey(&self) -> bool {
+        self.send.counter.load(Ordering::Relaxed) >= self.send.rekey_packets
+            || self.recv.failed.load(Ordering::Relaxed) >= self.recv.rekey_failed
+    }
+
+    /// Record that a packet was received at `tick`. Only writes if the tick
+    /// changed, so workers don't keep invalidating each other's cache line.
+    pub fn touch_rx(&self, tick: u64) {
+        touch(&self.last_rx, tick);
+    }
+
+    /// Record that a packet was sent at `tick`.
+    pub fn touch_tx(&self, tick: u64) {
+        touch(&self.last_tx, tick);
+    }
+
+    pub fn last_rx(&self) -> u64 {
+        self.last_rx.load(Ordering::Relaxed)
+    }
+
+    pub fn last_tx(&self) -> u64 {
+        self.last_tx.load(Ordering::Relaxed)
+    }
+
+    /// Stop sending and receiving on this tunnel. Irreversible.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+}
+
+fn touch(timestamp: &AtomicU64, tick: u64) {
+    if timestamp.load(Ordering::Relaxed) < tick {
+        timestamp.fetch_max(tick, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: TunnelId = TunnelId(0x0010_0001); // generation 1, index 1
+    const B: TunnelId = TunnelId(0x0020_0002); // generation 2, index 2
+
+    /// Two ends of one tunnel: `a` sends to `b` and vice versa.
+    fn pair() -> (DataTunnel, DataTunnel) {
+        let k1 = Zeroizing::new([1u8; KEY_LEN]);
+        let k2 = Zeroizing::new([2u8; KEY_LEN]);
+        let params = |id, remote_id, send: &Zeroizing<[u8; KEY_LEN]>, recv: &Zeroizing<[u8; KEY_LEN]>| DataTunnelParams {
+            id,
+            remote_id,
+            peer_overlay: Ipv6Addr::LOCALHOST,
+            endpoint: "[::1]:4242".parse().unwrap(),
+            algorithm: AeadAlgorithm::ChaCha20Poly1305,
+            send_key: send.clone(),
+            recv_key: recv.clone(),
+            max_ciphertext_len: 1400,
+        };
+        (
+            DataTunnel::new(params(A, B, &k1, &k2)),
+            DataTunnel::new(params(B, A, &k2, &k1)),
+        )
+    }
+
+    fn packet(plaintext: &[u8]) -> Vec<u8> {
+        let mut p = vec![0u8; HEADER_LEN];
+        p.extend_from_slice(plaintext);
+        p.extend_from_slice(&[0u8; TAG_LEN]);
+        p
+    }
+
+    #[test]
+    fn tunnel_id_layout() {
+        let id = TunnelId::new(TunnelId::MAX_INDEX, TunnelId::MAX_GENERATION);
+        assert_eq!(id.raw(), u32::MAX);
+        let id = TunnelId::new(5, 3);
+        assert_eq!((id.index(), id.generation()), (5, 3));
+        assert_eq!(TunnelId::from_raw(id.raw()), id);
+    }
+
+    #[test]
+    fn header_layout() {
+        let h = encode_header(TunnelId::from_raw(0x0403_0201), 0x0c0b_0a09_0807_0605);
+        assert_eq!(h, [3, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        let mut p = h.to_vec();
+        p.extend_from_slice(&[0u8; TAG_LEN]);
+        assert_eq!(
+            decode_header(&p),
+            Some((TunnelId::from_raw(0x0403_0201), 0x0c0b_0a09_0807_0605))
+        );
+        assert_eq!(decode_header(&p[..OVERHEAD - 1]), None);
+        p[0] = 1;
+        assert_eq!(decode_header(&p), None);
+    }
+
+    #[test]
+    fn seal_open_roundtrip() {
+        let (a, b) = pair();
+        let mut p = packet(b"inner packet");
+        let c = a.reserve_counters(1).unwrap();
+        a.seal(c, &mut p);
+        assert_eq!(decode_header(&p), Some((B, 0)));
+        assert_eq!(b.open(&mut p).unwrap(), b"inner packet");
+    }
+
+    #[test]
+    fn rejects_replays() {
+        let (a, b) = pair();
+        let mut p = packet(b"x");
+        a.seal(a.reserve_counters(1).unwrap(), &mut p);
+        let copy = p.clone();
+        b.open(&mut p).unwrap();
+        let mut p = copy;
+        assert_eq!(b.open(&mut p), Err(RecvError::Replayed));
+    }
+
+    #[test]
+    fn rejects_tampering_and_wrong_tunnel() {
+        let (a, b) = pair();
+        let mut p = packet(b"payload");
+        a.seal(a.reserve_counters(1).unwrap(), &mut p);
+
+        // reserved byte, counter, ciphertext, tag
+        for i in [1, 8, HEADER_LEN, p.len() - 1] {
+            let mut q = p.clone();
+            q[i] ^= 1;
+            assert_eq!(b.open(&mut q), Err(RecvError::AuthFailed), "byte {i}");
+        }
+        // a packet addressed to b is not accepted by a
+        let mut q = p.clone();
+        assert_eq!(a.open(&mut q), Err(RecvError::Malformed));
+        // the untouched packet still works: failed attempts didn't mark it
+        b.open(&mut p).unwrap();
+    }
+
+    #[test]
+    fn counters_are_reserved_in_batches() {
+        let (a, _) = pair();
+        assert_eq!(a.reserve_counters(45), Some(0));
+        assert_eq!(a.reserve_counters(1), Some(45));
+        assert_eq!(a.reserve_counters(3), Some(46));
+    }
+
+    #[test]
+    fn send_limit_is_enforced() {
+        let (mut a, _) = pair();
+        a.send.max_packets = 10;
+        a.send.rekey_packets = soft_limit(10);
+        assert_eq!(a.reserve_counters(7), Some(0));
+        assert!(!a.needs_rekey());
+        assert_eq!(a.reserve_counters(1), Some(7));
+        assert!(a.needs_rekey());
+        // would cross the limit: refused, and those counters are burnt
+        assert_eq!(a.reserve_counters(3), None);
+        assert_eq!(a.reserve_counters(1), None);
+    }
+
+    #[test]
+    fn failed_decryption_limit_closes_tunnel() {
+        let (a, mut b) = pair();
+        b.recv.max_failed = 4;
+        b.recv.rekey_failed = soft_limit(4);
+        let mut p = packet(b"x");
+        a.seal(a.reserve_counters(1).unwrap(), &mut p);
+        let mut bad = p.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        for _ in 0..3 {
+            assert_eq!(b.open(&mut bad.clone()), Err(RecvError::AuthFailed));
+        }
+        assert!(b.needs_rekey());
+        assert!(!b.is_closed());
+        assert_eq!(b.open(&mut bad.clone()), Err(RecvError::AuthFailed));
+        assert!(b.is_closed());
+        assert_eq!(b.open(&mut p), Err(RecvError::Closed));
+    }
+
+    #[test]
+    fn closed_tunnel_refuses_everything() {
+        let (a, b) = pair();
+        let mut p = packet(b"x");
+        a.seal(a.reserve_counters(1).unwrap(), &mut p);
+        a.close();
+        b.close();
+        assert_eq!(a.reserve_counters(1), None);
+        assert_eq!(b.open(&mut p), Err(RecvError::Closed));
+    }
+
+    #[test]
+    fn timestamps_only_move_forward() {
+        let (a, _) = pair();
+        a.touch_rx(5);
+        a.touch_rx(3);
+        assert_eq!(a.last_rx(), 5);
+        a.touch_tx(7);
+        assert_eq!(a.last_tx(), 7);
+    }
+
+    #[test]
+    fn concurrent_send_and_receive() {
+        const THREADS: u64 = 4;
+        const PER_THREAD: u64 = 5_000;
+        let (a, b) = pair();
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                let (a, tx) = (&a, tx.clone());
+                s.spawn(move || {
+                    for _ in 0..PER_THREAD {
+                        let mut p = packet(b"data");
+                        a.seal(a.reserve_counters(1).unwrap(), &mut p);
+                        // send everything twice to provoke replay races
+                        tx.send(p.clone()).unwrap();
+                        tx.send(p).unwrap();
+                    }
+                });
+            }
+            drop(tx);
+        });
+        let packets: Vec<_> = rx.into_iter().collect();
+        let total = THREADS * PER_THREAD;
+        let accepted: Vec<AtomicU64> = (0..total).map(|_| AtomicU64::new(0)).collect();
+        // round-robin, so the two copies of a packet go to different threads
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let (b, accepted, packets) = (&b, &accepted, &packets);
+                s.spawn(move || {
+                    for p in packets.iter().skip(t).step_by(4) {
+                        let (_, counter) = decode_header(p).unwrap();
+                        if b.open(&mut p.clone()).is_ok() {
+                            accepted[counter as usize].fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        // threads run at different speeds, so some fresh packets may fall
+        // behind the replay window, but none may ever be accepted twice
+        let counts: Vec<u64> = accepted.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+        assert!(counts.iter().all(|&n| n <= 1));
+        assert!(counts.iter().sum::<u64>() > total / 2);
+    }
+}
