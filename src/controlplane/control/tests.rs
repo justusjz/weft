@@ -1,0 +1,627 @@
+//! Tests that run two complete nodes (control thread, tunnel table, send
+//! and receive path) against each other on a simulated link, with a clock
+//! the test controls. Only TUN and sockets are replaced.
+
+use std::sync::Mutex;
+
+use crossbeam_channel::bounded;
+
+use super::*;
+use crate::{
+    controlplane::{
+        cert::{Certificate, Tbs, TrustAnchor, TrustAnchors},
+        packet::Packet,
+        sign::SigningKey,
+    },
+    dataplane::{
+        aead::TAG_LEN,
+        buffer::{BufferPool, OUTPUT_BUF_SIZE, RECV_BUF_SIZE},
+        pending::PendingTable,
+        rx::VIRTIO_NET_HDR_LEN,
+        table::TunnelTable,
+        tx::SendGroup,
+    },
+};
+
+const MTU: usize = 1420;
+
+#[derive(Default)]
+struct Collected {
+    handshake: Vec<(Vec<u8>, SocketAddr)>,
+    data: Vec<Vec<u8>>,
+    tun: Vec<Vec<u8>>,
+}
+
+#[derive(Clone, Default)]
+struct TestIo(Arc<Mutex<Collected>>);
+
+impl ControlIo for TestIo {
+    fn send_handshake(&self, packet: &[u8], to: SocketAddr) {
+        self.0.lock().unwrap().handshake.push((packet.to_vec(), to));
+    }
+
+    fn send_data(&self, output: Output) {
+        self.0
+            .lock()
+            .unwrap()
+            .data
+            .extend(output.records().map(<[u8]>::to_vec));
+    }
+
+    fn deliver(&self, output: Output) {
+        self.0
+            .lock()
+            .unwrap()
+            .tun
+            .extend(output.records().map(<[u8]>::to_vec));
+    }
+}
+
+struct Node {
+    addr: SocketAddr,
+    overlay: Ipv6Addr,
+    control: Control,
+    shared: &'static Shared,
+    events: crossbeam_channel::Receiver<ControlEvent>,
+    io: TestIo,
+    /// IP packets delivered to this node's TUN device.
+    delivered: Vec<Vec<u8>>,
+    rx: RxStats,
+    tx: TxStats,
+}
+
+#[derive(Debug)]
+enum Wire {
+    Handshake(Vec<u8>),
+    Data(Vec<u8>),
+}
+
+/// Decides whether a packet is lost: (from node, packet, time since start).
+type DropFn = Box<dyn FnMut(usize, &Wire, Duration) -> bool>;
+
+struct Sim {
+    start: Instant,
+    now: Instant,
+    nodes: Vec<Node>,
+    in_flight: Vec<(Instant, usize, SocketAddr, Wire)>,
+    latency: Duration,
+    /// Extra delay for handshake packets, so that data can overtake them.
+    handshake_delay: Duration,
+    drop: Option<DropFn>,
+}
+
+struct NodeSpec {
+    overlay: &'static str,
+    addr: &'static str,
+    /// Static host map entries: (overlay, endpoints).
+    hosts: Vec<(&'static str, Vec<&'static str>)>,
+    timers: Timers,
+    accepted_suites: Vec<Suite>,
+}
+
+fn spec(
+    overlay: &'static str,
+    addr: &'static str,
+    peer: &'static str,
+    peer_addr: &'static str,
+) -> NodeSpec {
+    NodeSpec {
+        overlay,
+        addr,
+        hosts: vec![(peer, vec![peer_addr])],
+        timers: Timers::default(),
+        accepted_suites: vec![Suite::MlKem768X25519],
+    }
+}
+
+fn make_node(ca: &SigningKey, spec: NodeSpec, start: Instant) -> Node {
+    let overlay: Ipv6Addr = spec.overlay.parse().unwrap();
+    let key = SigningKey::generate();
+    let real_now = unix_now();
+    let certificate = Certificate::issue(
+        Tbs {
+            name: spec.overlay.into(),
+            address: overlay,
+            groups: vec!["test".into()],
+            not_before: real_now - 1000,
+            not_after: real_now + 10 * 86_400,
+            public_key: key.public_key().clone(),
+        },
+        ca,
+    );
+    let identity = Identity {
+        certificate,
+        key,
+        anchors: TrustAnchors::new([TrustAnchor {
+            public_key: ca.public_key().clone(),
+            name: None,
+            not_after: None,
+        }]),
+        accepted_suites: spec.accepted_suites,
+    };
+    let (control_tx, control_rx) = bounded(1024);
+    let shared: &'static Shared = Box::leak(Box::new(Shared {
+        table: TunnelTable::new(),
+        pending: PendingTable::new(BufferPool::new(64, RECV_BUF_SIZE), 16),
+        output_pool: BufferPool::new(64, OUTPUT_BUF_SIZE),
+        control: control_tx,
+        our_overlay: overlay,
+        epoch: start,
+    }));
+    let io = TestIo::default();
+    let hosts = spec
+        .hosts
+        .into_iter()
+        .map(|(o, eps)| {
+            (
+                o.parse().unwrap(),
+                eps.into_iter().map(|e| e.parse().unwrap()).collect(),
+            )
+        })
+        .collect();
+    Node {
+        addr: spec.addr.parse().unwrap(),
+        overlay,
+        control: Control::new(
+            identity,
+            shared,
+            Box::new(io.clone()),
+            hosts,
+            spec.timers,
+            MTU + TAG_LEN,
+            start,
+        ),
+        shared,
+        events: control_rx,
+        io,
+        delivered: Vec::new(),
+        rx: RxStats::default(),
+        tx: TxStats::default(),
+    }
+}
+
+fn ipv6(src: Ipv6Addr, dst: Ipv6Addr, payload: &[u8]) -> Vec<u8> {
+    let mut p = vec![0u8; 40];
+    p[0] = 0x60;
+    p[4..6].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+    p[6] = 59; // no next header
+    p[7] = 64;
+    p[8..24].copy_from_slice(&src.octets());
+    p[24..40].copy_from_slice(&dst.octets());
+    p.extend_from_slice(payload);
+    p
+}
+
+impl Sim {
+    fn new(specs: Vec<NodeSpec>) -> Sim {
+        let ca = SigningKey::generate();
+        let start = Instant::now();
+        Sim {
+            start,
+            now: start,
+            nodes: specs
+                .into_iter()
+                .map(|s| make_node(&ca, s, start))
+                .collect(),
+            in_flight: Vec::new(),
+            latency: Duration::from_millis(10),
+            handshake_delay: Duration::ZERO,
+            drop: None,
+        }
+    }
+
+    /// Two nodes A (fd00::1) and B (fd00::2) that know each other.
+    fn pair() -> Sim {
+        Sim::pair_with(|_| {})
+    }
+
+    fn pair_with(f: impl Fn(&mut NodeSpec)) -> Sim {
+        let mut a = spec("fd00::1", "10.0.0.1:4242", "fd00::2", "10.0.0.2:4242");
+        let mut b = spec("fd00::2", "10.0.0.2:4242", "fd00::1", "10.0.0.1:4242");
+        f(&mut a);
+        f(&mut b);
+        Sim::new(vec![a, b])
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.now - self.start
+    }
+
+    fn tick(&self) -> u64 {
+        ticks(self.elapsed())
+    }
+
+    fn schedule(&mut self, from: usize, to_addr: SocketAddr, wire: Wire) {
+        let elapsed = self.elapsed();
+        if self.drop.as_mut().is_some_and(|f| f(from, &wire, elapsed)) {
+            return;
+        }
+        // packets to unknown addresses are lost
+        if let Some(to) = self.nodes.iter().position(|n| n.addr == to_addr) {
+            let src = self.nodes[from].addr;
+            let delay = match wire {
+                Wire::Handshake(_) => self.latency + self.handshake_delay,
+                Wire::Data(_) => self.latency,
+            };
+            self.in_flight.push((self.now + delay, to, src, wire));
+        }
+    }
+
+    /// Send encrypted send groups from node `from` over the link.
+    fn send_groups(&mut self, from: usize, records: Vec<Vec<u8>>) {
+        for record in records {
+            let group = SendGroup::parse(&record);
+            for datagram in group.datagrams.chunks(usize::from(group.segment_size)) {
+                self.schedule(from, group.dst, Wire::Data(datagram.to_vec()));
+            }
+        }
+    }
+
+    /// Collect everything node `i`'s control thread produced.
+    fn collect(&mut self, i: usize) {
+        let collected = std::mem::take(&mut *self.nodes[i].io.0.lock().unwrap());
+        for (packet, to) in collected.handshake {
+            self.schedule(i, to, Wire::Handshake(packet));
+        }
+        self.send_groups(i, collected.data);
+        for record in collected.tun {
+            self.nodes[i]
+                .delivered
+                .push(record[VIRTIO_NET_HDR_LEN..].to_vec());
+        }
+    }
+
+    /// Let node `i`'s control thread handle its events and timers.
+    fn pump(&mut self, i: usize) {
+        let now = self.now;
+        let node = &mut self.nodes[i];
+        while let Ok(event) = node.events.try_recv() {
+            node.control.handle_event(event, now);
+        }
+        node.control.handle_timeouts(now);
+        self.collect(i);
+    }
+
+    /// An application on node `from` sends a packet to node `to`, through
+    /// TUN and the send path.
+    fn send(&mut self, from: usize, to: usize, payload: &[u8]) {
+        let tick = self.tick();
+        let packet = ipv6(self.nodes[from].overlay, self.nodes[to].overlay, payload);
+        let mut message = vec![0u8; VIRTIO_NET_HDR_LEN];
+        message.extend_from_slice(&packet);
+        let node = &mut self.nodes[from];
+        let mut output = Output::new(node.shared.output_pool).unwrap();
+        process_tun_message(
+            &mut message,
+            &mut output,
+            &mut TxContext {
+                table: &node.shared.table,
+                pending: &node.shared.pending,
+                output_pool: node.shared.output_pool,
+                control: &node.shared.control,
+                our_overlay: node.overlay,
+                tick,
+                stats: &mut node.tx,
+            },
+        );
+        let records = output.records().map(<[u8]>::to_vec).collect();
+        self.send_groups(from, records);
+        self.pump(from);
+    }
+
+    fn deliver(&mut self, to: usize, src: SocketAddr, wire: Wire) {
+        match wire {
+            Wire::Handshake(packet) => {
+                let now = self.now;
+                self.nodes[to]
+                    .control
+                    .handle_event(ControlEvent::Handshake { src, packet }, now);
+            }
+            Wire::Data(mut datagram) => {
+                let tick = self.tick();
+                let node = &mut self.nodes[to];
+                let mut output = Output::new(node.shared.output_pool).unwrap();
+                let mut gro = Coalescer::default();
+                handle_datagram(
+                    src,
+                    &mut datagram,
+                    &mut output,
+                    &mut gro,
+                    &mut RxContext {
+                        table: &node.shared.table,
+                        output_pool: node.shared.output_pool,
+                        control: &node.shared.control,
+                        tick,
+                        stats: &mut node.rx,
+                    },
+                );
+                for record in output.records() {
+                    node.delivered.push(record[VIRTIO_NET_HDR_LEN..].to_vec());
+                }
+            }
+        }
+        self.pump(to);
+    }
+
+    /// Advance the simulation by `duration`, delivering packets and firing
+    /// timers in order.
+    fn advance(&mut self, duration: Duration) {
+        let until = self.now + duration;
+        loop {
+            for i in 0..self.nodes.len() {
+                self.pump(i);
+            }
+            let next_packet = self.in_flight.iter().map(|(t, ..)| *t).min();
+            let next_timer = self.nodes.iter().map(|n| n.control.next_deadline()).min();
+            let Some(next) = [next_packet, next_timer].into_iter().flatten().min() else {
+                break;
+            };
+            if next > until {
+                break;
+            }
+            self.now = self.now.max(next);
+            self.in_flight.sort_by_key(|(t, ..)| *t);
+            let due = self
+                .in_flight
+                .iter()
+                .take_while(|(t, ..)| *t <= self.now)
+                .count();
+            for (_, to, src, wire) in self.in_flight.drain(..due).collect::<Vec<_>>() {
+                self.deliver(to, src, wire);
+            }
+        }
+        self.now = until;
+        for i in 0..self.nodes.len() {
+            self.pump(i);
+        }
+    }
+
+    /// The tunnel node `i` currently sends through to node `j`, as
+    /// (our ID, peer's ID).
+    fn route(&self, i: usize, j: usize) -> Option<(TunnelId, TunnelId)> {
+        self.nodes[i]
+            .shared
+            .table
+            .with_overlay(&self.nodes[j].overlay, |t| (t.id(), t.remote_id()))
+    }
+
+    fn tunnels(&self, i: usize, j: usize) -> usize {
+        self.nodes[i]
+            .control
+            .peers
+            .get(&self.nodes[j].overlay)
+            .map_or(0, |p| p.tunnels.len())
+    }
+
+    fn payloads(&self, i: usize) -> Vec<Vec<u8>> {
+        self.nodes[i]
+            .delivered
+            .iter()
+            .map(|p| p[40..].to_vec())
+            .collect()
+    }
+}
+
+fn is_handshake(wire: &Wire) -> bool {
+    matches!(wire, Wire::Handshake(_))
+}
+
+#[test]
+fn first_contact_delivers_queued_packets() {
+    let mut sim = Sim::pair();
+    // three packets before there is any tunnel
+    for i in 0..3u8 {
+        sim.send(0, 1, &[i]);
+    }
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(1), [vec![0], vec![1], vec![2]]);
+    // both sides send through the same tunnel
+    let (a, a_remote) = sim.route(0, 1).unwrap();
+    let (b, b_remote) = sim.route(1, 0).unwrap();
+    assert_eq!((a, a_remote), (b_remote, b));
+    // and the reply comes back
+    sim.send(1, 0, b"reply");
+    sim.advance(Duration::from_millis(100));
+    assert_eq!(sim.payloads(0), [b"reply".to_vec()]);
+}
+
+#[test]
+fn first_packet_overtaking_message_3_is_queued() {
+    let mut sim = Sim::pair();
+    // handshake packets are slower, so the first data packet overtakes
+    // message 3
+    sim.handshake_delay = Duration::from_millis(1);
+    sim.send(0, 1, b"first");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(1), [b"first".to_vec()]);
+    assert_eq!(sim.nodes[1].rx.early, 1, "went through the early queue");
+    assert_eq!(sim.nodes[1].rx.unknown_tunnel, 0);
+}
+
+#[test]
+fn simultaneous_handshakes_agree_on_one_tunnel() {
+    let mut sim = Sim::pair();
+    sim.send(0, 1, b"from a");
+    sim.send(1, 0, b"from b");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(0), [b"from b".to_vec()]);
+    assert_eq!(sim.payloads(1), [b"from a".to_vec()]);
+    assert_eq!((sim.tunnels(0, 1), sim.tunnels(1, 0)), (2, 2));
+    let (a, a_remote) = sim.route(0, 1).unwrap();
+    let (b, b_remote) = sim.route(1, 0).unwrap();
+    assert_eq!(
+        (a, a_remote),
+        (b_remote, b),
+        "both sides must send through the same tunnel"
+    );
+    // without traffic, both expire; new traffic starts over
+    sim.advance(Duration::from_secs(20 * 60));
+    sim.send(0, 1, b"later");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(1).last().unwrap(), b"later");
+}
+
+/// Send a packet from A to B every `interval` for `duration`, and check
+/// that all of them arrive exactly once and in order.
+/// Returns how many different tunnels A sent through.
+fn steady_traffic(sim: &mut Sim, duration: Duration, interval: Duration, replies: bool) -> usize {
+    let before = sim.payloads(1).len();
+    let count = (duration.as_millis() / interval.as_millis()) as u32;
+    let mut routes = std::collections::HashSet::new();
+    for i in 0..count {
+        sim.send(0, 1, &i.to_be_bytes());
+        if replies {
+            sim.send(1, 0, &i.to_be_bytes());
+        }
+        sim.advance(interval);
+        routes.extend(sim.route(0, 1));
+    }
+    sim.advance(Duration::from_secs(1));
+    let got: Vec<Vec<u8>> = sim.payloads(1)[before..].to_vec();
+    let expected: Vec<Vec<u8>> = (0..count).map(|i| i.to_be_bytes().to_vec()).collect();
+    assert_eq!(got.len(), expected.len(), "lost or duplicated packets");
+    assert_eq!(got, expected);
+    routes.len()
+}
+
+fn short_lifetime(s: &mut NodeSpec) {
+    s.timers = Timers::with_lifetime(Duration::from_secs(60));
+}
+
+#[test]
+fn rekeys_without_loss() {
+    let mut sim = Sim::pair_with(short_lifetime);
+    let tunnels = steady_traffic(
+        &mut sim,
+        Duration::from_secs(200),
+        Duration::from_millis(250),
+        true,
+    );
+    // a 60 s lifetime with rekeys 15 s before the end: a new tunnel about
+    // every 45 s
+    assert!(tunnels >= 4, "only {tunnels} tunnels used");
+    // at most the current tunnel and the one being replaced
+    assert!(sim.tunnels(0, 1) <= 2 && sim.tunnels(1, 0) <= 2);
+    assert_eq!(sim.nodes[1].rx.unknown_tunnel, 0);
+}
+
+#[test]
+fn one_directional_traffic_is_rekeyed_too() {
+    // B never sends data, only keepalives
+    let mut sim = Sim::pair_with(short_lifetime);
+    let tunnels = steady_traffic(
+        &mut sim,
+        Duration::from_secs(200),
+        Duration::from_millis(250),
+        false,
+    );
+    assert!(tunnels >= 4, "only {tunnels} tunnels used");
+}
+
+#[test]
+fn lost_acknowledgement_of_a_rekey() {
+    // every acknowledgement of message 3 from B gets lost, and B sends no
+    // data that could confirm the new tunnel instead
+    let mut sim = Sim::pair_with(short_lifetime);
+    sim.drop = Some(Box::new(|from, wire, _| {
+        let Wire::Handshake(p) = wire else {
+            return false;
+        };
+        let p = Packet::parse(p).unwrap();
+        from == 1 && p.header.message == 3 && matches!(p.body, Body::Ack { .. })
+    }));
+    let tunnels = steady_traffic(
+        &mut sim,
+        Duration::from_secs(200),
+        Duration::from_millis(250),
+        false,
+    );
+    assert!(tunnels >= 4, "only {tunnels} tunnels used");
+}
+
+#[test]
+fn dead_peer_is_detected() {
+    let mut sim = Sim::pair();
+    sim.send(0, 1, b"hello");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.tunnels(0, 1), 1);
+    // from now on, nothing from B arrives
+    sim.drop = Some(Box::new(|from, _, _| from == 1));
+    for i in 0..10u8 {
+        sim.send(0, 1, &[i]);
+        sim.advance(Duration::from_secs(2));
+    }
+    // the tunnel was removed after about 15 s; newer packets started a new
+    // handshake, which can't complete
+    assert_eq!(sim.tunnels(0, 1), 0);
+}
+
+#[test]
+fn keepalives_keep_a_quiet_peer_alive() {
+    let mut sim = Sim::pair();
+    // A sends every second for a minute, B never sends data
+    for i in 0..60u8 {
+        sim.send(0, 1, &[i]);
+        sim.advance(Duration::from_secs(1));
+    }
+    assert_eq!(sim.payloads(1).len(), 60);
+    assert_eq!(
+        sim.tunnels(0, 1),
+        1,
+        "the tunnel must not be considered dead"
+    );
+}
+
+#[test]
+fn rejected_handshake_is_abandoned() {
+    let mut sim = Sim::pair();
+    sim.nodes[1].control.identity.accepted_suites.clear();
+    sim.send(0, 1, b"x");
+    sim.advance(Duration::from_secs(1));
+    // the rejection ended the handshake right away, without retries
+    assert_eq!(sim.tunnels(0, 1), 0);
+    assert!(sim.nodes[0].control.sessions.is_empty());
+    assert!(sim.payloads(1).is_empty());
+}
+
+#[test]
+fn falls_back_to_the_next_endpoint() {
+    let mut sim = Sim::new(vec![
+        NodeSpec {
+            hosts: vec![("fd00::2", vec!["10.0.0.99:4242", "10.0.0.2:4242"])],
+            ..spec("fd00::1", "10.0.0.1:4242", "fd00::2", "10.0.0.2:4242")
+        },
+        spec("fd00::2", "10.0.0.2:4242", "fd00::1", "10.0.0.1:4242"),
+    ]);
+    sim.send(0, 1, b"patient");
+    sim.advance(Duration::from_secs(40));
+    // the first endpoint timed out after 30 s, the second one worked, and
+    // the queued packet survived
+    assert_eq!(sim.payloads(1), [b"patient".to_vec()]);
+}
+
+#[test]
+fn cookies_under_load() {
+    let mut sim = Sim::pair_with(|s| s.timers.max_responders = 0);
+    sim.send(0, 1, b"x");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(1), [b"x".to_vec()]);
+}
+
+#[test]
+fn handshake_survives_heavy_loss() {
+    // 30% of handshake packets lost, pseudo-randomly; several seeds
+    for seed in 1..=10u64 {
+        let mut sim = Sim::pair();
+        let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        sim.drop = Some(Box::new(move |_, wire, _| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            is_handshake(wire) && rng % 10 < 3
+        }));
+        sim.send(0, 1, b"x");
+        sim.advance(Duration::from_secs(20));
+        assert_eq!(sim.payloads(1), [b"x".to_vec()], "seed {seed}");
+    }
+}

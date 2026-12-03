@@ -158,15 +158,57 @@ struct Peer {
     initiating: Option<HandshakeId>,
 }
 
+/// Where the control thread's packets go. In production, that's the UDP
+/// socket and the TUN device; tests collect them instead.
+pub trait ControlIo: Send {
+    /// Send a handshake packet.
+    fn send_handshake(&self, packet: &[u8], to: SocketAddr);
+    /// Send encrypted data (send groups, as built by the send path).
+    fn send_data(&self, output: Output);
+    /// Deliver decrypted packets to TUN (records with virtio-net headers).
+    fn deliver(&self, output: Output);
+}
+
+/// The production I/O: a UDP socket and a TUN queue.
+pub struct NetIo {
+    socket: UdpSocket,
+    sink: UdpSink,
+    tun: TunSink,
+}
+
+impl NetIo {
+    pub fn new(socket: UdpSocket, tun: TunSink) -> std::io::Result<NetIo> {
+        Ok(NetIo {
+            sink: UdpSink::new(socket.try_clone()?),
+            socket,
+            tun,
+        })
+    }
+}
+
+impl ControlIo for NetIo {
+    fn send_handshake(&self, packet: &[u8], to: SocketAddr) {
+        if let Err(e) = self.socket.send_to(packet, to_socket(to)) {
+            eprintln!("handshake: sending to {to} failed: {e}");
+        }
+    }
+
+    fn send_data(&self, output: Output) {
+        self.sink.write(&mut std::iter::once(output));
+    }
+
+    fn deliver(&self, output: Output) {
+        self.tun.write(&mut std::iter::once(output));
+    }
+}
+
 pub struct Control {
     identity: Identity,
     shared: &'static Shared,
-    /// For handshake packets.
-    socket: UdpSocket,
-    /// For keepalives and queued packets.
-    sink: UdpSink,
-    /// For data that arrived before its tunnel was installed.
-    tun: TunSink,
+    io: Box<dyn ControlIo>,
+    /// An instant and the Unix time at that instant: all times are derived
+    /// from the `now` passed in, so that tests can control them.
+    clock: (Instant, u64),
     hosts: BTreeMap<Ipv6Addr, Vec<SocketAddr>>,
     timers: Timers,
     transport_config: transport::Config,
@@ -184,20 +226,17 @@ impl Control {
     pub fn new(
         identity: Identity,
         shared: &'static Shared,
-        socket: UdpSocket,
-        tun: TunSink,
+        io: Box<dyn ControlIo>,
         hosts: BTreeMap<Ipv6Addr, Vec<SocketAddr>>,
         timers: Timers,
         max_ciphertext_len: usize,
-    ) -> std::io::Result<Control> {
-        let now = Instant::now();
-        let sink = UdpSink::new(socket.try_clone()?);
-        Ok(Control {
+        now: Instant,
+    ) -> Control {
+        Control {
             identity,
             shared,
-            socket,
-            sink,
-            tun,
+            io,
+            clock: (now, unix_now()),
             hosts,
             next_scan: now + timers.scan,
             timers,
@@ -209,7 +248,18 @@ impl Control {
             cookies: CookieJar::new(now),
             tx_stats: TxStats::default(),
             rx_stats: RxStats::default(),
-        })
+        }
+    }
+
+    /// Unix seconds at `now`.
+    fn unix(&self, now: Instant) -> u64 {
+        let (base, unix) = self.clock;
+        unix + now.saturating_duration_since(base).as_secs()
+    }
+
+    /// The data plane's coarse timestamp at `now`.
+    fn tick(&self, now: Instant) -> u64 {
+        ticks(now.saturating_duration_since(self.shared.epoch))
     }
 
     /// Handle events and timers until the event channel is closed.
@@ -224,7 +274,7 @@ impl Control {
         }
     }
 
-    fn next_deadline(&self) -> Instant {
+    pub fn next_deadline(&self) -> Instant {
         self.sessions
             .values()
             .filter_map(|s| s.transport.next_deadline())
@@ -250,9 +300,7 @@ impl Control {
     // --- handshakes ---------------------------------------------------
 
     fn send_packet(&self, packet: &[u8], endpoint: SocketAddr) {
-        if let Err(e) = self.socket.send_to(packet, to_socket(endpoint)) {
-            eprintln!("handshake: sending to {endpoint} failed: {e}");
-        }
+        self.io.send_handshake(packet, endpoint);
     }
 
     fn flush(&mut self, id: &HandshakeId) {
@@ -368,7 +416,7 @@ impl Control {
     }
 
     fn handle_message(&mut self, id: &HandshakeId, message: u8, data: &[u8], now: Instant) {
-        let unix = unix_now();
+        let unix = self.unix(now);
         let Some(session) = self.sessions.get_mut(id) else {
             return;
         };
@@ -440,7 +488,7 @@ impl Control {
                         session.finished_at = Some(now);
                         self.flush(id);
                         self.install(established, tunnel_id, endpoint, *id, false, now);
-                        self.deliver_early(tunnel_id);
+                        self.deliver_early(tunnel_id, now);
                     }
                     Err(e) => {
                         eprintln!("handshake from {endpoint} failed: {e:?}");
@@ -550,7 +598,7 @@ impl Control {
             Suite::MlKem768X25519,
             peer,
             tunnel_id.raw(),
-            unix_now(),
+            self.unix(now),
         );
         let id = random_id();
         self.sessions.insert(
@@ -604,7 +652,7 @@ impl Control {
             max_ciphertext_len: self.max_ciphertext_len,
         }));
         // the handshake counts as activity in both directions
-        let tick = self.shared.tick();
+        let tick = self.tick(now);
         tunnel.touch_rx(tick, false);
         tunnel.touch_tx(tick, false);
         self.shared.table.insert(tunnel.clone());
@@ -629,17 +677,24 @@ impl Control {
             if initiator { "initiator" } else { "responder" }
         );
         self.update_route(peer);
-        self.flush_pending(peer);
+        self.flush_pending(peer, now);
     }
 
-    /// Send through the tunnel with the highest (timestamp, handshake ID).
+    /// Send through the confirmed tunnel with the highest (timestamp,
+    /// handshake ID). If none is confirmed (e.g. the acknowledgement of a
+    /// rekey got lost and the old tunnel expired), use the best unconfirmed
+    /// one rather than none.
     fn update_route(&mut self, peer: Ipv6Addr) {
-        if let Some(best) = self.peers.get(&peer).and_then(|p| {
-            p.tunnels
-                .iter()
-                .filter(|t| t.confirmed)
-                .max_by_key(|t| t.rank())
-        }) {
+        let Some(p) = self.peers.get(&peer) else {
+            return;
+        };
+        let best = p
+            .tunnels
+            .iter()
+            .filter(|t| t.confirmed)
+            .max_by_key(|t| t.rank())
+            .or_else(|| p.tunnels.iter().max_by_key(|t| t.rank()));
+        if let Some(best) = best {
             self.shared.table.route(best.tunnel.clone());
         }
     }
@@ -679,7 +734,7 @@ impl Control {
     }
 
     /// Deliver data that arrived for a tunnel before it was installed.
-    fn deliver_early(&mut self, tunnel_id: TunnelId) {
+    fn deliver_early(&mut self, tunnel_id: TunnelId, now: Instant) {
         let packets = self.shared.table.take_early(tunnel_id);
         if packets.is_empty() {
             return;
@@ -692,7 +747,7 @@ impl Control {
             table: &self.shared.table,
             output_pool: self.shared.output_pool,
             control: &self.shared.control,
-            tick: self.shared.tick(),
+            tick: self.tick(now),
             stats: &mut self.rx_stats,
         };
         for mut packet in packets {
@@ -704,12 +759,12 @@ impl Control {
                 &mut ctx,
             );
         }
-        self.tun.write(&mut std::iter::once(output));
+        self.io.deliver(output);
     }
 
     /// Send packets that were queued while there was no tunnel.
-    fn flush_pending(&mut self, peer: Ipv6Addr) {
-        let tick = self.shared.tick();
+    fn flush_pending(&mut self, peer: Ipv6Addr, now: Instant) {
+        let tick = self.tick(now);
         for mut buf in self.shared.pending.take(&peer) {
             let Some(mut output) = Output::new(self.shared.output_pool) else {
                 break;
@@ -727,7 +782,7 @@ impl Control {
                     stats: &mut self.tx_stats,
                 },
             );
-            self.sink.write(&mut std::iter::once(output));
+            self.io.send_data(output);
         }
     }
 
@@ -760,8 +815,8 @@ impl Control {
 
     /// Check the lifecycle of all tunnels.
     fn scan(&mut self, now: Instant) {
-        let unix = unix_now();
-        let tick = self.shared.tick();
+        let unix = self.unix(now);
+        let tick = self.tick(now);
         let keepalive = ticks(self.timers.keepalive);
         let dead = ticks(self.timers.dead);
         let margin = ticks(self.timers.rekey_margin);
@@ -799,10 +854,17 @@ impl Control {
 
                 // dead peer detection: data sent, but nothing came back
                 if t.last_tx_data() > t.last_rx() {
-                    let since = *info.unanswered_since.get_or_insert(tick);
-                    if tick >= since + dead {
-                        self.remove_tunnel(peer, index, "peer not responding");
-                        continue;
+                    match info.unanswered_since {
+                        // nothing received since we started waiting
+                        Some(since) if t.last_rx() < since => {
+                            if tick >= since + dead {
+                                self.remove_tunnel(peer, index, "peer not responding");
+                                continue;
+                            }
+                        }
+                        // first unanswered data, or the peer sent something
+                        // since: (re)start waiting
+                        _ => info.unanswered_since = Some(tick),
                     }
                 } else {
                     info.unanswered_since = None;
@@ -813,7 +875,7 @@ impl Control {
                     if let Some(mut output) = Output::new(self.shared.output_pool)
                         && seal_payload(&t, &[], &mut output, tick)
                     {
-                        self.sink.write(&mut std::iter::once(output));
+                        self.io.send_data(output);
                     }
                 }
 
@@ -839,3 +901,6 @@ impl Control {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

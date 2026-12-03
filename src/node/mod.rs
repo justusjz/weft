@@ -21,7 +21,7 @@ use signal_hook::{
 use crate::{
     controlplane::{
         cert::TrustAnchors,
-        control::{Control, Timers},
+        control::{Control, NetIo, Timers},
         handshake::Identity,
         kem::Suite,
     },
@@ -160,15 +160,16 @@ pub fn run(config_path: &Path) -> io::Result<()> {
             .spawn(move || worker::run(id, work_rx, shared, None))?;
     }
 
+    let io = NetIo::new(sockets[0].try_clone()?, TunSink::new(devices[0].clone()))?;
     let control = Control::new(
         identity,
         shared,
-        sockets[0].try_clone()?,
-        TunSink::new(devices[0].clone()),
+        Box::new(io),
         config.hosts.clone(),
         Timers::with_lifetime(Duration::from_secs(config.tunnel_lifetime)),
         usize::from(config.mtu) + TAG_LEN,
-    )?;
+        Instant::now(),
+    );
     thread::Builder::new()
         .name("control".into())
         .spawn(move || control.run(control_rx))?;
