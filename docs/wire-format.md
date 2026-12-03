@@ -404,10 +404,11 @@ values are used for internal messages:
 | `6`         | IPv6 packet, unmodified                                              |
 | `1`         | Control message: the first byte is `0x10`, followed by a CBOR payload |
 | `0`         | Reserved for IPv6 packets with compressed headers                    |
-| `2`, `3`    | Reserved for relaying                                                |
+| `2`         | Relayed datagram: `0x20` (forward) or `0x21` (deliver), see Relays    |
+| `3`         | Reserved                                                             |
 
 All other values are invalid, and such packets are dropped. For control messages, the low nibble
-of the first byte must be zero.
+of the first byte must be zero; for relayed datagrams, it is 0 or 1.
 
 The receiver must check that the source address of an IP packet is allowed for the tunnel it
 arrived on (currently only the peer's overlay address), and drop it otherwise. Without this
@@ -431,6 +432,8 @@ of unknown types are dropped.
 | 2    | Query    | `overlay`          | node → lighthouse   |
 | 3    | Answer   | `overlay`, `addrs` | lighthouse → node   |
 | 4    | Punch    | `overlay`, `addrs` | lighthouse → node   |
+| 5    | RelayRegister | (none)        | node → relay        |
+| 6    | NotARelay | (none)            | relay → node        |
 
 A message is malformed (and dropped) if a field its type needs is missing or has the wrong
 encoding.
@@ -469,3 +472,41 @@ first packet arrives there, since many NATs (Linux among them) otherwise remembe
 inbound packet and give the outgoing one a different port. The lighthouse sends the Punch right
 after the Answer, so both sides start within roughly the difference of their latencies to the
 lighthouse, which is at most their latency to each other.
+
+## Relays
+
+Nodes that may not be reachable directly (e.g. mobile devices behind restrictive NATs) choose
+relays in their configuration; nodes that relay for others are configured as relays. There are
+no chains: a relay and both nodes using it must reach each other directly.
+
+### Relayed Datagrams
+
+A relayed datagram is a complete handshake or data packet between two nodes A and B (the inner
+datagram), carried in the payload of data packets of the tunnels A–R and R–B, for a relay R:
+
+```
+A → R:  0x20 | B (16 bytes) | inner datagram      ("forward to B")
+R → B:  0x21 | A (16 bytes) | inner datagram      ("from A")
+```
+
+R learns A's address from the tunnel the datagram arrived on, and never sees the contents of the
+inner datagram. B handles the inner datagram as if it had arrived over UDP, with "A through R"
+as its endpoint: answers go back the same way. A relayed datagram is 49 bytes larger than the
+inner one (header, type, address and tag of the outer data packet).
+
+### Registration
+
+A node sends RelayRegister to each of its relays as soon as the tunnel is up, then periodically
+(recommended: every 30 s). A relay remembers registered nodes for a while (recommended: 90 s).
+A node that isn't a relay answers RelayRegister with NotARelay, so that a misconfiguration shows
+up.
+
+A relay forwards a datagram from X to Y if Y is registered with it; this opens (or refreshes) the
+relay connection (X, Y). From Y back to X, it only forwards while that connection exists. So a
+registered node can be reached through its relay, and answer, but can't send through it to
+anyone else. Connections expire when unused for a while (recommended: 3 minutes).
+
+A node accepts datagrams delivered by a relay R from a sender X only if R is one of its own
+relays (it chose to be reachable through R), or if it reaches X through R itself, in a handshake
+or tunnel. Otherwise, any node could deliver datagrams "through itself" that the node never asked
+for, e.g. copies of a direct tunnel's datagrams, which roaming would then follow.

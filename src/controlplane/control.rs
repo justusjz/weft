@@ -25,7 +25,7 @@ use crate::{
         transport::{self, HandshakeTransport},
     },
     dataplane::{
-        endpoint::Endpoint,
+        endpoint::{Endpoint, UdpEndpoint},
         firewall::Rules,
         gro::Coalescer,
         pipeline::{ControlEvent, Output, Sink},
@@ -33,6 +33,7 @@ use crate::{
         table::IdAllocator,
         tun::TunSink,
         tunnel::{DataTunnel, DataTunnelParams, OUTER_PACKET_TYPE_PUNCH, TunnelId},
+        relay::{FORWARD, push_wrapped},
         tx::{TxContext, TxStats, process_tun_message, seal_payload},
         udp::UdpSink,
         worker::{Shared, TICK},
@@ -119,11 +120,22 @@ pub struct Lighthouses {
     pub advertise: Vec<SocketAddr>,
 }
 
+/// Relay configuration.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Relays {
+    /// Overlay addresses of our relays, through which peers that can't
+    /// reach us directly get through.
+    pub relays: Vec<Ipv6Addr>,
+    /// Whether we relay for others.
+    pub am_relay: bool,
+}
+
 /// Everything configurable about the control thread.
 pub struct Settings {
     /// Static underlay addresses of peers.
     pub hosts: BTreeMap<Ipv6Addr, Vec<SocketAddr>>,
     pub lighthouse: Lighthouses,
+    pub relay: Relays,
     /// Inbound firewall rules.
     pub rules: Rules,
     pub timers: Timers,
@@ -188,7 +200,7 @@ enum Role {
         peer: Ipv6Addr,
         /// All candidate endpoints, for retrying without one that turned
         /// out to be wrong.
-        candidates: Vec<SocketAddr>,
+        candidates: Vec<Endpoint>,
     },
     Responding {
         responder: Option<Responder>,
@@ -255,7 +267,7 @@ struct Peer {
 /// socket and the TUN device; tests collect them instead.
 pub trait ControlIo: Send {
     /// Send a single UDP packet (handshake or hole punching).
-    fn send_udp(&self, packet: &[u8], to: Endpoint);
+    fn send_udp(&self, packet: &[u8], to: UdpEndpoint);
     /// Send encrypted data (send groups, as built by the send path).
     fn send_data(&self, output: Output);
     /// Deliver decrypted packets to TUN (records with virtio-net headers).
@@ -278,7 +290,7 @@ impl NetIo {
 }
 
 impl ControlIo for NetIo {
-    fn send_udp(&self, packet: &[u8], to: Endpoint) {
+    fn send_udp(&self, packet: &[u8], to: UdpEndpoint) {
         self.sink.send_datagram(packet, to);
     }
 
@@ -300,6 +312,7 @@ pub struct Control {
     clock: (Instant, u64),
     hosts: BTreeMap<Ipv6Addr, Vec<SocketAddr>>,
     lighthouse: Lighthouses,
+    relay: Relays,
     rules: Rules,
     timers: Timers,
     transport_config: transport::Config,
@@ -316,6 +329,10 @@ pub struct Control {
     lookups: HashMap<Ipv6Addr, Lookup>,
     punches: Vec<Punch>,
     next_report: Instant,
+    /// Relay: when each node last registered with us.
+    registrations: HashMap<Ipv6Addr, Instant>,
+    /// Node: when to register with our relays next.
+    next_registration: Instant,
     tx_stats: TxStats,
     rx_stats: RxStats,
 }
@@ -331,18 +348,23 @@ impl Control {
         let Settings {
             hosts,
             lighthouse,
+            relay,
             rules,
             timers,
             max_ciphertext_len,
         } = settings;
-        Control {
+        
+        let control = Control {
             identity,
             shared,
             io,
             clock: (now, unix_now()),
             hosts,
             lighthouse,
+            relay,
             rules,
+            registrations: HashMap::new(),
+            next_registration: now,
             next_scan: now + timers.scan,
             next_expiry: now + timers.conntrack_expiry,
             records: HashMap::new(),
@@ -359,7 +381,9 @@ impl Control {
             cookies: CookieJar::new(now),
             tx_stats: TxStats::default(),
             rx_stats: RxStats::default(),
-        }
+        };
+        control.update_accepted_relays();
+        control
     }
 
     /// Unix seconds at `now`.
@@ -400,6 +424,7 @@ impl Control {
         let Settings {
             hosts,
             lighthouse,
+            relay,
             rules,
             timers,
             max_ciphertext_len: _,
@@ -422,6 +447,16 @@ impl Control {
             self.next_report = now;
         }
         self.lighthouse = lighthouse;
+        if relay != self.relay {
+            if !relay.am_relay {
+                self.registrations.clear();
+                self.shared.relay.targets.pin().clear();
+            }
+            // register with the (new) relays right away
+            self.next_registration = now;
+        }
+        self.relay = relay;
+        self.update_accepted_relays();
 
         // check every peer again: its certificate may not be valid with
         // the new CAs anymore, and its rules may have changed
@@ -459,8 +494,9 @@ impl Control {
                     endpoints.push(endpoint);
                 }
                 for &e in self.hosts.get(&peer).into_iter().flatten() {
-                    if !endpoints.iter().any(|x| x.remote == e) {
-                        endpoints.push(e.into());
+                    let e = Endpoint::from(e);
+                    if !endpoints.iter().any(|x| x.same_path(&e)) {
+                        endpoints.push(e);
                     }
                 }
                 self.start_handshake(peer, endpoints, now);
@@ -488,6 +524,7 @@ impl Control {
             .chain(self.lookups.values().map(|l| l.next_query.min(l.deadline)))
             .chain(self.reports_lighthouses().then_some(self.next_report))
             .chain(self.punches.iter().map(|p| p.next))
+            .chain((!self.relay.relays.is_empty()).then_some(self.next_registration))
             .fold(self.next_scan.min(self.next_expiry), Instant::min)
     }
 
@@ -510,8 +547,25 @@ impl Control {
 
     // --- handshakes ---------------------------------------------------
 
+    /// Send a handshake packet, directly or through a relay.
     fn send_packet(&self, packet: &[u8], endpoint: Endpoint) {
-        self.io.send_udp(packet, endpoint);
+        match endpoint {
+            Endpoint::Udp(dst) => self.io.send_udp(packet, dst),
+            Endpoint::Relay { relay, peer } => {
+                let tick = self.tick(Instant::now());
+                let sent = self.shared.table.with_overlay(&relay, |tunnel| {
+                    let Endpoint::Udp(dst) = tunnel.endpoint() else {
+                        return None;
+                    };
+                    let mut output = Output::new(self.shared.output_pool)?;
+                    push_wrapped(&mut output, tunnel, dst, FORWARD, peer, packet, tick)
+                        .then_some(output)
+                });
+                if let Some(Some(output)) = sent {
+                    self.io.send_data(output);
+                }
+            }
+        }
     }
 
     fn flush(&mut self, id: &HandshakeId) {
@@ -522,9 +576,10 @@ impl Control {
         while let Some(packet) = session.transport.poll_transmit() {
             packets.push(packet);
         }
+        let endpoints = session.endpoints.clone();
         for packet in packets {
-            for &endpoint in &session.endpoints {
-                self.io.send_udp(&packet, endpoint);
+            for &endpoint in &endpoints {
+                self.send_packet(&packet, endpoint);
             }
         }
     }
@@ -540,7 +595,7 @@ impl Control {
             }
         }
         let session = self.sessions.get_mut(&id).unwrap();
-        if !session.endpoints.iter().any(|e| e.remote == src.remote) {
+        if !session.endpoints.iter().any(|e| e.same_path(&src)) {
             return;
         }
         if let Body::Reject { reason } = packet.body {
@@ -555,12 +610,12 @@ impl Control {
                 eprintln!("handshake with {src} rejected (reason {reason})");
                 if !session.locked && session.endpoints.len() > 1 {
                     // just a wrong candidate: go on with the others
-                    session.endpoints.retain(|e| e.remote != src.remote);
+                    session.endpoints.retain(|e| !e.same_path(&src));
                     if let Role::Initiating { candidates, .. } = &mut session.role {
-                        candidates.retain(|&c| c != src.remote);
+                        candidates.retain(|c| !c.same_path(&src));
                     }
                 } else {
-                    self.fail(&id, Some(src.remote), now);
+                    self.fail(&id, Some(src), now);
                 }
             }
             return;
@@ -590,10 +645,13 @@ impl Control {
             .values()
             .filter(|s| matches!(s.role, Role::Responding { .. }) && s.finished_at.is_none())
             .count();
-        if responding >= self.timers.max_responders
-            && !self.cookies.check(now, src.remote, &id, &packet.header.cookie)
+        // through a relay, the initiator's address is authenticated by the
+        // relay's tunnel, so cookies prove nothing there
+        if let Some(remote) = src.remote()
+            && responding >= self.timers.max_responders
+            && !self.cookies.check(now, remote, &id, &packet.header.cookie)
         {
-            let cookie = self.cookies.make(now, src.remote, &id);
+            let cookie = self.cookies.make(now, remote, &id);
             let reply = Packet {
                 header: Header {
                     message: 1,
@@ -698,7 +756,7 @@ impl Control {
                     }
                     Err(e) => {
                         eprintln!("handshake with {peer} at {endpoint} failed: {e:?}");
-                        self.fail(id, Some(endpoint.remote), now);
+                        self.fail(id, Some(endpoint), now);
                     }
                 }
             }
@@ -748,7 +806,7 @@ impl Control {
     /// `bad` endpoint (a rejection, or an invalid message 2, e.g. from a
     /// different node behind a stale address), it starts over with the
     /// remaining candidates.
-    fn fail(&mut self, id: &HandshakeId, bad: Option<SocketAddr>, now: Instant) {
+    fn fail(&mut self, id: &HandshakeId, bad: Option<Endpoint>, now: Instant) {
         // the initiator's tunnel is installed once it sent message 3; if
         // the acknowledgement never arrives, the tunnel's own lifecycle
         // takes care of a dead peer
@@ -776,12 +834,11 @@ impl Control {
             if let Some(p) = self.peers.get_mut(&peer) {
                 p.initiating = None;
             }
-            let remaining: Vec<SocketAddr> = match bad {
-                Some(bad) => candidates.into_iter().filter(|&c| c != bad).collect(),
+            let remaining: Vec<Endpoint> = match bad {
+                Some(bad) => candidates.into_iter().filter(|c| !c.same_path(&bad)).collect(),
                 None => Vec::new(),
             };
             if !remaining.is_empty() {
-                let remaining = remaining.into_iter().map(Endpoint::from).collect();
                 self.start_handshake(peer, remaining, now);
             } else if self.peers.get(&peer).is_none_or(|p| p.tunnels.is_empty()) {
                 eprintln!("no tunnel to {peer}: handshake failed");
@@ -853,7 +910,14 @@ impl Control {
                 role: Role::Initiating {
                     initiator: Some(initiator),
                     peer,
-                    candidates: endpoints.iter().map(|e| e.remote).collect(),
+                    // the address each answer arrives at isn't known yet
+                    candidates: endpoints
+                        .iter()
+                        .map(|e| match *e {
+                            Endpoint::Udp(udp) => Endpoint::from(udp.remote),
+                            relay => relay,
+                        })
+                        .collect(),
                 },
                 endpoints,
                 tunnel_id: Some(tunnel_id),
@@ -861,6 +925,7 @@ impl Control {
             },
         );
         self.peers.entry(peer).or_default().initiating = Some(id);
+        self.update_accepted_relays();
         self.flush(&id);
     }
 
@@ -921,7 +986,11 @@ impl Control {
             if initiator { "initiator" } else { "responder" }
         );
         self.update_route(peer);
+        self.update_accepted_relays();
         self.flush_pending(peer, now);
+        if !rekey && self.relay.relays.contains(&peer) {
+            self.send_message(peer, &Message::RelayRegister, now);
+        }
         if !rekey && self.reports_lighthouses() && self.lighthouse.lighthouses.contains(&peer) {
             self.report_to(peer, now);
             let waiting: Vec<Ipv6Addr> = self.lookups.keys().copied().collect();
@@ -967,6 +1036,7 @@ impl Control {
         {
             self.peers.remove(&peer);
         }
+        self.update_accepted_relays();
     }
 
     /// The responder confirmed a rekeyed tunnel we initiated: send through it.
@@ -1004,6 +1074,8 @@ impl Control {
             conntrack: &self.shared.conntrack,
             output_pool: self.shared.output_pool,
             control: &self.shared.control,
+            relay: &self.shared.relay,
+            forward: None,
             tick: self.tick(now),
             stats: &mut self.rx_stats,
         };
@@ -1016,7 +1088,11 @@ impl Control {
                 &mut ctx,
             );
         }
+        let forward = ctx.forward.take();
         self.io.deliver(output);
+        if let Some(forward) = forward {
+            self.io.send_data(forward);
+        }
     }
 
     /// Send packets that were queued while there was no tunnel.
@@ -1066,8 +1142,10 @@ impl Control {
             }
         }
         self.lighthouse_timeouts(now);
+        self.relay_timeouts(now);
         if now >= self.next_expiry {
             self.shared.conntrack.expire(self.tick(now));
+            self.shared.relay.expire(self.tick(now));
             self.next_expiry = now + self.timers.conntrack_expiry;
         }
         if now >= self.next_scan {
@@ -1089,7 +1167,7 @@ impl Control {
         let sealed = self
             .shared
             .table
-            .with_overlay(&peer, |t| seal_payload(t, &payload, &mut output, tick));
+            .with_overlay(&peer, |t| seal_payload(&self.shared.table, t, &payload, &mut output, tick));
         if sealed == Some(true) {
             self.io.send_data(output);
             true
@@ -1136,6 +1214,17 @@ impl Control {
             Message::Answer { overlay, addrs } if self.lighthouse.lighthouses.contains(&from) => {
                 self.handle_answer(from, overlay, addrs, now);
             }
+            Message::RelayRegister if self.relay.am_relay => {
+                if self.registrations.insert(from, now).is_none() {
+                    self.shared.relay.targets.pin().insert(from);
+                }
+            }
+            Message::RelayRegister => {
+                self.send_message(from, &Message::NotARelay, now);
+            }
+            Message::NotARelay if self.relay.relays.contains(&from) => {
+                eprintln!("{from} is configured as our relay, but isn't one (am_relay is off)");
+            }
             Message::Punch { overlay, addrs } if self.lighthouse.lighthouses.contains(&from) => {
                 if self.shared.table.with_overlay(&overlay, |_| ()).is_none() {
                     self.punch(addrs, now);
@@ -1156,7 +1245,9 @@ impl Control {
             }
         };
         if let Some(endpoint) = self.shared.table.with_overlay(&overlay, |t| t.endpoint()) {
-            add(endpoint.remote);
+            if let Some(remote) = endpoint.remote() {
+                add(remote);
+            }
         }
         for &addr in self.records.get(&overlay).into_iter().flat_map(|r| &r.addrs) {
             add(addr);
@@ -1210,6 +1301,55 @@ impl Control {
         }
         let addrs = addrs.into_iter().map(Endpoint::from).collect();
         self.start_handshake(overlay, addrs, now);
+    }
+
+    /// Tell the data plane which relayed datagrams we accept: anything
+    /// through our own relays, and from the peers our handshakes and
+    /// tunnels reach through a relay, through that relay.
+    fn update_accepted_relays(&self) {
+        let state = &self.shared.relay;
+        if **state.ours.load() != self.relay.relays {
+            state.ours.store(self.relay.relays.clone().into());
+        }
+        let mut paths = Vec::new();
+        let session_paths = self.sessions.values().flat_map(|s| s.endpoints.iter().copied());
+        let tunnel_paths = self
+            .peers
+            .values()
+            .flat_map(|p| p.tunnels.iter().map(|t| t.tunnel.endpoint()));
+        for path in session_paths.chain(tunnel_paths) {
+            if let Endpoint::Relay { relay, peer } = path
+                && !paths.contains(&(relay, peer))
+            {
+                paths.push((relay, peer));
+            }
+        }
+        if **state.paths.load() != paths {
+            state.paths.store(paths.into());
+        }
+    }
+
+    /// Register with our relays periodically (which also keeps the tunnels
+    /// to them in use); as a relay, forget nodes that stopped registering.
+    fn relay_timeouts(&mut self, now: Instant) {
+        if !self.relay.relays.is_empty() && now >= self.next_registration {
+            self.next_registration = now + self.timers.report;
+            for relay in self.relay.relays.clone() {
+                if !self.send_message(relay, &Message::RelayRegister, now) {
+                    // registered once the tunnel is up
+                    self.need_tunnel(relay, now);
+                }
+            }
+        }
+        let expiry = self.timers.report_expiry;
+        let targets = self.shared.relay.targets.pin();
+        self.registrations.retain(|node, registered| {
+            let keep = now < *registered + expiry;
+            if !keep {
+                targets.remove(node);
+            }
+            keep
+        });
     }
 
     /// Schedule hole punching packets to `addrs`.
@@ -1285,6 +1425,7 @@ impl Control {
 
     /// Check the lifecycle of all tunnels.
     fn scan(&mut self, now: Instant) {
+        self.update_accepted_relays();
         let unix = self.unix(now);
         let tick = self.tick(now);
         let keepalive = ticks(self.timers.keepalive);
@@ -1344,7 +1485,7 @@ impl Control {
                 // keepalive: data received, but we've been silent
                 if t.last_rx_data() > t.last_tx() && tick >= t.last_tx() + keepalive {
                     if let Some(mut output) = Output::new(self.shared.output_pool)
-                        && seal_payload(&t, &[], &mut output, tick)
+                        && seal_payload(&self.shared.table, &t, &[], &mut output, tick)
                     {
                         self.io.send_data(output);
                     }
@@ -1363,8 +1504,9 @@ impl Control {
                     // the current endpoint keeps its local address
                     let mut endpoints = vec![t.endpoint()];
                     for &e in self.hosts.get(&peer).into_iter().flatten() {
-                        if !endpoints.iter().any(|x| x.remote == e) {
-                            endpoints.push(e.into());
+                        let e = Endpoint::from(e);
+                        if !endpoints.iter().any(|x| x.same_path(&e)) {
+                            endpoints.push(e);
                         }
                     }
                     self.start_handshake(peer, endpoints, now);

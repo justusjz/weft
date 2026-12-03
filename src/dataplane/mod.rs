@@ -5,6 +5,7 @@ pub mod firewall;
 pub mod gro;
 pub mod pending;
 pub mod pipeline;
+pub mod relay;
 pub mod rx;
 pub mod table;
 pub mod tun;

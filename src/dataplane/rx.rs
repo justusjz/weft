@@ -15,6 +15,7 @@ use std::net::Ipv6Addr;
 
 use crate::dataplane::{
     endpoint::Endpoint,
+    relay::{DELIVER, FORWARD, RELAY_HEADER_LEN, RelayState, push_wrapped},
     firewall::{Conntrack, inbound_allowed},
 };
 
@@ -62,6 +63,11 @@ pub struct RxStats {
     pub punches: u64,
     /// Dropped by the firewall.
     pub firewall: u64,
+    /// Datagrams forwarded as a relay.
+    pub relayed: u64,
+    /// Relayed datagrams dropped: we're not a relay for the target, there's
+    /// no tunnel to it, or they came from a peer that isn't our relay.
+    pub relay_dropped: u64,
 }
 
 pub struct RxContext<'a> {
@@ -71,6 +77,10 @@ pub struct RxContext<'a> {
     /// Never blocks the data plane: if the control thread falls behind,
     /// its events are dropped (and counted).
     pub control: &'a Sender<ControlEvent>,
+    pub relay: &'a RelayState,
+    /// Datagrams forwarded as a relay, taken from the pool when the first
+    /// one comes up.
+    pub forward: Option<Output>,
     /// The current coarse timestamp, read once per work item.
     pub tick: u64,
     pub stats: &'a mut RxStats,
@@ -97,13 +107,13 @@ pub fn handle_udp_work(work: Work, ctx: &mut RxContext) {
         };
         let segment_size = (segment_size as usize).max(1);
         for datagram in message.buf.chunks_mut(segment_size) {
-            handle_datagram(src, datagram, &mut output, &mut gro, ctx);
+            handle_datagram(src.into(), datagram, &mut output, &mut gro, ctx);
         }
     }
     ctx.stats.coalesced += gro.coalesced;
     // return the receive buffers to their pool before waiting in the ring
     drop(messages);
-    pipeline.complete(ticket, Some(output));
+    pipeline.complete_with_forward(ticket, Some(output), ctx.forward.take());
 }
 
 /// Handle one received datagram. Also used by the control thread for data
@@ -167,7 +177,7 @@ pub(crate) fn handle_datagram(
 /// Handle an authenticated, decrypted payload.
 fn deliver(
     tunnel: &DataTunnel,
-    payload: &[u8],
+    payload: &mut [u8],
     output: &mut Output,
     gro: &mut Coalescer,
     ctx: &mut RxContext,
@@ -204,6 +214,7 @@ fn deliver(
                 Err(_) => ctx.stats.no_space += 1,
             }
         }
+        2 => relay(tunnel, first, payload, output, gro, ctx),
         1 if first == 0x10 => {
             let event = ControlEvent::Message {
                 tunnel: tunnel.id().raw(),
@@ -251,10 +262,9 @@ mod tests {
         dataplane::{
             aead::{AeadAlgorithm, KEY_LEN, TAG_LEN},
             buffer::RECV_BUF_SIZE,
-            pipeline::{MAX_MESSAGES, Message, Pipeline, Sink},
+            pipeline::{MAX_MESSAGES, Message, Pipeline, PipelineProducer, Sink},
             tunnel::{DataTunnelParams, HEADER_LEN, OVERHEAD, TunnelId},
         },
-        util::reorder::Producer,
     };
     use arrayvec::ArrayVec;
     use crossbeam_channel::{Receiver, bounded};
@@ -286,7 +296,7 @@ mod tests {
         recv_pool: &'static BufferPool,
         output_pool: &'static BufferPool,
         pipeline: &'static Pipeline,
-        producer: Producer<Output>,
+        producer: PipelineProducer,
         captured: CaptureSink,
         control_tx: Sender<ControlEvent>,
         control_rx: Receiver<ControlEvent>,
@@ -374,7 +384,10 @@ mod tests {
             messages.push(Message {
                 buf,
                 meta: MessageMeta::Udp {
-                    src,
+                    src: match src {
+                        Endpoint::Udp(udp) => udp,
+                        Endpoint::Relay { .. } => panic!("received from a relay"),
+                    },
                     segment_size: seg as u16,
                 },
             });
@@ -390,6 +403,8 @@ mod tests {
         };
         let mut ctx = RxContext {
             table: &s.table,
+            relay: Box::leak(Box::default()),
+            forward: None,
             conntrack: Box::leak(Box::new(Conntrack::new(1024))),
             output_pool: s.output_pool,
             control: &s.control_tx,
@@ -480,12 +495,15 @@ mod tests {
         let d = [
             seal(&s, &v4),
             seal(&s, &[0x00; 48]),
-            seal(&s, &[0x20; 48]),
+            seal(&s, &[0x30; 48]),
             seal(&s, &[0xf0; 48]),
+            // a relay payload, but we relay for nobody
+            seal(&s, &[0x20; 48]),
         ];
         run(&mut s, endpoint(), &d, None);
         assert!(captured(&s).is_empty());
         assert_eq!(s.stats.unsupported, 4);
+        assert_eq!(s.stats.relay_dropped, 1);
     }
 
     #[test]
@@ -580,12 +598,16 @@ mod tests {
     #[test]
     fn updates_endpoint_on_roaming() {
         let mut s = setup();
-        let roamed = Endpoint::new("[2001:db8::3]:5000".parse().unwrap(), endpoint().local);
+        let local = Some("2001:db8::1".parse().unwrap());
+        let roamed = Endpoint::new("[2001:db8::3]:5000".parse().unwrap(), local);
         let d = [seal(&s, &ipv6_packet(PEER, b"x"))];
         run(&mut s, roamed, &d, None);
         assert_eq!(s.table.with_id(OUR_ID, |t| t.endpoint()), Some(roamed));
         // arriving at a different local address moves it, too
-        let rehomed = Endpoint::new(roamed.remote, Some("2001:db8::99".parse().unwrap()));
+        let rehomed = Endpoint::new(
+            roamed.remote().unwrap(),
+            Some("2001:db8::99".parse().unwrap()),
+        );
         let d = [seal(&s, &ipv6_packet(PEER, b"z"))];
         run(&mut s, rehomed, &d, None);
         assert_eq!(s.table.with_id(OUR_ID, |t| t.endpoint()), Some(rehomed));
@@ -609,5 +631,67 @@ mod tests {
         let d = [seal(&s, &ipv6_packet(PEER, b"y"))];
         run(&mut s, endpoint(), &d, None);
         assert_eq!(captured(&s).len(), 1);
+    }
+}
+
+/// A relay payload: on a relay, forward the datagram to its target; on a
+/// node, unwrap a datagram our relay delivered.
+fn relay(
+    tunnel: &DataTunnel,
+    kind: u8,
+    payload: &mut [u8],
+    output: &mut Output,
+    gro: &mut Coalescer,
+    ctx: &mut RxContext,
+) {
+    // no chains: nothing relayed travels through a relayed tunnel
+    let Some(peer) = payload.get(1..RELAY_HEADER_LEN) else {
+        ctx.stats.malformed += 1;
+        return;
+    };
+    let peer = Ipv6Addr::from_octets(peer.try_into().unwrap());
+    if tunnel.endpoint().is_relayed() {
+        ctx.stats.relay_dropped += 1;
+        return;
+    }
+    let inner = &mut payload[RELAY_HEADER_LEN..];
+    match kind {
+        FORWARD => {
+            // `peer` is the target; tell it where the datagram came from.
+            // We relay for the nodes that registered with us: to them, and
+            // from them (their answers), but not between two others.
+            let from = tunnel.peer_overlay();
+            if !ctx.relay.may_forward(from, peer, ctx.tick) {
+                ctx.stats.relay_dropped += 1;
+                return;
+            }
+            let (table, tick, pool) = (ctx.table, ctx.tick, ctx.output_pool);
+            let forward = &mut ctx.forward;
+            let sent = table.with_overlay(&peer, |target| {
+                let Endpoint::Udp(dst) = target.endpoint() else {
+                    return false;
+                };
+                if forward.is_none() {
+                    *forward = Output::new(pool);
+                }
+                forward.as_mut().is_some_and(|out| {
+                    push_wrapped(out, target, dst, DELIVER, from, inner, tick)
+                })
+            });
+            if sent == Some(true) {
+                ctx.stats.relayed += 1;
+            } else {
+                ctx.stats.relay_dropped += 1;
+            }
+        }
+        DELIVER if ctx.relay.accepts(tunnel.peer_overlay(), peer) => {
+            // `peer` sent it; answers go back through the same relay
+            let src = Endpoint::Relay {
+                relay: tunnel.peer_overlay(),
+                peer,
+            };
+            handle_datagram(src, inner, output, gro, ctx);
+        }
+        _ => ctx.stats.relay_dropped += 1,
     }
 }

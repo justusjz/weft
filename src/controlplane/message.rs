@@ -17,6 +17,8 @@ const TYPE_REPORT: u64 = 1;
 const TYPE_QUERY: u64 = 2;
 const TYPE_ANSWER: u64 = 3;
 const TYPE_PUNCH: u64 = 4;
+const TYPE_RELAY_REGISTER: u64 = 5;
+const TYPE_NOT_A_RELAY: u64 = 6;
 
 /// Encoded size of an underlay address: IPv6 (IPv4 as IPv4-mapped) and
 /// the port in big endian.
@@ -44,6 +46,10 @@ pub enum Message {
         overlay: Ipv6Addr,
         addrs: Vec<SocketAddr>,
     },
+    /// Node → relay: I use you as my relay; forward datagrams to me.
+    RelayRegister,
+    /// Relay → node: I'm not a relay (answer to `RelayRegister`).
+    NotARelay,
 }
 
 fn encode_addr(addr: &SocketAddr) -> Value {
@@ -108,6 +114,8 @@ impl Message {
                 field(KEY_OVERLAY, Value::Bytes(overlay.octets().to_vec()));
                 field(KEY_ADDRS, encode_addrs(addrs));
             }
+            Message::RelayRegister => field(KEY_TYPE, TYPE_RELAY_REGISTER.into()),
+            Message::NotARelay => field(KEY_TYPE, TYPE_NOT_A_RELAY.into()),
         }
         let mut out = vec![PAYLOAD_TYPE];
         ciborium::into_writer(&Value::Map(fields), &mut out)
@@ -141,6 +149,8 @@ impl Message {
                 overlay: decode_overlay(get(KEY_OVERLAY))?,
                 addrs: decode_addrs(get(KEY_ADDRS))?,
             },
+            TYPE_RELAY_REGISTER => Message::RelayRegister,
+            TYPE_NOT_A_RELAY => Message::NotARelay,
             _ => return None,
         })
     }
@@ -177,6 +187,8 @@ mod tests {
             overlay: "fd00::8".parse().unwrap(),
             addrs,
         });
+        roundtrip(Message::RelayRegister);
+        roundtrip(Message::NotARelay);
     }
 
     #[test]

@@ -10,6 +10,7 @@ use crossbeam_channel::{Receiver, Sender};
 use crate::dataplane::{
     buffer::BufferPool,
     firewall::Conntrack,
+    relay::RelayState,
     pending::PendingTable,
     pipeline::{ControlEvent, MessageMeta, Work},
     rx::{RxContext, RxStats, handle_udp_work},
@@ -24,6 +25,7 @@ pub const TICK: Duration = Duration::from_millis(100);
 pub struct Shared {
     pub table: TunnelTable,
     pub conntrack: Conntrack,
+    pub relay: RelayState,
     pub pending: PendingTable,
     pub output_pool: &'static BufferPool,
     pub control: Sender<ControlEvent>,
@@ -54,6 +56,8 @@ pub fn run(id: usize, work: Receiver<Work>, shared: &Shared, report: Option<Dura
                     conntrack: &shared.conntrack,
                     output_pool: shared.output_pool,
                     control: &shared.control,
+                    relay: &shared.relay,
+                    forward: None,
                     tick,
                     stats: &mut rx,
                 },

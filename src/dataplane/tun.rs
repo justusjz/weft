@@ -24,9 +24,10 @@ use tun_rs::{DeviceBuilder, SyncDevice};
 use crate::{
     dataplane::{
         buffer::BufferPool,
-        pipeline::{MAX_MESSAGES, Message, MessageMeta, Output, Pipeline, Sink, Work},
+        pipeline::{
+            MAX_MESSAGES, Message, MessageMeta, Output, Pipeline, PipelineProducer, Sink, Work,
+        },
     },
-    util::reorder::Producer,
 };
 
 const WORK_ITEM_BYTES: usize = 64 * 1024;
@@ -74,7 +75,7 @@ pub struct TunInput {
     device: Arc<SyncDevice>,
     pool: &'static BufferPool,
     pipeline: &'static Pipeline,
-    producer: Producer<Output>,
+    producer: PipelineProducer,
     work: Sender<Work>,
     /// A packet that didn't fit into the previous work item anymore. The
     /// size of a TUN read is only known after reading it.
@@ -86,7 +87,7 @@ impl TunInput {
         device: Arc<SyncDevice>,
         pool: &'static BufferPool,
         pipeline: &'static Pipeline,
-        producer: Producer<Output>,
+        producer: PipelineProducer,
         work: Sender<Work>,
     ) -> TunInput {
         TunInput {

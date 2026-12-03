@@ -28,7 +28,7 @@ const MTU: usize = 1420;
 
 #[derive(Default)]
 struct Collected {
-    handshake: Vec<(Vec<u8>, Endpoint)>,
+    handshake: Vec<(Vec<u8>, UdpEndpoint)>,
     data: Vec<Vec<u8>>,
     tun: Vec<Vec<u8>>,
 }
@@ -37,7 +37,7 @@ struct Collected {
 struct TestIo(Arc<Mutex<Collected>>);
 
 impl ControlIo for TestIo {
-    fn send_udp(&self, packet: &[u8], to: Endpoint) {
+    fn send_udp(&self, packet: &[u8], to: UdpEndpoint) {
         self.0.lock().unwrap().handshake.push((packet.to_vec(), to));
     }
 
@@ -112,6 +112,7 @@ struct NodeSpec {
     /// Static host map entries: (overlay, endpoints).
     hosts: Vec<(&'static str, Vec<&'static str>)>,
     lighthouse: Lighthouses,
+    relay: Relays,
     public: Option<&'static str>,
     restricted: bool,
     aliases: Vec<&'static str>,
@@ -147,6 +148,7 @@ fn spec(
         addr,
         hosts: vec![(peer, vec![peer_addr])],
         lighthouse: Lighthouses::default(),
+        relay: Relays::default(),
         public: None,
         restricted: false,
         aliases: vec![],
@@ -201,6 +203,7 @@ fn make_settings(spec: &NodeSpec) -> Settings {
     Settings {
         hosts,
         lighthouse: spec.lighthouse.clone(),
+        relay: spec.relay.clone(),
         rules: spec.rules.clone(),
         timers: spec.timers.clone(),
         max_ciphertext_len: MTU + TAG_LEN,
@@ -214,6 +217,7 @@ fn make_node(cas: &[SigningKey], spec: NodeSpec, start: Instant) -> Node {
     let shared: &'static Shared = Box::leak(Box::new(Shared {
         table: TunnelTable::new(),
         conntrack: Conntrack::new(1024),
+        relay: Default::default(),
         pending: PendingTable::new(BufferPool::new(64, RECV_BUF_SIZE), 16),
         output_pool: BufferPool::new(64, OUTPUT_BUF_SIZE),
         control: control_tx,
@@ -328,7 +332,7 @@ impl Sim {
         ticks(self.elapsed())
     }
 
-    fn schedule(&mut self, from: usize, to: Endpoint, wire: Wire) {
+    fn schedule(&mut self, from: usize, to: UdpEndpoint, wire: Wire) {
         let to_addr = to.remote;
         let elapsed = self.elapsed();
         let sender = &mut self.nodes[from];
@@ -459,7 +463,7 @@ impl Sim {
 
     fn deliver(&mut self, to: usize, src: Endpoint, wire: Wire) {
         let node = &self.nodes[to];
-        if node.restricted && !node.opened.contains(&src.remote) {
+        if node.restricted && !node.opened.contains(&src.remote().unwrap()) {
             return;
         }
         match wire {
@@ -474,22 +478,25 @@ impl Sim {
                 let node = &mut self.nodes[to];
                 let mut output = Output::new(node.shared.output_pool).unwrap();
                 let mut gro = Coalescer::default();
-                handle_datagram(
-                    src,
-                    &mut datagram,
-                    &mut output,
-                    &mut gro,
-                    &mut RxContext {
-                        table: &node.shared.table,
-                        conntrack: &node.shared.conntrack,
-                        output_pool: node.shared.output_pool,
-                        control: &node.shared.control,
-                        tick,
-                        stats: &mut node.rx,
-                    },
-                );
+                let mut ctx = RxContext {
+                    table: &node.shared.table,
+                    conntrack: &node.shared.conntrack,
+                    output_pool: node.shared.output_pool,
+                    control: &node.shared.control,
+                    relay: &node.shared.relay,
+                    forward: None,
+                    tick,
+                    stats: &mut node.rx,
+                };
+                handle_datagram(src, &mut datagram, &mut output, &mut gro, &mut ctx);
+                let forward = ctx.forward.take();
                 for record in output.records() {
                     node.delivered.push(record[VIRTIO_NET_HDR_LEN..].to_vec());
+                }
+                // a relay's forwarded datagrams
+                if let Some(forward) = forward {
+                    let records = forward.records().map(<[u8]>::to_vec).collect();
+                    self.send_groups(to, records);
                 }
             }
         }
@@ -856,7 +863,7 @@ fn lighthouse_introduces_peers() {
         .shared
         .table
         .with_overlay(&sim.nodes[2].overlay, |t| t.endpoint());
-    assert_eq!(endpoint.map(|e| e.remote), Some(addr("198.51.100.3:30003")));
+    assert_eq!(endpoint.and_then(|e| e.remote()), Some(addr("198.51.100.3:30003")));
     assert!(sim.nodes[1].control.lookups.is_empty());
 }
 
@@ -979,13 +986,16 @@ fn replies_leave_from_the_address_they_arrived_at() {
         .shared
         .table
         .with_overlay(&sim.nodes[0].overlay, |t| t.endpoint());
-    assert_eq!(endpoint.and_then(|e| e.local), Some("10.0.0.22".parse().unwrap()));
+    let Some(Endpoint::Udp(endpoint)) = endpoint else {
+        panic!("not a UDP endpoint");
+    };
+    assert_eq!(endpoint.local, Some("10.0.0.22".parse().unwrap()));
     // A sees B at the alias only
     let endpoint = sim.nodes[0]
         .shared
         .table
         .with_overlay(&sim.nodes[1].overlay, |t| t.endpoint());
-    assert_eq!(endpoint.map(|e| e.remote), Some(addr("10.0.0.22:4242")));
+    assert_eq!(endpoint.and_then(|e| e.remote()), Some(addr("10.0.0.22:4242")));
 }
 
 // --- firewall ------------------------------------------------------------
@@ -1239,4 +1249,157 @@ fn data_acknowledges_message_3() {
     sim.advance(Duration::from_secs(2));
     assert!(sim.nodes[0].control.sessions.is_empty());
     assert_eq!(sim.payloads(0), [b"hello back".to_vec()]);
+}
+
+// --- relays ----------------------------------------------------------------
+
+/// A relay R (fd00::5), and nodes A (fd00::1) and B (fd00::2) that can't
+/// reach each other directly. B uses R as its relay; both know R.
+fn relay_net(f: impl Fn(usize, &mut NodeSpec)) -> Sim {
+    let mut specs = vec![
+        NodeSpec {
+            hosts: vec![],
+            relay: Relays {
+                relays: vec![],
+                am_relay: true,
+            },
+            ..spec("fd00::5", "10.0.0.5:4242", "fd00::5", "10.0.0.5:4242")
+        },
+        spec("fd00::1", "10.0.0.1:4242", "fd00::5", "10.0.0.5:4242"),
+        NodeSpec {
+            relay: Relays {
+                relays: vec!["fd00::5".parse().unwrap()],
+                am_relay: false,
+            },
+            ..spec("fd00::2", "10.0.0.2:4242", "fd00::5", "10.0.0.5:4242")
+        },
+    ];
+    for (i, spec) in specs.iter_mut().enumerate() {
+        f(i, spec);
+    }
+    Sim::new(specs)
+}
+
+impl Sim {
+    /// Node `from` starts a handshake with `to` through `relay` (until
+    /// lighthouses tell nodes about relays).
+    fn handshake_via(&mut self, from: usize, to: usize, relay: usize) {
+        let (to, relay) = (self.nodes[to].overlay, self.nodes[relay].overlay);
+        let now = self.now;
+        let control = &mut self.nodes[from].control;
+        control.need_tunnel(relay, now);
+        self.advance(Duration::from_millis(200));
+        let control = &mut self.nodes[from].control;
+        control.start_handshake(to, vec![Endpoint::Relay { relay, peer: to }], now);
+        self.pump(from);
+    }
+}
+
+#[test]
+fn relayed_tunnel() {
+    let mut sim = relay_net(|_, _| {});
+    sim.advance(Duration::from_secs(1));
+    // B registered with R
+    assert!(sim.nodes[0].control.registrations.contains_key(&sim.nodes[2].overlay));
+    sim.handshake_via(1, 2, 0);
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.tunnels(1, 2), 1);
+    let path = sim.nodes[1]
+        .shared
+        .table
+        .with_overlay(&sim.nodes[2].overlay, |t| t.endpoint());
+    assert_eq!(
+        path,
+        Some(Endpoint::Relay {
+            relay: sim.nodes[0].overlay,
+            peer: sim.nodes[2].overlay
+        })
+    );
+    sim.send(1, 2, b"through R");
+    sim.send(2, 1, b"back through R");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(2), [b"through R".to_vec()]);
+    assert_eq!(sim.payloads(1), [b"back through R".to_vec()]);
+    // R forwarded the handshake and the data, but delivered nothing itself
+    assert!(sim.nodes[0].rx.relayed >= 5);
+    assert!(sim.payloads(0).is_empty());
+    // a relayed tunnel in use is rekeyed through the relay like any other
+    let mut ids = HashSet::new();
+    for i in 0..40u8 {
+        sim.send(1, 2, &[i]);
+        sim.advance(Duration::from_secs(30));
+        ids.extend(sim.route(1, 2));
+    }
+    assert_eq!(sim.payloads(2).len(), 1 + 40);
+    assert!(ids.len() >= 2, "never rekeyed");
+}
+
+#[test]
+fn relays_only_forward_to_registered_nodes() {
+    // B didn't choose R as its relay
+    let mut sim = relay_net(|i, s| {
+        if i == 2 {
+            s.relay.relays.clear();
+        }
+    });
+    sim.send(2, 0, b"tunnel to R");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.tunnels(2, 0), 1);
+    sim.handshake_via(1, 2, 0);
+    sim.advance(Duration::from_secs(2));
+    assert_eq!(sim.tunnels(1, 2), 0);
+    assert!(sim.nodes[0].rx.relay_dropped > 0);
+    assert_eq!(sim.nodes[0].rx.relayed, 0);
+}
+
+#[test]
+fn nodes_that_arent_relays_refuse() {
+    // R isn't a relay, but B chose it
+    let mut sim = relay_net(|i, s| {
+        if i == 0 {
+            s.relay.am_relay = false;
+        }
+    });
+    sim.advance(Duration::from_secs(1));
+    assert!(sim.nodes[0].control.registrations.is_empty());
+    sim.handshake_via(1, 2, 0);
+    sim.advance(Duration::from_secs(2));
+    assert_eq!(sim.tunnels(1, 2), 0);
+}
+
+#[test]
+fn registrations_expire() {
+    let mut sim = relay_net(|_, _| {});
+    sim.advance(Duration::from_secs(1));
+    let b = sim.nodes[2].overlay;
+    assert!(sim.nodes[0].shared.relay.targets.pin().contains(&b));
+    // B keeps registering
+    sim.advance(Duration::from_secs(200));
+    assert!(sim.nodes[0].shared.relay.targets.pin().contains(&b));
+    // B disappears
+    sim.drop = Some(Box::new(|from, _, _| from == 2));
+    sim.advance(Duration::from_secs(100));
+    assert!(!sim.nodes[0].shared.relay.targets.pin().contains(&b));
+    assert!(sim.nodes[0].control.registrations.is_empty());
+}
+
+#[test]
+fn registered_nodes_cant_send_through_the_relay_to_others() {
+    // B (registered at R) tries to reach C through R; C never chose R
+    let mut sim = relay_net(|_, _| {});
+    let c = make_node(
+        &sim.cas,
+        spec("fd00::3", "10.0.0.3:4242", "fd00::5", "10.0.0.5:4242"),
+        sim.start,
+    );
+    sim.nodes.push(c);
+    sim.send(3, 0, b"C has a tunnel to R");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.tunnels(3, 0), 1);
+    sim.handshake_via(2, 3, 0);
+    sim.advance(Duration::from_secs(2));
+    assert_eq!(sim.tunnels(2, 3), 0);
+    assert_eq!(sim.tunnels(3, 2), 0);
+    assert!(sim.nodes[0].rx.relay_dropped > 0);
+    assert_eq!(sim.nodes[0].rx.relayed, 0);
 }

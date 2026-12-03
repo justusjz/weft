@@ -8,7 +8,7 @@
 //! a reorder ring, plus the sink its drainer writes to. Results from the
 //! UDP input go to TUN and vice versa.
 
-use crate::dataplane::endpoint::Endpoint;
+use crate::dataplane::endpoint::{Endpoint, UdpEndpoint};
 use std::{
     net::Ipv6Addr,
     sync::Arc,
@@ -34,7 +34,7 @@ pub enum MessageMeta {
     /// A UDP message. If the kernel coalesced several datagrams (GRO), they
     /// are all `segment_size` long, except possibly the last one. Otherwise,
     /// `segment_size` is the length of the single datagram.
-    Udp { src: Endpoint, segment_size: u16 },
+    Udp { src: UdpEndpoint, segment_size: u16 },
     /// A TUN read, starting with a virtio-net header.
     Tun,
 }
@@ -213,26 +213,74 @@ pub trait Sink: Send + Sync {
     fn write(&self, outputs: &mut dyn Iterator<Item = Output>);
 }
 
+/// What a work item produced: output for the pipeline's sink, and (on
+/// relays) forwarded datagrams for its forward sink. Both leave through the
+/// same ring slot, so each stream stays in order.
+pub struct Completed {
+    main: Option<Output>,
+    forward: Option<Output>,
+}
+
+/// The producer side of a pipeline, held by its input's I/O thread.
+pub type PipelineProducer = Producer<Completed>;
+
 pub struct Pipeline {
-    pub ring: Arc<ReorderRing<Output>>,
+    pub ring: Arc<ReorderRing<Completed>>,
     pub sink: Box<dyn Sink>,
+    /// Where forwarded datagrams go (UDP inputs only).
+    pub forward: Option<Box<dyn Sink>>,
 }
 
 impl Pipeline {
     /// Create a pipeline for one input queue. Like buffer pools, pipelines
     /// live for the whole process, so work items refer to them by `'static`
     /// reference. Returns the producer for the input queue's I/O thread.
-    pub fn new(capacity: usize, sink: Box<dyn Sink>) -> (&'static Pipeline, Producer<Output>) {
+    pub fn new(capacity: usize, sink: Box<dyn Sink>) -> (&'static Pipeline, PipelineProducer) {
+        Pipeline::with_forward(capacity, sink, None)
+    }
+
+    /// A pipeline that can also forward datagrams (for UDP inputs).
+    pub fn with_forward(
+        capacity: usize,
+        sink: Box<dyn Sink>,
+        forward: Option<Box<dyn Sink>>,
+    ) -> (&'static Pipeline, PipelineProducer) {
         let (ring, producer) = ReorderRing::new(capacity);
-        (Box::leak(Box::new(Pipeline { ring, sink })), producer)
+        (
+            Box::leak(Box::new(Pipeline {
+                ring,
+                sink,
+                forward,
+            })),
+            producer,
+        )
     }
 
     /// Complete a work item: hand its output (or `None` if nothing is left
     /// to write) to the ring, and write whatever became ready to the sink.
     pub fn complete(&self, ticket: Ticket, output: Option<Output>) {
-        let output = output.filter(|o| !o.is_empty());
-        self.ring
-            .complete(ticket, output, |batch| self.sink.write(batch));
+        self.complete_with_forward(ticket, output, None);
+    }
+
+    /// Like `complete`, with datagrams to forward.
+    pub fn complete_with_forward(
+        &self,
+        ticket: Ticket,
+        output: Option<Output>,
+        forward: Option<Output>,
+    ) {
+        let main = output.filter(|o| !o.is_empty());
+        let forward = forward.filter(|o| !o.is_empty());
+        let item = (main.is_some() || forward.is_some()).then_some(Completed { main, forward });
+        self.ring.complete(ticket, item, |batch| {
+            let mut mains = batch.filter_map(|completed| {
+                if let (Some(forward), Some(sink)) = (completed.forward, &self.forward) {
+                    sink.write(&mut std::iter::once(forward));
+                }
+                completed.main
+            });
+            self.sink.write(&mut mains)
+        });
     }
 }
 

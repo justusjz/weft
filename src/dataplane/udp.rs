@@ -33,11 +33,12 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use crate::{
     dataplane::{
         buffer::{Buffer, BufferPool},
-        endpoint::Endpoint,
-        pipeline::{MAX_MESSAGES, Message, MessageMeta, Output, Pipeline, Sink, Work},
+        endpoint::UdpEndpoint,
+        pipeline::{
+            MAX_MESSAGES, Message, MessageMeta, Output, Pipeline, PipelineProducer, Sink, Work,
+        },
         tx::SendGroup,
     },
-    util::reorder::Producer,
 };
 
 /// Messages received per `recvmmsg` call.
@@ -148,7 +149,7 @@ struct RecvBatch {
 /// A received message, before it's grouped into work.
 struct Received {
     buf: Buffer,
-    src: Endpoint,
+    src: UdpEndpoint,
     segment_size: u16,
 }
 
@@ -158,7 +159,7 @@ pub struct UdpInput {
     socket: UdpSocket,
     pool: &'static BufferPool,
     pipeline: &'static Pipeline,
-    producer: Producer<Output>,
+    producer: PipelineProducer,
     work: Sender<Work>,
     batch: RecvBatch,
     /// Messages dropped because they were truncated or malformed.
@@ -170,7 +171,7 @@ impl UdpInput {
         socket: UdpSocket,
         pool: &'static BufferPool,
         pipeline: &'static Pipeline,
-        producer: Producer<Output>,
+        producer: PipelineProducer,
         work: Sender<Work>,
     ) -> UdpInput {
         UdpInput {
@@ -282,7 +283,7 @@ impl UdpInput {
             }
             received.push(Received {
                 buf,
-                src: Endpoint::new(from_socket(src), local),
+                src: UdpEndpoint::new(from_socket(src), local),
                 segment_size: segment_size as u16,
             });
         }
@@ -389,7 +390,7 @@ pub struct UdpSink {
 /// One message for `sendmmsg`: a run of datagrams to one destination, with
 /// a segment size if it contains more than one.
 struct Outgoing<'a> {
-    dst: Endpoint,
+    dst: UdpEndpoint,
     data: &'a [u8],
     segment_size: Option<u16>,
 }
@@ -404,7 +405,7 @@ impl UdpSink {
     }
 
     /// Send a single datagram.
-    pub fn send_datagram(&self, data: &[u8], dst: Endpoint) {
+    pub fn send_datagram(&self, data: &[u8], dst: UdpEndpoint) {
         let mut batch = ArrayVec::<Outgoing, SEND_BATCH>::new();
         batch.push(Outgoing {
             dst,
@@ -424,7 +425,7 @@ impl UdpSink {
         for record in output.records() {
             let group = SendGroup::parse(record);
             let size = group.segment_size as usize;
-            if self.gso.load(Ordering::Relaxed) || group.datagrams.len() <= size {
+            if (group.gso && self.gso.load(Ordering::Relaxed)) || group.datagrams.len() <= size {
                 if batch.is_full() {
                     self.send_batch(&mut batch);
                 }
@@ -660,7 +661,7 @@ mod tests {
 
     /// Build an output with one send group of `datagrams`, which must all
     /// have the same length except possibly the last.
-    fn output(pool: &'static BufferPool, dst: Endpoint, datagrams: &[Vec<u8>]) -> Output {
+    fn output(pool: &'static BufferPool, dst: UdpEndpoint, datagrams: &[Vec<u8>]) -> Output {
         let mut out = Output::new(pool).unwrap();
         let total: usize = datagrams.iter().map(Vec::len).sum();
         let record = out.push(SEND_HEADER_LEN + total).unwrap();
@@ -674,7 +675,7 @@ mod tests {
     }
 
     /// Receive until `expected` datagrams arrived, splitting GRO messages.
-    fn receive_datagrams(lb: &mut Loopback, expected: usize) -> Vec<(Endpoint, Vec<u8>)> {
+    fn receive_datagrams(lb: &mut Loopback, expected: usize) -> Vec<(UdpEndpoint, Vec<u8>)> {
         let mut got = Vec::new();
         while got.len() < expected {
             assert!(lb.input.run_once().unwrap());
@@ -716,7 +717,7 @@ mod tests {
             lb.sink.disable_gso();
         }
         let sent = datagrams(20, 1200, 300);
-        let out = output(lb.output_pool, Endpoint::new(lb.dst, local), &sent);
+        let out = output(lb.output_pool, UdpEndpoint::new(lb.dst, local), &sent);
         lb.sink.write(&mut std::iter::once(out));
         let got = receive_datagrams(&mut lb, sent.len());
         let sender = lb.sink.socket.local_addr().unwrap().port();

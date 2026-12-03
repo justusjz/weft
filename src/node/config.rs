@@ -33,6 +33,13 @@ pub struct Config {
     pub lighthouses: Vec<Ipv6Addr>,
     #[serde(default)]
     pub am_lighthouse: bool,
+    /// Overlay addresses of our relays: nodes that can't be reached
+    /// directly (e.g. mobile devices) choose relays to be reached through.
+    #[serde(default)]
+    pub relays: Vec<Ipv6Addr>,
+    /// Whether we relay for nodes that chose us.
+    #[serde(default)]
+    pub am_relay: bool,
     /// Underlay addresses to report to the lighthouses, in addition to the
     /// one they see (e.g. port forwardings).
     #[serde(default)]
@@ -124,6 +131,13 @@ impl Config {
         if self.advertise.len() > MAX_ADDRS {
             return Err(format!("at most {MAX_ADDRS} addresses can be advertised"));
         }
+        if self.lighthouses.is_empty()
+            && let Some(relay) = self.relays.iter().find(|r| !self.hosts.contains_key(r))
+        {
+            return Err(format!(
+                "relay {relay} needs an entry in [hosts], or lighthouses to find it"
+            ));
+        }
         if !self.am_lighthouse {
             for lighthouse in &self.lighthouses {
                 if !self.hosts.contains_key(lighthouse) {
@@ -195,6 +209,7 @@ mtu = 1420
 lighthouses = ["fd00::1"]
 am_lighthouse = false
 advertise = ["203.0.113.5:4242"]
+relays = ["fd00::1"]
 threads = 4
 udp_sockets = 1
 tun_queues = 1

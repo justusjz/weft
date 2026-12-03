@@ -22,7 +22,7 @@ use signal_hook::{
 use crate::{
     controlplane::{
         cert::TrustAnchors,
-        control::{Control, Lighthouses, NetIo, Reload, Settings, Timers},
+        control::{Control, Lighthouses, NetIo, Relays, Reload, Settings, Timers},
         handshake::Identity,
         kem::Suite,
     },
@@ -108,13 +108,23 @@ pub fn run(config_path: &Path) -> io::Result<()> {
     // every I/O thread holds up to 32 receive buffers, plus work in flight
     let recv_pool = BufferPool::new(512 + 64 * inputs, RECV_BUF_SIZE);
     // enough for every ring slot plus one per worker and the control thread,
-    // so outputs never run out
-    let output_pool = BufferPool::new(inputs * RING_CAPACITY + config.threads + 1, OUTPUT_BUF_SIZE);
+    // so outputs never run out; a relay's UDP inputs may need a second one
+    // per slot for forwarded datagrams
+    let forward_outputs = if config.am_relay {
+        config.udp_sockets * RING_CAPACITY
+    } else {
+        0
+    };
+    let output_pool = BufferPool::new(
+        inputs * RING_CAPACITY + forward_outputs + config.threads + 1,
+        OUTPUT_BUF_SIZE,
+    );
     let (work_tx, work_rx) = bounded(inputs * RING_CAPACITY);
     let (control_tx, control_rx) = bounded(1024);
 
     let shared: &'static Shared = Box::leak(Box::new(Shared {
         table: TunnelTable::new(),
+        relay: Default::default(),
         conntrack: Conntrack::new(CONNTRACK_MAX),
         pending: PendingTable::new(
             BufferPool::new(PENDING_BUFFERS, RECV_BUF_SIZE),
@@ -130,7 +140,10 @@ pub fn run(config_path: &Path) -> io::Result<()> {
     // TUN queue j sends through socket j % udp_sockets
     for (i, socket) in sockets.iter().enumerate() {
         let sink = TunSink::new(devices[i % devices.len()].clone());
-        let (pipeline, producer) = Pipeline::new(RING_CAPACITY, Box::new(sink));
+        // forwarded datagrams leave through the socket they arrived on
+        let forward = UdpSink::new(socket.try_clone()?);
+        let (pipeline, producer) =
+            Pipeline::with_forward(RING_CAPACITY, Box::new(sink), Some(Box::new(forward)));
         let input = UdpInput::new(
             socket.try_clone()?,
             recv_pool,
@@ -204,6 +217,10 @@ fn settings(config: &Config) -> Settings {
             lighthouses: config.lighthouses.clone(),
             am_lighthouse: config.am_lighthouse,
             advertise: config.advertise.clone(),
+        },
+        relay: Relays {
+            relays: config.relays.clone(),
+            am_relay: config.am_relay,
         },
         rules: config.rules(),
         timers: Timers::with_lifetime(Duration::from_secs(config.tunnel_lifetime)),

@@ -15,8 +15,9 @@
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 use crate::dataplane::{
-    endpoint::Endpoint,
+    endpoint::UdpEndpoint,
     firewall::{Conntrack, Flow},
+    relay::{FORWARD, Hop, seal_for_relay, with_hop},
 };
 
 use arrayvec::ArrayVec;
@@ -47,14 +48,15 @@ const IPV6_HEADER_LEN: usize = 40;
 /// | 3      | 16   | destination address (IPv4 in the first four)  |
 /// | 19     | 2    | segment size (LE)                             |
 /// | 21     | 1    | local address family: 0 (none), 4 or 6        |
-/// | 22     | 2    | zero                                          |
+/// | 22     | 1    | flags: 1 = no GSO (send datagrams one by one) |
+/// | 23     | 1    | zero                                          |
 /// | 24     | 16   | local address (IPv4 in the first four)        |
 pub const SEND_HEADER_LEN: usize = 40;
 /// The kernel's limit on segments per UDP GSO send.
 const MAX_GSO_SEGMENTS: usize = 64;
 /// The largest UDP payload of a single GSO send (IPv4: 65535 minus IP
 /// and UDP headers; IPv6 allows slightly more, we use the smaller limit).
-const MAX_GSO_BYTES: usize = 65_507;
+pub(crate) const MAX_GSO_BYTES: usize = 65_507;
 /// Upper bound on segments per superpacket. A 64 KiB superpacket only
 /// exceeds this with absurdly small segment sizes; those are dropped.
 const MAX_SEGMENTS: usize = 1024;
@@ -64,11 +66,14 @@ const MAX_GROUPS: usize = 32;
 /// A send group, as parsed by the UDP sink from an output record.
 #[derive(Debug, PartialEq, Eq)]
 pub struct SendGroup<'a> {
-    pub dst: Endpoint,
+    pub dst: UdpEndpoint,
     /// The size of every datagram except possibly the last.
     pub segment_size: u16,
     /// The datagrams, back to back.
     pub datagrams: &'a [u8],
+    /// Whether they may be sent with GSO. Relayed datagrams may exceed the
+    /// path MTU, which the kernel rejects for GSO (but fragments otherwise).
+    pub gso: bool,
 }
 
 impl<'a> SendGroup<'a> {
@@ -85,14 +90,22 @@ impl<'a> SendGroup<'a> {
         };
         let remote = SocketAddr::new(ip(header[0], &header[3..19]).unwrap(), port);
         SendGroup {
-            dst: Endpoint::new(remote, ip(header[21], &header[24..40])),
+            dst: UdpEndpoint::new(remote, ip(header[21], &header[24..40])),
+            gso: header[22] & SEND_FLAG_NO_GSO == 0,
             segment_size: u16::from_le_bytes([header[19], header[20]]),
             datagrams,
         }
     }
 }
 
-pub(crate) fn write_send_header(header: &mut [u8], dst: Endpoint, segment_size: usize) {
+const SEND_FLAG_NO_GSO: u8 = 1;
+
+/// Mark a send group as not to be sent with GSO.
+pub(crate) fn disable_gso(header: &mut [u8]) {
+    header[22] |= SEND_FLAG_NO_GSO;
+}
+
+pub(crate) fn write_send_header(header: &mut [u8], dst: UdpEndpoint, segment_size: usize) {
     fn write_ip(family: &mut u8, addr: &mut [u8], ip: IpAddr) {
         match ip {
             IpAddr::V4(ip) => {
@@ -138,6 +151,8 @@ pub struct TxStats {
     pub control_dropped: u64,
     /// Dropped by the outbound firewall.
     pub firewall: u64,
+    /// Relayed tunnel, but no tunnel to its relay.
+    pub no_relay: u64,
 }
 
 pub struct TxContext<'a> {
@@ -210,9 +225,20 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
             stats.firewall += 1;
             return;
         }
-        if let Some(segments) = send_via(tunnel, &hdr, packet, output, stats) {
-            stats.sent += segments as u64;
-            tunnel.touch_tx(tick, true);
+        let sent = with_hop(table, tunnel.endpoint(), |hop| {
+            let segments = send_via(tunnel, &hop, &hdr, packet, output, stats)?;
+            if let Hop::Relay { relay, .. } = hop {
+                relay.touch_tx(tick, true);
+            }
+            Some(segments)
+        });
+        match sent {
+            Some(Some(segments)) => {
+                stats.sent += segments as u64;
+                tunnel.touch_tx(tick, true);
+            }
+            Some(None) => {}
+            None => stats.no_relay += 1,
         }
     });
     if routed.is_none() {
@@ -240,13 +266,20 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
 /// datagrams produced, or `None` if the packet was dropped (and counted).
 fn send_via(
     tunnel: &DataTunnel,
+    hop: &Hop,
     hdr: &VirtioNetHdr,
     packet: &mut [u8],
     output: &mut Output,
     stats: &mut TxStats,
 ) -> Option<usize> {
     let gso_type = hdr.gso_type & !VIRTIO_NET_HDR_GSO_ECN;
-    let dst = tunnel.endpoint();
+    let dst = hop.dst();
+    // relayed: each datagram sits at `prefix` inside a larger one
+    let (prefix, extra) = (hop.prefix(), hop.overhead());
+    let relay = match *hop {
+        Hop::Direct(_) => None,
+        Hop::Relay { relay, peer, .. } => Some((relay, peer)),
+    };
 
     if gso_type == VIRTIO_NET_HDR_GSO_NONE {
         if hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0
@@ -255,7 +288,8 @@ fn send_via(
             stats.malformed += 1;
             return None;
         }
-        let datagram_len = OVERHEAD + packet.len();
+        let inner_len = OVERHEAD + packet.len();
+        let datagram_len = inner_len + extra;
         if datagram_len > MAX_GSO_BYTES {
             stats.malformed += 1;
             return None;
@@ -264,14 +298,29 @@ fn send_via(
             stats.closed += 1;
             return None;
         };
+        let relay_counter = match relay {
+            Some((r, _)) => match r.reserve_counters(1) {
+                Some(c) => Some(c),
+                None => {
+                    stats.closed += 1;
+                    return None;
+                }
+            },
+            None => None,
+        };
         let Some(record) = output.push(SEND_HEADER_LEN + datagram_len) else {
             stats.no_space += 1;
             return None;
         };
         let (header, datagram) = record.split_at_mut(SEND_HEADER_LEN);
         write_send_header(header, dst, datagram_len);
-        datagram[HEADER_LEN..HEADER_LEN + packet.len()].copy_from_slice(packet);
-        tunnel.seal(counter, datagram);
+        let inner = &mut datagram[prefix..prefix + inner_len];
+        inner[HEADER_LEN..HEADER_LEN + packet.len()].copy_from_slice(packet);
+        tunnel.seal(counter, inner);
+        if let (Some((r, peer)), Some(rc)) = (relay, relay_counter) {
+            disable_gso(header);
+            seal_for_relay(r, FORWARD, peer, datagram, inner_len, rc);
+        }
         return Some(1);
     }
 
@@ -287,7 +336,8 @@ fn send_via(
     let segments = payload_len.div_ceil(gso_size);
     let full_datagram = OVERHEAD + hdr_len + gso_size;
     let last_datagram = OVERHEAD + hdr_len + (payload_len - (segments - 1) * gso_size);
-    let per_group = MAX_GSO_SEGMENTS.min(MAX_GSO_BYTES / full_datagram);
+    let full_slot = full_datagram + extra;
+    let per_group = MAX_GSO_SEGMENTS.min(MAX_GSO_BYTES / full_slot);
     if segments > MAX_SEGMENTS || per_group == 0 || segments.div_ceil(per_group) > MAX_GROUPS {
         stats.malformed += 1;
         return None;
@@ -298,12 +348,22 @@ fn send_via(
     let mut remaining = segments;
     while remaining > 0 {
         let count = remaining.min(per_group);
-        lens.push(SEND_HEADER_LEN + count * full_datagram);
+        lens.push(SEND_HEADER_LEN + count * full_slot);
         remaining -= count;
     }
     let Some(counter) = tunnel.reserve_counters(segments as u64) else {
         stats.closed += 1;
         return None;
+    };
+    let relay_counter = match relay {
+        Some((r, _)) => match r.reserve_counters(segments as u64) {
+            Some(c) => Some(c),
+            None => {
+                stats.closed += 1;
+                return None;
+            }
+        },
+        None => None,
     };
     let mark = output.mark();
     let Some(mut records) = output.push_many::<MAX_GROUPS>(&lens) else {
@@ -313,8 +373,11 @@ fn send_via(
     let mut slots = ArrayVec::<&mut [u8], MAX_SEGMENTS>::new();
     for record in records.iter_mut() {
         let (header, datagrams) = record.split_at_mut(SEND_HEADER_LEN);
-        write_send_header(header, dst, full_datagram);
-        slots.extend(datagrams.chunks_mut(full_datagram));
+        write_send_header(header, dst, full_slot);
+        if relay.is_some() {
+            disable_gso(header);
+        }
+        slots.extend(datagrams.chunks_mut(full_slot));
     }
     let mut sizes = [0usize; MAX_SEGMENTS];
     let split = gso_split(
@@ -322,7 +385,7 @@ fn send_via(
         *hdr,
         &mut slots[..],
         &mut sizes[..],
-        HEADER_LEN,
+        prefix + HEADER_LEN,
         true,
     );
     let valid = match split {
@@ -348,7 +411,10 @@ fn send_via(
     }
     for (i, slot) in slots.iter_mut().enumerate() {
         let len = OVERHEAD + sizes[i];
-        tunnel.seal(counter + i as u64, &mut slot[..len]);
+        tunnel.seal(counter + i as u64, &mut slot[prefix..prefix + len]);
+        if let (Some((r, peer)), Some(rc)) = (relay, relay_counter) {
+            seal_for_relay(r, FORWARD, peer, slot, len, rc + i as u64);
+        }
     }
     drop(slots);
     drop(records);
@@ -358,25 +424,49 @@ fn send_via(
 
 /// Encrypt a single payload for `tunnel` into a send group in `output`:
 /// a keepalive if `payload` is empty, otherwise e.g. a control message. Used
-/// by the control thread. Returns `false` if the tunnel can't send anymore or
-/// the output is full.
-pub fn seal_payload(tunnel: &DataTunnel, payload: &[u8], output: &mut Output, tick: u64) -> bool {
-    let datagram_len = OVERHEAD + payload.len();
-    if datagram_len > MAX_GSO_BYTES {
-        return false;
-    }
-    let Some(counter) = tunnel.reserve_counters(1) else {
-        return false;
-    };
-    let Some(record) = output.push(SEND_HEADER_LEN + datagram_len) else {
-        return false;
-    };
-    let (header, datagram) = record.split_at_mut(SEND_HEADER_LEN);
-    write_send_header(header, tunnel.endpoint(), datagram_len);
-    datagram[HEADER_LEN..HEADER_LEN + payload.len()].copy_from_slice(payload);
-    tunnel.seal(counter, datagram);
-    tunnel.touch_tx(tick, !payload.is_empty());
-    true
+/// by the control thread. Returns `false` if the tunnel (or its relay) can't
+/// send anymore or the output is full.
+pub fn seal_payload(
+    table: &TunnelTable,
+    tunnel: &DataTunnel,
+    payload: &[u8],
+    output: &mut Output,
+    tick: u64,
+) -> bool {
+    with_hop(table, tunnel.endpoint(), |hop| {
+        let inner_len = OVERHEAD + payload.len();
+        let datagram_len = inner_len + hop.overhead();
+        if datagram_len > MAX_GSO_BYTES {
+            return false;
+        }
+        let Some(counter) = tunnel.reserve_counters(1) else {
+            return false;
+        };
+        let relay_counter = match hop {
+            Hop::Relay { relay, .. } => match relay.reserve_counters(1) {
+                Some(c) => Some(c),
+                None => return false,
+            },
+            Hop::Direct(_) => None,
+        };
+        let Some(record) = output.push(SEND_HEADER_LEN + datagram_len) else {
+            return false;
+        };
+        let (header, datagram) = record.split_at_mut(SEND_HEADER_LEN);
+        write_send_header(header, hop.dst(), datagram_len);
+        let prefix = hop.prefix();
+        let inner = &mut datagram[prefix..prefix + inner_len];
+        inner[HEADER_LEN..HEADER_LEN + payload.len()].copy_from_slice(payload);
+        tunnel.seal(counter, inner);
+        if let (Hop::Relay { relay, peer, .. }, Some(rc)) = (&hop, relay_counter) {
+            disable_gso(header);
+            seal_for_relay(relay, FORWARD, *peer, datagram, inner_len, rc);
+            relay.touch_tx(tick, true);
+        }
+        tunnel.touch_tx(tick, !payload.is_empty());
+        true
+    })
+    .unwrap_or(false)
 }
 
 /// Compute a checksum the kernel left to us (`VIRTIO_NET_HDR_F_NEEDS_CSUM`):
@@ -417,10 +507,9 @@ mod tests {
         dataplane::{
             aead::{AeadAlgorithm, KEY_LEN},
             buffer::{OUTPUT_BUF_SIZE, RECV_BUF_SIZE},
-            pipeline::{MAX_MESSAGES, Message, Pipeline, Sink},
+            pipeline::{MAX_MESSAGES, Message, Pipeline, PipelineProducer, Sink},
             tunnel::{DataTunnelParams, TunnelId, decode_header},
         },
-        util::reorder::Producer,
     };
     use crossbeam_channel::{Receiver, bounded};
     use std::sync::{Arc, Mutex};
@@ -451,18 +540,22 @@ mod tests {
         recv_pool: &'static BufferPool,
         output_pool: &'static BufferPool,
         pipeline: &'static Pipeline,
-        producer: Producer<Output>,
+        producer: PipelineProducer,
         captured: CaptureSink,
         control_tx: Sender<ControlEvent>,
         control_rx: Receiver<ControlEvent>,
         stats: TxStats,
     }
 
-    fn endpoint() -> Endpoint {
-        Endpoint::new(
+    fn udp_endpoint() -> UdpEndpoint {
+        UdpEndpoint::new(
             "[2001:db8::2]:4242".parse().unwrap(),
             Some("2001:db8::1".parse().unwrap()),
         )
+    }
+
+    fn endpoint() -> crate::dataplane::endpoint::Endpoint {
+        udp_endpoint().into()
     }
 
     fn tunnel_params(
@@ -651,7 +744,7 @@ mod tests {
         let mut out = Vec::new();
         for record in s.captured.0.lock().unwrap().iter() {
             let group = SendGroup::parse(record);
-            assert_eq!(group.dst, endpoint());
+            assert_eq!(group.dst, udp_endpoint());
             let size = group.segment_size as usize;
             let chunks: Vec<&[u8]> = group.datagrams.chunks(size).collect();
             assert!(chunks.len() <= MAX_GSO_SEGMENTS);
@@ -743,6 +836,50 @@ mod tests {
     }
 
     #[test]
+    fn relayed_superpacket() {
+        let mut s = setup();
+        // our tunnel to the relay R, and R's end of it
+        const RELAY: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 5);
+        let (to_relay, from_us) = (TunnelId::from_raw(11), TunnelId::from_raw(13));
+        let relay_dst = UdpEndpoint::from("[2001:db8::5]:4242".parse::<std::net::SocketAddr>().unwrap());
+        let mut params = tunnel_params(to_relay, from_us, RELAY, 3, 4);
+        params.endpoint = relay_dst.into();
+        let relay = Arc::new(DataTunnel::new(params));
+        s.table.insert(relay.clone());
+        s.table.route(relay);
+        let relay_end = DataTunnel::new(tunnel_params(from_us, to_relay, US, 4, 3));
+        // the peer is reached through R
+        s.table.with_overlay(&PEER, |t| {
+            t.set_endpoint(crate::dataplane::endpoint::Endpoint::Relay { relay: RELAY, peer: PEER })
+        });
+
+        let payload = vec![0x5au8; 20_000];
+        let (hdr, packet) = tcp_superpacket(&payload, 1360);
+        run(&mut s, &[(hdr, packet)]);
+        let mut segments = Vec::new();
+        for record in s.captured.0.lock().unwrap().iter() {
+            let group = SendGroup::parse(record);
+            // to R, and never with GSO
+            assert_eq!(group.dst, relay_dst);
+            assert!(!group.gso);
+            for chunk in group.datagrams.chunks(group.segment_size as usize) {
+                let mut outer = chunk.to_vec();
+                let payload = relay_end.open(&mut outer).expect("R can decrypt");
+                assert_eq!(payload[0], crate::dataplane::relay::FORWARD);
+                assert_eq!(&payload[1..17], &PEER.octets());
+                let mut inner = payload[17..].to_vec();
+                let (_, counter) = decode_header(&inner).unwrap();
+                let segment = s.peer.open(&mut inner).expect("the peer can decrypt");
+                segments.push((counter, segment.to_vec()));
+            }
+        }
+        assert_eq!(segments.len(), 20_000usize.div_ceil(1360));
+        let counters: Vec<u64> = segments.iter().map(|(c, _)| *c).collect();
+        assert_eq!(counters, (0..segments.len() as u64).collect::<Vec<_>>());
+        assert!(segments.iter().all(|(_, seg)| transport_checksum_valid(seg)));
+    }
+
+    #[test]
     fn several_messages_in_one_work_item() {
         let mut s = setup();
         let a = ipv6(US, PEER, 59, b"a");
@@ -820,9 +957,9 @@ mod tests {
         let s = setup();
         let mut out = Output::new(s.output_pool).unwrap();
         s.table.with_overlay(&PEER, |t| {
-            assert!(seal_payload(t, &[0x10, 0xa0], &mut out, 4));
+            assert!(seal_payload(&s.table, t, &[0x10, 0xa0], &mut out, 4));
             assert_eq!((t.last_tx(), t.last_tx_data()), (4, 4));
-            assert!(seal_payload(t, &[], &mut out, 5));
+            assert!(seal_payload(&s.table, t, &[], &mut out, 5));
             // a keepalive is activity, but not data
             assert_eq!((t.last_tx(), t.last_tx_data()), (5, 4));
         });
@@ -830,7 +967,7 @@ mod tests {
             .records()
             .map(|r| {
                 let group = SendGroup::parse(r);
-                assert_eq!(group.dst, endpoint());
+                assert_eq!(group.dst, udp_endpoint());
                 let mut d = group.datagrams.to_vec();
                 s.peer.open(&mut d).unwrap().to_vec()
             })
