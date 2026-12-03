@@ -17,7 +17,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use crate::dataplane::{
     endpoint::UdpEndpoint,
     firewall::{Conntrack, Flow},
-    relay::{FORWARD, Hop, seal_for_relay, with_hop},
+    relay::{FORWARD, Hop, OVERHEAD as RELAY_OVERHEAD, seal_for_relay, with_hop},
 };
 
 use arrayvec::ArrayVec;
@@ -153,6 +153,8 @@ pub struct TxStats {
     pub firewall: u64,
     /// Relayed tunnel, but no tunnel to its relay.
     pub no_relay: u64,
+    /// Too large for a relayed tunnel, answered with Packet Too Big.
+    pub too_big: u64,
 }
 
 pub struct TxContext<'a> {
@@ -162,6 +164,11 @@ pub struct TxContext<'a> {
     pub output_pool: &'static BufferPool,
     pub control: &'a Sender<ControlEvent>,
     pub our_overlay: Ipv6Addr,
+    /// The TUN device's MTU.
+    pub mtu: usize,
+    /// Packets back to TUN (Packet Too Big), taken from the pool when the
+    /// first one comes up.
+    pub side: Option<Output>,
     pub tick: u64,
     pub stats: &'a mut TxStats,
 }
@@ -184,7 +191,7 @@ pub fn handle_tun_work(work: Work, ctx: &mut TxContext) {
         process_tun_message(&mut message.buf, &mut output, ctx);
     }
     drop(messages);
-    pipeline.complete(ticket, Some(output));
+    pipeline.complete_with_side(ticket, Some(output), ctx.side.take());
 }
 
 /// Encrypt one TUN read (virtio-net header plus packet) into send groups
@@ -211,6 +218,8 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
         return;
     }
     let (table, conntrack, tick) = (ctx.table, ctx.conntrack, ctx.tick);
+    let (mtu, pool) = (ctx.mtu, ctx.output_pool);
+    let side = &mut ctx.side;
     let stats = &mut *ctx.stats;
     let packet = &mut message[VIRTIO_NET_HDR_LEN..];
     let routed = table.with_overlay(&dst, |tunnel| {
@@ -226,6 +235,20 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
             return;
         }
         let sent = with_hop(table, tunnel.endpoint(), |hop| {
+            if let Some(limit) = relayed_mtu(&hop, mtu)
+                && largest_packet(&hdr, packet) > limit
+            {
+                // tell the kernel the smaller MTU towards this peer, which
+                // makes TCP send smaller segments
+                stats.too_big += 1;
+                if side.is_none() {
+                    *side = Output::new(pool);
+                }
+                if let Some(side) = side.as_mut() {
+                    push_packet_too_big(side, packet, limit as u32);
+                }
+                return None;
+            }
             let segments = send_via(tunnel, &hop, &hdr, packet, output, stats)?;
             if let Hop::Relay { relay, .. } = hop {
                 relay.touch_tx(tick, true);
@@ -318,7 +341,6 @@ fn send_via(
         inner[HEADER_LEN..HEADER_LEN + packet.len()].copy_from_slice(packet);
         tunnel.seal(counter, inner);
         if let (Some((r, peer)), Some(rc)) = (relay, relay_counter) {
-            disable_gso(header);
             seal_for_relay(r, FORWARD, peer, datagram, inner_len, rc);
         }
         return Some(1);
@@ -374,9 +396,6 @@ fn send_via(
     for record in records.iter_mut() {
         let (header, datagrams) = record.split_at_mut(SEND_HEADER_LEN);
         write_send_header(header, dst, full_slot);
-        if relay.is_some() {
-            disable_gso(header);
-        }
         slots.extend(datagrams.chunks_mut(full_slot));
     }
     let mut sizes = [0usize; MAX_SEGMENTS];
@@ -469,6 +488,74 @@ pub fn seal_payload(
     .unwrap_or(false)
 }
 
+/// IPv6's minimum MTU: no link may be smaller, so no Packet Too Big may ask
+/// for less.
+const IPV6_MIN_MTU: usize = 1280;
+
+/// The largest IP packet a relayed tunnel can carry, if `hop` is a relay:
+/// relayed datagrams are larger, and would exceed the path MTU otherwise.
+/// `None` if that's below IPv6's minimum MTU (then the kernel fragments
+/// the relayed datagrams instead).
+fn relayed_mtu(hop: &Hop, mtu: usize) -> Option<usize> {
+    match hop {
+        Hop::Direct(_) => None,
+        Hop::Relay { .. } => Some(mtu.saturating_sub(RELAY_OVERHEAD)).filter(|&m| m >= IPV6_MIN_MTU),
+    }
+}
+
+/// The largest IP packet that leaves for a TUN read: the packet itself, or
+/// one segment of a superpacket.
+fn largest_packet(hdr: &VirtioNetHdr, packet: &[u8]) -> usize {
+    if hdr.gso_type & !VIRTIO_NET_HDR_GSO_ECN == VIRTIO_NET_HDR_GSO_NONE {
+        packet.len()
+    } else {
+        usize::from(hdr.hdr_len) + usize::from(hdr.gso_size)
+    }
+}
+
+/// Answer `original` (an IPv6 packet we couldn't send) with an ICMPv6
+/// Packet Too Big for `mtu`, as a TUN record, so that the kernel lowers its
+/// path MTU towards the destination. It appears to come from the
+/// destination, and quotes as much of the original as fits into IPv6's
+/// minimum MTU.
+fn push_packet_too_big(output: &mut Output, original: &[u8], mtu: u32) -> bool {
+    const ICMP_HEADER_LEN: usize = 8;
+    const ICMPV6: u8 = 58;
+    const PACKET_TOO_BIG: u8 = 2;
+    let quoted = original.len().min(IPV6_MIN_MTU - IPV6_HEADER_LEN - ICMP_HEADER_LEN);
+    let icmp_len = ICMP_HEADER_LEN + quoted;
+    let Some(record) = output.push(VIRTIO_NET_HDR_LEN + IPV6_HEADER_LEN + icmp_len) else {
+        return false;
+    };
+    record[..VIRTIO_NET_HDR_LEN].fill(0);
+    let packet = &mut record[VIRTIO_NET_HDR_LEN..];
+    packet[..IPV6_HEADER_LEN].fill(0);
+    packet[0] = 0x60;
+    packet[4..6].copy_from_slice(&(icmp_len as u16).to_be_bytes());
+    packet[6] = ICMPV6;
+    packet[7] = 64;
+    packet[8..24].copy_from_slice(&original[24..40]);
+    packet[24..40].copy_from_slice(&original[8..24]);
+    let icmp = &mut packet[IPV6_HEADER_LEN..];
+    icmp[0] = PACKET_TOO_BIG;
+    icmp[1] = 0;
+    icmp[4..8].copy_from_slice(&mtu.to_be_bytes());
+    icmp[ICMP_HEADER_LEN..].copy_from_slice(&original[..quoted]);
+    // the pseudo-header sum goes into the checksum field, then the
+    // checksum is finished over the ICMP message, like for the kernel's
+    // partial checksums
+    let mut sum: u64 = packet[8..40]
+        .chunks_exact(2)
+        .map(|w| u64::from(u16::from_be_bytes([w[0], w[1]])))
+        .sum();
+    sum += icmp_len as u64 + u64::from(ICMPV6);
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    packet[IPV6_HEADER_LEN + 2..IPV6_HEADER_LEN + 4].copy_from_slice(&(sum as u16).to_be_bytes());
+    finish_checksum(packet, IPV6_HEADER_LEN, 2)
+}
+
 /// Compute a checksum the kernel left to us (`VIRTIO_NET_HDR_F_NEEDS_CSUM`):
 /// the field at `start + offset` holds the pseudo-header sum, and the
 /// checksum covers everything from `start` to the end of the packet.
@@ -542,6 +629,8 @@ mod tests {
         pipeline: &'static Pipeline,
         producer: PipelineProducer,
         captured: CaptureSink,
+        /// Packets written back to TUN (Packet Too Big).
+        back: CaptureSink,
         control_tx: Sender<ControlEvent>,
         control_rx: Receiver<ControlEvent>,
         stats: TxStats,
@@ -584,7 +673,12 @@ mod tests {
         table.insert(ours.clone());
         table.route(ours);
         let captured = CaptureSink::default();
-        let (pipeline, producer) = Pipeline::new(16, Box::new(captured.clone()));
+        let back = CaptureSink::default();
+        let (pipeline, producer) = Pipeline::with_side(
+            16,
+            Box::new(captured.clone()),
+            Some(Box::new(back.clone())),
+        );
         let (control_tx, control_rx) = bounded(16);
         Setup {
             table,
@@ -595,6 +689,7 @@ mod tests {
             pipeline,
             producer,
             captured,
+            back,
             control_tx,
             control_rx,
             stats: TxStats::default(),
@@ -732,6 +827,8 @@ mod tests {
             output_pool: s.output_pool,
             control: &s.control_tx,
             our_overlay: US,
+            mtu: 1420,
+            side: None,
             tick: 3,
             stats: &mut s.stats,
         };
@@ -835,13 +932,17 @@ mod tests {
         assert!(got.iter().all(|(_, seg)| transport_checksum_valid(seg)));
     }
 
-    #[test]
-    fn relayed_superpacket() {
-        let mut s = setup();
+    const RELAY: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 5);
+
+    /// Make the peer reachable only through a relay R. Returns R's end of
+    /// our tunnel to it, and its UDP endpoint.
+    fn relay_peer(s: &Setup) -> (DataTunnel, UdpEndpoint) {
         // our tunnel to the relay R, and R's end of it
-        const RELAY: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 5);
         let (to_relay, from_us) = (TunnelId::from_raw(11), TunnelId::from_raw(13));
-        let relay_dst = UdpEndpoint::from("[2001:db8::5]:4242".parse::<std::net::SocketAddr>().unwrap());
+        let relay_dst: UdpEndpoint = "[2001:db8::5]:4242"
+            .parse::<std::net::SocketAddr>()
+            .unwrap()
+            .into();
         let mut params = tunnel_params(to_relay, from_us, RELAY, 3, 4);
         params.endpoint = relay_dst.into();
         let relay = Arc::new(DataTunnel::new(params));
@@ -852,16 +953,23 @@ mod tests {
         s.table.with_overlay(&PEER, |t| {
             t.set_endpoint(crate::dataplane::endpoint::Endpoint::Relay { relay: RELAY, peer: PEER })
         });
+        (relay_end, relay_dst)
+    }
 
+    #[test]
+    fn relayed_superpacket() {
+        let mut s = setup();
+        let (relay_end, relay_dst) = relay_peer(&s);
+        // segments that fit the relayed MTU (1420 - 49)
         let payload = vec![0x5au8; 20_000];
-        let (hdr, packet) = tcp_superpacket(&payload, 1360);
+        let (hdr, packet) = tcp_superpacket(&payload, 1300);
         run(&mut s, &[(hdr, packet)]);
         let mut segments = Vec::new();
         for record in s.captured.0.lock().unwrap().iter() {
             let group = SendGroup::parse(record);
-            // to R, and never with GSO
+            // to R, with GSO
             assert_eq!(group.dst, relay_dst);
-            assert!(!group.gso);
+            assert!(group.gso);
             for chunk in group.datagrams.chunks(group.segment_size as usize) {
                 let mut outer = chunk.to_vec();
                 let payload = relay_end.open(&mut outer).expect("R can decrypt");
@@ -873,10 +981,48 @@ mod tests {
                 segments.push((counter, segment.to_vec()));
             }
         }
-        assert_eq!(segments.len(), 20_000usize.div_ceil(1360));
+        assert_eq!(segments.len(), 20_000usize.div_ceil(1300));
+        assert!(s.back.0.lock().unwrap().is_empty());
         let counters: Vec<u64> = segments.iter().map(|(c, _)| *c).collect();
         assert_eq!(counters, (0..segments.len() as u64).collect::<Vec<_>>());
         assert!(segments.iter().all(|(_, seg)| transport_checksum_valid(seg)));
+    }
+
+    #[test]
+    fn too_big_for_a_relay() {
+        let mut s = setup();
+        relay_peer(&s);
+        // a single packet and a superpacket, each too big once relayed
+        let big = ipv6(US, PEER, 59, &[1u8; 1400]);
+        let (hdr, superpacket) = tcp_superpacket(&[2u8; 5000], 1360);
+        let small = ipv6(US, PEER, 59, &[3u8; 1300]);
+        run(
+            &mut s,
+            &[
+                (no_offload(), big.clone()),
+                (hdr, superpacket.clone()),
+                (no_offload(), small),
+            ],
+        );
+        assert_eq!(s.stats.too_big, 2);
+        // only the small one was sent
+        assert_eq!(s.captured.0.lock().unwrap().len(), 1);
+        let back = s.back.0.lock().unwrap();
+        assert_eq!(back.len(), 2);
+        for (record, original) in back.iter().zip([&big, &superpacket]) {
+            let ptb = &record[VIRTIO_NET_HDR_LEN..];
+            assert!(ptb.len() <= IPV6_MIN_MTU);
+            // from the peer to us, ICMPv6 Packet Too Big for 1420 - 49
+            assert_eq!(&ptb[8..24], &PEER.octets());
+            assert_eq!(&ptb[24..40], &US.octets());
+            assert_eq!(ptb[6], 58);
+            assert_eq!(usize::from(u16::from_be_bytes([ptb[4], ptb[5]])), ptb.len() - 40);
+            assert_eq!(ptb[40], 2);
+            assert_eq!(u32::from_be_bytes(ptb[44..48].try_into().unwrap()), 1371);
+            assert!(transport_checksum_valid(ptb));
+            // quoting the start of the original
+            assert_eq!(&ptb[48..], &original[..ptb.len() - 48]);
+        }
     }
 
     #[test]

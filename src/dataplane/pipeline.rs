@@ -213,12 +213,12 @@ pub trait Sink: Send + Sync {
     fn write(&self, outputs: &mut dyn Iterator<Item = Output>);
 }
 
-/// What a work item produced: output for the pipeline's sink, and (on
-/// relays) forwarded datagrams for its forward sink. Both leave through the
-/// same ring slot, so each stream stays in order.
+/// What a work item produced: output for the pipeline's sink, and output
+/// for its side sink (see `Pipeline::side`). Both leave through the same
+/// ring slot, so each stream stays in order.
 pub struct Completed {
     main: Option<Output>,
-    forward: Option<Output>,
+    side: Option<Output>,
 }
 
 /// The producer side of a pipeline, held by its input's I/O thread.
@@ -227,31 +227,30 @@ pub type PipelineProducer = Producer<Completed>;
 pub struct Pipeline {
     pub ring: Arc<ReorderRing<Completed>>,
     pub sink: Box<dyn Sink>,
-    /// Where forwarded datagrams go (UDP inputs only).
-    pub forward: Option<Box<dyn Sink>>,
+    /// A second sink, for the occasional output that goes the other way:
+    /// datagrams a relay forwards (UDP inputs, back to UDP), and Packet Too
+    /// Big messages (TUN inputs, back to TUN).
+    pub side: Option<Box<dyn Sink>>,
 }
 
 impl Pipeline {
     /// Create a pipeline for one input queue. Like buffer pools, pipelines
     /// live for the whole process, so work items refer to them by `'static`
     /// reference. Returns the producer for the input queue's I/O thread.
+    #[cfg(any(test, feature = "insecure-test-mode"))]
     pub fn new(capacity: usize, sink: Box<dyn Sink>) -> (&'static Pipeline, PipelineProducer) {
-        Pipeline::with_forward(capacity, sink, None)
+        Pipeline::with_side(capacity, sink, None)
     }
 
-    /// A pipeline that can also forward datagrams (for UDP inputs).
-    pub fn with_forward(
+    /// A pipeline with a side sink.
+    pub fn with_side(
         capacity: usize,
         sink: Box<dyn Sink>,
-        forward: Option<Box<dyn Sink>>,
+        side: Option<Box<dyn Sink>>,
     ) -> (&'static Pipeline, PipelineProducer) {
         let (ring, producer) = ReorderRing::new(capacity);
         (
-            Box::leak(Box::new(Pipeline {
-                ring,
-                sink,
-                forward,
-            })),
+            Box::leak(Box::new(Pipeline { ring, sink, side })),
             producer,
         )
     }
@@ -259,23 +258,18 @@ impl Pipeline {
     /// Complete a work item: hand its output (or `None` if nothing is left
     /// to write) to the ring, and write whatever became ready to the sink.
     pub fn complete(&self, ticket: Ticket, output: Option<Output>) {
-        self.complete_with_forward(ticket, output, None);
+        self.complete_with_side(ticket, output, None);
     }
 
-    /// Like `complete`, with datagrams to forward.
-    pub fn complete_with_forward(
-        &self,
-        ticket: Ticket,
-        output: Option<Output>,
-        forward: Option<Output>,
-    ) {
+    /// Like `complete`, with output for the side sink.
+    pub fn complete_with_side(&self, ticket: Ticket, output: Option<Output>, side: Option<Output>) {
         let main = output.filter(|o| !o.is_empty());
-        let forward = forward.filter(|o| !o.is_empty());
-        let item = (main.is_some() || forward.is_some()).then_some(Completed { main, forward });
+        let side = side.filter(|o| !o.is_empty());
+        let item = (main.is_some() || side.is_some()).then_some(Completed { main, side });
         self.ring.complete(ticket, item, |batch| {
             let mut mains = batch.filter_map(|completed| {
-                if let (Some(forward), Some(sink)) = (completed.forward, &self.forward) {
-                    sink.write(&mut std::iter::once(forward));
+                if let (Some(side), Some(sink)) = (completed.side, &self.side) {
+                    sink.write(&mut std::iter::once(side));
                 }
                 completed.main
             });

@@ -30,6 +30,8 @@ pub struct Shared {
     pub output_pool: &'static BufferPool,
     pub control: Sender<ControlEvent>,
     pub our_overlay: Ipv6Addr,
+    /// The TUN device's MTU.
+    pub mtu: usize,
     /// Ticks are counted from here.
     pub epoch: Instant,
 }
@@ -71,6 +73,8 @@ pub fn run(id: usize, work: Receiver<Work>, shared: &Shared, report: Option<Dura
                     output_pool: shared.output_pool,
                     control: &shared.control,
                     our_overlay: shared.our_overlay,
+                    mtu: shared.mtu,
+                    side: None,
                     tick,
                     stats: &mut tx,
                 },

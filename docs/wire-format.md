@@ -524,3 +524,14 @@ it expires unused (see Tunnel Selection, where direct tunnels rank above relayed
 
 When a relayed tunnel is rekeyed, the initiator also tries the peer's direct addresses again, so
 that the connection moves to the direct path as soon as that works.
+
+### MTU
+
+Relayed datagrams are 49 bytes larger, so with a TUN MTU that fills the underlay's path MTU,
+relayed packets would exceed it. Instead of letting them be fragmented, a node answers IPv6
+packets that are too large for a relayed tunnel (each segment, for superpackets) with an ICMPv6
+Packet Too Big for the TUN MTU minus 49, written back into its TUN device, as if it came from the
+destination. The operating system then uses the smaller MTU towards relayed peers only; direct
+peers keep the full MTU. If the TUN MTU minus 49 is below IPv6's minimum of 1280 bytes, which no
+Packet Too Big can ask for, relayed datagrams are sent anyway, and fragmented by the sender's
+kernel.

@@ -159,6 +159,7 @@ pub fn run(args: Args) -> io::Result<()> {
         output_pool,
         control: control_tx,
         our_overlay: args.overlay,
+        mtu: usize::from(args.mtu),
         epoch: Instant::now(),
     }));
 

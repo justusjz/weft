@@ -133,6 +133,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
         output_pool,
         control: control_tx,
         our_overlay,
+        mtu: usize::from(config.mtu),
         epoch: Instant::now(),
     }));
 
@@ -143,7 +144,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
         // forwarded datagrams leave through the socket they arrived on
         let forward = UdpSink::new(socket.try_clone()?);
         let (pipeline, producer) =
-            Pipeline::with_forward(RING_CAPACITY, Box::new(sink), Some(Box::new(forward)));
+            Pipeline::with_side(RING_CAPACITY, Box::new(sink), Some(Box::new(forward)));
         let input = UdpInput::new(
             socket.try_clone()?,
             recv_pool,
@@ -157,7 +158,10 @@ pub fn run(config_path: &Path) -> io::Result<()> {
     }
     for (j, device) in devices.iter().enumerate() {
         let sink = UdpSink::new(sockets[j % sockets.len()].try_clone()?);
-        let (pipeline, producer) = Pipeline::new(RING_CAPACITY, Box::new(sink));
+        // Packet Too Big goes back into the same queue
+        let back = TunSink::new(device.clone());
+        let (pipeline, producer) =
+            Pipeline::with_side(RING_CAPACITY, Box::new(sink), Some(Box::new(back)));
         let input = TunInput::new(
             device.clone(),
             recv_pool,

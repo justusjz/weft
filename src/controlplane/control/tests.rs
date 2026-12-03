@@ -79,6 +79,8 @@ struct Node {
     io: TestIo,
     /// IP packets delivered to this node's TUN device.
     delivered: Vec<Vec<u8>>,
+    /// Packet Too Big messages written to this node's TUN device.
+    too_big: Vec<Vec<u8>>,
     rx: RxStats,
     tx: TxStats,
 }
@@ -222,6 +224,7 @@ fn make_node(cas: &[SigningKey], spec: NodeSpec, start: Instant) -> Node {
         output_pool: BufferPool::new(64, OUTPUT_BUF_SIZE),
         control: control_tx,
         our_overlay: overlay,
+        mtu: MTU,
         epoch: start,
     }));
     let io = TestIo::default();
@@ -244,6 +247,7 @@ fn make_node(cas: &[SigningKey], spec: NodeSpec, start: Instant) -> Node {
         events: control_rx,
         io,
         delivered: Vec::new(),
+        too_big: Vec::new(),
         rx: RxStats::default(),
         tx: TxStats::default(),
     }
@@ -442,20 +446,23 @@ impl Sim {
         message.extend_from_slice(&packet);
         let node = &mut self.nodes[from];
         let mut output = Output::new(node.shared.output_pool).unwrap();
-        process_tun_message(
-            &mut message,
-            &mut output,
-            &mut TxContext {
-                table: &node.shared.table,
-                conntrack: &node.shared.conntrack,
-                pending: &node.shared.pending,
-                output_pool: node.shared.output_pool,
-                control: &node.shared.control,
-                our_overlay: node.overlay,
-                tick,
-                stats: &mut node.tx,
-            },
-        );
+        let mut ctx = TxContext {
+            table: &node.shared.table,
+            conntrack: &node.shared.conntrack,
+            pending: &node.shared.pending,
+            output_pool: node.shared.output_pool,
+            control: &node.shared.control,
+            our_overlay: node.overlay,
+            mtu: MTU,
+            side: None,
+            tick,
+            stats: &mut node.tx,
+        };
+        process_tun_message(&mut message, &mut output, &mut ctx);
+        if let Some(side) = ctx.side.take() {
+            node.too_big
+                .extend(side.records().map(|r| r[VIRTIO_NET_HDR_LEN..].to_vec()));
+        }
         let records = output.records().map(<[u8]>::to_vec).collect();
         self.send_groups(from, records);
         self.pump(from);
@@ -1509,4 +1516,22 @@ fn relayed_tunnels_move_to_the_direct_path() {
     }
     assert!(matches!(path(&sim, 1, 2), Some(Endpoint::Udp(_))));
     assert_eq!(sim.payloads(2).len(), 11);
+}
+
+#[test]
+fn packets_too_big_for_a_relay_are_answered() {
+    let mut sim = relay_net(|_, _| {});
+    sim.advance(Duration::from_secs(1));
+    sim.handshake_via(1, 2, 0);
+    sim.advance(Duration::from_secs(1));
+    // with headers, 1440 bytes: fits the TUN MTU, but not once relayed
+    sim.send(1, 2, &[7u8; 1400]);
+    sim.send(1, 2, &[8u8; 1300]);
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(2), [vec![8u8; 1300]]);
+    let ptb = &sim.nodes[1].too_big;
+    assert_eq!(ptb.len(), 1);
+    assert_eq!(ptb[0][40], 2);
+    let mtu = u32::from_be_bytes(ptb[0][44..48].try_into().unwrap());
+    assert_eq!(mtu as usize, MTU - crate::dataplane::relay::OVERHEAD);
 }

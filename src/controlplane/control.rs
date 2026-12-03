@@ -1166,21 +1166,25 @@ impl Control {
             let Some(mut output) = Output::new(self.shared.output_pool) else {
                 break;
             };
-            process_tun_message(
-                &mut buf,
-                &mut output,
-                &mut TxContext {
-                    table: &self.shared.table,
-                    conntrack: &self.shared.conntrack,
-                    pending: &self.shared.pending,
-                    output_pool: self.shared.output_pool,
-                    control: &self.shared.control,
-                    our_overlay: self.shared.our_overlay,
-                    tick,
-                    stats: &mut self.tx_stats,
-                },
-            );
+            let mut ctx = TxContext {
+                table: &self.shared.table,
+                conntrack: &self.shared.conntrack,
+                pending: &self.shared.pending,
+                output_pool: self.shared.output_pool,
+                control: &self.shared.control,
+                our_overlay: self.shared.our_overlay,
+                mtu: self.shared.mtu,
+                side: None,
+                tick,
+                stats: &mut self.tx_stats,
+            };
+            process_tun_message(&mut buf, &mut output, &mut ctx);
+            let side = ctx.side.take();
             self.io.send_data(output);
+            // Packet Too Big
+            if let Some(side) = side {
+                self.io.deliver(side);
+            }
         }
     }
 

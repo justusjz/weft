@@ -113,7 +113,7 @@ pub fn handle_udp_work(work: Work, ctx: &mut RxContext) {
     ctx.stats.coalesced += gro.coalesced;
     // return the receive buffers to their pool before waiting in the ring
     drop(messages);
-    pipeline.complete_with_forward(ticket, Some(output), ctx.forward.take());
+    pipeline.complete_with_side(ticket, Some(output), ctx.forward.take());
 }
 
 /// Handle one received datagram. Also used by the control thread for data
