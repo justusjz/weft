@@ -45,7 +45,7 @@ impl TunnelId {
         TunnelId((generation << Self::INDEX_BITS) | index)
     }
 
-    pub fn from_raw(raw: u32) -> TunnelId {
+    pub const fn from_raw(raw: u32) -> TunnelId {
         TunnelId(raw)
     }
 
