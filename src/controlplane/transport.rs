@@ -311,7 +311,9 @@ impl HandshakeTransport {
                 }
             }
             Role::Initiator => {
-                if self.responder_id == NO_RESPONDER_ID && !matches!(packet.body, Body::Cookie) {
+                if self.responder_id == NO_RESPONDER_ID
+                    && !matches!(packet.body, Body::Cookie | Body::Reject { .. })
+                {
                     self.responder_id = header.responder_id;
                 }
             }
@@ -330,6 +332,8 @@ impl HandshakeTransport {
                 self.handle_cookie(&header, now);
                 None
             }
+            // rejections are handled by whoever owns the handshake
+            Body::Reject { .. } => None,
         }
     }
 
@@ -348,7 +352,7 @@ impl HandshakeTransport {
             // a cookie comes before the responder has an ID; afterwards,
             // everything must carry the ID we learned first
             Role::Initiator => match body {
-                Body::Cookie => header.responder_id == NO_RESPONDER_ID,
+                Body::Cookie | Body::Reject { .. } => header.responder_id == NO_RESPONDER_ID,
                 _ => {
                     header.responder_id != NO_RESPONDER_ID
                         && (self.responder_id == NO_RESPONDER_ID

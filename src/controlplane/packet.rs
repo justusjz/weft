@@ -19,6 +19,7 @@ pub const NO_COOKIE: Cookie = [0; 16];
 const KIND_FRAGMENT: u8 = 0;
 const KIND_ACK: u8 = 1;
 const KIND_COOKIE: u8 = 2;
+const KIND_REJECT: u8 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
@@ -41,6 +42,10 @@ pub enum Body<'a> {
         bitmap: &'a [u8],
     },
     Cookie,
+    /// The responder won't continue the handshake (unauthenticated).
+    Reject {
+        reason: u8,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +110,7 @@ impl<'a> Packet<'a> {
                 Body::Ack { count, bitmap }
             }
             KIND_COOKIE if rest.is_empty() => Body::Cookie,
+            KIND_REJECT if rest.len() == 1 => Body::Reject { reason: rest[0] },
             _ => return None,
         };
         Some(Packet { header, body })
@@ -116,6 +122,7 @@ impl<'a> Packet<'a> {
             Body::Fragment { .. } => KIND_FRAGMENT,
             Body::Ack { .. } => KIND_ACK,
             Body::Cookie => KIND_COOKIE,
+            Body::Reject { .. } => KIND_REJECT,
         };
         out.extend_from_slice(&[OUTER_PACKET_TYPE_HANDSHAKE, kind, self.header.message, 0]);
         out.extend_from_slice(&self.header.handshake_id);
@@ -136,6 +143,7 @@ impl<'a> Packet<'a> {
                 out.extend_from_slice(bitmap);
             }
             Body::Cookie => {}
+            Body::Reject { reason } => out.push(reason),
         }
     }
 
@@ -190,6 +198,10 @@ mod tests {
             Packet {
                 header: header(),
                 body: Body::Cookie,
+            },
+            Packet {
+                header: header(),
+                body: Body::Reject { reason: 2 },
             },
         ];
         for p in packets {
