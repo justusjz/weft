@@ -1,0 +1,336 @@
+use std::time::{Duration, Instant};
+
+use super::*;
+use crate::controlplane::{
+    cert::TrustAnchor,
+    transport::{Config, HandshakeTransport},
+};
+
+const NOW: u64 = 1_800_000_000;
+const SUITE: Suite = Suite::MlKem768X25519;
+
+fn ip(s: &str) -> Ipv6Addr {
+    s.parse().unwrap()
+}
+
+fn anchor(ca: &SigningKey) -> TrustAnchor {
+    TrustAnchor {
+        public_key: ca.public_key().clone(),
+        name: None,
+        not_after: None,
+    }
+}
+
+fn identity_with(ca: &SigningKey, address: &str, not_after: u64) -> Identity {
+    let key = SigningKey::generate();
+    let certificate = Certificate::issue(
+        Tbs {
+            name: address.into(),
+            address: ip(address),
+            groups: vec!["test".into()],
+            not_before: NOW - 1000,
+            not_after,
+            public_key: key.public_key().clone(),
+        },
+        ca,
+    );
+    Identity {
+        certificate,
+        key,
+        anchors: TrustAnchors::new([anchor(ca)]),
+        accepted_suites: vec![SUITE],
+    }
+}
+
+fn identity(ca: &SigningKey, address: &str) -> Identity {
+    identity_with(ca, address, NOW + 1000)
+}
+
+struct Pair {
+    a: Identity,
+    b: Identity,
+}
+
+fn pair() -> Pair {
+    let ca = SigningKey::generate();
+    Pair {
+        a: identity(&ca, "fd00::1"),
+        b: identity(&ca, "fd00::2"),
+    }
+}
+
+fn allow_all(_: &Tbs) -> bool {
+    true
+}
+
+/// Run a complete handshake from a to b.
+fn handshake(p: &Pair) -> (Established, Established, [usize; 3]) {
+    let (initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 11, NOW);
+    let (responder, m2) = respond(&p.b, &m1, NOW, allow_all, || Some(22)).unwrap();
+    let (m3, a) = initiator.handle_message_2(&p.a, &m2, NOW).unwrap();
+    let b = responder.handle_message_3(&m3).unwrap();
+    (a, b, [m1.len(), m2.len(), m3.len()])
+}
+
+#[test]
+fn complete_handshake() {
+    let p = pair();
+    let (a, b, sizes) = handshake(&p);
+    assert_eq!(a.send_key, b.recv_key);
+    assert_eq!(a.recv_key, b.send_key);
+    assert_ne!(a.send_key, a.recv_key);
+    assert_eq!(a.peer.address, ip("fd00::2"));
+    assert_eq!(b.peer.address, ip("fd00::1"));
+    assert_eq!((a.local_tunnel_id, a.remote_tunnel_id), (11, 22));
+    assert_eq!((b.local_tunnel_id, b.remote_tunnel_id), (22, 11));
+    assert_eq!(a.aead, AeadAlgorithm::ChaCha20Poly1305);
+    assert_eq!(b.aead, AeadAlgorithm::ChaCha20Poly1305);
+    assert_eq!((a.timestamp, b.timestamp), (NOW, NOW));
+    // ephemeral key and certificate; ciphertext, certificate and signature;
+    // signature
+    assert!(sizes[0] < 5_500, "{sizes:?}");
+    assert!(sizes[1] < 8_000, "{sizes:?}");
+    assert!(sizes[2] < 2_600, "{sizes:?}");
+}
+
+#[test]
+fn fresh_keys_every_time() {
+    let p = pair();
+    let (a1, _, _) = handshake(&p);
+    let (a2, _, _) = handshake(&p);
+    assert_ne!(a1.send_key, a2.send_key);
+}
+
+fn reject(identity: &Identity, m1: &[u8], allow: bool) -> HandshakeError {
+    let mut allocated = false;
+    let err = respond(
+        identity,
+        m1,
+        NOW,
+        |_| allow,
+        || {
+            allocated = true;
+            Some(1)
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(!allocated, "tunnel ID allocated for a rejected handshake");
+    err
+}
+
+#[test]
+fn responder_rejections() {
+    let ca = SigningKey::generate();
+    let a = identity(&ca, "fd00::1");
+    let b = identity(&ca, "fd00::2");
+    let (_, m1) = Initiator::start(&a, SUITE, ip("fd00::2"), 1, NOW);
+
+    // policy
+    let err = reject(&b, &m1, false);
+    assert_eq!(err, HandshakeError::PeerNotAllowed);
+    assert_eq!(err.reject_reason(), Some(REJECT_CERTIFICATE));
+
+    // suite not accepted
+    let picky = Identity {
+        accepted_suites: vec![],
+        ..identity(&ca, "fd00::2")
+    };
+    let err = reject(&picky, &m1, true);
+    assert_eq!(err, HandshakeError::SuiteNotAccepted);
+    assert_eq!(err.reject_reason(), Some(REJECT_SUITE));
+
+    // foreign CA
+    let stranger = identity(&SigningKey::generate(), "fd00::3");
+    let (_, m1_stranger) = Initiator::start(&stranger, SUITE, ip("fd00::2"), 1, NOW);
+    let err = reject(&b, &m1_stranger, true);
+    assert_eq!(err, HandshakeError::Certificate(CertError::UnknownIssuer));
+    assert_eq!(err.reject_reason(), Some(REJECT_CERTIFICATE));
+
+    // expired certificate
+    let old = identity_with(&ca, "fd00::4", NOW - 1);
+    let (_, m1_old) = Initiator::start(&old, SUITE, ip("fd00::2"), 1, NOW);
+    assert_eq!(
+        reject(&b, &m1_old, true),
+        HandshakeError::Certificate(CertError::Expired)
+    );
+}
+
+/// Re-encode message 1 with a modification, as an attacker on the path
+/// could.
+fn modify_m1(m1: &[u8], f: impl FnOnce(&mut Message1)) -> Vec<u8> {
+    let mut m: Message1 = decode(m1).unwrap();
+    f(&mut m);
+    encode(&m)
+}
+
+#[test]
+fn unknown_version_and_garbage() {
+    let p = pair();
+    let (_, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
+    let err = reject(&p.b, &modify_m1(&m1, |m| m.version = 2), true);
+    assert_eq!(err, HandshakeError::UnknownVersion);
+    assert_eq!(err.reject_reason(), Some(REJECT_UNKNOWN_VERSION));
+    let err = reject(&p.b, b"garbage", true);
+    assert_eq!(err, HandshakeError::Malformed);
+    assert_eq!(err.reject_reason(), None);
+}
+
+#[test]
+fn modified_offer_is_detected() {
+    // an attacker changes the AEAD offer (or anything else) in message 1:
+    // the responder signs what it received, the initiator what it sent
+    let p = pair();
+    let (initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
+    let modified = modify_m1(&m1, |m| m.aeads.push(2));
+    let (_, m2) = respond(&p.b, &modified, NOW, allow_all, || Some(2)).unwrap();
+    assert_eq!(
+        initiator.handle_message_2(&p.a, &m2, NOW).err(),
+        Some(HandshakeError::BadSignature)
+    );
+}
+
+#[test]
+fn initiator_checks_the_responder() {
+    let ca = SigningKey::generate();
+    let a = identity(&ca, "fd00::1");
+    let b = identity(&ca, "fd00::2");
+
+    // we wanted to reach fd00::3
+    let (initiator, m1) = Initiator::start(&a, SUITE, ip("fd00::3"), 1, NOW);
+    let (_, m2) = respond(&b, &m1, NOW, allow_all, || Some(2)).unwrap();
+    assert_eq!(
+        initiator.handle_message_2(&a, &m2, NOW).err(),
+        Some(HandshakeError::WrongPeer)
+    );
+
+    // a man in the middle swaps the ciphertext for its own encapsulation
+    let (initiator, m1) = Initiator::start(&a, SUITE, ip("fd00::2"), 1, NOW);
+    let (_, m2) = respond(&b, &m1, NOW, allow_all, || Some(2)).unwrap();
+    let mut outer: Message2 = decode(&m2).unwrap();
+    let mut body: Body2 = decode(&outer.body).unwrap();
+    let m1_parsed: Message1 = decode(&m1).unwrap();
+    body.ciphertext = SUITE.encapsulate(&m1_parsed.ephemeral_key).unwrap().0;
+    outer.body = encode(&body);
+    assert_eq!(
+        initiator.handle_message_2(&a, &encode(&outer), NOW).err(),
+        Some(HandshakeError::BadSignature)
+    );
+
+    // a responder with a certificate from another CA
+    let stranger = identity(&SigningKey::generate(), "fd00::2");
+    let stranger_trusting_a = Identity {
+        anchors: TrustAnchors::new([anchor(&ca)]),
+        ..stranger
+    };
+    let (initiator, m1) = Initiator::start(&a, SUITE, ip("fd00::2"), 1, NOW);
+    let (_, m2) = respond(&stranger_trusting_a, &m1, NOW, allow_all, || Some(2)).unwrap();
+    assert_eq!(
+        initiator.handle_message_2(&a, &m2, NOW).err(),
+        Some(HandshakeError::Certificate(CertError::UnknownIssuer))
+    );
+}
+
+#[test]
+fn responder_checks_message_3() {
+    let p = pair();
+    let (initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
+    let (responder, m2) = respond(&p.b, &m1, NOW, allow_all, || Some(2)).unwrap();
+    let (m3, _) = initiator.handle_message_2(&p.a, &m2, NOW).unwrap();
+
+    // message 3 from another handshake between the same peers is useless
+    let (other_initiator, other_m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
+    let (other_responder, other_m2) = respond(&p.b, &other_m1, NOW, allow_all, || Some(3)).unwrap();
+    let (other_m3, _) = other_initiator
+        .handle_message_2(&p.a, &other_m2, NOW)
+        .unwrap();
+    assert_eq!(
+        responder.handle_message_3(&other_m3).err(),
+        Some(HandshakeError::BadSignature)
+    );
+    assert!(other_responder.handle_message_3(&other_m3).is_ok());
+    drop(m3);
+}
+
+#[test]
+fn messages_use_byte_strings() {
+    let p = pair();
+    let (_, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
+    let value: ciborium::Value = ciborium::from_reader(m1.as_slice()).unwrap();
+    let field = |name: &str| {
+        value
+            .as_map()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k.as_text() == Some(name))
+            .unwrap()
+            .1
+            .clone()
+    };
+    assert!(field("ephemeral_key").is_bytes());
+    assert!(field("certificate").is_bytes());
+    // unknown fields are rejected
+    let mut with_extra = value.clone();
+    if let ciborium::Value::Map(m) = &mut with_extra {
+        m.push(("extra".into(), 1.into()));
+    }
+    assert_eq!(
+        reject(&p.b, &encode(&with_extra), true),
+        HandshakeError::Malformed
+    );
+}
+
+/// The complete handshake, carried by the reliable transport.
+#[test]
+fn over_the_transport() {
+    let p = pair();
+    let start = Instant::now();
+    let (initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 11, NOW);
+    let mut ti = HandshakeTransport::initiator([1; 8], m1, Config::default(), start);
+    let mut tr = HandshakeTransport::responder([1; 8], [2; 8], Config::default(), start);
+    let mut initiator = Some(initiator);
+    let mut responder = None;
+    let mut done = (None, None);
+    let now = start + Duration::from_millis(1);
+    for _ in 0..1000 {
+        while let Some(packet) = ti.poll_transmit() {
+            if let Some(received) = tr.handle_packet(&packet, now) {
+                match received.message {
+                    1 => {
+                        let (r, m2) =
+                            respond(&p.b, &received.data, NOW, allow_all, || Some(22)).unwrap();
+                        responder = Some(r);
+                        tr.send(m2, now);
+                    }
+                    3 => {
+                        done.1 = Some(
+                            responder
+                                .take()
+                                .unwrap()
+                                .handle_message_3(&received.data)
+                                .unwrap(),
+                        )
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        while let Some(packet) = tr.poll_transmit() {
+            if let Some(received) = ti.handle_packet(&packet, now) {
+                let (m3, established) = initiator
+                    .take()
+                    .unwrap()
+                    .handle_message_2(&p.a, &received.data, NOW)
+                    .unwrap();
+                ti.send(m3, now);
+                done.0 = Some(established);
+            }
+        }
+        if ti.is_done() && tr.is_done() {
+            break;
+        }
+    }
+    let (a, b) = (done.0.unwrap(), done.1.unwrap());
+    assert_eq!(a.send_key, b.recv_key);
+    assert_eq!(a.recv_key, b.send_key);
+}
