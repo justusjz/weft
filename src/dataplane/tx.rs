@@ -171,7 +171,7 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
     let routed = table.with_overlay(&dst, |tunnel| {
         if let Some(segments) = send_via(tunnel, &hdr, packet, output, stats) {
             stats.sent += segments as u64;
-            tunnel.touch_tx(tick);
+            tunnel.touch_tx(tick, true);
         }
     });
     if routed.is_none() {
@@ -313,6 +313,29 @@ fn send_via(
     drop(records);
     output.shrink_last(full_datagram - last_datagram);
     Some(segments)
+}
+
+/// Encrypt a single payload for `tunnel` into a send group in `output`:
+/// a keepalive if `payload` is empty, otherwise e.g. a control message. Used
+/// by the control thread. Returns `false` if the tunnel can't send anymore or
+/// the output is full.
+pub fn seal_payload(tunnel: &DataTunnel, payload: &[u8], output: &mut Output, tick: u64) -> bool {
+    let datagram_len = OVERHEAD + payload.len();
+    if datagram_len > MAX_GSO_BYTES {
+        return false;
+    }
+    let Some(counter) = tunnel.reserve_counters(1) else {
+        return false;
+    };
+    let Some(record) = output.push(SEND_HEADER_LEN + datagram_len) else {
+        return false;
+    };
+    let (header, datagram) = record.split_at_mut(SEND_HEADER_LEN);
+    write_send_header(header, tunnel.endpoint(), datagram_len);
+    datagram[HEADER_LEN..HEADER_LEN + payload.len()].copy_from_slice(payload);
+    tunnel.seal(counter, datagram);
+    tunnel.touch_tx(tick, !payload.is_empty());
+    true
 }
 
 /// Compute a checksum the kernel left to us (`VIRTIO_NET_HDR_F_NEEDS_CSUM`):
@@ -744,6 +767,29 @@ mod tests {
             s.table.with_overlay(&PEER, |t| t.reserve_counters(1)),
             Some(Some(0))
         );
+    }
+
+    #[test]
+    fn sealed_payloads_and_keepalives() {
+        let s = setup();
+        let mut out = Output::new(s.output_pool).unwrap();
+        s.table.with_overlay(&PEER, |t| {
+            assert!(seal_payload(t, &[0x10, 0xa0], &mut out, 4));
+            assert_eq!((t.last_tx(), t.last_tx_data()), (4, 4));
+            assert!(seal_payload(t, &[], &mut out, 5));
+            // a keepalive is activity, but not data
+            assert_eq!((t.last_tx(), t.last_tx_data()), (5, 4));
+        });
+        let payloads: Vec<Vec<u8>> = out
+            .records()
+            .map(|r| {
+                let group = SendGroup::parse(r);
+                assert_eq!(group.dst, endpoint());
+                let mut d = group.datagrams.to_vec();
+                s.peer.open(&mut d).unwrap().to_vec()
+            })
+            .collect();
+        assert_eq!(payloads, [vec![0x10, 0xa0], vec![]]);
     }
 
     #[test]

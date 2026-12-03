@@ -27,8 +27,7 @@ use crate::dataplane::{
 /// (`struct virtio_net_hdr`, without `num_buffers`).
 pub const VIRTIO_NET_HDR_LEN: usize = 10;
 
-const OUTER_PACKET_TYPE_INITIATE: u8 = 1;
-const OUTER_PACKET_TYPE_RESPOND: u8 = 2;
+const OUTER_PACKET_TYPE_HANDSHAKE: u8 = 1;
 
 const IPV6_HEADER_LEN: usize = 40;
 
@@ -102,7 +101,7 @@ fn handle_datagram(
 ) {
     match datagram.first() {
         Some(&OUTER_PACKET_TYPE_DATA) => {}
-        Some(&OUTER_PACKET_TYPE_INITIATE | &OUTER_PACKET_TYPE_RESPOND) => {
+        Some(&OUTER_PACKET_TYPE_HANDSHAKE) => {
             let event = ControlEvent::Handshake {
                 src,
                 packet: datagram.to_vec(),
@@ -124,7 +123,7 @@ fn handle_datagram(
     let (table, tick) = (ctx.table, ctx.tick);
     let result = table.with_id(id, |tunnel| {
         let payload = tunnel.open(datagram)?;
-        tunnel.touch_rx(tick);
+        tunnel.touch_rx(tick, !payload.is_empty());
         // the peer roamed: answer to wherever its authenticated packets
         // come from now, like WireGuard does
         if tunnel.endpoint() != src {
@@ -458,8 +457,12 @@ mod tests {
         run(&mut s, endpoint(), &d, None);
         assert!(captured(&s).is_empty());
         assert_eq!(s.stats, RxStats::default());
-        let tunnel_rx = s.table.with_id(OUR_ID, |t| t.last_rx()).unwrap();
-        assert_eq!(tunnel_rx, 1);
+        let activity = s
+            .table
+            .with_id(OUR_ID, |t| (t.last_rx(), t.last_rx_data()))
+            .unwrap();
+        // counts as a sign of life, but not as data
+        assert_eq!(activity, (1, 0));
     }
 
     #[test]

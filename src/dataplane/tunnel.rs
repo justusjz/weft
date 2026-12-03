@@ -140,9 +140,9 @@ pub struct DataTunnel {
     send: CachePadded<SendState>,
     recv: CachePadded<RecvState>,
     /// Coarse timestamps (in caller-defined ticks) of the last packet
-    /// received / sent, for keepalives and dead peer detection.
-    last_rx: CachePadded<AtomicU64>,
-    last_tx: CachePadded<AtomicU64>,
+    /// received / sent, for keepalives, dead peer detection and rekeying.
+    rx_activity: CachePadded<Activity>,
+    tx_activity: CachePadded<Activity>,
     closed: AtomicBool,
 }
 
@@ -176,8 +176,8 @@ impl DataTunnel {
                 max_failed,
                 rekey_failed: soft_limit(max_failed),
             }),
-            last_rx: CachePadded::new(AtomicU64::new(0)),
-            last_tx: CachePadded::new(AtomicU64::new(0)),
+            rx_activity: CachePadded::new(Activity::default()),
+            tx_activity: CachePadded::new(Activity::default()),
             closed: AtomicBool::new(false),
         }
     }
@@ -274,23 +274,35 @@ impl DataTunnel {
             || self.recv.failed.load(Ordering::Relaxed) >= self.recv.rekey_failed
     }
 
-    /// Record that a packet was received at `tick`. Only writes if the tick
-    /// changed, so workers don't keep invalidating each other's cache line.
-    pub fn touch_rx(&self, tick: u64) {
-        touch(&self.last_rx, tick);
+    /// Record that a packet was received at `tick`; `data` is false for
+    /// keepalives. Only writes if the tick changed, so workers don't keep
+    /// invalidating each other's cache line.
+    pub fn touch_rx(&self, tick: u64, data: bool) {
+        self.rx_activity.touch(tick, data);
     }
 
-    /// Record that a packet was sent at `tick`.
-    pub fn touch_tx(&self, tick: u64) {
-        touch(&self.last_tx, tick);
+    /// Record that a packet was sent at `tick`; `data` is false for
+    /// keepalives.
+    pub fn touch_tx(&self, tick: u64, data: bool) {
+        self.tx_activity.touch(tick, data);
     }
 
+    /// When any packet (including keepalives) was last received.
     pub fn last_rx(&self) -> u64 {
-        self.last_rx.load(Ordering::Relaxed)
+        self.rx_activity.any.load(Ordering::Relaxed)
     }
 
     pub fn last_tx(&self) -> u64 {
-        self.last_tx.load(Ordering::Relaxed)
+        self.tx_activity.any.load(Ordering::Relaxed)
+    }
+
+    /// When data (not keepalives) was last received.
+    pub fn last_rx_data(&self) -> u64 {
+        self.rx_activity.data.load(Ordering::Relaxed)
+    }
+
+    pub fn last_tx_data(&self) -> u64 {
+        self.tx_activity.data.load(Ordering::Relaxed)
     }
 
     /// Stop sending and receiving on this tunnel. Irreversible.
@@ -300,6 +312,21 @@ impl DataTunnel {
 
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Default)]
+struct Activity {
+    any: AtomicU64,
+    data: AtomicU64,
+}
+
+impl Activity {
+    fn touch(&self, tick: u64, data: bool) {
+        touch(&self.any, tick);
+        if data {
+            touch(&self.data, tick);
+        }
     }
 }
 
@@ -466,11 +493,15 @@ mod tests {
     #[test]
     fn timestamps_only_move_forward() {
         let (a, _) = pair();
-        a.touch_rx(5);
-        a.touch_rx(3);
+        a.touch_rx(5, true);
+        a.touch_rx(3, true);
         assert_eq!(a.last_rx(), 5);
-        a.touch_tx(7);
-        assert_eq!(a.last_tx(), 7);
+        // keepalives count as activity, but not as data
+        a.touch_rx(6, false);
+        assert_eq!((a.last_rx(), a.last_rx_data()), (6, 5));
+        a.touch_tx(7, true);
+        a.touch_tx(8, false);
+        assert_eq!((a.last_tx(), a.last_tx_data()), (8, 7));
     }
 
     #[test]

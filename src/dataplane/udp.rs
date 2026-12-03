@@ -45,7 +45,7 @@ const BACKOFF: Duration = Duration::from_micros(50);
 const SOCKET_BUFFER_SIZE: usize = 8 << 20;
 
 /// Convert an IPv4 address to its IPv4-mapped IPv6 form for our sockets.
-fn to_socket(addr: SocketAddr) -> SocketAddrV6 {
+pub(crate) fn to_socket(addr: SocketAddr) -> SocketAddrV6 {
     match addr {
         SocketAddr::V4(v4) => SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0),
         SocketAddr::V6(v6) => v6,
@@ -432,8 +432,7 @@ impl UdpSink {
             if let Some(segment_size) = out.segment_size {
                 hdr.msg_control = controls[i].as_mut_ptr().cast();
                 // SAFETY: CMSG_SPACE is a pure size computation
-                hdr.msg_controllen =
-                    unsafe { libc::CMSG_SPACE(mem::size_of::<u16>() as u32) } as _;
+                hdr.msg_controllen = unsafe { libc::CMSG_SPACE(mem::size_of::<u16>() as u32) } as _;
                 // SAFETY: the control buffer is large enough for one cmsg
                 // carrying a u16, and suitably aligned
                 unsafe {
