@@ -164,6 +164,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
         identity,
         shared,
         sockets[0].try_clone()?,
+        TunSink::new(devices[0].clone()),
         config.hosts.clone(),
         Timers::with_lifetime(Duration::from_secs(config.tunnel_lifetime)),
         usize::from(config.mtu) + TAG_LEN,

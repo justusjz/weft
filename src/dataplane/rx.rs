@@ -49,6 +49,8 @@ pub struct RxStats {
     pub no_space: u64,
     /// Delivered segments merged into a previous one (GRO).
     pub coalesced: u64,
+    /// Queued for a tunnel that is still being established.
+    pub early: u64,
 }
 
 pub struct RxContext<'a> {
@@ -92,7 +94,9 @@ pub fn handle_udp_work(work: Work, ctx: &mut RxContext) {
     pipeline.complete(ticket, Some(output));
 }
 
-fn handle_datagram(
+/// Handle one received datagram. Also used by the control thread for data
+/// that arrived before its tunnel was installed.
+pub(crate) fn handle_datagram(
     src: SocketAddr,
     datagram: &mut [u8],
     output: &mut Output,
@@ -132,6 +136,9 @@ fn handle_datagram(
         Ok(deliver(tunnel, payload, output, gro, ctx))
     });
     match result {
+        // the tunnel may still be in the making: the initiator sends right
+        // after message 3, which the control thread may not have processed
+        None if table.push_early(id, src, datagram) => ctx.stats.early += 1,
         None => ctx.stats.unknown_tunnel += 1,
         Some(Ok(())) => {}
         Some(Err(RecvError::Malformed)) => ctx.stats.malformed += 1,
@@ -516,6 +523,27 @@ mod tests {
         assert_eq!(s.stats.auth_failed, 1);
         assert_eq!(s.stats.unknown_tunnel, 1);
         assert_eq!(s.stats.malformed, 2);
+    }
+
+    #[test]
+    fn queues_data_for_reserved_tunnels() {
+        let mut s = setup();
+        let p = ipv6_packet(PEER, b"early");
+        let mut d = seal(&s, &p);
+        // address the packet to a tunnel ID the responder reserved
+        let reserved = TunnelId::new(5, 0);
+        d[4..8].copy_from_slice(&reserved.raw().to_le_bytes());
+        s.table.reserve_early(reserved);
+        run(&mut s, endpoint(), &[d.clone()], None);
+        assert_eq!((s.stats.early, s.stats.unknown_tunnel), (1, 0));
+        assert!(captured(&s).is_empty());
+        let queued = s.table.take_early(reserved);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].datagram, d);
+        assert_eq!(queued[0].src, endpoint());
+        // without a reservation, it's dropped
+        run(&mut s, endpoint(), &[d], None);
+        assert_eq!(s.stats.unknown_tunnel, 1);
     }
 
     #[test]

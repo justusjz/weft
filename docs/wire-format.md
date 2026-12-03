@@ -312,6 +312,13 @@ Recommended values are given in parentheses.
   tunnel, or start a new handshake if there is none.
 - A tunnel must not be used after the peer's certificate expired.
 
+The initiator may send data as soon as it sent message 3, so data can reach the responder before
+it processed message 3. Responders should therefore briefly queue data for tunnels they are still
+establishing, and deliver it once the tunnel is installed. On a rekey, the initiator should keep
+sending through the old tunnel until the responder confirmed the new one, by acknowledging
+message 3 or by sending data through it, since at high rates more data could overtake message 3
+than such a queue holds.
+
 ## Data Packets
 
 Data packets are packets with the outer packet type `DATA`, and are transmitted across an open

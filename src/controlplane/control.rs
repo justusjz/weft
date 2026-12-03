@@ -23,8 +23,11 @@ use crate::{
         transport::{self, HandshakeTransport},
     },
     dataplane::{
+        gro::Coalescer,
         pipeline::{ControlEvent, Output, Sink},
+        rx::{RxContext, RxStats, handle_datagram},
         table::IdAllocator,
+        tun::TunSink,
         tunnel::{DataTunnel, DataTunnelParams, TunnelId},
         tx::{TxContext, TxStats, process_tun_message, seal_payload},
         udp::{UdpSink, to_socket},
@@ -133,10 +136,11 @@ struct TunnelInfo {
     /// Since when sent data is unanswered (in ticks), for dead peer
     /// detection.
     unanswered_since: Option<u64>,
-    /// Whether the peer is known to have the tunnel. The initiator only
-    /// sends through a tunnel once the responder confirmed message 3 (by
-    /// acknowledging it, or by sending data), so that packets can't overtake
-    /// message 3 on the responder and get dropped.
+    /// Whether this tunnel may be used for sending. On a rekey, the
+    /// initiator keeps sending through the old tunnel until the responder
+    /// confirmed message 3 (by acknowledging it or by sending data), since
+    /// at high rates more packets could overtake message 3 than the
+    /// responder's early queue holds. A first tunnel is used right away.
     confirmed: bool,
 }
 
@@ -161,6 +165,8 @@ pub struct Control {
     socket: UdpSocket,
     /// For keepalives and queued packets.
     sink: UdpSink,
+    /// For data that arrived before its tunnel was installed.
+    tun: TunSink,
     hosts: BTreeMap<Ipv6Addr, Vec<SocketAddr>>,
     timers: Timers,
     transport_config: transport::Config,
@@ -171,6 +177,7 @@ pub struct Control {
     cookies: CookieJar,
     next_scan: Instant,
     tx_stats: TxStats,
+    rx_stats: RxStats,
 }
 
 impl Control {
@@ -178,6 +185,7 @@ impl Control {
         identity: Identity,
         shared: &'static Shared,
         socket: UdpSocket,
+        tun: TunSink,
         hosts: BTreeMap<Ipv6Addr, Vec<SocketAddr>>,
         timers: Timers,
         max_ciphertext_len: usize,
@@ -189,6 +197,7 @@ impl Control {
             shared,
             socket,
             sink,
+            tun,
             hosts,
             next_scan: now + timers.scan,
             timers,
@@ -199,6 +208,7 @@ impl Control {
             allocator: IdAllocator::new(),
             cookies: CookieJar::new(now),
             tx_stats: TxStats::default(),
+            rx_stats: RxStats::default(),
         })
     }
 
@@ -382,6 +392,9 @@ impl Control {
                     Ok((state, message_2)) => {
                         *responder = Some(state);
                         session.tunnel_id = allocated;
+                        if let Some(tunnel_id) = allocated {
+                            self.shared.table.reserve_early(tunnel_id);
+                        }
                         session.transport.send(message_2, now);
                         self.flush(id);
                     }
@@ -409,8 +422,6 @@ impl Control {
                         session.transport.send(message_3, now);
                         let tunnel_id = session.tunnel_id.take().unwrap();
                         self.flush(id);
-                        // installed for receiving; sending starts once the
-                        // responder confirmed (see `confirm`)
                         self.install(established, tunnel_id, endpoint, *id, true, now);
                     }
                     Err(e) => {
@@ -429,10 +440,12 @@ impl Control {
                         session.finished_at = Some(now);
                         self.flush(id);
                         self.install(established, tunnel_id, endpoint, *id, false, now);
+                        self.deliver_early(tunnel_id);
                     }
                     Err(e) => {
                         eprintln!("handshake from {endpoint} failed: {e:?}");
                         if let Some(tunnel_id) = session.tunnel_id.take() {
+                            drop(self.shared.table.take_early(tunnel_id));
                             self.allocator.release(tunnel_id);
                         }
                         self.sessions.remove(id);
@@ -443,8 +456,8 @@ impl Control {
         }
     }
 
-    /// A handshake completed. For the initiator, that means the responder
-    /// acknowledged message 3, so the tunnel can be used for sending.
+    /// A handshake's transport completed (for the initiator: the responder
+    /// acknowledged message 3).
     fn finish(&mut self, id: &HandshakeId) {
         let Some(session) = self.sessions.remove(id) else {
             return;
@@ -461,10 +474,28 @@ impl Control {
 
     /// Abort a handshake. An initiator tries the next endpoint, if any.
     fn fail(&mut self, id: &HandshakeId, now: Instant) {
+        // the initiator's tunnel is installed once it sent message 3; if
+        // the acknowledgement never arrives, the tunnel's own lifecycle
+        // takes care of a dead peer
+        if self.sessions.get(id).is_some_and(|s| {
+            matches!(
+                s.role,
+                Role::Initiating {
+                    initiator: None,
+                    ..
+                }
+            )
+        }) {
+            self.finish(id);
+            return;
+        }
         let Some(session) = self.sessions.remove(id) else {
             return;
         };
         if let Some(tunnel_id) = session.tunnel_id {
+            // a responder that never got message 3: nothing will arrive
+            // for this ID anymore
+            drop(self.shared.table.take_early(tunnel_id));
             self.allocator.release(tunnel_id);
         }
         if let Role::Initiating {
@@ -558,6 +589,10 @@ impl Control {
         now: Instant,
     ) {
         let peer = established.peer.address;
+        let rekey = self
+            .peers
+            .get(&peer)
+            .is_some_and(|p| p.tunnels.iter().any(|t| t.confirmed));
         let tunnel = Arc::new(DataTunnel::new(DataTunnelParams {
             id: tunnel_id,
             remote_id: TunnelId::from_raw(established.remote_tunnel_id),
@@ -586,35 +621,13 @@ impl Control {
                 rekeyed: false,
                 peer_not_after: established.peer.not_after,
                 unanswered_since: None,
-                // the responder installs after verifying message 3, so it
-                // knows the initiator has the tunnel too
-                confirmed: !initiator,
+                confirmed: !(initiator && rekey),
             });
         eprintln!(
             "tunnel to {peer} ({}) at {endpoint} established as {}",
             established.peer.name,
             if initiator { "initiator" } else { "responder" }
         );
-        if !initiator {
-            self.update_route(peer);
-            self.flush_pending(peer);
-        }
-    }
-
-    /// The responder confirmed a tunnel we initiated: start sending through
-    /// it.
-    fn confirm(&mut self, peer: Ipv6Addr, handshake_id: HandshakeId) {
-        let Some(info) = self.peers.get_mut(&peer).and_then(|p| {
-            p.tunnels
-                .iter_mut()
-                .find(|t| t.handshake_id == handshake_id)
-        }) else {
-            return;
-        };
-        if info.confirmed {
-            return;
-        }
-        info.confirmed = true;
         self.update_route(peer);
         self.flush_pending(peer);
     }
@@ -648,6 +661,50 @@ impl Control {
         {
             self.peers.remove(&peer);
         }
+    }
+
+    /// The responder confirmed a rekeyed tunnel we initiated: send through it.
+    fn confirm(&mut self, peer: Ipv6Addr, handshake_id: HandshakeId) {
+        let Some(info) = self.peers.get_mut(&peer).and_then(|p| {
+            p.tunnels
+                .iter_mut()
+                .find(|t| t.handshake_id == handshake_id)
+        }) else {
+            return;
+        };
+        if !info.confirmed {
+            info.confirmed = true;
+            self.update_route(peer);
+        }
+    }
+
+    /// Deliver data that arrived for a tunnel before it was installed.
+    fn deliver_early(&mut self, tunnel_id: TunnelId) {
+        let packets = self.shared.table.take_early(tunnel_id);
+        if packets.is_empty() {
+            return;
+        }
+        let Some(mut output) = Output::new(self.shared.output_pool) else {
+            return;
+        };
+        let mut gro = Coalescer::default();
+        let mut ctx = RxContext {
+            table: &self.shared.table,
+            output_pool: self.shared.output_pool,
+            control: &self.shared.control,
+            tick: self.shared.tick(),
+            stats: &mut self.rx_stats,
+        };
+        for mut packet in packets {
+            handle_datagram(
+                packet.src,
+                &mut packet.datagram,
+                &mut output,
+                &mut gro,
+                &mut ctx,
+            );
+        }
+        self.tun.write(&mut std::iter::once(output));
     }
 
     /// Send packets that were queued while there was no tunnel.
@@ -732,16 +789,11 @@ impl Control {
                     self.remove_tunnel(peer, index, "closed");
                     continue;
                 }
-                // data from the responder confirms the tunnel too, in case
-                // its acknowledgement of message 3 got lost
+
+                // data from the responder confirms a rekeyed tunnel as well
                 if !info.confirmed && t.last_rx_data() > 0 {
                     let handshake_id = info.handshake_id;
-                    if let Some(session) = self.sessions.get_mut(&handshake_id) {
-                        session.transport.confirm();
-                        self.finish(&handshake_id);
-                    } else {
-                        self.confirm(peer, handshake_id);
-                    }
+                    self.confirm(peer, handshake_id);
                     continue;
                 }
 

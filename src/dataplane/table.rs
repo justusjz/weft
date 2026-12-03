@@ -13,11 +13,15 @@
 
 use std::{
     collections::VecDeque,
-    net::Ipv6Addr,
-    sync::{Arc, OnceLock},
+    net::{Ipv6Addr, SocketAddr},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use arc_swap::ArcSwapOption;
+use crossbeam_queue::ArrayQueue;
 
 use crate::dataplane::tunnel::{DataTunnel, TunnelId};
 
@@ -31,6 +35,24 @@ pub struct TunnelTable {
     /// Chunks of slots, allocated on first use.
     chunks: Box<[OnceLock<Chunk>]>,
     by_overlay: papaya::HashMap<Ipv6Addr, Arc<DataTunnel>>,
+    /// Queues for data that arrives for a tunnel the responder is still
+    /// finishing, see `reserve_early`.
+    early: papaya::HashMap<TunnelId, Arc<EarlyQueue>>,
+}
+
+/// At most this many packets and bytes are queued per handshake.
+const EARLY_PACKETS: usize = 32;
+const EARLY_BYTES: usize = 64 * 1024;
+
+/// Data that arrived before its tunnel was installed.
+pub struct EarlyPacket {
+    pub src: SocketAddr,
+    pub datagram: Vec<u8>,
+}
+
+struct EarlyQueue {
+    packets: ArrayQueue<EarlyPacket>,
+    bytes: AtomicUsize,
 }
 
 impl Default for TunnelTable {
@@ -44,6 +66,51 @@ impl TunnelTable {
         TunnelTable {
             chunks: (0..CHUNKS).map(|_| OnceLock::new()).collect(),
             by_overlay: papaya::HashMap::new(),
+            early: papaya::HashMap::new(),
+        }
+    }
+
+    /// Control thread only: the responder sent message 2 with tunnel ID
+    /// `id`, but can only install the tunnel once message 3 arrived. Data
+    /// the initiator sends right after message 3 can overtake it, so queue
+    /// such data until then.
+    pub fn reserve_early(&self, id: TunnelId) {
+        self.early.pin().insert(
+            id,
+            Arc::new(EarlyQueue {
+                packets: ArrayQueue::new(EARLY_PACKETS),
+                bytes: AtomicUsize::new(0),
+            }),
+        );
+    }
+
+    /// Queue a data packet for a reserved tunnel ID. Returns `false` if the
+    /// ID isn't reserved or its queue is full.
+    pub fn push_early(&self, id: TunnelId, src: SocketAddr, datagram: &[u8]) -> bool {
+        let early = self.early.pin();
+        let Some(queue) = early.get(&id) else {
+            return false;
+        };
+        let reserved = queue.bytes.fetch_add(datagram.len(), Ordering::Relaxed);
+        if reserved + datagram.len() > EARLY_BYTES {
+            queue.bytes.fetch_sub(datagram.len(), Ordering::Relaxed);
+            return false;
+        }
+        queue
+            .packets
+            .push(EarlyPacket {
+                src,
+                datagram: datagram.to_vec(),
+            })
+            .is_ok()
+    }
+
+    /// Control thread only: end the reservation and return what was
+    /// queued, in arrival order.
+    pub fn take_early(&self, id: TunnelId) -> Vec<EarlyPacket> {
+        match self.early.pin().remove(&id) {
+            Some(queue) => std::iter::from_fn(|| queue.packets.pop()).collect(),
+            None => Vec::new(),
         }
     }
 
@@ -241,6 +308,48 @@ mod tests {
         // removing the old tunnel keeps the new route
         table.remove(old).unwrap();
         assert_eq!(table.with_overlay(&ip(7), |t| t.id()), Some(new));
+    }
+
+    #[test]
+    fn early_queue() {
+        let table = TunnelTable::new();
+        let id = TunnelId::new(3, 0);
+        let src: SocketAddr = "[::1]:1".parse().unwrap();
+        // not reserved: nothing is queued
+        assert!(!table.push_early(id, src, b"x"));
+        table.reserve_early(id);
+        assert!(table.push_early(id, src, b"first"));
+        assert!(table.push_early(id, src, b"second"));
+        // another ID is unaffected
+        assert!(!table.push_early(TunnelId::new(3, 1), src, b"x"));
+        let queued: Vec<Vec<u8>> = table
+            .take_early(id)
+            .into_iter()
+            .map(|p| p.datagram)
+            .collect();
+        assert_eq!(queued, [b"first".to_vec(), b"second".to_vec()]);
+        // the reservation ends with take_early
+        assert!(!table.push_early(id, src, b"x"));
+        assert!(table.take_early(id).is_empty());
+    }
+
+    #[test]
+    fn early_queue_is_bounded() {
+        let table = TunnelTable::new();
+        let id = TunnelId::new(3, 0);
+        let src: SocketAddr = "[::1]:1".parse().unwrap();
+        table.reserve_early(id);
+        let mut queued = 0;
+        while table.push_early(id, src, &[0; 1500]) {
+            queued += 1;
+        }
+        // 32 packets would be 48000 bytes, which fits into 64 KiB
+        assert_eq!(queued, EARLY_PACKETS);
+        let id = TunnelId::new(4, 0);
+        table.reserve_early(id);
+        assert!(table.push_early(id, src, &[0; 60_000]));
+        assert!(!table.push_early(id, src, &[0; 10_000]));
+        assert!(table.push_early(id, src, &[0; 1_000]));
     }
 
     #[test]
