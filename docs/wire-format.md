@@ -315,6 +315,9 @@ pre-shared key in the future. After deriving the keys, the shared secrets and `p
 
 ### Tunnel Selection
 
+Direct tunnels are always preferred over relayed ones (see Relays); the rules below apply among
+tunnels of the same kind.
+
 Two peers can have several tunnels at the same time: during a rekey, or when both started a
 handshake at once. All of them can receive data, but each peer sends through the tunnel with the
 highest `(timestamp, handshake ID)`, where the timestamp is the one from message 1 and handshake
@@ -425,12 +428,13 @@ of unknown types are dropped.
 | 0   | `type`    | uint                                                                     |
 | 1   | `overlay` | bstr, an overlay address (16 bytes)                                      |
 | 2   | `addrs`   | array of bstr, underlay addresses: IPv6 address (IPv4 as IPv4-mapped) and port in big endian (18 bytes each), at most 32 |
+| 3   | `relays`  | array of bstr, overlay addresses (16 bytes each), at most 32; optional, absent means empty |
 
 | Type | Message  | Fields             | Direction           |
 |------|----------|--------------------|---------------------|
-| 1    | Report   | `addrs`            | node → lighthouse   |
+| 1    | Report   | `addrs`, `relays`  | node → lighthouse   |
 | 2    | Query    | `overlay`          | node → lighthouse   |
-| 3    | Answer   | `overlay`, `addrs` | lighthouse → node   |
+| 3    | Answer   | `overlay`, `addrs`, `relays` | lighthouse → node |
 | 4    | Punch    | `overlay`, `addrs` | lighthouse → node   |
 | 5    | RelayRegister | (none)        | node → relay        |
 | 6    | NotARelay | (none)            | relay → node        |
@@ -444,16 +448,16 @@ Lighthouses tell nodes where to reach other nodes. Every node keeps a tunnel to 
 and sends it a Report as soon as the tunnel is up, then periodically (recommended: every 30 s;
 this also keeps the tunnel in use, so it is rekeyed). The Report lists underlay addresses the
 node can be reached at in addition to the one the lighthouse sees, e.g. port forwardings; it is
-often empty. The lighthouse attributes it to the peer of the tunnel it arrived on, so that nodes
+often empty, and the node's relays (see Relays). The lighthouse attributes it to the peer of the tunnel it arrived on, so that nodes
 can only report addresses for themselves, and forgets it after a while without a new one
 (recommended: 90 s).
 
 To reach a peer it has no address for, a node sends a Query to all lighthouses (recommended:
 again every second, for up to 5 s). A lighthouse answers with the endpoint of its tunnel to the
 peer first (the address the peer's NAT shows), then the reported addresses, then any it has
-configured; an empty list means it doesn't know the peer. The node takes the first non-empty
-Answer and tries all of its addresses at once (see Endpoints), and gives up once all lighthouses
-answered with an empty list. Nodes only accept Answers from lighthouses, and only lighthouses
+configured, and the peer's relays; empty lists mean it doesn't know the peer. The node takes the
+first non-empty Answer and connects (see Relays, Connecting), and gives up once all lighthouses
+answered with empty lists. Nodes only accept Answers from lighthouses, and only lighthouses
 accept Reports and Queries.
 
 ### Hole Punching
@@ -510,3 +514,13 @@ A node accepts datagrams delivered by a relay R from a sender X only if R is one
 relays (it chose to be reachable through R), or if it reaches X through R itself, in a handshake
 or tunnel. Otherwise, any node could deliver datagrams "through itself" that the node never asked
 for, e.g. copies of a direct tunnel's datagrams, which roaming would then follow.
+
+### Connecting
+
+A node connects to a peer with two handshakes in parallel: one to all of the peer's direct
+addresses at once (see Endpoints), and one through all of its relays at once, if it has any.
+Both may succeed; then the direct tunnel is used, and the relayed one stays as a fallback until
+it expires unused (see Tunnel Selection, where direct tunnels rank above relayed ones).
+
+When a relayed tunnel is rekeyed, the initiator also tries the peer's direct addresses again, so
+that the connection moves to the direct path as soon as that works.

@@ -152,6 +152,7 @@ pub struct Reload {
 /// A node's report, kept by a lighthouse.
 struct Record {
     addrs: Vec<SocketAddr>,
+    relays: Vec<Ipv6Addr>,
     updated: Instant,
 }
 
@@ -250,17 +251,26 @@ struct TunnelInfo {
 }
 
 impl TunnelInfo {
-    /// The order for choosing the sending tunnel.
-    fn rank(&self) -> (u64, u64) {
-        (self.timestamp, u64::from_be_bytes(self.handshake_id))
+    /// The order for choosing the sending tunnel: direct tunnels first.
+    fn rank(&self) -> (bool, u64, u64) {
+        (
+            !self.tunnel.endpoint().is_relayed(),
+            self.timestamp,
+            u64::from_be_bytes(self.handshake_id),
+        )
     }
 }
 
 #[derive(Default)]
 struct Peer {
     tunnels: Vec<TunnelInfo>,
-    /// The handshake we're running as initiator, if any.
-    initiating: Option<HandshakeId>,
+    /// The handshakes we're running as initiator: at most one directly and
+    /// one through relays.
+    initiating: Vec<HandshakeId>,
+    /// How the peer was last known to be reachable (from the configuration
+    /// or a lighthouse), for rekeys.
+    addrs: Vec<SocketAddr>,
+    relays: Vec<Ipv6Addr>,
 }
 
 /// Where the control thread's packets go. In production, that's the UDP
@@ -483,23 +493,15 @@ impl Control {
             let peers: Vec<Ipv6Addr> = self.peers.keys().copied().collect();
             for peer in peers {
                 let p = self.peers.get_mut(&peer).unwrap();
-                if p.initiating.is_some() || p.tunnels.is_empty() {
+                if !p.initiating.is_empty() || p.tunnels.is_empty() {
                     continue;
                 }
                 for info in &mut p.tunnels {
                     info.rekeyed = true;
                 }
-                let mut endpoints = Vec::new();
                 if let Some(endpoint) = self.shared.table.with_overlay(&peer, |t| t.endpoint()) {
-                    endpoints.push(endpoint);
+                    self.rekey(peer, endpoint, now);
                 }
-                for &e in self.hosts.get(&peer).into_iter().flatten() {
-                    let e = Endpoint::from(e);
-                    if !endpoints.iter().any(|x| x.same_path(&e)) {
-                        endpoints.push(e);
-                    }
-                }
-                self.start_handshake(peer, endpoints, now);
             }
         }
         eprintln!(
@@ -793,10 +795,8 @@ impl Control {
             return;
         };
         if let Role::Initiating { peer, .. } = session.role {
-            if let Some(p) = self.peers.get_mut(&peer)
-                && p.initiating == Some(*id)
-            {
-                p.initiating = None;
+            if let Some(p) = self.peers.get_mut(&peer) {
+                p.initiating.retain(|h| h != id);
             }
             self.confirm(peer, *id);
         }
@@ -832,7 +832,7 @@ impl Control {
         } = session.role
         {
             if let Some(p) = self.peers.get_mut(&peer) {
-                p.initiating = None;
+                p.initiating.retain(|h| h != id);
             }
             let remaining: Vec<Endpoint> = match bad {
                 Some(bad) => candidates.into_iter().filter(|c| !c.same_path(&bad)).collect(),
@@ -840,7 +840,11 @@ impl Control {
             };
             if !remaining.is_empty() {
                 self.start_handshake(peer, remaining, now);
-            } else if self.peers.get(&peer).is_none_or(|p| p.tunnels.is_empty()) {
+            } else if self
+                .peers
+                .get(&peer)
+                .is_none_or(|p| p.tunnels.is_empty() && p.initiating.is_empty())
+            {
                 eprintln!("no tunnel to {peer}: handshake failed");
                 drop(self.shared.pending.take(&peer));
             }
@@ -851,21 +855,22 @@ impl Control {
         if self
             .peers
             .get(&peer)
-            .is_some_and(|p| p.initiating.is_some())
+            .is_some_and(|p| !p.initiating.is_empty())
         {
             return;
         }
-        let mut endpoints = self.hosts.get(&peer).cloned().unwrap_or_default();
+        let mut addrs = self.hosts.get(&peer).cloned().unwrap_or_default();
+        let mut relays = Vec::new();
         if self.lighthouse.am_lighthouse {
             for addr in self.locate(peer) {
-                if !endpoints.contains(&addr) {
-                    endpoints.push(addr);
+                if !addrs.contains(&addr) {
+                    addrs.push(addr);
                 }
             }
+            relays = self.relays_of(peer);
         }
-        if !endpoints.is_empty() {
-            let endpoints = endpoints.into_iter().map(Endpoint::from).collect();
-            self.start_handshake(peer, endpoints, now);
+        if !addrs.is_empty() || !relays.is_empty() {
+            self.connect(peer, addrs, relays, now);
         } else if self.reports_lighthouses() && !self.lighthouse.lighthouses.contains(&peer) {
             if !self.lookups.contains_key(&peer) {
                 self.lookups.insert(
@@ -881,6 +886,65 @@ impl Control {
         } else {
             eprintln!("no tunnel to {peer}: no known endpoint");
             drop(self.shared.pending.take(&peer));
+        }
+    }
+
+    /// Start handshakes with `peer`: one to all of its direct addresses, and
+    /// one through its relays, in parallel. Once both tunnels are up, the
+    /// direct one is preferred; the relayed one stays as a fallback until
+    /// it expires unused.
+    fn connect(
+        &mut self,
+        peer: Ipv6Addr,
+        addrs: Vec<SocketAddr>,
+        relays: Vec<Ipv6Addr>,
+        now: Instant,
+    ) {
+        let us = self.shared.our_overlay;
+        let relays: Vec<Ipv6Addr> = relays.into_iter().filter(|&r| r != us && r != peer).collect();
+        let p = self.peers.entry(peer).or_default();
+        p.addrs = addrs.clone();
+        p.relays = relays.clone();
+        if !addrs.is_empty() {
+            let endpoints = addrs.into_iter().map(Endpoint::from).collect();
+            self.start_handshake(peer, endpoints, now);
+        }
+        if !relays.is_empty() {
+            for &relay in &relays {
+                // until the tunnel to the relay is up, the handshake's
+                // retransmissions go nowhere
+                if self.shared.table.with_overlay(&relay, |_| ()).is_none() {
+                    self.need_tunnel(relay, now);
+                }
+            }
+            let endpoints = relays
+                .into_iter()
+                .map(|relay| Endpoint::Relay { relay, peer })
+                .collect();
+            self.start_handshake(peer, endpoints, now);
+        }
+    }
+
+    /// Rekey the tunnel at `current`: directly (to its endpoint, or the
+    /// known addresses), and through the relay too if it's relayed, so that
+    /// a relayed tunnel moves to the direct path once that works.
+    fn rekey(&mut self, peer: Ipv6Addr, current: Endpoint, now: Instant) {
+        let known = self.peers.get(&peer).map(|p| p.addrs.clone()).unwrap_or_default();
+        let mut direct: Vec<Endpoint> = Vec::new();
+        if !current.is_relayed() {
+            direct.push(current);
+        }
+        for &addr in self.hosts.get(&peer).into_iter().flatten().chain(&known) {
+            let addr = Endpoint::from(addr);
+            if !direct.iter().any(|d| d.same_path(&addr)) {
+                direct.push(addr);
+            }
+        }
+        if !direct.is_empty() {
+            self.start_handshake(peer, direct, now);
+        }
+        if current.is_relayed() {
+            self.start_handshake(peer, vec![current], now);
         }
     }
 
@@ -924,7 +988,7 @@ impl Control {
                 finished_at: None,
             },
         );
-        self.peers.entry(peer).or_default().initiating = Some(id);
+        self.peers.entry(peer).or_default().initiating.push(id);
         self.update_accepted_relays();
         self.flush(&id);
     }
@@ -1032,7 +1096,7 @@ impl Control {
         if self
             .peers
             .get(&peer)
-            .is_some_and(|p| p.tunnels.is_empty() && p.initiating.is_none())
+            .is_some_and(|p| p.tunnels.is_empty() && p.initiating.is_empty())
         {
             self.peers.remove(&peer);
         }
@@ -1184,22 +1248,29 @@ impl Control {
             return;
         };
         match message {
-            Message::Report { addrs } if self.lighthouse.am_lighthouse => {
+            Message::Report { addrs, relays } if self.lighthouse.am_lighthouse => {
                 self.records.insert(
                     from,
                     Record {
                         addrs,
+                        relays,
                         updated: now,
                     },
                 );
             }
             Message::Query { overlay } if self.lighthouse.am_lighthouse => {
                 let addrs = self.locate(overlay);
-                let known = !addrs.is_empty();
-                self.send_message(from, &Message::Answer { overlay, addrs }, now);
+                let relays = self.relays_of(overlay);
+                let direct = !addrs.is_empty();
+                let answer = Message::Answer {
+                    overlay,
+                    addrs,
+                    relays,
+                };
+                self.send_message(from, &answer, now);
                 // the requester's handshake is on its way: let the target
                 // open its NAT for it
-                if known && overlay != self.shared.our_overlay {
+                if direct && overlay != self.shared.our_overlay {
                     let addrs = self.locate(from);
                     self.send_message(
                         overlay,
@@ -1211,8 +1282,12 @@ impl Control {
                     );
                 }
             }
-            Message::Answer { overlay, addrs } if self.lighthouse.lighthouses.contains(&from) => {
-                self.handle_answer(from, overlay, addrs, now);
+            Message::Answer {
+                overlay,
+                addrs,
+                relays,
+            } if self.lighthouse.lighthouses.contains(&from) => {
+                self.handle_answer(from, overlay, addrs, relays, now);
             }
             Message::RelayRegister if self.relay.am_relay => {
                 if self.registrations.insert(from, now).is_none() {
@@ -1276,12 +1351,13 @@ impl Control {
         lighthouse: Ipv6Addr,
         overlay: Ipv6Addr,
         addrs: Vec<SocketAddr>,
+        relays: Vec<Ipv6Addr>,
         now: Instant,
     ) {
         let Some(lookup) = self.lookups.get_mut(&overlay) else {
             return;
         };
-        if addrs.is_empty() {
+        if addrs.is_empty() && relays.is_empty() {
             lookup.unknown_to.insert(lighthouse);
             if lookup.unknown_to.len() == self.lighthouse.lighthouses.len() {
                 self.lookups.remove(&overlay);
@@ -1291,7 +1367,7 @@ impl Control {
             return;
         }
         self.lookups.remove(&overlay);
-        if self.peers.get(&overlay).is_some_and(|p| p.initiating.is_some()) {
+        if self.peers.get(&overlay).is_some_and(|p| !p.initiating.is_empty()) {
             return;
         }
         if self.shared.table.with_overlay(&overlay, |_| ()).is_some() {
@@ -1299,8 +1375,15 @@ impl Control {
             self.flush_pending(overlay, now);
             return;
         }
-        let addrs = addrs.into_iter().map(Endpoint::from).collect();
-        self.start_handshake(overlay, addrs, now);
+        self.connect(overlay, addrs, relays, now);
+    }
+
+    /// Lighthouse: the relays a node reported.
+    fn relays_of(&self, overlay: Ipv6Addr) -> Vec<Ipv6Addr> {
+        self.records
+            .get(&overlay)
+            .map(|r| r.relays.clone())
+            .unwrap_or_default()
     }
 
     /// Tell the data plane which relayed datagrams we accept: anything
@@ -1333,13 +1416,22 @@ impl Control {
     /// to them in use); as a relay, forget nodes that stopped registering.
     fn relay_timeouts(&mut self, now: Instant) {
         if !self.relay.relays.is_empty() && now >= self.next_registration {
-            self.next_registration = now + self.timers.report;
+            let mut all = true;
             for relay in self.relay.relays.clone() {
                 if !self.send_message(relay, &Message::RelayRegister, now) {
                     // registered once the tunnel is up
                     self.need_tunnel(relay, now);
+                    all = false;
                 }
             }
+            // a relay we can't reach yet (e.g. not known to the lighthouses
+            // yet, as it started after us) is tried again soon
+            self.next_registration = now
+                + if all {
+                    self.timers.report
+                } else {
+                    self.timers.lookup_timeout
+                };
         }
         let expiry = self.timers.report_expiry;
         let targets = self.shared.relay.targets.pin();
@@ -1382,8 +1474,11 @@ impl Control {
     }
 
     fn report_to(&mut self, lighthouse: Ipv6Addr, now: Instant) {
-        let addrs = self.lighthouse.advertise.clone();
-        self.send_message(lighthouse, &Message::Report { addrs }, now);
+        let report = Message::Report {
+            addrs: self.lighthouse.advertise.clone(),
+            relays: self.relay.relays.clone(),
+        };
+        self.send_message(lighthouse, &report, now);
     }
 
     fn lighthouse_timeouts(&mut self, now: Instant) {
@@ -1438,7 +1533,7 @@ impl Control {
                 let Some(p) = self.peers.get_mut(&peer) else {
                     break;
                 };
-                let initiating = p.initiating.is_some();
+                let initiating = !p.initiating.is_empty();
                 let info = &mut p.tunnels[index];
                 let t = info.tunnel.clone();
 
@@ -1502,14 +1597,7 @@ impl Control {
                 {
                     info.rekeyed = true;
                     // the current endpoint keeps its local address
-                    let mut endpoints = vec![t.endpoint()];
-                    for &e in self.hosts.get(&peer).into_iter().flatten() {
-                        let e = Endpoint::from(e);
-                        if !endpoints.iter().any(|x| x.same_path(&e)) {
-                            endpoints.push(e);
-                        }
-                    }
-                    self.start_handshake(peer, endpoints, now);
+                    self.rekey(peer, t.endpoint(), now);
                 }
             }
         }

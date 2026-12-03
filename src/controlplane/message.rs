@@ -12,6 +12,7 @@ pub const PAYLOAD_TYPE: u8 = 0x10;
 const KEY_TYPE: u64 = 0;
 const KEY_OVERLAY: u64 = 1;
 const KEY_ADDRS: u64 = 2;
+const KEY_RELAYS: u64 = 3;
 
 const TYPE_REPORT: u64 = 1;
 const TYPE_QUERY: u64 = 2;
@@ -30,15 +31,19 @@ pub const MAX_ADDRS: usize = 32;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
     /// Node → lighthouse: underlay addresses we can be reached at, in
-    /// addition to the one the lighthouse sees.
-    Report { addrs: Vec<SocketAddr> },
+    /// addition to the one the lighthouse sees, and our relays.
+    Report {
+        addrs: Vec<SocketAddr>,
+        relays: Vec<Ipv6Addr>,
+    },
     /// Node → lighthouse: where can `overlay` be reached?
     Query { overlay: Ipv6Addr },
-    /// Lighthouse → node: `overlay` can be reached at `addrs` (empty if
-    /// unknown).
+    /// Lighthouse → node: `overlay` can be reached at `addrs` and through
+    /// `relays` (both empty if unknown).
     Answer {
         overlay: Ipv6Addr,
         addrs: Vec<SocketAddr>,
+        relays: Vec<Ipv6Addr>,
     },
     /// Lighthouse → node: `overlay` at `addrs` is about to contact you;
     /// send it a few packets so that your NAT lets its handshake in.
@@ -85,6 +90,28 @@ fn decode_addrs(value: Option<&Value>) -> Option<Vec<SocketAddr>> {
     array.iter().map(decode_addr).collect()
 }
 
+fn encode_overlays(overlays: &[Ipv6Addr]) -> Value {
+    Value::Array(
+        overlays
+            .iter()
+            .take(MAX_ADDRS)
+            .map(|o| Value::Bytes(o.octets().to_vec()))
+            .collect(),
+    )
+}
+
+/// An optional list of overlay addresses (absent: empty).
+fn decode_overlays(value: Option<&Value>) -> Option<Vec<Ipv6Addr>> {
+    let Some(value) = value else {
+        return Some(Vec::new());
+    };
+    let array = value.as_array()?;
+    if array.len() > MAX_ADDRS {
+        return None;
+    }
+    array.iter().map(|v| decode_overlay(Some(v))).collect()
+}
+
 fn decode_overlay(value: Option<&Value>) -> Option<Ipv6Addr> {
     let bytes: [u8; 16] = value?.as_bytes()?.as_slice().try_into().ok()?;
     Some(Ipv6Addr::from(bytes))
@@ -96,21 +123,31 @@ impl Message {
         let mut fields = Vec::new();
         let mut field = |key: u64, value: Value| fields.push((Value::from(key), value));
         match self {
-            Message::Report { addrs } => {
+            Message::Report { addrs, relays } => {
                 field(KEY_TYPE, TYPE_REPORT.into());
                 field(KEY_ADDRS, encode_addrs(addrs));
+                if !relays.is_empty() {
+                    field(KEY_RELAYS, encode_overlays(relays));
+                }
             }
             Message::Query { overlay } => {
                 field(KEY_TYPE, TYPE_QUERY.into());
                 field(KEY_OVERLAY, Value::Bytes(overlay.octets().to_vec()));
             }
-            Message::Answer { overlay, addrs } | Message::Punch { overlay, addrs } => {
-                let kind = if matches!(self, Message::Answer { .. }) {
-                    TYPE_ANSWER
-                } else {
-                    TYPE_PUNCH
-                };
-                field(KEY_TYPE, kind.into());
+            Message::Answer {
+                overlay,
+                addrs,
+                relays,
+            } => {
+                field(KEY_TYPE, TYPE_ANSWER.into());
+                field(KEY_OVERLAY, Value::Bytes(overlay.octets().to_vec()));
+                field(KEY_ADDRS, encode_addrs(addrs));
+                if !relays.is_empty() {
+                    field(KEY_RELAYS, encode_overlays(relays));
+                }
+            }
+            Message::Punch { overlay, addrs } => {
+                field(KEY_TYPE, TYPE_PUNCH.into());
                 field(KEY_OVERLAY, Value::Bytes(overlay.octets().to_vec()));
                 field(KEY_ADDRS, encode_addrs(addrs));
             }
@@ -137,6 +174,7 @@ impl Message {
         Some(match kind {
             TYPE_REPORT => Message::Report {
                 addrs: decode_addrs(get(KEY_ADDRS))?,
+                relays: decode_overlays(get(KEY_RELAYS))?,
             },
             TYPE_QUERY => Message::Query {
                 overlay: decode_overlay(get(KEY_OVERLAY))?,
@@ -144,6 +182,7 @@ impl Message {
             TYPE_ANSWER => Message::Answer {
                 overlay: decode_overlay(get(KEY_OVERLAY))?,
                 addrs: decode_addrs(get(KEY_ADDRS))?,
+                relays: decode_overlays(get(KEY_RELAYS))?,
             },
             TYPE_PUNCH => Message::Punch {
                 overlay: decode_overlay(get(KEY_OVERLAY))?,
@@ -172,16 +211,27 @@ mod tests {
             "192.0.2.1:4242".parse().unwrap(),
             "[2001:db8::1]:4243".parse().unwrap(),
         ];
+        let relays: Vec<Ipv6Addr> = vec!["fd00::5".parse().unwrap(), "fd00::6".parse().unwrap()];
         roundtrip(Message::Report {
             addrs: addrs.clone(),
+            relays: relays.clone(),
         });
-        roundtrip(Message::Report { addrs: vec![] });
+        roundtrip(Message::Report {
+            addrs: vec![],
+            relays: vec![],
+        });
         roundtrip(Message::Query {
             overlay: "fd00::7".parse().unwrap(),
         });
         roundtrip(Message::Answer {
             overlay: "fd00::7".parse().unwrap(),
             addrs: addrs.clone(),
+            relays,
+        });
+        roundtrip(Message::Answer {
+            overlay: "fd00::7".parse().unwrap(),
+            addrs: addrs.clone(),
+            relays: vec![],
         });
         roundtrip(Message::Punch {
             overlay: "fd00::8".parse().unwrap(),

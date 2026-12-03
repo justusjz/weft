@@ -1403,3 +1403,110 @@ fn registered_nodes_cant_send_through_the_relay_to_others() {
     assert!(sim.nodes[0].rx.relay_dropped > 0);
     assert_eq!(sim.nodes[0].rx.relayed, 0);
 }
+
+// --- relays found through lighthouses --------------------------------------
+
+/// Like `lighthouse_net`, plus a relay R (fd00::5, not behind a NAT) that B
+/// uses. A and B find each other (and R) through the lighthouse.
+fn relayed_lighthouse_net(f: impl Fn(usize, &mut NodeSpec)) -> Sim {
+    let r: Ipv6Addr = "fd00::5".parse().unwrap();
+    let mut specs = vec![];
+    let net = lighthouse_net(|i, s| {
+        if i == 2 {
+            s.relay.relays = vec![r];
+        }
+        f(i, s)
+    });
+    let mut relay = NodeSpec {
+        relay: Relays {
+            relays: vec![],
+            am_relay: true,
+        },
+        lighthouse: Lighthouses {
+            lighthouses: vec!["fd00::1".parse().unwrap()],
+            ..Lighthouses::default()
+        },
+        ..spec("fd00::5", "10.0.0.5:4242", "fd00::1", "10.0.0.1:4242")
+    };
+    f(3, &mut relay);
+    specs.push(relay);
+    let mut net = net;
+    for spec in specs {
+        let node = make_node(&net.cas, spec, net.start);
+        net.nodes.push(node);
+    }
+    net
+}
+
+fn path(sim: &Sim, i: usize, j: usize) -> Option<Endpoint> {
+    sim.nodes[i]
+        .shared
+        .table
+        .with_overlay(&sim.nodes[j].overlay, |t| t.endpoint())
+}
+
+#[test]
+fn relay_found_through_the_lighthouse() {
+    // B doesn't punch, so A's direct handshake never gets through B's NAT
+    let mut sim = relayed_lighthouse_net(|i, s| {
+        if i == 2 {
+            s.timers.punches = 0;
+        }
+    });
+    // R starts at the same time as B, so B may only find it on its second
+    // try, 5 s later
+    sim.advance(Duration::from_secs(7));
+    assert!(sim.nodes[3].control.registrations.contains_key(&sim.nodes[2].overlay));
+    sim.send(1, 2, b"hello B");
+    sim.advance(Duration::from_secs(2));
+    assert_eq!(sim.payloads(2), [b"hello B".to_vec()]);
+    assert!(matches!(path(&sim, 1, 2), Some(Endpoint::Relay { .. })));
+    sim.send(2, 1, b"hello A");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(1), [b"hello A".to_vec()]);
+}
+
+#[test]
+fn direct_tunnels_are_preferred() {
+    // hole punching works: both tunnels come up, traffic goes direct
+    let mut sim = relayed_lighthouse_net(|_, _| {});
+    sim.advance(Duration::from_secs(7));
+    sim.send(1, 2, b"first");
+    sim.advance(Duration::from_secs(3));
+    assert_eq!(sim.payloads(2), [b"first".to_vec()]);
+    assert!(matches!(path(&sim, 1, 2), Some(Endpoint::Udp(_))));
+    assert!(matches!(path(&sim, 2, 1), Some(Endpoint::Udp(_))));
+    let relayed_before = sim.nodes[3].rx.relayed;
+    for i in 0..10u8 {
+        sim.send(1, 2, &[i]);
+        sim.send(2, 1, &[i]);
+    }
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(2).len(), 11);
+    assert_eq!(sim.payloads(1).len(), 10);
+    // nothing of that went through R
+    assert_eq!(sim.nodes[3].rx.relayed, relayed_before);
+}
+
+#[test]
+fn relayed_tunnels_move_to_the_direct_path() {
+    // at first, only the relay works
+    let mut sim = relayed_lighthouse_net(|i, s| {
+        short_lifetime(s);
+        if i == 2 {
+            s.timers.punches = 0;
+        }
+    });
+    sim.advance(Duration::from_secs(7));
+    sim.send(1, 2, b"relayed");
+    sim.advance(Duration::from_secs(2));
+    assert!(matches!(path(&sim, 1, 2), Some(Endpoint::Relay { .. })));
+    // then B's NAT opens up; the next rekey finds the direct path
+    sim.nodes[2].restricted = false;
+    for i in 0..10u8 {
+        sim.send(1, 2, &[i]);
+        sim.advance(Duration::from_secs(10));
+    }
+    assert!(matches!(path(&sim, 1, 2), Some(Endpoint::Udp(_))));
+    assert_eq!(sim.payloads(2).len(), 11);
+}
