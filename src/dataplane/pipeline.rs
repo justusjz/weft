@@ -128,6 +128,35 @@ impl Output {
         self.buf.set_len(new_len);
     }
 
+    /// The last record, for patching it in place.
+    pub fn last_mut(&mut self) -> Option<&mut [u8]> {
+        if self.buf.is_empty() {
+            return None;
+        }
+        let at = self.last_record;
+        let len = u32::from_le_bytes(self.buf[at..at + RECORD_PREFIX].try_into().unwrap()) as usize;
+        Some(&mut self.buf[at + RECORD_PREFIX..at + RECORD_PREFIX + len])
+    }
+
+    /// Grow the last record by `additional` bytes and return the new tail
+    /// for writing, or `None` if it doesn't fit.
+    pub fn extend_last(&mut self, additional: usize) -> Option<&mut [u8]> {
+        if self.buf.is_empty() {
+            return None;
+        }
+        let start = self.buf.len();
+        let end = start.checked_add(additional)?;
+        let at = self.last_record;
+        let len = u32::from_le_bytes(self.buf[at..at + RECORD_PREFIX].try_into().unwrap()) as usize;
+        let new_len = u32::try_from(len + additional).ok()?;
+        if end > self.buf.capacity() {
+            return None;
+        }
+        self.buf.set_len(end);
+        self.buf[at..at + RECORD_PREFIX].copy_from_slice(&new_len.to_le_bytes());
+        Some(&mut self.buf[start..end])
+    }
+
     /// The current end of the output, to roll back to with `truncate`.
     pub fn mark(&self) -> OutputMark {
         OutputMark {
@@ -247,5 +276,22 @@ mod tests {
         // shrinking now applies to "ab" again
         out.shrink_last(1);
         assert_eq!(out.records().collect::<Vec<_>>(), [&b"a"[..]]);
+    }
+
+    #[test]
+    fn extend_and_patch_last() {
+        let pool = BufferPool::new(1, 32);
+        let mut out = Output::new(pool).unwrap();
+        assert!(out.last_mut().is_none());
+        assert!(out.extend_last(1).is_none());
+        out.push(1).unwrap().copy_from_slice(b"a");
+        out.push(2).unwrap().copy_from_slice(b"bc");
+        out.extend_last(3).unwrap().copy_from_slice(b"def");
+        out.last_mut().unwrap()[0] = b'B';
+        let records: Vec<&[u8]> = out.records().collect();
+        assert_eq!(records, [&b"a"[..], b"Bcdef"]);
+        // 1 + 5 bytes plus 2 prefixes = 14 used, 18 left
+        assert!(out.extend_last(19).is_none());
+        assert!(out.extend_last(18).is_some());
     }
 }

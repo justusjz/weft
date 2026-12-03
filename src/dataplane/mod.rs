@@ -1,5 +1,6 @@
 pub mod aead;
 pub mod buffer;
+pub mod gro;
 pub mod pending;
 pub mod pipeline;
 pub mod rx;

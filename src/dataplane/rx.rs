@@ -6,10 +6,10 @@
 //! virtio-net header (TUN is always opened with `IFF_VNET_HDR`). Handshake
 //! packets and control messages are passed on to the control thread.
 //!
-//! Coalescing into TUN superpackets (GRO) is not implemented yet; every
-//! packet is written on its own, with a "no segmentation" header. Since
-//! packets are authenticated, the header marks their checksums as valid, so
-//! the kernel doesn't verify them again.
+//! Consecutive TCP segments of a flow are coalesced into TUN superpackets
+//! (see `gro`). Other packets are written on their own; since they were
+//! authenticated, their header marks their checksums as valid, so the
+//! kernel doesn't verify them again.
 
 use std::net::{Ipv6Addr, SocketAddr};
 
@@ -17,6 +17,7 @@ use crossbeam_channel::Sender;
 
 use crate::dataplane::{
     buffer::BufferPool,
+    gro::Coalescer,
     pipeline::{ControlEvent, MessageMeta, Output, Work},
     table::TunnelTable,
     tunnel::{DataTunnel, OUTER_PACKET_TYPE_DATA, RecvError, decode_header},
@@ -25,8 +26,6 @@ use crate::dataplane::{
 /// Length of the virtio-net header in front of every TUN read and write
 /// (`struct virtio_net_hdr`, without `num_buffers`).
 pub const VIRTIO_NET_HDR_LEN: usize = 10;
-/// virtio-net header flag: the packet's checksums are known to be valid.
-const VIRTIO_NET_HDR_F_DATA_VALID: u8 = 2;
 
 const OUTER_PACKET_TYPE_INITIATE: u8 = 1;
 const OUTER_PACKET_TYPE_RESPOND: u8 = 2;
@@ -49,6 +48,8 @@ pub struct RxStats {
     pub control_dropped: u64,
     /// Output buffer pool exhausted or output full.
     pub no_space: u64,
+    /// Delivered segments merged into a previous one (GRO).
+    pub coalesced: u64,
 }
 
 pub struct RxContext<'a> {
@@ -76,21 +77,29 @@ pub fn handle_udp_work(work: Work, ctx: &mut RxContext) {
         pipeline.complete(ticket, None);
         return;
     };
+    let mut gro = Coalescer::default();
     for message in messages.iter_mut() {
         let MessageMeta::Udp { src, segment_size } = message.meta else {
             unreachable!("UDP work with non-UDP message");
         };
         let segment_size = (segment_size as usize).max(1);
         for datagram in message.buf.chunks_mut(segment_size) {
-            handle_datagram(src, datagram, &mut output, ctx);
+            handle_datagram(src, datagram, &mut output, &mut gro, ctx);
         }
     }
+    ctx.stats.coalesced += gro.coalesced;
     // return the receive buffers to their pool before waiting in the ring
     drop(messages);
     pipeline.complete(ticket, Some(output));
 }
 
-fn handle_datagram(src: SocketAddr, datagram: &mut [u8], output: &mut Output, ctx: &mut RxContext) {
+fn handle_datagram(
+    src: SocketAddr,
+    datagram: &mut [u8],
+    output: &mut Output,
+    gro: &mut Coalescer,
+    ctx: &mut RxContext,
+) {
     match datagram.first() {
         Some(&OUTER_PACKET_TYPE_DATA) => {}
         Some(&OUTER_PACKET_TYPE_INITIATE | &OUTER_PACKET_TYPE_RESPOND) => {
@@ -121,7 +130,7 @@ fn handle_datagram(src: SocketAddr, datagram: &mut [u8], output: &mut Output, ct
         if tunnel.endpoint() != src {
             tunnel.set_endpoint(src);
         }
-        Ok(deliver(tunnel, payload, output, ctx))
+        Ok(deliver(tunnel, payload, output, gro, ctx))
     });
     match result {
         None => ctx.stats.unknown_tunnel += 1,
@@ -134,7 +143,13 @@ fn handle_datagram(src: SocketAddr, datagram: &mut [u8], output: &mut Output, ct
 }
 
 /// Handle an authenticated, decrypted payload.
-fn deliver(tunnel: &DataTunnel, payload: &[u8], output: &mut Output, ctx: &mut RxContext) {
+fn deliver(
+    tunnel: &DataTunnel,
+    payload: &[u8],
+    output: &mut Output,
+    gro: &mut Coalescer,
+    ctx: &mut RxContext,
+) {
     let Some(&first) = payload.first() else {
         // an empty payload is a keepalive
         return;
@@ -152,17 +167,9 @@ fn deliver(tunnel: &DataTunnel, payload: &[u8], output: &mut Output, ctx: &mut R
                     return;
                 }
             };
-            match output.push(VIRTIO_NET_HDR_LEN + packet.len()) {
-                Some(record) => {
-                    // No segmentation. The packet was authenticated, so only
-                    // the peer could have produced it: tell the kernel not to
-                    // verify its checksums again.
-                    record[..VIRTIO_NET_HDR_LEN].fill(0);
-                    record[0] = VIRTIO_NET_HDR_F_DATA_VALID;
-                    record[VIRTIO_NET_HDR_LEN..].copy_from_slice(packet);
-                    ctx.stats.delivered += 1;
-                }
-                None => ctx.stats.no_space += 1,
+            match gro.append(output, packet) {
+                Ok(()) => ctx.stats.delivered += 1,
+                Err(_) => ctx.stats.no_space += 1,
             }
         }
         1 if first == 0x10 => {
@@ -361,7 +368,7 @@ mod tests {
 
     fn with_vnet_header(packet: &[u8]) -> Vec<u8> {
         let mut r = vec![0u8; VIRTIO_NET_HDR_LEN];
-        r[0] = VIRTIO_NET_HDR_F_DATA_VALID;
+        r[0] = crate::dataplane::gro::VIRTIO_NET_HDR_F_DATA_VALID;
         r.extend_from_slice(packet);
         r
     }
