@@ -49,12 +49,16 @@ pub struct Config {
     /// Static underlay addresses of peers (all are tried at once).
     #[serde(default)]
     pub hosts: BTreeMap<Ipv6Addr, Vec<SocketAddr>>,
-    /// Inbound firewall rules.
+    /// Inbound firewall rules: everything else is denied.
     #[serde(default)]
     pub inbound: Vec<FirewallRule>,
+    /// Outbound firewall rules: without any, everything is allowed; with
+    /// some, everything else is denied. `port` is the peer's port.
+    #[serde(default)]
+    pub outbound: Vec<FirewallRule>,
 }
 
-/// An inbound rule. It applies to peers with any of the `groups`, or with
+/// A firewall rule (inbound or outbound). It applies to peers with any of the `groups`, or with
 /// an overlay address in any of the `cidrs`, or to all peers if neither is
 /// given. Both in one rule is an error: write two rules instead, so that
 /// nobody expects both to be required.
@@ -127,7 +131,7 @@ impl Config {
                 }
             }
         }
-        for rule in &self.inbound {
+        for rule in self.inbound.iter().chain(&self.outbound) {
             if rule.port.is_some() && matches!(rule.proto, Protocol::Any | Protocol::Icmp) {
                 return Err(format!(
                     "a port only makes sense for tcp or udp rules: {rule:?}"
@@ -145,10 +149,10 @@ impl Config {
         Ok(())
     }
 
-    /// The inbound rules for the firewall.
+    /// The rules for the firewall.
     pub fn rules(&self) -> Rules {
-        Rules(
-            self.inbound
+        let convert = |rules: &[FirewallRule]| {
+            rules
                 .iter()
                 .map(|r| Rule {
                     protocol: match r.proto {
@@ -167,8 +171,12 @@ impl Config {
                         (None, None) => Peers::All,
                     },
                 })
-                .collect(),
-        )
+                .collect()
+        };
+        Rules {
+            inbound: convert(&self.inbound),
+            outbound: convert(&self.outbound),
+        }
     }
 }
 
@@ -208,6 +216,12 @@ cidrs = ["fd00::/120"]
 # from all peers
 [[inbound]]
 proto = "icmp"
+
+# once there's an outbound rule, everything else is denied outbound
+[[outbound]]
+proto = "tcp"
+port = 5432
+groups = ["databases"]
 "#;
 
     #[test]
@@ -228,14 +242,16 @@ proto = "icmp"
                 cidrs: None,
             }
         );
-        let rules = c.rules().0;
+        let rules = c.rules().inbound;
         assert_eq!(rules[0].peers, Peers::Groups(vec!["admins".into()]));
         assert_eq!(
             rules[1].peers,
             Peers::Cidrs(vec!["fd00::/120".parse().unwrap()])
         );
-        assert_eq!(rules[2].peers, Peers::All);
-        assert_eq!(rules[2].port, None);
+        let Rules { inbound, outbound } = c.rules();
+        assert_eq!(inbound[2].peers, Peers::All);
+        assert_eq!(inbound[2].port, None);
+        assert_eq!(outbound[0].port, Some(5432));
     }
 
     #[test]

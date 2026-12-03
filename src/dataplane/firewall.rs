@@ -1,9 +1,13 @@
 //! The inbound firewall and connection tracking.
 //!
-//! Inbound packets pass if the peer's rules allow them, or if they answer a
-//! connection we opened (conntrack). Outbound packets always pass; they
-//! create conntrack entries, but only if their replies wouldn't pass the
-//! rules anyway.
+//! All rules allow. Inbound, everything else is denied. Outbound, everything
+//! is allowed while there are no outbound rules; with at least one, the
+//! rest is denied.
+//!
+//! A packet a rule doesn't allow still passes if it belongs to a connection
+//! the other side's rules allowed (conntrack): replies to our connections
+//! inbound, replies to the peer's connections outbound. Packets only create
+//! conntrack entries if their replies wouldn't pass the rules anyway.
 //!
 //! The rules that apply to a peer are decided once per tunnel, from its
 //! certificate (groups or overlay address): `Rules::for_peer` turns them
@@ -87,55 +91,90 @@ pub enum Peers {
     Cidrs(Vec<Cidr>),
 }
 
-/// An inbound rule.
+/// A rule, for either direction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rule {
     pub protocol: Protocol,
-    /// Destination port (TCP and UDP only); `None` for any.
+    /// Destination port (TCP and UDP only): ours for inbound rules, the
+    /// peer's for outbound rules. `None` for any.
     pub port: Option<u16>,
     pub peers: Peers,
 }
 
-/// The configured inbound rules.
+/// The configured rules.
 #[derive(Clone, Debug, Default)]
-pub struct Rules(pub Vec<Rule>);
+pub struct Rules {
+    pub inbound: Vec<Rule>,
+    /// Empty: everything is allowed outbound.
+    pub outbound: Vec<Rule>,
+}
 
 impl Rules {
     /// The rules for a peer with this overlay address and these groups.
     pub fn for_peer(&self, overlay: Ipv6Addr, groups: &[String]) -> PeerRules {
-        let mut allow = Vec::new();
-        for rule in &self.0 {
-            let applies = match &rule.peers {
-                Peers::All => true,
-                Peers::Groups(g) => g.iter().any(|g| groups.contains(g)),
-                Peers::Cidrs(c) => c.iter().any(|c| c.contains(overlay)),
-            };
-            if applies && !allow.contains(&(rule.protocol, rule.port)) {
-                allow.push((rule.protocol, rule.port));
+        let allow = |rules: &[Rule]| {
+            let mut allow = Vec::new();
+            for rule in rules {
+                let applies = match &rule.peers {
+                    Peers::All => true,
+                    Peers::Groups(g) => g.iter().any(|g| groups.contains(g)),
+                    Peers::Cidrs(c) => c.iter().any(|c| c.contains(overlay)),
+                };
+                if applies && !allow.contains(&(rule.protocol, rule.port)) {
+                    allow.push((rule.protocol, rule.port));
+                }
             }
+            AllowList(allow)
+        };
+        PeerRules {
+            inbound: allow(&self.inbound),
+            outbound: (!self.outbound.is_empty()).then(|| allow(&self.outbound)),
         }
-        PeerRules { allow }
     }
 }
 
-/// What one peer may send us: protocol and port pairs.
+/// Protocol and port pairs a peer's packets may have in one direction.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct AllowList(Vec<(Protocol, Option<u16>)>);
+
+/// The rules for one peer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PeerRules {
-    allow: Vec<(Protocol, Option<u16>)>,
+    inbound: AllowList,
+    /// `None` if there are no outbound rules (everything is allowed).
+    outbound: Option<AllowList>,
 }
 
 impl PeerRules {
     /// Everything (for tests and test mode).
     pub fn allow_all() -> PeerRules {
         PeerRules {
-            allow: vec![(Protocol::Any, None)],
+            inbound: AllowList(vec![(Protocol::Any, None)]),
+            outbound: None,
         }
     }
 
     /// Whether an inbound packet with this flow passes the rules.
-    pub fn allows(&self, flow: &Flow) -> bool {
+    pub fn allows_inbound(&self, flow: &Flow) -> bool {
+        self.inbound.allows(flow)
+    }
+
+    pub fn has_outbound_rules(&self) -> bool {
+        self.outbound.is_some()
+    }
+
+    /// Whether an outgoing packet with this flow passes the rules.
+    pub fn allows_outbound(&self, flow: &Flow) -> bool {
+        self.outbound.as_ref().is_none_or(|o| o.allows(flow))
+    }
+}
+
+impl AllowList {
+    /// Rules match the protocol and the flow's destination port.
+    fn allows(&self, flow: &Flow) -> bool {
+        let allow = &self.0;
         let matches = |protocol: Protocol, port: Option<u16>| {
-            self.allow.iter().any(|&(p, rule_port)| {
+            allow.iter().any(|&(p, rule_port)| {
                 (p == Protocol::Any || p == protocol)
                     && (rule_port.is_none() || rule_port == port)
             })
@@ -150,7 +189,7 @@ impl PeerRules {
                 matches(protocol, Some(dst))
             }
             Flow::IcmpEcho { .. } | Flow::IcmpOther => matches(Protocol::Icmp, None),
-            Flow::Other { .. } => self.allow.contains(&(Protocol::Any, None)),
+            Flow::Other { .. } => allow.contains(&(Protocol::Any, None)),
             // errors are needed (e.g. Packet Too Big); fragments after the
             // first can't be reassembled without it, which was checked
             Flow::IcmpError | Flow::Fragment => true,
@@ -236,7 +275,7 @@ impl Flow {
         None
     }
 
-    /// The flow of the replies to an outgoing packet with this flow.
+    /// The flow of the replies to a packet with this flow.
     fn reply(&self) -> Option<Flow> {
         match *self {
             Flow::Ports { proto, src, dst } => Some(Flow::Ports {
@@ -250,14 +289,18 @@ impl Flow {
         }
     }
 
-    /// The conntrack key of an outgoing packet, or of an inbound reply
-    /// (`outgoing == false`), from our point of view: (protocol, our port,
-    /// the peer's port). ICMP echo uses the identifier as our port.
+    /// The conntrack key of a packet in either direction, from our point of
+    /// view: (protocol, our port, the peer's port). ICMP echo uses the
+    /// identifier as our port, and who sent the request as the peer's (0:
+    /// we did, 1: the peer did), so that a request and its replies share a
+    /// key.
     fn key(&self, outgoing: bool) -> Option<(u8, u16, u16)> {
         match *self {
             Flow::Ports { proto, src, dst } if outgoing => Some((proto, src, dst)),
             Flow::Ports { proto, src, dst } => Some((proto, dst, src)),
-            Flow::IcmpEcho { request, id } if request == outgoing => Some((NEXT_ICMPV6, id, 0)),
+            Flow::IcmpEcho { request, id } => {
+                Some((NEXT_ICMPV6, id, u16::from(request != outgoing)))
+            }
             Flow::Other { proto } => Some((proto, 0, 0)),
             _ => None,
         }
@@ -285,10 +328,11 @@ struct ConnKey {
     remote: u16,
 }
 
-/// Connections we opened, so that their replies pass. Shared by all
+/// Connections the rules allowed, so that their replies pass. Shared by all
 /// workers; lookups are lock-free.
 pub struct Conntrack {
-    /// Last outgoing packet, in seconds since the data plane's epoch.
+    /// Last packet in the opening direction, in seconds since the data
+    /// plane's epoch.
     map: papaya::HashMap<ConnKey, AtomicU32>,
     len: AtomicUsize,
     max: usize,
@@ -310,23 +354,52 @@ impl Conntrack {
         self.len.load(Ordering::Relaxed)
     }
 
-    /// An outgoing packet to `peer`: track its connection, unless the
-    /// replies pass `rules` anyway.
-    pub fn outgoing(&self, peer: Ipv6Addr, flow: &Flow, rules: &PeerRules, tick: u64) {
-        let Some(reply) = flow.reply() else {
-            return;
-        };
-        if rules.allows(&reply) {
-            return;
+    /// An outgoing packet to `peer`: whether it passes. Tracks its
+    /// connection if the replies wouldn't pass the inbound rules.
+    pub fn outgoing(&self, peer: Ipv6Addr, flow: &Flow, rules: &PeerRules, tick: u64) -> bool {
+        if rules.allows_outbound(flow) {
+            if flow.reply().is_some_and(|r| !rules.allows_inbound(&r)) {
+                self.track(peer, flow, true, tick);
+            }
+            true
+        } else {
+            // a reply to a connection the peer opened
+            self.contains(peer, flow, true)
         }
-        let Some((proto, local, remote)) = flow.key(true) else {
-            return;
-        };
-        let key = ConnKey {
+    }
+
+    /// An inbound packet from `peer`: whether it passes. Tracks its
+    /// connection if the replies wouldn't pass the outbound rules.
+    pub fn inbound(&self, peer: Ipv6Addr, flow: &Flow, rules: &PeerRules, tick: u64) -> bool {
+        if rules.allows_inbound(flow) {
+            if flow.reply().is_some_and(|r| !rules.allows_outbound(&r)) {
+                self.track(peer, flow, false, tick);
+            }
+            true
+        } else {
+            // a reply to a connection we opened
+            self.contains(peer, flow, false)
+        }
+    }
+
+    fn conn_key(peer: Ipv6Addr, flow: &Flow, outgoing: bool) -> Option<ConnKey> {
+        let (proto, local, remote) = flow.key(outgoing)?;
+        Some(ConnKey {
             peer,
             proto,
             local,
             remote,
+        })
+    }
+
+    fn contains(&self, peer: Ipv6Addr, flow: &Flow, outgoing: bool) -> bool {
+        Self::conn_key(peer, flow, outgoing).is_some_and(|key| self.map.pin().contains_key(&key))
+    }
+
+    /// Create or refresh the entry for a packet in its opening direction.
+    fn track(&self, peer: Ipv6Addr, flow: &Flow, outgoing: bool, tick: u64) {
+        let Some(key) = Self::conn_key(peer, flow, outgoing) else {
+            return;
         };
         let now = (tick / TICKS_PER_SECOND) as u32;
         let map = self.map.pin();
@@ -345,20 +418,6 @@ impl Conntrack {
         if map.try_insert(key, AtomicU32::new(now)).is_ok() {
             self.len.fetch_add(1, Ordering::Relaxed);
         }
-    }
-
-    /// Whether an inbound packet from `peer` answers a tracked connection.
-    pub fn allows(&self, peer: Ipv6Addr, flow: &Flow) -> bool {
-        let Some((proto, local, remote)) = flow.key(false) else {
-            return false;
-        };
-        let key = ConnKey {
-            peer,
-            proto,
-            local,
-            remote,
-        };
-        self.map.pin().contains_key(&key)
     }
 
     /// Remove connections that timed out.
@@ -382,11 +441,9 @@ pub fn inbound_allowed(
     peer: Ipv6Addr,
     rules: &PeerRules,
     conntrack: &Conntrack,
+    tick: u64,
 ) -> bool {
-    match Flow::parse(packet) {
-        Some(flow) => rules.allows(&flow) || conntrack.allows(peer, &flow),
-        None => false,
-    }
+    Flow::parse(packet).is_some_and(|flow| conntrack.inbound(peer, &flow, rules, tick))
 }
 
 #[cfg(test)]
@@ -486,8 +543,17 @@ mod tests {
         assert_eq!(c.to_string(), "fd00::/120");
     }
 
+    impl Conntrack {
+        /// Whether an inbound packet answers a tracked connection.
+        fn allows(&self, peer: Ipv6Addr, flow: &Flow) -> bool {
+            self.contains(peer, flow, false)
+        }
+    }
+
     fn rules() -> Rules {
-        Rules(vec![
+        Rules {
+            outbound: vec![],
+            inbound: vec![
             Rule {
                 protocol: Protocol::Tcp,
                 port: Some(22),
@@ -503,7 +569,8 @@ mod tests {
                 port: Some(53),
                 peers: Peers::Cidrs(vec!["fd00::/127".parse().unwrap()]),
             },
-        ])
+        ],
+        }
     }
 
     #[test]
@@ -511,33 +578,33 @@ mod tests {
         let admin = rules().for_peer(PEER, &["admins".into()]);
         let other = rules().for_peer(PEER, &["servers".into()]);
         let in_cidr = rules().for_peer("fd00::1".parse().unwrap(), &[]);
-        assert!(admin.allows(&tcp(1000, 22)));
-        assert!(!other.allows(&tcp(1000, 22)));
-        assert!(!admin.allows(&tcp(1000, 23)));
+        assert!(admin.allows_inbound(&tcp(1000, 22)));
+        assert!(!other.allows_inbound(&tcp(1000, 22)));
+        assert!(!admin.allows_inbound(&tcp(1000, 23)));
         let ping = Flow::IcmpEcho {
             request: true,
             id: 1,
         };
-        assert!(other.allows(&ping) && admin.allows(&ping));
+        assert!(other.allows_inbound(&ping) && admin.allows_inbound(&ping));
         let dns = Flow::Ports {
             proto: NEXT_UDP,
             src: 4000,
             dst: 53,
         };
-        assert!(in_cidr.allows(&dns) && !admin.allows(&dns));
+        assert!(in_cidr.allows_inbound(&dns) && !admin.allows_inbound(&dns));
         // TCP rules don't allow UDP
-        assert!(!admin.allows(&Flow::Ports {
+        assert!(!admin.allows_inbound(&Flow::Ports {
             proto: NEXT_UDP,
             src: 1000,
             dst: 22
         }));
         // other protocols need an "any" rule without port
-        assert!(!admin.allows(&Flow::Other { proto: 59 }));
-        assert!(PeerRules::allow_all().allows(&Flow::Other { proto: 59 }));
+        assert!(!admin.allows_inbound(&Flow::Other { proto: 59 }));
+        assert!(PeerRules::allow_all().allows_inbound(&Flow::Other { proto: 59 }));
         // always
         let nothing = PeerRules::default();
-        assert!(nothing.allows(&Flow::IcmpError) && nothing.allows(&Flow::Fragment));
-        assert!(!nothing.allows(&ping));
+        assert!(nothing.allows_inbound(&Flow::IcmpError) && nothing.allows_inbound(&Flow::Fragment));
+        assert!(!nothing.allows_inbound(&ping));
     }
 
     #[test]
@@ -634,5 +701,93 @@ mod tests {
         // existing connections are still refreshed
         ct.outgoing(PEER, &tcp(1, 80), &rules, 0);
         assert_eq!(ct.full.load(Ordering::Relaxed), 1);
+    }
+
+    fn outbound_rules() -> Rules {
+        Rules {
+            inbound: vec![
+                Rule {
+                    protocol: Protocol::Tcp,
+                    port: Some(22),
+                    peers: Peers::All,
+                },
+                Rule {
+                    protocol: Protocol::Icmp,
+                    port: None,
+                    peers: Peers::All,
+                },
+            ],
+            outbound: vec![Rule {
+                protocol: Protocol::Tcp,
+                port: Some(5432),
+                peers: Peers::Groups(vec!["databases".into()]),
+            }],
+        }
+    }
+
+    #[test]
+    fn without_outbound_rules_everything_goes_out() {
+        let ct = Conntrack::new(100);
+        let rules = rules().for_peer(PEER, &[]);
+        assert!(!rules.has_outbound_rules());
+        assert!(ct.outgoing(PEER, &tcp(40000, 9999), &rules, 0));
+        assert!(ct.outgoing(PEER, &Flow::Other { proto: 59 }, &rules, 0));
+    }
+
+    #[test]
+    fn outbound_rules_deny_everything_else() {
+        let ct = Conntrack::new(100);
+        let db = outbound_rules().for_peer(PEER, &["databases".into()]);
+        let web = outbound_rules().for_peer(PEER, &["web".into()]);
+        let other: Ipv6Addr = "fd00::3".parse().unwrap();
+        assert!(ct.outgoing(PEER, &tcp(40000, 5432), &db, 0));
+        assert!(!ct.outgoing(PEER, &tcp(40000, 80), &db, 0));
+        assert!(!ct.outgoing(other, &tcp(40000, 5432), &web, 0));
+        assert!(!ct.outgoing(PEER, &Flow::Other { proto: 59 }, &db, 0));
+        // errors and later fragments still go out
+        assert!(ct.outgoing(other, &Flow::IcmpError, &web, 0));
+        assert!(ct.outgoing(other, &Flow::Fragment, &web, 0));
+        // the database's replies come back in
+        assert!(ct.inbound(PEER, &tcp(5432, 40000), &db, 0));
+    }
+
+    #[test]
+    fn replies_to_the_peers_connections_go_out() {
+        let ct = Conntrack::new(100);
+        let web = outbound_rules().for_peer(PEER, &["web".into()]);
+        // the peer connects to our SSH server: our replies pass
+        assert!(ct.inbound(PEER, &tcp(50000, 22), &web, 0));
+        assert!(ct.outgoing(PEER, &tcp(22, 50000), &web, 0));
+        // but not to another port of the peer
+        assert!(!ct.outgoing(PEER, &tcp(22, 50001), &web, 0));
+        // nor does the entry let the peer in elsewhere
+        assert!(!ct.inbound(PEER, &tcp(50000, 23), &web, 0));
+        // the peer pings us: our reply passes, our own ping doesn't
+        let request = Flow::IcmpEcho {
+            request: true,
+            id: 9,
+        };
+        let reply = Flow::IcmpEcho {
+            request: false,
+            id: 9,
+        };
+        assert!(ct.inbound(PEER, &request, &web, 0));
+        assert!(ct.outgoing(PEER, &reply, &web, 0));
+        assert!(!ct.outgoing(PEER, &request, &web, 0));
+        assert_eq!(ct.len(), 2);
+        // entries of inbound connections are refreshed by inbound packets
+        ct.inbound(PEER, &tcp(50000, 22), &web, 500 * TICKS_PER_SECOND);
+        ct.expire(700 * TICKS_PER_SECOND);
+        assert!(ct.outgoing(PEER, &tcp(22, 50000), &web, 0));
+        assert!(!ct.outgoing(PEER, &reply, &web, 0));
+    }
+
+    #[test]
+    fn no_tracking_if_the_rules_allow_the_replies() {
+        let ct = Conntrack::new(100);
+        // no outbound rules: inbound connections need no entries
+        let rules = rules().for_peer(PEER, &["admins".into()]);
+        assert!(ct.inbound(PEER, &tcp(50000, 22), &rules, 0));
+        assert_eq!(ct.len(), 0);
     }
 }

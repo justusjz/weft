@@ -117,11 +117,14 @@ struct NodeSpec {
 }
 
 fn allow_all() -> Rules {
-    Rules(vec![Rule {
-        protocol: Protocol::Any,
-        port: None,
-        peers: Peers::All,
-    }])
+    Rules {
+        inbound: vec![Rule {
+            protocol: Protocol::Any,
+            port: None,
+            peers: Peers::All,
+        }],
+        outbound: vec![],
+    }
 }
 
 fn spec(
@@ -954,10 +957,13 @@ fn tcp_payloads(sim: &Sim, i: usize) -> Vec<Vec<u8>> {
 fn firewall_applies_rules_by_group_and_cidr() {
     // B allows SSH from admins and HTTP from fd00::/127; A is an admin at
     // fd00::1, C at fd00::3 is neither
-    let rules = Rules(vec![
-        tcp_rule(22, Peers::Groups(vec!["admins".into()])),
-        tcp_rule(80, Peers::Cidrs(vec!["fd00::/127".parse().unwrap()])),
-    ]);
+    let rules = Rules {
+        inbound: vec![
+            tcp_rule(22, Peers::Groups(vec!["admins".into()])),
+            tcp_rule(80, Peers::Cidrs(vec!["fd00::/127".parse().unwrap()])),
+        ],
+        outbound: vec![],
+    };
     let mut sim = Sim::new(vec![
         NodeSpec {
             groups: vec!["admins"],
@@ -1015,4 +1021,46 @@ fn replies_to_our_connections_pass() {
     sim.advance(Duration::from_secs(1));
     assert_eq!(tcp_payloads(&sim, 0).last().unwrap(), b"still open");
     assert_eq!(sim.nodes[0].shared.conntrack.len(), 0);
+}
+
+#[test]
+fn outbound_rules() {
+    // A may only connect to databases on 5432, and accepts SSH; B is a
+    // database, C isn't
+    let rules = Rules {
+        inbound: vec![tcp_rule(22, Peers::All)],
+        outbound: vec![tcp_rule(5432, Peers::Groups(vec!["databases".into()]))],
+    };
+    let mut sim = Sim::new(vec![
+        NodeSpec {
+            rules,
+            hosts: vec![
+                ("fd00::2", vec!["10.0.0.2:4242"]),
+                ("fd00::3", vec!["10.0.0.3:4242"]),
+            ],
+            ..spec("fd00::1", "10.0.0.1:4242", "fd00::2", "10.0.0.2:4242")
+        },
+        NodeSpec {
+            groups: vec!["databases"],
+            ..spec("fd00::2", "10.0.0.2:4242", "fd00::1", "10.0.0.1:4242")
+        },
+        spec("fd00::3", "10.0.0.3:4242", "fd00::1", "10.0.0.1:4242"),
+    ]);
+    sim.send_tcp(0, 1, (40000, 5432), b"query");
+    sim.send_tcp(0, 1, (40000, 80), b"to the web");
+    // the handshake to C happens; only then are A's packets dropped
+    sim.send_tcp(0, 2, (40000, 5432), b"not a database");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(tcp_payloads(&sim, 1), [b"query".to_vec()]);
+    assert_eq!(sim.tunnels(0, 2), 1);
+    assert!(sim.payloads(2).is_empty());
+    assert_eq!(sim.nodes[0].tx.firewall + sim.nodes[0].control.tx_stats.firewall, 2);
+    // C connects to A's SSH: A's replies go out, but A can't answer on
+    // another port
+    sim.send_tcp(2, 0, (50000, 22), b"ssh");
+    sim.advance(Duration::from_secs(1));
+    sim.send_tcp(0, 2, (22, 50000), b"ssh reply");
+    sim.send_tcp(0, 2, (22, 50001), b"elsewhere");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(tcp_payloads(&sim, 2), [b"ssh reply".to_vec()]);
 }

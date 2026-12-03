@@ -194,6 +194,7 @@ fn deliver(
                 tunnel.peer_overlay(),
                 &tunnel.rules(),
                 ctx.conntrack,
+                ctx.tick,
             ) {
                 ctx.stats.firewall += 1;
                 return;

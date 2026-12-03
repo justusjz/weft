@@ -136,6 +136,8 @@ pub struct TxStats {
     /// Output buffer pool exhausted or output full.
     pub no_space: u64,
     pub control_dropped: u64,
+    /// Dropped by the outbound firewall.
+    pub firewall: u64,
 }
 
 pub struct TxContext<'a> {
@@ -197,10 +199,16 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
     let stats = &mut *ctx.stats;
     let packet = &mut message[VIRTIO_NET_HDR_LEN..];
     let routed = table.with_overlay(&dst, |tunnel| {
-        // outbound always passes, but replies need to get back in (a
-        // superpacket is a single flow, so its first header is enough)
-        if let Some(flow) = Flow::parse(packet) {
-            conntrack.outgoing(dst, &flow, &tunnel.rules(), tick);
+        // a superpacket is a single flow, so its first header is enough
+        let rules = tunnel.rules();
+        let allowed = match Flow::parse(packet) {
+            Some(flow) => conntrack.outgoing(dst, &flow, &rules, tick),
+            // only without outbound rules: the kernel's packet, our problem
+            None => !rules.has_outbound_rules(),
+        };
+        if !allowed {
+            stats.firewall += 1;
+            return;
         }
         if let Some(segments) = send_via(tunnel, &hdr, packet, output, stats) {
             stats.sent += segments as u64;
