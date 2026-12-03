@@ -377,11 +377,6 @@ impl Responder {
             timestamp: self.timestamp,
         })
     }
-
-    /// The peer's verified certificate.
-    pub fn peer(&self) -> &Tbs {
-        self.peer.tbs()
-    }
 }
 
 #[cfg(test)]

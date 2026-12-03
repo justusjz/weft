@@ -1219,3 +1219,24 @@ fn reload_with_a_new_certificate_rekeys() {
     sim.advance(Duration::from_secs(1));
     assert_eq!(tcp_payloads(&sim, 0), [b"now".to_vec()]);
 }
+
+#[test]
+fn data_acknowledges_message_3() {
+    // the acknowledgement of message 3 gets lost, but B answers with data:
+    // A stops retransmitting message 3 right away
+    let mut sim = Sim::pair();
+    sim.drop = Some(Box::new(|from, wire, _| {
+        let Wire::Handshake(p) = wire else {
+            return false;
+        };
+        let p = Packet::parse(p).unwrap();
+        from == 1 && p.header.message == 3 && matches!(p.body, Body::Ack { .. })
+    }));
+    sim.send(0, 1, b"hello");
+    sim.advance(Duration::from_millis(500));
+    assert_eq!(sim.nodes[0].control.sessions.len(), 1);
+    sim.send(1, 0, b"hello back");
+    sim.advance(Duration::from_secs(2));
+    assert!(sim.nodes[0].control.sessions.is_empty());
+    assert_eq!(sim.payloads(0), [b"hello back".to_vec()]);
+}

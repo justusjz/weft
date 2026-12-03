@@ -137,7 +137,6 @@ pub struct DataTunnel {
     id: TunnelId,
     remote_id: TunnelId,
     peer_overlay: Ipv6Addr,
-    algorithm: AeadAlgorithm,
     /// The peer's underlay address. Changes when the peer roams.
     endpoint: ArcSwap<Endpoint>,
     /// The firewall rules for the peer. Changes when the rules are
@@ -169,7 +168,6 @@ impl DataTunnel {
             id: params.id,
             remote_id: params.remote_id,
             peer_overlay: params.peer_overlay,
-            algorithm,
             endpoint: ArcSwap::from_pointee(params.endpoint),
             rules: ArcSwap::from_pointee(params.rules),
             send: CachePadded::new(SendState {
@@ -195,6 +193,7 @@ impl DataTunnel {
         self.id
     }
 
+    #[cfg(test)]
     pub fn remote_id(&self) -> TunnelId {
         self.remote_id
     }
@@ -203,9 +202,6 @@ impl DataTunnel {
         self.peer_overlay
     }
 
-    pub fn algorithm(&self) -> AeadAlgorithm {
-        self.algorithm
-    }
 
     pub fn endpoint(&self) -> Endpoint {
         **self.endpoint.load()

@@ -194,11 +194,6 @@ impl<T> Producer<T> {
         self.tail += 1;
         Some(ticket)
     }
-
-    /// The ring this producer feeds, for handing to workers.
-    pub fn ring(&self) -> &Arc<ReorderRing<T>> {
-        &self.ring
-    }
 }
 
 #[cfg(test)]

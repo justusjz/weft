@@ -147,6 +147,7 @@ pub struct PeerRules {
 
 impl PeerRules {
     /// Everything (for tests and test mode).
+    #[cfg(any(test, feature = "insecure-test-mode"))]
     pub fn allow_all() -> PeerRules {
         PeerRules {
             inbound: AllowList(vec![(Protocol::Any, None)]),
@@ -350,6 +351,7 @@ impl Conntrack {
         }
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.len.load(Ordering::Relaxed)
     }

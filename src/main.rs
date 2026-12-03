@@ -1,8 +1,6 @@
 mod controlplane;
-mod crypto;
 mod dataplane;
 mod node;
-mod proto;
 mod util;
 
 #[cfg(feature = "insecure-test-mode")]

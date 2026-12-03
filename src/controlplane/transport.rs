@@ -245,10 +245,7 @@ impl HandshakeTransport {
         Self::new(Role::Responder, handshake_id, responder_id, config, now)
     }
 
-    pub fn role(&self) -> Role {
-        self.role
-    }
-
+    #[cfg(test)]
     pub fn handshake_id(&self) -> HandshakeId {
         self.handshake_id
     }

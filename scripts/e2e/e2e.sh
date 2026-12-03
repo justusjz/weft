@@ -20,9 +20,9 @@ ip link set vb netns $BPID
 ip addr add 10.9.0.1/24 dev va; ip link set va up; ip link set lo up
 inb ip addr add 10.9.0.2/24 dev vb; inb ip link set vb up; inb ip link set lo up
 COMMON="--insecure-static-key test --threads $THREADS $EXTRA"
-"$BIN" --overlay fd00::1 --peer fd00::2 --peer-endpoint 10.9.0.2:4242 $COMMON 2>"$LOGS/a.log" &
+"$BIN" test-mode --overlay fd00::1 --peer fd00::2 --peer-endpoint 10.9.0.2:4242 $COMMON 2>"$LOGS/a.log" &
 A=$!
-inb "$BIN" --overlay fd00::2 --peer fd00::1 --peer-endpoint 10.9.0.1:4242 $COMMON 2>"$LOGS/b.log" &
+inb "$BIN" test-mode --overlay fd00::2 --peer fd00::1 --peer-endpoint 10.9.0.1:4242 $COMMON 2>"$LOGS/b.log" &
 B=$!
 sleep 1
 ping -6 -c 3 -i 0.2 fd00::2 | tail -2
@@ -34,7 +34,7 @@ sleep 0.5
 # the bracket keeps these patterns from matching the shell running them
 kill $S $A $B 2>/dev/null || true
 pkill -f "[t]put.py server" || true
-pkill -f "[w]eft --overlay" || true
+pkill -f "[w]eft test-mode" || true
 kill $BPID 2>/dev/null || true
 wait 2>/dev/null || true
 echo "--- logs in $LOGS"

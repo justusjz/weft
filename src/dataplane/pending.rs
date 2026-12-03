@@ -80,6 +80,7 @@ impl PendingTable {
         std::iter::from_fn(|| queue.pop()).collect()
     }
 
+    #[cfg(test)]
     pub fn contains(&self, peer: &Ipv6Addr) -> bool {
         self.peers.pin().contains_key(peer)
     }

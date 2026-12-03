@@ -876,6 +876,7 @@ impl Control {
         now: Instant,
     ) {
         let peer = established.peer.tbs().address;
+        debug_assert_eq!(established.local_tunnel_id, tunnel_id.raw());
         let rekey = self
             .peers
             .get(&peer)
@@ -970,6 +971,11 @@ impl Control {
 
     /// The responder confirmed a rekeyed tunnel we initiated: send through it.
     fn confirm(&mut self, peer: Ipv6Addr, handshake_id: HandshakeId) {
+        // also stops retransmitting message 3, if its acknowledgement got
+        // lost (the transport finishes with the next timeout check)
+        if let Some(session) = self.sessions.get_mut(&handshake_id) {
+            session.transport.confirm();
+        }
         let Some(info) = self.peers.get_mut(&peer).and_then(|p| {
             p.tunnels
                 .iter_mut()
@@ -1308,8 +1314,10 @@ impl Control {
                     continue;
                 }
 
-                // data from the responder confirms a rekeyed tunnel as well
-                if !info.confirmed && t.last_rx_data() > 0 {
+                // data from the responder confirms a rekeyed tunnel as well,
+                // and acknowledges message 3 of any tunnel we initiated
+                let awaiting_ack = info.initiator && self.sessions.contains_key(&info.handshake_id);
+                if (!info.confirmed || awaiting_ack) && t.last_rx_data() > 0 {
                     let handshake_id = info.handshake_id;
                     self.confirm(peer, handshake_id);
                     continue;

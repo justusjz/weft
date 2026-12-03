@@ -61,6 +61,7 @@ impl BufferPool {
     }
 
     /// The number of buffers currently in the pool (not in use).
+    #[cfg(test)]
     pub fn available(&self) -> usize {
         self.free.len()
     }

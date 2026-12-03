@@ -14,8 +14,7 @@ use std::{
 };
 
 use crossbeam_channel::bounded;
-use hkdf::Hkdf;
-use sha3::Sha3_256;
+use aws_lc_rs::hkdf;
 use signal_hook::{
     consts::{SIGINT, SIGTERM},
     iterator::Signals,
@@ -82,12 +81,18 @@ pub struct Args {
 
 /// Derive the key for packets sent from `from` to `to`.
 fn derive_key(passphrase: &str, from: Ipv6Addr, to: Ipv6Addr) -> Zeroizing<[u8; KEY_LEN]> {
-    let hkdf = Hkdf::<Sha3_256>::new(None, passphrase.as_bytes());
-    let mut info = b"weft insecure test mode key".to_vec();
-    info.extend_from_slice(&from.octets());
-    info.extend_from_slice(&to.octets());
+    struct KeyLen;
+    impl hkdf::KeyType for KeyLen {
+        fn len(&self) -> usize {
+            KEY_LEN
+        }
+    }
+    let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(passphrase.as_bytes());
+    let info: [&[u8]; 3] = [b"weft insecure test mode key", &from.octets(), &to.octets()];
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
-    hkdf.expand(&info, key.as_mut()).expect("valid key length");
+    prk.expand(&info, KeyLen)
+        .and_then(|okm| okm.fill(key.as_mut()))
+        .expect("valid key length");
     key
 }
 
