@@ -14,7 +14,10 @@
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
-use crate::dataplane::endpoint::Endpoint;
+use crate::dataplane::{
+    endpoint::Endpoint,
+    firewall::{Conntrack, Flow},
+};
 
 use arrayvec::ArrayVec;
 use crossbeam_channel::Sender;
@@ -137,6 +140,7 @@ pub struct TxStats {
 
 pub struct TxContext<'a> {
     pub table: &'a TunnelTable,
+    pub conntrack: &'a Conntrack,
     pub pending: &'a PendingTable,
     pub output_pool: &'static BufferPool,
     pub control: &'a Sender<ControlEvent>,
@@ -189,10 +193,15 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
         ctx.stats.bad_source += 1;
         return;
     }
-    let (table, tick) = (ctx.table, ctx.tick);
+    let (table, conntrack, tick) = (ctx.table, ctx.conntrack, ctx.tick);
     let stats = &mut *ctx.stats;
     let packet = &mut message[VIRTIO_NET_HDR_LEN..];
     let routed = table.with_overlay(&dst, |tunnel| {
+        // outbound always passes, but replies need to get back in (a
+        // superpacket is a single flow, so its first header is enough)
+        if let Some(flow) = Flow::parse(packet) {
+            conntrack.outgoing(dst, &flow, &tunnel.rules(), tick);
+        }
         if let Some(segments) = send_via(tunnel, &hdr, packet, output, stats) {
             stats.sent += segments as u64;
             tunnel.touch_tx(tick, true);
@@ -464,6 +473,7 @@ mod tests {
             send_key: Zeroizing::new([send; KEY_LEN]),
             recv_key: Zeroizing::new([recv; KEY_LEN]),
             max_ciphertext_len: 1500,
+            rules: crate::dataplane::firewall::PeerRules::allow_all(),
         }
     }
 
@@ -616,6 +626,7 @@ mod tests {
         };
         let mut ctx = TxContext {
             table: &s.table,
+            conntrack: Box::leak(Box::new(Conntrack::new(1024))),
             pending: &s.pending,
             output_pool: s.output_pool,
             control: &s.control_tx,

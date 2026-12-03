@@ -8,7 +8,10 @@ use std::{
 
 use serde::Deserialize;
 
-use crate::controlplane::message::MAX_ADDRS;
+use crate::{
+    controlplane::message::MAX_ADDRS,
+    dataplane::firewall::{self, Cidr, Peers, Rule, Rules},
+};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,12 +54,17 @@ pub struct Config {
     pub inbound: Vec<FirewallRule>,
 }
 
+/// An inbound rule. It applies to peers with any of the `groups`, or with
+/// an overlay address in any of the `cidrs`, or to all peers if neither is
+/// given. Both in one rule is an error: write two rules instead, so that
+/// nobody expects both to be required.
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FirewallRule {
     pub proto: Protocol,
     pub port: Option<u16>,
-    pub groups: Vec<String>,
+    pub groups: Option<Vec<String>>,
+    pub cidrs: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -119,16 +127,48 @@ impl Config {
                 }
             }
         }
-        if let Some(rule) = self
-            .inbound
-            .iter()
-            .find(|r| r.port.is_some() && matches!(r.proto, Protocol::Any | Protocol::Icmp))
-        {
-            return Err(format!(
-                "a port only makes sense for tcp or udp rules: {rule:?}"
-            ));
+        for rule in &self.inbound {
+            if rule.port.is_some() && matches!(rule.proto, Protocol::Any | Protocol::Icmp) {
+                return Err(format!(
+                    "a port only makes sense for tcp or udp rules: {rule:?}"
+                ));
+            }
+            if rule.groups.is_some() && rule.cidrs.is_some() {
+                return Err(format!(
+                    "a rule has either groups or cidrs; for both, write two rules: {rule:?}"
+                ));
+            }
+            for cidr in rule.cidrs.iter().flatten() {
+                cidr.parse::<Cidr>()?;
+            }
         }
         Ok(())
+    }
+
+    /// The inbound rules for the firewall.
+    pub fn rules(&self) -> Rules {
+        Rules(
+            self.inbound
+                .iter()
+                .map(|r| Rule {
+                    protocol: match r.proto {
+                        Protocol::Any => firewall::Protocol::Any,
+                        Protocol::Icmp => firewall::Protocol::Icmp,
+                        Protocol::Tcp => firewall::Protocol::Tcp,
+                        Protocol::Udp => firewall::Protocol::Udp,
+                    },
+                    port: r.port,
+                    peers: match (&r.groups, &r.cidrs) {
+                        (Some(groups), _) => Peers::Groups(groups.clone()),
+                        (None, Some(cidrs)) => Peers::Cidrs(
+                            // validated when loading
+                            cidrs.iter().map(|c| c.parse().unwrap()).collect(),
+                        ),
+                        (None, None) => Peers::All,
+                    },
+                })
+                .collect(),
+        )
     }
 }
 
@@ -161,8 +201,13 @@ port = 22
 groups = ["admins"]
 
 [[inbound]]
+proto = "udp"
+port = 53
+cidrs = ["fd00::/120"]
+
+# from all peers
+[[inbound]]
 proto = "icmp"
-groups = ["servers", "admins"]
 "#;
 
     #[test]
@@ -179,10 +224,18 @@ groups = ["servers", "admins"]
             FirewallRule {
                 proto: Protocol::Tcp,
                 port: Some(22),
-                groups: vec!["admins".into()]
+                groups: Some(vec!["admins".into()]),
+                cidrs: None,
             }
         );
-        assert_eq!(c.inbound[1].port, None);
+        let rules = c.rules().0;
+        assert_eq!(rules[0].peers, Peers::Groups(vec!["admins".into()]));
+        assert_eq!(
+            rules[1].peers,
+            Peers::Cidrs(vec!["fd00::/120".parse().unwrap()])
+        );
+        assert_eq!(rules[2].peers, Peers::All);
+        assert_eq!(rules[2].port, None);
     }
 
     #[test]
@@ -218,6 +271,12 @@ ca = ["ca.pub"]
         // port on an icmp rule
         assert!(with("[[inbound]]\nproto = \"icmp\"\nport = 1\ngroups = []").is_err());
         assert!(with("[[inbound]]\nproto = \"sctp\"\ngroups = []").is_err());
+        // groups and cidrs in one rule, invalid prefix
+        assert!(
+            with("[[inbound]]\nproto = \"tcp\"\ngroups = [\"a\"]\ncidrs = [\"fd00::/64\"]")
+                .is_err()
+        );
+        assert!(with("[[inbound]]\nproto = \"tcp\"\ncidrs = [\"fd00::/200\"]").is_err());
         assert!(Config::parse(&EXAMPLE.replace("threads = 4", "threads = 0")).is_err());
     }
 }

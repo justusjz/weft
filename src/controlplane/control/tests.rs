@@ -17,6 +17,7 @@ use crate::{
         aead::TAG_LEN,
         buffer::{BufferPool, OUTPUT_BUF_SIZE, RECV_BUF_SIZE},
         pending::PendingTable,
+        firewall::{Conntrack, Peers, Protocol, Rule},
         rx::VIRTIO_NET_HDR_LEN,
         table::TunnelTable,
         tx::SendGroup,
@@ -109,8 +110,18 @@ struct NodeSpec {
     public: Option<&'static str>,
     restricted: bool,
     aliases: Vec<&'static str>,
+    groups: Vec<&'static str>,
+    rules: Rules,
     timers: Timers,
     accepted_suites: Vec<Suite>,
+}
+
+fn allow_all() -> Rules {
+    Rules(vec![Rule {
+        protocol: Protocol::Any,
+        port: None,
+        peers: Peers::All,
+    }])
 }
 
 fn spec(
@@ -127,6 +138,8 @@ fn spec(
         public: None,
         restricted: false,
         aliases: vec![],
+        groups: vec!["test"],
+        rules: allow_all(),
         timers: Timers::default(),
         accepted_suites: vec![Suite::MlKem768X25519],
     }
@@ -140,7 +153,7 @@ fn make_node(ca: &SigningKey, spec: NodeSpec, start: Instant) -> Node {
         Tbs {
             name: spec.overlay.into(),
             address: overlay,
-            groups: vec!["test".into()],
+            groups: spec.groups.iter().map(|g| g.to_string()).collect(),
             not_before: real_now - 1000,
             not_after: real_now + 10 * 86_400,
             public_key: key.public_key().clone(),
@@ -160,6 +173,7 @@ fn make_node(ca: &SigningKey, spec: NodeSpec, start: Instant) -> Node {
     let (control_tx, control_rx) = bounded(1024);
     let shared: &'static Shared = Box::leak(Box::new(Shared {
         table: TunnelTable::new(),
+        conntrack: Conntrack::new(1024),
         pending: PendingTable::new(BufferPool::new(64, RECV_BUF_SIZE), 16),
         output_pool: BufferPool::new(64, OUTPUT_BUF_SIZE),
         control: control_tx,
@@ -176,7 +190,7 @@ fn make_node(ca: &SigningKey, spec: NodeSpec, start: Instant) -> Node {
                 eps.into_iter().map(|e| e.parse().unwrap()).collect(),
             )
         })
-        .collect();
+        .collect::<BTreeMap<_, _>>();
     Node {
         addr: spec.addr.parse().unwrap(),
         aliases: spec.aliases.iter().map(|a| a.parse().unwrap()).collect(),
@@ -188,10 +202,13 @@ fn make_node(ca: &SigningKey, spec: NodeSpec, start: Instant) -> Node {
             identity,
             shared,
             Box::new(io.clone()),
-            hosts,
-            spec.lighthouse,
-            spec.timers,
-            MTU + TAG_LEN,
+            Settings {
+                hosts,
+                lighthouse: spec.lighthouse,
+                rules: spec.rules,
+                timers: spec.timers,
+                max_ciphertext_len: MTU + TAG_LEN,
+            },
             start,
         ),
         shared,
@@ -204,10 +221,14 @@ fn make_node(ca: &SigningKey, spec: NodeSpec, start: Instant) -> Node {
 }
 
 fn ipv6(src: Ipv6Addr, dst: Ipv6Addr, payload: &[u8]) -> Vec<u8> {
+    ipv6_with(59, src, dst, payload) // no next header
+}
+
+fn ipv6_with(next: u8, src: Ipv6Addr, dst: Ipv6Addr, payload: &[u8]) -> Vec<u8> {
     let mut p = vec![0u8; 40];
     p[0] = 0x60;
     p[4..6].copy_from_slice(&(payload.len() as u16).to_be_bytes());
-    p[6] = 59; // no next header
+    p[6] = next;
     p[7] = 64;
     p[8..24].copy_from_slice(&src.octets());
     p[24..40].copy_from_slice(&dst.octets());
@@ -343,8 +364,23 @@ impl Sim {
     }
 
     fn send_to(&mut self, from: usize, to: Ipv6Addr, payload: &[u8]) {
-        let tick = self.tick();
         let packet = ipv6(self.nodes[from].overlay, to, payload);
+        self.send_packet(from, packet);
+    }
+
+    /// Send a TCP segment (header only, no checksum) with `payload`.
+    fn send_tcp(&mut self, from: usize, to: usize, ports: (u16, u16), payload: &[u8]) {
+        let mut segment = vec![0u8; 20];
+        segment[0..2].copy_from_slice(&ports.0.to_be_bytes());
+        segment[2..4].copy_from_slice(&ports.1.to_be_bytes());
+        segment[12] = 5 << 4;
+        segment.extend_from_slice(payload);
+        let (src, dst) = (self.nodes[from].overlay, self.nodes[to].overlay);
+        self.send_packet(from, ipv6_with(6, src, dst, &segment));
+    }
+
+    fn send_packet(&mut self, from: usize, packet: Vec<u8>) {
+        let tick = self.tick();
         let mut message = vec![0u8; VIRTIO_NET_HDR_LEN];
         message.extend_from_slice(&packet);
         let node = &mut self.nodes[from];
@@ -354,6 +390,7 @@ impl Sim {
             &mut output,
             &mut TxContext {
                 table: &node.shared.table,
+                conntrack: &node.shared.conntrack,
                 pending: &node.shared.pending,
                 output_pool: node.shared.output_pool,
                 control: &node.shared.control,
@@ -391,6 +428,7 @@ impl Sim {
                     &mut gro,
                     &mut RxContext {
                         table: &node.shared.table,
+                        conntrack: &node.shared.conntrack,
                         output_pool: node.shared.output_pool,
                         control: &node.shared.control,
                         tick,
@@ -895,4 +933,86 @@ fn replies_leave_from_the_address_they_arrived_at() {
         .table
         .with_overlay(&sim.nodes[1].overlay, |t| t.endpoint());
     assert_eq!(endpoint.map(|e| e.remote), Some(addr("10.0.0.22:4242")));
+}
+
+// --- firewall ------------------------------------------------------------
+
+fn tcp_rule(port: u16, peers: Peers) -> Rule {
+    Rule {
+        protocol: Protocol::Tcp,
+        port: Some(port),
+        peers,
+    }
+}
+
+/// TCP payloads delivered to node `i` (after the 20-byte header).
+fn tcp_payloads(sim: &Sim, i: usize) -> Vec<Vec<u8>> {
+    sim.payloads(i).iter().map(|p| p[20..].to_vec()).collect()
+}
+
+#[test]
+fn firewall_applies_rules_by_group_and_cidr() {
+    // B allows SSH from admins and HTTP from fd00::/127; A is an admin at
+    // fd00::1, C at fd00::3 is neither
+    let rules = Rules(vec![
+        tcp_rule(22, Peers::Groups(vec!["admins".into()])),
+        tcp_rule(80, Peers::Cidrs(vec!["fd00::/127".parse().unwrap()])),
+    ]);
+    let mut sim = Sim::new(vec![
+        NodeSpec {
+            groups: vec!["admins"],
+            ..spec("fd00::1", "10.0.0.1:4242", "fd00::2", "10.0.0.2:4242")
+        },
+        NodeSpec {
+            rules: rules.clone(),
+            ..spec("fd00::2", "10.0.0.2:4242", "fd00::1", "10.0.0.1:4242")
+        },
+        spec("fd00::3", "10.0.0.3:4242", "fd00::2", "10.0.0.2:4242"),
+    ]);
+    sim.send_tcp(0, 1, (40000, 22), b"ssh from A");
+    sim.send_tcp(0, 1, (40000, 80), b"http from A");
+    sim.send_tcp(0, 1, (40000, 23), b"telnet from A");
+    sim.send_tcp(2, 1, (40000, 22), b"ssh from C");
+    sim.send_tcp(2, 1, (40000, 80), b"http from C");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(
+        tcp_payloads(&sim, 1),
+        [b"ssh from A".to_vec(), b"http from A".to_vec()]
+    );
+    assert_eq!(sim.nodes[1].rx.firewall, 3);
+}
+
+#[test]
+fn replies_to_our_connections_pass() {
+    // A allows nothing inbound, but connects to B
+    let mut sim = Sim::new(vec![
+        NodeSpec {
+            rules: Rules::default(),
+            ..spec("fd00::1", "10.0.0.1:4242", "fd00::2", "10.0.0.2:4242")
+        },
+        spec("fd00::2", "10.0.0.2:4242", "fd00::1", "10.0.0.1:4242"),
+    ]);
+    sim.send_tcp(0, 1, (40000, 80), b"request");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(tcp_payloads(&sim, 1), [b"request".to_vec()]);
+    sim.send_tcp(1, 0, (80, 40000), b"response");
+    // B can't open a connection of its own, or answer on another port
+    sim.send_tcp(1, 0, (80, 40001), b"other port");
+    sim.send_tcp(1, 0, (12345, 22), b"unsolicited");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(tcp_payloads(&sim, 0), [b"response".to_vec()]);
+    assert_eq!(sim.nodes[0].rx.firewall, 2);
+    // outgoing packets keep the connection open, across tunnels
+    sim.advance(Duration::from_secs(5 * 60));
+    sim.send_tcp(0, 1, (40000, 80), b"later");
+    sim.advance(Duration::from_secs(5 * 60));
+    sim.send_tcp(1, 0, (80, 40000), b"still open");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(tcp_payloads(&sim, 0).last().unwrap(), b"still open");
+    // ten minutes without outgoing packets: the connection is forgotten
+    sim.advance(Duration::from_secs(10 * 60));
+    sim.send_tcp(1, 0, (80, 40000), b"too late");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(tcp_payloads(&sim, 0).last().unwrap(), b"still open");
+    assert_eq!(sim.nodes[0].shared.conntrack.len(), 0);
 }

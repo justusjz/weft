@@ -21,13 +21,14 @@ use signal_hook::{
 use crate::{
     controlplane::{
         cert::TrustAnchors,
-        control::{Control, Lighthouses, NetIo, Timers},
+        control::{Control, Lighthouses, NetIo, Settings, Timers},
         handshake::Identity,
         kem::Suite,
     },
     dataplane::{
         aead::TAG_LEN,
         buffer::{BufferPool, OUTPUT_BUF_SIZE, RECV_BUF_SIZE},
+        firewall::Conntrack,
         pending::PendingTable,
         pipeline::Pipeline,
         table::TunnelTable,
@@ -45,6 +46,8 @@ use crate::{
 const RING_CAPACITY: usize = 256;
 const PENDING_BUFFERS: usize = 256;
 const PENDING_PER_PEER: usize = 16;
+/// Connections tracked at most.
+const CONNTRACK_MAX: usize = 65_536;
 
 fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
@@ -111,6 +114,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
 
     let shared: &'static Shared = Box::leak(Box::new(Shared {
         table: TunnelTable::new(),
+        conntrack: Conntrack::new(CONNTRACK_MAX),
         pending: PendingTable::new(
             BufferPool::new(PENDING_BUFFERS, RECV_BUF_SIZE),
             PENDING_PER_PEER,
@@ -165,14 +169,17 @@ pub fn run(config_path: &Path) -> io::Result<()> {
         identity,
         shared,
         Box::new(io),
-        config.hosts.clone(),
-        Lighthouses {
-            lighthouses: config.lighthouses.clone(),
-            am_lighthouse: config.am_lighthouse,
-            advertise: config.advertise.clone(),
+        Settings {
+            hosts: config.hosts.clone(),
+            lighthouse: Lighthouses {
+                lighthouses: config.lighthouses.clone(),
+                am_lighthouse: config.am_lighthouse,
+                advertise: config.advertise.clone(),
+            },
+            rules: config.rules(),
+            timers: Timers::with_lifetime(Duration::from_secs(config.tunnel_lifetime)),
+            max_ciphertext_len: usize::from(config.mtu) + TAG_LEN,
         },
-        Timers::with_lifetime(Duration::from_secs(config.tunnel_lifetime)),
-        usize::from(config.mtu) + TAG_LEN,
         Instant::now(),
     );
     thread::Builder::new()

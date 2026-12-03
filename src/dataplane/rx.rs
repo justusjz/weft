@@ -13,7 +13,10 @@
 
 use std::net::Ipv6Addr;
 
-use crate::dataplane::endpoint::Endpoint;
+use crate::dataplane::{
+    endpoint::Endpoint,
+    firewall::{Conntrack, inbound_allowed},
+};
 
 use crossbeam_channel::Sender;
 
@@ -57,10 +60,13 @@ pub struct RxStats {
     pub early: u64,
     /// Hole punching packets (dropped).
     pub punches: u64,
+    /// Dropped by the firewall.
+    pub firewall: u64,
 }
 
 pub struct RxContext<'a> {
     pub table: &'a TunnelTable,
+    pub conntrack: &'a Conntrack,
     pub output_pool: &'static BufferPool,
     /// Never blocks the data plane: if the control thread falls behind,
     /// its events are dropped (and counted).
@@ -183,6 +189,15 @@ fn deliver(
                     return;
                 }
             };
+            if !inbound_allowed(
+                packet,
+                tunnel.peer_overlay(),
+                &tunnel.rules(),
+                ctx.conntrack,
+            ) {
+                ctx.stats.firewall += 1;
+                return;
+            }
             match gro.append(output, packet) {
                 Ok(()) => ctx.stats.delivered += 1,
                 Err(_) => ctx.stats.no_space += 1,
@@ -301,6 +316,7 @@ mod tests {
                 send_key: send.clone(),
                 recv_key: recv.clone(),
                 max_ciphertext_len: 1400,
+                rules: crate::dataplane::firewall::PeerRules::allow_all(),
             }
         };
         let table = TunnelTable::new();
@@ -329,7 +345,7 @@ mod tests {
         let mut p = vec![0u8; IPV6_HEADER_LEN];
         p[0] = 0x60;
         p[4..6].copy_from_slice(&(body.len() as u16).to_be_bytes());
-        p[6] = 17; // UDP
+        p[6] = 59; // no next header
         p[7] = 64;
         p[8..24].copy_from_slice(&src.octets());
         p[24..40].copy_from_slice(&US.octets());
@@ -373,6 +389,7 @@ mod tests {
         };
         let mut ctx = RxContext {
             table: &s.table,
+            conntrack: Box::leak(Box::new(Conntrack::new(1024))),
             output_pool: s.output_pool,
             control: &s.control_tx,
             tick: 1,

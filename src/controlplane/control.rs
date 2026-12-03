@@ -25,6 +25,7 @@ use crate::{
     },
     dataplane::{
         endpoint::Endpoint,
+        firewall::Rules,
         gro::Coalescer,
         pipeline::{ControlEvent, Output, Sink},
         rx::{RxContext, RxStats, handle_datagram},
@@ -67,6 +68,8 @@ pub struct Timers {
     /// apart.
     pub punches: u32,
     pub punch_interval: Duration,
+    /// How often timed out connections are removed from conntrack.
+    pub conntrack_expiry: Duration,
 }
 
 impl Default for Timers {
@@ -85,6 +88,7 @@ impl Default for Timers {
             lookup_timeout: Duration::from_secs(5),
             punches: 3,
             punch_interval: Duration::from_secs(1),
+            conntrack_expiry: Duration::from_secs(10),
         }
     }
 }
@@ -112,6 +116,18 @@ pub struct Lighthouses {
     /// Underlay addresses we report in addition to the one the lighthouses
     /// see (e.g. port forwardings).
     pub advertise: Vec<SocketAddr>,
+}
+
+/// Everything configurable about the control thread.
+pub struct Settings {
+    /// Static underlay addresses of peers.
+    pub hosts: BTreeMap<Ipv6Addr, Vec<SocketAddr>>,
+    pub lighthouse: Lighthouses,
+    /// Inbound firewall rules.
+    pub rules: Rules,
+    pub timers: Timers,
+    /// The largest ciphertext the data plane sends.
+    pub max_ciphertext_len: usize,
 }
 
 /// A node's report, kept by a lighthouse.
@@ -270,6 +286,7 @@ pub struct Control {
     clock: (Instant, u64),
     hosts: BTreeMap<Ipv6Addr, Vec<SocketAddr>>,
     lighthouse: Lighthouses,
+    rules: Rules,
     timers: Timers,
     transport_config: transport::Config,
     max_ciphertext_len: usize,
@@ -278,6 +295,7 @@ pub struct Control {
     allocator: IdAllocator,
     cookies: CookieJar,
     next_scan: Instant,
+    next_expiry: Instant,
     /// Lighthouse: the latest report of every node.
     records: HashMap<Ipv6Addr, Record>,
     /// Node: lookups in progress.
@@ -293,12 +311,16 @@ impl Control {
         identity: Identity,
         shared: &'static Shared,
         io: Box<dyn ControlIo>,
-        hosts: BTreeMap<Ipv6Addr, Vec<SocketAddr>>,
-        lighthouse: Lighthouses,
-        timers: Timers,
-        max_ciphertext_len: usize,
+        settings: Settings,
         now: Instant,
     ) -> Control {
+        let Settings {
+            hosts,
+            lighthouse,
+            rules,
+            timers,
+            max_ciphertext_len,
+        } = settings;
         Control {
             identity,
             shared,
@@ -306,7 +328,9 @@ impl Control {
             clock: (now, unix_now()),
             hosts,
             lighthouse,
+            rules,
             next_scan: now + timers.scan,
+            next_expiry: now + timers.conntrack_expiry,
             records: HashMap::new(),
             lookups: HashMap::new(),
             punches: Vec::new(),
@@ -359,7 +383,7 @@ impl Control {
             .chain(self.lookups.values().map(|l| l.next_query.min(l.deadline)))
             .chain(self.reports_lighthouses().then_some(self.next_report))
             .chain(self.punches.iter().map(|p| p.next))
-            .fold(self.next_scan, Instant::min)
+            .fold(self.next_scan.min(self.next_expiry), Instant::min)
     }
 
     /// Whether we report to lighthouses (and query them).
@@ -760,6 +784,7 @@ impl Control {
             send_key: established.send_key,
             recv_key: established.recv_key,
             max_ciphertext_len: self.max_ciphertext_len,
+            rules: self.rules.for_peer(peer, &established.peer.groups),
         }));
         // the handshake counts as activity in both directions
         let tick = self.tick(now);
@@ -862,6 +887,7 @@ impl Control {
         let mut gro = Coalescer::default();
         let mut ctx = RxContext {
             table: &self.shared.table,
+            conntrack: &self.shared.conntrack,
             output_pool: self.shared.output_pool,
             control: &self.shared.control,
             tick: self.tick(now),
@@ -891,6 +917,7 @@ impl Control {
                 &mut output,
                 &mut TxContext {
                     table: &self.shared.table,
+                    conntrack: &self.shared.conntrack,
                     pending: &self.shared.pending,
                     output_pool: self.shared.output_pool,
                     control: &self.shared.control,
@@ -925,6 +952,10 @@ impl Control {
             }
         }
         self.lighthouse_timeouts(now);
+        if now >= self.next_expiry {
+            self.shared.conntrack.expire(self.tick(now));
+            self.next_expiry = now + self.timers.conntrack_expiry;
+        }
         if now >= self.next_scan {
             self.scan(now);
             self.next_scan = now + self.timers.scan;

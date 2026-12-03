@@ -31,6 +31,19 @@ for n in a b; do
   printf 'lighthouses = ["fd00::1"]\n[hosts]\n"fd00::1" = ["10.9.0.1:4242"]\n' >> $n.toml
 done
 
+# B accepts pings and the throughput test; A has no rules, so replies
+# only get back to it through conntrack
+cat >> b.toml <<CONF
+
+[[inbound]]
+proto = "icmp"
+
+[[inbound]]
+proto = "tcp"
+port = 5001
+groups = ["test"]
+CONF
+
 ns() { unshare -n sleep 1000 >/dev/null 2>&1 & echo $!; }
 RA=$(ns); RB=$(ns); A=$(ns); B=$(ns)
 sleep 0.2

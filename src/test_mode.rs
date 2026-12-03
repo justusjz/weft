@@ -25,6 +25,7 @@ use zeroize::Zeroizing;
 use crate::dataplane::{
     aead::{AeadAlgorithm, KEY_LEN, TAG_LEN},
     buffer::{BufferPool, OUTPUT_BUF_SIZE, RECV_BUF_SIZE},
+    firewall::{Conntrack, PeerRules},
     pending::PendingTable,
     pipeline::Pipeline,
     table::TunnelTable,
@@ -130,11 +131,13 @@ pub fn run(args: Args) -> io::Result<()> {
         id,
         remote_id: id,
         peer_overlay: args.peer,
-        endpoint: args.peer_endpoint,
+        endpoint: args.peer_endpoint.into(),
         algorithm: AeadAlgorithm::ChaCha20Poly1305,
         send_key: derive_key(&args.insecure_static_key, args.overlay, args.peer),
         recv_key: derive_key(&args.insecure_static_key, args.peer, args.overlay),
         max_ciphertext_len: args.mtu as usize + TAG_LEN,
+        // benchmarks: no firewall
+        rules: PeerRules::allow_all(),
     }));
     let table = TunnelTable::new();
     table.insert(tunnel.clone());
@@ -142,6 +145,7 @@ pub fn run(args: Args) -> io::Result<()> {
 
     let shared: &'static Shared = Box::leak(Box::new(Shared {
         table,
+        conntrack: Conntrack::new(0),
         pending: PendingTable::new(
             BufferPool::new(PENDING_BUFFERS, RECV_BUF_SIZE),
             PENDING_PER_PEER,

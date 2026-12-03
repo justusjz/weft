@@ -5,7 +5,7 @@
 //! tunnel. Everything that changes while packets flow (counter, replay
 //! window, timestamps) is atomic, so workers never take a lock.
 
-use crate::dataplane::endpoint::Endpoint;
+use crate::dataplane::{endpoint::Endpoint, firewall::PeerRules};
 use std::{
     net::Ipv6Addr,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -111,6 +111,8 @@ pub struct DataTunnelParams {
     /// The largest ciphertext this node will send, used to derive the
     /// AEAD's packet limit.
     pub max_ciphertext_len: usize,
+    /// What the peer may send us.
+    pub rules: PeerRules,
 }
 
 struct SendState {
@@ -138,6 +140,9 @@ pub struct DataTunnel {
     algorithm: AeadAlgorithm,
     /// The peer's underlay address. Changes when the peer roams.
     endpoint: ArcSwap<Endpoint>,
+    /// The firewall rules for the peer. Changes when the rules are
+    /// reloaded.
+    rules: ArcSwap<PeerRules>,
     // sending and receiving are done by different workers, so keep their
     // hot state on separate cache lines
     send: CachePadded<SendState>,
@@ -166,6 +171,7 @@ impl DataTunnel {
             peer_overlay: params.peer_overlay,
             algorithm,
             endpoint: ArcSwap::from_pointee(params.endpoint),
+            rules: ArcSwap::from_pointee(params.rules),
             send: CachePadded::new(SendState {
                 key: algorithm.key(&params.send_key),
                 counter: AtomicU64::new(0),
@@ -203,6 +209,14 @@ impl DataTunnel {
 
     pub fn endpoint(&self) -> Endpoint {
         **self.endpoint.load()
+    }
+
+    pub fn rules(&self) -> arc_swap::Guard<std::sync::Arc<PeerRules>> {
+        self.rules.load()
+    }
+
+    pub fn set_rules(&self, rules: PeerRules) {
+        self.rules.store(rules.into());
     }
 
     pub fn set_endpoint(&self, endpoint: Endpoint) {
@@ -362,6 +376,7 @@ mod tests {
             send_key: send.clone(),
             recv_key: recv.clone(),
             max_ciphertext_len: 1400,
+            rules: crate::dataplane::firewall::PeerRules::allow_all(),
         };
         (
             DataTunnel::new(params(A, B, &k1, &k2)),

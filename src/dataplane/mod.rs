@@ -1,6 +1,7 @@
 pub mod aead;
 pub mod buffer;
 pub mod endpoint;
+pub mod firewall;
 pub mod gro;
 pub mod pending;
 pub mod pipeline;

@@ -29,6 +29,18 @@ tunnel_lifetime = $LIFETIME
 "$peer" = ["$peer_ip:4242"]
 CONF
 done
+# B accepts pings and the throughput test; A has no rules, so replies
+# only get back to it through conntrack
+cat >> b.toml <<CONF
+
+[[inbound]]
+proto = "icmp"
+
+[[inbound]]
+proto = "tcp"
+port = 5001
+groups = ["test"]
+CONF
 
 unshare -n sleep 1000 &
 BPID=$!
