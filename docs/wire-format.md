@@ -19,14 +19,14 @@ value are dropped.
 Handshake packets carry the three messages of a handshake between two peers. They are not
 encrypted. Because handshake messages can be large (post-quantum public keys, ciphertexts and
 signatures), they are sent through a small reliable transport, described here. The contents of
-the three messages are specified separately (TODO: handshake redesign).
+the three messages are specified in the next section.
 
 All integers are little-endian. Every handshake packet starts with this header:
 
 | Offset | Size | Field                                                       |
 |--------|------|-------------------------------------------------------------|
 | 0      | 1    | Outer packet type (`HANDSHAKE`)                             |
-| 1      | 1    | Kind: `FRAGMENT` (0), `ACK` (1), `COOKIE` (2)               |
+| 1      | 1    | Kind: `FRAGMENT` (0), `ACK` (1), `COOKIE` (2), `REJECT` (3) |
 | 2      | 1    | Message number: 1, 2 or 3                                   |
 | 3      | 1    | Reserved, must be zero                                      |
 | 4      | 8    | Handshake ID                                                |
@@ -112,6 +112,205 @@ responder checks the cookie without keeping any state; how it computes cookies i
 implementation, but they must be bound to the initiator's address and the handshake ID, and
 expire after a few minutes. A cookie costs one round trip, so responders should only demand them
 under load.
+
+### Rejections
+
+A responder that won't continue a handshake after message 1 (see Handshake) may reply with a
+packet of kind `REJECT`: the header with message number 1 and a zero responder ID, followed by a
+single reason byte:
+
+- 1: unknown handshake version
+- 2: KEM suite not accepted
+- 3: certificate rejected (expired, unknown CA, or not allowed by policy)
+
+Rejections are not authenticated. The initiator only uses them to abort early and to log the
+reason; it must never react to one by retrying with a different suite or other parameters, since
+an attacker could forge rejections to force a downgrade.
+
+## Handshake
+
+The handshake establishes a tunnel between two peers: it authenticates both through their
+certificates, and derives one key per direction from a fresh, ephemeral key exchange. It consists
+of three messages, carried by the transport described above:
+
+```
+1. I → R: version, KEM suite, offered AEADs, ephemeral public key, I's certificate, ...
+2. R → I: chosen AEAD, KEM ciphertext, R's certificate, R's signature over the transcript
+3. I → R: I's signature over the full transcript
+```
+
+The initiator signs last, over everything the responder contributed, so replaying messages is
+useless. Both sides can send data after one and a half round trips: the initiator once it sent
+message 3, the responder once it verified it.
+
+### Algorithms
+
+All algorithms are identified by 16-bit numbers, in three separate registries.
+
+KEM suites define the key exchange: an ordered list of component KEMs, and the hash function
+used for transcripts and key derivation. The ephemeral public key is the concatenation of the
+components' public keys, the ciphertext the concatenation of their ciphertexts, both in the
+suite's order; all components have fixed lengths.
+
+| ID | Components            | Hash    |
+|----|-----------------------|---------|
+| 1  | ML-KEM-768, X25519    | SHA-256 |
+
+For X25519, the "public key" is the initiator's ephemeral public value, the "ciphertext" the
+responder's ephemeral public value, and the shared secret the result of X25519. An all-zero
+X25519 result must be rejected.
+
+Signature algorithms are bound to the public key they belong to; signatures themselves carry no
+algorithm identifier.
+
+| ID | Algorithm                                                                         |
+|----|-----------------------------------------------------------------------------------|
+| 1  | ML-DSA-44 and Ed25519: keys and signatures are concatenated, both must verify      |
+
+AEADs for data packets:
+
+| ID | Algorithm                                                  |
+|----|------------------------------------------------------------|
+| 1  | ChaCha20-Poly1305 (mandatory)                              |
+| 2  | Reserved for AES-256-GCM (not supported yet)               |
+
+All signatures cover a context string followed by the signed data, so that a signature made for
+one purpose can never be valid for another. The context strings are given below, and are used
+without a terminating zero byte.
+
+### Certificates
+
+A certificate binds a public key to an overlay address and a set of groups, and is signed by a
+certificate authority (CA). It is CBOR-encoded; all binary values are byte strings (major type
+2), never arrays.
+
+```
+Certificate {
+    tbs: bstr,                  // the CBOR-encoded TBS, exactly as signed
+    signature: bstr,            // the CA's signature
+}
+TBS {
+    version: 1,
+    name: text,                 // human-readable
+    address: bstr(16),          // the peer's overlay IPv6 address
+    groups: [text],
+    not_before: uint,           // Unix seconds
+    not_after: uint,            // Unix seconds
+    public_key: { algorithm: uint, key: bstr },
+    issuer: bstr(32),           // fingerprint of the CA's key
+}
+```
+
+The signature covers `"weft certificate v1" || tbs`. A peer only accepts a certificate with a
+version it knows; security-relevant changes to the format require a new version.
+
+CAs are not certificates: a CA is a trust anchor, configured locally on every peer, consisting of
+a signature algorithm, a public key, and optionally a name and an expiry time for planned
+rotation. Several CAs can be trusted at the same time. A CA's fingerprint is
+`SHA-256(algorithm as 2 bytes little-endian || key)`. It only serves to find the right CA; the
+certificate's security rests on the signature check against that CA's key.
+
+A certificate is valid if its version is known, the current time is within its validity period,
+its issuer is a configured CA (whose optional expiry hasn't passed), and the signature verifies
+with that CA's key.
+
+### Messages
+
+All messages are CBOR maps with the field names given here.
+
+```
+Message 1 (I → R) {
+    version: 1,
+    suite: uint,                // KEM suite
+    aeads: [uint],              // AEADs the initiator offers
+    timestamp: uint,            // Unix seconds, see Tunnel Selection
+    tunnel_id: uint,            // the initiator's local tunnel ID (32 bits)
+    ephemeral_key: bstr,        // the suite's ephemeral public key
+    certificate: bstr,          // the initiator's certificate
+}
+
+Message 2 (R → I) {
+    body: bstr,                 // CBOR-encoded Body2
+    signature: bstr,
+}
+Body2 {
+    aead: uint,                 // the chosen AEAD
+    tunnel_id: uint,            // the responder's local tunnel ID (32 bits)
+    ciphertext: bstr,           // the suite's ciphertext
+    certificate: bstr,          // the responder's certificate
+}
+
+Message 3 (I → R) {
+    signature: bstr,
+}
+```
+
+Each side sends data packets to the other with the tunnel ID the other one chose. The initiator
+only offers AEADs it can run efficiently; the responder chooses the first AEAD in the order
+AES-256-GCM, ChaCha20-Poly1305 that both offer (the initiator always offers ChaCha20-Poly1305).
+
+With `H` the suite's hash, and messages as the exact bytes that were sent:
+
+- The responder signs `"weft handshake v1 responder" || H(msg1 || body)`.
+- The initiator signs `"weft handshake v1 initiator" || H(msg1 || msg2)`.
+
+### Processing
+
+The responder, on message 1:
+
+1. Rejects unknown versions (reason 1) and suites it doesn't accept (reason 2).
+2. Checks the initiator's certificate, including its own policy (reason 3). This happens before
+   any expensive work.
+3. Chooses the AEAD, allocates a tunnel ID, encapsulates to the ephemeral key, and signs.
+
+The initiator, on message 2:
+
+1. Checks the responder's certificate, and that its address is the one it wanted to reach.
+2. Checks that the chosen AEAD follows from its offer.
+3. Verifies the responder's signature. Only then does it decapsulate, so that it never processes
+   a ciphertext the responder didn't sign.
+4. Derives the keys, signs message 3, and creates the tunnel.
+
+The responder, on message 3, verifies the initiator's signature, then derives the keys and
+creates the tunnel. Any failed check aborts the handshake.
+
+### Key Schedule
+
+With `ss_1 .. ss_n` the components' shared secrets in the suite's order:
+
+```
+prk     = HKDF-Extract(salt = "weft v1", ikm = ss_1 || ... || ss_n)
+th      = H(msg1 || msg2 || msg3)
+key_I→R = HKDF-Expand(prk, "weft v1 initiator to responder" || th, 32)
+key_R→I = HKDF-Expand(prk, "weft v1 responder to initiator" || th, 32)
+```
+
+The shared secrets go into Extract, the transcript into Expand. Since the transcript contains all
+public keys and ciphertexts, the keys are bound to them. The salt is reserved for an optional
+pre-shared key in the future. After deriving the keys, the shared secrets and `prk` are deleted.
+
+### Tunnel Selection
+
+Two peers can have several tunnels at the same time: during a rekey, or when both started a
+handshake at once. All of them can receive data, but each peer sends through the tunnel with the
+highest `(timestamp, handshake ID)`, where the timestamp is the one from message 1 and handshake
+IDs are compared as unsigned big-endian numbers. Since both values are part of the handshake, both
+peers choose the same tunnel.
+
+### Lifecycle
+
+Recommended values are given in parentheses.
+
+- A tunnel expires a fixed time after it was established (15 minutes), and is then removed.
+- The initiator of a tunnel starts a new handshake with the same peer shortly before the tunnel
+  expires (1 minute), once per tunnel, but only if the tunnel was used for data in either
+  direction recently (keepalives don't count). The old tunnel keeps working until it expires.
+- If a peer received data through a tunnel but hasn't sent anything for a while (10 seconds),
+  it sends a keepalive, which is a data packet with an empty payload.
+- If a peer sent data through a tunnel but hasn't received anything through it for a while
+  (15 seconds), the tunnel is considered dead and removed. Further packets use the next best
+  tunnel, or start a new handshake if there is none.
+- A tunnel must not be used after the peer's certificate expired.
 
 ## Data Packets
 
