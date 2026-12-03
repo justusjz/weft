@@ -6,37 +6,112 @@ to serialize data.
 
 ## Outer Packet Type
 
-The first byte of any packet is the outer packet type. It has three possible values:
+The first byte of any packet is the outer packet type:
 
-- INITIATE (1)
-- RESPOND (2)
+- HANDSHAKE (1)
 - DATA (3)
+
+The value 2 was used by an earlier version of the handshake and is unused. Packets with any other
+value are dropped.
 
 ## Handshake Packets
 
-Handshake packets are packets with the outer packet type `INITIATE` or `RESPOND`, and are used
-for establishing a tunnel between the peers. In contrast to all other packets, both of these packet
-types are not encrypted. Immediately after the packet identifier byte, these packets contain a
-CBOR-encoded payload.
+Handshake packets carry the three messages of a handshake between two peers. They are not
+encrypted. Because handshake messages can be large (post-quantum public keys, ciphertexts and
+signatures), they are sent through a small reliable transport, described here. The contents of
+the three messages are specified separately (TODO: handshake redesign).
 
-Initiate payload:
+All integers are little-endian. Every handshake packet starts with this header:
 
-```
-handshake_id: u128,       // 16-byte random ID for this handshake
-tunnel_id: u32,           // the tunnel ID on the initiator side
-timestamp: SystemTime,
-kem_public_key: Vec<u8>,
-certificate: Vec<u8>,
-```
+| Offset | Size | Field                                                       |
+|--------|------|-------------------------------------------------------------|
+| 0      | 1    | Outer packet type (`HANDSHAKE`)                             |
+| 1      | 1    | Kind: `FRAGMENT` (0), `ACK` (1), `COOKIE` (2)               |
+| 2      | 1    | Message number: 1, 2 or 3                                   |
+| 3      | 1    | Reserved, must be zero                                      |
+| 4      | 8    | Handshake ID                                                |
+| 12     | 8    | Responder ID                                                |
+| 20     | 16   | Cookie                                                      |
 
-Respond Payload:
+The handshake ID is chosen randomly by the initiator, and identifies the handshake on both sides.
+Since it can't be guessed, it also keeps off-path attackers from injecting packets into a
+handshake. The handshake's security doesn't depend on it: a successful guess can only make a
+handshake fail.
 
-```
-handshake_id: u128,       // 16-byte random ID for this handshake
-tunnel_id: u32,           // the tunnel ID on the responder side
-kem_ciphertext: Vec<u8>,
-certificate: Vec<u8>,
-```
+The responder ID is chosen randomly by the responder, and sent in all of its packets. The
+initiator sets it to zero until it received any packet from the responder, and then echoes it in
+all of its packets. It proves that the initiator really receives packets at its address (see
+Amplification Limit).
+
+The cookie is zero, unless the responder demanded one (see Cookies).
+
+### Fragments
+
+Each message is split into fragments, which are sent as packets of kind `FRAGMENT`:
+
+| Offset | Size  | Field                                     |
+|--------|-------|-------------------------------------------|
+| 36     | 2     | Fragment index (0-based)                  |
+| 38     | 2     | Fragment count                            |
+| 40     | ≤1192 | Fragment payload                          |
+
+All fragments of a message except the last one carry exactly 1192 bytes of payload, so that every
+fragment fits into 1232 bytes of UDP payload, the minimum guaranteed by IPv6. The fragment count
+must be the same in all fragments of a message. Implementations may limit the size of messages
+they accept (by default 1 MiB).
+
+### Acknowledgements
+
+The receiver of a message acknowledges the fragments it has received with packets of kind `ACK`:
+
+| Offset | Size | Field                                                         |
+|--------|------|---------------------------------------------------------------|
+| 36     | 2    | Fragment count of the acknowledged message                    |
+| 38     | n    | Bitmap of received fragments, n = ceil(count / 8) bytes       |
+
+Bit `i % 8` of byte `i / 8` of the bitmap is set if fragment `i` was received. The message
+number in the header is the number of the acknowledged message.
+
+A message is also acknowledged implicitly by any fragment of the reply: a fragment of message 2
+acknowledges message 1, and a fragment of message 3 acknowledges message 2. Message 3 is
+acknowledged explicitly; the initiator also treats the first authenticated data packet from the
+responder as an acknowledgement.
+
+### Sending and Retransmission
+
+The sender sends all fragments of a message at once, and keeps it until it is fully acknowledged.
+When it receives an acknowledgement with missing fragments, it retransmits those immediately.
+If a message isn't fully acknowledged within the retransmission timeout, all fragments that
+weren't acknowledged yet are retransmitted, and the timeout is doubled.
+
+The receiver sends an acknowledgement once a message is incomplete and no new fragment of it has
+arrived for a short time (recommended: 10 ms). When it receives fragments of a message it has
+already completed, it acknowledges that message in full again.
+
+Recommended timers: an initial retransmission timeout of 500 ms; after the first reply, twice
+the measured round trip time (at least 50 ms); doubled on every timeout, up to 4 s. A handshake is
+abandoned after 30 s.
+
+### Amplification Limit
+
+Until the initiator has proven its address, the responder sends at most three times as many bytes
+for a handshake as it has received for it, including retransmissions. The initiator proves its
+address with any packet containing the correct responder ID. The responder ignores
+acknowledgements for message 2 without the correct responder ID, so that an attacker spoofing the
+initiator's address can't trigger retransmissions.
+
+### Cookies
+
+A responder under load (for example, with too many incomplete handshakes) may refuse to store
+fragments of message 1, and instead reply with a packet of kind `COOKIE`. It consists only of
+the header, with the cookie in the cookie field, message number 1, and a zero responder ID (the
+responder keeps no state for the handshake yet).
+
+The initiator then sends message 1 again, with the cookie in the header of every fragment. The
+responder checks the cookie without keeping any state; how it computes cookies is up to the
+implementation, but they must be bound to the initiator's address and the handshake ID, and
+expire after a few minutes. A cookie costs one round trip, so responders should only demand them
+under load.
 
 ## Data Packets
 
