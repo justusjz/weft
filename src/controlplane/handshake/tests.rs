@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::controlplane::{
     cert::TrustAnchor,
+    sign,
     transport::{Config, HandshakeTransport},
 };
 
@@ -94,6 +95,46 @@ fn complete_handshake() {
     assert!(sizes[0] < 5_500, "{sizes:?}");
     assert!(sizes[1] < 8_000, "{sizes:?}");
     assert!(sizes[2] < 2_600, "{sizes:?}");
+}
+
+#[test]
+fn conservative_algorithms() {
+    // suite 2 and signature algorithm 2 for the nodes; the CA also uses
+    // algorithm 2 here, since algorithm 3 signs too slowly in debug builds
+    let ca = SigningKey::generate_for(sign::SLHDSA128F_P384).unwrap();
+    let conservative = |address: &str| {
+        let key = SigningKey::generate_for(sign::SLHDSA128F_P384).unwrap();
+        let certificate = Certificate::issue(
+            Tbs {
+                name: address.into(),
+                address: ip(address),
+                groups: vec!["test".into()],
+                not_before: NOW - 1000,
+                not_after: NOW + 1000,
+                public_key: key.public_key().clone(),
+            },
+            &ca,
+        );
+        Identity {
+            certificate,
+            key,
+            anchors: TrustAnchors::new([anchor(&ca)]),
+            suite: Suite::EFrodo976P384,
+            accepted_suites: vec![Suite::EFrodo976P384],
+        }
+    };
+    let (a, b) = (conservative("fd00::1"), conservative("fd00::2"));
+    let (initiator, m1) = Initiator::start(&a, Suite::EFrodo976P384, ip("fd00::2"), 11, NOW);
+    let (responder, m2) = respond(&b, &m1, NOW, allow_all, || Some(22)).unwrap();
+    let (m3, a) = initiator.handle_message_2(&a, &m2, NOW).unwrap();
+    let b = responder.handle_message_3(&m3).unwrap();
+    assert_eq!(a.send_key, b.recv_key);
+    assert_eq!(a.recv_key, b.send_key);
+    assert_eq!(a.transcript_hash, b.transcript_hash);
+    assert_eq!(a.transcript_hash.len(), 48);
+    // message 2 must fit the responder's amplification budget of 3x
+    // message 1 when both sides use the same algorithms
+    assert!(m2.len() < 3 * m1.len(), "{} {}", m1.len(), m2.len());
 }
 
 #[test]

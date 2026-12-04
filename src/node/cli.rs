@@ -16,7 +16,7 @@ use clap::{Parser, Subcommand};
 use crate::{
     controlplane::{
         cert::{Certificate, Tbs, TrustAnchor},
-        sign::{Fingerprint, SigningKey},
+        sign::{self, Fingerprint, SigningKey},
     },
     node::files::{
         self, LABEL_CA, LABEL_CA_PRIVATE_KEY, LABEL_CERTIFICATE, LABEL_PRIVATE_KEY,
@@ -41,12 +41,20 @@ enum Command {
         /// Optional expiry of the CA, in days from now
         #[arg(long)]
         days: Option<u64>,
+        /// Signature algorithm: mldsa44-ed25519, or slhdsa128s-p384 for the
+        /// conservative one (small signatures, slow signing)
+        #[arg(long, default_value = "mldsa44-ed25519", value_parser = parse_algorithm)]
+        algorithm: u16,
         #[arg(long, default_value = "ca")]
         out: PathBuf,
     },
     /// Create a node's key pair, on the node: writes <OUT>.key (secret, stays
     /// here) and <OUT>.pub (to take to the CA)
     Keygen {
+        /// Signature algorithm: mldsa44-ed25519, or slhdsa128f-p384 for the
+        /// conservative one (large signatures, slower handshakes)
+        #[arg(long, default_value = "mldsa44-ed25519", value_parser = parse_algorithm)]
+        algorithm: u16,
         #[arg(long, default_value = "host")]
         out: PathBuf,
     },
@@ -98,14 +106,30 @@ fn with_extension(base: &Path, extension: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
+fn parse_algorithm(name: &str) -> Result<u16, String> {
+    sign::algorithm_from_name(name).ok_or_else(|| {
+        let known: Vec<_> = sign::ALGORITHMS.iter().map(|(_, n)| *n).collect();
+        format!("expected one of {}", known.join(", "))
+    })
+}
+
+fn algorithm_name(algorithm: u16) -> String {
+    sign::algorithm_name(algorithm).map_or_else(|| algorithm.to_string(), String::from)
+}
+
 fn hex(bytes: &Fingerprint) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub fn main() -> io::Result<()> {
     match Cli::parse().command {
-        Command::Ca { name, days, out } => {
-            let key = SigningKey::generate();
+        Command::Ca {
+            name,
+            days,
+            algorithm,
+            out,
+        } => {
+            let key = SigningKey::generate_for(algorithm).expect("validated algorithm");
             let anchor = TrustAnchor {
                 public_key: key.public_key().clone(),
                 name: Some(name),
@@ -123,8 +147,8 @@ pub fn main() -> io::Result<()> {
             println!("fingerprint: {}", hex(&anchor.public_key.fingerprint()));
             Ok(())
         }
-        Command::Keygen { out } => {
-            let key = SigningKey::generate();
+        Command::Keygen { algorithm, out } => {
+            let key = SigningKey::generate_for(algorithm).expect("validated algorithm");
             let key_path = with_extension(&out, "key");
             let pub_path = with_extension(&out, "pub");
             files::write_new(&key_path, &files::encode_key(LABEL_PRIVATE_KEY, &key), true)?;
@@ -173,7 +197,7 @@ pub fn main() -> io::Result<()> {
                 println!("  groups:     {}", tbs.groups.join(", "));
                 println!("  not before: {}", files::format_time(tbs.not_before));
                 println!("  not after:  {}", files::format_time(tbs.not_after));
-                println!("  algorithm:  {}", tbs.public_key.algorithm());
+                println!("  algorithm:  {}", algorithm_name(tbs.public_key.algorithm()));
                 println!("  key:        {}", hex(&tbs.public_key.fingerprint()));
                 println!("  issuer:     {}", hex(cert.issuer()));
             } else if text.contains(&format!("BEGIN {LABEL_CA}-")) {
@@ -182,12 +206,12 @@ pub fn main() -> io::Result<()> {
                 if let Some(t) = ca.not_after {
                     println!("  not after:   {}", files::format_time(t));
                 }
-                println!("  algorithm:   {}", ca.public_key.algorithm());
+                println!("  algorithm:   {}", algorithm_name(ca.public_key.algorithm()));
                 println!("  fingerprint: {}", hex(&ca.public_key.fingerprint()));
             } else if text.contains(&format!("BEGIN {LABEL_PUBLIC_KEY}-")) {
                 let key = files::decode_public_key(&text)?;
                 println!("public key");
-                println!("  algorithm:   {}", key.algorithm());
+                println!("  algorithm:   {}", algorithm_name(key.algorithm()));
                 println!("  fingerprint: {}", hex(&key.fingerprint()));
             } else {
                 return Err(io::Error::new(

@@ -18,6 +18,8 @@ authentication).
 
 - Post-quantum handshake (ML-KEM-768 + X25519, ML-DSA-44 + Ed25519), designed for crypto agility,
   with a reliable transport for its large messages
+- Optional conservative algorithms (eFrodoKEM-976 + P-384, SLH-DSA + ECDSA-P-384) for networks
+  that don't want to rely on structured lattices or 256-bit elliptic curves
 - Fast multithreaded data plane: even a single TCP connection is spread across cores, with
   GSO/GRO on both sides (about 20 Gbit/s for one connection on a single machine)
 - Lighthouses for finding peers, and hole punching through NATs
@@ -68,6 +70,11 @@ weft print web1.crt
 # on the node
 weft run --config /etc/weft/config.toml
 ```
+
+`weft ca` and `weft keygen` take `--algorithm` to choose the signature algorithm: the default
+`mldsa44-ed25519`, or the conservative `slhdsa128s-p384` for CAs and `slhdsa128f-p384` for nodes
+(see [docs/wire-format.md](docs/wire-format.md), "Algorithms"). The KEM suite is chosen in the
+configuration file.
 
 The node needs `CAP_NET_ADMIN` (or root) for its TUN device. See
 [docs/configuration.md](docs/configuration.md) for the configuration file.

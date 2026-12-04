@@ -3,26 +3,51 @@
 //! The algorithm is a property of the public key; signatures carry no
 //! algorithm identifier. Every signature covers a context string followed by
 //! the signed data, so that a signature made for one purpose is never valid
-//! for another.
+//! for another. All algorithms are composites: keys and signatures are
+//! concatenated, and all components must verify.
 
 use aws_lc_rs::{
-    digest, rand,
+    agreement, digest,
+    encoding::AsBigEndian,
+    rand::{self, SystemRandom},
     signature::{
-        ED25519, Ed25519KeyPair, KeyPair, ML_DSA_44, ML_DSA_44_SIGNING, PqdsaKeyPair,
-        UnparsedPublicKey,
+        ECDSA_P384_SHA384_FIXED, ECDSA_P384_SHA384_FIXED_SIGNING, ED25519, EcdsaKeyPair,
+        Ed25519KeyPair, KeyPair, ML_DSA_44, ML_DSA_44_SIGNING, PqdsaKeyPair, UnparsedPublicKey,
     },
 };
+use slh_dsa::{ParameterSet, Sha2_128f, Sha2_128s, signature::Keypair};
 use zeroize::Zeroizing;
 
-/// ML-DSA-44 and Ed25519: keys and signatures are concatenated, and both
-/// signatures must verify.
+/// ML-DSA-44 and Ed25519. The default.
 pub const MLDSA44_ED25519: u16 = 1;
+/// SLH-DSA-SHA2-128f and ECDSA-P-384-SHA-384: conservative, for nodes.
+pub const SLHDSA128F_P384: u16 = 2;
+/// SLH-DSA-SHA2-128s and ECDSA-P-384-SHA-384: conservative, for CAs (small
+/// signatures, slow signing).
+pub const SLHDSA128S_P384: u16 = 3;
+
+/// All algorithms with their names (for the command line and printing).
+pub const ALGORITHMS: [(u16, &str); 3] = [
+    (MLDSA44_ED25519, "mldsa44-ed25519"),
+    (SLHDSA128F_P384, "slhdsa128f-p384"),
+    (SLHDSA128S_P384, "slhdsa128s-p384"),
+];
 
 const MLDSA44_PUBLIC_KEY_LEN: usize = 1312;
 const MLDSA44_SIGNATURE_LEN: usize = 2420;
 const ED25519_PUBLIC_KEY_LEN: usize = 32;
 const ED25519_SIGNATURE_LEN: usize = 64;
 const SEED_LEN: usize = 32;
+const SLHDSA128_PUBLIC_KEY_LEN: usize = 32;
+const SLHDSA128F_SIGNATURE_LEN: usize = 17088;
+const SLHDSA128S_SIGNATURE_LEN: usize = 7856;
+/// SK.seed, SK.prf and PK.seed, 16 bytes each.
+const SLHDSA128_SEEDS_LEN: usize = 48;
+/// Uncompressed point: `0x04 || x || y`.
+const P384_PUBLIC_KEY_LEN: usize = 97;
+/// Fixed-length `r || s`.
+const P384_SIGNATURE_LEN: usize = 96;
+const P384_PRIVATE_KEY_LEN: usize = 48;
 
 pub type Fingerprint = [u8; 32];
 
@@ -30,6 +55,42 @@ pub type Fingerprint = [u8; 32];
 pub enum KeyError {
     UnknownAlgorithm,
     InvalidKey,
+}
+
+/// The algorithm's name, if known.
+pub fn algorithm_name(algorithm: u16) -> Option<&'static str> {
+    ALGORITHMS
+        .iter()
+        .find(|(id, _)| *id == algorithm)
+        .map(|(_, name)| *name)
+}
+
+pub fn algorithm_from_name(name: &str) -> Option<u16> {
+    ALGORITHMS
+        .iter()
+        .find(|(_, n)| *n == name)
+        .map(|(id, _)| *id)
+}
+
+/// Lengths of an algorithm's (public key, signature, secret seeds).
+fn lengths(algorithm: u16) -> Option<(usize, usize, usize)> {
+    match algorithm {
+        MLDSA44_ED25519 => Some((
+            MLDSA44_PUBLIC_KEY_LEN + ED25519_PUBLIC_KEY_LEN,
+            MLDSA44_SIGNATURE_LEN + ED25519_SIGNATURE_LEN,
+            2 * SEED_LEN,
+        )),
+        SLHDSA128F_P384 | SLHDSA128S_P384 => Some((
+            SLHDSA128_PUBLIC_KEY_LEN + P384_PUBLIC_KEY_LEN,
+            if algorithm == SLHDSA128F_P384 {
+                SLHDSA128F_SIGNATURE_LEN
+            } else {
+                SLHDSA128S_SIGNATURE_LEN
+            } + P384_SIGNATURE_LEN,
+            SLHDSA128_SEEDS_LEN + P384_PRIVATE_KEY_LEN,
+        )),
+        _ => None,
+    }
 }
 
 /// A public key together with its signature algorithm.
@@ -42,13 +103,11 @@ pub struct PublicKey {
 impl PublicKey {
     /// Accept a public key of a known algorithm with the right length.
     pub fn new(algorithm: u16, key: Vec<u8>) -> Result<PublicKey, KeyError> {
-        match algorithm {
-            MLDSA44_ED25519 if key.len() == MLDSA44_PUBLIC_KEY_LEN + ED25519_PUBLIC_KEY_LEN => {
-                Ok(PublicKey { algorithm, key })
-            }
-            MLDSA44_ED25519 => Err(KeyError::InvalidKey),
-            _ => Err(KeyError::UnknownAlgorithm),
+        let (len, _, _) = lengths(algorithm).ok_or(KeyError::UnknownAlgorithm)?;
+        if key.len() != len {
+            return Err(KeyError::InvalidKey);
         }
+        Ok(PublicKey { algorithm, key })
     }
 
     pub fn algorithm(&self) -> u16 {
@@ -71,15 +130,18 @@ impl PublicKey {
     /// Verify `signature` over `context || data`.
     #[must_use]
     pub fn verify(&self, context: &[u8], data: &[u8], signature: &[u8]) -> bool {
+        let Some((_, signature_len, _)) = lengths(self.algorithm) else {
+            return false;
+        };
+        if signature.len() != signature_len {
+            return false;
+        }
         let message = [context, data].concat();
+        // all components are always checked, without short-circuiting
         match self.algorithm {
             MLDSA44_ED25519 => {
-                if signature.len() != MLDSA44_SIGNATURE_LEN + ED25519_SIGNATURE_LEN {
-                    return false;
-                }
                 let (mldsa_key, ed_key) = self.key.split_at(MLDSA44_PUBLIC_KEY_LEN);
                 let (mldsa_sig, ed_sig) = signature.split_at(MLDSA44_SIGNATURE_LEN);
-                // both must verify
                 let mldsa = UnparsedPublicKey::new(&ML_DSA_44, mldsa_key)
                     .verify(&message, mldsa_sig)
                     .is_ok();
@@ -88,45 +150,117 @@ impl PublicKey {
                     .is_ok();
                 mldsa && ed
             }
+            SLHDSA128F_P384 => verify_slhdsa_p384::<Sha2_128f>(&self.key, &message, signature),
+            SLHDSA128S_P384 => verify_slhdsa_p384::<Sha2_128s>(&self.key, &message, signature),
             _ => false,
         }
     }
 }
 
-/// A private signing key. The key material is two 32-byte seeds (ML-DSA-44
-/// and Ed25519), which are zeroized on drop.
+/// Pure SLH-DSA with an empty context string, and ECDSA-P-384-SHA-384.
+/// Lengths are already checked.
+fn verify_slhdsa_p384<P: ParameterSet>(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    let (slh_key, p384_key) = key.split_at(SLHDSA128_PUBLIC_KEY_LEN);
+    let (slh_sig, p384_sig) = signature.split_at(signature.len() - P384_SIGNATURE_LEN);
+    let slh = match (
+        slh_dsa::VerifyingKey::<P>::try_from(slh_key),
+        slh_dsa::Signature::<P>::try_from(slh_sig),
+    ) {
+        (Ok(key), Ok(sig)) => key.try_verify_with_context(message, &[], &sig).is_ok(),
+        _ => false,
+    };
+    let p384 = p384_key[0] == 0x04
+        && UnparsedPublicKey::new(&ECDSA_P384_SHA384_FIXED, p384_key)
+            .verify(message, p384_sig)
+            .is_ok();
+    slh && p384
+}
+
+/// A private signing key, stored as its secret seeds (zeroized on drop).
 pub struct SigningKey {
-    seeds: Zeroizing<[u8; 2 * SEED_LEN]>,
-    mldsa: PqdsaKeyPair,
-    ed25519: Ed25519KeyPair,
+    seeds: Zeroizing<Vec<u8>>,
+    inner: Inner,
     public_key: PublicKey,
+}
+
+enum Inner {
+    MlDsa44Ed25519 {
+        mldsa: PqdsaKeyPair,
+        ed25519: Ed25519KeyPair,
+    },
+    SlhDsa128fP384 {
+        slh: Box<slh_dsa::SigningKey<Sha2_128f>>,
+        p384: EcdsaKeyPair,
+    },
+    SlhDsa128sP384 {
+        slh: Box<slh_dsa::SigningKey<Sha2_128s>>,
+        p384: EcdsaKeyPair,
+    },
 }
 
 impl SigningKey {
     /// Generate a new key for the default algorithm.
+    #[cfg(test)]
     pub fn generate() -> SigningKey {
-        let mut seeds = Zeroizing::new([0u8; 2 * SEED_LEN]);
-        rand::fill(seeds.as_mut()).expect("system randomness unavailable");
-        Self::from_seeds(MLDSA44_ED25519, &seeds[..]).expect("freshly generated key")
+        Self::generate_for(MLDSA44_ED25519).expect("the default algorithm is known")
+    }
+
+    /// Generate a new key for the given algorithm.
+    pub fn generate_for(algorithm: u16) -> Result<SigningKey, KeyError> {
+        let (_, _, seeds_len) = lengths(algorithm).ok_or(KeyError::UnknownAlgorithm)?;
+        let mut seeds = Zeroizing::new(vec![0u8; seeds_len]);
+        match algorithm {
+            MLDSA44_ED25519 => {
+                rand::fill(&mut seeds).expect("system randomness unavailable");
+            }
+            _ => {
+                rand::fill(&mut seeds[..SLHDSA128_SEEDS_LEN])
+                    .expect("system randomness unavailable");
+                // a P-384 private key must be below the group order, so let
+                // aws-lc generate it
+                let p384 = EcdsaKeyPair::generate(&ECDSA_P384_SHA384_FIXED_SIGNING)
+                    .expect("P-384 key generation");
+                let scalar = p384.private_key().as_be_bytes().expect("P-384 private key");
+                seeds[SLHDSA128_SEEDS_LEN..].copy_from_slice(scalar.as_ref());
+            }
+        }
+        Self::from_seeds(algorithm, &seeds)
     }
 
     /// Reconstruct a key from its algorithm and seeds (as from `seeds`).
     pub fn from_seeds(algorithm: u16, seeds: &[u8]) -> Result<SigningKey, KeyError> {
-        if algorithm != MLDSA44_ED25519 {
-            return Err(KeyError::UnknownAlgorithm);
+        let (_, _, seeds_len) = lengths(algorithm).ok_or(KeyError::UnknownAlgorithm)?;
+        if seeds.len() != seeds_len {
+            return Err(KeyError::InvalidKey);
         }
-        let seeds: [u8; 2 * SEED_LEN] = seeds.try_into().map_err(|_| KeyError::InvalidKey)?;
-        let seeds = Zeroizing::new(seeds);
-        let mldsa = PqdsaKeyPair::from_seed(&ML_DSA_44_SIGNING, &seeds[..SEED_LEN])
-            .map_err(|_| KeyError::InvalidKey)?;
-        let ed25519 = Ed25519KeyPair::from_seed_unchecked(&seeds[SEED_LEN..])
-            .map_err(|_| KeyError::InvalidKey)?;
-        let key = [mldsa.public_key().as_ref(), ed25519.public_key().as_ref()].concat();
+        let seeds = Zeroizing::new(seeds.to_vec());
+        let (inner, key) = match algorithm {
+            MLDSA44_ED25519 => {
+                let mldsa = PqdsaKeyPair::from_seed(&ML_DSA_44_SIGNING, &seeds[..SEED_LEN])
+                    .map_err(|_| KeyError::InvalidKey)?;
+                let ed25519 = Ed25519KeyPair::from_seed_unchecked(&seeds[SEED_LEN..])
+                    .map_err(|_| KeyError::InvalidKey)?;
+                let key = [mldsa.public_key().as_ref(), ed25519.public_key().as_ref()].concat();
+                (Inner::MlDsa44Ed25519 { mldsa, ed25519 }, key)
+            }
+            SLHDSA128F_P384 => {
+                let (slh, slh_key) = slhdsa_from_seeds::<Sha2_128f>(&seeds);
+                let p384 = p384_from_scalar(&seeds[SLHDSA128_SEEDS_LEN..])?;
+                let key = [&slh_key[..], p384.public_key().as_ref()].concat();
+                (Inner::SlhDsa128fP384 { slh, p384 }, key)
+            }
+            SLHDSA128S_P384 => {
+                let (slh, slh_key) = slhdsa_from_seeds::<Sha2_128s>(&seeds);
+                let p384 = p384_from_scalar(&seeds[SLHDSA128_SEEDS_LEN..])?;
+                let key = [&slh_key[..], p384.public_key().as_ref()].concat();
+                (Inner::SlhDsa128sP384 { slh, p384 }, key)
+            }
+            _ => return Err(KeyError::UnknownAlgorithm),
+        };
         let public_key = PublicKey::new(algorithm, key)?;
         Ok(SigningKey {
             seeds,
-            mldsa,
-            ed25519,
+            inner,
             public_key,
         })
     }
@@ -143,67 +277,194 @@ impl SigningKey {
     /// Sign `context || data`.
     pub fn sign(&self, context: &[u8], data: &[u8]) -> Vec<u8> {
         let message = [context, data].concat();
-        let mut signature = vec![0u8; MLDSA44_SIGNATURE_LEN + ED25519_SIGNATURE_LEN];
-        let len = self
-            .mldsa
-            .sign(&message, &mut signature[..MLDSA44_SIGNATURE_LEN])
-            .expect("ML-DSA signing failed");
-        assert_eq!(len, MLDSA44_SIGNATURE_LEN);
-        signature[MLDSA44_SIGNATURE_LEN..].copy_from_slice(self.ed25519.sign(&message).as_ref());
-        signature
+        match &self.inner {
+            Inner::MlDsa44Ed25519 { mldsa, ed25519 } => {
+                let mut signature = vec![0u8; MLDSA44_SIGNATURE_LEN + ED25519_SIGNATURE_LEN];
+                let len = mldsa
+                    .sign(&message, &mut signature[..MLDSA44_SIGNATURE_LEN])
+                    .expect("ML-DSA signing failed");
+                assert_eq!(len, MLDSA44_SIGNATURE_LEN);
+                signature[MLDSA44_SIGNATURE_LEN..].copy_from_slice(ed25519.sign(&message).as_ref());
+                signature
+            }
+            Inner::SlhDsa128fP384 { slh, p384 } => {
+                [sign_slhdsa(slh, &message), sign_p384(p384, &message)].concat()
+            }
+            Inner::SlhDsa128sP384 { slh, p384 } => {
+                [sign_slhdsa(slh, &message), sign_p384(p384, &message)].concat()
+            }
+        }
     }
+}
+
+/// FIPS 205 `slh_keygen_internal` from SK.seed, SK.prf and PK.seed. Returns
+/// the key and the encoded public key.
+fn slhdsa_from_seeds<P: ParameterSet>(seeds: &[u8]) -> (Box<slh_dsa::SigningKey<P>>, Vec<u8>) {
+    let key =
+        slh_dsa::SigningKey::<P>::slh_keygen_internal(&seeds[..16], &seeds[16..32], &seeds[32..48]);
+    let public = key.verifying_key().to_vec();
+    (Box::new(key), public)
+}
+
+/// The ECDSA key pair for a P-384 private key (big-endian scalar).
+fn p384_from_scalar(scalar: &[u8]) -> Result<EcdsaKeyPair, KeyError> {
+    // aws-lc only builds an ECDSA key pair from both halves; the public key
+    // is computed through the ECDH interface
+    let public = agreement::PrivateKey::from_private_key(&agreement::ECDH_P384, scalar)
+        .map_err(|_| KeyError::InvalidKey)?
+        .compute_public_key()
+        .map_err(|_| KeyError::InvalidKey)?;
+    EcdsaKeyPair::from_private_key_and_public_key(
+        &ECDSA_P384_SHA384_FIXED_SIGNING,
+        scalar,
+        public.as_ref(),
+    )
+    .map_err(|_| KeyError::InvalidKey)
+}
+
+/// Pure SLH-DSA with an empty context string, hedged with fresh randomness
+/// (FIPS 205 recommends this over deterministic signing, e.g. against
+/// fault attacks).
+fn sign_slhdsa<P: ParameterSet>(key: &slh_dsa::SigningKey<P>, message: &[u8]) -> Vec<u8> {
+    let mut randomness = [0u8; 16];
+    rand::fill(&mut randomness).expect("system randomness unavailable");
+    key.try_sign_with_context(message, &[], Some(&randomness))
+        .expect("an empty context is valid")
+        .to_vec()
+}
+
+fn sign_p384(key: &EcdsaKeyPair, message: &[u8]) -> Vec<u8> {
+    let signature = key
+        .sign(&SystemRandom::new(), message)
+        .expect("ECDSA signing failed");
+    assert_eq!(signature.as_ref().len(), P384_SIGNATURE_LEN);
+    signature.as_ref().to_vec()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const ALL: [u16; 3] = [MLDSA44_ED25519, SLHDSA128F_P384, SLHDSA128S_P384];
+    /// SLH-DSA-128s signs very slowly in debug builds (seconds), and shares
+    /// its code with 128f, so the more expensive tests skip it.
+    const FAST: [u16; 2] = [MLDSA44_ED25519, SLHDSA128F_P384];
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn sha256(bytes: &[u8]) -> String {
+        digest::digest(&digest::SHA256, bytes)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    #[test]
+    fn names() {
+        for algorithm in ALL {
+            let name = algorithm_name(algorithm).unwrap();
+            assert_eq!(algorithm_from_name(name), Some(algorithm));
+        }
+        assert_eq!(algorithm_name(SLHDSA128F_P384), Some("slhdsa128f-p384"));
+        assert_eq!(algorithm_name(9), None);
+        assert_eq!(algorithm_from_name("2"), None);
+    }
+
     #[test]
     fn sign_and_verify() {
-        let key = SigningKey::generate();
-        let sig = key.sign(b"ctx", b"data");
-        assert_eq!(sig.len(), MLDSA44_SIGNATURE_LEN + ED25519_SIGNATURE_LEN);
-        assert!(key.public_key().verify(b"ctx", b"data", &sig));
-    }
-
-    #[test]
-    fn context_and_data_are_both_covered() {
-        let key = SigningKey::generate();
-        let sig = key.sign(b"ctx", b"data");
-        let pk = key.public_key();
-        assert!(!pk.verify(b"other", b"data", &sig));
-        assert!(!pk.verify(b"ctx", b"datb", &sig));
-        let other = SigningKey::generate();
-        assert!(!other.public_key().verify(b"ctx", b"data", &sig));
-    }
-
-    #[test]
-    fn both_halves_must_verify() {
-        let key = SigningKey::generate();
-        let sig = key.sign(b"ctx", b"data");
-        // break only the ML-DSA part, then only the Ed25519 part
-        for at in [10, MLDSA44_SIGNATURE_LEN + 10] {
-            let mut bad = sig.clone();
-            bad[at] ^= 1;
-            assert!(!key.public_key().verify(b"ctx", b"data", &bad), "byte {at}");
+        // sizes as documented in docs/wire-format.md
+        for (algorithm, key_len, sig_len) in [
+            (MLDSA44_ED25519, 1344, 2484),
+            (SLHDSA128F_P384, 129, 17184),
+            (SLHDSA128S_P384, 129, 7952),
+        ] {
+            let key = SigningKey::generate_for(algorithm).unwrap();
+            assert_eq!(key.public_key().algorithm(), algorithm);
+            assert_eq!(key.public_key().key().len(), key_len);
+            let sig = key.sign(b"ctx", b"data");
+            assert_eq!(sig.len(), sig_len);
+            assert!(key.public_key().verify(b"ctx", b"data", &sig));
+            // context and data are both covered
+            let pk = key.public_key();
+            assert!(!pk.verify(b"other", b"data", &sig));
+            assert!(!pk.verify(b"ctx", b"datb", &sig));
+            assert!(!pk.verify(b"ctx", b"data", &sig[..100]));
+            // signing is randomized
+            if algorithm != SLHDSA128S_P384 {
+                assert_ne!(key.sign(b"ctx", b"data"), sig);
+            }
         }
-        // a valid Ed25519 signature with a foreign ML-DSA part
-        let other = SigningKey::generate().sign(b"ctx", b"data");
-        let mut mixed = other[..MLDSA44_SIGNATURE_LEN].to_vec();
-        mixed.extend_from_slice(&sig[MLDSA44_SIGNATURE_LEN..]);
-        assert!(!key.public_key().verify(b"ctx", b"data", &mixed));
-        assert!(!key.public_key().verify(b"ctx", b"data", &sig[..100]));
+    }
+
+    #[test]
+    fn signatures_are_bound_to_the_key() {
+        for algorithm in FAST {
+            let sig = SigningKey::generate_for(algorithm)
+                .unwrap()
+                .sign(b"ctx", b"data");
+            let other = SigningKey::generate_for(algorithm).unwrap();
+            assert!(!other.public_key().verify(b"ctx", b"data", &sig));
+        }
+    }
+
+    #[test]
+    fn all_components_must_verify() {
+        for (algorithm, first_sig_len) in [
+            (MLDSA44_ED25519, MLDSA44_SIGNATURE_LEN),
+            (SLHDSA128F_P384, SLHDSA128F_SIGNATURE_LEN),
+        ] {
+            let key = SigningKey::generate_for(algorithm).unwrap();
+            let sig = key.sign(b"ctx", b"data");
+            // break only the first component, then only the second one
+            for at in [10, first_sig_len + 10] {
+                let mut bad = sig.clone();
+                bad[at] ^= 1;
+                assert!(
+                    !key.public_key().verify(b"ctx", b"data", &bad),
+                    "algorithm {algorithm}, byte {at}"
+                );
+            }
+            // a valid second component with a foreign first one
+            let other = SigningKey::generate_for(algorithm)
+                .unwrap()
+                .sign(b"ctx", b"data");
+            let mut mixed = other[..first_sig_len].to_vec();
+            mixed.extend_from_slice(&sig[first_sig_len..]);
+            assert!(!key.public_key().verify(b"ctx", b"data", &mixed));
+        }
     }
 
     #[test]
     fn seeds_roundtrip() {
-        let key = SigningKey::generate();
-        let restored = SigningKey::from_seeds(MLDSA44_ED25519, key.seeds()).unwrap();
+        for algorithm in FAST {
+            let key = SigningKey::generate_for(algorithm).unwrap();
+            let restored = SigningKey::from_seeds(algorithm, key.seeds()).unwrap();
+            assert_eq!(restored.public_key(), key.public_key());
+            let sig = restored.sign(b"ctx", b"data");
+            assert!(key.public_key().verify(b"ctx", b"data", &sig));
+            assert!(SigningKey::from_seeds(9, key.seeds()).is_err());
+            assert!(SigningKey::from_seeds(algorithm, &key.seeds()[1..]).is_err());
+        }
+        // 128s without signing
+        let key = SigningKey::generate_for(SLHDSA128S_P384).unwrap();
+        let restored = SigningKey::from_seeds(SLHDSA128S_P384, key.seeds()).unwrap();
         assert_eq!(restored.public_key(), key.public_key());
-        let sig = restored.sign(b"ctx", b"data");
-        assert!(key.public_key().verify(b"ctx", b"data", &sig));
-        assert!(SigningKey::from_seeds(2, key.seeds()).is_err());
-        assert!(SigningKey::from_seeds(MLDSA44_ED25519, &key.seeds()[1..]).is_err());
+        // a P-384 private key must be below the group order
+        let mut seeds = SigningKey::generate_for(SLHDSA128F_P384)
+            .unwrap()
+            .seeds()
+            .to_vec();
+        seeds[SLHDSA128_SEEDS_LEN..].fill(0xff);
+        assert_eq!(
+            SigningKey::from_seeds(SLHDSA128F_P384, &seeds).err(),
+            Some(KeyError::InvalidKey)
+        );
     }
 
     #[test]
@@ -212,6 +473,10 @@ mod tests {
         let pk = key.public_key().clone();
         assert_eq!(
             PublicKey::new(MLDSA44_ED25519, pk.key()[1..].to_vec()),
+            Err(KeyError::InvalidKey)
+        );
+        assert_eq!(
+            PublicKey::new(SLHDSA128F_P384, pk.key().to_vec()),
             Err(KeyError::InvalidKey)
         );
         assert_eq!(
@@ -227,5 +492,86 @@ mod tests {
         let mut ctx = digest::Context::new(&digest::SHA256);
         ctx.update(pk.key());
         assert_ne!(ctx.finish().as_ref(), pk.fingerprint());
+    }
+
+    #[test]
+    fn rejects_compressed_p384_keys() {
+        let key = SigningKey::generate_for(SLHDSA128F_P384).unwrap();
+        let sig = key.sign(b"ctx", b"data");
+        let mut bad = key.public_key().key().to_vec();
+        bad[SLHDSA128_PUBLIC_KEY_LEN] = 0x02;
+        let bad = PublicKey::new(SLHDSA128F_P384, bad).unwrap();
+        assert!(!bad.verify(b"ctx", b"data", &sig));
+    }
+
+    /// FIPS 205 key generation, first test case of each parameter set in
+    /// NIST's ACVP vectors (`SLH-DSA-keyGen-FIPS205/internalProjection.json`
+    /// in github.com/usnistgov/ACVP-Server).
+    #[test]
+    fn slhdsa_keygen_known_answer() {
+        for (parameters, seeds, public) in [
+            (
+                "SHA2-128s",
+                "1010A04FBDBBE331EF54E52B4E58BCB00A7334AC5998AF386CD155D989D6246C\
+                 50DB57E8F03F02B7C670E4611F07C8CF",
+                "50DB57E8F03F02B7C670E4611F07C8CF3C91E93CD3E8586312337465D64B2056",
+            ),
+            (
+                "SHA2-128f",
+                "E5A7E79DC46B94BDE6CBFFC93ECAD53C2598A43798E5E2B37CE6554EE2E0B94A\
+                 0FE9F62E3BFE273BA8E205BF8B4D8E24",
+                "0FE9F62E3BFE273BA8E205BF8B4D8E2487BDF348EE063567C9E4F05FBD7BD7A6",
+            ),
+        ] {
+            let seeds = unhex(&seeds.replace(' ', ""));
+            let computed = match parameters {
+                "SHA2-128s" => slhdsa_from_seeds::<Sha2_128s>(&seeds).1,
+                _ => slhdsa_from_seeds::<Sha2_128f>(&seeds).1,
+            };
+            assert_eq!(computed, unhex(public), "{parameters}");
+        }
+    }
+
+    /// FIPS 205 pure, deterministic signing: the shortest test case of each
+    /// parameter set in NIST's ACVP vectors
+    /// (`SLH-DSA-sigGen-FIPS205/internalProjection.json`, tcId 4 and 160).
+    /// The signatures are compared by their SHA-256.
+    #[test]
+    fn slhdsa_sign_known_answer() {
+        fn check<P: ParameterSet>(sk: &str, message: &str, context: &str, signature: &str) {
+            let key = slh_dsa::SigningKey::<P>::try_from(&unhex(sk)[..]).unwrap();
+            let sig = key
+                .try_sign_with_context(&unhex(message), &unhex(context), None)
+                .unwrap();
+            assert_eq!(sha256(&sig.to_vec()), signature);
+            assert!(
+                key.verifying_key()
+                    .try_verify_with_context(&unhex(message), &unhex(context), &sig)
+                    .is_ok()
+            );
+        }
+        check::<Sha2_128f>(
+            "752364B11C55174659B4F7FB2DDC81DF0365D75A7CC3291A18481E1ACF6435C6\
+             CD5FE6E49FC41D8235A6AFEC23AA4EF68FF25FD2B175C845D1C119E4A114927D",
+            "B2",
+            "C775C2F94D6EB8224BE18E524116740943105EE4ED109BD8CE24907DD4A9D184\
+             4A92BFCE30A7B0EEB0FFEC44426EB6E0F7DD99A843BDBB8744F3A1FE5D692137\
+             26D0C0F8F76CE7DCB9A2A2A897DFCC7022EDE7F5E1F7550B8AB63B17846A9053\
+             A884240FDED9CEDED37AA098C8453D7F0B2668EEBCC9BB4BDF9FD1C64BBA5759\
+             3A6AEED55FD7978BDCA3BF9C4335AA5C7C86D2DCC4CBBD975984E77564AA8292\
+             17E3CD73A2BA06DD022CBA7A6015CFC6153570CE4C6E3D08DE909065B599B896\
+             1E1FB212FBC091ED541E4A01D49C27EAEA9C0F1C41A1B2C9F6C93433A85AFC4D\
+             2E8E178800BA632552B16FFF3734D212C439C0B1E6E62435A8",
+            "1fc7c2f71d5ce21ea1aaf22d59fe793e69a54c7ca17cd31f67bed5ef4cc634d9",
+        );
+        check::<Sha2_128s>(
+            "CA58593F2303FB6EAF4784AB999F13DA13A87CAE95364FB9A5D11BCFB9967396\
+             D4E33A6B717C95B9248FBA2ECDDA072EE8640389B0C5CC723BD07642F59F6357",
+            "E7",
+            "EBEE60C0E22046D478968A115C54AB447B1D8A9407D634DA348B1B8659272D15\
+             02AE626C7F3A609E3A0072E3DB9B8A7F38F5F053F200B14E5BDFFA42BF80D4EB\
+             7A66AC",
+            "174d85454652fac6a43517dbc38012de37acf14ff603291ba754d46c4a0cc83a",
+        );
     }
 }

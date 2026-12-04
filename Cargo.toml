@@ -21,6 +21,7 @@ rand_core = { version = "0.10", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_bytes = "0.11.19"
 signal-hook = "0.4.5"
+slh-dsa = "0.2.0"
 socket2 = { version = "0.6.5", features = ["all"] }
 toml = "1.2.3"
 tun-rs = "2.8.12"
@@ -30,3 +31,16 @@ zeroize = "1.9.2"
 # Static-key test mode for benchmarking the data plane before the control
 # plane is ported. Insecure: never enable this in a real build.
 insecure-test-mode = []
+
+# The pure-Rust post-quantum crates are very slow unoptimized (SLH-DSA
+# signing takes seconds), which would make tests crawl.
+[profile.dev.package.slh-dsa]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.frodo-kem]
+opt-level = 3
+[profile.dev.package.sha3]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3
