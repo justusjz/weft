@@ -6,6 +6,7 @@ pub mod config;
 pub mod files;
 pub mod memory;
 pub mod passphrase;
+pub mod resolver;
 pub mod sandbox;
 
 use std::{

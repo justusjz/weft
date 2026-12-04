@@ -31,7 +31,7 @@ use seccompiler::{
 
 use crate::node::config::Config;
 
-fn error(what: &str, e: impl std::fmt::Display) -> io::Error {
+pub(super) fn error(what: &str, e: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!(
         "can't enter the sandbox ({what}: {e}). Only to debug, set sandbox = false"
     ))
@@ -118,19 +118,7 @@ fn drop_capabilities(keep_ipc_lock: bool) -> io::Result<()> {
     } else {
         CapsHashSet::new()
     };
-    // the bounding set first: that needs CAP_SETPCAP, which goes next.
-    // Without it (e.g. started with only the capabilities it needs), the
-    // bounding set stays, which is fine: it only limits what executing a
-    // privileged program grants, and no_new_privs and seccomp forbid that.
-    let setpcap = caps::has_cap(None, CapSet::Effective, Capability::CAP_SETPCAP)
-        .map_err(|e| error("capabilities", e))?;
-    if setpcap {
-        for cap in caps::all() {
-            if !keep.contains(&cap) && caps::has_cap(None, CapSet::Bounding, cap).unwrap_or(false) {
-                caps::drop(None, CapSet::Bounding, cap).map_err(|e| error("capabilities", e))?;
-            }
-        }
-    }
+    drop_bounding(&keep)?;
     caps::clear(None, CapSet::Ambient).map_err(|e| error("capabilities", e))?;
     caps::clear(None, CapSet::Inheritable).map_err(|e| error("capabilities", e))?;
     caps::set(None, CapSet::Effective, &keep).map_err(|e| error("capabilities", e))?;
@@ -142,8 +130,26 @@ fn drop_capabilities(keep_ipc_lock: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// Drop all capabilities but `keep` from the bounding set. That needs
+/// CAP_SETPCAP, so it goes first. Without it (e.g. started with only the
+/// capabilities it needs), the bounding set stays, which is fine: it only
+/// limits what executing a privileged program grants, and no_new_privs and
+/// seccomp forbid that.
+pub(super) fn drop_bounding(keep: &CapsHashSet) -> io::Result<()> {
+    let setpcap = caps::has_cap(None, CapSet::Effective, Capability::CAP_SETPCAP)
+        .map_err(|e| error("capabilities", e))?;
+    if setpcap {
+        for cap in caps::all() {
+            if !keep.contains(&cap) && caps::has_cap(None, CapSet::Bounding, cap).unwrap_or(false) {
+                caps::drop(None, CapSet::Bounding, cap).map_err(|e| error("capabilities", e))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A condition on argument `index`: `(arg & mask) == value`.
-fn masked(index: u8, mask: u64, value: u64) -> SeccompCondition {
+pub(super) fn masked(index: u8, mask: u64, value: u64) -> SeccompCondition {
     SeccompCondition::new(
         index,
         SeccompCmpArgLen::Qword,
@@ -153,7 +159,7 @@ fn masked(index: u8, mask: u64, value: u64) -> SeccompCondition {
     .expect("valid condition")
 }
 
-fn rule(conditions: Vec<SeccompCondition>) -> SeccompRule {
+pub(super) fn rule(conditions: Vec<SeccompCondition>) -> SeccompRule {
     SeccompRule::new(conditions).expect("valid rule")
 }
 
