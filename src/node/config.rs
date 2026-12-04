@@ -58,6 +58,11 @@ pub struct Config {
     pub udp_sockets: usize,
     #[serde(default = "one")]
     pub tun_queues: usize,
+    /// Lock all memory, so that keys and decrypted packets never end up in
+    /// swap. Only for machines where that is acceptable (no swap, or
+    /// encrypted swap) may this be turned off.
+    #[serde(default = "yes")]
+    pub lock_memory: bool,
     /// How long a tunnel lives before it's replaced, in seconds.
     #[serde(default = "default_tunnel_lifetime")]
     pub tunnel_lifetime: u64,
@@ -205,6 +210,10 @@ fn default_tunnel_lifetime() -> u64 {
 
 fn one() -> usize {
     1
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn default_suite() -> Suite {
@@ -516,6 +525,8 @@ ca = ["ca.crt"]
         assert!(c.hosts.is_empty() && c.inbound.is_empty() && !c.am_lighthouse);
         assert_eq!(c.suite, Suite::MlKem768X25519);
         assert_eq!(c.accepted_suites, Suite::ALL);
+        // memory is locked unless explicitly turned off
+        assert!(c.lock_memory);
     }
 
     #[test]

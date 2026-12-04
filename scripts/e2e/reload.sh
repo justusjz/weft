@@ -32,6 +32,8 @@ listen = "[::]:4242"
 certificate = "$WORK/$crt.crt"
 key = "$WORK/$crt.key"
 ca = ["$WORK/ca.crt"]
+# no CAP_IPC_LOCK in the user namespace, and too little memlock limit
+lock_memory = false
 $6
 
 [hosts]

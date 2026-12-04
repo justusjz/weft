@@ -76,8 +76,10 @@ weft run --config /etc/weft/config.toml
 (see [docs/wire-format.md](docs/wire-format.md), "Algorithms"). The KEM suite is chosen in the
 configuration file.
 
-The node needs `CAP_NET_ADMIN` (or root) for its TUN device. See
-[docs/configuration.md](docs/configuration.md) for the configuration file.
+The node needs `CAP_NET_ADMIN` for its TUN device, and `CAP_IPC_LOCK` to lock its memory, so that
+keys can't end up in swap (or root for both). Without `CAP_IPC_LOCK`, it refuses to start unless
+`lock_memory = false` is set. See [docs/configuration.md](docs/configuration.md) for the
+configuration file.
 
 ## Docker
 
@@ -86,7 +88,7 @@ Each release (a tag `v1.2.3`) publishes an image with just the static binary as
 expects the configuration in `/etc/weft/config.toml`, and needs the TUN device:
 
 ```
-docker run -d --name weft --cap-add NET_ADMIN --device /dev/net/tun \
+docker run -d --name weft --cap-add NET_ADMIN --cap-add IPC_LOCK --device /dev/net/tun \
   --network host -v /etc/weft:/etc/weft:ro ghcr.io/justusjz/weft:0.1.0
 ```
 

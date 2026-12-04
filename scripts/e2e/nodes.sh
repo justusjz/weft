@@ -25,6 +25,8 @@ certificate = "$WORK/$n.crt"
 key = "$WORK/$n.key"
 ca = ["$WORK/ca.crt"]
 threads = $THREADS
+# no CAP_IPC_LOCK in the user namespace, and too little memlock limit
+lock_memory = false
 tunnel_lifetime = $LIFETIME
 
 [hosts]

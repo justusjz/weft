@@ -14,6 +14,13 @@ use std::{
 };
 
 use crossbeam_channel::bounded;
+use nix::{
+    errno::Errno,
+    sys::{
+        mman::{MlockAllFlags, mlockall},
+        prctl,
+    },
+};
 use signal_hook::{
     consts::{SIGHUP, SIGINT, SIGTERM},
     iterator::Signals,
@@ -89,8 +96,36 @@ fn load_identity(config: &Config) -> io::Result<Identity> {
 }
 
 /// Run a node with the given configuration file, until SIGINT or SIGTERM.
+/// Keep secrets out of swap and core dumps. Runs before any secret is loaded.
+fn protect_memory(lock: bool) -> io::Result<()> {
+    // no core dumps, and no ptrace by other processes of the same user
+    prctl::set_dumpable(false)?;
+    if !lock {
+        eprintln!("warning: memory isn't locked (lock_memory = false): keys may be swapped out");
+        return Ok(());
+    }
+    // all memory, also future allocations, each page once it's used
+    let flags = MlockAllFlags::MCL_CURRENT
+        | MlockAllFlags::MCL_FUTURE
+        | MlockAllFlags::from_bits_retain(libc::MCL_ONFAULT);
+    mlockall(flags).map_err(|e| {
+        let reason = match e {
+            Errno::ENOMEM => "the memlock limit is too low",
+            Errno::EPERM => "not permitted",
+            _ => e.desc(),
+        };
+        invalid(format!(
+            "can't lock memory ({reason}). Weft locks its memory so that keys can't end up in swap. \
+             Run it as root or with CAP_IPC_LOCK (Docker: --cap-add IPC_LOCK), or raise the \
+             memlock limit. Only if swapping is acceptable on this machine (no swap, or \
+             encrypted swap), set lock_memory = false."
+        ))
+    })
+}
+
 pub fn run(config_path: &Path) -> io::Result<()> {
     let config = Config::load(config_path).map_err(invalid)?;
+    protect_memory(config.lock_memory)?;
     let identity = load_identity(&config)?;
     let our_overlay = identity.certificate.tbs().address;
     eprintln!(
@@ -265,6 +300,7 @@ fn reload(path: &Path, running: &Config, our_overlay: Ipv6Addr) -> io::Result<Re
         ("threads", config.threads != running.threads),
         ("udp_sockets", config.udp_sockets != running.udp_sockets),
         ("tun_queues", config.tun_queues != running.tun_queues),
+        ("lock_memory", config.lock_memory != running.lock_memory),
     ];
     for (name, changed) in restart {
         if changed {
