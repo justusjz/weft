@@ -17,7 +17,9 @@ use crate::dataplane::{
     endpoint::Endpoint,
     udp::{ECN_CE, ECN_NOT_ECT},
     relay::{DELIVER, FORWARD, RELAY_HEADER_LEN, RelayState, push_wrapped},
-    firewall::{Conntrack, inbound_allowed},
+    firewall::{Conntrack, Verdict, check_inbound},
+    icmp::{self, ADMINISTRATIVELY_PROHIBITED, DESTINATION_UNREACHABLE},
+    tx::seal_payload,
 };
 
 use crossbeam_channel::Sender;
@@ -66,6 +68,8 @@ pub struct RxStats {
     pub firewall: u64,
     /// Datagrams forwarded as a relay.
     pub relayed: u64,
+    /// Rejections answered (also counted as `firewall`).
+    pub rejected: u64,
     /// CE marks passed on to ECN-capable packets.
     pub ce_marked: u64,
     /// Packets dropped because they arrived marked CE, but aren't
@@ -84,8 +88,8 @@ pub struct RxContext<'a> {
     /// its events are dropped (and counted).
     pub control: &'a Sender<ControlEvent>,
     pub relay: &'a RelayState,
-    /// Datagrams forwarded as a relay, taken from the pool when the first
-    /// one comes up.
+    /// Datagrams sent back out (forwarded as a relay, firewall rejections),
+    /// taken from the pool when the first one comes up.
     pub forward: Option<Output>,
     /// The current coarse timestamp, read once per work item.
     pub tick: u64,
@@ -225,14 +229,18 @@ fn deliver(
                 set_ecn(packet, ECN_CE);
                 ctx.stats.ce_marked += 1;
             }
-            if !inbound_allowed(
+            let verdict = check_inbound(
                 packet,
                 tunnel.peer_overlay(),
                 &tunnel.rules(),
                 ctx.conntrack,
                 ctx.tick,
-            ) {
+            );
+            if verdict != Verdict::Allow {
                 ctx.stats.firewall += 1;
+                if verdict == Verdict::Reject && tunnel.may_answer(ctx.tick) {
+                    reject(tunnel, packet, ctx);
+                }
                 return;
             }
             match gro.append(output, packet) {
@@ -288,6 +296,20 @@ fn check_ipv6(payload: &mut [u8], allowed_src: Ipv6Addr) -> Result<&mut [u8], Ip
         return Err(Ipv6Error::Spoofed);
     }
     Ok(packet)
+}
+
+/// Answer a packet the inbound firewall rejected: an ICMPv6 Destination
+/// Unreachable (administratively prohibited) back through its tunnel.
+fn reject(tunnel: &DataTunnel, packet: &[u8], ctx: &mut RxContext) {
+    let answer = icmp::error(packet, DESTINATION_UNREACHABLE, ADMINISTRATIVELY_PROHIBITED, 0);
+    if ctx.forward.is_none() {
+        ctx.forward = Output::new(ctx.output_pool);
+    }
+    if let Some(output) = ctx.forward.as_mut()
+        && seal_payload(ctx.table, tunnel, &answer, output, ctx.tick)
+    {
+        ctx.stats.rejected += 1;
+    }
 }
 
 /// A relay payload: on a relay, forward the datagram to its target; on a
@@ -826,5 +848,33 @@ mod tests {
         let ecns: Vec<Option<u8>> = forwarded.iter().map(|r| SendGroup::parse(r).ecn).collect();
         assert_eq!(ecns, [Some(ECN_CE), None]);
         assert_eq!(s.stats.relayed, 2);
+    }
+
+    #[test]
+    fn rejections_are_answered_through_the_tunnel() {
+        let mut s = setup();
+        let rejecting = crate::dataplane::firewall::Rules {
+            reject_inbound: true,
+            ..Default::default()
+        };
+        s.table
+            .with_id(OUR_ID, |t| t.set_rules(rejecting.for_peer(PEER, &[])))
+            .unwrap();
+        let p = ipv6_packet(PEER, b"not allowed");
+        let d = [seal(&s, &p)];
+        run(&mut s, endpoint(), &d, None);
+        assert!(captured(&s).is_empty());
+        assert_eq!((s.stats.firewall, s.stats.rejected), (1, 1));
+        // the answer went back to the peer, through our tunnel
+        let forwarded = s.forwarded.0.lock().unwrap();
+        assert_eq!(forwarded.len(), 1);
+        let group = SendGroup::parse(&forwarded[0]);
+        let mut datagram = group.datagrams.to_vec();
+        let answer = s.peer.open(&mut datagram).expect("the peer can decrypt");
+        assert_eq!(&answer[8..24], &US.octets());
+        assert_eq!(&answer[24..40], &PEER.octets());
+        // Destination Unreachable, administratively prohibited
+        assert_eq!((answer[6], answer[40], answer[41]), (58, 1, 1));
+        assert_eq!(&answer[48..], &p[..]);
     }
 }

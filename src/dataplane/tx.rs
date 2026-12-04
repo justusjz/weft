@@ -16,7 +16,8 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 use crate::dataplane::{
     endpoint::UdpEndpoint,
-    firewall::{Conntrack, Flow},
+    firewall::{Conntrack, Verdict, check_outbound},
+    icmp::{self, ADMINISTRATIVELY_PROHIBITED, DESTINATION_UNREACHABLE, IPV6_MIN_MTU, PACKET_TOO_BIG},
     relay::{FORWARD, Hop, OVERHEAD as RELAY_OVERHEAD, seal_for_relay, with_hop},
 };
 
@@ -164,6 +165,8 @@ pub struct TxStats {
     pub no_relay: u64,
     /// Too large for a relayed tunnel, answered with Packet Too Big.
     pub too_big: u64,
+    /// Rejections answered (also counted as `firewall`).
+    pub rejected: u64,
 }
 
 pub struct TxContext<'a> {
@@ -234,13 +237,17 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
     let routed = table.with_overlay(&dst, |tunnel| {
         // a superpacket is a single flow, so its first header is enough
         let rules = tunnel.rules();
-        let allowed = match Flow::parse(packet) {
-            Some(flow) => conntrack.outgoing(dst, &flow, &rules, tick),
-            // only without outbound rules: the kernel's packet, our problem
-            None => !rules.has_outbound_rules(),
-        };
-        if !allowed {
+        let verdict = check_outbound(packet, dst, &rules, conntrack, tick);
+        if verdict != Verdict::Allow {
             stats.firewall += 1;
+            // tell the application right away, as if from the destination
+            if verdict == Verdict::Reject && tunnel.may_answer(tick) {
+                let answer =
+                    icmp::error(packet, DESTINATION_UNREACHABLE, ADMINISTRATIVELY_PROHIBITED, 0);
+                if push_to_tun(side, pool, &answer) {
+                    stats.rejected += 1;
+                }
+            }
             return;
         }
         let sent = with_hop(table, tunnel.endpoint(), |hop| {
@@ -250,12 +257,8 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
                 // tell the kernel the smaller MTU towards this peer, which
                 // makes TCP send smaller segments
                 stats.too_big += 1;
-                if side.is_none() {
-                    *side = Output::new(pool);
-                }
-                if let Some(side) = side.as_mut() {
-                    push_packet_too_big(side, packet, limit as u32);
-                }
+                let answer = icmp::error(packet, PACKET_TOO_BIG, 0, limit as u32);
+                push_to_tun(side, pool, &answer);
                 return None;
             }
             let segments = send_via(tunnel, &hop, &hdr, packet, output, stats)?;
@@ -497,10 +500,6 @@ pub fn seal_payload(
     .unwrap_or(false)
 }
 
-/// IPv6's minimum MTU: no link may be smaller, so no Packet Too Big may ask
-/// for less.
-const IPV6_MIN_MTU: usize = 1280;
-
 /// The largest IP packet a relayed tunnel can carry, if `hop` is a relay:
 /// relayed datagrams are larger, and would exceed the path MTU otherwise.
 /// `None` if that's below IPv6's minimum MTU (then the kernel fragments
@@ -522,47 +521,21 @@ fn largest_packet(hdr: &VirtioNetHdr, packet: &[u8]) -> usize {
     }
 }
 
-/// Answer `original` (an IPv6 packet we couldn't send) with an ICMPv6
-/// Packet Too Big for `mtu`, as a TUN record, so that the kernel lowers its
-/// path MTU towards the destination. It appears to come from the
-/// destination, and quotes as much of the original as fits into IPv6's
-/// minimum MTU.
-fn push_packet_too_big(output: &mut Output, original: &[u8], mtu: u32) -> bool {
-    const ICMP_HEADER_LEN: usize = 8;
-    const ICMPV6: u8 = 58;
-    const PACKET_TOO_BIG: u8 = 2;
-    let quoted = original.len().min(IPV6_MIN_MTU - IPV6_HEADER_LEN - ICMP_HEADER_LEN);
-    let icmp_len = ICMP_HEADER_LEN + quoted;
-    let Some(record) = output.push(VIRTIO_NET_HDR_LEN + IPV6_HEADER_LEN + icmp_len) else {
+/// Write a packet back into TUN (an ICMPv6 error for a local application)
+/// through the side output, taking it from the pool if needed.
+fn push_to_tun(side: &mut Option<Output>, pool: &'static BufferPool, packet: &[u8]) -> bool {
+    if side.is_none() {
+        *side = Output::new(pool);
+    }
+    let Some(record) = side
+        .as_mut()
+        .and_then(|out| out.push(VIRTIO_NET_HDR_LEN + packet.len()))
+    else {
         return false;
     };
     record[..VIRTIO_NET_HDR_LEN].fill(0);
-    let packet = &mut record[VIRTIO_NET_HDR_LEN..];
-    packet[..IPV6_HEADER_LEN].fill(0);
-    packet[0] = 0x60;
-    packet[4..6].copy_from_slice(&(icmp_len as u16).to_be_bytes());
-    packet[6] = ICMPV6;
-    packet[7] = 64;
-    packet[8..24].copy_from_slice(&original[24..40]);
-    packet[24..40].copy_from_slice(&original[8..24]);
-    let icmp = &mut packet[IPV6_HEADER_LEN..];
-    icmp[0] = PACKET_TOO_BIG;
-    icmp[1] = 0;
-    icmp[4..8].copy_from_slice(&mtu.to_be_bytes());
-    icmp[ICMP_HEADER_LEN..].copy_from_slice(&original[..quoted]);
-    // the pseudo-header sum goes into the checksum field, then the
-    // checksum is finished over the ICMP message, like for the kernel's
-    // partial checksums
-    let mut sum: u64 = packet[8..40]
-        .chunks_exact(2)
-        .map(|w| u64::from(u16::from_be_bytes([w[0], w[1]])))
-        .sum();
-    sum += icmp_len as u64 + u64::from(ICMPV6);
-    while sum > 0xffff {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    packet[IPV6_HEADER_LEN + 2..IPV6_HEADER_LEN + 4].copy_from_slice(&(sum as u16).to_be_bytes());
-    finish_checksum(packet, IPV6_HEADER_LEN, 2)
+    record[VIRTIO_NET_HDR_LEN..].copy_from_slice(packet);
+    true
 }
 
 /// Compute a checksum the kernel left to us (`VIRTIO_NET_HDR_F_NEEDS_CSUM`):
@@ -1137,5 +1110,34 @@ mod tests {
         assert!(finish_checksum(&mut data, 0, 0));
         assert_eq!(u16::from_be_bytes([data[0], data[1]]), !0xddf2);
         assert!(!finish_checksum(&mut data, 0, 9));
+    }
+
+    #[test]
+    fn outbound_rejections_go_back_to_tun() {
+        let mut s = setup();
+        let rejecting = crate::dataplane::firewall::Rules {
+            outbound: vec![crate::dataplane::firewall::Rule {
+                protocol: crate::dataplane::firewall::Protocol::Tcp,
+                port: Some(443),
+                peers: crate::dataplane::firewall::Peers::All,
+            }],
+            reject_outbound: true,
+            ..crate::dataplane::firewall::Rules::default()
+        };
+        s.table
+            .with_overlay(&PEER, |t| t.set_rules(rejecting.for_peer(PEER, &[])))
+            .unwrap();
+        let p = ipv6(US, PEER, 59, b"not allowed");
+        run(&mut s, &[(no_offload(), p.clone())]);
+        assert!(s.captured.0.lock().unwrap().is_empty());
+        assert_eq!((s.stats.firewall, s.stats.rejected), (1, 1));
+        let back = s.back.0.lock().unwrap();
+        assert_eq!(back.len(), 1);
+        let answer = &back[0][VIRTIO_NET_HDR_LEN..];
+        // as if from the destination, to us
+        assert_eq!(&answer[8..24], &PEER.octets());
+        assert_eq!(&answer[24..40], &US.octets());
+        assert_eq!((answer[6], answer[40], answer[41]), (58, 1, 1));
+        assert!(transport_checksum_valid(answer));
     }
 }

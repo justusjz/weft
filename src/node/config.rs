@@ -63,6 +63,24 @@ pub struct Config {
     /// some, everything else is denied. `port` is the peer's port.
     #[serde(default)]
     pub outbound: Vec<FirewallRule>,
+    /// What happens to packets the inbound rules don't allow.
+    #[serde(default)]
+    pub inbound_action: Action,
+    /// What happens to packets the outbound rules don't allow.
+    #[serde(default)]
+    pub outbound_action: Action,
+}
+
+/// What happens to packets the firewall doesn't allow.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    /// Drop them silently.
+    #[default]
+    Drop,
+    /// Drop them, and answer with an ICMPv6 Destination Unreachable
+    /// (administratively prohibited), so that applications fail right away.
+    Reject,
 }
 
 /// A firewall rule (inbound or outbound). It applies to peers with any of the `groups`, or with
@@ -190,6 +208,8 @@ impl Config {
         Rules {
             inbound: convert(&self.inbound),
             outbound: convert(&self.outbound),
+            reject_inbound: self.inbound_action == Action::Reject,
+            reject_outbound: self.outbound_action == Action::Reject,
         }
     }
 }
@@ -210,6 +230,7 @@ lighthouses = ["fd00::1"]
 am_lighthouse = false
 advertise = ["203.0.113.5:4242"]
 relays = ["fd00::1"]
+inbound_action = "reject"
 threads = 4
 udp_sockets = 1
 tun_queues = 1
@@ -263,10 +284,14 @@ groups = ["databases"]
             rules[1].peers,
             Peers::Cidrs(vec!["fd00::/120".parse().unwrap()])
         );
-        let Rules { inbound, outbound } = c.rules();
+        let Rules {
+            inbound, outbound, ..
+        } = c.rules();
         assert_eq!(inbound[2].peers, Peers::All);
         assert_eq!(inbound[2].port, None);
         assert_eq!(outbound[0].port, Some(5432));
+        assert_eq!((c.inbound_action, c.outbound_action), (Action::Reject, Action::Drop));
+        assert!(c.rules().reject_inbound && !c.rules().reject_outbound);
     }
 
     #[test]

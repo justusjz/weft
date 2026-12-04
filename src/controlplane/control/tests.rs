@@ -79,8 +79,8 @@ struct Node {
     io: TestIo,
     /// IP packets delivered to this node's TUN device.
     delivered: Vec<Vec<u8>>,
-    /// Packet Too Big messages written to this node's TUN device.
-    too_big: Vec<Vec<u8>>,
+    /// ICMPv6 errors written back to this node's TUN device.
+    back: Vec<Vec<u8>>,
     rx: RxStats,
     tx: TxStats,
 }
@@ -136,6 +136,7 @@ fn allow_all() -> Rules {
             peers: Peers::All,
         }],
         outbound: vec![],
+        ..Rules::default()
     }
 }
 
@@ -247,7 +248,7 @@ fn make_node(cas: &[SigningKey], spec: NodeSpec, start: Instant) -> Node {
         events: control_rx,
         io,
         delivered: Vec::new(),
-        too_big: Vec::new(),
+        back: Vec::new(),
         rx: RxStats::default(),
         tx: TxStats::default(),
     }
@@ -460,7 +461,7 @@ impl Sim {
         };
         process_tun_message(&mut message, &mut output, &mut ctx);
         if let Some(side) = ctx.side.take() {
-            node.too_big
+            node.back
                 .extend(side.records().map(|r| r[VIRTIO_NET_HDR_LEN..].to_vec()));
         }
         let records = output.records().map(<[u8]>::to_vec).collect();
@@ -1030,6 +1031,7 @@ fn firewall_applies_rules_by_group_and_cidr() {
             tcp_rule(80, Peers::Cidrs(vec!["fd00::/127".parse().unwrap()])),
         ],
         outbound: vec![],
+        ..Rules::default()
     };
     let mut sim = Sim::new(vec![
         NodeSpec {
@@ -1097,6 +1099,7 @@ fn outbound_rules() {
     let rules = Rules {
         inbound: vec![tcp_rule(22, Peers::All)],
         outbound: vec![tcp_rule(5432, Peers::Groups(vec!["databases".into()]))],
+        ..Rules::default()
     };
     let mut sim = Sim::new(vec![
         NodeSpec {
@@ -1145,6 +1148,7 @@ fn reload_applies_new_rules_to_existing_tunnels() {
         s.rules = Rules {
             inbound: vec![tcp_rule(80, Peers::All)],
             outbound: vec![],
+            ..Rules::default()
         }
     });
     sim.send_tcp(0, 1, (40001, 22), b"ssh");
@@ -1220,6 +1224,7 @@ fn reload_with_a_new_certificate_rekeys() {
             rules: Rules {
                 inbound: vec![tcp_rule(22, Peers::Groups(vec!["ops".into()]))],
                 outbound: vec![],
+                ..Rules::default()
             },
             ..spec("fd00::1", "10.0.0.1:4242", "fd00::2", "10.0.0.2:4242")
         },
@@ -1529,9 +1534,42 @@ fn packets_too_big_for_a_relay_are_answered() {
     sim.send(1, 2, &[8u8; 1300]);
     sim.advance(Duration::from_secs(1));
     assert_eq!(sim.payloads(2), [vec![8u8; 1300]]);
-    let ptb = &sim.nodes[1].too_big;
+    let ptb = &sim.nodes[1].back;
     assert_eq!(ptb.len(), 1);
     assert_eq!(ptb[0][40], 2);
     let mtu = u32::from_be_bytes(ptb[0][44..48].try_into().unwrap());
     assert_eq!(mtu as usize, MTU - crate::dataplane::relay::OVERHEAD);
+}
+
+#[test]
+fn rejections_are_answered() {
+    // A rejects instead of dropping, in both directions: it accepts only
+    // SSH, and may only connect to port 5432
+    let mut sim = Sim::pair_with(|s| {
+        if s.overlay == "fd00::1" {
+            s.rules = Rules {
+                inbound: vec![tcp_rule(22, Peers::All)],
+                outbound: vec![tcp_rule(5432, Peers::All)],
+                reject_inbound: true,
+                reject_outbound: true,
+            };
+        }
+    });
+    sim.send_tcp(1, 0, (40000, 22), b"ssh");
+    sim.advance(Duration::from_secs(1));
+    sim.send_tcp(1, 0, (40000, 23), b"telnet");
+    sim.send_tcp(0, 1, (40001, 80), b"http");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(tcp_payloads(&sim, 0), [b"ssh".to_vec()]);
+    // A's HTTP never got to B: all B received is A's answer (below)
+    let unreachable = |p: &Vec<u8>, from: &Ipv6Addr| {
+        p[6] == 58 && p[40] == 1 && p[41] == 1 && p[8..24] == from.octets()
+    };
+    // B's telnet attempt was answered through the tunnel
+    let (a, b) = (sim.nodes[0].overlay, sim.nodes[1].overlay);
+    assert_eq!(sim.nodes[1].delivered.len(), 1);
+    assert!(unreachable(&sim.nodes[1].delivered[0], &a));
+    // A's own HTTP attempt was answered locally, as if from B
+    assert_eq!(sim.nodes[0].back.len(), 1);
+    assert!(unreachable(&sim.nodes[0].back[0], &b));
 }

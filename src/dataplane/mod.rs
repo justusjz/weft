@@ -3,6 +3,7 @@ pub mod buffer;
 pub mod endpoint;
 pub mod firewall;
 pub mod gro;
+pub mod icmp;
 pub mod pending;
 pub mod pipeline;
 pub mod relay;

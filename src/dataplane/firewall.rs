@@ -107,6 +107,10 @@ pub struct Rules {
     pub inbound: Vec<Rule>,
     /// Empty: everything is allowed outbound.
     pub outbound: Vec<Rule>,
+    /// Answer what the rules don't allow with an ICMPv6 error instead of
+    /// dropping it silently.
+    pub reject_inbound: bool,
+    pub reject_outbound: bool,
 }
 
 impl Rules {
@@ -129,6 +133,8 @@ impl Rules {
         PeerRules {
             inbound: allow(&self.inbound),
             outbound: (!self.outbound.is_empty()).then(|| allow(&self.outbound)),
+            reject_inbound: self.reject_inbound,
+            reject_outbound: self.reject_outbound,
         }
     }
 }
@@ -143,6 +149,8 @@ pub struct PeerRules {
     inbound: AllowList,
     /// `None` if there are no outbound rules (everything is allowed).
     outbound: Option<AllowList>,
+    pub reject_inbound: bool,
+    pub reject_outbound: bool,
 }
 
 impl PeerRules {
@@ -152,6 +160,8 @@ impl PeerRules {
         PeerRules {
             inbound: AllowList(vec![(Protocol::Any, None)]),
             outbound: None,
+            reject_inbound: false,
+            reject_outbound: false,
         }
     }
 
@@ -437,15 +447,59 @@ impl Conntrack {
     }
 }
 
+/// What to do with a packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Allow,
+    Drop,
+    /// Drop, and answer with an ICMPv6 Destination Unreachable.
+    Reject,
+}
+
+impl Verdict {
+    /// The verdict for a packet the rules don't allow: rejected if the
+    /// rules say so and an answer is possible at all. Errors and fragments
+    /// after the first are never answered, nor are unparseable packets.
+    fn denied(reject: bool, flow: Option<&Flow>) -> Verdict {
+        match flow {
+            Some(flow) if reject && !matches!(flow, Flow::IcmpError | Flow::Fragment) => {
+                Verdict::Reject
+            }
+            _ => Verdict::Drop,
+        }
+    }
+}
+
 /// Check an inbound IPv6 packet from `peer`.
-pub fn inbound_allowed(
+pub fn check_inbound(
     packet: &[u8],
     peer: Ipv6Addr,
     rules: &PeerRules,
     conntrack: &Conntrack,
     tick: u64,
-) -> bool {
-    Flow::parse(packet).is_some_and(|flow| conntrack.inbound(peer, &flow, rules, tick))
+) -> Verdict {
+    let flow = Flow::parse(packet);
+    match &flow {
+        Some(f) if conntrack.inbound(peer, f, rules, tick) => Verdict::Allow,
+        _ => Verdict::denied(rules.reject_inbound, flow.as_ref()),
+    }
+}
+
+/// Check an outgoing IPv6 packet to `peer`.
+pub fn check_outbound(
+    packet: &[u8],
+    peer: Ipv6Addr,
+    rules: &PeerRules,
+    conntrack: &Conntrack,
+    tick: u64,
+) -> Verdict {
+    let flow = Flow::parse(packet);
+    match &flow {
+        Some(f) if conntrack.outgoing(peer, f, rules, tick) => Verdict::Allow,
+        // only without outbound rules: the kernel's packet, our problem
+        None if !rules.has_outbound_rules() => Verdict::Allow,
+        _ => Verdict::denied(rules.reject_outbound, flow.as_ref()),
+    }
 }
 
 #[cfg(test)]
@@ -572,6 +626,7 @@ mod tests {
                 peers: Peers::Cidrs(vec!["fd00::/127".parse().unwrap()]),
             },
         ],
+            ..Rules::default()
         }
     }
 
@@ -724,6 +779,7 @@ mod tests {
                 port: Some(5432),
                 peers: Peers::Groups(vec!["databases".into()]),
             }],
+            ..Rules::default()
         }
     }
 
@@ -791,5 +847,48 @@ mod tests {
         let rules = rules().for_peer(PEER, &["admins".into()]);
         assert!(ct.inbound(PEER, &tcp(50000, 22), &rules, 0));
         assert_eq!(ct.len(), 0);
+    }
+
+    #[test]
+    fn verdicts() {
+        let ct = Conntrack::new(100);
+        let rules = |reject| {
+            Rules {
+                inbound: vec![Rule {
+                    protocol: Protocol::Tcp,
+                    port: Some(22),
+                    peers: Peers::All,
+                }],
+                outbound: vec![Rule {
+                    protocol: Protocol::Tcp,
+                    port: Some(443),
+                    peers: Peers::All,
+                }],
+                reject_inbound: reject,
+                reject_outbound: reject,
+            }
+            .for_peer(PEER, &[])
+        };
+        let tcp_packet = |src: u16, dst: u16| packet(6, &ports(src, dst));
+        for (reject, denied) in [(false, Verdict::Drop), (true, Verdict::Reject)] {
+            let r = rules(reject);
+            assert_eq!(check_inbound(&tcp_packet(1000, 22), PEER, &r, &ct, 0), Verdict::Allow);
+            assert_eq!(check_inbound(&tcp_packet(1000, 23), PEER, &r, &ct, 0), denied);
+            assert_eq!(check_outbound(&tcp_packet(1000, 443), PEER, &r, &ct, 0), Verdict::Allow);
+            assert_eq!(check_outbound(&tcp_packet(1000, 80), PEER, &r, &ct, 0), denied);
+        }
+        // never answered: errors, later fragments, unparseable packets
+        let r = rules(true);
+        let error = packet(58, &[1, 0, 0, 0, 0, 0, 0, 0]);
+        let fragment = packet(44, &[6, 0, 0, 8, 0, 0, 0, 7, 1, 2]);
+        let truncated = packet(6, &[0, 1]);
+        // (errors and fragments pass inbound anyway; outbound, the rules
+        // don't allow them here)
+        assert_eq!(check_outbound(&truncated, PEER, &r, &ct, 0), Verdict::Drop);
+        assert_eq!(check_inbound(&truncated, PEER, &r, &ct, 0), Verdict::Drop);
+        assert_eq!(check_inbound(&error, PEER, &r, &ct, 0), Verdict::Allow);
+        assert_eq!(check_inbound(&fragment, PEER, &r, &ct, 0), Verdict::Allow);
+        assert_eq!(Verdict::denied(true, Some(&Flow::IcmpError)), Verdict::Drop);
+        assert_eq!(Verdict::denied(true, Some(&Flow::Fragment)), Verdict::Drop);
     }
 }

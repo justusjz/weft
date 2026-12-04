@@ -5,7 +5,13 @@
 //! tunnel. Everything that changes while packets flow (counter, replay
 //! window, timestamps) is atomic, so workers never take a lock.
 
-use crate::dataplane::{endpoint::Endpoint, firewall::PeerRules};
+use crate::dataplane::{
+    endpoint::Endpoint,
+    firewall::{PeerRules, TICKS_PER_SECOND},
+};
+
+/// See `DataTunnel::may_answer`.
+const MAX_ANSWERS_PER_SECOND: u64 = 100;
 use std::{
     net::Ipv6Addr,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -151,6 +157,9 @@ pub struct DataTunnel {
     rx_activity: CachePadded<Activity>,
     tx_activity: CachePadded<Activity>,
     closed: AtomicBool,
+    /// ICMPv6 errors we answered this tunnel's packets with in the current
+    /// second: (second << 32) | count, for rate limiting.
+    answered: AtomicU64,
 }
 
 /// Rekey once 3/4 of a limit is used up.
@@ -186,6 +195,7 @@ impl DataTunnel {
             rx_activity: CachePadded::new(Activity::default()),
             tx_activity: CachePadded::new(Activity::default()),
             closed: AtomicBool::new(false),
+            answered: AtomicU64::new(0),
         }
     }
 
@@ -319,6 +329,32 @@ impl DataTunnel {
     }
 
     /// Stop sending and receiving on this tunnel. Irreversible.
+    /// Whether we may answer another of this tunnel's packets with an
+    /// ICMPv6 error (a firewall rejection, in either direction): at most
+    /// `MAX_ANSWERS_PER_SECOND`, like the kernel limits its ICMP errors.
+    pub fn may_answer(&self, tick: u64) -> bool {
+        let second = tick / TICKS_PER_SECOND;
+        let mut current = self.answered.load(Ordering::Relaxed);
+        loop {
+            let next = if current >> 32 != second {
+                second << 32 | 1
+            } else if current & 0xffff_ffff >= MAX_ANSWERS_PER_SECOND {
+                return false;
+            } else {
+                current + 1
+            };
+            match self.answered.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
     pub fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
     }
@@ -561,5 +597,15 @@ mod tests {
         let counts: Vec<u64> = accepted.iter().map(|a| a.load(Ordering::Relaxed)).collect();
         assert!(counts.iter().all(|&n| n <= 1));
         assert!(counts.iter().sum::<u64>() > total / 2);
+    }
+
+    #[test]
+    fn answers_are_rate_limited() {
+        let (a, _) = pair();
+        let tick = 50 * TICKS_PER_SECOND;
+        let answered = (0..150).filter(|_| a.may_answer(tick)).count();
+        assert_eq!(answered as u64, MAX_ANSWERS_PER_SECOND);
+        // a new second, a new budget
+        assert!(a.may_answer(tick + TICKS_PER_SECOND));
     }
 }
