@@ -1374,6 +1374,50 @@ fn relayed_tunnel() {
     assert!(ids.len() >= 2, "never rekeyed");
 }
 
+/// A relay names the sender of each datagram it delivers, and answers go
+/// back to that name. B must only answer a relayed message 1 if the
+/// initiator's certificate is for the named sender.
+#[test]
+fn relayed_handshakes_must_come_from_the_named_sender() {
+    for (name, answered) in [("fd00::9", false), ("fd00::1", true)] {
+        let mut sim = Sim::pair();
+        // A's handshake packets don't reach B directly; we deliver them to
+        // B as if relay R had, from `name`
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let capture = captured.clone();
+        sim.drop = Some(Box::new(move |from, wire, _| match (from, wire) {
+            (0, Wire::Handshake(packet)) => {
+                capture.lock().unwrap().push(packet.clone());
+                true
+            }
+            _ => false,
+        }));
+        sim.send(0, 1, b"x");
+        sim.advance(Duration::from_millis(100));
+        let src = Endpoint::Relay {
+            relay: "fd00::5".parse().unwrap(),
+            peer: name.parse().unwrap(),
+        };
+        let packets = std::mem::take(&mut *captured.lock().unwrap());
+        assert!(!packets.is_empty());
+        let now = sim.now;
+        for packet in packets {
+            sim.nodes[1]
+                .control
+                .handle_event(ControlEvent::Handshake { src, packet }, now);
+        }
+        let responded = sim.nodes[1].control.sessions.values().any(|s| {
+            matches!(
+                s.role,
+                Role::Responding {
+                    responder: Some(_)
+                }
+            )
+        });
+        assert_eq!(responded, answered, "relay named {name}");
+    }
+}
+
 #[test]
 fn relays_only_forward_to_registered_nodes() {
     // B didn't choose R as its relay

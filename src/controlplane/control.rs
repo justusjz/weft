@@ -717,7 +717,12 @@ impl Control {
                     &self.identity,
                     data,
                     unix,
-                    |_| true,
+                    // through a relay, the initiator must be the sender the
+                    // relay names: answers go back to that name
+                    |tbs| match endpoint {
+                        Endpoint::Relay { peer, .. } => tbs.address == peer,
+                        Endpoint::Udp(_) => true,
+                    },
                     || {
                         let id = allocator.allocate()?;
                         allocated = Some(id);

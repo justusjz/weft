@@ -78,7 +78,8 @@ pub struct RxStats {
     /// ECN-capable.
     pub ce_dropped: u64,
     /// Relayed datagrams dropped: we're not a relay for the target, there's
-    /// no tunnel to it, or they came from a peer that isn't our relay.
+    /// no tunnel to it, they came from a peer that isn't our relay, or the
+    /// relay named a sender that isn't the peer of the datagram's tunnel.
     pub relay_dropped: u64,
 }
 
@@ -175,10 +176,22 @@ pub(crate) fn handle_datagram(
     };
     let (table, tick) = (ctx.table, ctx.tick);
     let result = table.with_id(id, |tunnel| {
+        // a relay names the sender it delivers for; that must be the peer
+        // of the tunnel the datagram belongs to (see "Roaming" in
+        // docs/wire-format.md)
+        if let Endpoint::Relay { peer, .. } = src
+            && peer != tunnel.peer_overlay()
+        {
+            ctx.stats.relay_dropped += 1;
+            return Ok(());
+        }
         let payload = tunnel.open(datagram)?;
         tunnel.touch_rx(tick, !payload.is_empty());
         // the peer roamed: answer to wherever its authenticated packets
-        // come from now, like WireGuard does
+        // come from now, like WireGuard does. Only fresh packets get here
+        // (replays fail in `open`), so redirecting a tunnel takes an
+        // attacker who can deliver a peer's packets before the peer's own
+        // copies arrive: one that could drop them anyway.
         if tunnel.endpoint() != src {
             tunnel.set_endpoint(src);
         }
@@ -505,13 +518,17 @@ mod tests {
     }
 
     fn ipv6_packet(src: Ipv6Addr, body: &[u8]) -> Vec<u8> {
+        ipv6_packet_to(src, US, body)
+    }
+
+    fn ipv6_packet_to(src: Ipv6Addr, dst: Ipv6Addr, body: &[u8]) -> Vec<u8> {
         let mut p = vec![0u8; IPV6_HEADER_LEN];
         p[0] = 0x60;
         p[4..6].copy_from_slice(&(body.len() as u16).to_be_bytes());
         p[6] = 59; // no next header
         p[7] = 64;
         p[8..24].copy_from_slice(&src.octets());
-        p[24..40].copy_from_slice(&US.octets());
+        p[24..40].copy_from_slice(&dst.octets());
         p.extend_from_slice(body);
         p
     }
@@ -884,6 +901,65 @@ mod tests {
         let ecns: Vec<Option<u8>> = forwarded.iter().map(|r| SendGroup::parse(r).ecn).collect();
         assert_eq!(ecns, [Some(ECN_CE), None]);
         assert_eq!(s.stats.relayed, 2);
+    }
+
+    #[test]
+    fn relays_must_name_the_tunnels_peer() {
+        let mut s = setup();
+        // PEER is our relay, and Q a peer with a direct tunnel
+        const Q: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 3);
+        const OTHER: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 4);
+        s.relay.ours.store(vec![PEER].into());
+        let params = |id, remote_id, peer_overlay, send: u8, recv: u8| DataTunnelParams {
+            id: TunnelId::from_raw(id),
+            remote_id: TunnelId::from_raw(remote_id),
+            peer_overlay,
+            endpoint: "[2001:db8::3]:4242"
+                .parse::<std::net::SocketAddr>()
+                .unwrap()
+                .into(),
+            algorithm: AeadAlgorithm::ChaCha20Poly1305,
+            send_key: Zeroizing::new([send; KEY_LEN]),
+            recv_key: Zeroizing::new([recv; KEY_LEN]),
+            max_ciphertext_len: 1400,
+            rules: crate::dataplane::firewall::PeerRules::allow_all(),
+        };
+        let ours = Arc::new(DataTunnel::new(params(21, 23, Q, 5, 6)));
+        let direct = ours.endpoint();
+        s.table.insert(ours);
+        let q_side = DataTunnel::new(params(23, 21, US, 6, 5));
+        // Q's data packet, delivered by the relay under the name `sender`
+        let deliver = |sender: Ipv6Addr| {
+            let mut inner = vec![0u8; HEADER_LEN];
+            inner.extend_from_slice(&ipv6_packet_to(Q, US, b"hi"));
+            inner.extend_from_slice(&[0u8; TAG_LEN]);
+            q_side.seal(q_side.reserve_counters(1).unwrap(), &mut inner);
+            let mut payload = vec![DELIVER];
+            payload.extend_from_slice(&sender.octets());
+            payload.extend_from_slice(&inner);
+            payload
+        };
+        let tunnel_endpoint = |s: &Setup| s.table.with_id(TunnelId::from_raw(21), |t| t.endpoint());
+
+        // a wrong name: dropped, before decryption, and the path stays
+        let d = [seal(&s, &deliver(OTHER))];
+        run(&mut s, endpoint(), &d, None);
+        assert!(captured(&s).is_empty());
+        assert_eq!(s.stats.relay_dropped, 1);
+        assert_eq!(s.stats.auth_failed + s.stats.replayed, 0);
+        assert_eq!(tunnel_endpoint(&s), Some(direct));
+
+        // the right name: delivered, and the tunnel roams to the relay
+        let d = [seal(&s, &deliver(Q))];
+        run(&mut s, endpoint(), &d, None);
+        assert_eq!(captured(&s).len(), 1);
+        assert_eq!(
+            tunnel_endpoint(&s),
+            Some(Endpoint::Relay {
+                relay: PEER,
+                peer: Q
+            })
+        );
     }
 
     #[test]

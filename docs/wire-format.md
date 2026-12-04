@@ -414,6 +414,29 @@ assigns its own local tunnel IDs, and a sender always uses the receiver's ID, so
 directions of a tunnel carry different IDs. How tunnel IDs are allocated is
 implementation-dependent.
 
+### Roaming
+
+A tunnel's endpoint (where its datagrams are sent) follows the peer: whenever a data packet passes
+authentication and the replay check, the path it arrived on becomes the tunnel's endpoint. That
+path is either a UDP address, or "sender X through relay R" (see Relays). So tunnels survive a
+peer changing networks or a NAT changing its mapping, as in WireGuard.
+
+Anyone can send packets from any address, so it matters who can move a tunnel this way:
+
+- Only fresh packets move the endpoint. A forged packet fails authentication, and a copy of a
+  packet that was already received fails the replay check. Recording a packet and sending it
+  again from one's own address (or delivering it as a relay) therefore achieves nothing, unless
+  that copy arrives before the original.
+- An attacker whose copy arrives first is on the path (it can delay or drop the original), or at
+  least sees the packets and has a faster route to the receiver. By redirecting the tunnel to
+  itself, the latter becomes on-path: it can then drop or delay the tunnel's datagrams. It still
+  can't read or change them. An on-path attacker could do all of this anyway.
+- The redirection undoes itself: the next fresh packet from the peer's actual path moves the
+  endpoint back. The attacker has to keep winning that race.
+
+Relays add a few rules of their own on who can deliver packets and under which name, described
+under Relays.
+
 ### ECN
 
 Data packets (and all other packets) are always sent with ECN-capable transport, ECT(0), in the
@@ -551,7 +574,22 @@ R → B:  0x21 | A (16 bytes) | inner datagram      ("from A")
 
 R learns A's address from the tunnel the datagram arrived on, and never sees the contents of the
 inner datagram. B handles the inner datagram as if it had arrived over UDP, with "A through R"
-as its endpoint: answers go back the same way. A relayed datagram is 49 bytes larger than the
+as its endpoint: answers go back the same way.
+
+The address in a delivered datagram is the sender's name, as R states it: B can't verify it, and
+only uses it to send answers back. So B checks that the name and the inner datagram agree:
+
+- A data packet delivered under the name A must belong to a tunnel with peer A. Otherwise, it is
+  dropped before decryption, and the tunnel doesn't roam.
+- A message 1 delivered under the name A is only answered if the initiator's certificate is for
+  A; otherwise, the responder rejects it (reason 3).
+- An initiator connecting to B through R accepts answers through R only under the name B, since
+  it chose that path itself, and it checks the responder's certificate for B as usual.
+
+These checks catch broken relays, and keep a relay that a node only uses for some of its peers
+(see Registration) from moving the tunnels of other peers to itself. They don't stop a relay that
+names the right sender. Such a relay still can't read or change anything, and it can only move a
+tunnel to itself with fresh packets of that tunnel, which is the on-path case under Roaming. A relayed datagram is 49 bytes larger than the
 inner one (header, type, address and tag of the outer data packet).
 
 ### Registration
@@ -569,7 +607,8 @@ anyone else. Connections expire when unused for a while (recommended: 3 minutes)
 A node accepts datagrams delivered by a relay R from a sender X only if R is one of its own
 relays (it chose to be reachable through R), or if it reaches X through R itself, in a handshake
 or tunnel. Otherwise, any node could deliver datagrams "through itself" that the node never asked
-for, e.g. copies of a direct tunnel's datagrams, which roaming would then follow.
+for, e.g. copies of a direct tunnel's datagrams, which roaming would then follow (see Roaming and
+Relayed Datagrams).
 
 ### Connecting
 
