@@ -7,8 +7,8 @@ begin
  *   1. I -> R: offered AEADs, timestamp, tunnel ID, responder address,
  *              ephemeral public key, I's certificate
  *   2. R -> I: body = (AEAD, tunnel ID, ciphertext, R's certificate),
- *              R's signature over H(msg1 || body)
- *   3. I -> R: I's signature over H(msg1 || msg2)
+ *              R's signature over H(msg1, body)
+ *   3. I -> R: I's signature over H(msg1, msg2)
  *
  * The rules are named after the functions in src/controlplane/handshake.rs.
  *
@@ -53,6 +53,12 @@ begin
  *   for Tamarin's ideal signatures, and lets Tamarin see from the context
  *   string which rule could have made a signature. Weaker signature
  *   properties (e.g. key substitution) would need verify() again.
+ * - Messages are tuples, so their parts can't be confused. That rests on
+ *   two properties of the implementation: transcript hashes prefix each
+ *   message with its length, and CBOR decoding rejects trailing bytes.
+ *   Without them, a man in the middle could append its own message 2 body
+ *   to message 1 and impersonate the responder (see
+ *   spliced_transcript_is_rejected in src/controlplane/handshake/tests.rs).
  * - Decapsulating a ciphertext that wasn't made for the key yields an
  *   unrelated value (implicit rejection, as in ML-KEM).
  * - Not modeled: that the initiator verifies R's signature before

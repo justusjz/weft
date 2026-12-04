@@ -91,7 +91,7 @@ fn cbor<T: Serialize>(value: &T) -> Vec<u8> {
 }
 
 fn from_cbor<T: serde::de::DeserializeOwned>(bytes: &[u8], what: &str) -> io::Result<T> {
-    ciborium::from_reader(bytes).map_err(|_| invalid(format!("malformed {what}")))
+    crate::util::cbor::decode(bytes).ok_or_else(|| invalid(format!("malformed {what}")))
 }
 
 /// Write a new file; never overwrites an existing one. Secret files are

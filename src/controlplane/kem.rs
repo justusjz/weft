@@ -89,7 +89,10 @@ impl Suite {
         }
     }
 
-    /// The suite's hash, used for transcripts.
+    /// The suite's hash over a sequence of byte strings, used for
+    /// transcripts: each part is prefixed with its length (8 bytes,
+    /// little-endian), so that no two different sequences hash the same
+    /// input, however their bytes are split.
     pub fn hash(self, parts: &[&[u8]]) -> Vec<u8> {
         let algorithm = match self {
             Suite::MlKem768X25519 => &digest::SHA256,
@@ -97,6 +100,7 @@ impl Suite {
         };
         let mut ctx = digest::Context::new(algorithm);
         for part in parts {
+            ctx.update(&(part.len() as u64).to_le_bytes());
             ctx.update(part);
         }
         ctx.finish().as_ref().to_vec()
@@ -366,7 +370,7 @@ pub struct DataKeys {
 
 impl SharedSecrets {
     /// Derive the data keys, given the hash of the full transcript
-    /// (`H(msg1 || msg2 || msg3)`). Consumes the secrets.
+    /// (`H(msg1, msg2, msg3)`). Consumes the secrets.
     pub fn derive(self, transcript_hash: &[u8]) -> DataKeys {
         let prk = hkdf::Salt::new(self.suite.hkdf(), SALT).extract(&self.secrets);
         let expand = |label: &[u8]| {
@@ -420,6 +424,32 @@ mod tests {
         assert_eq!(Suite::MlKem768X25519.name(), "mlkem768-x25519");
         assert_eq!(Suite::EFrodo976P384.name(), "efrodo976-p384");
         assert_eq!(Suite::from_name("1"), None);
+    }
+
+    #[test]
+    fn hash_frames_its_parts() {
+        for suite in [Suite::MlKem768X25519, Suite::EFrodo976P384] {
+            let h = |parts: &[&[u8]]| suite.hash(parts);
+            assert_ne!(h(&[b"ab", b"c"]), h(&[b"a", b"bc"]));
+            assert_ne!(h(&[b"abc"]), h(&[b"abc", b""]));
+            assert_ne!(h(&[b""]), h(&[]));
+            // the documented encoding
+            let algorithm = match suite {
+                Suite::MlKem768X25519 => &digest::SHA256,
+                Suite::EFrodo976P384 => &digest::SHA384,
+            };
+            let framed = [
+                &[2, 0, 0, 0, 0, 0, 0, 0][..],
+                b"ab",
+                &[1, 0, 0, 0, 0, 0, 0, 0],
+                b"c",
+            ]
+            .concat();
+            assert_eq!(
+                h(&[b"ab", b"c"]),
+                digest::digest(algorithm, &framed).as_ref()
+            );
+        }
     }
 
     #[test]

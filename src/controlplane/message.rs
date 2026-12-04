@@ -6,6 +6,8 @@ use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 
 use ciborium::Value;
 
+use crate::util::cbor;
+
 /// The first payload byte of a control message.
 pub const PAYLOAD_TYPE: u8 = 0x10;
 
@@ -163,7 +165,7 @@ impl Message {
     /// Decode a message from the payload after the type byte. Returns `None`
     /// for malformed messages and unknown types; unknown keys are ignored.
     pub fn decode(body: &[u8]) -> Option<Message> {
-        let value: Value = ciborium::from_reader(body).ok()?;
+        let value: Value = cbor::decode(body)?;
         let map = value.as_map()?;
         let get = |key: u64| {
             map.iter()

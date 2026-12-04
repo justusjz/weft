@@ -385,3 +385,70 @@ fn over_the_transport() {
     assert_eq!(a.send_key, b.recv_key);
     assert_eq!(a.recv_key, b.send_key);
 }
+
+fn with_trailing_byte(bytes: &[u8]) -> Vec<u8> {
+    [bytes, &[0]].concat()
+}
+
+#[test]
+fn trailing_bytes_are_rejected() {
+    let p = pair();
+    let (_, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
+    assert_eq!(
+        reject(&p.b, &with_trailing_byte(&m1), true),
+        HandshakeError::Malformed
+    );
+
+    // after message 2, and after its signed body
+    for in_body in [false, true] {
+        let (initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
+        let (_, m2) = respond(&p.b, &m1, NOW, allow_all, || Some(2)).unwrap();
+        let m2 = if in_body {
+            let mut outer: Message2 = decode(&m2).unwrap();
+            outer.body.push(0);
+            encode(&outer)
+        } else {
+            with_trailing_byte(&m2)
+        };
+        assert_eq!(
+            initiator.handle_message_2(&p.a, &m2, NOW).err(),
+            Some(HandshakeError::Malformed)
+        );
+    }
+
+    let (initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
+    let (responder, m2) = respond(&p.b, &m1, NOW, allow_all, || Some(2)).unwrap();
+    let (m3, _) = initiator.handle_message_2(&p.a, &m2, NOW).unwrap();
+    assert_eq!(
+        responder.handle_message_3(&with_trailing_byte(&m3)).err(),
+        Some(HandshakeError::Malformed)
+    );
+}
+
+/// A man in the middle appends its own message 2 body X (the responder's
+/// public certificate, and a ciphertext for the initiator's ephemeral key)
+/// to message 1, and later prepends X to the responder's body. If the
+/// responder ignored trailing bytes, and the transcript hash didn't frame its
+/// parts, both sides would hash the same bytes `msg1 || X || body`: the
+/// responder's signature would verify, and the initiator would accept the
+/// responder's identity with keys the attacker knows.
+#[test]
+fn spliced_transcript_is_rejected() {
+    let p = pair();
+    let (_, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 11, NOW);
+    let m1_parsed: Message1 = decode(&m1).unwrap();
+    let (ciphertext, _) = SUITE.encapsulate(&m1_parsed.ephemeral_key).unwrap();
+    let x = encode(&Body2 {
+        aead: AEAD_CHACHA20_POLY1305,
+        tunnel_id: 99,
+        ciphertext,
+        certificate: p.b.certificate.as_bytes().to_vec(),
+    });
+    let spliced = [&m1[..], &x].concat();
+    assert_eq!(reject(&p.b, &spliced, true), HandshakeError::Malformed);
+    // the two ways to split the bytes hash differently
+    assert_ne!(
+        SUITE.hash(&[&spliced, b"body"]),
+        SUITE.hash(&[&m1, &[&x[..], b"body"].concat()])
+    );
+}

@@ -18,6 +18,7 @@ use crate::{
         sign::SigningKey,
     },
     dataplane::aead::AeadAlgorithm,
+    util::cbor,
 };
 
 const VERSION: u64 = 1;
@@ -93,7 +94,7 @@ fn encode<T: Serialize>(value: &T) -> Vec<u8> {
 }
 
 fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, HandshakeError> {
-    ciborium::from_reader(bytes).map_err(|_| HandshakeError::Malformed)
+    cbor::decode(bytes).ok_or(HandshakeError::Malformed)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -160,7 +161,7 @@ pub struct Established {
     pub recv_key: Zeroizing<[u8; 32]>,
     /// The timestamp from message 1, for tunnel selection.
     pub timestamp: u64,
-    /// `H(msg1 || msg2 || msg3)`, the tiebreaker for tunnel selection:
+    /// `H(msg1, msg2, msg3)`, the tiebreaker for tunnel selection:
     /// both peers compute the same value, and it is authenticated.
     pub transcript_hash: Vec<u8>,
 }
@@ -299,8 +300,7 @@ pub fn respond(
     allocate: impl FnOnce() -> Option<u32>,
 ) -> Result<(Responder, Vec<u8>), HandshakeError> {
     // check the version first, so that a newer format is reported as such
-    let value: ciborium::Value =
-        ciborium::from_reader(message_1).map_err(|_| HandshakeError::Malformed)?;
+    let value: ciborium::Value = decode(message_1)?;
     let version = value
         .as_map()
         .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some("version")))

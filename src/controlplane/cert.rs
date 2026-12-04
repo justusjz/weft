@@ -11,7 +11,10 @@ use std::{collections::HashMap, net::Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 
-use crate::controlplane::sign::{Fingerprint, PublicKey, SigningKey};
+use crate::{
+    controlplane::sign::{Fingerprint, PublicKey, SigningKey},
+    util::cbor,
+};
 
 pub const CERTIFICATE_CONTEXT: &[u8] = b"weft certificate v1";
 const VERSION: u64 = 1;
@@ -118,11 +121,10 @@ impl Certificate {
 
     /// Decode a certificate without checking it.
     pub fn decode(bytes: &[u8]) -> Result<Certificate, CertError> {
-        let raw: RawCertificate = ciborium::from_reader(bytes).map_err(|_| CertError::Malformed)?;
+        let raw: RawCertificate = cbor::decode(bytes).ok_or(CertError::Malformed)?;
         // the version is checked first, so that a newer format is reported
         // as such rather than as malformed
-        let version: ciborium::Value =
-            ciborium::from_reader(raw.tbs.as_slice()).map_err(|_| CertError::Malformed)?;
+        let version: ciborium::Value = cbor::decode(&raw.tbs).ok_or(CertError::Malformed)?;
         let version_matches = version
             .as_map()
             .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some("version")))
@@ -131,8 +133,7 @@ impl Certificate {
         if !version_matches {
             return Err(CertError::UnknownVersion);
         }
-        let tbs: RawTbs =
-            ciborium::from_reader(raw.tbs.as_slice()).map_err(|_| CertError::Malformed)?;
+        let tbs: RawTbs = cbor::decode(&raw.tbs).ok_or(CertError::Malformed)?;
         let address: [u8; 16] = tbs.address.try_into().map_err(|_| CertError::Malformed)?;
         let issuer: Fingerprint = tbs.issuer.try_into().map_err(|_| CertError::Malformed)?;
         let public_key = PublicKey::new(tbs.public_key.algorithm, tbs.public_key.key)
@@ -397,6 +398,13 @@ mod tests {
             Err(CertError::Malformed)
         );
         assert_eq!(Certificate::decode(b"garbage"), Err(CertError::Malformed));
+        // trailing bytes, after the certificate or inside the signed TBS
+        let mut trailing = wrap(encode(&raw(1)));
+        trailing.push(0);
+        assert_eq!(Certificate::decode(&trailing), Err(CertError::Malformed));
+        let mut tbs = encode(&raw(1));
+        tbs.push(0);
+        assert_eq!(Certificate::decode(&wrap(tbs)), Err(CertError::Malformed));
     }
 
     #[test]

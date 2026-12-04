@@ -3,6 +3,8 @@
 This document specifies Weft's protocol: how all packets are encoded, and how peers behave, from
 handshakes and tunnels to lighthouses and relays. Where alignment and compactness matter (data
 packets and the handshake transport), packets use binary layouts; everything else is CBOR.
+A CBOR value must span exactly the bytes it is decoded from: trailing bytes after it make the
+whole message (or certificate) malformed.
 Recommended values (timers, limits) are those of the implementation. How to configure a node is
 described in [configuration.md](configuration.md).
 
@@ -299,10 +301,12 @@ Each side sends data packets to the other with the tunnel ID the other one chose
 only offers AEADs it can run efficiently; the responder chooses the first AEAD in the order
 AES-256-GCM, ChaCha20-Poly1305 that both offer (the initiator always offers ChaCha20-Poly1305).
 
-With `H` the suite's hash, and messages as the exact bytes that were sent:
+With `H` the suite's hash, messages as the exact bytes that were sent, and
+`H(a, b, ...) = H(len(a) || a || len(b) || b || ...)`, where `len` is the length in bytes as 8
+bytes little-endian (so that the same bytes can't be split into parts in two ways):
 
-- The responder signs `"weft handshake v1 responder" || H(msg1 || body)`.
-- The initiator signs `"weft handshake v1 initiator" || H(msg1 || msg2)`.
+- The responder signs `"weft handshake v1 responder" || H(msg1, body)`.
+- The initiator signs `"weft handshake v1 initiator" || H(msg1, msg2)`.
 
 ### Processing
 
@@ -332,7 +336,7 @@ With `ss_1 .. ss_n` the components' shared secrets in the suite's order:
 
 ```
 prk     = HKDF-Extract(salt = "weft v1", ikm = ss_1 || ... || ss_n)
-th      = H(msg1 || msg2 || msg3)
+th      = H(msg1, msg2, msg3)
 key_I→R = HKDF-Expand(prk, "weft v1 initiator to responder" || th, 32)
 key_R→I = HKDF-Expand(prk, "weft v1 responder to initiator" || th, 32)
 ```
