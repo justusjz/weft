@@ -14,6 +14,14 @@
 //!
 //! Every reserved ticket must eventually be completed (with `None` if the
 //! work was dropped), otherwise the ring stalls at that ticket.
+//!
+//! Soundness: the `unsafe` code relies on a slot being EMPTY when its ticket
+//! is completed. That follows from the API, so no safe use can break it:
+//! tickets can't be copied or forged (only `Producer::reserve` creates
+//! them), there is one producer per ring, it hands out ticket `t` only once
+//! ticket `t - capacity` (the slot's previous occupant) was drained, and
+//! `complete` panics on a ticket of another ring. These checks are plain
+//! comparisons, so the ring stays lock-free without extra atomics.
 
 use std::{
     cell::UnsafeCell,
@@ -34,6 +42,8 @@ struct Slot<T> {
 }
 
 pub struct ReorderRing<T> {
+    /// Unique among all rings, so that tickets of other rings are caught.
+    id: u64,
     slots: Box<[Slot<T>]>,
     mask: u64,
     /// The next ticket to emit. Only advanced by the drainer.
@@ -52,7 +62,13 @@ unsafe impl<T: Send> Sync for ReorderRing<T> {}
 /// Deliberately not `Clone`, so a ticket can't be completed twice.
 #[must_use = "a reserved ticket must be completed, or the ring stalls"]
 #[derive(Debug)]
-pub struct Ticket(u64);
+pub struct Ticket {
+    ring: u64,
+    index: u64,
+}
+
+/// Source of ring IDs (an address could be reused after a ring is dropped).
+static NEXT_RING_ID: AtomicU64 = AtomicU64::new(0);
 
 /// The producer side of a ring. There is exactly one per ring, owned by the
 /// I/O thread of the corresponding input queue.
@@ -74,6 +90,7 @@ impl<T> ReorderRing<T> {
             })
             .collect();
         let ring = Arc::new(ReorderRing {
+            id: NEXT_RING_ID.fetch_add(1, Ordering::Relaxed),
             slots,
             mask: capacity as u64 - 1,
             head: AtomicU64::new(0),
@@ -102,8 +119,11 @@ impl<T> ReorderRing<T> {
     where
         F: FnMut(&mut Drain<'_, T>),
     {
-        let slot = self.slot(ticket.0);
-        debug_assert_eq!(slot.state.load(Ordering::Relaxed), EMPTY);
+        // both checks are plain comparisons (a Relaxed load is an ordinary
+        // load); see the module documentation for why they suffice
+        assert_eq!(ticket.ring, self.id, "ticket of another ring");
+        let slot = self.slot(ticket.index);
+        assert_eq!(slot.state.load(Ordering::Relaxed), EMPTY, "slot in use");
         // SAFETY: we hold the unique ticket for this slot, and it is EMPTY,
         // so nobody else accesses the value.
         unsafe { (*slot.value.get()).write(item) };
@@ -190,7 +210,10 @@ impl<T> Producer<T> {
         if self.tail - head > self.ring.mask {
             return None;
         }
-        let ticket = Ticket(self.tail);
+        let ticket = Ticket {
+            ring: self.ring.id,
+            index: self.tail,
+        };
         self.tail += 1;
         Some(ticket)
     }
@@ -203,6 +226,14 @@ mod tests {
 
     fn collect(out: &mut Vec<u64>) -> impl FnMut(&mut Drain<'_, u64>) + '_ {
         move |d| out.extend(d)
+    }
+
+    #[test]
+    #[should_panic(expected = "ticket of another ring")]
+    fn tickets_of_other_rings_are_rejected() {
+        let (ring, _) = ReorderRing::<u64>::new(4);
+        let (_, mut other) = ReorderRing::<u64>::new(4);
+        ring.complete(other.reserve().unwrap(), Some(1), |_| {});
     }
 
     #[test]
