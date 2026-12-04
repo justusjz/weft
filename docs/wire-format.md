@@ -175,20 +175,46 @@ used for transcripts and key derivation. The ephemeral public key is the concate
 components' public keys, the ciphertext the concatenation of their ciphertexts, both in the
 suite's order; all components have fixed lengths.
 
-| ID | Components            | Hash    |
-|----|-----------------------|---------|
-| 1  | ML-KEM-768, X25519    | SHA-256 |
+| ID | Components                  | Hash    |
+|----|-----------------------------|---------|
+| 1  | ML-KEM-768, X25519          | SHA-256 |
+| 2  | eFrodoKEM-976-SHAKE, P-384  | SHA-384 |
 
-For X25519, the "public key" is the initiator's ephemeral public value, the "ciphertext" the
-responder's ephemeral public value, and the shared secret the result of X25519. An all-zero
-X25519 result must be rejected.
+Suite 1 is the default. Suite 2 is the conservative choice: it relies on unstructured LWE and on
+an elliptic curve larger than 256 bits, at the cost of larger messages (public key 15,729 bytes,
+ciphertext 15,841 bytes) and some milliseconds of CPU time per handshake.
+
+For the elliptic curve components (X25519, P-384), the "public key" is the initiator's ephemeral
+public value, the "ciphertext" the responder's ephemeral public value, and the shared secret the
+result of the Diffie-Hellman operation. An all-zero X25519 result must be rejected. P-384 points
+are encoded uncompressed (97 bytes, `0x04 || x || y`), must be valid points on the curve, and
+the shared secret is the 48-byte x-coordinate.
+
+eFrodoKEM is the ephemeral variant of FrodoKEM (ISO/IEC 18033-2:2006/Amd 2:2026), without the
+salt. It is only secure if a key pair is used for a single decapsulation: an ephemeral key pair
+must never be reused for another handshake, and is deleted after the handshake. Since the
+initiator only decapsulates a ciphertext after verifying the responder's signature (see
+Processing), an attacker can't obtain decapsulations of ciphertexts it crafted.
 
 Signature algorithms are bound to the public key they belong to; signatures themselves carry no
-algorithm identifier.
+algorithm identifier. Composite algorithms concatenate keys and signatures in the order given, and
+a signature is only valid if all components verify.
 
-| ID | Algorithm                                                                         |
-|----|-----------------------------------------------------------------------------------|
-| 1  | ML-DSA-44 and Ed25519: keys and signatures are concatenated, both must verify      |
+| ID | Algorithm                                    | Public key | Signature    |
+|----|----------------------------------------------|------------|--------------|
+| 1  | ML-DSA-44 and Ed25519                        | 1344 bytes | 2484 bytes   |
+| 2  | SLH-DSA-SHA2-128f and ECDSA-P-384-SHA-384    | 129 bytes  | 17,184 bytes |
+| 3  | SLH-DSA-SHA2-128s and ECDSA-P-384-SHA-384    | 129 bytes  | 7952 bytes   |
+
+Algorithm 1 is the default. Algorithm 2 is the conservative choice for peers: its security rests
+on hash functions alone, with ECDSA as a hedge against implementation errors. Signing takes
+roughly 5 to 20 ms on a desktop CPU, depending on SHA-2 hardware support. Algorithm 3 is intended
+for CAs: its signatures are smaller, but signing takes hundreds of milliseconds, which is only
+acceptable for issuing certificates.
+
+SLH-DSA is used in its pure form (FIPS 205, not HashSLH-DSA) with an empty context string.
+ECDSA public keys are uncompressed points (97 bytes); signatures are the fixed-length `r || s`
+(96 bytes), not DER.
 
 AEADs for data packets:
 
