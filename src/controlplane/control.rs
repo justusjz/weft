@@ -6,7 +6,7 @@
 //! everything else is driven by timers.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -168,6 +168,9 @@ struct Record {
     relays: Vec<Ipv6Addr>,
     updated: Instant,
 }
+
+/// Peers remembered as unreachable at most (see `Control::unreachable`).
+const MAX_UNREACHABLE: usize = 4096;
 
 /// At most this many addresses are being punched at once.
 const MAX_PUNCHES: usize = 1024;
@@ -395,6 +398,10 @@ pub struct Control {
     next_registration: Instant,
     tx_stats: TxStats,
     rx_stats: RxStats,
+    /// Peers we said are unreachable (see `unreachable`).
+    unreachable: HashSet<Ipv6Addr>,
+    /// Relays we warned about not being relays.
+    not_relays: HashSet<Ipv6Addr>,
 }
 
 impl Control {
@@ -443,6 +450,8 @@ impl Control {
             cookies: CookieJar::new(now),
             tx_stats: TxStats::default(),
             rx_stats: RxStats::default(),
+            unreachable: HashSet::new(),
+            not_relays: HashSet::new(),
         };
         control.update_accepted_relays();
         control
@@ -560,6 +569,7 @@ impl Control {
             self.next_registration = now;
         }
         self.relay = relay;
+        self.not_relays.clear();
         self.update_accepted_relays();
 
         // check every peer again: its certificate may not be valid with
@@ -600,14 +610,11 @@ impl Control {
                 }
             }
         }
-        eprintln!(
-            "configuration reloaded{}",
-            if certificate_changed {
-                ", rekeying all tunnels for the new certificate"
-            } else {
-                ""
-            }
-        );
+        if certificate_changed {
+            log::info!("configuration reloaded, rekeying all tunnels for the new certificate");
+        } else {
+            log::info!("configuration reloaded");
+        }
     }
 
     pub fn next_deadline(&self) -> Instant {
@@ -706,9 +713,11 @@ impl Control {
                 }
             ) && packet.header.responder_id == NO_RESPONDER_ID
             {
-                eprintln!(
-                    "handshake with {src} rejected: {} (reason {reason})",
-                    reject_reason_text(reason)
+                crate::limited!(
+                    log::Level::Warn,
+                    addr:% = src,
+                    reason = reject_reason_text(reason);
+                    "handshake rejected"
                 );
                 if !session.locked && session.endpoints.len() > 1 {
                     // just a wrong candidate: go on with the others
@@ -878,7 +887,13 @@ impl Control {
                         self.flush(id);
                     }
                     Err(e) => {
-                        eprintln!("handshake from {endpoint} failed: {e:?}");
+                        // anyone can send message 1
+                        crate::limited!(
+                            log::Level::Debug,
+                            addr:% = endpoint,
+                            error:? = e;
+                            "handshake from an unknown peer failed"
+                        );
                         if let Some(reason) = e.reject_reason() {
                             self.send_reject(*id, reason, endpoint);
                         }
@@ -904,7 +919,13 @@ impl Control {
                         self.install(established, tunnel_id, endpoint, *id, true, now);
                     }
                     Err(e) => {
-                        eprintln!("handshake with {peer} at {endpoint} failed: {e:?}");
+                        crate::limited!(
+                            log::Level::Warn,
+                            peer:% = peer,
+                            addr:% = endpoint,
+                            error:? = e;
+                            "handshake failed"
+                        );
                         self.fail(id, Some(endpoint), now);
                     }
                 }
@@ -931,7 +952,12 @@ impl Control {
                         self.deliver_early(tunnel_id, now);
                     }
                     Err(e) => {
-                        eprintln!("handshake from {endpoint} failed: {e:?}");
+                        crate::limited!(
+                            log::Level::Debug,
+                            addr:% = endpoint,
+                            error:? = e;
+                            "handshake from an unknown peer failed"
+                        );
                         if let Some(tunnel_id) = session.tunnel_id.take() {
                             drop(self.shared.table.take_early(tunnel_id));
                             self.allocator.release(tunnel_id);
@@ -1004,8 +1030,7 @@ impl Control {
                 .get(&peer)
                 .is_none_or(|p| p.tunnels.is_empty() && p.initiating.is_empty())
             {
-                eprintln!("no tunnel to {peer}: handshake failed");
-                drop(self.shared.pending.take(&peer));
+                self.unreachable(peer, "handshake failed");
                 // its host names may point somewhere else by now
                 self.names.refresh(peer, now);
             }
@@ -1045,11 +1070,25 @@ impl Control {
                 self.query(peer, now);
             }
         } else if self.names.unresolved(peer) {
-            eprintln!("no tunnel to {peer} yet: its host names aren't resolved");
-            drop(self.shared.pending.take(&peer));
+            self.unreachable(peer, "host names not resolved yet");
         } else {
-            eprintln!("no tunnel to {peer}: no known endpoint");
-            drop(self.shared.pending.take(&peer));
+            self.unreachable(peer, "no known address");
+        }
+    }
+
+    /// No tunnel to `peer` for now: drop the packets waiting for one. Said
+    /// once at info, until a tunnel to it is up again: a peer that's down
+    /// would otherwise fill the log with every packet sent to it.
+    fn unreachable(&mut self, peer: Ipv6Addr, reason: &'static str) {
+        drop(self.shared.pending.take(&peer));
+        if self.unreachable.len() >= MAX_UNREACHABLE {
+            // only bounds memory: local programs can send to any address
+            self.unreachable.clear();
+        }
+        if self.unreachable.insert(peer) {
+            log::info!(peer:% = peer, reason; "peer unreachable");
+        } else {
+            log::debug!(peer:% = peer, reason; "peer still unreachable");
         }
     }
 
@@ -1147,7 +1186,7 @@ impl Control {
 
     fn start_handshake(&mut self, peer: Ipv6Addr, endpoints: Vec<Endpoint>, now: Instant) {
         let Some(tunnel_id) = self.allocator.allocate() else {
-            eprintln!("no tunnel to {peer}: out of tunnel IDs");
+            crate::limited!(log::Level::Error, peer:% = peer; "no tunnel: out of tunnel IDs");
             return;
         };
         let (initiator, message_1) = Initiator::start(
@@ -1207,6 +1246,7 @@ impl Control {
             .peers
             .get(&peer)
             .is_some_and(|p| p.tunnels.iter().any(|t| t.confirmed));
+        let first = self.peers.get(&peer).is_none_or(|p| p.tunnels.is_empty());
         let tunnel = Arc::new(DataTunnel::new(DataTunnelParams {
             id: tunnel_id,
             remote_id: TunnelId::from_raw(established.remote_tunnel_id),
@@ -1242,11 +1282,21 @@ impl Control {
                 unanswered_since: None,
                 confirmed: !(initiator && rekey),
             });
-        eprintln!(
-            "tunnel to {peer} ({}) at {endpoint} established as {}",
-            established.peer.tbs().name,
-            if initiator { "initiator" } else { "responder" }
+        // a peer's first tunnel at info, rekeys and further tunnels at debug
+        let level = if first {
+            log::Level::Info
+        } else {
+            log::Level::Debug
+        };
+        log::log!(
+            level,
+            peer:% = peer,
+            name = established.peer.tbs().name.as_str(),
+            addr:% = endpoint,
+            role = if initiator { "initiator" } else { "responder" };
+            "tunnel established"
         );
+        self.unreachable.remove(&peer);
         self.update_route(peer);
         self.update_accepted_relays();
         self.flush_pending(peer, now);
@@ -1289,7 +1339,13 @@ impl Control {
         let id = info.tunnel.id();
         self.shared.table.remove(id);
         self.allocator.release(id);
-        eprintln!("tunnel to {peer} removed: {why}");
+        // a peer's last tunnel at info, the others at debug
+        let level = if p.tunnels.is_empty() {
+            log::Level::Info
+        } else {
+            log::Level::Debug
+        };
+        log::log!(level, peer:% = peer, reason = why; "tunnel removed");
         self.update_route(peer);
         if self
             .peers
@@ -1505,7 +1561,13 @@ impl Control {
                 self.send_message(from, &Message::NotARelay, now);
             }
             Message::NotARelay if self.relay.relays.contains(&from) => {
-                eprintln!("{from} is configured as our relay, but isn't one (am_relay is off)");
+                // once, not on every registration
+                if self.not_relays.insert(from) {
+                    log::warn!(
+                        relay:% = from;
+                        "configured as our relay, but isn't one (am_relay is off there)"
+                    );
+                }
             }
             Message::Close => self.handle_close(from, tunnel),
             Message::Punch { overlay, addrs } if self.lighthouse.lighthouses.contains(&from) => {
@@ -1567,10 +1629,7 @@ impl Control {
         for &id in &tunnels {
             self.send_close(id, now);
         }
-        match tunnels.len() {
-            1 => eprintln!("closed 1 tunnel"),
-            n => eprintln!("closed {n} tunnels"),
-        }
+        log::debug!(count = tunnels.len(); "closed all tunnels");
     }
 
     /// Lighthouse: where a node can be reached. First the endpoint of our
@@ -1630,8 +1689,7 @@ impl Control {
             lookup.unknown_to.insert(lighthouse);
             if lookup.unknown_to.len() == self.lighthouse.lighthouses.len() {
                 self.lookups.remove(&overlay);
-                eprintln!("no tunnel to {overlay}: unknown to the lighthouses");
-                drop(self.shared.pending.take(&overlay));
+                self.unreachable(overlay, "unknown to the lighthouses");
             }
             return;
         }
@@ -1782,8 +1840,7 @@ impl Control {
             .collect();
         for overlay in expired {
             self.lookups.remove(&overlay);
-            eprintln!("no tunnel to {overlay}: no answer from the lighthouses");
-            drop(self.shared.pending.take(&overlay));
+            self.unreachable(overlay, "no answer from the lighthouses");
         }
         let retry: Vec<Ipv6Addr> = self
             .lookups

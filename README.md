@@ -10,8 +10,8 @@ both now (against harvest now, decrypt later) and once they actually exist (to p
 authentication).
 
 > [!CAUTION]
-> Weft is not ready for production use yet. There are sharp edges (logging is rudimentary,
-> there are still cases where it panics, e.g. on I/O errors), and there has not been any
+> Weft is not ready for production use yet. There are sharp edges (there are no metrics yet,
+> and there are still cases where it panics, e.g. on I/O errors), and there has not been any
 > significant security review of Weft. DO NOT USE IT for anything that matters!
 
 ## Features
@@ -143,7 +143,8 @@ the data plane alone (build with `--features insecure-test-mode`).
 - [x] Performance optimization and parallelization
 - [x] Explicit Congestion Notification
 - [x] Relays
-- [ ] Logging, metrics and a status command
+- [x] Logging
+- [ ] Metrics and a status command
 - [x] Certificate blocklist
 - [x] Host names in `[hosts]`
 - [ ] External routes

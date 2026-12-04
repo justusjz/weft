@@ -4,6 +4,7 @@
 pub mod cli;
 pub mod config;
 pub mod files;
+pub mod logging;
 pub mod memory;
 pub mod passphrase;
 pub mod resolver;
@@ -76,9 +77,9 @@ fn load_identity(config: &Config) -> io::Result<Identity> {
         .collect::<io::Result<Vec<_>>>()?;
     let anchors = TrustAnchors::new(anchors).with_blocklist(config.blocklist());
     for entry in config.expired_blocks(cli::now()) {
-        eprintln!(
-            "blocked {} has expired and could be removed from the configuration",
-            entry.describe()
+        log::warn!(
+            entry = entry.describe();
+            "a blocked certificate or key has expired, and could be removed from the configuration"
         );
     }
     certificate
@@ -97,12 +98,11 @@ fn load_identity(config: &Config) -> io::Result<Identity> {
     })
 }
 
-/// Run a node with the given configuration file, until SIGINT or SIGTERM.
 /// Keep secrets out of swap and core dumps. Runs before any secret is loaded.
 fn protect_memory(lock: bool) -> io::Result<()> {
     memory::no_dumps()?;
     if !lock {
-        eprintln!("warning: memory isn't locked (lock_memory = false): keys may be swapped out");
+        log::warn!("memory isn't locked (lock_memory = false): keys may be swapped out");
         return Ok(());
     }
     memory::lock_all().map_err(|reason| {
@@ -115,8 +115,20 @@ fn protect_memory(lock: bool) -> io::Result<()> {
     })
 }
 
+/// Run a node with the given configuration file, until SIGINT or SIGTERM.
+/// Errors are logged, and end the process.
 pub fn run(config_path: &Path) -> io::Result<()> {
+    logging::init();
+    if let Err(e) = run_node(config_path) {
+        log::error!("{e}");
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn run_node(config_path: &Path) -> io::Result<()> {
     let config = Config::load(config_path).map_err(invalid)?;
+    logging::set_level(config.log_level);
     protect_memory(config.lock_memory)?;
     let config_dir = sandbox::config_dir(config_path)?;
     if config.sandbox {
@@ -124,11 +136,6 @@ pub fn run(config_path: &Path) -> io::Result<()> {
     }
     let identity = load_identity(&config)?;
     let our_overlay = identity.certificate.tbs().address;
-    eprintln!(
-        "{} ({our_overlay}), groups: {}",
-        identity.certificate.tbs().name,
-        identity.certificate.tbs().groups.join(", ")
-    );
 
     let devices = create_device(
         config.tun_name.as_deref(),
@@ -138,10 +145,14 @@ pub fn run(config_path: &Path) -> io::Result<()> {
         config.tun_queues,
     )?;
     let sockets = bind_sockets(config.listen, config.udp_sockets)?;
-    eprintln!(
-        "listening on port {}, TUN device {}",
-        sockets[0].local_addr()?.port(),
-        devices[0].name()?
+    let tbs = identity.certificate.tbs();
+    log::info!(
+        name = tbs.name.as_str(),
+        overlay:% = our_overlay,
+        groups = tbs.groups.join(",").as_str(),
+        port = sockets[0].local_addr()?.port(),
+        tun = devices[0].name()?.as_str();
+        "started"
     );
 
     let inputs = config.udp_sockets + config.tun_queues;
@@ -194,7 +205,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
     if config.sandbox {
         sandbox::enter(&config_dir, config.lock_memory)?;
     } else {
-        eprintln!("warning: no sandbox (sandbox = false): only for debugging");
+        log::warn!("no sandbox (sandbox = false): only for debugging");
     }
 
     // UDP socket i writes received packets to TUN queue i % tun_queues,
@@ -268,7 +279,12 @@ pub fn run(config_path: &Path) -> io::Result<()> {
 
     for signal in signals.forever() {
         if signal != SIGHUP {
-            eprintln!("received signal {signal}, exiting");
+            let name = match signal {
+                SIGINT => "SIGINT",
+                SIGTERM => "SIGTERM",
+                _ => "?",
+            };
+            log::info!(signal = name; "stopping");
             shut_down(&commands_tx);
             break;
         }
@@ -284,7 +300,9 @@ pub fn run(config_path: &Path) -> io::Result<()> {
                     break;
                 }
             }
-            Err(e) => eprintln!("reload failed, keeping the current configuration: {e}"),
+            Err(e) => {
+                log::error!(error:% = e; "reload failed, keeping the current configuration")
+            }
         }
     }
     Ok(())
@@ -296,7 +314,7 @@ fn shut_down(commands: &Sender<Command>) {
     let (done_tx, done_rx) = bounded(1);
     let sent = commands.send_timeout(Command::Shutdown(done_tx), SHUTDOWN_TIMEOUT);
     if sent.is_err() || done_rx.recv_timeout(SHUTDOWN_TIMEOUT).is_err() {
-        eprintln!("the control thread didn't finish in time, exiting anyway");
+        log::warn!("the control thread didn't finish in time, exiting anyway");
     }
 }
 
@@ -315,11 +333,14 @@ fn read_replies(mut replies: Replies, resolved: Sender<Resolved>) {
                 let status = replies
                     .wait()
                     .map_or_else(|e| e.to_string(), |s| s.to_string());
-                eprintln!("the resolver exited ({status}): host names won't be resolved anymore");
+                log::error!(
+                    status = status.as_str();
+                    "the resolver exited: host names won't be resolved anymore"
+                );
                 return;
             }
             Err(e) => {
-                eprintln!("{e}: host names won't be resolved anymore");
+                log::error!(error:% = e; "host names won't be resolved anymore");
                 return;
             }
         }
@@ -387,9 +408,10 @@ fn reload(
     ];
     for (name, changed) in restart {
         if changed {
-            eprintln!("{name} changed: this only takes effect on a restart");
+            log::warn!(setting = name; "a setting changed that only takes effect on a restart");
         }
     }
+    logging::set_level(config.log_level);
     Ok(Reload {
         identity,
         settings: settings(&config),

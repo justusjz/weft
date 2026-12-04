@@ -55,6 +55,7 @@ TOML.
 | `aeads` | `["aes-256-gcm", "chacha20-poly1305"]`, or only ChaCha without AES hardware | Ciphers for data packets, in order of preference (see below) |
 | `lock_memory` | `true` | Lock all memory, so that keys and decrypted packets never end up in swap (see below) |
 | `sandbox` | `true` | Drop capabilities and enter a sandbox after startup (see below); turn off only for debugging |
+| `log_level` | `"info"` | Least severe log messages to show: `"error"`, `"warn"`, `"info"` or `"debug"` (see "Logs") |
 
 Weft locks all its memory at startup (about 100 MB, mostly packet buffers), before it reads its
 key, and refuses to start if it can't: that needs `CAP_IPC_LOCK` or root (Docker: `--cap-add
@@ -237,6 +238,27 @@ error and keeps running with the old configuration. Otherwise:
 These need a restart, and keep their old values until then (Weft logs a warning): `listen`,
 `tun_name`, `mtu`, `prefix`, `threads`, `udp_sockets`, `tun_queues`, `lock_memory` and `sandbox`. A new certificate for a
 different overlay address is rejected; changing the address needs a restart, too.
+
+## Logs
+
+Weft logs to stderr, one line per event: a timestamp (UTC), the level, the message, and fields as
+`key=value` (quoted if needed), in the style of logfmt:
+
+```
+2026-12-04T20:32:42.029Z INFO tunnel established peer=fd00::1 name=l addr=10.9.1.1:4242 role=initiator
+2026-12-04T20:32:47.822Z INFO tunnel removed peer=fd00::1 reason="closed by the peer"
+```
+
+Under systemd (when `JOURNAL_STREAM` is set), lines have no timestamp, since the journal adds its
+own, and start with a syslog priority (`<6>` for info) instead of the level, so that `journalctl
+-p warning` shows warnings and errors only.
+
+The default level, `info`, is meant to stay quiet: it shows startup, reloads, a peer's first
+tunnel coming up and its last one going away, peers becoming unreachable (once, until they're
+reached again), and host names resolving to new addresses. Rekeys, further tunnels, individual
+failed attempts and the like are `debug`. Messages that others can cause, such as failed
+handshakes, are rate limited: each kind at most 5 per minute, then a count of the suppressed
+ones. `log_level` takes effect on reload, too.
 
 ## Stopping
 

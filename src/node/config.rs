@@ -69,6 +69,9 @@ pub struct Config {
     /// startup. Only for debugging may this be turned off.
     #[serde(default = "yes")]
     pub sandbox: bool,
+    /// Least severe log messages to show: error, warn, info or debug.
+    #[serde(default = "default_log_level", deserialize_with = "log_level")]
+    pub log_level: log::LevelFilter,
     /// How long a tunnel lives before it's replaced, in seconds.
     #[serde(default = "default_tunnel_lifetime")]
     pub tunnel_lifetime: u64,
@@ -247,6 +250,23 @@ fn hosts<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<Ipv6Addr, Vec<HostA
             Ok((peer, addrs))
         })
         .collect()
+}
+
+fn default_log_level() -> log::LevelFilter {
+    log::LevelFilter::Info
+}
+
+fn log_level<'de, D: Deserializer<'de>>(d: D) -> Result<log::LevelFilter, D::Error> {
+    use log::LevelFilter;
+    match String::deserialize(d)?.as_str() {
+        "error" => Ok(LevelFilter::Error),
+        "warn" => Ok(LevelFilter::Warn),
+        "info" => Ok(LevelFilter::Info),
+        "debug" => Ok(LevelFilter::Debug),
+        other => Err(D::Error::custom(format!(
+            "unknown log_level {other:?}, expected \"error\", \"warn\", \"info\" or \"debug\""
+        ))),
+    }
 }
 
 fn default_prefix() -> u8 {
@@ -517,6 +537,7 @@ advertise = ["203.0.113.5:4242"]
 relays = ["fd00::1"]
 inbound_action = "reject"
 threads = 4
+log_level = "debug"
 udp_sockets = 1
 tun_queues = 1
 
@@ -583,6 +604,7 @@ groups = ["databases"]
         assert_eq!(c.listen, "[::]:4242".parse().unwrap());
         assert_eq!(c.ca, [PathBuf::from("/etc/weft/ca.crt")]);
         assert_eq!(c.threads, 4);
+        assert_eq!(c.log_level, log::LevelFilter::Debug);
         assert_eq!(c.lighthouses, ["fd00::1".parse::<Ipv6Addr>().unwrap()]);
         assert_eq!(c.advertise, ["203.0.113.5:4242".parse().unwrap()]);
         assert_eq!(c.hosts[&"fd00::2".parse().unwrap()].len(), 2);
@@ -638,6 +660,7 @@ ca = ["ca.crt"]
             (64, 1420, 1, 1, 1)
         );
         assert!(c.hosts.is_empty() && c.inbound.is_empty() && !c.am_lighthouse);
+        assert_eq!(c.log_level, log::LevelFilter::Info);
         assert_eq!(c.suite, Suite::MlKem768X25519);
         assert_eq!(c.accepted_suites, Suite::ALL);
         // memory is locked and the sandbox entered unless explicitly turned off

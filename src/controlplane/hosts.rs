@@ -156,7 +156,10 @@ impl Names {
                     entry.next = now + RETRY;
                 }
                 Err(e) => {
-                    eprintln!("the resolver is gone, host names won't be resolved anymore: {e}");
+                    log::error!(
+                        error:% = e;
+                        "the resolver is gone, host names won't be resolved anymore"
+                    );
                     lost = true;
                     break;
                 }
@@ -210,7 +213,11 @@ impl Names {
                     false
                 } else {
                     let list: Vec<String> = addrs.iter().map(ToString::to_string).collect();
-                    eprintln!("{} resolved to {}", name.0, list.join(", "));
+                    log::info!(
+                        name = name.0.as_str(),
+                        addrs = list.join(",").as_str();
+                        "host name resolved"
+                    );
                     entry.addrs = addrs;
                     true
                 }
@@ -218,12 +225,14 @@ impl Names {
             Err(e) => {
                 // only the first failure in a row, not every retry
                 if entry.failures == 0 {
-                    let keeping = if entry.addrs.is_empty() {
-                        ""
-                    } else {
-                        ", keeping the previous addresses"
-                    };
-                    eprintln!("can't resolve {} (retrying{keeping}): {e}", name.0);
+                    log::warn!(
+                        name = name.0.as_str(),
+                        error = e.as_str(),
+                        keeping_previous = !entry.addrs.is_empty();
+                        "can't resolve host name, retrying"
+                    );
+                } else {
+                    log::debug!(name = name.0.as_str(), error = e.as_str(); "can't resolve host name");
                 }
                 let backoff = RETRY.saturating_mul(1 << entry.failures.min(16));
                 entry.failures = entry.failures.saturating_add(1);

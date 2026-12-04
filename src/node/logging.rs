@@ -1,0 +1,197 @@
+//! The node's log: one line per event on stderr, logfmt style:
+//!
+//! ```text
+//! 2026-12-04T21:30:12.345Z INFO tunnel established peer=fd00::2 name=b addr=10.9.0.2:4242
+//! ```
+//!
+//! Under systemd (`JOURNAL_STREAM` is set), lines have no timestamp (the
+//! journal adds its own) and start with the syslog priority instead
+//! (`<6>tunnel established ...`), which the journal turns into the
+//! message's priority.
+//!
+//! Messages stay on one line: control characters in them are escaped, and
+//! field values with spaces, quotes or `=` are quoted.
+
+use std::{
+    fmt::Write as _,
+    io::{self, Write as _},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use log::{
+    Level, LevelFilter, Log, Metadata, Record,
+    kv::{self, Key, Value, VisitSource},
+};
+
+struct Logger {
+    journal: bool,
+}
+
+/// Install the logger, at level info until the configuration says
+/// otherwise (`set_level`).
+pub fn init() {
+    let journal = std::env::var_os("JOURNAL_STREAM").is_some();
+    // only fails if a logger is installed already
+    let _ = log::set_boxed_logger(Box::new(Logger { journal }));
+    log::set_max_level(LevelFilter::Info);
+}
+
+pub fn set_level(level: LevelFilter) {
+    log::set_max_level(level);
+}
+
+impl Log for Logger {
+    fn enabled(&self, metadata: &Metadata) -> bool {
+        metadata.level() <= log::max_level()
+    }
+
+    fn log(&self, record: &Record) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let mut line = String::with_capacity(128);
+        if self.journal {
+            let priority = match record.level() {
+                Level::Error => 3,
+                Level::Warn => 4,
+                Level::Info => 6,
+                Level::Debug | Level::Trace => 7,
+            };
+            let _ = write!(line, "<{priority}>");
+        } else {
+            line.push_str(&timestamp(SystemTime::now()));
+            line.push(' ');
+            line.push_str(level_name(record.level()));
+            line.push(' ');
+        }
+        escape_into(&mut line, &record.args().to_string());
+        let _ = record.key_values().visit(&mut Fields(&mut line));
+        line.push('\n');
+        // one write per line, so that lines from several threads don't mix
+        let _ = io::stderr().lock().write_all(line.as_bytes());
+    }
+
+    fn flush(&self) {}
+}
+
+fn level_name(level: Level) -> &'static str {
+    match level {
+        Level::Error => "ERROR",
+        Level::Warn => "WARN",
+        Level::Info => "INFO",
+        Level::Debug => "DEBUG",
+        Level::Trace => "TRACE",
+    }
+}
+
+/// Appends ` key=value` for each field.
+struct Fields<'a>(&'a mut String);
+
+impl<'kvs> VisitSource<'kvs> for Fields<'_> {
+    fn visit_pair(&mut self, key: Key<'kvs>, value: Value<'kvs>) -> Result<(), kv::Error> {
+        self.0.push(' ');
+        self.0.push_str(key.as_str());
+        self.0.push('=');
+        let value = value.to_string();
+        let quote = value.is_empty()
+            || value
+                .chars()
+                .any(|c| c == ' ' || c == '"' || c == '=' || c.is_control());
+        if quote {
+            self.0.push('"');
+            escape_into(self.0, &value.replace('"', "\\\""));
+            self.0.push('"');
+        } else {
+            self.0.push_str(&value);
+        }
+        Ok(())
+    }
+}
+
+/// Append `text`, with control characters (e.g. newlines in error
+/// messages) escaped, so that every event stays on one line.
+fn escape_into(out: &mut String, text: &str) {
+    for c in text.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+}
+
+/// RFC 3339 in UTC, with milliseconds.
+fn timestamp(t: SystemTime) -> String {
+    let since = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = since.as_secs();
+    let (days, rest) = (secs / 86_400, secs % 86_400);
+    // civil date from days since 1970-01-01 (Howard Hinnant's algorithm)
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rest / 3600,
+        rest / 60 % 60,
+        rest % 60,
+        since.subsec_millis()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn timestamps() {
+        let at = |secs: u64, millis: u64| {
+            timestamp(UNIX_EPOCH + Duration::from_secs(secs) + Duration::from_millis(millis))
+        };
+        assert_eq!(at(0, 0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(at(951_782_400, 5), "2000-02-29T00:00:00.005Z");
+        assert_eq!(at(1_796_419_812, 345), "2026-12-04T21:30:12.345Z");
+        assert_eq!(at(4_107_542_399, 999), "2100-02-28T23:59:59.999Z");
+    }
+
+    fn fields(f: impl FnOnce(&mut Fields)) -> String {
+        let mut line = String::new();
+        f(&mut Fields(&mut line));
+        line
+    }
+
+    #[test]
+    fn values_are_quoted_when_needed() {
+        let line = fields(|f| {
+            f.visit_pair(Key::from("peer"), Value::from("fd00::2"))
+                .unwrap();
+            f.visit_pair(Key::from("reason"), Value::from("no answer"))
+                .unwrap();
+            f.visit_pair(Key::from("empty"), Value::from("")).unwrap();
+            f.visit_pair(Key::from("q"), Value::from("a \"b\"\nc"))
+                .unwrap();
+            f.visit_pair(Key::from("n"), Value::from(3)).unwrap();
+        });
+        assert_eq!(
+            line,
+            r#" peer=fd00::2 reason="no answer" empty="" q="a \"b\"\nc" n=3"#
+        );
+    }
+
+    #[test]
+    fn messages_stay_on_one_line() {
+        let mut line = String::new();
+        escape_into(&mut line, "parse error\n  |\n1 | this\tis\x07");
+        assert_eq!(line, r"parse error\n  |\n1 | this\tis\u{7}");
+    }
+}
