@@ -35,15 +35,13 @@ use arrayvec::ArrayVec;
 use crossbeam_channel::Sender;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
-use crate::{
-    dataplane::{
-        buffer::{Buffer, BufferPool},
-        endpoint::UdpEndpoint,
-        pipeline::{
-            MAX_MESSAGES, Message, MessageMeta, Output, Pipeline, PipelineProducer, Sink, Work,
-        },
-        tx::SendGroup,
+use crate::dataplane::{
+    buffer::{Buffer, BufferPool},
+    endpoint::UdpEndpoint,
+    pipeline::{
+        MAX_MESSAGES, Message, MessageMeta, Output, Pipeline, PipelineProducer, Sink, Work,
     },
+    tx::SendGroup,
 };
 
 /// Messages received per `recvmmsg` call.
@@ -559,7 +557,8 @@ impl UdpSink {
                         };
                         (*cmsg).cmsg_level = level;
                         (*cmsg).cmsg_type = kind;
-                        (*cmsg).cmsg_len = libc::CMSG_LEN(mem::size_of::<libc::c_int>() as u32) as _;
+                        (*cmsg).cmsg_len =
+                            libc::CMSG_LEN(mem::size_of::<libc::c_int>() as u32) as _;
                         libc::CMSG_DATA(cmsg)
                             .cast::<libc::c_int>()
                             .write_unaligned(ecn.into());
@@ -847,13 +846,20 @@ mod tests {
             let mut lb = loopback(ip);
             let plain = output(lb.output_pool, lb.dst.into(), &datagrams(3, 500, 100));
             let mut marked = output(lb.output_pool, lb.dst.into(), &datagrams(3, 500, 100));
-            crate::dataplane::tx::set_ecn(&mut marked.last_mut().unwrap()[..SEND_HEADER_LEN], ECN_CE);
+            crate::dataplane::tx::set_ecn(
+                &mut marked.last_mut().unwrap()[..SEND_HEADER_LEN],
+                ECN_CE,
+            );
             lb.sink.write(&mut [plain, marked].into_iter());
             let ecns: Vec<u8> = receive_with_ecn(&mut lb, 6)
                 .into_iter()
                 .map(|(_, ecn, _)| ecn)
                 .collect();
-            assert_eq!(ecns, [ECN_ECT0, ECN_ECT0, ECN_ECT0, ECN_CE, ECN_CE, ECN_CE], "{ip}");
+            assert_eq!(
+                ecns,
+                [ECN_ECT0, ECN_ECT0, ECN_ECT0, ECN_CE, ECN_CE, ECN_CE],
+                "{ip}"
+            );
         }
     }
 
@@ -861,7 +867,12 @@ mod tests {
     fn falls_back_if_the_local_address_is_gone() {
         // not one of our addresses: the kernel chooses instead
         let gone: IpAddr = "192.0.2.1".parse().unwrap();
-        check_roundtrip_from("127.0.0.1", true, Some(gone), Some("127.0.0.1".parse().unwrap()));
+        check_roundtrip_from(
+            "127.0.0.1",
+            true,
+            Some(gone),
+            Some("127.0.0.1".parse().unwrap()),
+        );
         let gone: IpAddr = "2001:db8::1".parse().unwrap();
         check_roundtrip_from("[::1]", true, Some(gone), Some("::1".parse().unwrap()));
     }

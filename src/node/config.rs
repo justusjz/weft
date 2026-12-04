@@ -491,7 +491,10 @@ groups = ["databases"]
         assert_eq!(inbound[2].peers, Peers::All);
         assert_eq!(inbound[2].port, None);
         assert_eq!(outbound[0].port, Some(5432));
-        assert_eq!((c.inbound_action, c.outbound_action), (Action::Reject, Action::Drop));
+        assert_eq!(
+            (c.inbound_action, c.outbound_action),
+            (Action::Reject, Action::Drop)
+        );
         assert!(c.rules().reject_inbound && !c.rules().reject_outbound);
     }
 

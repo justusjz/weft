@@ -215,7 +215,6 @@ impl DataTunnel {
         self.peer_overlay
     }
 
-
     pub fn endpoint(&self) -> Endpoint {
         **self.endpoint.load()
     }
@@ -243,7 +242,10 @@ impl DataTunnel {
         // counters past the limit are simply burnt; with the limit at most
         // 2^63 the counter can't wrap in practice
         let start = self.send.counter.fetch_add(n, Ordering::Relaxed);
-        if start.checked_add(n).is_none_or(|end| end > self.send.max_packets) {
+        if start
+            .checked_add(n)
+            .is_none_or(|end| end > self.send.max_packets)
+        {
             self.close();
             return None;
         }

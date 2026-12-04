@@ -9,10 +9,7 @@
 //! UDP input go to TUN and vice versa.
 
 use crate::dataplane::endpoint::{Endpoint, UdpEndpoint};
-use std::{
-    net::Ipv6Addr,
-    sync::Arc,
-};
+use std::{net::Ipv6Addr, sync::Arc};
 
 use arrayvec::ArrayVec;
 
@@ -254,10 +251,7 @@ impl Pipeline {
         side: Option<Box<dyn Sink>>,
     ) -> (&'static Pipeline, PipelineProducer) {
         let (ring, producer) = ReorderRing::new(capacity);
-        (
-            Box::leak(Box::new(Pipeline { ring, sink, side })),
-            producer,
-        )
+        (Box::leak(Box::new(Pipeline { ring, sink, side })), producer)
     }
 
     /// Complete a work item: hand its output (or `None` if nothing is left

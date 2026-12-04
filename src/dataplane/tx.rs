@@ -18,7 +18,9 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use crate::dataplane::{
     endpoint::UdpEndpoint,
     firewall::{Conntrack, Verdict, check_outbound},
-    icmp::{self, ADMINISTRATIVELY_PROHIBITED, DESTINATION_UNREACHABLE, IPV6_MIN_MTU, PACKET_TOO_BIG},
+    icmp::{
+        self, ADMINISTRATIVELY_PROHIBITED, DESTINATION_UNREACHABLE, IPV6_MIN_MTU, PACKET_TOO_BIG,
+    },
     relay::{FORWARD, Hop, OVERHEAD as RELAY_OVERHEAD, seal_for_relay, with_hop},
 };
 
@@ -246,8 +248,12 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
             stats.firewall += 1;
             // tell the application right away, as if from the destination
             if verdict == Verdict::Reject && tunnel.may_answer(tick) {
-                let answer =
-                    icmp::error(packet, DESTINATION_UNREACHABLE, ADMINISTRATIVELY_PROHIBITED, 0);
+                let answer = icmp::error(
+                    packet,
+                    DESTINATION_UNREACHABLE,
+                    ADMINISTRATIVELY_PROHIBITED,
+                    0,
+                );
                 if push_to_tun(side, pool, &answer) {
                     stats.rejected += 1;
                 }
@@ -530,7 +536,9 @@ pub fn seal_payload(
 fn relayed_mtu(hop: &Hop, mtu: usize) -> Option<usize> {
     match hop {
         Hop::Direct(_) => None,
-        Hop::Relay { .. } => Some(mtu.saturating_sub(RELAY_OVERHEAD)).filter(|&m| m >= IPV6_MIN_MTU),
+        Hop::Relay { .. } => {
+            Some(mtu.saturating_sub(RELAY_OVERHEAD)).filter(|&m| m >= IPV6_MIN_MTU)
+        }
     }
 }
 
@@ -540,8 +548,8 @@ fn largest_packet(hdr: &VirtioNetHdr, packet: &[u8]) -> usize {
     if hdr.gso_type & !VIRTIO_NET_HDR_GSO_ECN == VIRTIO_NET_HDR_GSO_NONE {
         packet.len()
     } else {
-        let headers = partial_checksum(hdr, packet)
-            .map_or(usize::from(hdr.hdr_len), Transport::headers_len);
+        let headers =
+            partial_checksum(hdr, packet).map_or(usize::from(hdr.hdr_len), Transport::headers_len);
         headers + usize::from(hdr.gso_size)
     }
 }
@@ -617,13 +625,11 @@ fn finish_checksum(packet: &mut [u8], start: usize, offset: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        dataplane::{
-            aead::{AeadAlgorithm, KEY_LEN},
-            buffer::{OUTPUT_BUF_SIZE, RECV_BUF_SIZE},
-            pipeline::{MAX_MESSAGES, Message, Pipeline, PipelineProducer, Sink},
-            tunnel::{DataTunnelParams, TunnelId, decode_header},
-        },
+    use crate::dataplane::{
+        aead::{AeadAlgorithm, KEY_LEN},
+        buffer::{OUTPUT_BUF_SIZE, RECV_BUF_SIZE},
+        pipeline::{MAX_MESSAGES, Message, Pipeline, PipelineProducer, Sink},
+        tunnel::{DataTunnelParams, TunnelId, decode_header},
     };
     use crossbeam_channel::{Receiver, bounded};
     use std::sync::{Arc, Mutex};
@@ -701,11 +707,8 @@ mod tests {
         table.route(ours);
         let captured = CaptureSink::default();
         let back = CaptureSink::default();
-        let (pipeline, producer) = Pipeline::with_side(
-            16,
-            Box::new(captured.clone()),
-            Some(Box::new(back.clone())),
-        );
+        let (pipeline, producer) =
+            Pipeline::with_side(16, Box::new(captured.clone()), Some(Box::new(back.clone())));
         let (control_tx, control_rx) = bounded(16);
         Setup {
             table,
@@ -802,7 +805,11 @@ mod tests {
         let partial = fold(pseudo_header_sum(packet, packet[6], len));
         // and the kernel's result would be a valid checksum
         let mut completed = packet.to_vec();
-        assert!(finish_checksum(&mut completed, IPV6_HEADER_LEN, at - IPV6_HEADER_LEN));
+        assert!(finish_checksum(
+            &mut completed,
+            IPV6_HEADER_LEN,
+            at - IPV6_HEADER_LEN
+        ));
         field == partial && transport_checksum_valid(&completed)
     }
 
@@ -1092,7 +1099,10 @@ mod tests {
         let relay_end = DataTunnel::new(tunnel_params(from_us, to_relay, US, 4, 3));
         // the peer is reached through R
         s.table.with_overlay(&PEER, |t| {
-            t.set_endpoint(crate::dataplane::endpoint::Endpoint::Relay { relay: RELAY, peer: PEER })
+            t.set_endpoint(crate::dataplane::endpoint::Endpoint::Relay {
+                relay: RELAY,
+                peer: PEER,
+            })
         });
         (relay_end, relay_dst)
     }
@@ -1157,7 +1167,10 @@ mod tests {
             assert_eq!(&ptb[8..24], &PEER.octets());
             assert_eq!(&ptb[24..40], &US.octets());
             assert_eq!(ptb[6], 58);
-            assert_eq!(usize::from(u16::from_be_bytes([ptb[4], ptb[5]])), ptb.len() - 40);
+            assert_eq!(
+                usize::from(u16::from_be_bytes([ptb[4], ptb[5]])),
+                ptb.len() - 40
+            );
             assert_eq!(ptb[40], 2);
             assert_eq!(u32::from_be_bytes(ptb[44..48].try_into().unwrap()), 1371);
             assert!(transport_checksum_valid(ptb));

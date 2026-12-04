@@ -10,9 +10,9 @@ use crossbeam_channel::{Receiver, Sender};
 use crate::dataplane::{
     buffer::BufferPool,
     firewall::Conntrack,
-    relay::RelayState,
     pending::PendingTable,
     pipeline::{ControlEvent, MessageMeta, Work},
+    relay::RelayState,
     rx::{RxContext, RxStats, handle_udp_work},
     table::TunnelTable,
     tx::{TxContext, TxStats, handle_tun_work},

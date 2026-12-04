@@ -55,7 +55,9 @@ pub struct Cidr {
 
 impl Cidr {
     pub fn contains(&self, addr: Ipv6Addr) -> bool {
-        let mask = u128::MAX.checked_shl(128 - u32::from(self.prefix)).unwrap_or(0);
+        let mask = u128::MAX
+            .checked_shl(128 - u32::from(self.prefix))
+            .unwrap_or(0);
         u128::from(addr) & mask == u128::from(self.addr) & mask
     }
 }
@@ -187,8 +189,7 @@ impl AllowList {
         let allow = &self.0;
         let matches = |protocol: Protocol, port: Option<u16>| {
             allow.iter().any(|&(p, rule_port)| {
-                (p == Protocol::Any || p == protocol)
-                    && (rule_port.is_none() || rule_port == port)
+                (p == Protocol::Any || p == protocol) && (rule_port.is_none() || rule_port == port)
             })
         };
         match *flow {
@@ -216,8 +217,15 @@ impl AllowList {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flow {
     /// TCP or UDP.
-    Ports { proto: u8, src: u16, dst: u16 },
-    IcmpEcho { request: bool, id: u16 },
+    Ports {
+        proto: u8,
+        src: u16,
+        dst: u16,
+    },
+    IcmpEcho {
+        request: bool,
+        id: u16,
+    },
     /// ICMPv6 error messages (types below 128). `reverse`: the packet it
     /// quotes was sent the other way between the same two addresses (from
     /// this error's destination to its source). The overlay is a single
@@ -231,7 +239,9 @@ pub enum Flow {
     /// Other ICMPv6 informational messages.
     IcmpOther,
     /// Any other protocol.
-    Other { proto: u8 },
+    Other {
+        proto: u8,
+    },
     /// A fragment other than the first.
     Fragment,
 }
@@ -638,7 +648,10 @@ mod tests {
 
     #[test]
     fn parses_protocols() {
-        assert_eq!(Flow::parse(&packet(6, &ports(1000, 22))), Some(tcp(1000, 22)));
+        assert_eq!(
+            Flow::parse(&packet(6, &ports(1000, 22))),
+            Some(tcp(1000, 22))
+        );
         assert_eq!(
             Flow::parse(&packet(17, &ports(53, 4000))),
             Some(Flow::Ports {
@@ -663,7 +676,10 @@ mod tests {
             Flow::parse(&packet(58, &[135, 0, 0, 0])),
             Some(Flow::IcmpOther)
         );
-        assert_eq!(Flow::parse(&packet(59, &[])), Some(Flow::Other { proto: 59 }));
+        assert_eq!(
+            Flow::parse(&packet(59, &[])),
+            Some(Flow::Other { proto: 59 })
+        );
         // truncated
         assert_eq!(Flow::parse(&packet(6, &[0, 1])), None);
         assert_eq!(Flow::parse(&[0x60; 20]), None);
@@ -716,22 +732,22 @@ mod tests {
         Rules {
             outbound: vec![],
             inbound: vec![
-            Rule {
-                protocol: Protocol::Tcp,
-                port: Some(22),
-                peers: Peers::Groups(vec!["admins".into()]),
-            },
-            Rule {
-                protocol: Protocol::Icmp,
-                port: None,
-                peers: Peers::All,
-            },
-            Rule {
-                protocol: Protocol::Udp,
-                port: Some(53),
-                peers: Peers::Cidrs(vec!["fd00::/127".parse().unwrap()]),
-            },
-        ],
+                Rule {
+                    protocol: Protocol::Tcp,
+                    port: Some(22),
+                    peers: Peers::Groups(vec!["admins".into()]),
+                },
+                Rule {
+                    protocol: Protocol::Icmp,
+                    port: None,
+                    peers: Peers::All,
+                },
+                Rule {
+                    protocol: Protocol::Udp,
+                    port: Some(53),
+                    peers: Peers::Cidrs(vec!["fd00::/127".parse().unwrap()]),
+                },
+            ],
             ..Rules::default()
         }
     }
@@ -1008,10 +1024,22 @@ mod tests {
         let tcp_packet = |src: u16, dst: u16| packet(6, &ports(src, dst));
         for (reject, denied) in [(false, Verdict::Drop), (true, Verdict::Reject)] {
             let r = rules(reject);
-            assert_eq!(check_inbound(&tcp_packet(1000, 22), PEER, &r, &ct, 0), Verdict::Allow);
-            assert_eq!(check_inbound(&tcp_packet(1000, 23), PEER, &r, &ct, 0), denied);
-            assert_eq!(check_outbound(&tcp_packet(1000, 443), PEER, &r, &ct, 0), Verdict::Allow);
-            assert_eq!(check_outbound(&tcp_packet(1000, 80), PEER, &r, &ct, 0), denied);
+            assert_eq!(
+                check_inbound(&tcp_packet(1000, 22), PEER, &r, &ct, 0),
+                Verdict::Allow
+            );
+            assert_eq!(
+                check_inbound(&tcp_packet(1000, 23), PEER, &r, &ct, 0),
+                denied
+            );
+            assert_eq!(
+                check_outbound(&tcp_packet(1000, 443), PEER, &r, &ct, 0),
+                Verdict::Allow
+            );
+            assert_eq!(
+                check_outbound(&tcp_packet(1000, 80), PEER, &r, &ct, 0),
+                denied
+            );
         }
         // never answered: errors, later fragments, unparseable packets
         let r = rules(true);

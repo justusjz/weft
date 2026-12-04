@@ -17,8 +17,8 @@ use crate::{
     dataplane::{
         aead::{AeadAlgorithm, TAG_LEN},
         buffer::{BufferPool, OUTPUT_BUF_SIZE, RECV_BUF_SIZE},
-        pending::PendingTable,
         firewall::{Conntrack, Peers, Protocol, Rule},
+        pending::PendingTable,
         rx::VIRTIO_NET_HDR_LEN,
         table::TunnelTable,
         tx::SendGroup,
@@ -336,8 +336,11 @@ impl Sim {
             let current = &node.control.identity;
             Identity {
                 certificate: current.certificate.clone(),
-                key: SigningKey::from_seeds(current.key.public_key().algorithm(), current.key.seeds())
-                    .unwrap(),
+                key: SigningKey::from_seeds(
+                    current.key.public_key().algorithm(),
+                    current.key.seeds(),
+                )
+                .unwrap(),
                 anchors: make_identity(&self.cas, &spec).anchors,
                 suite: spec.suite,
                 accepted_suites: spec.accepted_suites.clone(),
@@ -725,7 +728,8 @@ fn use_up_counters(sim: &Sim, i: usize, j: usize, fraction: f64, mtu: usize) {
         .shared
         .table
         .with_overlay(&sim.nodes[j].overlay, |t| {
-            t.reserve_counters((limit as f64 * fraction) as u64).unwrap();
+            t.reserve_counters((limit as f64 * fraction) as u64)
+                .unwrap();
         })
         .unwrap();
 }
@@ -739,13 +743,21 @@ fn initiator_rekeys_for_the_responders_key_limit() {
     // B (the responder) has used up 80% of its key: A sees that from B's
     // counters, and rekeys although B wouldn't yet
     use_up_counters(&sim, 1, 0, 0.8, MTU);
-    let tunnels = steady_traffic(&mut sim, Duration::from_secs(10), Duration::from_millis(250), true);
+    let tunnels = steady_traffic(
+        &mut sim,
+        Duration::from_secs(10),
+        Duration::from_millis(250),
+        true,
+    );
     assert_eq!(tunnels, 2, "rekeyed once");
     let second = sim.route(0, 1).unwrap();
     assert_ne!(first, second);
     let initiator = |i: usize, j: usize, id: TunnelId| {
         let peer = &sim.nodes[i].control.peers[&sim.nodes[j].overlay];
-        peer.tunnels.iter().find(|t| t.tunnel.id() == id).map(|t| t.initiator)
+        peer.tunnels
+            .iter()
+            .find(|t| t.tunnel.id() == id)
+            .map(|t| t.initiator)
     };
     assert_eq!(initiator(0, 1, second.0), Some(true), "A started it");
 }
@@ -763,12 +775,21 @@ fn responder_rekeys_for_its_own_key_limit() {
     sim.advance(Duration::from_secs(1));
     let first = sim.route(0, 1).unwrap();
     use_up_counters(&sim, 1, 0, 0.9, 9000);
-    let tunnels = steady_traffic(&mut sim, Duration::from_secs(10), Duration::from_millis(250), false);
+    let tunnels = steady_traffic(
+        &mut sim,
+        Duration::from_secs(10),
+        Duration::from_millis(250),
+        false,
+    );
     assert_eq!(tunnels, 2, "rekeyed once");
     let (_, b_side) = sim.route(0, 1).unwrap();
     assert_ne!(first.1, b_side);
     let peer = &sim.nodes[1].control.peers[&sim.nodes[0].overlay];
-    let info = peer.tunnels.iter().find(|t| t.tunnel.id() == b_side).unwrap();
+    let info = peer
+        .tunnels
+        .iter()
+        .find(|t| t.tunnel.id() == b_side)
+        .unwrap();
     assert!(info.initiator, "B started it");
 }
 
@@ -1001,7 +1022,10 @@ fn lighthouse_introduces_peers() {
         .shared
         .table
         .with_overlay(&sim.nodes[2].overlay, |t| t.endpoint());
-    assert_eq!(endpoint.and_then(|e| e.remote()), Some(addr("198.51.100.3:30003")));
+    assert_eq!(
+        endpoint.and_then(|e| e.remote()),
+        Some(addr("198.51.100.3:30003"))
+    );
     assert!(sim.nodes[1].control.lookups.is_empty());
 }
 
@@ -1041,7 +1065,13 @@ fn unknown_peer_is_given_up_right_away() {
     // one round trip to the lighthouse, not the full timeout
     sim.advance(Duration::from_millis(100));
     assert!(sim.nodes[1].control.lookups.is_empty());
-    assert!(sim.nodes[1].shared.pending.take(&"fd00::9".parse().unwrap()).is_empty());
+    assert!(
+        sim.nodes[1]
+            .shared
+            .pending
+            .take(&"fd00::9".parse().unwrap())
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1133,7 +1163,10 @@ fn replies_leave_from_the_address_they_arrived_at() {
         .shared
         .table
         .with_overlay(&sim.nodes[1].overlay, |t| t.endpoint());
-    assert_eq!(endpoint.and_then(|e| e.remote()), Some(addr("10.0.0.22:4242")));
+    assert_eq!(
+        endpoint.and_then(|e| e.remote()),
+        Some(addr("10.0.0.22:4242"))
+    );
 }
 
 // --- firewall ------------------------------------------------------------
@@ -1254,7 +1287,10 @@ fn outbound_rules() {
     assert_eq!(tcp_payloads(&sim, 1), [b"query".to_vec()]);
     assert_eq!(sim.tunnels(0, 2), 1);
     assert!(sim.payloads(2).is_empty());
-    assert_eq!(sim.nodes[0].tx.firewall + sim.nodes[0].control.tx_stats.firewall, 2);
+    assert_eq!(
+        sim.nodes[0].tx.firewall + sim.nodes[0].control.tx_stats.firewall,
+        2
+    );
     // C connects to A's SSH: A's replies go out, but A can't answer on
     // another port
     sim.send_tcp(2, 0, (50000, 22), b"ssh");
@@ -1495,7 +1531,12 @@ fn relayed_tunnel() {
     let mut sim = relay_net(|_, _| {});
     sim.advance(Duration::from_secs(1));
     // B registered with R
-    assert!(sim.nodes[0].control.registrations.contains_key(&sim.nodes[2].overlay));
+    assert!(
+        sim.nodes[0]
+            .control
+            .registrations
+            .contains_key(&sim.nodes[2].overlay)
+    );
     sim.handshake_via(1, 2, 0);
     sim.advance(Duration::from_secs(1));
     assert_eq!(sim.tunnels(1, 2), 1);
@@ -1914,7 +1955,12 @@ fn relay_found_through_the_lighthouse() {
     // R starts at the same time as B, so B may only find it on its second
     // try, 5 s later
     sim.advance(Duration::from_secs(7));
-    assert!(sim.nodes[3].control.registrations.contains_key(&sim.nodes[2].overlay));
+    assert!(
+        sim.nodes[3]
+            .control
+            .registrations
+            .contains_key(&sim.nodes[2].overlay)
+    );
     sim.send(1, 2, b"hello B");
     sim.advance(Duration::from_secs(2));
     assert_eq!(sim.payloads(2), [b"hello B".to_vec()]);

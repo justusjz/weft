@@ -25,12 +25,10 @@ use nix::{
 };
 use tun_rs::{DeviceBuilder, SyncDevice};
 
-use crate::{
-    dataplane::{
-        buffer::BufferPool,
-        pipeline::{
-            MAX_MESSAGES, Message, MessageMeta, Output, Pipeline, PipelineProducer, Sink, Work,
-        },
+use crate::dataplane::{
+    buffer::BufferPool,
+    pipeline::{
+        MAX_MESSAGES, Message, MessageMeta, Output, Pipeline, PipelineProducer, Sink, Work,
     },
 };
 

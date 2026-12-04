@@ -152,9 +152,17 @@ pub fn main() -> io::Result<()> {
             let key_path = with_extension(&out, "key");
             let pub_path = with_extension(&out, "pub");
             files::write_new(&key_path, &files::encode_key(LABEL_PRIVATE_KEY, &key), true)?;
-            files::write_new(&pub_path, &files::encode_public_key(key.public_key()), false)?;
+            files::write_new(
+                &pub_path,
+                &files::encode_public_key(key.public_key()),
+                false,
+            )?;
             println!("wrote {} and {}", key_path.display(), pub_path.display());
-            println!("take {} to the CA; {} stays here", pub_path.display(), key_path.display());
+            println!(
+                "take {} to the CA; {} stays here",
+                pub_path.display(),
+                key_path.display()
+            );
             println!("fingerprint: {}", hex(&key.public_key().fingerprint()));
             Ok(())
         }
@@ -184,7 +192,11 @@ pub fn main() -> io::Result<()> {
             let base = out.unwrap_or_else(|| PathBuf::from(&name));
             let crt_path = with_extension(&base, "crt");
             files::write_new(&crt_path, &files::encode_certificate(&certificate), false)?;
-            println!("wrote {} for key {}", crt_path.display(), hex(&public_key.fingerprint()));
+            println!(
+                "wrote {} for key {}",
+                crt_path.display(),
+                hex(&public_key.fingerprint())
+            );
             Ok(())
         }
         Command::Print { file } => {
@@ -197,7 +209,10 @@ pub fn main() -> io::Result<()> {
                 println!("  groups:     {}", tbs.groups.join(", "));
                 println!("  not before: {}", files::format_time(tbs.not_before));
                 println!("  not after:  {}", files::format_time(tbs.not_after));
-                println!("  algorithm:  {}", algorithm_name(tbs.public_key.algorithm()));
+                println!(
+                    "  algorithm:  {}",
+                    algorithm_name(tbs.public_key.algorithm())
+                );
                 println!("  key:        {}", hex(&tbs.public_key.fingerprint()));
                 println!("  issuer:     {}", hex(cert.issuer()));
                 println!("  id:         {}", hex(cert.id()));
@@ -207,7 +222,10 @@ pub fn main() -> io::Result<()> {
                 if let Some(t) = ca.not_after {
                     println!("  not after:   {}", files::format_time(t));
                 }
-                println!("  algorithm:   {}", algorithm_name(ca.public_key.algorithm()));
+                println!(
+                    "  algorithm:   {}",
+                    algorithm_name(ca.public_key.algorithm())
+                );
                 println!("  fingerprint: {}", hex(&ca.public_key.fingerprint()));
             } else if text.contains(&format!("BEGIN {LABEL_PUBLIC_KEY}-")) {
                 let key = files::decode_public_key(&text)?;

@@ -39,7 +39,10 @@ pub enum Endpoint {
     Udp(UdpEndpoint),
     /// Through the tunnel to `relay`, which forwards to `peer` (both
     /// overlay addresses).
-    Relay { relay: Ipv6Addr, peer: Ipv6Addr },
+    Relay {
+        relay: Ipv6Addr,
+        peer: Ipv6Addr,
+    },
 }
 
 impl Endpoint {

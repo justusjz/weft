@@ -92,7 +92,10 @@ impl RelayState {
                     if self.connection_count.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
                         return false;
                     }
-                    if connections.try_insert((from, to), AtomicU32::new(now)).is_ok() {
+                    if connections
+                        .try_insert((from, to), AtomicU32::new(now))
+                        .is_ok()
+                    {
                         self.connection_count.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -167,11 +170,7 @@ impl Hop<'_> {
 /// Resolve `endpoint` to a hop and call `f` with it. Returns `None` if a
 /// relay is needed but there's no tunnel to it, or the relay is itself only
 /// reachable through a relay (no chains).
-pub fn with_hop<R>(
-    table: &TunnelTable,
-    endpoint: Endpoint,
-    f: impl FnOnce(Hop) -> R,
-) -> Option<R> {
+pub fn with_hop<R>(table: &TunnelTable, endpoint: Endpoint, f: impl FnOnce(Hop) -> R) -> Option<R> {
     match endpoint {
         Endpoint::Udp(dst) => Some(f(Hop::Direct(dst))),
         Endpoint::Relay { relay, peer } => table

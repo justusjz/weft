@@ -16,11 +16,11 @@ use std::net::Ipv6Addr;
 
 use crate::dataplane::{
     endpoint::Endpoint,
-    udp::{ECN_CE, ECN_NOT_ECT},
-    relay::{DELIVER, FORWARD, RELAY_HEADER_LEN, RelayState, push_wrapped},
     firewall::{Conntrack, Verdict, check_inbound},
     icmp::{self, ADMINISTRATIVELY_PROHIBITED, DESTINATION_UNREACHABLE},
+    relay::{DELIVER, FORWARD, RELAY_HEADER_LEN, RelayState, push_wrapped},
     tx::seal_payload,
+    udp::{ECN_CE, ECN_NOT_ECT},
 };
 
 use crossbeam_channel::Sender;
@@ -339,7 +339,12 @@ fn check_ipv6(
 /// Answer a packet the inbound firewall rejected: an ICMPv6 Destination
 /// Unreachable (administratively prohibited) back through its tunnel.
 fn reject(tunnel: &DataTunnel, packet: &[u8], ctx: &mut RxContext) {
-    let answer = icmp::error(packet, DESTINATION_UNREACHABLE, ADMINISTRATIVELY_PROHIBITED, 0);
+    let answer = icmp::error(
+        packet,
+        DESTINATION_UNREACHABLE,
+        ADMINISTRATIVELY_PROHIBITED,
+        0,
+    );
     if ctx.forward.is_none() {
         ctx.forward = Output::new(ctx.output_pool);
     }
@@ -412,22 +417,19 @@ fn relay(
         }
         _ => ctx.stats.relay_dropped += 1,
     }
-
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        dataplane::{
-            aead::{AeadAlgorithm, KEY_LEN, TAG_LEN},
-            buffer::RECV_BUF_SIZE,
-            pipeline::{MAX_MESSAGES, Message, Pipeline, PipelineProducer, Sink},
-            tunnel::{DataTunnelParams, HEADER_LEN, OVERHEAD, TunnelId},
-        },
+    use crate::dataplane::{
+        aead::{AeadAlgorithm, KEY_LEN, TAG_LEN},
+        buffer::RECV_BUF_SIZE,
+        pipeline::{MAX_MESSAGES, Message, Pipeline, PipelineProducer, Sink},
+        tunnel::{DataTunnelParams, HEADER_LEN, OVERHEAD, TunnelId},
     };
-    use arrayvec::ArrayVec;
     use crate::dataplane::{tx::SendGroup, udp::ECN_ECT0};
+    use arrayvec::ArrayVec;
     use crossbeam_channel::{Receiver, bounded};
     use std::sync::{Arc, Mutex};
     use zeroize::Zeroizing;
@@ -872,12 +874,18 @@ mod tests {
         );
         assert_eq!((s.stats.ce_marked, s.stats.ce_dropped), (2, 1));
         // without a mark outside, nothing changes inside
-        let d = [seal(&s, &with_ecn(0, b"plain")), seal(&s, &with_ecn(2, b"ect"))];
+        let d = [
+            seal(&s, &with_ecn(0, b"plain")),
+            seal(&s, &with_ecn(2, b"ect")),
+        ];
         run(&mut s, endpoint(), &d, None);
-        assert_eq!(captured(&s)[2..], [
-            with_vnet_header(&with_ecn(0, b"plain")),
-            with_vnet_header(&with_ecn(2, b"ect")),
-        ]);
+        assert_eq!(
+            captured(&s)[2..],
+            [
+                with_vnet_header(&with_ecn(0, b"plain")),
+                with_vnet_header(&with_ecn(2, b"ect")),
+            ]
+        );
     }
 
     #[test]
@@ -896,7 +904,10 @@ mod tests {
             max_ciphertext_len: 1400,
             rules: crate::dataplane::firewall::PeerRules::allow_all(),
         };
-        params.endpoint = "[2001:db8::3]:4242".parse::<std::net::SocketAddr>().unwrap().into();
+        params.endpoint = "[2001:db8::3]:4242"
+            .parse::<std::net::SocketAddr>()
+            .unwrap()
+            .into();
         let target = Arc::new(DataTunnel::new(params));
         s.table.insert(target.clone());
         s.table.route(target);

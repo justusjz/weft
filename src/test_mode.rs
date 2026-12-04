@@ -13,8 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crossbeam_channel::bounded;
 use aws_lc_rs::hkdf;
+use crossbeam_channel::bounded;
 use signal_hook::{
     consts::{SIGINT, SIGTERM},
     iterator::Signals,

@@ -45,7 +45,8 @@ pub fn error(original: &[u8], kind: u8, code: u8, field: u32) -> Vec<u8> {
     while sum > 0xffff {
         sum = (sum & 0xffff) + (sum >> 16);
     }
-    packet[IPV6_HEADER_LEN + 2..IPV6_HEADER_LEN + 4].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+    packet[IPV6_HEADER_LEN + 2..IPV6_HEADER_LEN + 4]
+        .copy_from_slice(&(!(sum as u16)).to_be_bytes());
     packet
 }
 
@@ -78,7 +79,12 @@ mod tests {
     fn errors_go_back_and_quote_the_original() {
         for len in [48, 333, 1400, 9000] {
             let orig = original(len);
-            let e = error(&orig, DESTINATION_UNREACHABLE, ADMINISTRATIVELY_PROHIBITED, 0);
+            let e = error(
+                &orig,
+                DESTINATION_UNREACHABLE,
+                ADMINISTRATIVELY_PROHIBITED,
+                0,
+            );
             assert!(e.len() <= IPV6_MIN_MTU);
             assert_eq!(&e[8..24], &orig[24..40]);
             assert_eq!(&e[24..40], &orig[8..24]);

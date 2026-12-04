@@ -34,11 +34,11 @@ use crate::{
         firewall::Rules,
         gro::Coalescer,
         pipeline::{ControlEvent, Output, Sink},
+        relay::{FORWARD, push_wrapped},
         rx::{RxContext, RxStats, handle_datagram},
         table::IdAllocator,
         tun::TunSink,
         tunnel::{DataTunnel, DataTunnelParams, OUTER_PACKET_TYPE_PUNCH, TunnelId},
-        relay::{FORWARD, push_wrapped},
         tx::{TxContext, TxStats, process_tun_message, seal_payload},
         udp::UdpSink,
         worker::{Shared, TICK},
@@ -402,7 +402,7 @@ impl Control {
             timers,
             max_ciphertext_len,
         } = settings;
-        
+
         let control = Control {
             identity,
             shared,
@@ -460,7 +460,9 @@ impl Control {
     ) {
         loop {
             self.round(&events, &handshakes);
-            let timeout = self.next_deadline().saturating_duration_since(Instant::now());
+            let timeout = self
+                .next_deadline()
+                .saturating_duration_since(Instant::now());
             crossbeam_channel::select! {
                 recv(events) -> event => match event {
                     Ok(event) => self.handle_event(event, Instant::now()),
@@ -958,7 +960,10 @@ impl Control {
                 p.initiating.retain(|h| h != id);
             }
             let remaining: Vec<Endpoint> = match bad {
-                Some(bad) => candidates.into_iter().filter(|c| !c.same_path(&bad)).collect(),
+                Some(bad) => candidates
+                    .into_iter()
+                    .filter(|c| !c.same_path(&bad))
+                    .collect(),
                 None => Vec::new(),
             };
             if !remaining.is_empty() {
@@ -1024,7 +1029,10 @@ impl Control {
         now: Instant,
     ) {
         let us = self.shared.our_overlay;
-        let relays: Vec<Ipv6Addr> = relays.into_iter().filter(|&r| r != us && r != peer).collect();
+        let relays: Vec<Ipv6Addr> = relays
+            .into_iter()
+            .filter(|&r| r != us && r != peer)
+            .collect();
         let p = self.peers.entry(peer).or_default();
         p.addrs = addrs.clone();
         p.relays = relays.clone();
@@ -1052,7 +1060,11 @@ impl Control {
     /// known addresses), and through the relay too if it's relayed, so that
     /// a relayed tunnel moves to the direct path once that works.
     fn rekey(&mut self, peer: Ipv6Addr, current: Endpoint, now: Instant) {
-        let known = self.peers.get(&peer).map(|p| p.addrs.clone()).unwrap_or_default();
+        let known = self
+            .peers
+            .get(&peer)
+            .map(|p| p.addrs.clone())
+            .unwrap_or_default();
         let mut direct: Vec<Endpoint> = Vec::new();
         if !current.is_relayed() {
             direct.push(current);
@@ -1361,10 +1373,9 @@ impl Control {
         let Some(mut output) = Output::new(self.shared.output_pool) else {
             return false;
         };
-        let sealed = self
-            .shared
-            .table
-            .with_overlay(&peer, |t| seal_payload(&self.shared.table, t, &payload, &mut output, tick));
+        let sealed = self.shared.table.with_overlay(&peer, |t| {
+            seal_payload(&self.shared.table, t, &payload, &mut output, tick)
+        });
         if sealed == Some(true) {
             self.io.send_data(output);
             true
@@ -1457,7 +1468,12 @@ impl Control {
                 add(remote);
             }
         }
-        for &addr in self.records.get(&overlay).into_iter().flat_map(|r| &r.addrs) {
+        for &addr in self
+            .records
+            .get(&overlay)
+            .into_iter()
+            .flat_map(|r| &r.addrs)
+        {
             add(addr);
         }
         for &addr in self.hosts.get(&overlay).into_iter().flatten() {
@@ -1500,7 +1516,11 @@ impl Control {
             return;
         }
         self.lookups.remove(&overlay);
-        if self.peers.get(&overlay).is_some_and(|p| !p.initiating.is_empty()) {
+        if self
+            .peers
+            .get(&overlay)
+            .is_some_and(|p| !p.initiating.is_empty())
+        {
             return;
         }
         if self.shared.table.with_overlay(&overlay, |_| ()).is_some() {
@@ -1528,7 +1548,10 @@ impl Control {
             state.ours.store(self.relay.relays.clone().into());
         }
         let mut paths = Vec::new();
-        let session_paths = self.sessions.values().flat_map(|s| s.endpoints.iter().copied());
+        let session_paths = self
+            .sessions
+            .values()
+            .flat_map(|s| s.endpoints.iter().copied());
         let tunnel_paths = self
             .peers
             .values()
@@ -1618,7 +1641,12 @@ impl Control {
         if self.reports_lighthouses() && now >= self.next_report {
             self.next_report = now + self.timers.report;
             for lighthouse in self.lighthouse.lighthouses.clone() {
-                if self.shared.table.with_overlay(&lighthouse, |_| ()).is_some() {
+                if self
+                    .shared
+                    .table
+                    .with_overlay(&lighthouse, |_| ())
+                    .is_some()
+                {
                     self.report_to(lighthouse, now);
                 } else {
                     // reported once the tunnel is up
@@ -1721,9 +1749,9 @@ impl Control {
 
                 // rekey: the initiator, shortly before the end, if used;
                 // either side when a key limit is close (see needs_rekey)
-                let ending =
-                    now + info.rekey_margin >= info.established + info.lifetime;
-                let used = t.last_rx_data().max(t.last_tx_data()) + ticks(info.rekey_margin) >= tick;
+                let ending = now + info.rekey_margin >= info.established + info.lifetime;
+                let used =
+                    t.last_rx_data().max(t.last_tx_data()) + ticks(info.rekey_margin) >= tick;
                 if !info.rekeyed
                     && !initiating
                     && ((info.initiator && ending && used) || t.needs_rekey(info.initiator))
