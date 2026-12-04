@@ -1,8 +1,10 @@
-# Weft Wire Format
+# Weft Wire Format and Protocol
 
-This document describes how Weft encodes all packets it sends. When alignment and compactness
-matters (i.e., the hot path), packets use binary packing. For everything else, Weft uses CBOR
-to serialize data.
+This document specifies Weft's protocol: how all packets are encoded, and how peers behave, from
+handshakes and tunnels to lighthouses and relays. Where alignment and compactness matter (data
+packets and the handshake transport), packets use binary layouts; everything else is CBOR.
+Recommended values (timers, limits) are those of the implementation. How to configure a node is
+described in [configuration.md](configuration.md).
 
 ## Outer Packet Type
 
@@ -337,7 +339,9 @@ Recommended values are given in parentheses.
 - If a peer sent data through a tunnel but hasn't received anything through it for a while
   (15 seconds), the tunnel is considered dead and removed. Further packets use the next best
   tunnel, or start a new handshake if there is none.
-- A tunnel must not be used after the peer's certificate expired.
+- A tunnel must not be used after the peer's certificate expired, or the CA that issued it, and
+  must be closed as soon as the peer's certificate isn't trusted anymore (e.g. because its CA
+  was removed from the configuration).
 
 The initiator may send data as soon as it sent message 3, so data can reach the responder before
 it processed message 3. Responders should therefore briefly queue data for tunnels they are still
@@ -427,7 +431,8 @@ values are used for internal messages:
 | `3`         | Reserved                                                             |
 
 All other values are invalid, and such packets are dropped. For control messages, the low nibble
-of the first byte must be zero; for relayed datagrams, it is 0 or 1.
+of the first byte must be zero; for relayed datagrams, it is 0 or 1. The current implementation
+only carries IPv6 packets, and drops IPv4 packets.
 
 The receiver must check that the source address of an IP packet is allowed for the tunnel it
 arrived on (currently only the peer's overlay address), and drop it otherwise. Without this
@@ -462,11 +467,11 @@ encoding.
 
 Lighthouses tell nodes where to reach other nodes. Every node keeps a tunnel to each lighthouse
 and sends it a Report as soon as the tunnel is up, then periodically (recommended: every 30 s;
-this also keeps the tunnel in use, so it is rekeyed). The Report lists underlay addresses the
-node can be reached at in addition to the one the lighthouse sees, e.g. port forwardings; it is
-often empty, and the node's relays (see Relays). The lighthouse attributes it to the peer of the tunnel it arrived on, so that nodes
-can only report addresses for themselves, and forgets it after a while without a new one
-(recommended: 90 s).
+this also keeps the tunnel in use, so it is rekeyed). The Report lists the node's relays (see
+Relays), and underlay addresses the node can be reached at in addition to the one the lighthouse
+sees, e.g. port forwardings (often none). The lighthouse attributes the Report to the peer of the
+tunnel it arrived on, so that nodes can only report for themselves, and forgets it after a while
+without a new one (recommended: 90 s).
 
 To reach a peer it has no address for, a node sends a Query to all lighthouses (recommended:
 again every second, for up to 5 s). A lighthouse answers with the endpoint of its tunnel to the

@@ -1,0 +1,159 @@
+# Configuring Weft
+
+A node is configured with a single TOML file, passed with `weft run --config <file>`. This
+document describes every setting. For keys and certificates, see the README; for what happens on
+the wire, see [wire-format.md](wire-format.md).
+
+## Example
+
+```toml
+# The node's identity, from `weft keygen` and `weft sign`
+certificate = "/etc/weft/web1.crt"
+key = "/etc/weft/web1.key"
+# Trusted CAs (several, e.g. while rotating CAs)
+ca = ["/etc/weft/ca.crt"]
+
+listen = "[::]:4242"
+
+# Lighthouses, which tell nodes where to find each other
+lighthouses = ["fd00::1"]
+
+# Peers reachable at fixed addresses, including the lighthouses
+[hosts]
+"fd00::1" = ["203.0.113.10:4242"]
+
+# Accept SSH from admins, and pings from everyone
+[[inbound]]
+proto = "tcp"
+port = 22
+groups = ["admins"]
+
+[[inbound]]
+proto = "icmp"
+```
+
+## Settings
+
+All keys except `listen`, `certificate`, `key` and `ca` are optional. Top-level keys must come
+before the first table (`[hosts]`, `[[inbound]]`, `[[outbound]]`), as usual in TOML.
+
+### Identity and Network
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `listen` | (required) | UDP address and port to listen on, e.g. `"[::]:4242"` (IPv6 and IPv4) |
+| `certificate` | (required) | The node's certificate |
+| `key` | (required) | The node's private key |
+| `ca` | (required) | Trusted CAs, at least one |
+| `prefix` | `64` | Prefix length of the overlay network, for the TUN device's route |
+| `tun_name` | chosen by the kernel | Name of the TUN device |
+| `mtu` | `1420` | MTU of the TUN device. 1420 fills a 1500-byte underlay MTU over IPv6 (40 bytes IPv6, 8 UDP, 32 Weft) |
+| `tunnel_lifetime` | `900` | Seconds a tunnel lives before it's replaced by a new handshake (at least 10) |
+
+The node's overlay address comes from its certificate. Weft's overlay is IPv6 only: IPv4 packets
+aren't carried.
+
+### Finding Peers
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `[hosts]` | none | Fixed underlay addresses of peers, by overlay address: `"fd00::2" = ["198.51.100.7:4242", "[2001:db8::7]:4242"]`. All addresses of a peer are tried at once |
+| `lighthouses` | none | Overlay addresses of the lighthouses. Each needs an entry in `[hosts]` |
+| `am_lighthouse` | `false` | Whether this node is a lighthouse |
+| `advertise` | none | Underlay addresses to report to the lighthouses in addition to the one they see, e.g. a port forwarding. At most 32 |
+
+Peers with an entry in `[hosts]` are contacted there directly. All other peers are looked up at
+the lighthouses, which know every node's address as seen from the outside (behind a NAT: the
+NAT's address), plus advertised addresses. Lighthouses also make nodes behind NATs punch holes
+for each other, so most NATs are no obstacle.
+
+`[hosts]` takes IP addresses only, no host names.
+
+### Relays
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `relays` | none | Overlay addresses of this node's relays. Each needs an entry in `[hosts]`, or lighthouses to find it |
+| `am_relay` | `false` | Whether this node relays for nodes that chose it |
+
+A node that may not be reachable directly, even with hole punching (e.g. a mobile device behind
+a carrier NAT), chooses relays. Other nodes then connect to it directly and through its relays
+at the same time, and use the direct tunnel whenever it works. A relay forwards only to and from
+nodes that chose it, and can't read what it forwards. Servers that are reachable directly don't
+need relays.
+
+Relayed packets are 49 bytes larger. Weft tells the operating system to use a correspondingly
+smaller MTU towards relayed peers (ICMPv6 Packet Too Big), so nothing needs to be configured for
+that.
+
+### Firewall
+
+All rules allow traffic; there are no deny rules.
+
+- Inbound, everything that no `[[inbound]]` rule allows is denied.
+- Outbound, everything is allowed as long as there is no `[[outbound]]` rule. With at least one,
+  everything else is denied.
+- Replies to allowed connections are always allowed, in both directions (connection tracking).
+- ICMPv6 errors (e.g. Packet Too Big) and fragments after the first one always pass.
+
+Each rule has these keys:
+
+| Key | Meaning |
+|-----|---------|
+| `proto` | `"tcp"`, `"udp"`, `"icmp"` or `"any"` |
+| `port` | Destination port (TCP and UDP only): ours for inbound rules, the peer's for outbound rules. Absent: all ports |
+| `groups` | The rule applies to peers with any of these certificate groups |
+| `cidrs` | The rule applies to peers with an overlay address in any of these prefixes, e.g. `["fd00::/120"]` |
+
+A rule has either `groups` or `cidrs`, or neither (then it applies to every peer). To allow both
+some groups and some prefixes, write two rules.
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `inbound_action` | `"drop"` | What happens to inbound packets no rule allows: `"drop"`, or `"reject"` to answer with an ICMPv6 Destination Unreachable (administratively prohibited) |
+| `outbound_action` | `"drop"` | The same for outbound packets |
+
+With `"reject"`, applications fail right away (`connect()` returns "Permission denied") instead
+of running into a timeout. Answers are limited to 100 per second and tunnel.
+
+### Performance
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `threads` | `1` | Worker threads that encrypt and decrypt |
+| `udp_sockets` | `1` | UDP sockets (with `SO_REUSEPORT`), each with its own receiving thread |
+| `tun_queues` | `1` | TUN queues, each with its own reading thread |
+
+Even a single TCP connection is spread across the worker threads; on a current machine, about 4
+threads carry 20 Gbit/s for one connection. More sockets and queues help with many peers and
+connections.
+
+## Reloading
+
+On `SIGHUP`, Weft reads the configuration and its files again. If anything is wrong, it logs the
+error and keeps running with the old configuration. Otherwise:
+
+- New firewall rules apply to existing tunnels right away. Established connections keep working,
+  like with Linux's connection tracking.
+- Every peer's certificate is checked against the (new) CAs; tunnels to peers that aren't trusted
+  anymore are closed immediately.
+- A new certificate or key of this node is used for new handshakes, and all tunnels are rekeyed
+  right away, so that peers see it (e.g. new groups).
+- Changed hosts, lighthouses, relays and advertised addresses take effect for new connections.
+- A changed tunnel lifetime applies to new tunnels.
+
+These need a restart, and keep their old values until then (Weft logs a warning): `listen`,
+`tun_name`, `mtu`, `prefix`, `threads`, `udp_sockets` and `tun_queues`. A new certificate for a
+different overlay address is rejected; changing the address needs a restart, too.
+
+## NATs and Containers
+
+- Behind a NAT that preserves ports (like Linux's), nothing needs to be configured: the
+  lighthouse sees the NAT's address, and hole punching gets peers through.
+- With a port forwarding, set `advertise` to the forwarded address.
+- In a container, prefer the host's network (`--network host`). When publishing a port instead,
+  publish the same port Weft listens on inside the container, e.g. `-p 4242:4242/udp`: the
+  container's outgoing packets keep their source port, and with a different published port, peers
+  would see the node at a different port than the one that is published.
+- Behind NATs that choose a new port for every destination ("symmetric" NATs, common in mobile
+  networks), hole punching can't work; such nodes need relays.

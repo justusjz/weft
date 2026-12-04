@@ -10,12 +10,41 @@ both now (against harvest now, decrypt later) and once they actually exist (to p
 authentication).
 
 > [!CAUTION]
-> Weft is not ready for use yet. There are many sharp edges (like terrible logging),
-> there are still cases where it panics (e.g. on I/O errors), and there has not been
-> any significant security review of Weft. DO NOT USE IT for
-> anything that matters!
+> Weft is not ready for production use yet. There are sharp edges (logging is rudimentary,
+> there are still cases where it panics, e.g. on I/O errors), and there has not been any
+> significant security review of Weft. DO NOT USE IT for anything that matters!
 
-The wire format and protocol are described in [docs/wire-format.md](docs/wire-format.md).
+## Features
+
+- Post-quantum handshake (ML-KEM-768 + X25519, ML-DSA-44 + Ed25519), designed for crypto agility,
+  with a reliable transport for its large messages
+- Fast multithreaded data plane: even a single TCP connection is spread across cores, with
+  GSO/GRO on both sides (about 20 Gbit/s for one connection on a single machine)
+- Lighthouses for finding peers, and hole punching through NATs
+- Relays for nodes behind NATs that hole punching can't get through, with automatic fallback
+  and return to direct connections
+- A stateful firewall (inbound and outbound rules by certificate group or overlay prefix),
+  dropping or rejecting what it doesn't allow
+- ECN without revealing the inner packets' ECN field, and ICMPv6 Packet Too Big for relayed peers
+- Reloading the configuration, firewall rules, certificates and CAs on `SIGHUP`, closing tunnels
+  to peers that aren't trusted anymore
+- A single static binary, also as a Docker image built from scratch
+
+Weft currently runs on Linux, and its overlay network is IPv6 only.
+
+The configuration is described in [docs/configuration.md](docs/configuration.md), the wire format
+and protocol in [docs/wire-format.md](docs/wire-format.md).
+
+## Building
+
+Weft needs a current stable Rust and a C compiler (for aws-lc). For a static binary, build for
+musl (with rustup: `rustup target add x86_64-unknown-linux-musl`):
+
+```
+cargo build --release --target x86_64-unknown-linux-musl
+```
+
+The Docker image (see below) is built from the `Dockerfile` the same way.
 
 ## Setting Up
 
@@ -40,6 +69,9 @@ weft print web1.crt
 weft run --config /etc/weft/config.toml
 ```
 
+The node needs `CAP_NET_ADMIN` (or root) for its TUN device. See
+[docs/configuration.md](docs/configuration.md) for the configuration file.
+
 ## Docker
 
 Each release (a tag `v1.2.3`) publishes an image with just the static binary as
@@ -55,16 +87,33 @@ With the host's network, the node can be reached on its own port. When publishin
 instead, publish the same port Weft listens on (e.g. `-p 4242:4242/udp`): otherwise, outgoing
 packets may leave from a different port than the one peers send to.
 
+## Testing
+
+```
+cargo test --release
+```
+
+The tests include a simulated network of complete nodes (with NATs, loss and relays). The
+scripts in `scripts/e2e/` run real nodes in network namespaces, without root:
+
+```
+cargo build --release
+unshare -Urn scripts/e2e/nodes.sh target/release/weft 4 5   # two nodes, 4 threads, 5 s of TCP
+```
+
+`lighthouse.sh`, `nat.sh` (hole punching through real NATs), `relay.sh` (symmetric NATs) and
+`reload.sh` work the same way; `e2e.sh` benchmarks the data plane alone (build with
+`--features insecure-test-mode`).
+
 ## Roadmap
 
-- [ ] External routes
-- [ ] Explicit Congestion Notification Support
-- [ ] Relays
-- [ ] Hardening and security review
 - [x] Performance optimization and parallelization
-
-## Testing in Docker
-
-```
-sudo docker run -it --rm --volume=/dev/net/tun:/dev/net/tun --cap-add=NET_ADMIN -w /weft -v .:/weft debian bash
-```
+- [x] Explicit Congestion Notification
+- [x] Relays
+- [ ] Logging, metrics and a status command
+- [ ] Certificate blocklist
+- [ ] Host names in `[hosts]`
+- [ ] External routes
+- [ ] IPv4 in the overlay
+- [ ] Other platforms
+- [ ] Hardening, fuzzing and security review
