@@ -137,6 +137,23 @@ implementation, but they must be bound to the initiator's address and the handsh
 expire after a few minutes. A cookie costs one round trip, so responders should only demand them
 under load.
 
+### Relayed Handshakes
+
+Cookies prove nothing for handshakes through a relay (see Relays): the relay's tunnel already
+authenticates where the datagrams come from. Instead, the responder knows the sender: relays only
+deliver for senders they have a tunnel with, i.e. certified nodes, and the responder only accepts
+datagrams from relays it trusts. So it limits incomplete handshakes through relays per sender the
+relay names (recommended: 4; a peer needs one at a time, two when a rekey and a reconnect
+overlap), and per relay (recommended: 64), because a relay can make up senders. Fragments of new
+handshakes beyond that are dropped without an answer; the initiator's retransmissions get in once
+a handshake completes or gives up.
+
+That bounds what a certified node can make a responder do through a relay. Without the limits,
+it could send message 1 with any public certificate (the initiator only signs in message 3), and
+make the responder encapsulate and sign for each one, which is expensive with the conservative
+algorithms. The responder also checks that the certificate's address matches the sender the
+relay names before it verifies the certificate's signature, so mismatches cost almost nothing.
+
 ### Rejections
 
 A responder that won't continue a handshake after message 1 (see Handshake) may reply with a

@@ -158,6 +158,12 @@ struct Record {
 /// At most this many addresses are being punched at once.
 const MAX_PUNCHES: usize = 1024;
 
+/// Incomplete responder sessions for handshakes through a relay: per sender
+/// the relay names, and per relay (see "Relayed Handshakes" in
+/// docs/wire-format.md).
+const MAX_RESPONDERS_PER_RELAYED_SENDER: usize = 4;
+const MAX_RESPONDERS_PER_RELAY: usize = 64;
+
 /// Hole punching packets still to send to an address.
 struct Punch {
     addr: SocketAddr,
@@ -649,13 +655,30 @@ impl Control {
             return false;
         }
         let id = packet.header.handshake_id;
-        let responding = self
-            .sessions
-            .values()
-            .filter(|s| matches!(s.role, Role::Responding { .. }) && s.finished_at.is_none())
-            .count();
+        let (mut responding, mut via_relay, mut from_sender) = (0, 0, 0);
+        for session in self.sessions.values() {
+            if !matches!(session.role, Role::Responding { .. }) || session.finished_at.is_some() {
+                continue;
+            }
+            responding += 1;
+            if let (Endpoint::Relay { relay, .. }, Endpoint::Relay { relay: r, .. }) =
+                (src, session.endpoints[0])
+                && r == relay
+            {
+                via_relay += 1;
+                from_sender += usize::from(session.endpoints[0] == src);
+            }
+        }
         // through a relay, the initiator's address is authenticated by the
-        // relay's tunnel, so cookies prove nothing there
+        // relay's tunnel, so cookies prove nothing there. But we know the
+        // sender (relays only deliver for senders they have tunnels with),
+        // so each one only gets a few handshakes at a time, and each relay
+        // a few more in total (it can make up senders). Others are dropped;
+        // the initiator's retransmissions get in once a slot is free.
+        if via_relay >= MAX_RESPONDERS_PER_RELAY || from_sender >= MAX_RESPONDERS_PER_RELAYED_SENDER
+        {
+            return false;
+        }
         if let Some(remote) = src.remote()
             && responding >= self.timers.max_responders
             && !self.cookies.check(now, remote, &id, &packet.header.cookie)

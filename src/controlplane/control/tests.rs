@@ -1425,6 +1425,65 @@ fn relayed_handshakes_must_come_from_the_named_sender() {
     }
 }
 
+/// Through a relay, cookies prove nothing, so each relayed sender only gets
+/// a few incomplete handshakes at B at a time, and each relay a few more.
+#[test]
+fn relayed_handshakes_are_capped() {
+    let mut sim = Sim::pair();
+    // the first fragment of A's message 1, which opens a responder session
+    // at B without any expensive work
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let capture = captured.clone();
+    sim.drop = Some(Box::new(move |from, wire, _| match (from, wire) {
+        (0, Wire::Handshake(packet)) => {
+            capture.lock().unwrap().push(packet.clone());
+            true
+        }
+        _ => false,
+    }));
+    sim.send(0, 1, b"x");
+    sim.advance(Duration::from_millis(100));
+    let first = captured.lock().unwrap()[0].clone();
+    let relay: Ipv6Addr = "fd00::5".parse().unwrap();
+    let mut n = 0u64;
+    let mut open = |sim: &mut Sim, relay: Ipv6Addr, sender: Ipv6Addr| {
+        n += 1;
+        let mut packet = Packet::parse(&first).unwrap();
+        packet.header.handshake_id = n.to_le_bytes();
+        let src = Endpoint::Relay {
+            relay,
+            peer: sender,
+        };
+        let now = sim.now;
+        sim.nodes[1].control.handle_event(
+            ControlEvent::Handshake {
+                src,
+                packet: packet.to_vec(),
+            },
+            now,
+        );
+    };
+    let responders = |sim: &Sim| sim.nodes[1].control.sessions.len();
+
+    // one sender: only 4 at a time
+    for _ in 0..10 {
+        open(&mut sim, relay, "fd00::1".parse().unwrap());
+    }
+    assert_eq!(responders(&sim), MAX_RESPONDERS_PER_RELAYED_SENDER);
+    // many senders through the same relay: 64 in total
+    for i in 0..100u16 {
+        open(&mut sim, relay, Ipv6Addr::new(0xfd00, 1, 0, 0, 0, 0, 0, i));
+    }
+    assert_eq!(responders(&sim), MAX_RESPONDERS_PER_RELAY);
+    // other relays aren't affected
+    open(&mut sim, "fd00::6".parse().unwrap(), "fd00::1".parse().unwrap());
+    assert_eq!(responders(&sim), MAX_RESPONDERS_PER_RELAY + 1);
+    // once the sessions give up, the sender gets in again
+    sim.advance(Duration::from_secs(31));
+    open(&mut sim, relay, "fd00::1".parse().unwrap());
+    assert_eq!(responders(&sim), 1);
+}
+
 /// The initiator side: A connects to B through R, and only accepts answers
 /// that R delivers under the name B.
 #[test]

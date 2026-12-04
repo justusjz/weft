@@ -311,8 +311,10 @@ pub struct Responder {
 }
 
 /// Process message 1 at time `now` (Unix seconds). `allow` is the local
-/// policy for the verified peer certificate; `allocate` provides our tunnel
-/// ID, and is only called once all checks passed. Returns the state and
+/// policy for the peer's certificate. It runs before the certificate's
+/// signature is checked, so that rejecting is cheap, and may only reject:
+/// the certificate is verified afterwards either way. `allocate` provides
+/// our tunnel ID, and is only called once all checks passed. Returns the state and
 /// message 2, or an error (see `HandshakeError::reject_reason`).
 pub fn respond(
     identity: &Identity,
@@ -341,10 +343,12 @@ pub fn respond(
     if m1.timestamp > now.saturating_add(MAX_CLOCK_AHEAD) {
         return Err(HandshakeError::TimestampInFuture);
     }
-    let peer = verify_certificate(&m1.certificate, identity, now)?;
+    let peer = Certificate::decode(&m1.certificate).map_err(HandshakeError::Certificate)?;
     if !allow(peer.tbs()) {
         return Err(HandshakeError::PeerNotAllowed);
     }
+    peer.verify(&identity.anchors, now)
+        .map_err(HandshakeError::Certificate)?;
     let aead_id = AEAD_PRIORITY
         .into_iter()
         .find(|id| m1.aeads.contains(id) && SUPPORTED_AEADS.contains(id))
