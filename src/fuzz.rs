@@ -47,16 +47,22 @@ pub fn message(data: &[u8]) {
     }
 }
 
-/// The firewall's view of an IPv6 packet.
+/// The firewall's view of an IPv6 packet. The result goes through
+/// `black_box`: the parser is a pure function, and with its result unused,
+/// the compiler removed most of it (the first runs never got past the IPv6
+/// header).
 pub fn flow(data: &[u8]) {
-    let _ = Flow::parse(data);
+    std::hint::black_box(Flow::parse(data));
 }
 
 /// The time handshakes are checked at (certificates are valid around it).
 const NOW: u64 = 1_800_000_000;
 
 /// A CA, and two nodes it certified: the responder the fuzzer talks to, and
-/// an initiator for building valid inputs.
+/// an initiator for building valid inputs. Their keys come from fixed
+/// seeds, so that they're the same in every process: the seeds are written
+/// by a test, and with random keys, even a valid message 1 would fail the
+/// certificate check in the fuzzer (the first runs never reached the KEM).
 struct Identities {
     responder: Identity,
     initiator: Identity,
@@ -65,9 +71,10 @@ struct Identities {
 fn identities() -> &'static Identities {
     static IDENTITIES: OnceLock<Identities> = OnceLock::new();
     IDENTITIES.get_or_init(|| {
-        let ca = SigningKey::generate_for(MLDSA44_ED25519).unwrap();
-        let identity = |address: &str| {
-            let key = SigningKey::generate_for(MLDSA44_ED25519).unwrap();
+        let key = |seed: u8| SigningKey::from_seeds(MLDSA44_ED25519, &[seed; 64]).unwrap();
+        let ca = key(1);
+        let identity = |address: &str, seed: u8| {
+            let key = key(seed);
             let address: Ipv6Addr = address.parse().unwrap();
             let certificate = Certificate::issue(
                 Tbs {
@@ -94,8 +101,8 @@ fn identities() -> &'static Identities {
             }
         };
         Identities {
-            responder: identity("fd00::2"),
-            initiator: identity("fd00::1"),
+            responder: identity("fd00::2", 2),
+            initiator: identity("fd00::1", 3),
         }
     })
 }
@@ -285,6 +292,24 @@ mod tests {
                 _ => panic!("unknown target {target}"),
             }
         }
+        // the seeds pass the checks: message 1 gets an answer
+        let (_, message_1) = Initiator::start(
+            &identities().initiator,
+            Suite::MlKem768X25519,
+            "fd00::2".parse().unwrap(),
+            1,
+            NOW,
+        );
+        assert!(
+            respond_to(
+                &identities().responder,
+                &message_1,
+                NOW,
+                |_| true,
+                || Some(1)
+            )
+            .is_ok()
+        );
         // a complete exchange through the transport target
         let ids = identities();
         let (_, message_1) = Initiator::start(
