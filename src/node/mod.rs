@@ -6,6 +6,7 @@ pub mod config;
 pub mod files;
 pub mod memory;
 pub mod passphrase;
+pub mod sandbox;
 
 use std::{
     io,
@@ -111,6 +112,10 @@ fn protect_memory(lock: bool) -> io::Result<()> {
 pub fn run(config_path: &Path) -> io::Result<()> {
     let config = Config::load(config_path).map_err(invalid)?;
     protect_memory(config.lock_memory)?;
+    let config_dir = sandbox::config_dir(config_path)?;
+    if config.sandbox {
+        sandbox::check_files(&config, &config_dir)?;
+    }
     let identity = load_identity(&config)?;
     let our_overlay = identity.certificate.tbs().address;
     eprintln!(
@@ -168,6 +173,15 @@ pub fn run(config_path: &Path) -> io::Result<()> {
         tun_uso: devices[0].udp_gso(),
         epoch: Instant::now(),
     }));
+
+    // before the sandbox: this needs a socket pair and signal handlers
+    let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
+    // before any thread starts, so that they all inherit it
+    if config.sandbox {
+        sandbox::enter(&config_dir, config.lock_memory)?;
+    } else {
+        eprintln!("warning: no sandbox (sandbox = false): only for debugging");
+    }
 
     // UDP socket i writes received packets to TUN queue i % tun_queues,
     // TUN queue j sends through socket j % udp_sockets
@@ -227,13 +241,12 @@ pub fn run(config_path: &Path) -> io::Result<()> {
         .name("control".into())
         .spawn(move || control.run(control_rx, handshakes_rx, reload_rx))?;
 
-    let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
     for signal in signals.forever() {
         if signal != SIGHUP {
             eprintln!("received signal {signal}, exiting");
             break;
         }
-        match reload(config_path, &config, our_overlay) {
+        match reload(config_path, &config, &config_dir, our_overlay) {
             Ok(reload) => {
                 if reload_tx.send(reload).is_err() {
                     break;
@@ -268,8 +281,16 @@ fn settings(config: &Config) -> Settings {
 /// the configuration the node was started with, with `our_overlay` as its
 /// address: settings that only take effect on a restart are reported, and
 /// keep their old values.
-fn reload(path: &Path, running: &Config, our_overlay: Ipv6Addr) -> io::Result<Reload> {
+fn reload(
+    path: &Path,
+    running: &Config,
+    config_dir: &Path,
+    our_overlay: Ipv6Addr,
+) -> io::Result<Reload> {
     let config = Config::load(path).map_err(invalid)?;
+    if running.sandbox {
+        sandbox::check_files(&config, config_dir)?;
+    }
     let identity = load_identity(&config)?;
     let address = identity.certificate.tbs().address;
     if address != our_overlay {
@@ -286,6 +307,7 @@ fn reload(path: &Path, running: &Config, our_overlay: Ipv6Addr) -> io::Result<Re
         ("udp_sockets", config.udp_sockets != running.udp_sockets),
         ("tun_queues", config.tun_queues != running.tun_queues),
         ("lock_memory", config.lock_memory != running.lock_memory),
+        ("sandbox", config.sandbox != running.sandbox),
     ];
     for (name, changed) in restart {
         if changed {

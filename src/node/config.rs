@@ -63,6 +63,10 @@ pub struct Config {
     /// encrypted swap) may this be turned off.
     #[serde(default = "yes")]
     pub lock_memory: bool,
+    /// Drop capabilities and enter a Landlock and seccomp sandbox after
+    /// startup. Only for debugging may this be turned off.
+    #[serde(default = "yes")]
+    pub sandbox: bool,
     /// How long a tunnel lives before it's replaced, in seconds.
     #[serde(default = "default_tunnel_lifetime")]
     pub tunnel_lifetime: u64,
@@ -525,8 +529,8 @@ ca = ["ca.crt"]
         assert!(c.hosts.is_empty() && c.inbound.is_empty() && !c.am_lighthouse);
         assert_eq!(c.suite, Suite::MlKem768X25519);
         assert_eq!(c.accepted_suites, Suite::ALL);
-        // memory is locked unless explicitly turned off
-        assert!(c.lock_memory);
+        // memory is locked and the sandbox entered unless explicitly turned off
+        assert!(c.lock_memory && c.sandbox);
     }
 
     #[test]

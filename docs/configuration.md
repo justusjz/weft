@@ -54,12 +54,20 @@ TOML.
 | `accepted_suites` | all suites | KEM suites accepted for handshakes other nodes start |
 | `aeads` | `["aes-256-gcm", "chacha20-poly1305"]`, or only ChaCha without AES hardware | Ciphers for data packets, in order of preference (see below) |
 | `lock_memory` | `true` | Lock all memory, so that keys and decrypted packets never end up in swap (see below) |
+| `sandbox` | `true` | Drop capabilities and enter a sandbox after startup (see below); turn off only for debugging |
 
 Weft locks all its memory at startup (about 100 MB, mostly packet buffers), before it reads its
 key, and refuses to start if it can't: that needs `CAP_IPC_LOCK` or root (Docker: `--cap-add
 IPC_LOCK`), or a high enough memlock limit. Only on machines where swapping is acceptable (no
 swap, or encrypted swap) should `lock_memory = false` be set; Weft then warns at startup. Either
 way, Weft's memory is kept out of core dumps.
+
+Once its TUN device and sockets exist, Weft drops all capabilities (except `CAP_IPC_LOCK`, while
+memory is locked) and sandboxes itself: with Landlock (Linux 5.13 or later), it can only read
+files in the configuration file's directory and its subdirectories, and with seccomp, it can only
+make the system calls it needs while running; any other kills it. So the certificate, key and CA
+files must lie in that directory (symlinks are resolved): Weft checks this at startup and on
+reload. Weft refuses to start if it can't enter the sandbox.
 
 A tunnel uses the suite of the node that started its handshake, and both peers send through the
 same tunnel, whichever started it. So a node that only wants to use `efrodo976-p384` (see
@@ -205,7 +213,7 @@ error and keeps running with the old configuration. Otherwise:
 - A changed tunnel lifetime applies to new tunnels.
 
 These need a restart, and keep their old values until then (Weft logs a warning): `listen`,
-`tun_name`, `mtu`, `prefix`, `threads`, `udp_sockets`, `tun_queues` and `lock_memory`. A new certificate for a
+`tun_name`, `mtu`, `prefix`, `threads`, `udp_sockets`, `tun_queues`, `lock_memory` and `sandbox`. A new certificate for a
 different overlay address is rejected; changing the address needs a restart, too.
 
 ## NATs and Containers
