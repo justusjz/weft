@@ -88,9 +88,11 @@ pub struct RxContext<'a> {
     pub table: &'a TunnelTable,
     pub conntrack: &'a Conntrack,
     pub output_pool: &'static BufferPool,
-    /// Never blocks the data plane: if the control thread falls behind,
-    /// its events are dropped (and counted).
+    /// Never block the data plane: if the control thread falls behind, its
+    /// events are dropped (and counted). Control messages go to `control`,
+    /// handshake packets to `handshakes` (see `worker::Shared`).
     pub control: &'a Sender<ControlEvent>,
+    pub handshakes: &'a Sender<ControlEvent>,
     pub relay: &'a RelayState,
     /// Peers may only send to this address: anything else would reach the
     /// host's other addresses, or be forwarded beyond it.
@@ -160,7 +162,7 @@ pub(crate) fn handle_datagram(
                 src,
                 packet: datagram.to_vec(),
             };
-            if ctx.control.try_send(event).is_err() {
+            if ctx.handshakes.try_send(event).is_err() {
                 ctx.stats.control_dropped += 1;
             }
             return;
@@ -462,6 +464,8 @@ mod tests {
         relay: &'static RelayState,
         control_tx: Sender<ControlEvent>,
         control_rx: Receiver<ControlEvent>,
+        handshakes_tx: Sender<ControlEvent>,
+        handshakes_rx: Receiver<ControlEvent>,
         stats: RxStats,
     }
 
@@ -505,6 +509,7 @@ mod tests {
             Some(Box::new(forwarded.clone())),
         );
         let (control_tx, control_rx) = bounded(16);
+        let (handshakes_tx, handshakes_rx) = bounded(16);
         Setup {
             table,
             peer,
@@ -517,6 +522,8 @@ mod tests {
             relay: Box::leak(Box::default()),
             control_tx,
             control_rx,
+            handshakes_tx,
+            handshakes_rx,
             stats: RxStats::default(),
         }
     }
@@ -594,6 +601,7 @@ mod tests {
             conntrack: Box::leak(Box::new(Conntrack::new(1024))),
             output_pool: s.output_pool,
             control: &s.control_tx,
+            handshakes: &s.handshakes_tx,
             tick: 1,
             tun_uso: true,
             stats: &mut s.stats,
@@ -739,8 +747,9 @@ mod tests {
                 message: vec![0xa0]
             }
         );
+        // handshake packets go to their own channel
         assert_eq!(
-            s.control_rx.try_recv().unwrap(),
+            s.handshakes_rx.try_recv().unwrap(),
             ControlEvent::Handshake {
                 src: endpoint(),
                 packet: vec![1, 2, 3]
@@ -748,6 +757,7 @@ mod tests {
         );
         // low nibble of a control message must be zero
         assert!(s.control_rx.try_recv().is_err());
+        assert!(s.handshakes_rx.try_recv().is_err());
         assert_eq!(s.stats.unsupported, 1);
     }
 

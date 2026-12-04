@@ -161,6 +161,11 @@ struct Record {
 /// At most this many addresses are being punched at once.
 const MAX_PUNCHES: usize = 1024;
 
+/// Per round of the control thread's loop: events (the channel's capacity)
+/// and handshake packets (see `Control::run`).
+const EVENTS_PER_ROUND: usize = 1024;
+const HANDSHAKES_PER_ROUND: usize = 64;
+
 /// Incomplete responder sessions for handshakes through a relay: per sender
 /// the relay names, and per relay (see "Relayed Handshakes" in
 /// docs/wire-format.md).
@@ -438,13 +443,27 @@ impl Control {
         ticks(now.saturating_duration_since(self.shared.epoch))
     }
 
-    /// Handle events and timers until the event channel is closed.
-    /// Handle events, reloads and timers until the event channel is closed.
-    pub fn run(mut self, events: Receiver<ControlEvent>, mut reloads: Receiver<Reload>) {
+    /// Handle events, handshake packets, reloads and timers until a channel
+    /// is closed. Events (control messages and tunnel requests) come first:
+    /// a flood of handshake packets, which anyone can send, only delays
+    /// other handshakes. Each round handles at most a channel's worth of
+    /// events and a batch of handshake packets, so neither can starve the
+    /// other.
+    pub fn run(
+        mut self,
+        events: Receiver<ControlEvent>,
+        handshakes: Receiver<ControlEvent>,
+        mut reloads: Receiver<Reload>,
+    ) {
         loop {
+            self.round(&events, &handshakes);
             let timeout = self.next_deadline().saturating_duration_since(Instant::now());
             crossbeam_channel::select! {
                 recv(events) -> event => match event {
+                    Ok(event) => self.handle_event(event, Instant::now()),
+                    Err(_) => return,
+                },
+                recv(handshakes) -> event => match event {
                     Ok(event) => self.handle_event(event, Instant::now()),
                     Err(_) => return,
                 },
@@ -456,6 +475,17 @@ impl Control {
             }
             self.handle_timeouts(Instant::now());
         }
+    }
+
+    /// Handle what's waiting, in priority order (see `run`), then timers.
+    fn round(&mut self, events: &Receiver<ControlEvent>, handshakes: &Receiver<ControlEvent>) {
+        for event in events.try_iter().take(EVENTS_PER_ROUND) {
+            self.handle_event(event, Instant::now());
+        }
+        for event in handshakes.try_iter().take(HANDSHAKES_PER_ROUND) {
+            self.handle_event(event, Instant::now());
+        }
+        self.handle_timeouts(Instant::now());
     }
 
     /// Apply a new configuration. Settings that need a restart (the
@@ -1220,6 +1250,7 @@ impl Control {
             conntrack: &self.shared.conntrack,
             output_pool: self.shared.output_pool,
             control: &self.shared.control,
+            handshakes: &self.shared.handshakes,
             relay: &self.shared.relay,
             our_overlay: self.shared.our_overlay,
             forward: None,

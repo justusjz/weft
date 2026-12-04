@@ -28,7 +28,12 @@ pub struct Shared {
     pub relay: RelayState,
     pub pending: PendingTable,
     pub output_pool: &'static BufferPool,
+    /// Control messages (authenticated) and requests for tunnels: the
+    /// control thread handles these before handshake packets.
     pub control: Sender<ControlEvent>,
+    /// Handshake packets (unauthenticated), in their own channel, so that a
+    /// flood of them can't crowd out the events above.
+    pub handshakes: Sender<ControlEvent>,
     pub our_overlay: Ipv6Addr,
     /// The TUN device's MTU.
     pub mtu: usize,
@@ -60,6 +65,7 @@ pub fn run(id: usize, work: Receiver<Work>, shared: &Shared, report: Option<Dura
                     conntrack: &shared.conntrack,
                     output_pool: shared.output_pool,
                     control: &shared.control,
+                    handshakes: &shared.handshakes,
                     relay: &shared.relay,
                     our_overlay: shared.our_overlay,
                     forward: None,

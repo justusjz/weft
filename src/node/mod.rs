@@ -121,6 +121,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
     );
     let (work_tx, work_rx) = bounded(inputs * RING_CAPACITY);
     let (control_tx, control_rx) = bounded(1024);
+    let (handshakes_tx, handshakes_rx) = bounded(1024);
 
     let shared: &'static Shared = Box::leak(Box::new(Shared {
         table: TunnelTable::new(),
@@ -132,6 +133,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
         ),
         output_pool,
         control: control_tx,
+        handshakes: handshakes_tx,
         our_overlay,
         mtu: usize::from(config.mtu),
         tun_uso: devices[0].udp_gso(),
@@ -194,7 +196,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
     let (reload_tx, reload_rx) = bounded(1);
     thread::Builder::new()
         .name("control".into())
-        .spawn(move || control.run(control_rx, reload_rx))?;
+        .spawn(move || control.run(control_rx, handshakes_rx, reload_rx))?;
 
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
     for signal in signals.forever() {

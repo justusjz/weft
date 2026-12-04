@@ -129,6 +129,7 @@ pub fn run(args: Args) -> io::Result<()> {
     let output_pool = BufferPool::new(inputs * RING_CAPACITY + args.threads, OUTPUT_BUF_SIZE);
     let (work_tx, work_rx) = bounded(inputs * RING_CAPACITY);
     let (control_tx, control_rx) = bounded(1024);
+    let (handshakes_tx, handshakes_rx) = bounded(1024);
 
     // the single static tunnel, with the same fixed ID on both sides
     let id = TunnelId::new(1, 0);
@@ -158,6 +159,7 @@ pub fn run(args: Args) -> io::Result<()> {
         ),
         output_pool,
         control: control_tx,
+        handshakes: handshakes_tx,
         our_overlay: args.overlay,
         mtu: usize::from(args.mtu),
         tun_uso: devices[0].udp_gso(),
@@ -208,8 +210,17 @@ pub fn run(args: Args) -> io::Result<()> {
     thread::Builder::new()
         .name("control".into())
         .spawn(move || {
-            for event in control_rx.iter() {
-                eprintln!("control event (ignored in test mode): {event:?}");
+            loop {
+                crossbeam_channel::select! {
+                    recv(control_rx) -> event => match event {
+                        Ok(event) => eprintln!("control event (ignored in test mode): {event:?}"),
+                        Err(_) => return,
+                    },
+                    recv(handshakes_rx) -> event => match event {
+                        Ok(event) => eprintln!("control event (ignored in test mode): {event:?}"),
+                        Err(_) => return,
+                    },
+                }
             }
         })?;
 

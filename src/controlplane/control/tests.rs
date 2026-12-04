@@ -77,6 +77,7 @@ struct Node {
     control: Control,
     shared: &'static Shared,
     events: crossbeam_channel::Receiver<ControlEvent>,
+    handshakes: crossbeam_channel::Receiver<ControlEvent>,
     io: TestIo,
     /// IP packets delivered to this node's TUN device.
     delivered: Vec<Vec<u8>>,
@@ -225,6 +226,7 @@ fn make_node(cas: &[SigningKey], spec: NodeSpec, start: Instant) -> Node {
     let overlay: Ipv6Addr = spec.overlay.parse().unwrap();
     let identity = make_identity(cas, &spec);
     let (control_tx, control_rx) = bounded(1024);
+    let (handshakes_tx, handshakes_rx) = bounded(1024);
     let shared: &'static Shared = Box::leak(Box::new(Shared {
         table: TunnelTable::new(),
         conntrack: Conntrack::new(1024),
@@ -232,6 +234,7 @@ fn make_node(cas: &[SigningKey], spec: NodeSpec, start: Instant) -> Node {
         pending: PendingTable::new(BufferPool::new(64, RECV_BUF_SIZE), 16),
         output_pool: BufferPool::new(64, OUTPUT_BUF_SIZE),
         control: control_tx,
+        handshakes: handshakes_tx,
         our_overlay: overlay,
         mtu: MTU,
         tun_uso: true,
@@ -255,6 +258,7 @@ fn make_node(cas: &[SigningKey], spec: NodeSpec, start: Instant) -> Node {
         spec,
         shared,
         events: control_rx,
+        handshakes: handshakes_rx,
         io,
         delivered: Vec::new(),
         back: Vec::new(),
@@ -422,7 +426,9 @@ impl Sim {
     fn pump(&mut self, i: usize) {
         let now = self.now;
         let node = &mut self.nodes[i];
-        while let Ok(mut event) = node.events.try_recv() {
+        let events = std::iter::from_fn(|| node.events.try_recv().ok());
+        let handshakes = std::iter::from_fn(|| node.handshakes.try_recv().ok());
+        for mut event in events.chain(handshakes).collect::<Vec<_>>() {
             if let Some(tamper) = &mut self.tamper {
                 tamper(i, &mut event);
             }
@@ -505,6 +511,7 @@ impl Sim {
                     conntrack: &node.shared.conntrack,
                     output_pool: node.shared.output_pool,
                     control: &node.shared.control,
+                    handshakes: &node.shared.handshakes,
                     relay: &node.shared.relay,
                     our_overlay: node.shared.our_overlay,
                     forward: None,
@@ -1593,6 +1600,32 @@ fn handshakes_per_source_are_capped_under_load() {
         sim.nodes[1].control.sessions.len(),
         2 * MAX_RESPONDERS_PER_SOURCE + 2
     );
+}
+
+/// A flood of handshake packets doesn't crowd out control messages and
+/// tunnel requests: they have their own channel, and each round of the
+/// control thread only takes a batch of handshake packets.
+#[test]
+fn events_come_before_handshake_packets() {
+    let mut sim = Sim::pair();
+    let node = &mut sim.nodes[0];
+    let filler = || ControlEvent::Handshake {
+        src: udp("198.51.100.1:4242"),
+        packet: vec![1, 0, 0],
+    };
+    while node.shared.handshakes.try_send(filler()).is_ok() {}
+    let peer = sim.nodes[1].overlay;
+    let node = &mut sim.nodes[0];
+    node.shared
+        .control
+        .try_send(ControlEvent::NeedTunnel { overlay: peer })
+        .unwrap();
+    node.control.round(&node.events, &node.handshakes);
+    // the tunnel request got through, and was handled in the first round
+    let peer = &node.control.peers[&peer];
+    assert!(!peer.initiating.is_empty());
+    // and handshake packets only in a batch
+    assert_eq!(node.handshakes.len(), 1024 - HANDSHAKES_PER_ROUND);
 }
 
 /// The initiator side: A connects to B through R, and only accepts answers
