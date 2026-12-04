@@ -137,6 +137,31 @@ implementation, but they must be bound to the initiator's address and the handsh
 expire after a few minutes. A cookie costs one round trip, so responders should only demand them
 under load.
 
+### Responder Limits
+
+Anyone can send message 1, and each one costs the responder memory for its fragments (up to the
+message size limit), and once complete, an encapsulation and a signature: the certificate in
+message 1 can be any public one, since the initiator only signs in message 3. So a responder
+limits incomplete handshakes (recommended values in parentheses):
+
+- In total (4096), whoever sends. New handshakes beyond that are dropped until others complete
+  or give up.
+- By the memory reserved for messages that are still being received, across all handshakes
+  (64 MiB). A message 1 whose first fragment would exceed that is dropped. Honest messages 1 are
+  a few KB (about 25 KB with the conservative algorithms), so this only bites messages that
+  announce many fragments.
+- Under load, i.e. while it demands cookies (from 1024), per source (16): an IPv4 address, or an
+  IPv6 /64, since that is what a single host typically gets. The cookie proves the address, so
+  this limits real senders. Not without load, since many honest nodes behind one NAT may
+  connect at once.
+
+Dropped fragments get no answer; the initiator's retransmissions get in once there is room. An
+attacker with many addresses can still fill the total limits and delay other handshakes, but
+memory stays bounded. Work is only bounded by the rate at which handshakes give up: with 4096
+handshakes per 30 s, up to about 136 signatures per second. That is cheap with ML-DSA, but with
+SLH-DSA signing keys (several milliseconds per signature), such an attacker can keep a
+responder's handshake processing busy.
+
 ### Relayed Handshakes
 
 Cookies prove nothing for handshakes through a relay (see Relays): the relay's tunnel already

@@ -1425,13 +1425,9 @@ fn relayed_handshakes_must_come_from_the_named_sender() {
     }
 }
 
-/// Through a relay, cookies prove nothing, so each relayed sender only gets
-/// a few incomplete handshakes at B at a time, and each relay a few more.
-#[test]
-fn relayed_handshakes_are_capped() {
-    let mut sim = Sim::pair();
-    // the first fragment of A's message 1, which opens a responder session
-    // at B without any expensive work
+/// The first fragment of A's message 1 to B, which opens a responder session
+/// at B without any expensive work. A's handshake packets don't reach B.
+fn first_fragment(sim: &mut Sim) -> Vec<u8> {
     let captured = Arc::new(Mutex::new(Vec::new()));
     let capture = captured.clone();
     sim.drop = Some(Box::new(move |from, wire, _| match (from, wire) {
@@ -1443,25 +1439,48 @@ fn relayed_handshakes_are_capped() {
     }));
     sim.send(0, 1, b"x");
     sim.advance(Duration::from_millis(100));
-    let first = captured.lock().unwrap()[0].clone();
+    captured.lock().unwrap()[0].clone()
+}
+
+/// Hand B a copy of `fragment` with handshake ID `id` (and fragment count
+/// `count`, if given) from `src`, with a valid cookie.
+fn open_at_b(sim: &mut Sim, fragment: &[u8], id: u64, count: Option<u16>, src: Endpoint) {
+    let mut packet = Packet::parse(fragment).unwrap();
+    packet.header.handshake_id = id.to_le_bytes();
+    if let (Some(new), Body::Fragment { count, .. }) = (count, &mut packet.body) {
+        *count = new;
+    }
+    let now = sim.now;
+    let control = &mut sim.nodes[1].control;
+    if let Some(remote) = src.remote() {
+        packet.header.cookie = control
+            .cookies
+            .make(now, remote, &packet.header.handshake_id);
+    }
+    control.handle_event(
+        ControlEvent::Handshake {
+            src,
+            packet: packet.to_vec(),
+        },
+        now,
+    );
+}
+
+/// Through a relay, cookies prove nothing, so each relayed sender only gets
+/// a few incomplete handshakes at B at a time, and each relay a few more.
+#[test]
+fn relayed_handshakes_are_capped() {
+    let mut sim = Sim::pair();
+    let first = first_fragment(&mut sim);
     let relay: Ipv6Addr = "fd00::5".parse().unwrap();
     let mut n = 0u64;
     let mut open = |sim: &mut Sim, relay: Ipv6Addr, sender: Ipv6Addr| {
         n += 1;
-        let mut packet = Packet::parse(&first).unwrap();
-        packet.header.handshake_id = n.to_le_bytes();
         let src = Endpoint::Relay {
             relay,
             peer: sender,
         };
-        let now = sim.now;
-        sim.nodes[1].control.handle_event(
-            ControlEvent::Handshake {
-                src,
-                packet: packet.to_vec(),
-            },
-            now,
-        );
+        open_at_b(sim, &first, n, None, src);
     };
     let responders = |sim: &Sim| sim.nodes[1].control.sessions.len();
 
@@ -1476,12 +1495,104 @@ fn relayed_handshakes_are_capped() {
     }
     assert_eq!(responders(&sim), MAX_RESPONDERS_PER_RELAY);
     // other relays aren't affected
-    open(&mut sim, "fd00::6".parse().unwrap(), "fd00::1".parse().unwrap());
+    open(
+        &mut sim,
+        "fd00::6".parse().unwrap(),
+        "fd00::1".parse().unwrap(),
+    );
     assert_eq!(responders(&sim), MAX_RESPONDERS_PER_RELAY + 1);
     // once the sessions give up, the sender gets in again
     sim.advance(Duration::from_secs(31));
     open(&mut sim, relay, "fd00::1".parse().unwrap());
     assert_eq!(responders(&sim), 1);
+}
+
+fn udp(addr: &str) -> Endpoint {
+    Endpoint::new(addr.parse().unwrap(), None)
+}
+
+/// However many sources there are, B keeps at most 4096 incomplete
+/// handshakes.
+#[test]
+fn incomplete_handshakes_are_capped() {
+    // never under load, so neither cookies nor per-source limits apply
+    let mut sim = Sim::pair_with(|s| s.timers.max_responders = usize::MAX);
+    let first = first_fragment(&mut sim);
+    for i in 0..MAX_INCOMPLETE_RESPONDERS as u64 + 10 {
+        let ip = Ipv6Addr::from_bits(0x2001_0db8_u128 << 96 | u128::from(i) << 64);
+        let src = Endpoint::new(SocketAddr::new(ip.into(), 4242), None);
+        open_at_b(&mut sim, &first, i, None, src);
+    }
+    assert_eq!(
+        sim.nodes[1].control.sessions.len(),
+        MAX_INCOMPLETE_RESPONDERS
+    );
+}
+
+/// Messages that announce many fragments reserve memory for them, up to
+/// 64 MiB across all handshakes.
+#[test]
+fn reassembly_memory_is_capped() {
+    let mut sim = Sim::pair_with(|s| s.timers.max_responders = usize::MAX);
+    let first = first_fragment(&mut sim);
+    // the largest message the transport accepts (1 MiB)
+    let count = transport::Config::default()
+        .max_message
+        .div_ceil(FRAGMENT_PAYLOAD) as u16;
+    for i in 0..100 {
+        let src = udp(&format!("198.51.100.{i}:4242"));
+        open_at_b(&mut sim, &first, i, Some(count), src);
+    }
+    let per_message = usize::from(count) * FRAGMENT_PAYLOAD;
+    let sessions = &sim.nodes[1].control.sessions;
+    assert_eq!(sessions.len(), REASSEMBLY_BUDGET / per_message);
+    let reserved: usize = sessions
+        .values()
+        .map(|s| s.transport.reassembly_bytes())
+        .sum();
+    assert!(reserved <= REASSEMBLY_BUDGET);
+    // small messages still fit
+    open_at_b(&mut sim, &first, 1000, None, udp("198.51.100.200:4242"));
+    assert_eq!(
+        sim.nodes[1].control.sessions.len(),
+        REASSEMBLY_BUDGET / per_message + 1
+    );
+}
+
+/// Under load, each source (an IPv4 address, or an IPv6 /64) only gets 16
+/// incomplete handshakes, even with valid cookies.
+#[test]
+fn handshakes_per_source_are_capped_under_load() {
+    let mut sim = Sim::pair_with(|s| s.timers.max_responders = 0);
+    let first = first_fragment(&mut sim);
+    let mut id = 0;
+    let mut open = |sim: &mut Sim, addr: String| {
+        id += 1;
+        open_at_b(sim, &first, id, None, udp(&addr));
+    };
+    // one IPv4 address, from several ports
+    for port in 0..20 {
+        open(&mut sim, format!("198.51.100.1:{}", 1000 + port));
+    }
+    assert_eq!(
+        sim.nodes[1].control.sessions.len(),
+        MAX_RESPONDERS_PER_SOURCE
+    );
+    // many addresses in one IPv6 /64 count as one source
+    for i in 0..20 {
+        open(&mut sim, format!("[2001:db8:1:2::{i:x}]:4242"));
+    }
+    assert_eq!(
+        sim.nodes[1].control.sessions.len(),
+        2 * MAX_RESPONDERS_PER_SOURCE
+    );
+    // other sources aren't affected
+    open(&mut sim, "198.51.100.2:4242".into());
+    open(&mut sim, "[2001:db8:1:3::1]:4242".into());
+    assert_eq!(
+        sim.nodes[1].control.sessions.len(),
+        2 * MAX_RESPONDERS_PER_SOURCE + 2
+    );
 }
 
 /// The initiator side: A connects to B through R, and only accepts answers

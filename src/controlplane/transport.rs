@@ -260,6 +260,12 @@ impl HandshakeTransport {
         self.failed
     }
 
+    /// Bytes reserved for messages that are still being received (complete
+    /// messages are handed out, and no longer count).
+    pub fn reassembly_bytes(&self) -> usize {
+        self.incoming.iter().flatten().map(|m| m.data.len()).sum()
+    }
+
     /// Send the next message: message 2 as responder (after message 1 was
     /// received), message 3 as initiator (after message 2 was received).
     pub fn send(&mut self, data: Vec<u8>, now: Instant) {

@@ -7,7 +7,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    net::{Ipv6Addr, SocketAddr, UdpSocket},
+    net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -20,7 +20,10 @@ use crate::{
         cookie::CookieJar,
         handshake::{Established, Identity, Initiator, Responder, reject_reason_text, respond},
         message::{MAX_ADDRS, Message},
-        packet::{Body, HandshakeId, Header, NO_COOKIE, NO_RESPONDER_ID, Packet, ResponderId},
+        packet::{
+            Body, FRAGMENT_PAYLOAD, HandshakeId, Header, NO_COOKIE, NO_RESPONDER_ID, Packet,
+            ResponderId,
+        },
         transport::{self, HandshakeTransport},
     },
     dataplane::{
@@ -163,6 +166,24 @@ const MAX_PUNCHES: usize = 1024;
 /// docs/wire-format.md).
 const MAX_RESPONDERS_PER_RELAYED_SENDER: usize = 4;
 const MAX_RESPONDERS_PER_RELAY: usize = 64;
+
+/// Limits for incomplete responder sessions (see "Responder Limits" in
+/// docs/wire-format.md): in total, and per source while under load.
+const MAX_INCOMPLETE_RESPONDERS: usize = 4096;
+const MAX_RESPONDERS_PER_SOURCE: usize = 16;
+/// Memory reserved for incoming handshake messages that are still being
+/// received, across all sessions.
+const REASSEMBLY_BUDGET: usize = 64 << 20;
+
+/// What counts as one source for the per-source limit: an IPv4 address, or
+/// an IPv6 /64 (what a single host typically gets).
+fn source_of(addr: SocketAddr) -> Ipv6Addr {
+    match addr.ip() {
+        IpAddr::V4(v4) => v4.to_ipv6_mapped(),
+        IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some() => v6,
+        IpAddr::V6(v6) => Ipv6Addr::from_bits(v6.to_bits() & !u128::from(u64::MAX)),
+    }
+}
 
 /// Hole punching packets still to send to an address.
 struct Punch {
@@ -654,9 +675,15 @@ impl Control {
         if !matches!(packet.body, Body::Fragment { .. }) || packet.header.message != 1 {
             return false;
         }
+        let Body::Fragment { count, .. } = packet.body else {
+            return false;
+        };
         let id = packet.header.handshake_id;
-        let (mut responding, mut via_relay, mut from_sender) = (0, 0, 0);
+        let source = src.remote().map(source_of);
+        let (mut responding, mut via_relay, mut from_sender, mut from_source) = (0, 0, 0, 0);
+        let mut reserved = 0;
         for session in self.sessions.values() {
+            reserved += session.transport.reassembly_bytes();
             if !matches!(session.role, Role::Responding { .. }) || session.finished_at.is_some() {
                 continue;
             }
@@ -668,6 +695,16 @@ impl Control {
                 via_relay += 1;
                 from_sender += usize::from(session.endpoints[0] == src);
             }
+            if source.is_some() && session.endpoints[0].remote().map(source_of) == source {
+                from_source += 1;
+            }
+        }
+        // hard limits, whoever sends: beyond these, new handshakes are
+        // dropped until others complete or give up
+        if responding >= MAX_INCOMPLETE_RESPONDERS
+            || reserved + usize::from(count) * FRAGMENT_PAYLOAD > REASSEMBLY_BUDGET
+        {
+            return false;
         }
         // through a relay, the initiator's address is authenticated by the
         // relay's tunnel, so cookies prove nothing there. But we know the
@@ -694,6 +731,15 @@ impl Control {
                 body: Body::Cookie,
             };
             self.send_packet(&reply.to_vec(), src);
+            return false;
+        }
+        // under load, the cookie proved the source address, so each source
+        // only gets a few handshakes at a time (only under load: many
+        // nodes behind one NAT may connect at once)
+        if source.is_some()
+            && responding >= self.timers.max_responders
+            && from_source >= MAX_RESPONDERS_PER_SOURCE
+        {
             return false;
         }
         let responder_id: ResponderId = random_id();
