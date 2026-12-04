@@ -8,6 +8,10 @@ use std::{
     path::Path,
 };
 
+use aws_lc_rs::{
+    aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce, UnboundKey},
+    rand,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
@@ -19,6 +23,7 @@ use crate::controlplane::{
 
 pub const LABEL_PRIVATE_KEY: &str = "WEFT PRIVATE KEY";
 pub const LABEL_CA_PRIVATE_KEY: &str = "WEFT CA PRIVATE KEY";
+pub const LABEL_ENCRYPTED_CA_PRIVATE_KEY: &str = "WEFT ENCRYPTED CA PRIVATE KEY";
 pub const LABEL_CA: &str = "WEFT CA";
 pub const LABEL_CERTIFICATE: &str = "WEFT CERTIFICATE";
 pub const LABEL_PUBLIC_KEY: &str = "WEFT PUBLIC KEY";
@@ -35,6 +40,170 @@ impl Drop for KeyFile {
     fn drop(&mut self) {
         self.seeds.zeroize();
     }
+}
+
+/// An encrypted key file: the encoded `KeyFile`, encrypted with
+/// ChaCha20-Poly1305 under a key derived from a passphrase with Argon2id
+/// (version 1.3). The version fixes these algorithms.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EncryptedKeyFile {
+    version: u64,
+    /// Argon2id parameters: memory in KiB, iterations, lanes.
+    memory_kib: u32,
+    iterations: u32,
+    parallelism: u32,
+    #[serde(with = "serde_bytes")]
+    salt: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    nonce: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    ciphertext: Vec<u8>,
+}
+
+const ENCRYPTED_KEY_VERSION: u64 = 1;
+const TAG_LEN: usize = 16;
+/// Associated data: binds the ciphertext to its purpose.
+const ENCRYPTED_KEY_AAD: &[u8] = b"weft encrypted CA private key v1";
+
+/// Argon2id parameters for encrypting keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KdfParams {
+    pub memory_kib: u32,
+    pub iterations: u32,
+    pub parallelism: u32,
+}
+
+impl KdfParams {
+    /// About a second on current hardware, and 256 MiB of memory: cheap
+    /// for signing a certificate, expensive for guessing passphrases.
+    pub const DEFAULT: KdfParams = KdfParams {
+        memory_kib: 256 * 1024,
+        iterations: 3,
+        parallelism: 1,
+    };
+
+    /// Whether decrypting with these parameters is reasonable, so that a
+    /// broken or malicious file can't make us allocate unbounded memory.
+    fn plausible(&self) -> bool {
+        self.memory_kib <= 4 * 1024 * 1024 && self.iterations <= 64 && self.parallelism <= 16
+    }
+
+    /// Derive the encryption key from a passphrase. Argon2's memory is ours,
+    /// so that it's wiped afterwards: the key can be computed from it.
+    fn derive(&self, passphrase: &[u8], salt: &[u8]) -> io::Result<Zeroizing<[u8; 32]>> {
+        let params =
+            argon2::Params::new(self.memory_kib, self.iterations, self.parallelism, Some(32))
+                .map_err(|e| invalid(format!("invalid Argon2 parameters: {e}")))?;
+        let argon2 =
+            argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+        let mut memory = Zeroizing::new(vec![
+            argon2::Block::default();
+            argon2.params().block_count()
+        ]);
+        let mut key = Zeroizing::new([0u8; 32]);
+        argon2
+            .hash_password_into_with_memory(passphrase, salt, &mut key[..], &mut memory[..])
+            .map_err(|e| invalid(format!("key derivation failed: {e}")))?;
+        Ok(key)
+    }
+}
+
+fn chacha(key: &[u8; 32]) -> LessSafeKey {
+    LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, key).expect("valid key length"))
+}
+
+/// Encrypt a CA key with a passphrase.
+pub fn encrypt_key(key: &SigningKey, passphrase: &[u8], params: KdfParams) -> io::Result<String> {
+    let mut salt = vec![0u8; 16];
+    let mut nonce = [0u8; NONCE_LEN];
+    rand::fill(&mut salt).expect("system randomness unavailable");
+    rand::fill(&mut nonce).expect("system randomness unavailable");
+    let file = KeyFile {
+        algorithm: key.public_key().algorithm(),
+        seeds: key.seeds().to_vec(),
+    };
+    // room for the tag too, so that sealing in place doesn't reallocate
+    let mut data = Zeroizing::new(Vec::with_capacity(KEY_FILE_CAPACITY + TAG_LEN));
+    ciborium::into_writer(&file, &mut *data).expect("CBOR encoding into a Vec can't fail");
+    let encryption_key = params.derive(passphrase, &salt)?;
+    chacha(&encryption_key)
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(ENCRYPTED_KEY_AAD),
+            &mut *data,
+        )
+        .expect("encryption can't fail");
+    assert_eq!(data.capacity(), KEY_FILE_CAPACITY + TAG_LEN, "reallocated");
+    let encrypted = EncryptedKeyFile {
+        version: ENCRYPTED_KEY_VERSION,
+        memory_kib: params.memory_kib,
+        iterations: params.iterations,
+        parallelism: params.parallelism,
+        salt,
+        nonce: nonce.to_vec(),
+        ciphertext: data.to_vec(),
+    };
+    Ok(encode_pem(LABEL_ENCRYPTED_CA_PRIVATE_KEY, &cbor(&encrypted)).to_string())
+}
+
+/// Whether `text` holds an encrypted CA key.
+pub fn is_encrypted_key(text: &str) -> bool {
+    text.contains(&format!("-----BEGIN {LABEL_ENCRYPTED_CA_PRIVATE_KEY}-----"))
+}
+
+/// The KDF parameters of an encrypted CA key, e.g. to show them.
+pub fn encrypted_key_params(text: &str) -> io::Result<KdfParams> {
+    let file = decode_encrypted(text)?;
+    Ok(KdfParams {
+        memory_kib: file.memory_kib,
+        iterations: file.iterations,
+        parallelism: file.parallelism,
+    })
+}
+
+fn decode_encrypted(text: &str) -> io::Result<EncryptedKeyFile> {
+    let file: EncryptedKeyFile = from_cbor(
+        &decode_pem(LABEL_ENCRYPTED_CA_PRIVATE_KEY, text)?,
+        "encrypted key",
+    )?;
+    if file.version != ENCRYPTED_KEY_VERSION {
+        return Err(invalid(format!(
+            "unknown encrypted key version {}",
+            file.version
+        )));
+    }
+    Ok(file)
+}
+
+/// Decrypt a CA key encrypted by `encrypt_key`.
+pub fn decrypt_key(text: &str, passphrase: &[u8]) -> io::Result<SigningKey> {
+    let file = decode_encrypted(text)?;
+    let params = KdfParams {
+        memory_kib: file.memory_kib,
+        iterations: file.iterations,
+        parallelism: file.parallelism,
+    };
+    if !params.plausible() {
+        return Err(invalid(format!("implausible Argon2 parameters {params:?}")));
+    }
+    let nonce: [u8; NONCE_LEN] = file
+        .nonce
+        .as_slice()
+        .try_into()
+        .map_err(|_| invalid("invalid nonce length"))?;
+    let encryption_key = params.derive(passphrase, &file.salt)?;
+    let mut data = Zeroizing::new(file.ciphertext.clone());
+    let plain = chacha(&encryption_key)
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(ENCRYPTED_KEY_AAD),
+            &mut data[..],
+        )
+        .map_err(|_| invalid("wrong passphrase (or the key file was modified)"))?;
+    let key: KeyFile = from_cbor(plain, "private key")?;
+    SigningKey::from_seeds(key.algorithm, &key.seeds)
+        .map_err(|e| invalid(format!("invalid private key: {e:?}")))
 }
 
 /// Room for an encoded `KeyFile` (the longest seeds are 96 bytes), so that
@@ -261,6 +430,63 @@ mod tests {
             assert_eq!(restored.seeds(), key.seeds());
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Cheap parameters, so that tests stay fast.
+    const TEST_KDF: KdfParams = KdfParams {
+        memory_kib: 64,
+        iterations: 1,
+        parallelism: 1,
+    };
+
+    /// Re-encode an encrypted key file after changing it.
+    fn modify(text: &str, f: impl FnOnce(&mut EncryptedKeyFile)) -> String {
+        let mut file = decode_encrypted(text).unwrap();
+        f(&mut file);
+        encode_pem(LABEL_ENCRYPTED_CA_PRIVATE_KEY, &cbor(&file)).to_string()
+    }
+
+    #[test]
+    fn encrypted_keys() {
+        use crate::controlplane::sign::SLHDSA128S_P384;
+        for key in [
+            SigningKey::generate(),
+            SigningKey::generate_for(SLHDSA128S_P384).unwrap(),
+        ] {
+            let text = encrypt_key(&key, b"correct horse", TEST_KDF).unwrap();
+            assert!(is_encrypted_key(&text));
+            assert_eq!(encrypted_key_params(&text).unwrap(), TEST_KDF);
+            let restored = decrypt_key(&text, b"correct horse").unwrap();
+            assert_eq!(restored.seeds(), key.seeds());
+            // the plaintext isn't in the file
+            assert!(decode_key(LABEL_CA_PRIVATE_KEY, &text).is_err());
+            let error = decrypt_key(&text, b"wrong horse").err().unwrap();
+            assert!(error.to_string().contains("wrong passphrase"));
+            // fresh salt and nonce every time
+            assert_ne!(encrypt_key(&key, b"correct horse", TEST_KDF).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn modified_encrypted_keys_are_rejected() {
+        let key = SigningKey::generate();
+        let text = encrypt_key(&key, b"pw", TEST_KDF).unwrap();
+        let rejected = |text: &str| decrypt_key(text, b"pw").is_err();
+        assert!(rejected(&modify(&text, |f| f.ciphertext[0] ^= 1)));
+        assert!(rejected(&modify(&text, |f| f.salt[0] ^= 1)));
+        assert!(rejected(&modify(&text, |f| f.nonce[0] ^= 1)));
+        assert!(rejected(&modify(&text, |f| f.iterations = 2)));
+        assert!(rejected(&modify(&text, |f| f.version = 2)));
+        // parameters that would make us allocate too much aren't tried
+        let huge = modify(&text, |f| f.memory_kib = u32::MAX);
+        assert!(
+            decrypt_key(&huge, b"pw")
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("implausible")
+        );
+        assert!(rejected(&modify(&text, |f| f.parallelism = 1000)));
     }
 
     #[test]

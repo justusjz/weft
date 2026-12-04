@@ -4,6 +4,8 @@
 pub mod cli;
 pub mod config;
 pub mod files;
+pub mod memory;
+pub mod passphrase;
 
 use std::{
     io,
@@ -14,13 +16,6 @@ use std::{
 };
 
 use crossbeam_channel::bounded;
-use nix::{
-    errno::Errno,
-    sys::{
-        mman::{MlockAllFlags, mlockall},
-        prctl,
-    },
-};
 use signal_hook::{
     consts::{SIGHUP, SIGINT, SIGTERM},
     iterator::Signals,
@@ -98,22 +93,12 @@ fn load_identity(config: &Config) -> io::Result<Identity> {
 /// Run a node with the given configuration file, until SIGINT or SIGTERM.
 /// Keep secrets out of swap and core dumps. Runs before any secret is loaded.
 fn protect_memory(lock: bool) -> io::Result<()> {
-    // no core dumps, and no ptrace by other processes of the same user
-    prctl::set_dumpable(false)?;
+    memory::no_dumps()?;
     if !lock {
         eprintln!("warning: memory isn't locked (lock_memory = false): keys may be swapped out");
         return Ok(());
     }
-    // all memory, also future allocations, each page once it's used
-    let flags = MlockAllFlags::MCL_CURRENT
-        | MlockAllFlags::MCL_FUTURE
-        | MlockAllFlags::from_bits_retain(libc::MCL_ONFAULT);
-    mlockall(flags).map_err(|e| {
-        let reason = match e {
-            Errno::ENOMEM => "the memlock limit is too low",
-            Errno::EPERM => "not permitted",
-            _ => e.desc(),
-        };
+    memory::lock_all().map_err(|reason| {
         invalid(format!(
             "can't lock memory ({reason}). Weft locks its memory so that keys can't end up in swap. \
              Run it as root or with CAP_IPC_LOCK (Docker: --cap-add IPC_LOCK), or raise the \

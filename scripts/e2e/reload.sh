@@ -17,7 +17,7 @@ set -e
 BIN=$(realpath "$1")
 WORK=$(mktemp -d)
 cd "$WORK"
-"$BIN" ca --name "e2e CA" >/dev/null
+"$BIN" ca --unencrypted --name "e2e CA" >/dev/null
 "$BIN" keygen --out a >/dev/null
 "$BIN" sign --ca-key ca.key --public-key a.pub --name a --address fd00::1 --groups test >/dev/null
 "$BIN" keygen --out b >/dev/null

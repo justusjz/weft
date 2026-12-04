@@ -18,11 +18,15 @@ use crate::{
         cert::{Certificate, Tbs, TrustAnchor},
         sign::{self, Fingerprint, SigningKey},
     },
-    node::files::{
-        self, LABEL_CA, LABEL_CA_PRIVATE_KEY, LABEL_CERTIFICATE, LABEL_PRIVATE_KEY,
-        LABEL_PUBLIC_KEY,
+    node::{
+        files::{
+            self, KdfParams, LABEL_CA, LABEL_CA_PRIVATE_KEY, LABEL_CERTIFICATE, LABEL_PRIVATE_KEY,
+            LABEL_PUBLIC_KEY,
+        },
+        memory, passphrase,
     },
 };
+use zeroize::Zeroizing;
 
 #[derive(Parser)]
 #[command(name = "weft", about = "A post-quantum overlay network", version)]
@@ -47,6 +51,26 @@ enum Command {
         algorithm: u16,
         #[arg(long, default_value = "ca")]
         out: PathBuf,
+        /// Read the passphrase for the key from this file (first line)
+        /// instead of the terminal
+        #[arg(long, conflicts_with = "unencrypted")]
+        passphrase_file: Option<PathBuf>,
+        /// Don't encrypt the key (not recommended: it's the network's most
+        /// valuable secret)
+        #[arg(long)]
+        unencrypted: bool,
+    },
+    /// Encrypt an existing unencrypted CA key: writes OUT, and leaves the old
+    /// file for you to delete
+    EncryptKey {
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// Read the passphrase from this file (first line) instead of the
+        /// terminal
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
     },
     /// Create a node's key pair, on the node: writes <OUT>.key (secret, stays
     /// here) and <OUT>.pub (to take to the CA)
@@ -62,6 +86,10 @@ enum Command {
     Sign {
         #[arg(long)]
         ca_key: PathBuf,
+        /// Read the CA key's passphrase from this file (first line) instead
+        /// of the terminal
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
         /// The node's public key file, from `keygen`
         #[arg(long)]
         public_key: PathBuf,
@@ -80,7 +108,7 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Show a certificate, CA or public key file
+    /// Show a certificate, CA, public key or encrypted CA key file
     Print { file: PathBuf },
     /// Run a node
     Run {
@@ -117,6 +145,21 @@ fn algorithm_name(algorithm: u16) -> String {
     sign::algorithm_name(algorithm).map_or_else(|| algorithm.to_string(), String::from)
 }
 
+/// Load a CA key: encrypted (asking for the passphrase), or unencrypted
+/// with a warning.
+fn load_ca_key(path: &Path, passphrase_file: Option<&Path>) -> io::Result<SigningKey> {
+    let text = files::read_secret(path)?;
+    if files::is_encrypted_key(&text) {
+        let passphrase = passphrase::existing(passphrase_file)?;
+        return files::decrypt_key(&text, &passphrase);
+    }
+    eprintln!(
+        "warning: {} isn't encrypted; `weft encrypt-key --key {0} --out <new file>` encrypts it",
+        path.display()
+    );
+    files::decode_key(LABEL_CA_PRIVATE_KEY, &text)
+}
+
 fn hex(bytes: &Fingerprint) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -128,7 +171,15 @@ pub fn main() -> io::Result<()> {
             days,
             algorithm,
             out,
+            passphrase_file,
+            unencrypted,
         } => {
+            memory::protect_cli()?;
+            let passphrase = if unencrypted {
+                None
+            } else {
+                Some(passphrase::new(passphrase_file.as_deref())?)
+            };
             let key = SigningKey::generate_for(algorithm).expect("validated algorithm");
             let anchor = TrustAnchor {
                 public_key: key.public_key().clone(),
@@ -137,17 +188,23 @@ pub fn main() -> io::Result<()> {
             };
             let key_path = with_extension(&out, "key");
             let crt_path = with_extension(&out, "crt");
-            files::write_new(
-                &key_path,
-                &files::encode_key(LABEL_CA_PRIVATE_KEY, &key),
-                true,
-            )?;
+            let encoded = match &passphrase {
+                Some(passphrase) => {
+                    Zeroizing::new(files::encrypt_key(&key, passphrase, KdfParams::DEFAULT)?)
+                }
+                None => {
+                    eprintln!("warning: the CA key isn't encrypted");
+                    files::encode_key(LABEL_CA_PRIVATE_KEY, &key)
+                }
+            };
+            files::write_new(&key_path, &encoded, true)?;
             files::write_new(&crt_path, &files::encode_ca(&anchor), false)?;
             println!("wrote {} and {}", key_path.display(), crt_path.display());
             println!("fingerprint: {}", hex(&anchor.public_key.fingerprint()));
             Ok(())
         }
         Command::Keygen { algorithm, out } => {
+            memory::protect_cli()?;
             let key = SigningKey::generate_for(algorithm).expect("validated algorithm");
             let key_path = with_extension(&out, "key");
             let pub_path = with_extension(&out, "pub");
@@ -168,6 +225,7 @@ pub fn main() -> io::Result<()> {
         }
         Command::Sign {
             ca_key,
+            passphrase_file,
             public_key,
             name,
             address,
@@ -175,7 +233,8 @@ pub fn main() -> io::Result<()> {
             days,
             out,
         } => {
-            let ca = files::decode_key(LABEL_CA_PRIVATE_KEY, &files::read_secret(&ca_key)?)?;
+            memory::protect_cli()?;
+            let ca = load_ca_key(&ca_key, passphrase_file.as_deref())?;
             let public_key = files::decode_public_key(&files::read(&public_key)?)?;
             let now = now();
             let certificate = Certificate::issue(
@@ -227,6 +286,15 @@ pub fn main() -> io::Result<()> {
                     algorithm_name(ca.public_key.algorithm())
                 );
                 println!("  fingerprint: {}", hex(&ca.public_key.fingerprint()));
+            } else if files::is_encrypted_key(&text) {
+                let params = files::encrypted_key_params(&text)?;
+                println!("encrypted CA private key");
+                println!(
+                    "  Argon2id: {} MiB, {} iterations, {} lanes",
+                    params.memory_kib / 1024,
+                    params.iterations,
+                    params.parallelism
+                );
             } else if text.contains(&format!("BEGIN {LABEL_PUBLIC_KEY}-")) {
                 let key = files::decode_public_key(&text)?;
                 println!("public key");
@@ -238,6 +306,30 @@ pub fn main() -> io::Result<()> {
                     "not a certificate, CA or public key file",
                 ));
             }
+            Ok(())
+        }
+        Command::EncryptKey {
+            key,
+            out,
+            passphrase_file,
+        } => {
+            memory::protect_cli()?;
+            let text = files::read_secret(&key)?;
+            if files::is_encrypted_key(&text) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} is encrypted already", key.display()),
+                ));
+            }
+            let ca = files::decode_key(LABEL_CA_PRIVATE_KEY, &text)?;
+            let passphrase = passphrase::new(passphrase_file.as_deref())?;
+            let encrypted = files::encrypt_key(&ca, &passphrase, KdfParams::DEFAULT)?;
+            files::write_new(&out, &encrypted, true)?;
+            println!(
+                "wrote {}; delete {} once you've checked the new one with `weft sign`",
+                out.display(),
+                key.display()
+            );
             Ok(())
         }
         Command::Run { config } => crate::node::run(&config),

@@ -54,13 +54,15 @@ Keys are generated where they are used and never leave that machine: the CA's ke
 CA, and each node's key stays on the node. Only public keys and certificates travel.
 
 ```
-# on the CA (once): writes ca.key (secret) and ca.crt (for every node's `ca` setting)
+# on the CA (once): asks for a passphrase, writes ca.key (secret, encrypted with the passphrase)
+# and ca.crt (for every node's `ca` setting)
 weft ca --name "Example CA"
 
 # on the node: writes web1.key (secret, stays here) and web1.pub
 weft keygen --out web1
 
-# on the CA, with web1.pub copied over: writes web1.crt, to copy back to the node
+# on the CA, with web1.pub copied over: asks for the passphrase, writes web1.crt, to copy back
+# to the node
 weft sign --ca-key ca.key --public-key web1.pub --name web1 --address fd00::2 --groups servers
 
 # check files (e.g. that the key fingerprints match on both sides)
@@ -70,6 +72,14 @@ weft print web1.crt
 # on the node
 weft run --config /etc/weft/config.toml
 ```
+
+The CA's key is the network's most valuable secret, so `weft ca` encrypts it with a passphrase
+(Argon2id and ChaCha20-Poly1305), which `weft sign` asks for. For scripts, both take
+`--passphrase-file`. An unencrypted CA key needs `weft ca --unencrypted`; `weft sign` still
+accepts one, with a warning, and `weft encrypt-key --key ca.key --out ca-encrypted.key` encrypts
+it. Node keys aren't encrypted: a node has to start without anyone typing a passphrase. These
+commands keep keys out of core dumps, and lock their memory if they can (as root or with
+`CAP_IPC_LOCK`), warning otherwise: a CA machine should have no swap, or encrypted swap.
 
 `weft ca` and `weft keygen` take `--algorithm` to choose the signature algorithm: the default
 `mldsa44-ed25519`, or the conservative `slhdsa128s-p384` for CAs and `slhdsa128f-p384` for nodes

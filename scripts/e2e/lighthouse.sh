@@ -11,7 +11,7 @@ BIN=$(realpath "$1"); THREADS=${2:-1}; SECS=${3:-3}
 DIR=$(dirname "$(realpath "$0")")
 WORK=$(mktemp -d)
 cd "$WORK"
-"$BIN" ca --name "e2e CA" >/dev/null
+"$BIN" ca --unencrypted --name "e2e CA" >/dev/null
 "$BIN" keygen --out l >/dev/null
 "$BIN" sign --ca-key ca.key --public-key l.pub --name l --address fd00::1 --groups test >/dev/null
 "$BIN" keygen --out a >/dev/null
