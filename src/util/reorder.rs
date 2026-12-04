@@ -23,6 +23,8 @@
 //! `complete` panics on a ticket of another ring. These checks are plain
 //! comparisons, so the ring stays lock-free without extra atomics.
 
+#![allow(unsafe_code)]
+
 use std::{
     cell::UnsafeCell,
     mem::MaybeUninit,

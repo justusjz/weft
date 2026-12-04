@@ -22,10 +22,8 @@
 //! that congestion marks reach the packets inside (see `rx`).
 
 use std::{
-    io,
-    mem::{self, MaybeUninit},
+    io, mem,
     net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket},
-    os::fd::{AsRawFd, RawFd},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     thread,
     time::Duration,
@@ -33,6 +31,7 @@ use std::{
 
 use arrayvec::ArrayVec;
 use crossbeam_channel::Sender;
+use nix::sys::socket::{setsockopt, sockopt};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use crate::dataplane::{
@@ -42,12 +41,14 @@ use crate::dataplane::{
         MAX_MESSAGES, Message, MessageMeta, Output, Pipeline, PipelineProducer, Sink, Work,
     },
     tx::SendGroup,
+    udp_sys::{self, SendMsg},
 };
 
 /// Messages received per `recvmmsg` call.
 const RECV_BATCH: usize = 32;
 /// Groups sent per `sendmmsg` call.
 const SEND_BATCH: usize = 64;
+const _: () = assert!(RECV_BATCH <= udp_sys::MAX_BATCH && SEND_BATCH <= udp_sys::MAX_BATCH);
 /// Payload bytes after which a work item is dispatched.
 const WORK_ITEM_BYTES: usize = 64 * 1024;
 /// How long the I/O thread sleeps while the buffer pool or reorder ring is
@@ -87,52 +88,30 @@ fn socket_ip(ip: IpAddr) -> Ipv6Addr {
     }
 }
 
-fn setsockopt_int(
-    fd: RawFd,
-    level: libc::c_int,
-    name: libc::c_int,
-    value: libc::c_int,
-) -> io::Result<()> {
-    // SAFETY: valid fd and a pointer to a c_int of the given size
-    let r = unsafe {
-        libc::setsockopt(
-            fd,
-            level,
-            name,
-            (&raw const value).cast(),
-            mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    if r == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
 /// Set a socket buffer size, bypassing the `rmem_max`/`wmem_max` limits if
 /// we have `CAP_NET_ADMIN`.
-fn set_buffer_size(fd: RawFd, force: libc::c_int, normal: libc::c_int) -> io::Result<()> {
-    let size = SOCKET_BUFFER_SIZE as libc::c_int;
-    setsockopt_int(fd, libc::SOL_SOCKET, force, size)
-        .or_else(|_| setsockopt_int(fd, libc::SOL_SOCKET, normal, size))
+fn set_buffer_sizes(socket: &Socket) -> io::Result<()> {
+    let size = SOCKET_BUFFER_SIZE;
+    setsockopt(socket, sockopt::RcvBufForce, &size)
+        .or_else(|_| setsockopt(socket, sockopt::RcvBuf, &size))?;
+    setsockopt(socket, sockopt::SndBufForce, &size)
+        .or_else(|_| setsockopt(socket, sockopt::SndBuf, &size))?;
+    Ok(())
 }
 
 fn bind_one(addr: SocketAddrV6) -> io::Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_only_v6(false)?;
     socket.set_reuse_port(true)?;
-    let fd = socket.as_raw_fd();
-    set_buffer_size(fd, libc::SO_RCVBUFFORCE, libc::SO_RCVBUF)?;
-    set_buffer_size(fd, libc::SO_SNDBUFFORCE, libc::SO_SNDBUF)?;
-    setsockopt_int(fd, libc::SOL_UDP, libc::UDP_GRO, 1)?;
-    setsockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO, 1)?;
+    set_buffer_sizes(&socket)?;
+    setsockopt(&socket, sockopt::UdpGroSegment, &true)?;
+    setsockopt(&socket, sockopt::Ipv6RecvPacketInfo, &true)?;
     // send as ECT(0) by default, and receive the ECN field, for IPv6 and
     // for IPv4 (as IPv4-mapped addresses on this socket)
-    setsockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_TCLASS, ECN_ECT0.into())?;
-    setsockopt_int(fd, libc::IPPROTO_IP, libc::IP_TOS, ECN_ECT0.into())?;
-    setsockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS, 1)?;
-    setsockopt_int(fd, libc::IPPROTO_IP, libc::IP_RECVTOS, 1)?;
+    setsockopt(&socket, sockopt::Ipv6TClass, &ECN_ECT0.into())?;
+    setsockopt(&socket, sockopt::Ipv4Tos, &ECN_ECT0.into())?;
+    setsockopt(&socket, sockopt::Ipv6RecvTClass, &true)?;
+    setsockopt(&socket, sockopt::IpRecvTos, &true)?;
     socket.bind(&SockAddr::from(addr))?;
     Ok(socket.into())
 }
@@ -151,16 +130,6 @@ pub fn bind_sockets(addr: SocketAddr, count: usize) -> io::Result<Vec<UdpSocket>
     Ok(sockets)
 }
 
-/// Receive state for one `recvmmsg` call: a buffer, an address and a
-/// control message area per slot.
-struct RecvBatch {
-    bufs: [Option<Buffer>; RECV_BATCH],
-    names: [MaybeUninit<libc::sockaddr_in6>; RECV_BATCH],
-    // u64 for alignment of the cmsghdr; room for UDP_GRO, IPV6_PKTINFO and
-    // the traffic class
-    controls: [[u64; 16]; RECV_BATCH],
-}
-
 /// A received message, before it's grouped into work.
 struct Received {
     buf: Buffer,
@@ -177,7 +146,8 @@ pub struct UdpInput {
     pipeline: &'static Pipeline,
     producer: PipelineProducer,
     work: Sender<Work>,
-    batch: RecvBatch,
+    /// One buffer per message of the next `recvmmsg` call.
+    bufs: [Option<Buffer>; RECV_BATCH],
     /// Messages dropped because they were truncated or malformed.
     pub dropped: u64,
 }
@@ -196,11 +166,7 @@ impl UdpInput {
             pipeline,
             producer,
             work,
-            batch: RecvBatch {
-                bufs: [const { None }; RECV_BATCH],
-                names: [MaybeUninit::uninit(); RECV_BATCH],
-                controls: [[0; 16]; RECV_BATCH],
-            },
+            bufs: [const { None }; RECV_BATCH],
             dropped: 0,
         }
     }
@@ -222,7 +188,7 @@ impl UdpInput {
     }
 
     fn refill(&mut self) {
-        for slot in self.batch.bufs.iter_mut() {
+        for slot in self.bufs.iter_mut() {
             while slot.is_none() {
                 *slot = self.pool.get();
                 if slot.is_none() {
@@ -234,74 +200,32 @@ impl UdpInput {
 
     fn receive(&mut self) -> io::Result<ArrayVec<Received, RECV_BATCH>> {
         self.refill();
-        // SAFETY: all-zero is a valid value for these C structs
-        let mut iovs: [libc::iovec; RECV_BATCH] = unsafe { mem::zeroed() };
-        let mut msgs: [libc::mmsghdr; RECV_BATCH] = unsafe { mem::zeroed() };
-        for i in 0..RECV_BATCH {
-            let buf = self.batch.bufs[i].as_mut().unwrap().spare_mut();
-            iovs[i] = libc::iovec {
-                iov_base: buf.as_mut_ptr().cast(),
-                iov_len: buf.len(),
-            };
-            let hdr = &mut msgs[i].msg_hdr;
-            hdr.msg_name = self.batch.names[i].as_mut_ptr().cast();
-            hdr.msg_namelen = mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
-            hdr.msg_iov = &raw mut iovs[i];
-            hdr.msg_iovlen = 1;
-            hdr.msg_control = self.batch.controls[i].as_mut_ptr().cast();
-            hdr.msg_controllen = mem::size_of_val(&self.batch.controls[i]) as _;
-        }
-        let n = loop {
-            // SAFETY: every msghdr points to live buffers of the given sizes
-            let n = unsafe {
-                libc::recvmmsg(
-                    self.socket.as_raw_fd(),
-                    msgs.as_mut_ptr(),
-                    RECV_BATCH as libc::c_uint,
-                    libc::MSG_WAITFORONE as _,
-                    std::ptr::null_mut(),
-                )
-            };
-            if n >= 0 {
-                break n as usize;
-            }
-            let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::Interrupted {
-                return Err(err);
-            }
+        let metas = {
+            let mut slices: ArrayVec<&mut [u8], RECV_BATCH> = self
+                .bufs
+                .iter_mut()
+                .map(|b| b.as_mut().unwrap().spare_mut())
+                .collect();
+            udp_sys::recvmmsg(&self.socket, &mut slices)?
         };
         let mut received = ArrayVec::new();
-        for (i, msg) in msgs.iter().enumerate().take(n) {
-            let mut buf = self.batch.bufs[i].take().unwrap();
-            let hdr = &msg.msg_hdr;
-            let len = msg.msg_len as usize;
-            if hdr.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0
-                || hdr.msg_namelen as usize != mem::size_of::<libc::sockaddr_in6>()
-            {
+        for (i, meta) in metas.into_iter().enumerate() {
+            let mut buf = self.bufs[i].take().unwrap();
+            let Some(meta) = meta else {
                 self.dropped += 1;
                 continue;
-            }
-            // SAFETY: the kernel filled in a sockaddr_in6 of the right length
-            let name = unsafe { self.batch.names[i].assume_init_ref() };
-            let src = SocketAddrV6::new(
-                Ipv6Addr::from_octets(name.sin6_addr.s6_addr),
-                u16::from_be(name.sin6_port),
-                0,
-                name.sin6_scope_id,
-            );
-            buf.set_len(len);
-            // SAFETY: the control buffer was filled by the kernel
-            let (segment_size, local, ecn) = unsafe { parse_control(hdr) };
-            let segment_size = segment_size.unwrap_or(len);
+            };
+            buf.set_len(meta.len);
+            let segment_size = meta.segment_size.unwrap_or(meta.len);
             if segment_size == 0 || segment_size > u16::MAX as usize {
                 self.dropped += 1;
                 continue;
             }
             received.push(Received {
                 buf,
-                src: UdpEndpoint::new(from_socket(src), local),
+                src: UdpEndpoint::new(from_socket(meta.src), meta.local.map(canonical_ip)),
                 segment_size: segment_size as u16,
-                ecn,
+                ecn: meta.ecn,
             });
         }
         Ok(received)
@@ -356,46 +280,6 @@ impl UdpInput {
             }
         }
     }
-}
-
-/// Read the `UDP_GRO` segment size, the `IPV6_PKTINFO` local address and
-/// the ECN field from the control messages. The kernel only coalesces
-/// datagrams with the same ECN field, so one per message is enough.
-///
-/// # Safety
-/// `hdr` must be a msghdr filled in by `recvmsg`/`recvmmsg`.
-unsafe fn parse_control(hdr: &libc::msghdr) -> (Option<usize>, Option<IpAddr>, u8) {
-    let mut segment_size = None;
-    let mut local = None;
-    let mut ecn = ECN_NOT_ECT;
-    unsafe {
-        let mut cmsg = libc::CMSG_FIRSTHDR(hdr);
-        while !cmsg.is_null() {
-            match ((*cmsg).cmsg_level, (*cmsg).cmsg_type) {
-                (libc::SOL_UDP, libc::UDP_GRO) => {
-                    let value = libc::CMSG_DATA(cmsg).cast::<libc::c_int>().read_unaligned();
-                    segment_size = usize::try_from(value).ok();
-                }
-                (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) => {
-                    let info = libc::CMSG_DATA(cmsg)
-                        .cast::<libc::in6_pktinfo>()
-                        .read_unaligned();
-                    local = Some(canonical_ip(Ipv6Addr::from_octets(info.ipi6_addr.s6_addr)));
-                }
-                (libc::IPPROTO_IPV6, libc::IPV6_TCLASS) => {
-                    let tclass = libc::CMSG_DATA(cmsg).cast::<libc::c_int>().read_unaligned();
-                    ecn = (tclass & 3) as u8;
-                }
-                // IPv4: a single byte
-                (libc::IPPROTO_IP, libc::IP_TOS) => {
-                    ecn = libc::CMSG_DATA(cmsg).read() & 3;
-                }
-                _ => {}
-            }
-            cmsg = libc::CMSG_NXTHDR(hdr, cmsg);
-        }
-    }
-    (segment_size, local, ecn)
 }
 
 /// Counters of the UDP sink, shared by all threads that drain into it.
@@ -486,108 +370,30 @@ impl UdpSink {
     }
 
     fn send_batch(&self, batch: &mut ArrayVec<Outgoing, SEND_BATCH>) {
-        // SAFETY: all-zero is a valid value for these C structs
-        let mut names: [libc::sockaddr_in6; SEND_BATCH] = unsafe { mem::zeroed() };
-        let mut iovs: [libc::iovec; SEND_BATCH] = unsafe { mem::zeroed() };
-        // room for UDP_SEGMENT, IPV6_PKTINFO and the traffic class
-        let mut controls = [[0u64; 12]; SEND_BATCH];
-        let mut msgs: [libc::mmsghdr; SEND_BATCH] = unsafe { mem::zeroed() };
-        for (i, out) in batch.iter().enumerate() {
-            let dst = to_socket(out.dst.remote);
-            names[i].sin6_family = libc::AF_INET6 as libc::sa_family_t;
-            names[i].sin6_port = dst.port().to_be();
-            names[i].sin6_addr.s6_addr = dst.ip().octets();
-            names[i].sin6_scope_id = dst.scope_id();
-            iovs[i] = libc::iovec {
-                iov_base: out.data.as_ptr().cast_mut().cast(),
-                iov_len: out.data.len(),
-            };
-            let hdr = &mut msgs[i].msg_hdr;
-            hdr.msg_name = (&raw mut names[i]).cast();
-            hdr.msg_namelen = mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
-            hdr.msg_iov = &raw mut iovs[i];
-            hdr.msg_iovlen = 1;
-            // SAFETY: CMSG_SPACE is a pure size computation
-            let (segment_space, pktinfo_space, ecn_space) = unsafe {
-                (
-                    libc::CMSG_SPACE(mem::size_of::<u16>() as u32) as usize,
-                    libc::CMSG_SPACE(mem::size_of::<libc::in6_pktinfo>() as u32) as usize,
-                    libc::CMSG_SPACE(mem::size_of::<libc::c_int>() as u32) as usize,
-                )
-            };
-            let len = out.segment_size.map_or(0, |_| segment_space)
-                + out.dst.local.map_or(0, |_| pktinfo_space)
-                + out.ecn.map_or(0, |_| ecn_space);
-            if len > 0 {
-                debug_assert!(len <= mem::size_of_val(&controls[i]));
-                hdr.msg_control = controls[i].as_mut_ptr().cast();
-                hdr.msg_controllen = len as _;
-                // SAFETY: the control buffer is large enough for both
-                // cmsgs, zeroed, and suitably aligned; msg_controllen covers
-                // exactly the cmsgs written
-                unsafe {
-                    let mut cmsg = libc::CMSG_FIRSTHDR(hdr);
-                    if let Some(segment_size) = out.segment_size {
-                        (*cmsg).cmsg_level = libc::SOL_UDP;
-                        (*cmsg).cmsg_type = libc::UDP_SEGMENT;
-                        (*cmsg).cmsg_len = libc::CMSG_LEN(mem::size_of::<u16>() as u32) as _;
-                        libc::CMSG_DATA(cmsg)
-                            .cast::<u16>()
-                            .write_unaligned(segment_size);
-                        cmsg = libc::CMSG_NXTHDR(hdr, cmsg);
-                    }
-                    if let Some(local) = out.dst.local {
-                        (*cmsg).cmsg_level = libc::IPPROTO_IPV6;
-                        (*cmsg).cmsg_type = libc::IPV6_PKTINFO;
-                        (*cmsg).cmsg_len =
-                            libc::CMSG_LEN(mem::size_of::<libc::in6_pktinfo>() as u32) as _;
-                        let mut info: libc::in6_pktinfo = mem::zeroed();
-                        info.ipi6_addr.s6_addr = socket_ip(local).octets();
-                        libc::CMSG_DATA(cmsg)
-                            .cast::<libc::in6_pktinfo>()
-                            .write_unaligned(info);
-                        cmsg = libc::CMSG_NXTHDR(hdr, cmsg);
-                    }
-                    if let Some(ecn) = out.ecn {
-                        // IPv4 destinations go through the IPv4 stack
-                        let (level, kind) = if out.dst.remote.is_ipv4() {
-                            (libc::IPPROTO_IP, libc::IP_TOS)
-                        } else {
-                            (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
-                        };
-                        (*cmsg).cmsg_level = level;
-                        (*cmsg).cmsg_type = kind;
-                        (*cmsg).cmsg_len =
-                            libc::CMSG_LEN(mem::size_of::<libc::c_int>() as u32) as _;
-                        libc::CMSG_DATA(cmsg)
-                            .cast::<libc::c_int>()
-                            .write_unaligned(ecn.into());
-                    }
-                }
-            }
-        }
+        let msgs: ArrayVec<SendMsg, SEND_BATCH> = batch
+            .iter()
+            .map(|out| SendMsg {
+                dst: to_socket(out.dst.remote),
+                data: out.data,
+                segment_size: out.segment_size,
+                local: out.dst.local.map(socket_ip),
+                ecn: out.ecn,
+            })
+            .collect();
         let count = batch.len();
         let mut i = 0;
         while i < count {
-            // SAFETY: the messages point to live buffers until this returns
-            let n = unsafe {
-                libc::sendmmsg(
-                    self.socket.as_raw_fd(),
-                    msgs[i..].as_mut_ptr(),
-                    (count - i) as libc::c_uint,
-                    0,
-                )
+            let err = match udp_sys::sendmmsg(&self.socket, &msgs[i..]) {
+                Ok(n) => {
+                    self.stats
+                        .sent_groups
+                        .fetch_add(n as u64, Ordering::Relaxed);
+                    i += n;
+                    continue;
+                }
+                Err(err) => err,
             };
-            if n > 0 {
-                self.stats
-                    .sent_groups
-                    .fetch_add(n as u64, Ordering::Relaxed);
-                i += n as usize;
-                continue;
-            }
-            let err = io::Error::last_os_error();
             match err.raw_os_error() {
-                Some(libc::EINTR) => continue,
                 // our address went away or can't be used for this peer
                 // (the error depends on the route: EINVAL, EADDRNOTAVAIL,
                 // ENETUNREACH, ...): let the kernel choose instead
