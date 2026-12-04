@@ -8,7 +8,7 @@
 use std::{
     io,
     net::Ipv6Addr,
-    os::fd::AsRawFd,
+    os::fd::AsFd,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -18,6 +18,10 @@ use std::{
 };
 
 use arrayvec::ArrayVec;
+use nix::{
+    errno::Errno,
+    poll::{PollFd, PollFlags, PollTimeout, poll},
+};
 use crossbeam_channel::Sender;
 use tun_rs::{DeviceBuilder, SyncDevice};
 
@@ -168,46 +172,28 @@ impl TunInput {
             }
         };
         loop {
-            let spare = buf.spare_mut();
-            // SAFETY: reading into a buffer of the given length
-            let n = unsafe {
-                libc::read(
-                    self.device.as_raw_fd(),
-                    spare.as_mut_ptr().cast(),
-                    spare.len(),
-                )
-            };
-            if n >= 0 {
-                buf.set_len(n as usize);
-                return Ok(Some(Message {
-                    buf,
-                    meta: MessageMeta::Tun,
-                }));
-            }
-            let err = io::Error::last_os_error();
-            match err.kind() {
-                io::ErrorKind::WouldBlock => return Ok(None),
-                io::ErrorKind::Interrupted => continue,
-                _ => return Err(err),
+            match nix::unistd::read(&*self.device, buf.spare_mut()) {
+                Ok(n) => {
+                    buf.set_len(n);
+                    return Ok(Some(Message {
+                        buf,
+                        meta: MessageMeta::Tun,
+                    }));
+                }
+                Err(Errno::EAGAIN) => return Ok(None),
+                Err(Errno::EINTR) => continue,
+                Err(err) => return Err(err.into()),
             }
         }
     }
 
     fn wait_readable(&self) -> io::Result<()> {
-        let mut pfd = libc::pollfd {
-            fd: self.device.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
+        let mut fds = [PollFd::new(self.device.as_fd(), PollFlags::POLLIN)];
         loop {
-            // SAFETY: one valid pollfd
-            let r = unsafe { libc::poll(&raw mut pfd, 1, -1) };
-            if r >= 0 {
-                return Ok(());
-            }
-            let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::Interrupted {
-                return Err(err);
+            match poll(&mut fds, PollTimeout::NONE) {
+                Ok(_) => return Ok(()),
+                Err(Errno::EINTR) => continue,
+                Err(err) => return Err(err.into()),
             }
         }
     }
@@ -236,24 +222,14 @@ impl Sink for TunSink {
         for output in outputs {
             for record in output.records() {
                 loop {
-                    // SAFETY: writing from a valid slice
-                    let n = unsafe {
-                        libc::write(
-                            self.device.as_raw_fd(),
-                            record.as_ptr().cast(),
-                            record.len(),
-                        )
+                    match nix::unistd::write(&*self.device, record) {
+                        Ok(_) => self.written.fetch_add(1, Ordering::Relaxed),
+                        Err(Errno::EINTR) => continue,
+                        // e.g. the kernel rejected the packet, or the queue
+                        // is full (EAGAIN on the non-blocking descriptor):
+                        // drop it
+                        Err(_) => self.errors.fetch_add(1, Ordering::Relaxed),
                     };
-                    if n >= 0 {
-                        self.written.fetch_add(1, Ordering::Relaxed);
-                        break;
-                    }
-                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    // e.g. the kernel rejected the packet, or the queue is
-                    // full (EAGAIN on the non-blocking descriptor): drop it
-                    self.errors.fetch_add(1, Ordering::Relaxed);
                     break;
                 }
             }

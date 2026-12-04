@@ -15,6 +15,7 @@ crossbeam-queue = "0.3.14"
 crossbeam-utils = "0.8.23"
 frodo-kem = { version = "0.1.0", default-features = false, features = ["efrodo976shake"] }
 libc = "0.2.191"
+nix = { version = "0.31", default-features = false, features = ["fs", "net", "poll", "socket", "uio"] }
 papaya = "0.2.5"
 portable-atomic = "1.15.0"
 rand_core = { version = "0.10", default-features = false }

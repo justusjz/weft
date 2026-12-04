@@ -1275,6 +1275,7 @@ dependencies = [
  "crossbeam-utils",
  "frodo-kem",
  "libc",
+ "nix 0.31.3",
  "papaya",
  "portable-atomic",
  "rand_core",
