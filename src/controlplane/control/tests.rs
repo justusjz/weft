@@ -10,6 +10,7 @@ use super::*;
 use crate::{
     controlplane::{
         cert::{Certificate, Tbs, TrustAnchor, TrustAnchors},
+        kem::Suite,
         packet::Packet,
         sign::SigningKey,
     },
@@ -125,6 +126,7 @@ struct NodeSpec {
     trusted: Vec<(usize, Option<u64>)>,
     rules: Rules,
     timers: Timers,
+    suite: Suite,
     accepted_suites: Vec<Suite>,
 }
 
@@ -160,6 +162,7 @@ fn spec(
         trusted: vec![(0, None), (1, None)],
         rules: allow_all(),
         timers: Timers::default(),
+        suite: Suite::MlKem768X25519,
         accepted_suites: vec![Suite::MlKem768X25519],
     }
 }
@@ -188,6 +191,7 @@ fn make_identity(cas: &[SigningKey], spec: &NodeSpec) -> Identity {
             name: None,
             not_after,
         })),
+        suite: spec.suite,
         accepted_suites: spec.accepted_suites.clone(),
     }
 }
@@ -318,6 +322,7 @@ impl Sim {
                 key: SigningKey::from_seeds(current.key.public_key().algorithm(), current.key.seeds())
                     .unwrap(),
                 anchors: make_identity(&self.cas, &spec).anchors,
+                suite: spec.suite,
                 accepted_suites: spec.accepted_suites.clone(),
             }
         };
@@ -750,6 +755,28 @@ fn rejected_handshake_is_abandoned() {
     assert_eq!(sim.tunnels(0, 1), 0);
     assert!(sim.nodes[0].control.sessions.is_empty());
     assert!(sim.payloads(1).is_empty());
+}
+
+#[test]
+fn handshake_with_the_conservative_suite() {
+    // B only accepts suite 2, so a tunnel proves that A initiated with it
+    let mut sim = Sim::new(vec![
+        NodeSpec {
+            suite: Suite::EFrodo976P384,
+            ..spec("fd00::1", "10.0.0.1:4242", "fd00::2", "10.0.0.2:4242")
+        },
+        NodeSpec {
+            suite: Suite::EFrodo976P384,
+            accepted_suites: vec![Suite::EFrodo976P384],
+            ..spec("fd00::2", "10.0.0.2:4242", "fd00::1", "10.0.0.1:4242")
+        },
+    ]);
+    sim.send(0, 1, b"ping");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(1), [b"ping".to_vec()]);
+    sim.send(1, 0, b"pong");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(0), [b"pong".to_vec()]);
 }
 
 #[test]

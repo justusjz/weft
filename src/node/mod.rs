@@ -24,7 +24,6 @@ use crate::{
         cert::TrustAnchors,
         control::{Control, Lighthouses, NetIo, Relays, Reload, Settings, Timers},
         handshake::Identity,
-        kem::Suite,
     },
     dataplane::{
         aead::TAG_LEN,
@@ -75,7 +74,8 @@ fn load_identity(config: &Config) -> io::Result<Identity> {
         certificate,
         key,
         anchors,
-        accepted_suites: vec![Suite::MlKem768X25519],
+        suite: config.suite,
+        accepted_suites: config.accepted_suites.clone(),
     })
 }
 

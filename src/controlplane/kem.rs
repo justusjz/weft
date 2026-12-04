@@ -45,6 +45,21 @@ pub enum KemError {
 }
 
 impl Suite {
+    /// All known suites.
+    pub const ALL: [Suite; 2] = [Suite::MlKem768X25519, Suite::EFrodo976P384];
+
+    /// The suite's name in the configuration and in logs.
+    pub fn name(self) -> &'static str {
+        match self {
+            Suite::MlKem768X25519 => "mlkem768-x25519",
+            Suite::EFrodo976P384 => "efrodo976-p384",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Suite> {
+        Suite::ALL.into_iter().find(|s| s.name() == name)
+    }
+
     pub fn from_id(id: u16) -> Option<Suite> {
         match id {
             1 => Some(Suite::MlKem768X25519),
@@ -380,7 +395,7 @@ impl hkdf::KeyType for KeyLen32 {
 mod tests {
     use super::*;
 
-    const SUITES: [Suite; 2] = [Suite::MlKem768X25519, Suite::EFrodo976P384];
+    const SUITES: [Suite; 2] = Suite::ALL;
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -395,6 +410,16 @@ mod tests {
         assert_eq!(Suite::EFrodo976P384.id(), 2);
         assert_eq!(Suite::from_id(0), None);
         assert_eq!(Suite::from_id(3), None);
+    }
+
+    #[test]
+    fn names() {
+        for suite in SUITES {
+            assert_eq!(Suite::from_name(suite.name()), Some(suite));
+        }
+        assert_eq!(Suite::MlKem768X25519.name(), "mlkem768-x25519");
+        assert_eq!(Suite::EFrodo976P384.name(), "efrodo976-p384");
+        assert_eq!(Suite::from_name("1"), None);
     }
 
     #[test]

@@ -38,6 +38,7 @@ fn identity_with(ca: &SigningKey, address: &str, not_after: u64) -> Identity {
         certificate,
         key,
         anchors: TrustAnchors::new([anchor(ca)]),
+        suite: SUITE,
         accepted_suites: vec![SUITE],
     }
 }

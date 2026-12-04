@@ -19,7 +19,6 @@ use crate::{
         cert::Certificate,
         cookie::CookieJar,
         handshake::{Established, Identity, Initiator, Responder, respond},
-        kem::Suite,
         message::{MAX_ADDRS, Message},
         packet::{Body, HandshakeId, Header, NO_COOKIE, NO_RESPONDER_ID, Packet, ResponderId},
         transport::{self, HandshakeTransport},
@@ -960,7 +959,7 @@ impl Control {
         };
         let (initiator, message_1) = Initiator::start(
             &self.identity,
-            Suite::MlKem768X25519,
+            self.identity.suite,
             peer,
             tunnel_id.raw(),
             self.unix(now),

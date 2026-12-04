@@ -6,10 +6,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::Error};
 
 use crate::{
-    controlplane::message::MAX_ADDRS,
+    controlplane::{kem::Suite, message::MAX_ADDRS},
     dataplane::firewall::{self, Cidr, Peers, Rule, Rules},
 };
 
@@ -53,6 +53,12 @@ pub struct Config {
     /// How long a tunnel lives before it's replaced, in seconds.
     #[serde(default = "default_tunnel_lifetime")]
     pub tunnel_lifetime: u64,
+    /// KEM suite for handshakes we start.
+    #[serde(default = "default_suite", deserialize_with = "suite")]
+    pub suite: Suite,
+    /// KEM suites accepted for handshakes peers start.
+    #[serde(default = "default_accepted_suites", deserialize_with = "suites")]
+    pub accepted_suites: Vec<Suite>,
     /// Static underlay addresses of peers (all are tried at once).
     #[serde(default)]
     pub hosts: BTreeMap<Ipv6Addr, Vec<SocketAddr>>,
@@ -121,6 +127,32 @@ fn one() -> usize {
     1
 }
 
+fn default_suite() -> Suite {
+    Suite::MlKem768X25519
+}
+
+fn default_accepted_suites() -> Vec<Suite> {
+    Suite::ALL.to_vec()
+}
+
+fn parse_suite<E: Error>(name: &str) -> Result<Suite, E> {
+    Suite::from_name(name).ok_or_else(|| {
+        let known: Vec<_> = Suite::ALL.iter().map(|s| s.name()).collect();
+        E::custom(format!("unknown suite {name:?}, expected one of {known:?}"))
+    })
+}
+
+fn suite<'de, D: Deserializer<'de>>(d: D) -> Result<Suite, D::Error> {
+    parse_suite(&String::deserialize(d)?)
+}
+
+fn suites<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Suite>, D::Error> {
+    Vec::<String>::deserialize(d)?
+        .iter()
+        .map(|name| parse_suite(name))
+        .collect()
+}
+
 impl Config {
     pub fn parse(text: &str) -> Result<Config, String> {
         let config: Config = toml::from_str(text).map_err(|e| e.to_string())?;
@@ -142,6 +174,9 @@ impl Config {
         }
         if self.tunnel_lifetime < 10 {
             return Err("tunnel_lifetime must be at least 10 seconds".into());
+        }
+        if self.accepted_suites.is_empty() {
+            return Err("accepted_suites must not be empty".into());
         }
         if self.threads == 0 || self.udp_sockets == 0 || self.tun_queues == 0 {
             return Err("threads, udp_sockets and tun_queues must be at least 1".into());
@@ -310,6 +345,30 @@ ca = ["ca.crt"]
             (64, 1420, 1, 1, 1)
         );
         assert!(c.hosts.is_empty() && c.inbound.is_empty() && !c.am_lighthouse);
+        assert_eq!(c.suite, Suite::MlKem768X25519);
+        assert_eq!(c.accepted_suites, Suite::ALL);
+    }
+
+    #[test]
+    fn suites_by_name() {
+        let parse = |extra: &str| {
+            Config::parse(&format!(
+                "listen = \"0.0.0.0:4242\"\ncertificate = \"a.crt\"\nkey = \"a.key\"\n\
+                 ca = [\"ca.crt\"]\n{extra}"
+            ))
+        };
+        let c =
+            parse("suite = \"efrodo976-p384\"\naccepted_suites = [\"efrodo976-p384\"]").unwrap();
+        assert_eq!(c.suite, Suite::EFrodo976P384);
+        assert_eq!(c.accepted_suites, [Suite::EFrodo976P384]);
+        let err = parse("suite = \"efrodo976\"").unwrap_err();
+        assert!(
+            err.contains("mlkem768-x25519"),
+            "lists the known suites: {err}"
+        );
+        assert!(parse("suite = 1").is_err());
+        assert!(parse("accepted_suites = [\"mlkem768-x25519\", \"x\"]").is_err());
+        assert!(parse("accepted_suites = []").is_err());
     }
 
     #[test]

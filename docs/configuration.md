@@ -49,6 +49,14 @@ before the first table (`[hosts]`, `[[inbound]]`, `[[outbound]]`), as usual in T
 | `tun_name` | chosen by the kernel | Name of the TUN device |
 | `mtu` | `1420` | MTU of the TUN device. 1420 fills a 1500-byte underlay MTU over IPv6 (40 bytes IPv6, 8 UDP, 32 Weft) |
 | `tunnel_lifetime` | `900` | Seconds a tunnel lives before it's replaced by a new handshake (at least 10) |
+| `suite` | `"mlkem768-x25519"` | KEM suite for handshakes this node starts: `"mlkem768-x25519"` or `"efrodo976-p384"` |
+| `accepted_suites` | all suites | KEM suites accepted for handshakes other nodes start |
+
+A tunnel uses the suite of the node that started its handshake, and both peers send through the
+same tunnel, whichever started it. So a node that only wants to use `efrodo976-p384` (see
+`wire-format.md`, "Algorithms") must also set `accepted_suites = ["efrodo976-p384"]`. Nodes that
+use another suite can then no longer start handshakes with it: there is no negotiation and no
+fallback. In practice, the whole network should switch.
 
 The node's overlay address comes from its certificate. Weft's overlay is IPv6 only: IPv4 packets
 aren't carried.

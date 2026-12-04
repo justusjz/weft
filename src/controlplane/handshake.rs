@@ -143,6 +143,8 @@ pub struct Identity {
     pub certificate: Certificate,
     pub key: SigningKey,
     pub anchors: TrustAnchors,
+    /// KEM suite used as initiator.
+    pub suite: Suite,
     /// KEM suites accepted as responder.
     pub accepted_suites: Vec<Suite>,
 }
