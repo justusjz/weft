@@ -452,3 +452,19 @@ fn spliced_transcript_is_rejected() {
         SUITE.hash(&[&m1, &[&x[..], b"body"].concat()])
     );
 }
+
+#[test]
+fn timestamps_far_in_the_future_are_rejected() {
+    let p = pair();
+    // up to MAX_CLOCK_AHEAD ahead is fine, and any time in the past
+    for timestamp in [NOW + MAX_CLOCK_AHEAD, NOW - 100_000, 0] {
+        let (_, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, timestamp);
+        assert!(respond(&p.b, &m1, NOW, allow_all, || Some(2)).is_ok());
+    }
+    for timestamp in [NOW + MAX_CLOCK_AHEAD + 1, u64::MAX] {
+        let (_, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, timestamp);
+        let err = reject(&p.b, &m1, true);
+        assert_eq!(err, HandshakeError::TimestampInFuture);
+        assert_eq!(err.reject_reason(), Some(REJECT_TIMESTAMP));
+    }
+}

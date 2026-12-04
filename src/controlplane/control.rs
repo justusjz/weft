@@ -18,7 +18,7 @@ use crate::{
     controlplane::{
         cert::Certificate,
         cookie::CookieJar,
-        handshake::{Established, Identity, Initiator, Responder, respond},
+        handshake::{Established, Identity, Initiator, Responder, reject_reason_text, respond},
         message::{MAX_ADDRS, Message},
         packet::{Body, HandshakeId, Header, NO_COOKIE, NO_RESPONDER_ID, Packet, ResponderId},
         transport::{self, HandshakeTransport},
@@ -613,7 +613,10 @@ impl Control {
                 }
             ) && packet.header.responder_id == NO_RESPONDER_ID
             {
-                eprintln!("handshake with {src} rejected (reason {reason})");
+                eprintln!(
+                    "handshake with {src} rejected: {} (reason {reason})",
+                    reject_reason_text(reason)
+                );
                 if !session.locked && session.endpoints.len() > 1 {
                     // just a wrong candidate: go on with the others
                     session.endpoints.retain(|e| !e.same_path(&src));

@@ -1414,14 +1414,11 @@ fn relayed_handshakes_must_come_from_the_named_sender() {
                 .control
                 .handle_event(ControlEvent::Handshake { src, packet }, now);
         }
-        let responded = sim.nodes[1].control.sessions.values().any(|s| {
-            matches!(
-                s.role,
-                Role::Responding {
-                    responder: Some(_)
-                }
-            )
-        });
+        let responded = sim.nodes[1]
+            .control
+            .sessions
+            .values()
+            .any(|s| matches!(s.role, Role::Responding { responder: Some(_) }));
         assert_eq!(responded, answered, "relay named {name}");
     }
 }

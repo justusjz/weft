@@ -107,6 +107,8 @@ pub enum HandshakeError {
     PeerNotAllowed,
     /// Message 1 is meant for a different overlay address than ours.
     NotRequestedPeer,
+    /// The initiator's clock is too far ahead of ours.
+    TimestampInFuture,
     /// The responder's certificate isn't for the address we wanted to reach.
     WrongPeer,
     /// The chosen AEAD wasn't offered, or none of the offered ones is usable.
@@ -122,6 +124,25 @@ pub const REJECT_UNKNOWN_VERSION: u8 = 1;
 pub const REJECT_SUITE: u8 = 2;
 pub const REJECT_CERTIFICATE: u8 = 3;
 pub const REJECT_NOT_REQUESTED_PEER: u8 = 4;
+pub const REJECT_TIMESTAMP: u8 = 5;
+
+/// How far (in seconds) the timestamp in message 1 may be ahead of the
+/// responder's clock. The timestamp decides tunnel selection, so one far in
+/// the future would keep its tunnel preferred until it expires, e.g. after
+/// a clock that ran ahead was corrected.
+pub const MAX_CLOCK_AHEAD: u64 = 5 * 60;
+
+/// A description of a `REJECT` reason, for logging.
+pub fn reject_reason_text(reason: u8) -> &'static str {
+    match reason {
+        REJECT_UNKNOWN_VERSION => "unknown handshake version",
+        REJECT_SUITE => "KEM suite not accepted",
+        REJECT_CERTIFICATE => "certificate rejected",
+        REJECT_NOT_REQUESTED_PEER => "not the requested peer",
+        REJECT_TIMESTAMP => "our clock is too far ahead of the responder's",
+        _ => "unknown reason",
+    }
+}
 
 impl HandshakeError {
     /// The reason to send in a `REJECT` packet, if this error is one the
@@ -134,6 +155,7 @@ impl HandshakeError {
                 Some(REJECT_CERTIFICATE)
             }
             HandshakeError::NotRequestedPeer => Some(REJECT_NOT_REQUESTED_PEER),
+            HandshakeError::TimestampInFuture => Some(REJECT_TIMESTAMP),
             _ => None,
         }
     }
@@ -315,6 +337,9 @@ pub fn respond(
     // the cheap checks come before any expensive work
     if m1.responder != identity.certificate.tbs().address.octets() {
         return Err(HandshakeError::NotRequestedPeer);
+    }
+    if m1.timestamp > now.saturating_add(MAX_CLOCK_AHEAD) {
+        return Err(HandshakeError::TimestampInFuture);
     }
     let peer = verify_certificate(&m1.certificate, identity, now)?;
     if !allow(peer.tbs()) {

@@ -147,6 +147,7 @@ single reason byte:
 - 2: KEM suite not accepted
 - 3: certificate rejected (expired, unknown CA, or not allowed by policy)
 - 4: not the requested peer (`responder` in message 1 isn't the responder's overlay address)
+- 5: timestamp too far in the future (the initiator's clock is ahead of the responder's)
 
 Rejections are not authenticated. The initiator only uses them to abort early and to log the
 reason; it must never react to one by retrying with a different suite or other parameters, since
@@ -314,7 +315,8 @@ The responder, on message 1:
 
 1. Rejects unknown versions (reason 1) and suites it doesn't accept (reason 2).
 2. Rejects message 1 if `responder` isn't its own overlay address (reason 4), e.g. because the
-   initiator reached it through a stale address of another node (see Endpoints).
+   initiator reached it through a stale address of another node (see Endpoints), or if the
+   timestamp is more than 5 minutes ahead of its own clock (reason 5, see Tunnel Selection).
 3. Checks the initiator's certificate, including its own policy (reason 3). This happens before
    any expensive work.
 4. Chooses the AEAD, allocates a tunnel ID, encapsulates to the ephemeral key, and signs.
@@ -357,6 +359,12 @@ transcript hash from the key schedule, compared as an unsigned big-endian number
 covered by the handshake signatures, so both peers choose the same tunnel, and an attacker can't
 influence the choice. The handshake ID is deliberately not used: it only serves the transport, and
 isn't authenticated.
+
+The initiator chooses the timestamp, so a peer can make its own tunnels win against its other
+tunnels with the same node, which gains it nothing. Still, responders reject timestamps more than
+5 minutes ahead of their clock (reason 5): otherwise, after a clock that ran ahead is corrected,
+the tunnel with the old timestamp stays preferred until it expires. Nodes need roughly correct
+clocks for certificate validity anyway. Timestamps in the past are fine.
 
 ### Lifecycle
 
