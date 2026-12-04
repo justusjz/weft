@@ -40,6 +40,21 @@ weft print web1.crt
 weft run --config /etc/weft/config.toml
 ```
 
+## Docker
+
+Each release (a tag `v1.2.3`) publishes an image with just the static binary as
+`ghcr.io/justusjz/weft:1.2.3` (also `:1.2`, and `:latest` unless it's a pre-release). The image
+expects the configuration in `/etc/weft/config.toml`, and needs the TUN device:
+
+```
+docker run -d --name weft --cap-add NET_ADMIN --device /dev/net/tun \
+  --network host -v /etc/weft:/etc/weft:ro ghcr.io/justusjz/weft:0.1.0
+```
+
+With the host's network, the node can be reached on its own port. When publishing a port
+instead, publish the same port Weft listens on (e.g. `-p 4242:4242/udp`): otherwise, outgoing
+packets may leave from a different port than the one peers send to.
+
 ## Roadmap
 
 - [ ] External routes
