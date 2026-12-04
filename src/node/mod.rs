@@ -48,6 +48,8 @@ const PENDING_BUFFERS: usize = 256;
 const PENDING_PER_PEER: usize = 16;
 /// Connections tracked at most.
 const CONNTRACK_MAX: usize = 65_536;
+/// So that one peer can't fill the table (see `Conntrack`).
+const CONNTRACK_PER_PEER: usize = CONNTRACK_MAX / 16;
 
 fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
@@ -127,7 +129,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
     let shared: &'static Shared = Box::leak(Box::new(Shared {
         table: TunnelTable::new(),
         relay: Default::default(),
-        conntrack: Conntrack::new(CONNTRACK_MAX),
+        conntrack: Conntrack::new(CONNTRACK_MAX, CONNTRACK_PER_PEER),
         pending: PendingTable::new(
             BufferPool::new(PENDING_BUFFERS, RECV_BUF_SIZE),
             PENDING_PER_PEER,

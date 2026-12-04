@@ -114,6 +114,10 @@ All rules allow traffic; there are no deny rules.
   errors about packets between the two nodes: the operating system acts on the packet an error
   quotes, so an error from one peer about traffic with another peer could otherwise lower the
   MTU toward that peer, or break its UDP connections.
+- Replies are tracked per connection (up to 65,536 connections, at most 4096 per peer, so that a
+  single peer can't use up the table for everyone else). Connections are forgotten when the side
+  that opened them sends nothing for a while: 10 minutes for TCP, 3 for UDP, 30 seconds for
+  ICMP.
 
 Each rule has these keys:
 

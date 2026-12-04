@@ -884,7 +884,7 @@ mod tests {
         };
         let mut ctx = TxContext {
             table: &s.table,
-            conntrack: Box::leak(Box::new(Conntrack::new(1024))),
+            conntrack: Box::leak(Box::new(Conntrack::new(1024, 1024))),
             pending: &s.pending,
             output_pool: s.output_pool,
             control: &s.control_tx,

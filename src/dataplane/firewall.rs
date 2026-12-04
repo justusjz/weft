@@ -14,6 +14,7 @@
 //! into a small `PeerRules` that only matches protocol and port.
 
 use std::{
+    collections::HashMap,
     fmt,
     net::Ipv6Addr,
     str::FromStr,
@@ -370,16 +371,24 @@ pub struct Conntrack {
     map: papaya::HashMap<ConnKey, AtomicU32>,
     len: AtomicUsize,
     max: usize,
+    /// Entries per peer, so that one peer can't fill the table and keep
+    /// our connections with everyone else from being tracked. Increased on
+    /// insert, recounted from the table by `expire`.
+    per_peer: papaya::HashMap<Ipv6Addr, AtomicUsize>,
+    max_per_peer: usize,
     /// Connections not tracked because the table was full.
     pub full: AtomicU64,
 }
 
 impl Conntrack {
-    pub fn new(max: usize) -> Conntrack {
+    /// At most `max` connections, and `max_per_peer` per peer.
+    pub fn new(max: usize, max_per_peer: usize) -> Conntrack {
         Conntrack {
             map: papaya::HashMap::new(),
             len: AtomicUsize::new(0),
             max,
+            per_peer: papaya::HashMap::new(),
+            max_per_peer,
             full: AtomicU64::new(0),
         }
     }
@@ -446,12 +455,17 @@ impl Conntrack {
             }
             return;
         }
-        if self.len.load(Ordering::Relaxed) >= self.max {
+        let per_peer = self.per_peer.pin();
+        let count = per_peer.get_or_insert_with(peer, || AtomicUsize::new(0));
+        if self.len.load(Ordering::Relaxed) >= self.max
+            || count.load(Ordering::Relaxed) >= self.max_per_peer
+        {
             self.full.fetch_add(1, Ordering::Relaxed);
             return;
         }
         if map.try_insert(key, AtomicU32::new(now)).is_ok() {
             self.len.fetch_add(1, Ordering::Relaxed);
+            count.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -467,6 +481,21 @@ impl Conntrack {
             keep
         });
         self.len.fetch_sub(removed, Ordering::Relaxed);
+        // recount per peer: exact again after every pass, even if a worker
+        // raced with the removal of a peer's counter
+        let mut counts: HashMap<Ipv6Addr, usize> = HashMap::new();
+        for key in self.map.pin().keys() {
+            *counts.entry(key.peer).or_default() += 1;
+        }
+        self.per_peer
+            .pin()
+            .retain(|peer, count| match counts.get(peer) {
+                Some(&n) => {
+                    count.store(n, Ordering::Relaxed);
+                    true
+                }
+                None => false,
+            });
     }
 }
 
@@ -746,7 +775,7 @@ mod tests {
 
     #[test]
     fn replies_to_tracked_connections_pass() {
-        let ct = Conntrack::new(100);
+        let ct = Conntrack::new(100, 100);
         let rules = PeerRules::default();
         // we connect to the peer's port 80 from 40000
         ct.outgoing(PEER, &tcp(40000, 80), &rules, 0);
@@ -791,7 +820,7 @@ mod tests {
 
     #[test]
     fn no_tracking_if_rules_allow_the_replies() {
-        let ct = Conntrack::new(100);
+        let ct = Conntrack::new(100, 100);
         let rules = rules().for_peer(PEER, &["admins".into()]);
         // our SSH server answering: replies (to port 22) pass the rules
         ct.outgoing(PEER, &tcp(22, 50000), &rules, 0);
@@ -802,7 +831,7 @@ mod tests {
 
     #[test]
     fn connections_expire() {
-        let ct = Conntrack::new(100);
+        let ct = Conntrack::new(100, 100);
         let rules = PeerRules::default();
         let udp = Flow::Ports {
             proto: NEXT_UDP,
@@ -827,7 +856,7 @@ mod tests {
 
     #[test]
     fn full_table_drops_new_connections() {
-        let ct = Conntrack::new(2);
+        let ct = Conntrack::new(2, 2);
         let rules = PeerRules::default();
         for port in 1..=3 {
             ct.outgoing(PEER, &tcp(port, 80), &rules, 0);
@@ -838,6 +867,32 @@ mod tests {
         // existing connections are still refreshed
         ct.outgoing(PEER, &tcp(1, 80), &rules, 0);
         assert_eq!(ct.full.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn one_peer_cant_fill_the_table() {
+        let ct = Conntrack::new(100, 3);
+        let rules = PeerRules::default();
+        let other: Ipv6Addr = "fd00::3".parse().unwrap();
+        for port in 1..=5 {
+            ct.outgoing(PEER, &tcp(port, 80), &rules, 0);
+        }
+        assert_eq!(ct.len(), 3);
+        assert!(!ct.allows(PEER, &tcp(80, 4)));
+        // other peers aren't affected
+        ct.outgoing(other, &tcp(1, 80), &rules, 0);
+        assert!(ct.allows(other, &tcp(80, 1)));
+        // once some of the peer's connections expire, it gets new ones (one
+        // is still in use here, so two)
+        ct.outgoing(PEER, &tcp(1, 80), &rules, 100 * TICKS_PER_SECOND);
+        ct.expire(700 * TICKS_PER_SECOND - 1);
+        assert_eq!(ct.len(), 1);
+        for port in 10..=12 {
+            ct.outgoing(PEER, &tcp(port, 80), &rules, 700 * TICKS_PER_SECOND);
+        }
+        assert_eq!(ct.len(), 3);
+        assert!(ct.allows(PEER, &tcp(80, 11)));
+        assert!(!ct.allows(PEER, &tcp(80, 12)));
     }
 
     fn outbound_rules() -> Rules {
@@ -865,7 +920,7 @@ mod tests {
 
     #[test]
     fn without_outbound_rules_everything_goes_out() {
-        let ct = Conntrack::new(100);
+        let ct = Conntrack::new(100, 100);
         let rules = rules().for_peer(PEER, &[]);
         assert!(!rules.has_outbound_rules());
         assert!(ct.outgoing(PEER, &tcp(40000, 9999), &rules, 0));
@@ -874,7 +929,7 @@ mod tests {
 
     #[test]
     fn outbound_rules_deny_everything_else() {
-        let ct = Conntrack::new(100);
+        let ct = Conntrack::new(100, 100);
         let db = outbound_rules().for_peer(PEER, &["databases".into()]);
         let web = outbound_rules().for_peer(PEER, &["web".into()]);
         let other: Ipv6Addr = "fd00::3".parse().unwrap();
@@ -892,7 +947,7 @@ mod tests {
 
     #[test]
     fn replies_to_the_peers_connections_go_out() {
-        let ct = Conntrack::new(100);
+        let ct = Conntrack::new(100, 100);
         let web = outbound_rules().for_peer(PEER, &["web".into()]);
         // the peer connects to our SSH server: our replies pass
         assert!(ct.inbound(PEER, &tcp(50000, 22), &web, 0));
@@ -923,7 +978,7 @@ mod tests {
 
     #[test]
     fn no_tracking_if_the_rules_allow_the_replies() {
-        let ct = Conntrack::new(100);
+        let ct = Conntrack::new(100, 100);
         // no outbound rules: inbound connections need no entries
         let rules = rules().for_peer(PEER, &["admins".into()]);
         assert!(ct.inbound(PEER, &tcp(50000, 22), &rules, 0));
@@ -932,7 +987,7 @@ mod tests {
 
     #[test]
     fn verdicts() {
-        let ct = Conntrack::new(100);
+        let ct = Conntrack::new(100, 100);
         let rules = |reject| {
             Rules {
                 inbound: vec![Rule {

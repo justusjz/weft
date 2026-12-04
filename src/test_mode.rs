@@ -152,7 +152,7 @@ pub fn run(args: Args) -> io::Result<()> {
     let shared: &'static Shared = Box::leak(Box::new(Shared {
         table,
         relay: Default::default(),
-        conntrack: Conntrack::new(0),
+        conntrack: Conntrack::new(0, 0),
         pending: PendingTable::new(
             BufferPool::new(PENDING_BUFFERS, RECV_BUF_SIZE),
             PENDING_PER_PEER,

@@ -233,7 +233,7 @@ fn make_node(cas: &[SigningKey], spec: NodeSpec, start: Instant) -> Node {
     let (handshakes_tx, handshakes_rx) = bounded(1024);
     let shared: &'static Shared = Box::leak(Box::new(Shared {
         table: TunnelTable::new(),
-        conntrack: Conntrack::new(1024),
+        conntrack: Conntrack::new(1024, 1024),
         relay: Default::default(),
         pending: PendingTable::new(BufferPool::new(64, RECV_BUF_SIZE), 16),
         output_pool: BufferPool::new(64, OUTPUT_BUF_SIZE),

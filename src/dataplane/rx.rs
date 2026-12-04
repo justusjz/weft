@@ -598,7 +598,7 @@ mod tests {
             relay: s.relay,
             our_overlay: US,
             forward: None,
-            conntrack: Box::leak(Box::new(Conntrack::new(1024))),
+            conntrack: Box::leak(Box::new(Conntrack::new(1024, 1024))),
             output_pool: s.output_pool,
             control: &s.control_tx,
             handshakes: &s.handshakes_tx,
