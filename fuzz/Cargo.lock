@@ -1298,6 +1298,7 @@ dependencies = [
  "frodo-kem",
  "landlock",
  "libc",
+ "log",
  "nix 0.31.4",
  "papaya",
  "portable-atomic",

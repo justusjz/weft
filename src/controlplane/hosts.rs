@@ -1,7 +1,7 @@
 //! Static peers from `[hosts]`: IP addresses, and host names that are
 //! resolved again and again.
 //!
-//! Lookups go to the resolver helper (`node::resolver`) without blocking:
+//! Lookups go to the DNS client (`node::dns`) without blocking:
 //! each name is looked up every [`REFRESH`], at most one lookup per name at
 //! a time, sooner after a failed lookup (with backoff), and sooner when a
 //! handshake to a peer with names fails ([`Names::refresh`]). A failed
@@ -34,7 +34,7 @@ pub struct Hosts {
     pub names: BTreeMap<Ipv6Addr, Vec<Name>>,
 }
 
-/// Sends lookups (to the resolver helper). Never blocks.
+/// Sends lookups (to the DNS client). Never blocks.
 pub trait Lookups: Send {
     fn send(&self, id: u32, name: &str, port: u16) -> io::Result<()>;
 }
@@ -74,8 +74,8 @@ impl Entry {
 
 /// The host names of `[hosts]`, and what they resolved to.
 pub struct Names {
-    /// `None` without a resolver (no names configured at startup, or the
-    /// helper is gone).
+    /// `None` without a DNS client (no names configured at startup), or
+    /// once it failed.
     lookups: Option<Box<dyn Lookups>>,
     peers: BTreeMap<Ipv6Addr, Vec<Name>>,
     entries: BTreeMap<Name, Entry>,

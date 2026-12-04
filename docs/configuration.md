@@ -68,8 +68,7 @@ memory is locked) and sandboxes itself: with Landlock (Linux 5.13 or later), it 
 files in the configuration file's directory and its subdirectories, and with seccomp, it can only
 make the system calls it needs while running; any other kills it. So the certificate, key and CA
 files must lie in that directory (symlinks are resolved): Weft checks this at startup and on
-reload. Weft refuses to start if it can't enter the sandbox. Host names in `[hosts]` are resolved by
-a separate, unprivileged process with its own sandbox (see "Host Names").
+reload. Weft refuses to start if it can't enter the sandbox.
 
 A tunnel uses the suite of the node that started its handshake, and both peers send through the
 same tunnel, whichever started it. So a node that only wants to use `efrodo976-p384` (see
@@ -121,6 +120,7 @@ Weft doesn't start with its own certificate blocked.
 
 | Key | Default | Meaning |
 |-----|---------|---------|
+| `dns_servers` | the `nameserver`s in `/etc/resolv.conf` | DNS servers for host names in `[hosts]`: IP addresses, with port 53 unless given (`"192.0.2.53"`, `"[2001:db8::53]:5353"`). Changes need a restart |
 | `[hosts]` | none | Fixed underlay addresses of peers, by overlay address: IP addresses or host names, each with a port: `"fd00::2" = ["198.51.100.7:4242", "[2001:db8::7]:4242", "weft.example.org:4242"]`. All addresses of a peer are tried at once |
 | `lighthouses` | none | Overlay addresses of the lighthouses. Each needs an entry in `[hosts]` |
 | `am_lighthouse` | `false` | Whether this node is a lighthouse |
@@ -133,24 +133,27 @@ for each other, so most NATs are no obstacle.
 
 ### Host Names
 
-Host names in `[hosts]` are resolved like any other program's (with `/etc/hosts`, DNS or whatever
-else the system uses), to all their IPv4 and IPv6 addresses, at most 8 per name. Weft looks each
-name up again every 5 minutes, and sooner when a handshake to the peer fails (at most every 30
-seconds); a failed lookup keeps the addresses from the last one that worked, and is retried with
-backoff. A name that doesn't resolve at startup doesn't keep Weft from starting: it logs the
-failure and keeps trying.
+Host names in `[hosts]` are resolved by Weft itself, to all their IPv6 and IPv4 addresses, at
+most 8 per name: first from `/etc/hosts`, then by asking the DNS servers (`dns_servers`, or the
+`nameserver` lines of `/etc/resolv.conf`). Weft looks each name up again every 5 minutes, and
+sooner when a handshake to the peer fails (at most every 30 seconds); a failed lookup keeps the
+addresses from the last one that worked, and is retried with backoff. A name that doesn't resolve
+at startup doesn't keep Weft from starting: it logs the failure and keeps trying.
 
+Weft reads `/etc/hosts` and `/etc/resolv.conf` only once, at startup, before entering its
+sandbox: the sandbox can't allow reading them without allowing all of `/etc`, including secrets
+such as `/etc/shadow`. So changes to them, and to `dns_servers`, need a restart, as does adding
+the first host name on reload. Unlike other programs, Weft doesn't use the C library's resolver,
+so other name services (mDNS, LDAP, `systemd-resolved`'s split DNS) only work through a DNS
+server that provides them, such as `systemd-resolved` at `127.0.0.53` (which also answers from
+`/etc/hosts`) or Docker's at `127.0.0.11`. Names are always taken as complete: search domains
+don't apply.
+
+Queries go over UDP, with a random ID, to one server at a time: after 2 seconds without an answer,
+or after an error, the next one is asked, and a lookup fails once every server was asked twice.
 DNS answers aren't authenticated, but that doesn't weaken Weft: every handshake authenticates the
 peer by its certificate, so a forged answer can only make a peer unreachable, as anyone who can
 tamper with the traffic could anyway.
-
-Weft resolves names in a separate process, `weft-resolver`, which it starts (only if `[hosts]` has
-host names) before entering its sandbox: the sandboxed process can't read `/etc/resolv.conf` and
-the like. The resolver runs as user `nobody` (65534) without capabilities, so it can't read
-root's files (e.g. `/etc/shadow`), and sandboxes itself too: it can only read `/etc` and the
-system's libraries, and make the system calls name resolution needs. So Weft must be started as
-root to use host names (in a user namespace, user 65534 must be mapped), and refuses to start
-otherwise. Adding the first host name on reload needs a restart.
 
 ### Relays
 
@@ -161,7 +164,9 @@ otherwise. Adding the first host name on reload needs a restart.
 
 A node that may not be reachable directly, even with hole punching (e.g. a mobile device behind
 a carrier NAT), chooses relays. Other nodes then connect to it directly and through its relays
-at the same time, and use the direct tunnel whenever it works. A relay forwards only to and from
+at the same time, with a single handshake. A tunnel that starts out relayed keeps trying the
+direct path and moves there once it works, and falls back to a relay if the direct path stops
+working. A relay forwards only to and from
 nodes that chose it, and can't read what it forwards. Servers that are reachable directly don't
 need relays.
 

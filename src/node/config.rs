@@ -17,7 +17,7 @@ use crate::{
     },
     dataplane::aead::AeadAlgorithm,
     dataplane::firewall::{self, Cidr, Peers, Rule, Rules},
-    node::resolver,
+    node::dns,
 };
 
 #[derive(Debug, Deserialize)]
@@ -86,6 +86,10 @@ pub struct Config {
     /// start.
     #[serde(default = "AeadAlgorithm::defaults", deserialize_with = "aeads")]
     pub aeads: Vec<AeadAlgorithm>,
+    /// DNS servers for host names in `[hosts]` (IP addresses, port 53 unless
+    /// given); without any, those in /etc/resolv.conf at startup.
+    #[serde(default, deserialize_with = "dns_servers")]
+    pub dns_servers: Vec<SocketAddr>,
     /// Static underlay addresses of peers (all are tried at once): IP
     /// addresses, or host names that are resolved again and again.
     #[serde(default, deserialize_with = "hosts")]
@@ -228,7 +232,7 @@ impl HostAddr {
         let (name, port) = text.rsplit_once(':').ok_or_else(invalid)?;
         let port: u16 = port.parse().map_err(|_| invalid())?;
         // names made of digits and dots are mistyped IPv4 addresses
-        if !resolver::is_valid_name(name)
+        if !dns::is_valid_name(name)
             || port == 0
             || name.bytes().all(|b| b.is_ascii_digit() || b == b'.')
         {
@@ -236,6 +240,21 @@ impl HostAddr {
         }
         Ok(HostAddr::Name((name.to_ascii_lowercase(), port)))
     }
+}
+
+fn dns_servers<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<SocketAddr>, D::Error> {
+    Vec::<String>::deserialize(d)?
+        .iter()
+        .map(|text| {
+            text.parse()
+                .or_else(|_| text.parse().map(|ip| SocketAddr::new(ip, 53)))
+                .map_err(|_| {
+                    D::Error::custom(format!(
+                        "dns_servers: {text:?} is not an IP address (with an optional port)"
+                    ))
+                })
+        })
+        .collect()
 }
 
 fn hosts<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<Ipv6Addr, Vec<HostAddr>>, D::Error> {
@@ -478,7 +497,7 @@ impl Config {
         hosts
     }
 
-    /// Whether `[hosts]` has host names, which need the resolver.
+    /// Whether `[hosts]` has host names, which need the DNS client.
     pub fn has_host_names(&self) -> bool {
         self.hosts
             .values()
@@ -538,6 +557,7 @@ relays = ["fd00::1"]
 inbound_action = "reject"
 threads = 4
 log_level = "debug"
+dns_servers = ["192.0.2.53", "[2001:db8::53]:5353"]
 udp_sockets = 1
 tun_queues = 1
 
@@ -605,6 +625,13 @@ groups = ["databases"]
         assert_eq!(c.ca, [PathBuf::from("/etc/weft/ca.crt")]);
         assert_eq!(c.threads, 4);
         assert_eq!(c.log_level, log::LevelFilter::Debug);
+        assert_eq!(
+            c.dns_servers,
+            [
+                "192.0.2.53:53".parse::<SocketAddr>().unwrap(),
+                "[2001:db8::53]:5353".parse().unwrap()
+            ]
+        );
         assert_eq!(c.lighthouses, ["fd00::1".parse::<Ipv6Addr>().unwrap()]);
         assert_eq!(c.advertise, ["203.0.113.5:4242".parse().unwrap()]);
         assert_eq!(c.hosts[&"fd00::2".parse().unwrap()].len(), 2);

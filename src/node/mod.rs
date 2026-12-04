@@ -3,17 +3,18 @@
 
 pub mod cli;
 pub mod config;
+pub mod dns;
 pub mod files;
 pub mod logging;
 pub mod memory;
 pub mod passphrase;
-pub mod resolver;
 pub mod sandbox;
 
 use std::{
     io,
     net::Ipv6Addr,
     path::Path,
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -45,7 +46,6 @@ use crate::{
     node::{
         config::Config,
         files::{LABEL_PRIVATE_KEY, decode_ca, decode_certificate, decode_key, read, read_secret},
-        resolver::Replies,
     },
 };
 
@@ -193,14 +193,15 @@ fn run_node(config_path: &Path) -> io::Result<()> {
 
     // before the sandbox: this needs a socket pair and signal handlers
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
-    // before the sandbox too: this executes the helper. Only for host
-    // names, since it needs root (to switch to user nobody)
-    let resolver = if config.has_host_names() {
-        Some(resolver::spawn(config.sandbox)?.split())
+    // before the sandbox too: this reads /etc and creates sockets. Only for
+    // host names, so that nodes without them have no DNS sockets
+    let (resolved_tx, resolved_rx) = bounded(64);
+    let dns = if config.has_host_names() {
+        Some(Arc::new(dns_client(&config, resolved_tx)?))
     } else {
         None
     };
-    let resolver_running = resolver.is_some();
+    let dns_running = dns.is_some();
     // before any thread starts, so that they all inherit it
     if config.sandbox {
         sandbox::enter(&config_dir, config.lock_memory)?;
@@ -253,13 +254,13 @@ fn run_node(config_path: &Path) -> io::Result<()> {
             .spawn(move || worker::run(id, work_rx, shared, None))?;
     }
 
-    let (resolved_tx, resolved_rx) = bounded(64);
-    let lookups: Option<Box<dyn Lookups>> = match resolver {
-        Some((requests, replies)) => {
+    let lookups: Option<Box<dyn Lookups>> = match dns {
+        Some(client) => {
+            let runner = client.clone();
             thread::Builder::new()
-                .name("resolver".into())
-                .spawn(move || read_replies(replies, resolved_tx))?;
-            Some(Box::new(requests))
+                .name("dns".into())
+                .spawn(move || runner.run())?;
+            Some(Box::new(client))
         }
         None => None,
     };
@@ -288,13 +289,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
             shut_down(&commands_tx);
             break;
         }
-        match reload(
-            config_path,
-            &config,
-            &config_dir,
-            our_overlay,
-            resolver_running,
-        ) {
+        match reload(config_path, &config, &config_dir, our_overlay, dns_running) {
             Ok(reload) => {
                 if commands_tx.send(Command::Reload(Box::new(reload))).is_err() {
                     break;
@@ -318,33 +313,29 @@ fn shut_down(commands: &Sender<Command>) {
     }
 }
 
-/// Pass the resolver's replies to the control thread until it exits (which
-/// it only does if something went wrong). Dropping the channel tells the
-/// control thread.
-fn read_replies(mut replies: Replies, resolved: Sender<Resolved>) {
-    loop {
-        match replies.recv() {
-            Ok(Some(reply)) => {
-                if resolved.send(reply).is_err() {
-                    return;
-                }
-            }
-            Ok(None) => {
-                let status = replies
-                    .wait()
-                    .map_or_else(|e| e.to_string(), |s| s.to_string());
-                log::error!(
-                    status = status.as_str();
-                    "the resolver exited: host names won't be resolved anymore"
-                );
-                return;
-            }
-            Err(e) => {
-                log::error!(error:% = e; "host names won't be resolved anymore");
-                return;
-            }
-        }
+/// The DNS client for host names: the configured servers, or those in
+/// /etc/resolv.conf, and the names in /etc/hosts, both read now.
+fn dns_client(config: &Config, resolved: Sender<Resolved>) -> io::Result<dns::Client> {
+    let servers = if config.dns_servers.is_empty() {
+        let text = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+        dns::parse_resolv_conf(&text, |name| nix::net::if_::if_nametoindex(name).ok())
+    } else {
+        config.dns_servers.clone()
+    };
+    if servers.is_empty() {
+        return Err(invalid(
+            "[hosts] has host names, but there are no DNS servers: set dns_servers, or add a \
+             nameserver to /etc/resolv.conf",
+        ));
     }
+    let hosts = match std::fs::read_to_string("/etc/hosts") {
+        Ok(text) => dns::parse_hosts(&text),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Default::default(),
+        Err(e) => return Err(io::Error::new(e.kind(), format!("/etc/hosts: {e}"))),
+    };
+    let list: Vec<String> = servers.iter().map(ToString::to_string).collect();
+    log::debug!(servers = list.join(",").as_str(), hosts = hosts.len(); "DNS client ready");
+    dns::Client::new(servers, hosts, resolved)
 }
 
 /// The control thread's settings from the configuration.
@@ -369,19 +360,19 @@ fn settings(config: &Config) -> Settings {
 /// Read the configuration and identity again (on SIGHUP). `running` is
 /// the configuration the node was started with, with `our_overlay` as its
 /// address: settings that only take effect on a restart are reported, and
-/// keep their old values. Host names need the resolver, which only starts
+/// keep their old values. Host names need the DNS client, which only starts
 /// with them.
 fn reload(
     path: &Path,
     running: &Config,
     config_dir: &Path,
     our_overlay: Ipv6Addr,
-    resolver_running: bool,
+    dns_running: bool,
 ) -> io::Result<Reload> {
     let config = Config::load(path).map_err(invalid)?;
-    if config.has_host_names() && !resolver_running {
+    if config.has_host_names() && !dns_running {
         return Err(invalid(
-            "[hosts] has host names now: the resolver for them only starts with Weft, so this \
+            "[hosts] has host names now: the DNS client for them only starts with Weft, so this \
              needs a restart",
         ));
     }
@@ -405,6 +396,7 @@ fn reload(
         ("tun_queues", config.tun_queues != running.tun_queues),
         ("lock_memory", config.lock_memory != running.lock_memory),
         ("sandbox", config.sandbox != running.sandbox),
+        ("dns_servers", config.dns_servers != running.dns_servers),
     ];
     for (name, changed) in restart {
         if changed {

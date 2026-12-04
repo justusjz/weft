@@ -507,7 +507,7 @@ impl Control {
                 recv(resolved) -> result => match result {
                     Ok(result) => self.handle_resolved(result, Instant::now()),
                     Err(_) => {
-                        // the resolver is gone (its thread said why)
+                        // no DNS client
                         self.names.lost();
                         resolved = crossbeam_channel::never();
                     }

@@ -34,8 +34,7 @@ authentication).
 - Reloading the configuration, firewall rules, certificates, CAs and the blocklist on `SIGHUP`,
   closing tunnels to peers that aren't trusted anymore
 - Hardening: memory locked (no keys in swap) and kept out of core dumps, the CA key encrypted with
-  a passphrase, and the running node sandboxed (no capabilities, Landlock and seccomp), with host
-  names resolved in a separate unprivileged process
+  a passphrase, and the running node sandboxed (no capabilities, Landlock and seccomp)
 - A single static binary, also as a Docker image built from scratch
 
 Weft currently runs on Linux, and its overlay network is IPv6 only.
@@ -96,9 +95,7 @@ The node needs `CAP_NET_ADMIN` for its TUN device, and `CAP_IPC_LOCK` to lock it
 keys can't end up in swap (or root for both). Without `CAP_IPC_LOCK`, it refuses to start unless
 `lock_memory = false` is set. Once it's set up, it drops its capabilities and sandboxes itself
 (Landlock and seccomp), so its certificate, key and CA files must be in the configuration file's
-directory. Host names in `[hosts]` need the node to start as root: it resolves them in a helper
-process that runs as user `nobody`. See [docs/configuration.md](docs/configuration.md) for the
-configuration file.
+directory. See [docs/configuration.md](docs/configuration.md) for the configuration file.
 
 ## Docker
 
@@ -110,10 +107,6 @@ expects the configuration in `/etc/weft/config.toml`, and needs the TUN device:
 docker run -d --name weft --cap-add NET_ADMIN --cap-add IPC_LOCK --device /dev/net/tun \
   --network host -v /etc/weft:/etc/weft:ro ghcr.io/justusjz/weft:0.1.0
 ```
-
-The image runs Weft as root. For host names in `[hosts]`, keep Docker's default capabilities
-`SETUID` and `SETGID` (don't `--cap-drop ALL`): the resolver needs them to switch to user
-`nobody`.
 
 With the host's network, the node can be reached on its own port. When publishing a port
 instead, publish the same port Weft listens on (e.g. `-p 4242:4242/udp`): otherwise, outgoing
@@ -134,9 +127,8 @@ unshare -Urn scripts/e2e/nodes.sh target/release/weft 4 5   # two nodes, 4 threa
 ```
 
 `lighthouse.sh`, `nat.sh` (hole punching through real NATs), `relay.sh` (symmetric NATs),
-`reload.sh` and `restart.sh` (clean shutdown) work the same way; `names.sh` (host names in
-`[hosts]`) needs subordinate user IDs and a mount namespace (see the script); `e2e.sh` benchmarks
-the data plane alone (build with `--features insecure-test-mode`).
+`reload.sh`, `restart.sh` (clean shutdown) and `names.sh` (host names in `[hosts]`) work the same
+way; `e2e.sh` benchmarks the data plane alone (build with `--features insecure-test-mode`).
 
 ## Roadmap
 

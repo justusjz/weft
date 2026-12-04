@@ -31,7 +31,7 @@ use seccompiler::{
 
 use crate::node::config::Config;
 
-pub(super) fn error(what: &str, e: impl std::fmt::Display) -> io::Error {
+fn error(what: &str, e: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!(
         "can't enter the sandbox ({what}: {e}). Only to debug, set sandbox = false"
     ))
@@ -135,7 +135,7 @@ fn drop_capabilities(keep_ipc_lock: bool) -> io::Result<()> {
 /// capabilities it needs), the bounding set stays, which is fine: it only
 /// limits what executing a privileged program grants, and no_new_privs and
 /// seccomp forbid that.
-pub(super) fn drop_bounding(keep: &CapsHashSet) -> io::Result<()> {
+fn drop_bounding(keep: &CapsHashSet) -> io::Result<()> {
     let setpcap = caps::has_cap(None, CapSet::Effective, Capability::CAP_SETPCAP)
         .map_err(|e| error("capabilities", e))?;
     if setpcap {
@@ -149,7 +149,7 @@ pub(super) fn drop_bounding(keep: &CapsHashSet) -> io::Result<()> {
 }
 
 /// A condition on argument `index`: `(arg & mask) == value`.
-pub(super) fn masked(index: u8, mask: u64, value: u64) -> SeccompCondition {
+fn masked(index: u8, mask: u64, value: u64) -> SeccompCondition {
     SeccompCondition::new(
         index,
         SeccompCmpArgLen::Qword,
@@ -159,7 +159,7 @@ pub(super) fn masked(index: u8, mask: u64, value: u64) -> SeccompCondition {
     .expect("valid condition")
 }
 
-pub(super) fn rule(conditions: Vec<SeccompCondition>) -> SeccompRule {
+fn rule(conditions: Vec<SeccompCondition>) -> SeccompRule {
     SeccompRule::new(conditions).expect("valid rule")
 }
 
@@ -210,8 +210,6 @@ const ALLOWED: &[libc::c_long] = &[
     libc::SYS_clock_nanosleep,
     libc::SYS_nanosleep,
     libc::SYS_getrandom,
-    // reaping the resolver helper, if it exits
-    libc::SYS_wait4,
     // the polling variant musl and glibc use on this architecture
     #[cfg(target_arch = "x86_64")]
     libc::SYS_poll,

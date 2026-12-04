@@ -23,7 +23,7 @@ use crate::{
             self, KdfParams, LABEL_CA, LABEL_CA_PRIVATE_KEY, LABEL_CERTIFICATE, LABEL_PRIVATE_KEY,
             LABEL_PUBLIC_KEY,
         },
-        memory, passphrase, resolver,
+        memory, passphrase,
     },
 };
 use zeroize::Zeroizing;
@@ -114,12 +114,6 @@ enum Command {
     Run {
         #[arg(long)]
         config: PathBuf,
-    },
-    /// Internal: the host name resolver `run` starts, talking to it on stdin
-    #[command(hide = true)]
-    Resolver {
-        #[arg(long)]
-        no_sandbox: bool,
     },
     /// INSECURE static-key test mode for benchmarking the data plane
     #[cfg(feature = "insecure-test-mode")]
@@ -339,7 +333,6 @@ pub fn main() -> io::Result<()> {
             Ok(())
         }
         Command::Run { config } => crate::node::run(&config),
-        Command::Resolver { no_sandbox } => resolver::helper_main(!no_sandbox),
         #[cfg(feature = "insecure-test-mode")]
         Command::TestMode(args) => crate::test_mode::run(args),
     }

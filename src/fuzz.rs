@@ -27,6 +27,7 @@ use crate::{
         transport::{Config, HandshakeTransport, Received},
     },
     dataplane::{aead::AeadAlgorithm, firewall::Flow},
+    node::dns,
 };
 
 /// Handshake packets: whatever parses encodes to bytes that parse to the
@@ -53,6 +54,55 @@ pub fn message(data: &[u8]) {
 /// header).
 pub fn flow(data: &[u8]) {
     std::hint::black_box(Flow::parse(data));
+}
+
+/// The name the DNS target's replies answer (with any query ID: the
+/// target takes it from the reply, so that the fuzzer gets past the check).
+const DNS_NAME: &str = "lh.example.org";
+
+/// DNS replies, to A and AAAA queries for `DNS_NAME`. Whatever parses has at
+/// most as many addresses as the reply has room for.
+pub fn dns(data: &[u8]) {
+    let id = data
+        .get(..2)
+        .map_or(0, |b| u16::from_be_bytes([b[0], b[1]]));
+    for (qtype, len) in [(1, 4), (28, 16)] {
+        if let Ok(addrs) = dns::parse_response(data, id, DNS_NAME, qtype) {
+            assert!(addrs.len() * len <= data.len());
+        }
+    }
+}
+
+/// A reply to an A query for `DNS_NAME`: through a CNAME (with a pointer
+/// back into the question) to an address.
+fn dns_seed() -> Vec<u8> {
+    let mut msg = dns::encode_query(0x1234, DNS_NAME, 1);
+    msg.truncate(msg.len() - 11); // the OPT record
+    msg[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+    msg[6..12].copy_from_slice(&[0, 2, 0, 0, 0, 0]);
+    // lh.example.org CNAME a.example.org (a, then a pointer to "example")
+    msg.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 1, 44, 0, 4, 1, b'a', 0xc0, 15]);
+    let target = msg.len() - 4;
+    // a.example.org A 192.0.2.1
+    msg.extend_from_slice(&[
+        0xc0,
+        target as u8,
+        0,
+        1,
+        0,
+        1,
+        0,
+        0,
+        1,
+        44,
+        0,
+        4,
+        192,
+        0,
+        2,
+        1,
+    ]);
+    msg
 }
 
 /// The time handshakes are checked at (certificates are valid around it).
@@ -274,6 +324,7 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         ("packet", ack(2, 3, &[0b101], true)),
         ("message", message[1..].to_vec()),
         ("flow", ipv6),
+        ("dns", dns_seed()),
     ]
 }
 
@@ -288,10 +339,16 @@ mod tests {
                 "packet" => packet(&input),
                 "message" => message(&input),
                 "flow" => flow(&input),
+                "dns" => dns(&input),
                 "respond" => respond(&input),
                 _ => panic!("unknown target {target}"),
             }
         }
+        // the DNS seed is a valid reply
+        assert_eq!(
+            dns::parse_response(&dns_seed(), 0x1234, DNS_NAME, 1),
+            Ok(vec!["192.0.2.1".parse().unwrap()])
+        );
         // the seeds pass the checks: message 1 gets an answer
         let (_, message_1) = Initiator::start(
             &identities().initiator,
