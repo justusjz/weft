@@ -95,6 +95,9 @@ enum Wire {
 /// Decides whether a packet is lost: (from node, packet, time since start).
 type DropFn = Box<dyn FnMut(usize, &Wire, Duration) -> bool>;
 
+/// Changes events before a node's control thread sees them: (node, event).
+type EventFn = Box<dyn FnMut(usize, &mut ControlEvent)>;
+
 struct Sim {
     /// Two CAs; by default, nodes are issued by the first and trust both.
     cas: [SigningKey; 2],
@@ -106,6 +109,7 @@ struct Sim {
     /// Extra delay for handshake packets, so that data can overtake them.
     handshake_delay: Duration,
     drop: Option<DropFn>,
+    tamper: Option<EventFn>,
 }
 
 #[derive(Clone)]
@@ -290,6 +294,7 @@ impl Sim {
             latency: Duration::from_millis(10),
             handshake_delay: Duration::ZERO,
             drop: None,
+            tamper: None,
         }
     }
 
@@ -416,7 +421,10 @@ impl Sim {
     fn pump(&mut self, i: usize) {
         let now = self.now;
         let node = &mut self.nodes[i];
-        while let Ok(event) = node.events.try_recv() {
+        while let Ok(mut event) = node.events.try_recv() {
+            if let Some(tamper) = &mut self.tamper {
+                tamper(i, &mut event);
+            }
             node.control.handle_event(event, now);
         }
         node.control.handle_timeouts(now);
@@ -1415,6 +1423,32 @@ fn relayed_handshakes_must_come_from_the_named_sender() {
             )
         });
         assert_eq!(responded, answered, "relay named {name}");
+    }
+}
+
+/// The initiator side: A connects to B through R, and only accepts answers
+/// that R delivers under the name B.
+#[test]
+fn relayed_answers_must_come_from_the_named_sender() {
+    for (name, tunnels) in [("fd00::9", 0), ("fd00::2", 1)] {
+        let mut sim = relay_net(|_, _| {});
+        sim.advance(Duration::from_secs(1));
+        // R names a different sender on everything it delivers to A
+        let renamed = Arc::new(Mutex::new(0));
+        let count = renamed.clone();
+        let name: Ipv6Addr = name.parse().unwrap();
+        sim.tamper = Some(Box::new(move |node, event| {
+            if let (1, ControlEvent::Handshake { src, .. }) = (node, event)
+                && let Endpoint::Relay { peer, .. } = src
+            {
+                *peer = name;
+                *count.lock().unwrap() += 1;
+            }
+        }));
+        sim.handshake_via(1, 2, 0);
+        sim.advance(Duration::from_secs(2));
+        assert!(*renamed.lock().unwrap() > 0, "B's answers never arrived");
+        assert_eq!(sim.tunnels(1, 2), tunnels, "relay named {name}");
     }
 }
 
