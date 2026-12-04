@@ -18,11 +18,11 @@ use std::{
 };
 
 use arrayvec::ArrayVec;
+use crossbeam_channel::Sender;
 use nix::{
     errno::Errno,
     poll::{PollFd, PollFlags, PollTimeout, poll},
 };
-use crossbeam_channel::Sender;
 use tun_rs::{DeviceBuilder, SyncDevice};
 
 use crate::{
