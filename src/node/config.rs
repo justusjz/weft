@@ -11,11 +11,13 @@ use serde::{Deserialize, Deserializer, de::Error};
 use crate::{
     controlplane::{
         cert::Blocklist,
+        hosts::{Hosts, Name},
         kem::Suite,
         message::{MAX_ADDRS, is_usable},
     },
     dataplane::aead::AeadAlgorithm,
     dataplane::firewall::{self, Cidr, Peers, Rule, Rules},
+    node::resolver,
 };
 
 #[derive(Debug, Deserialize)]
@@ -81,9 +83,10 @@ pub struct Config {
     /// start.
     #[serde(default = "AeadAlgorithm::defaults", deserialize_with = "aeads")]
     pub aeads: Vec<AeadAlgorithm>,
-    /// Static underlay addresses of peers (all are tried at once).
-    #[serde(default)]
-    pub hosts: BTreeMap<Ipv6Addr, Vec<SocketAddr>>,
+    /// Static underlay addresses of peers (all are tried at once): IP
+    /// addresses, or host names that are resolved again and again.
+    #[serde(default, deserialize_with = "hosts")]
+    pub hosts: BTreeMap<Ipv6Addr, Vec<HostAddr>>,
     /// Inbound firewall rules: everything else is denied.
     #[serde(default)]
     pub inbound: Vec<FirewallRule>,
@@ -198,6 +201,52 @@ pub enum Protocol {
     Icmp,
     Tcp,
     Udp,
+}
+
+/// An entry in `[hosts]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostAddr {
+    Ip(SocketAddr),
+    /// A host name and port, `"name:port"`.
+    Name(Name),
+}
+
+impl HostAddr {
+    fn parse(text: &str) -> Result<HostAddr, String> {
+        if let Ok(addr) = text.parse() {
+            return Ok(HostAddr::Ip(addr));
+        }
+        let invalid = || {
+            format!(
+                "{text:?} is neither an IP address with port (\"192.0.2.1:4242\", \
+                 \"[2001:db8::1]:4242\") nor a host name with port (\"weft.example.org:4242\")"
+            )
+        };
+        let (name, port) = text.rsplit_once(':').ok_or_else(invalid)?;
+        let port: u16 = port.parse().map_err(|_| invalid())?;
+        // names made of digits and dots are mistyped IPv4 addresses
+        if !resolver::is_valid_name(name)
+            || port == 0
+            || name.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        {
+            return Err(invalid());
+        }
+        Ok(HostAddr::Name((name.to_ascii_lowercase(), port)))
+    }
+}
+
+fn hosts<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<Ipv6Addr, Vec<HostAddr>>, D::Error> {
+    BTreeMap::<Ipv6Addr, Vec<String>>::deserialize(d)?
+        .into_iter()
+        .map(|(peer, entries)| {
+            let addrs = entries
+                .iter()
+                .map(|e| HostAddr::parse(e))
+                .collect::<Result<_, _>>()
+                .map_err(D::Error::custom)?;
+            Ok((peer, addrs))
+        })
+        .collect()
 }
 
 fn default_prefix() -> u8 {
@@ -395,6 +444,28 @@ impl Config {
         })
     }
 
+    /// The `[hosts]` section, split into IP addresses and host names.
+    pub fn hosts(&self) -> Hosts {
+        let mut hosts = Hosts::default();
+        for (&peer, entries) in &self.hosts {
+            for entry in entries {
+                match entry {
+                    HostAddr::Ip(addr) => hosts.addrs.entry(peer).or_default().push(*addr),
+                    HostAddr::Name(name) => hosts.names.entry(peer).or_default().push(name.clone()),
+                }
+            }
+        }
+        hosts
+    }
+
+    /// Whether `[hosts]` has host names, which need the resolver.
+    pub fn has_host_names(&self) -> bool {
+        self.hosts
+            .values()
+            .flatten()
+            .any(|e| matches!(e, HostAddr::Name(_)))
+    }
+
     /// The rules for the firewall.
     pub fn rules(&self) -> Rules {
         let convert = |rules: &[FirewallRule]| {
@@ -452,6 +523,7 @@ tun_queues = 1
 [hosts]
 "fd00::1" = ["203.0.113.10:4242"]
 "fd00::2" = ["198.51.100.7:4242", "[2001:db8::7]:4242"]
+"fd00::3" = ["weft.example.org:4242"]
 
 [[inbound]]
 proto = "tcp"
@@ -475,6 +547,37 @@ groups = ["databases"]
 "#;
 
     #[test]
+    fn host_addresses() {
+        let ok = |text: &str| HostAddr::parse(text).unwrap();
+        assert_eq!(
+            ok("192.0.2.1:4242"),
+            HostAddr::Ip("192.0.2.1:4242".parse().unwrap())
+        );
+        assert_eq!(
+            ok("[2001:db8::1]:4242"),
+            HostAddr::Ip("[2001:db8::1]:4242".parse().unwrap())
+        );
+        assert_eq!(
+            ok("Weft.Example.org:4242"),
+            HostAddr::Name(("weft.example.org".into(), 4242))
+        );
+        assert_eq!(ok("localhost:1"), HostAddr::Name(("localhost".into(), 1)));
+        for bad in [
+            "weft.example.org",
+            "weft.example.org:",
+            "weft.example.org:0",
+            "weft.example.org:70000",
+            "2001:db8::1:4242",
+            "192.0.2.300:4242",
+            "192.0.2.1",
+            "we ft:4242",
+            ":4242",
+        ] {
+            assert!(HostAddr::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn parses_the_documented_example() {
         let c = Config::parse(EXAMPLE).unwrap();
         assert_eq!(c.listen, "[::]:4242".parse().unwrap());
@@ -483,6 +586,14 @@ groups = ["databases"]
         assert_eq!(c.lighthouses, ["fd00::1".parse::<Ipv6Addr>().unwrap()]);
         assert_eq!(c.advertise, ["203.0.113.5:4242".parse().unwrap()]);
         assert_eq!(c.hosts[&"fd00::2".parse().unwrap()].len(), 2);
+        assert_eq!(
+            c.hosts[&"fd00::3".parse().unwrap()],
+            [HostAddr::Name(("weft.example.org".into(), 4242))]
+        );
+        assert!(c.has_host_names());
+        let hosts = c.hosts();
+        assert_eq!(hosts.addrs.len(), 2);
+        assert_eq!(hosts.names.len(), 1);
         assert_eq!(
             c.inbound[0],
             FirewallRule {

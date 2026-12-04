@@ -123,7 +123,8 @@ unshare -Urn scripts/e2e/nodes.sh target/release/weft 4 5   # two nodes, 4 threa
 ```
 
 `lighthouse.sh`, `nat.sh` (hole punching through real NATs), `relay.sh` (symmetric NATs) and
-`reload.sh` work the same way; `e2e.sh` benchmarks the data plane alone (build with
+`reload.sh` work the same way; `names.sh` (host names in `[hosts]`) needs subordinate user IDs and
+a mount namespace (see the script); `e2e.sh` benchmarks the data plane alone (build with
 `--features insecure-test-mode`).
 
 ## Roadmap
@@ -133,7 +134,7 @@ unshare -Urn scripts/e2e/nodes.sh target/release/weft 4 5   # two nodes, 4 threa
 - [x] Relays
 - [ ] Logging, metrics and a status command
 - [ ] Certificate blocklist
-- [ ] Host names in `[hosts]`
+- [x] Host names in `[hosts]`
 - [ ] External routes
 - [ ] IPv4 in the overlay
 - [ ] Other platforms

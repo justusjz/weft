@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crossbeam_channel::bounded;
+use crossbeam_channel::{Sender, bounded};
 use signal_hook::{
     consts::{SIGHUP, SIGINT, SIGTERM},
     iterator::Signals,
@@ -28,6 +28,7 @@ use crate::{
         cert::TrustAnchors,
         control::{Control, Lighthouses, NetIo, Relays, Reload, Settings, Timers},
         handshake::Identity,
+        hosts::{Lookups, Resolved},
     },
     dataplane::{
         aead::TAG_LEN,
@@ -43,6 +44,7 @@ use crate::{
     node::{
         config::Config,
         files::{LABEL_PRIVATE_KEY, decode_ca, decode_certificate, decode_key, read, read_secret},
+        resolver::Replies,
     },
 };
 
@@ -177,6 +179,14 @@ pub fn run(config_path: &Path) -> io::Result<()> {
 
     // before the sandbox: this needs a socket pair and signal handlers
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
+    // before the sandbox too: this executes the helper. Only for host
+    // names, since it needs root (to switch to user nobody)
+    let resolver = if config.has_host_names() {
+        Some(resolver::spawn(config.sandbox)?.split())
+    } else {
+        None
+    };
+    let resolver_running = resolver.is_some();
     // before any thread starts, so that they all inherit it
     if config.sandbox {
         sandbox::enter(&config_dir, config.lock_memory)?;
@@ -229,25 +239,42 @@ pub fn run(config_path: &Path) -> io::Result<()> {
             .spawn(move || worker::run(id, work_rx, shared, None))?;
     }
 
+    let (resolved_tx, resolved_rx) = bounded(64);
+    let lookups: Option<Box<dyn Lookups>> = match resolver {
+        Some((requests, replies)) => {
+            thread::Builder::new()
+                .name("resolver".into())
+                .spawn(move || read_replies(replies, resolved_tx))?;
+            Some(Box::new(requests))
+        }
+        None => None,
+    };
     let io = NetIo::new(sockets[0].try_clone()?, TunSink::new(devices[0].clone()));
     let control = Control::new(
         identity,
         shared,
         Box::new(io),
         settings(&config),
+        lookups,
         Instant::now(),
     );
     let (reload_tx, reload_rx) = bounded(1);
     thread::Builder::new()
         .name("control".into())
-        .spawn(move || control.run(control_rx, handshakes_rx, reload_rx))?;
+        .spawn(move || control.run(control_rx, handshakes_rx, reload_rx, resolved_rx))?;
 
     for signal in signals.forever() {
         if signal != SIGHUP {
             eprintln!("received signal {signal}, exiting");
             break;
         }
-        match reload(config_path, &config, &config_dir, our_overlay) {
+        match reload(
+            config_path,
+            &config,
+            &config_dir,
+            our_overlay,
+            resolver_running,
+        ) {
             Ok(reload) => {
                 if reload_tx.send(reload).is_err() {
                     break;
@@ -259,10 +286,36 @@ pub fn run(config_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Pass the resolver's replies to the control thread until it exits (which
+/// it only does if something went wrong). Dropping the channel tells the
+/// control thread.
+fn read_replies(mut replies: Replies, resolved: Sender<Resolved>) {
+    loop {
+        match replies.recv() {
+            Ok(Some(reply)) => {
+                if resolved.send(reply).is_err() {
+                    return;
+                }
+            }
+            Ok(None) => {
+                let status = replies
+                    .wait()
+                    .map_or_else(|e| e.to_string(), |s| s.to_string());
+                eprintln!("the resolver exited ({status}): host names won't be resolved anymore");
+                return;
+            }
+            Err(e) => {
+                eprintln!("{e}: host names won't be resolved anymore");
+                return;
+            }
+        }
+    }
+}
+
 /// The control thread's settings from the configuration.
 fn settings(config: &Config) -> Settings {
     Settings {
-        hosts: config.hosts.clone(),
+        hosts: config.hosts(),
         lighthouse: Lighthouses {
             lighthouses: config.lighthouses.clone(),
             am_lighthouse: config.am_lighthouse,
@@ -281,14 +334,22 @@ fn settings(config: &Config) -> Settings {
 /// Read the configuration and identity again (on SIGHUP). `running` is
 /// the configuration the node was started with, with `our_overlay` as its
 /// address: settings that only take effect on a restart are reported, and
-/// keep their old values.
+/// keep their old values. Host names need the resolver, which only starts
+/// with them.
 fn reload(
     path: &Path,
     running: &Config,
     config_dir: &Path,
     our_overlay: Ipv6Addr,
+    resolver_running: bool,
 ) -> io::Result<Reload> {
     let config = Config::load(path).map_err(invalid)?;
+    if config.has_host_names() && !resolver_running {
+        return Err(invalid(
+            "[hosts] has host names now: the resolver for them only starts with Weft, so this \
+             needs a restart",
+        ));
+    }
     if running.sandbox {
         sandbox::check_files(&config, config_dir)?;
     }

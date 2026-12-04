@@ -210,6 +210,8 @@ const ALLOWED: &[libc::c_long] = &[
     libc::SYS_clock_nanosleep,
     libc::SYS_nanosleep,
     libc::SYS_getrandom,
+    // reaping the resolver helper, if it exits
+    libc::SYS_wait4,
     // the polling variant musl and glibc use on this architecture
     #[cfg(target_arch = "x86_64")]
     libc::SYS_poll,

@@ -1,0 +1,448 @@
+//! Static peers from `[hosts]`: IP addresses, and host names that are
+//! resolved again and again.
+//!
+//! Lookups go to the resolver helper (`node::resolver`) without blocking:
+//! each name is looked up every [`REFRESH`], at most one lookup per name at
+//! a time, sooner after a failed lookup (with backoff), and sooner when a
+//! handshake to a peer with names fails ([`Names::refresh`]). A failed
+//! lookup keeps the addresses from the last one that worked.
+
+use std::{
+    collections::BTreeMap,
+    io,
+    net::{Ipv6Addr, SocketAddr},
+    time::{Duration, Instant},
+};
+
+use crate::controlplane::message::{MAX_ADDRS, is_usable};
+
+/// How often a name is looked up again.
+pub const REFRESH: Duration = Duration::from_secs(5 * 60);
+/// After a failed lookup: the first retry, doubling up to [`REFRESH`].
+const RETRY: Duration = Duration::from_secs(5);
+/// After a failed handshake, a name is looked up again if its last lookup
+/// is at least this old.
+const MIN_REFRESH: Duration = Duration::from_secs(30);
+
+/// A host name and the port to use with its addresses.
+pub type Name = (String, u16);
+
+/// The `[hosts]` section: per peer, IP addresses and host names.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Hosts {
+    pub addrs: BTreeMap<Ipv6Addr, Vec<SocketAddr>>,
+    pub names: BTreeMap<Ipv6Addr, Vec<Name>>,
+}
+
+/// Sends lookups (to the resolver helper). Never blocks.
+pub trait Lookups: Send {
+    fn send(&self, id: u32, name: &str, port: u16) -> io::Result<()>;
+}
+
+/// A lookup's result.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Resolved {
+    pub id: u32,
+    /// The addresses (at least one), or why there are none.
+    pub result: Result<Vec<SocketAddr>, String>,
+}
+
+struct Entry {
+    /// From the last lookup that worked.
+    addrs: Vec<SocketAddr>,
+    /// The ID of the lookup in progress.
+    pending: Option<u32>,
+    /// When to look it up next (if none is in progress).
+    next: Instant,
+    /// When the last lookup finished.
+    done: Option<Instant>,
+    /// Lookups that failed since the last that worked.
+    failures: u32,
+}
+
+impl Entry {
+    fn new(now: Instant) -> Entry {
+        Entry {
+            addrs: Vec::new(),
+            pending: None,
+            next: now,
+            done: None,
+            failures: 0,
+        }
+    }
+}
+
+/// The host names of `[hosts]`, and what they resolved to.
+pub struct Names {
+    /// `None` without a resolver (no names configured at startup, or the
+    /// helper is gone).
+    lookups: Option<Box<dyn Lookups>>,
+    peers: BTreeMap<Ipv6Addr, Vec<Name>>,
+    entries: BTreeMap<Name, Entry>,
+    next_id: u32,
+}
+
+impl Names {
+    pub fn new(
+        lookups: Option<Box<dyn Lookups>>,
+        peers: BTreeMap<Ipv6Addr, Vec<Name>>,
+        now: Instant,
+    ) -> Names {
+        let mut names = Names {
+            lookups,
+            peers: BTreeMap::new(),
+            entries: BTreeMap::new(),
+            next_id: 0,
+        };
+        names.set(peers, now);
+        names
+    }
+
+    /// Replace the configured names (on reload): names that stay keep their
+    /// addresses and schedule, new ones are looked up right away.
+    pub fn set(&mut self, peers: BTreeMap<Ipv6Addr, Vec<Name>>, now: Instant) {
+        let mut entries = BTreeMap::new();
+        for name in peers.values().flatten() {
+            let entry = self.entries.remove(name).unwrap_or_else(|| Entry::new(now));
+            entries.insert(name.clone(), entry);
+        }
+        self.entries = entries;
+        self.peers = peers;
+    }
+
+    /// The resolved addresses of `peer`'s names.
+    pub fn addrs(&self, peer: Ipv6Addr) -> impl Iterator<Item = SocketAddr> + '_ {
+        self.peers
+            .get(&peer)
+            .into_iter()
+            .flatten()
+            .filter_map(|name| self.entries.get(name))
+            .flat_map(|e| e.addrs.iter().copied())
+    }
+
+    /// Whether `peer` has names, but none resolved (yet).
+    pub fn unresolved(&self, peer: Ipv6Addr) -> bool {
+        self.peers.contains_key(&peer) && self.addrs(peer).next().is_none()
+    }
+
+    /// When the next lookup is due.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.lookups.as_ref()?;
+        self.entries
+            .values()
+            .filter(|e| e.pending.is_none())
+            .map(|e| e.next)
+            .min()
+    }
+
+    /// Send the lookups that are due.
+    pub fn poll(&mut self, now: Instant) {
+        let Some(lookups) = &self.lookups else {
+            return;
+        };
+        let mut lost = false;
+        for ((name, port), entry) in &mut self.entries {
+            if entry.pending.is_some() || now < entry.next {
+                continue;
+            }
+            let id = self.next_id;
+            match lookups.send(id, name, *port) {
+                Ok(()) => {
+                    self.next_id = self.next_id.wrapping_add(1);
+                    entry.pending = Some(id);
+                }
+                // the helper is busy: later
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    entry.next = now + RETRY;
+                }
+                Err(e) => {
+                    eprintln!("the resolver is gone, host names won't be resolved anymore: {e}");
+                    lost = true;
+                    break;
+                }
+            }
+        }
+        if lost {
+            self.lost();
+        }
+    }
+
+    /// A handshake to `peer` failed: look its names up again soon, unless
+    /// that happened only recently.
+    pub fn refresh(&mut self, peer: Ipv6Addr, now: Instant) {
+        for name in self.peers.get(&peer).into_iter().flatten() {
+            if let Some(entry) = self.entries.get_mut(name) {
+                let soon = entry.done.map_or(now, |d| d + MIN_REFRESH).max(now);
+                entry.next = entry.next.min(soon);
+            }
+        }
+    }
+
+    /// Handle a lookup's result. Returns the peers whose addresses changed.
+    pub fn resolved(&mut self, resolved: Resolved, now: Instant) -> Vec<Ipv6Addr> {
+        let Some((name, entry)) = self
+            .entries
+            .iter_mut()
+            .find(|(_, e)| e.pending == Some(resolved.id))
+        else {
+            // removed by a reload meanwhile
+            return Vec::new();
+        };
+        entry.pending = None;
+        entry.done = Some(now);
+        let addrs = resolved.result.and_then(|addrs| {
+            let usable: Vec<SocketAddr> = addrs
+                .into_iter()
+                .filter(is_usable)
+                .take(MAX_ADDRS)
+                .collect();
+            if usable.is_empty() {
+                Err("no usable addresses".into())
+            } else {
+                Ok(usable)
+            }
+        });
+        let changed = match addrs {
+            Ok(addrs) => {
+                entry.failures = 0;
+                entry.next = now + REFRESH;
+                if addrs == entry.addrs {
+                    false
+                } else {
+                    let list: Vec<String> = addrs.iter().map(ToString::to_string).collect();
+                    eprintln!("{} resolved to {}", name.0, list.join(", "));
+                    entry.addrs = addrs;
+                    true
+                }
+            }
+            Err(e) => {
+                // only the first failure in a row, not every retry
+                if entry.failures == 0 {
+                    let keeping = if entry.addrs.is_empty() {
+                        ""
+                    } else {
+                        ", keeping the previous addresses"
+                    };
+                    eprintln!("can't resolve {} (retrying{keeping}): {e}", name.0);
+                }
+                let backoff = RETRY.saturating_mul(1 << entry.failures.min(16));
+                entry.failures = entry.failures.saturating_add(1);
+                entry.next = now + backoff.min(REFRESH);
+                false
+            }
+        };
+        if !changed {
+            return Vec::new();
+        }
+        let name = name.clone();
+        self.peers
+            .iter()
+            .filter(|(_, names)| names.contains(&name))
+            .map(|(&peer, _)| peer)
+            .collect()
+    }
+
+    /// The helper is gone: names keep their last addresses.
+    pub fn lost(&mut self) {
+        self.lookups = None;
+        for entry in self.entries.values_mut() {
+            entry.pending = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    type Sent = Arc<Mutex<Vec<(u32, String, u16)>>>;
+
+    struct Recorder(Sent, Option<io::ErrorKind>);
+
+    impl Lookups for Recorder {
+        fn send(&self, id: u32, name: &str, port: u16) -> io::Result<()> {
+            if let Some(kind) = self.1 {
+                return Err(kind.into());
+            }
+            self.0.lock().unwrap().push((id, name.into(), port));
+            Ok(())
+        }
+    }
+
+    fn peer(n: u16) -> Ipv6Addr {
+        Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, n)
+    }
+
+    fn name(s: &str) -> Name {
+        (s.into(), 4242)
+    }
+
+    fn addr(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    fn setup(error: Option<io::ErrorKind>) -> (Names, Sent, Instant) {
+        let sent = Sent::default();
+        let now = Instant::now();
+        let peers = [
+            (peer(1), vec![name("a.example"), name("b.example")]),
+            (peer(2), vec![name("b.example")]),
+        ]
+        .into();
+        let names = Names::new(Some(Box::new(Recorder(sent.clone(), error))), peers, now);
+        (names, sent, now)
+    }
+
+    fn take(sent: &Sent) -> Vec<(u32, String, u16)> {
+        std::mem::take(&mut *sent.lock().unwrap())
+    }
+
+    #[test]
+    fn looks_up_each_name_once_and_refreshes() {
+        let (mut names, sent, now) = setup(None);
+        assert_eq!(names.next_deadline(), Some(now));
+        assert!(names.unresolved(peer(1)));
+        names.poll(now);
+        let requests = take(&sent);
+        // b.example is shared, and looked up once
+        assert_eq!(requests.len(), 2);
+        assert_eq!(names.next_deadline(), None);
+        // nothing new while the lookups are in progress
+        names.poll(now + REFRESH);
+        assert!(take(&sent).is_empty());
+
+        let b = requests.iter().find(|r| r.1 == "b.example").unwrap().0;
+        let changed = names.resolved(
+            Resolved {
+                id: b,
+                result: Ok(vec![addr("192.0.2.2:4242"), addr("0.0.0.0:4242")]),
+            },
+            now,
+        );
+        assert_eq!(changed, [peer(1), peer(2)]);
+        // unusable addresses are dropped
+        assert_eq!(
+            names.addrs(peer(2)).collect::<Vec<_>>(),
+            [addr("192.0.2.2:4242")]
+        );
+        assert!(!names.unresolved(peer(1)));
+        assert_eq!(names.next_deadline(), Some(now + REFRESH));
+
+        // the same addresses again: no change
+        names.poll(now + REFRESH);
+        let again = take(&sent);
+        assert_eq!(again.len(), 1);
+        let changed = names.resolved(
+            Resolved {
+                id: again[0].0,
+                result: Ok(vec![addr("192.0.2.2:4242")]),
+            },
+            now + REFRESH,
+        );
+        assert!(changed.is_empty());
+    }
+
+    #[test]
+    fn failures_keep_addresses_and_back_off() {
+        let (mut names, sent, now) = setup(None);
+        names.poll(now);
+        let requests = take(&sent);
+        let a = requests.iter().find(|r| r.1 == "a.example").unwrap().0;
+        names.resolved(
+            Resolved {
+                id: a,
+                result: Ok(vec![addr("192.0.2.1:4242")]),
+            },
+            now,
+        );
+        let mut t = now + REFRESH;
+        let mut delays = Vec::new();
+        for _ in 0..4 {
+            names.poll(t);
+            let id = take(&sent).iter().find(|r| r.1 == "a.example").unwrap().0;
+            names.resolved(
+                Resolved {
+                    id,
+                    result: Err("Try again".into()),
+                },
+                t,
+            );
+            let next = names.entries[&name("a.example")].next;
+            delays.push(next - t);
+            t = next;
+        }
+        assert_eq!(delays, [RETRY, RETRY * 2, RETRY * 4, RETRY * 8]);
+        assert_eq!(
+            names.addrs(peer(1)).collect::<Vec<_>>(),
+            [addr("192.0.2.1:4242")]
+        );
+    }
+
+    #[test]
+    fn failed_handshakes_refresh_soon() {
+        let (mut names, sent, now) = setup(None);
+        names.poll(now);
+        for (id, _, _) in take(&sent) {
+            names.resolved(
+                Resolved {
+                    id,
+                    result: Ok(vec![addr("192.0.2.1:4242")]),
+                },
+                now,
+            );
+        }
+        // not right after the last lookup, but MIN_REFRESH after it
+        names.refresh(peer(2), now + Duration::from_secs(1));
+        assert_eq!(names.next_deadline(), Some(now + MIN_REFRESH));
+        names.poll(now + MIN_REFRESH);
+        let requests = take(&sent);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].1, "b.example");
+    }
+
+    #[test]
+    fn reload_keeps_known_names() {
+        let (mut names, sent, now) = setup(None);
+        names.poll(now);
+        let requests = take(&sent);
+        let a = requests.iter().find(|r| r.1 == "a.example").unwrap().0;
+        let b = requests.iter().find(|r| r.1 == "b.example").unwrap().0;
+        names.resolved(
+            Resolved {
+                id: a,
+                result: Ok(vec![addr("192.0.2.1:4242")]),
+            },
+            now,
+        );
+        names.set(
+            [
+                (peer(1), vec![name("a.example")]),
+                (peer(3), vec![name("c.example")]),
+            ]
+            .into(),
+            now,
+        );
+        assert_eq!(names.addrs(peer(1)).count(), 1);
+        assert!(names.unresolved(peer(3)));
+        // b's lookup, still in progress at the reload, is ignored
+        let late = Resolved {
+            id: b,
+            result: Ok(vec![addr("192.0.2.2:4242")]),
+        };
+        assert!(names.resolved(late, now).is_empty());
+        names.poll(now);
+        assert_eq!(take(&sent).len(), 1);
+    }
+
+    #[test]
+    fn busy_resolver_retries_and_lost_resolver_stops() {
+        let (mut names, _, now) = setup(Some(io::ErrorKind::WouldBlock));
+        names.poll(now);
+        assert_eq!(names.next_deadline(), Some(now + RETRY));
+        let (mut names, _, now) = setup(Some(io::ErrorKind::BrokenPipe));
+        names.poll(now);
+        assert_eq!(names.next_deadline(), None);
+    }
+}

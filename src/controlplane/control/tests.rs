@@ -85,6 +85,8 @@ struct Node {
     back: Vec<Vec<u8>>,
     rx: RxStats,
     tx: TxStats,
+    /// Host name lookups the node sent.
+    lookups: SentLookups,
 }
 
 #[derive(Debug)]
@@ -117,7 +119,8 @@ struct Sim {
 struct NodeSpec {
     overlay: &'static str,
     addr: &'static str,
-    /// Static host map entries: (overlay, endpoints).
+    /// Static host map entries: (overlay, endpoints), each an IP address or a
+    /// host name with port.
     hosts: Vec<(&'static str, Vec<&'static str>)>,
     lighthouse: Lighthouses,
     relay: Relays,
@@ -208,17 +211,33 @@ fn make_identity(cas: &[SigningKey], spec: &NodeSpec) -> Identity {
     }
 }
 
+type SentLookups = Arc<Mutex<Vec<(u32, String, u16)>>>;
+
+/// Records the lookups a node sends; the test answers them.
+struct RecordLookups(SentLookups);
+
+impl Lookups for RecordLookups {
+    fn send(&self, id: u32, name: &str, port: u16) -> std::io::Result<()> {
+        self.0.lock().unwrap().push((id, name.into(), port));
+        Ok(())
+    }
+}
+
 fn make_settings(spec: &NodeSpec) -> Settings {
-    let hosts = spec
-        .hosts
-        .iter()
-        .map(|(o, eps)| {
-            (
-                o.parse().unwrap(),
-                eps.iter().map(|e| e.parse().unwrap()).collect(),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
+    let mut hosts = Hosts::default();
+    for (overlay, entries) in &spec.hosts {
+        let overlay: Ipv6Addr = overlay.parse().unwrap();
+        for entry in entries {
+            match entry.parse() {
+                Ok(addr) => hosts.addrs.entry(overlay).or_default().push(addr),
+                Err(_) => {
+                    let (name, port) = entry.rsplit_once(':').unwrap();
+                    let name = (name.to_string(), port.parse().unwrap());
+                    hosts.names.entry(overlay).or_default().push(name);
+                }
+            }
+        }
+    }
     Settings {
         hosts,
         lighthouse: spec.lighthouse.clone(),
@@ -248,6 +267,7 @@ fn make_node(cas: &[SigningKey], spec: NodeSpec, start: Instant) -> Node {
         epoch: start,
     }));
     let io = TestIo::default();
+    let lookups = SentLookups::default();
     Node {
         addr: spec.addr.parse().unwrap(),
         aliases: spec.aliases.iter().map(|a| a.parse().unwrap()).collect(),
@@ -260,8 +280,10 @@ fn make_node(cas: &[SigningKey], spec: NodeSpec, start: Instant) -> Node {
             shared,
             Box::new(io.clone()),
             make_settings(&spec),
+            Some(Box::new(RecordLookups(lookups.clone()))),
             start,
         ),
+        lookups,
         spec,
         shared,
         events: control_rx,
@@ -1027,6 +1049,43 @@ fn lighthouse_introduces_peers() {
         Some(addr("198.51.100.3:30003"))
     );
     assert!(sim.nodes[1].control.lookups.is_empty());
+}
+
+#[test]
+fn lighthouse_by_host_name() {
+    let mut sim = lighthouse_net(|i, spec| {
+        if i == 1 {
+            spec.hosts = vec![("fd00::1", vec!["lh.example:4242"])];
+        }
+    });
+    sim.advance(Duration::from_secs(1));
+    // B connects by IP address, A waits for the name to resolve
+    assert_eq!(sim.tunnels(2, 0), 1);
+    assert_eq!(sim.tunnels(1, 0), 0);
+    let sent = std::mem::take(&mut *sim.nodes[1].lookups.lock().unwrap());
+    assert_eq!(sent.len(), 1);
+    let (id, name, port) = sent[0].clone();
+    assert_eq!((name.as_str(), port), ("lh.example", 4242));
+    for node in [0, 2] {
+        assert!(sim.nodes[node].lookups.lock().unwrap().is_empty());
+    }
+
+    // once it resolves, A connects to the lighthouse right away, not only
+    // at its next report
+    let now = sim.now;
+    sim.nodes[1].control.handle_resolved(
+        Resolved {
+            id,
+            result: Ok(vec![addr("10.0.0.1:4242")]),
+        },
+        now,
+    );
+    sim.collect(1);
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.tunnels(1, 0), 1);
+    sim.send(1, 2, b"hello B");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(2), [b"hello B".to_vec()]);
 }
 
 #[test]

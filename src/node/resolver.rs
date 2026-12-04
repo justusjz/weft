@@ -26,7 +26,7 @@
 //! - Once set up, the helper sends one message: 0 when ready, otherwise 1
 //!   and why it failed (UTF-8), and exits.
 //! - Request: ID (u32), port (u16), host name (ASCII, see [`is_valid_name`]).
-//! - Reply: ID (u32), then 0 and up to [`MAX_ADDRS`] addresses, each an IPv6
+//! - Resolved: ID (u32), then 0 and up to [`MAX_ADDRS`] addresses, each an IPv6
 //!   address (IPv4 mapped into IPv6) of 16 bytes, port (u16) and scope ID
 //!   (u32); or 1 and an error message (UTF-8).
 //!
@@ -35,14 +35,12 @@
 //! every reply strictly: the helper parses DNS replies from the network,
 //! so it's the more exposed of the two.
 
-// until [hosts] takes host names (the next step)
-#![allow(dead_code)]
-
 use std::{
     collections::BTreeMap,
     io::{self, Read},
     net::{Ipv6Addr, SocketAddr, SocketAddrV6, ToSocketAddrs},
     os::fd::{AsFd, OwnedFd},
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::Arc,
@@ -61,7 +59,10 @@ use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, SeccompRule};
 use socket2::{Domain, Socket, Type};
 
 use crate::{
-    controlplane::message::MAX_ADDRS,
+    controlplane::{
+        hosts::{Lookups, Resolved},
+        message::MAX_ADDRS,
+    },
     node::{
         memory,
         sandbox::{drop_bounding, error, masked, rule},
@@ -96,14 +97,6 @@ pub fn is_valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-/// A lookup's result.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Reply {
-    pub id: u32,
-    /// The addresses (at least one), or why there are none.
-    pub result: Result<Vec<SocketAddr>, String>,
-}
-
 fn encode_request(id: u32, name: &str, port: u16) -> Vec<u8> {
     let mut msg = Vec::with_capacity(6 + name.len());
     msg.extend_from_slice(&id.to_be_bytes());
@@ -125,7 +118,7 @@ fn decode_request(msg: &[u8]) -> Option<(u32, String, u16)> {
     })
 }
 
-fn encode_reply(reply: &Reply) -> Vec<u8> {
+fn encode_reply(reply: &Resolved) -> Vec<u8> {
     let mut msg = Vec::with_capacity(MAX_MESSAGE_LEN);
     msg.extend_from_slice(&reply.id.to_be_bytes());
     match &reply.result {
@@ -150,7 +143,7 @@ fn encode_reply(reply: &Reply) -> Vec<u8> {
 }
 
 /// Decode a reply from the helper, rejecting anything malformed.
-fn decode_reply(msg: &[u8]) -> Option<Reply> {
+fn decode_reply(msg: &[u8]) -> Option<Resolved> {
     let (id, rest) = msg.split_first_chunk::<4>()?;
     let (&status, rest) = rest.split_first()?;
     let result = match status {
@@ -176,7 +169,7 @@ fn decode_reply(msg: &[u8]) -> Option<Reply> {
         FAILED if rest.len() <= MAX_ERROR_LEN => Err(std::str::from_utf8(rest).ok()?.into()),
         _ => return None,
     };
-    Some(Reply {
+    Some(Resolved {
         id: u32::from_be_bytes(*id),
         result,
     })
@@ -223,7 +216,7 @@ pub struct Resolver {
 /// switches users, but enters no Landlock or seccomp sandbox.
 pub fn spawn(sandbox: bool) -> io::Result<Resolver> {
     let mut command = Command::new("/proc/self/exe");
-    command.arg("resolver");
+    command.arg0("weft").arg("resolver");
     if !sandbox {
         command.arg("--no-sandbox");
     }
@@ -306,6 +299,12 @@ impl Requests {
     }
 }
 
+impl Lookups for Requests {
+    fn send(&self, id: u32, name: &str, port: u16) -> io::Result<()> {
+        Requests::send(self, id, name, port)
+    }
+}
+
 /// Receives the helper's replies.
 pub struct Replies {
     socket: Arc<Socket>,
@@ -316,7 +315,7 @@ impl Replies {
     /// The next reply, blocking; `None` once the helper has exited. A
     /// malformed reply is an error: the helper is broken or compromised,
     /// and shouldn't be trusted with anything anymore.
-    pub fn recv(&self) -> io::Result<Option<Reply>> {
+    pub fn recv(&self) -> io::Result<Option<Resolved>> {
         match recv(&self.socket)? {
             None => Ok(None),
             Some(msg) => decode_reply(&msg)
@@ -335,6 +334,8 @@ impl Replies {
 /// the node closes its end.
 pub fn helper_main(sandbox: bool) -> io::Result<()> {
     let socket = stdin_socket()?;
+    // executed as /proc/self/exe, it would show up as "exe"
+    nix::sys::prctl::set_name(c"weft-resolver")?;
     start(&socket, sandbox)?;
     serve(socket)
 }
@@ -651,7 +652,7 @@ fn serve(socket: Socket) -> io::Result<()> {
         thread::Builder::new()
             .name("resolve".into())
             .spawn(move || {
-                let reply = Reply {
+                let reply = Resolved {
                     id,
                     result: resolve(&name, port),
                 };
@@ -718,14 +719,14 @@ mod tests {
             SocketAddrV6::new("fe80::1".parse().unwrap(), 4242, 0, 3).into(),
         ];
         for result in [Ok(addrs), Err("Name or service not known".to_string())] {
-            let reply = Reply { id: 9, result };
+            let reply = Resolved { id: 9, result };
             assert_eq!(decode_reply(&encode_reply(&reply)), Some(reply));
         }
         // too many addresses are cut off when encoding
         let many: Vec<SocketAddr> = (1..=20)
             .map(|i| SocketAddr::new([192, 0, 2, i].into(), 1))
             .collect();
-        let reply = decode_reply(&encode_reply(&Reply {
+        let reply = decode_reply(&encode_reply(&Resolved {
             id: 1,
             result: Ok(many),
         }))
@@ -733,7 +734,7 @@ mod tests {
         assert_eq!(reply.result.unwrap().len(), MAX_ADDRS);
         // a long error message is cut off at a character boundary
         let long = "ä".repeat(150);
-        let reply = decode_reply(&encode_reply(&Reply {
+        let reply = decode_reply(&encode_reply(&Resolved {
             id: 1,
             result: Err(long),
         }))
@@ -743,7 +744,7 @@ mod tests {
 
     #[test]
     fn malformed_replies() {
-        let ok = encode_reply(&Reply {
+        let ok = encode_reply(&Resolved {
             id: 1,
             result: Ok(vec!["192.0.2.1:1".parse().unwrap()]),
         });

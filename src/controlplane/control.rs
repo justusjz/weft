@@ -22,6 +22,7 @@ use crate::{
             Established, HandshakeError, Identity, Initiator, Responder, reject_reason_text,
             respond,
         },
+        hosts::{Hosts, Lookups, Names, Resolved},
         message::{MAX_ADDRS, Message},
         packet::{
             Body, FRAGMENT_PAYLOAD, HandshakeId, Header, NO_COOKIE, NO_RESPONDER_ID, Packet,
@@ -137,8 +138,8 @@ pub struct Relays {
 
 /// Everything configurable about the control thread.
 pub struct Settings {
-    /// Static underlay addresses of peers.
-    pub hosts: BTreeMap<Ipv6Addr, Vec<SocketAddr>>,
+    /// Static underlay addresses and host names of peers.
+    pub hosts: Hosts,
     pub lighthouse: Lighthouses,
     pub relay: Relays,
     /// Inbound firewall rules.
@@ -359,7 +360,10 @@ pub struct Control {
     /// An instant and the Unix time at that instant: all times are derived
     /// from the `now` passed in, so that tests can control them.
     clock: (Instant, u64),
+    /// Static underlay addresses of peers, from `[hosts]`.
     hosts: BTreeMap<Ipv6Addr, Vec<SocketAddr>>,
+    /// Host names of peers, from `[hosts]`.
+    names: Names,
     lighthouse: Lighthouses,
     relay: Relays,
     rules: Rules,
@@ -392,6 +396,7 @@ impl Control {
         shared: &'static Shared,
         io: Box<dyn ControlIo>,
         settings: Settings,
+        lookups: Option<Box<dyn Lookups>>,
         now: Instant,
     ) -> Control {
         let Settings {
@@ -408,7 +413,8 @@ impl Control {
             shared,
             io,
             clock: (now, unix_now()),
-            hosts,
+            hosts: hosts.addrs,
+            names: Names::new(lookups, hosts.names, now),
             lighthouse,
             relay,
             rules,
@@ -457,6 +463,7 @@ impl Control {
         events: Receiver<ControlEvent>,
         handshakes: Receiver<ControlEvent>,
         mut reloads: Receiver<Reload>,
+        mut resolved: Receiver<Resolved>,
     ) {
         loop {
             self.round(&events, &handshakes);
@@ -475,6 +482,14 @@ impl Control {
                 recv(reloads) -> reload => match reload {
                     Ok(reload) => self.reload(reload, Instant::now()),
                     Err(_) => reloads = crossbeam_channel::never(),
+                },
+                recv(resolved) -> result => match result {
+                    Ok(result) => self.handle_resolved(result, Instant::now()),
+                    Err(_) => {
+                        // the resolver is gone (its thread said why)
+                        self.names.lost();
+                        resolved = crossbeam_channel::never();
+                    }
                 },
                 default(timeout) => {}
             }
@@ -511,7 +526,8 @@ impl Control {
             || lighthouse.am_lighthouse != self.lighthouse.am_lighthouse
             || lighthouse.advertise != self.lighthouse.advertise;
         self.identity = identity;
-        self.hosts = hosts;
+        self.hosts = hosts.addrs;
+        self.names.set(hosts.names, now);
         self.rules = rules;
         // existing tunnels keep their lifetime
         self.timers = timers;
@@ -593,6 +609,7 @@ impl Control {
             .chain(self.reports_lighthouses().then_some(self.next_report))
             .chain(self.punches.iter().map(|p| p.next))
             .chain((!self.relay.relays.is_empty()).then_some(self.next_registration))
+            .chain(self.names.next_deadline())
             .fold(self.next_scan.min(self.next_expiry), Instant::min)
     }
 
@@ -975,6 +992,8 @@ impl Control {
             {
                 eprintln!("no tunnel to {peer}: handshake failed");
                 drop(self.shared.pending.take(&peer));
+                // its host names may point somewhere else by now
+                self.names.refresh(peer, now);
             }
         }
     }
@@ -987,7 +1006,7 @@ impl Control {
         {
             return;
         }
-        let mut addrs = self.hosts.get(&peer).cloned().unwrap_or_default();
+        let mut addrs = self.host_addrs(peer);
         let mut relays = Vec::new();
         if self.lighthouse.am_lighthouse {
             for addr in self.locate(peer) {
@@ -1011,9 +1030,38 @@ impl Control {
                 );
                 self.query(peer, now);
             }
+        } else if self.names.unresolved(peer) {
+            eprintln!("no tunnel to {peer} yet: its host names aren't resolved");
+            drop(self.shared.pending.take(&peer));
         } else {
             eprintln!("no tunnel to {peer}: no known endpoint");
             drop(self.shared.pending.take(&peer));
+        }
+    }
+
+    /// `peer`'s addresses from `[hosts]`: IP addresses, then what its host
+    /// names resolved to.
+    fn host_addrs(&self, peer: Ipv6Addr) -> Vec<SocketAddr> {
+        let mut addrs = self.hosts.get(&peer).cloned().unwrap_or_default();
+        for addr in self.names.addrs(peer) {
+            if !addrs.contains(&addr) {
+                addrs.push(addr);
+            }
+        }
+        addrs
+    }
+
+    /// A host name lookup finished. Lighthouses and relays whose addresses
+    /// changed are connected to right away if there's no tunnel to them
+    /// (we'd only try again at the next report or registration); other
+    /// peers once there's traffic for them.
+    pub fn handle_resolved(&mut self, resolved: Resolved, now: Instant) {
+        for peer in self.names.resolved(resolved, now) {
+            let wanted =
+                self.lighthouse.lighthouses.contains(&peer) || self.relay.relays.contains(&peer);
+            if wanted && self.shared.table.with_overlay(&peer, |_| ()).is_none() {
+                self.need_tunnel(peer, now);
+            }
         }
     }
 
@@ -1069,7 +1117,7 @@ impl Control {
         if !current.is_relayed() {
             direct.push(current);
         }
-        for &addr in self.hosts.get(&peer).into_iter().flatten().chain(&known) {
+        for &addr in self.host_addrs(peer).iter().chain(&known) {
             let addr = Endpoint::from(addr);
             if !direct.iter().any(|d| d.same_path(&addr)) {
                 direct.push(addr);
@@ -1332,6 +1380,7 @@ impl Control {
     // --- timers --------------------------------------------------------
 
     pub fn handle_timeouts(&mut self, now: Instant) {
+        self.names.poll(now);
         let ids: Vec<HandshakeId> = self.sessions.keys().copied().collect();
         for id in ids {
             let session = self.sessions.get_mut(&id).unwrap();
@@ -1476,7 +1525,7 @@ impl Control {
         {
             add(addr);
         }
-        for &addr in self.hosts.get(&overlay).into_iter().flatten() {
+        for addr in self.host_addrs(overlay) {
             add(addr);
         }
         addrs

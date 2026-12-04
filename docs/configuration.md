@@ -119,7 +119,7 @@ Weft doesn't start with its own certificate blocked.
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `[hosts]` | none | Fixed underlay addresses of peers, by overlay address: `"fd00::2" = ["198.51.100.7:4242", "[2001:db8::7]:4242"]`. All addresses of a peer are tried at once |
+| `[hosts]` | none | Fixed underlay addresses of peers, by overlay address: IP addresses or host names, each with a port: `"fd00::2" = ["198.51.100.7:4242", "[2001:db8::7]:4242", "weft.example.org:4242"]`. All addresses of a peer are tried at once |
 | `lighthouses` | none | Overlay addresses of the lighthouses. Each needs an entry in `[hosts]` |
 | `am_lighthouse` | `false` | Whether this node is a lighthouse |
 | `advertise` | none | Underlay addresses to report to the lighthouses in addition to the one they see, e.g. a port forwarding. At most 8, and only addresses that can be sent to (not unspecified, multicast, broadcast or port 0) |
@@ -129,7 +129,26 @@ the lighthouses, which know every node's address as seen from the outside (behin
 NAT's address), plus advertised addresses. Lighthouses also make nodes behind NATs punch holes
 for each other, so most NATs are no obstacle.
 
-`[hosts]` takes IP addresses only, no host names.
+### Host Names
+
+Host names in `[hosts]` are resolved like any other program's (with `/etc/hosts`, DNS or whatever
+else the system uses), to all their IPv4 and IPv6 addresses, at most 8 per name. Weft looks each
+name up again every 5 minutes, and sooner when a handshake to the peer fails (at most every 30
+seconds); a failed lookup keeps the addresses from the last one that worked, and is retried with
+backoff. A name that doesn't resolve at startup doesn't keep Weft from starting: it logs the
+failure and keeps trying.
+
+DNS answers aren't authenticated, but that doesn't weaken Weft: every handshake authenticates the
+peer by its certificate, so a forged answer can only make a peer unreachable, as anyone who can
+tamper with the traffic could anyway.
+
+Weft resolves names in a separate process, `weft-resolver`, which it starts (only if `[hosts]` has
+host names) before entering its sandbox: the sandboxed process can't read `/etc/resolv.conf` and
+the like. The resolver runs as user `nobody` (65534) without capabilities, so it can't read
+root's files (e.g. `/etc/shadow`), and sandboxes itself too: it can only read `/etc` and the
+system's libraries, and make the system calls name resolution needs. So Weft must be started as
+root to use host names (in a user namespace, user 65534 must be mapped), and refuses to start
+otherwise. Adding the first host name on reload needs a restart.
 
 ### Relays
 
@@ -210,6 +229,8 @@ error and keeps running with the old configuration. Otherwise:
 - A new certificate or key of this node is used for new handshakes, and all tunnels are rekeyed
   right away, so that peers see it (e.g. new groups).
 - Changed hosts, lighthouses, relays and advertised addresses take effect for new connections.
+  New host names are looked up right away (if there were host names at startup, see "Host
+  Names").
 - A changed tunnel lifetime applies to new tunnels.
 
 These need a restart, and keep their old values until then (Weft logs a warning): `listen`,
