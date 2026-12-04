@@ -1,0 +1,36 @@
+# Daily check of the dependencies against new RustSec advisories, so that a
+# vulnerability published after the last push doesn't go unnoticed. Only
+# advisories: licenses and sources only change with commits, which ci.yml
+# checks.
+#
+# Scheduled workflows run on the default branch only. Notifications about
+# failures go to whoever last changed the cron line. In a public repository,
+# GitHub disables them after 60 days without activity in the repository,
+# apparently without a warning; re-enable them in the Actions tab, or with
+# `gh workflow enable advisories.yml`.
+name: Advisories
+
+on:
+  schedule:
+    # an odd minute: runs at the start of an hour are often delayed or dropped
+    - cron: "37 5 * * *"
+  # to check right away, e.g. when an advisory has just been published
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # as in ci.yml: built from crates.io, not downloaded unverified
+      - run: cargo install --locked cargo-deny@0.22.2
+      - run: cargo deny --log-level warn check advisories
