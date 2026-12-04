@@ -1,0 +1,357 @@
+theory Weft
+begin
+
+/*
+ * Symbolic model of the Weft handshake (docs/wire-format.md, "Handshake").
+ *
+ *   1. I -> R: offered AEADs, timestamp, tunnel ID, responder address,
+ *              ephemeral public key, I's certificate
+ *   2. R -> I: body = (AEAD, tunnel ID, ciphertext, R's certificate),
+ *              R's signature over H(msg1 || body)
+ *   3. I -> R: I's signature over H(msg1 || msg2)
+ *
+ * The rules are named after the functions in src/controlplane/handshake.rs.
+ *
+ * Run with:
+ *
+ *   tamarin-prover interactive verification/
+ *
+ * verification/mutants.py checks that the lemmas can fail: it weakens the
+ * protocol in several ways and expects specific lemmas to be falsified.
+ *
+ * Abstractions:
+ * - One abstract KEM and one abstract signature scheme, and no KEM suite or
+ *   signature algorithm fields: nothing is negotiated about them (the
+ *   initiator chooses the suite, the algorithm follows from the key), and
+ *   both signatures cover message 1 and the certificates. That the concrete
+ *   combinations (ML-KEM-768 + X25519, ML-DSA-44 + Ed25519) are secure is a
+ *   computational argument outside this model; a broken primitive is covered
+ *   by revealing the keys of the sessions or peers using it.
+ * - Likewise, there are no version fields in message 1 and the certificate:
+ *   there is only one version, and the context strings in the signatures and
+ *   the key schedule separate it from future ones.
+ * - The handshake ID, responder ID and cookie only serve the transport and
+ *   are left out: the attacker can deliver any message to any session.
+ * - Each CA is its own network, and each node trusts exactly the CA that
+ *   certified it, so certificates from other networks are rejected. Several
+ *   trusted CAs per node (e.g. during a CA rotation) aren't modeled.
+ * - Certificates carry the address and the public key; name, groups and the
+ *   validity period are local policy, and the issuer fingerprint only serves
+ *   to find the CA, so they are left out.
+ * - CA keys never leak. A leaked CA key lets the attacker certify arbitrary
+ *   keys, which breaks authentication for all later handshakes in its
+ *   network, but not the secrecy of past sessions: the CA key isn't used in
+ *   key derivation.
+ * - Within a network, each address belongs to at most one key: either an
+ *   honest node's, or one the attacker registered for itself (an insider).
+ *   Different networks may use the same addresses.
+ * - The responder's AEAD choice is a deterministic function of the offer,
+ *   pick(offer). The initiator accepts any AEAD it supports, which the model
+ *   over-approximates as any AEAD at all.
+ * - Signatures are checked by pattern matching the received signature
+ *   against what it must cover, rather than with verify(): that's equivalent
+ *   for Tamarin's ideal signatures, and lets Tamarin see from the context
+ *   string which rule could have made a signature. Weaker signature
+ *   properties (e.g. key substitution) would need verify() again.
+ * - Decapsulating a ciphertext that wasn't made for the key yields an
+ *   unrelated value (implicit rejection, as in ML-KEM).
+ * - Not modeled: that the initiator verifies R's signature before
+ *   decapsulating (it only matters computationally, against malicious
+ *   ciphertexts).
+ */
+
+builtins: hashing, signing
+
+functions:
+  kemPk/1, encaps/2, decaps/2,  // KEM
+  extract/2, expand/2,          // HKDF
+  pick/1                        // the responder's AEAD choice
+
+equations:
+  decaps(sk, encaps(k, kemPk(sk))) = k
+
+/*
+ * Everything a rule sends must have a visible structure, or Tamarin's
+ * precomputation ends in open chains (partial deconstructions). So facts
+ * store keys, not certificates, and rules rebuild certificates with these
+ * macros.
+ */
+macros:
+  certificateSigned(A, publicKey) = <'weft certificate v1', A, publicKey>,
+  certificate(A, signingKey, caKey) =
+    < <A, pk(signingKey)>
+    , sign(certificateSigned(A, pk(signingKey)), caKey) >,
+
+  // what the signatures cover
+  responderSigned(m1, body) = <'weft handshake v1 responder', h(<m1, body>)>,
+  initiatorSigned(m1, m2) = <'weft handshake v1 initiator', h(<m1, m2>)>,
+
+  // the key schedule, with th = h(<m1, m2, m3>)
+  keyIR(sharedSecret, th) =
+    expand(extract('weft v1', sharedSecret), <'weft v1 initiator to responder', th>),
+  keyRI(sharedSecret, th) =
+    expand(extract('weft v1', sharedSecret), <'weft v1 responder to initiator', th>)
+
+// Within a network, an address belongs to at most one key.
+restriction OneOwner:
+  "All ca a #i #j. Owner(ca, a) @ #i & Owner(ca, a) @ #j ==> #i = #j"
+
+/* ---------------------------------------------------------------- Setup */
+
+// A CA, i.e. a network.
+rule CA_Setup:
+  [ Fr(~caKey) ]
+  --[ CASetup(pk(~caKey)) ]->
+  [ !CA(~caKey), Out(pk(~caKey)) ]
+
+// An honest node: it generates its signing key, and a CA certifies it. The
+// node trusts that CA, and only that one.
+rule Node_Setup:
+  [ Fr(~signingKey), !CA(~caKey) ]
+  --[ Owner(pk(~caKey), $A)
+    , Certified(pk(~caKey), $A, pk(~signingKey))
+    , Honest(pk(~caKey), $A, pk(~signingKey)) ]->
+  [ !Node($A, ~signingKey, ~caKey)
+  , Out(certificate($A, ~signingKey, ~caKey)) ]
+
+// An insider: the attacker gets a certificate for a key of its own choice,
+// for an address no honest node has. Only the CA's signature is sent: the
+// attacker knows the TBS already.
+rule Insider_Setup:
+  [ In(<$E, publicKey>), !CA(~caKey) ]
+  --[ Owner(pk(~caKey), $E), Certified(pk(~caKey), $E, publicKey), Insider($E) ]->
+  [ Out(sign(certificateSigned($E, publicKey), ~caKey)) ]
+
+/* ------------------------------------------------------------ Handshake */
+
+/*
+ * The actions carry the network (the CA's public key), both identities with
+ * their keys, the AEAD offer and
+ * choice, the ephemeral public key ek, the ciphertext ct, and (once known)
+ * the transcript hash th and the keys. ek and ct identify a handshake for
+ * the reveal rules.
+ *
+ * The rules that check signatures trigger Tamarin's "Message Derivation
+ * Checks" warning for skA/skB. That's expected: they pattern-match the
+ * signer's key inside pk(...), see the header.
+ */
+
+rule I_Start:
+  let m1 = < $offer, $timestamp, $tunnelI, $B
+           , kemPk(~ephemeralKey)
+           , certificate($A, ~signingKey, ~caKey) >
+  in
+  [ !Node($A, ~signingKey, ~caKey), Fr(~ephemeralKey) ]
+  --[ IStart($A, $B, m1) ]->
+  [ St_I_AwaitMessage2($A, $B, $offer, ~signingKey, ~caKey, ~ephemeralKey, m1)
+  , !Ephemeral(~ephemeralKey)
+  , Out(m1) ]
+
+// A's certificate must be signed by B's own CA.
+rule R_Respond:
+  let certA = <<A, pk(skA)>, sign(certificateSigned(A, pk(skA)), ~caKey)>
+      m1 = <offer, timestamp, tunnelI, $B, ek, certA>
+      aead = pick(offer)
+      ct = encaps(~sharedSecret, ek)
+      body = <aead, $tunnelR, ct, certificate($B, ~signingKey, ~caKey)>
+      m2 = <body, sign(responderSigned(m1, body), ~signingKey)>
+  in
+  [ !Node($B, ~signingKey, ~caKey)
+  , In(m1)
+  , Fr(~sharedSecret) ]
+  --[ RRunning(pk(~caKey), $B, pk(~signingKey), A, pk(skA), offer, aead, ek, ct) ]->
+  [ St_R_AwaitMessage3(pk(~caKey), $B, pk(~signingKey), A, pk(skA), offer, aead, ek,
+                       ~sharedSecret, m1, m2)
+  , !SharedSecret(ct, ~sharedSecret)
+  , Out(m2) ]
+
+// B's certificate must be signed by A's own CA, and B must have signed the
+// transcript.
+rule I_HandleMessage2:
+  let certB = <<$B, pk(skB)>, sign(certificateSigned($B, pk(skB)), ~caKey)>
+      body = <aead, tunnelR, ct, certB>
+      m2 = <body, sign(responderSigned(m1, body), skB)>
+      sharedSecret = decaps(~ephemeralKey, ct)
+      m3 = sign(initiatorSigned(m1, m2), ~signingKey)
+      th = h(<m1, m2, m3>)
+  in
+  [ St_I_AwaitMessage2($A, $B, $offer, ~signingKey, ~caKey, ~ephemeralKey, m1)
+  , In(m2) ]
+  --[ IAccept(pk(~caKey), $A, pk(~signingKey), $B, pk(skB), $offer, aead,
+              kemPk(~ephemeralKey), ct, th,
+              keyIR(sharedSecret, th), keyRI(sharedSecret, th))
+    ]->
+  [ Out(m3), !Session(th, sharedSecret) ]
+
+// A must have signed the transcript.
+rule R_HandleMessage3:
+  let ct = encaps(~sharedSecret, ek)
+      m3 = sign(initiatorSigned(m1, m2), skA)
+      th = h(<m1, m2, m3>)
+  in
+  [ St_R_AwaitMessage3(net, $B, pkB, A, pk(skA), offer, aead, ek, ~sharedSecret, m1, m2)
+  , In(m3) ]
+  --[ RAccept(net, $B, pkB, A, pk(skA), offer, aead, ek, ct, th,
+              keyIR(~sharedSecret, th), keyRI(~sharedSecret, th))
+    ]->
+  [ !Session(th, ~sharedSecret) ]
+
+/* ------------------------------------------------------------- Attacker */
+
+/*
+ * Ephemeral secrets are persistent and can be revealed at any time, even
+ * after the handshake: this models a KEM broken for this handshake
+ * ("harvest now, decrypt later"), which includes memory compromise during
+ * the handshake.
+ */
+
+rule Reveal_SigningKey:
+  [ !Node(A, ~signingKey, ~caKey) ]
+  --[ RevealSigningKey(A, pk(~signingKey)) ]->
+  [ Out(~signingKey) ]
+
+// The initiator's ephemeral KEM key, identified by its public key.
+rule Reveal_Ephemeral:
+  [ !Ephemeral(~ephemeralKey) ]
+  --[ RevealEphemeral(kemPk(~ephemeralKey)) ]->
+  [ Out(~ephemeralKey) ]
+
+// The responder's encapsulated shared secret, identified by the ciphertext.
+rule Reveal_SharedSecret:
+  [ !SharedSecret(ct, ~sharedSecret) ]
+  --[ RevealSharedSecret(ct) ]->
+  [ Out(~sharedSecret) ]
+
+// A session's keys, identified by the transcript hash.
+rule Reveal_Session:
+  [ !Session(th, sharedSecret) ]
+  --[ RevealSession(th) ]->
+  [ Out(<keyIR(sharedSecret, th), keyRI(sharedSecret, th)>) ]
+
+/* -------------------------------------------------------- Helper lemmas */
+
+// The attacker only knows a CA's signature on a certificate if that CA
+// issued it. The certificate is sent in several places (Node_Setup,
+// I_Start, R_Respond), so without this lemma, proofs have to go through all
+// of them every time.
+lemma certificate_origin [reuse]:
+  "All caKey A key #c #i.
+       CASetup(pk(caKey)) @ #c
+     & KU(sign(<'weft certificate v1', A, key>, caKey)) @ #i
+   ==> Ex #j. Certified(pk(caKey), A, key) @ #j & #j < #i"
+
+/* -------------------------------------------------------- Executability */
+
+predicates:
+  NoCompromise() <=>
+      not (Ex X Y #r. RevealSigningKey(X, Y) @ #r)
+    & not (Ex X #r. RevealEphemeral(X) @ #r)
+    & not (Ex X #r. RevealSharedSecret(X) @ #r)
+    & not (Ex X #r. RevealSession(X) @ #r)
+    & not (Ex X #r. Insider(X) @ #r)
+
+// An honest handshake completes, with both peers agreeing on everything.
+lemma executable:
+  exists-trace
+  "Ex net A pkA B pkB offer aead ek ct th kIR kRI #i #j.
+       IAccept(net, A, pkA, B, pkB, offer, aead, ek, ct, th, kIR, kRI) @ #i
+     & RAccept(net, B, pkB, A, pkA, offer, aead, ek, ct, th, kIR, kRI) @ #j
+     & #i < #j
+     & not (A = B)
+     & NoCompromise()"
+
+// Two handshakes between the same peers (e.g. a rekey) both complete.
+lemma executable_twice:
+  exists-trace
+  "Ex net A pkA B pkB offer aead ek1 ct1 th1 ek2 ct2 th2 k1 k2 k3 k4 #i1 #j1 #i2 #j2.
+       IAccept(net, A, pkA, B, pkB, offer, aead, ek1, ct1, th1, k1, k2) @ #i1
+     & RAccept(net, B, pkB, A, pkA, offer, aead, ek1, ct1, th1, k1, k2) @ #j1
+     & IAccept(net, A, pkA, B, pkB, offer, aead, ek2, ct2, th2, k3, k4) @ #i2
+     & RAccept(net, B, pkB, A, pkA, offer, aead, ek2, ct2, th2, k3, k4) @ #j2
+     & not (th1 = th2)
+     & NoCompromise()"
+
+/* ------------------------------------------------------------- Security */
+
+/*
+ * Conventions: the peer's address is what a node asks for (initiator) or
+ * learns (responder). The lemmas assume that this address belongs to an
+ * honest node in the node's own network, Honest(net, address, key), and
+ * conclude that the accepted key is that node's key. (Conditioning on the
+ * accepted key instead would make the lemmas vacuous exactly when a peer
+ * accepts a wrong certificate.) That key may leak after the handshake
+ * (forward secrecy), and the own key may leak at any time (key-compromise
+ * impersonation).
+ */
+
+// The initiator's keys are secret, unless the responder's signing key
+// leaked before the handshake completed, or this handshake's KEM secrets or
+// session keys were revealed.
+lemma secrecy_initiator:
+  "All net A pkA B pkB offer aead ek ct th kIR kRI honestKey #i #h.
+       IAccept(net, A, pkA, B, pkB, offer, aead, ek, ct, th, kIR, kRI) @ #i
+     & Honest(net, B, honestKey) @ #h
+     & not (Ex #r. RevealSigningKey(B, honestKey) @ #r & #r < #i)
+     & not (Ex #r. RevealEphemeral(ek) @ #r)
+     & not (Ex #r. RevealSharedSecret(ct) @ #r)
+     & not (Ex #r. RevealSession(th) @ #r)
+   ==> not (Ex #k. K(kIR) @ #k) & not (Ex #k. K(kRI) @ #k)"
+
+// Likewise for the responder.
+lemma secrecy_responder:
+  "All net B pkB A pkA offer aead ek ct th kIR kRI honestKey #i #h.
+       RAccept(net, B, pkB, A, pkA, offer, aead, ek, ct, th, kIR, kRI) @ #i
+     & Honest(net, A, honestKey) @ #h
+     & not (Ex #r. RevealSigningKey(A, honestKey) @ #r & #r < #i)
+     & not (Ex #r. RevealEphemeral(ek) @ #r)
+     & not (Ex #r. RevealSharedSecret(ct) @ #r)
+     & not (Ex #r. RevealSession(th) @ #r)
+   ==> not (Ex #k. K(kIR) @ #k) & not (Ex #k. K(kRI) @ #k)"
+
+// When the initiator accepts, it accepted the honest responder's key, and
+// the responder ran the handshake with it, with the same offer, AEAD,
+// ephemeral key and ciphertext. The responder hasn't accepted yet at this
+// point (see no_key_confirmation_initiator).
+lemma agreement_initiator:
+  "All net A pkA B pkB offer aead ek ct th kIR kRI honestKey #i #h.
+       IAccept(net, A, pkA, B, pkB, offer, aead, ek, ct, th, kIR, kRI) @ #i
+     & Honest(net, B, honestKey) @ #h
+     & not (Ex #r. RevealSigningKey(B, honestKey) @ #r & #r < #i)
+   ==> pkB = honestKey
+     & (Ex #j. RRunning(net, B, pkB, A, pkA, offer, aead, ek, ct) @ #j & #j < #i)"
+
+// When the responder accepts, it accepted the honest initiator's key, and
+// the initiator accepted the same handshake with the same transcript and
+// keys, and no other responder session accepted it (no replays).
+lemma agreement_responder:
+  "All net B pkB A pkA offer aead ek ct th kIR kRI honestKey #i #h.
+       RAccept(net, B, pkB, A, pkA, offer, aead, ek, ct, th, kIR, kRI) @ #i
+     & Honest(net, A, honestKey) @ #h
+     & not (Ex #r. RevealSigningKey(A, honestKey) @ #r & #r < #i)
+   ==> pkA = honestKey
+     & (Ex #j. IAccept(net, A, pkA, B, pkB, offer, aead, ek, ct, th, kIR, kRI) @ #j & #j < #i)
+     & not (Ex net2 B2 pkB2 A2 pkA2 offer2 aead2 ek2 ct2 kIR2 kRI2 #i2.
+              RAccept(net2, B2, pkB2, A2, pkA2, offer2, aead2, ek2, ct2, th, kIR2, kRI2) @ #i2
+            & not (#i2 = #i))"
+
+// No AEAD downgrade: the AEAD the initiator accepts is the one an honest
+// responder chooses from the initiator's own offer.
+lemma aead_downgrade:
+  "All net A pkA B pkB offer aead ek ct th kIR kRI honestKey #i #h.
+       IAccept(net, A, pkA, B, pkB, offer, aead, ek, ct, th, kIR, kRI) @ #i
+     & Honest(net, B, honestKey) @ #h
+     & not (Ex #r. RevealSigningKey(B, honestKey) @ #r & #r < #i)
+   ==> aead = pick(offer)"
+
+// Expected: the initiator has no key confirmation. It can accept although
+// the responder never does (e.g. message 3 is dropped), even without any
+// compromise. Its first data packet confirms the keys.
+lemma no_key_confirmation_initiator:
+  exists-trace
+  "Ex net A pkA B pkB offer aead ek ct th kIR kRI #i.
+       IAccept(net, A, pkA, B, pkB, offer, aead, ek, ct, th, kIR, kRI) @ #i
+     & not (Ex net2 B2 pkB2 A2 pkA2 offer2 aead2 ek2 ct2 kIR2 kRI2 #j.
+              RAccept(net2, B2, pkB2, A2, pkA2, offer2, aead2, ek2, ct2, th, kIR2, kRI2) @ #j)
+     & NoCompromise()"
+
+end
