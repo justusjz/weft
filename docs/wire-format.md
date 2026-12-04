@@ -594,8 +594,8 @@ of unknown types are dropped.
 |-----|-----------|--------------------------------------------------------------------------|
 | 0   | `type`    | uint                                                                     |
 | 1   | `overlay` | bstr, an overlay address (16 bytes)                                      |
-| 2   | `addrs`   | array of bstr, underlay addresses: IPv6 address (IPv4 as IPv4-mapped) and port in big endian (18 bytes each), at most 32 |
-| 3   | `relays`  | array of bstr, overlay addresses (16 bytes each), at most 32; optional, absent means empty |
+| 2   | `addrs`   | array of bstr, underlay addresses: IPv6 address (IPv4 as IPv4-mapped) and port in big endian (18 bytes each), at most 8 |
+| 3   | `relays`  | array of bstr, overlay addresses (16 bytes each), at most 8; optional, absent means empty |
 
 | Type | Message  | Fields             | Direction           |
 |------|----------|--------------------|---------------------|
@@ -626,6 +626,23 @@ configured, and the peer's relays; empty lists mean it doesn't know the peer. Th
 first non-empty Answer and connects (see Relays, Connecting), and gives up once all lighthouses
 answered with empty lists. Nodes only accept Answers from lighthouses, and only lighthouses
 accept Reports and Queries.
+
+A node can report any addresses, so it can make others send to addresses it chooses: nodes that
+want to reach it send message 1 to all of its addresses at once and retransmit it until one
+answers (see Endpoints), and nodes the lighthouse asks to punch send PUNCH packets to them (see
+Hole Punching). Trying all addresses at once avoids a round trip per connection, which is why
+Weft accepts this, within limits:
+
+- Lists have at most 8 entries (addresses, and likewise relays), more than honest nodes need
+  (the address the lighthouse sees, port forwardings, LAN addresses). So a node that others want
+  to reach can make each of them send at most about 8 times its message 1 (a few KB, about 25 KB
+  with the conservative algorithms) per retransmission to addresses of its choice, and only
+  while they try to reach it.
+- PUNCH packets are a single byte, nodes punch each address only a few times at once, and the
+  answers go to the punching node, so they can't be used to probe networks.
+- Addresses nobody can send to (unspecified, multicast, IPv4 broadcast, port 0) are dropped
+  when decoding. Loopback and private addresses are kept on purpose: nodes on the same host or
+  LAN reach each other through them.
 
 ### Hole Punching
 

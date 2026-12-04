@@ -76,7 +76,7 @@ aren't carried.
 | `[hosts]` | none | Fixed underlay addresses of peers, by overlay address: `"fd00::2" = ["198.51.100.7:4242", "[2001:db8::7]:4242"]`. All addresses of a peer are tried at once |
 | `lighthouses` | none | Overlay addresses of the lighthouses. Each needs an entry in `[hosts]` |
 | `am_lighthouse` | `false` | Whether this node is a lighthouse |
-| `advertise` | none | Underlay addresses to report to the lighthouses in addition to the one they see, e.g. a port forwarding. At most 32 |
+| `advertise` | none | Underlay addresses to report to the lighthouses in addition to the one they see, e.g. a port forwarding. At most 8, and only addresses that can be sent to (not unspecified, multicast, broadcast or port 0) |
 
 Peers with an entry in `[hosts]` are contacted there directly. All other peers are looked up at
 the lighthouses, which know every node's address as seen from the outside (behind a NAT: the
@@ -89,7 +89,7 @@ for each other, so most NATs are no obstacle.
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `relays` | none | Overlay addresses of this node's relays. Each needs an entry in `[hosts]`, or lighthouses to find it |
+| `relays` | none | Overlay addresses of this node's relays, at most 8. Each needs an entry in `[hosts]`, or lighthouses to find it |
 | `am_relay` | `false` | Whether this node relays for nodes that chose it |
 
 A node that may not be reachable directly, even with hole punching (e.g. a mobile device behind

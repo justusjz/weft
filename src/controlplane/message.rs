@@ -2,7 +2,7 @@
 //! "Control Messages"): a payload starting with the type byte `0x10`,
 //! followed by a CBOR map with integer keys.
 
-use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
 use ciborium::Value;
 
@@ -26,9 +26,11 @@ const TYPE_NOT_A_RELAY: u64 = 6;
 /// Encoded size of an underlay address: IPv6 (IPv4 as IPv4-mapped) and
 /// the port in big endian.
 const ADDR_LEN: usize = 18;
-/// At most this many addresses per message, so that it always fits into a
-/// single packet.
-pub const MAX_ADDRS: usize = 32;
+/// At most this many addresses (underlay addresses, or overlay addresses of
+/// relays) per list. Initiators try all of a peer's addresses and relays at
+/// once, so this also bounds how many destinations a node can make others
+/// send handshakes to (see "Lighthouses" in docs/wire-format.md).
+pub const MAX_ADDRS: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
@@ -89,7 +91,21 @@ fn decode_addrs(value: Option<&Value>) -> Option<Vec<SocketAddr>> {
     if array.len() > MAX_ADDRS {
         return None;
     }
-    array.iter().map(decode_addr).collect()
+    let mut addrs: Vec<SocketAddr> = array.iter().map(decode_addr).collect::<Option<_>>()?;
+    addrs.retain(is_usable);
+    Some(addrs)
+}
+
+/// Whether `addr` can be a destination at all: not unspecified, multicast
+/// or broadcast, and not port 0. Addresses that pass are taken as they
+/// are, loopback and private ones included (other nodes on the same host
+/// or LAN use them).
+pub fn is_usable(addr: &SocketAddr) -> bool {
+    let ip = addr.ip();
+    addr.port() != 0
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && ip != IpAddr::V4(Ipv4Addr::BROADCAST)
 }
 
 fn encode_overlays(overlays: &[Ipv6Addr]) -> Value {
@@ -289,5 +305,45 @@ mod tests {
             None
         );
         assert_eq!(Message::decode(b"\xff"), None);
+    }
+
+    #[test]
+    fn drops_addresses_nobody_can_send_to() {
+        let usable: Vec<SocketAddr> = [
+            "203.0.113.5:4242",
+            "10.0.0.1:4242",
+            "127.0.0.1:4242",
+            "[::1]:4242",
+        ]
+        .iter()
+        .map(|a| a.parse().unwrap())
+        .collect();
+        let unusable: Vec<SocketAddr> = [
+            "0.0.0.0:4242",
+            "[::]:4242",
+            "224.0.0.1:4242",
+            "[ff02::1]:4242",
+            "255.255.255.255:4242",
+            "10.0.0.1:0",
+        ]
+        .iter()
+        .map(|a| a.parse().unwrap())
+        .collect();
+        let all: Vec<SocketAddr> = usable.iter().chain(&unusable).copied().collect();
+        assert!(all.len() > MAX_ADDRS);
+        // encode by hand, since encoding stops at MAX_ADDRS
+        for chunk in [&all[..4], &all[4..]] {
+            let addrs = Value::Array(chunk.iter().map(encode_addr).collect());
+            let m = encode_map(vec![(0.into(), 1.into()), (2.into(), addrs)]);
+            let Some(Message::Report { addrs, .. }) = Message::decode(&m) else {
+                panic!("not decoded");
+            };
+            let expected: Vec<_> = chunk
+                .iter()
+                .filter(|a| usable.contains(a))
+                .copied()
+                .collect();
+            assert_eq!(addrs, expected);
+        }
     }
 }

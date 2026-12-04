@@ -9,7 +9,10 @@ use std::{
 use serde::{Deserialize, Deserializer, de::Error};
 
 use crate::{
-    controlplane::{kem::Suite, message::MAX_ADDRS},
+    controlplane::{
+        kem::Suite,
+        message::{MAX_ADDRS, is_usable},
+    },
     dataplane::aead::AeadAlgorithm,
     dataplane::firewall::{self, Cidr, Peers, Rule, Rules},
 };
@@ -225,6 +228,14 @@ impl Config {
         }
         if self.advertise.len() > MAX_ADDRS {
             return Err(format!("at most {MAX_ADDRS} addresses can be advertised"));
+        }
+        if let Some(addr) = self.advertise.iter().find(|a| !is_usable(a)) {
+            return Err(format!(
+                "{addr} can't be advertised: no node could send to it"
+            ));
+        }
+        if self.relays.len() > MAX_ADDRS {
+            return Err(format!("at most {MAX_ADDRS} relays can be configured"));
         }
         if self.lighthouses.is_empty()
             && let Some(relay) = self.relays.iter().find(|r| !self.hosts.contains_key(r))
@@ -465,5 +476,25 @@ ca = ["ca.crt"]
         );
         assert!(with("[[inbound]]\nproto = \"tcp\"\ncidrs = [\"fd00::/200\"]").is_err());
         assert!(Config::parse(&EXAMPLE.replace("threads = 4", "threads = 0")).is_err());
+        // advertised addresses nobody can send to, too many of them
+        let advertise = |list: &str| {
+            Config::parse(&EXAMPLE.replace(r#"advertise = ["203.0.113.5:4242"]"#, list))
+        };
+        assert!(advertise(r#"advertise = ["127.0.0.1:4242", "[::1]:4242"]"#).is_ok());
+        for bad in [
+            "0.0.0.0:4242",
+            "[ff02::1]:4242",
+            "255.255.255.255:4242",
+            "10.0.0.1:0",
+        ] {
+            assert!(
+                advertise(&format!(r#"advertise = ["{bad}"]"#)).is_err(),
+                "{bad}"
+            );
+        }
+        let many: Vec<String> = (0..=MAX_ADDRS)
+            .map(|i| format!(r#""10.0.0.{i}:4242""#))
+            .collect();
+        assert!(advertise(&format!("advertise = [{}]", many.join(", "))).is_err());
     }
 }
