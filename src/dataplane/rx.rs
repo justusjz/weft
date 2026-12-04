@@ -16,6 +16,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::controlplane::message::is_probe;
 
+use crate::dataplane::segment::set_ipv4_header_checksum;
 use crate::dataplane::{
     endpoint::Endpoint,
     firewall::{Conntrack, Verdict, check_inbound},
@@ -346,24 +347,10 @@ fn ecn(packet: &[u8]) -> u8 {
 fn set_ecn(packet: &mut [u8], ecn: u8) {
     if packet[0] >> 4 == 4 {
         packet[1] = (packet[1] & !3) | ecn;
-        update_ipv4_checksum(packet);
+        set_ipv4_header_checksum(packet);
     } else {
         packet[1] = (packet[1] & !0x30) | (ecn << 4);
     }
-}
-
-/// Recompute the header checksum of an IPv4 packet `check_ip` accepted.
-fn update_ipv4_checksum(packet: &mut [u8]) {
-    let header_len = usize::from(packet[0] & 0x0f) * 4;
-    packet[10..12].fill(0);
-    let mut sum: u32 = packet[..header_len]
-        .chunks_exact(2)
-        .map(|w| u32::from(u16::from_be_bytes([w[0], w[1]])))
-        .sum();
-    while sum > 0xffff {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    packet[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
 }
 
 /// Validate an IPv4 or IPv6 packet: complete header, consistent length, a
@@ -831,7 +818,7 @@ mod tests {
         p[9] = 253;
         p[12..16].copy_from_slice(&src.octets());
         p[16..20].copy_from_slice(&dst.octets());
-        update_ipv4_checksum(&mut p);
+        set_ipv4_header_checksum(&mut p);
         p.extend_from_slice(body);
         p
     }

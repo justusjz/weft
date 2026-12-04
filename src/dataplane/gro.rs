@@ -1,12 +1,12 @@
 //! Coalescing received packets into TUN superpackets (GRO).
 //!
-//! While the receive worker appends decrypted IPv6 packets to its output,
+//! While the receive worker appends decrypted IP packets to its output,
 //! consecutive segments of the same flow are merged into the last record,
 //! which then becomes a superpacket for TUN: TCP segments become a TSO
-//! superpacket (`GSO_TCPV6`), UDP datagrams a USO one (`GSO_UDP_L4`). The
-//! kernel processes one large packet instead of many small ones, TUN sees
-//! one write instead of many, and a receiving socket with `UDP_GRO` gets the
-//! whole batch at once.
+//! superpacket (`GSO_TCPV4` or `GSO_TCPV6`), UDP datagrams a USO one
+//! (`GSO_UDP_L4`). The kernel processes one large packet instead of many
+//! small ones, TUN sees one write instead of many, and a receiving socket
+//! with `UDP_GRO` gets the whole batch at once.
 //!
 //! The merge rules follow Linux GRO: same flow and identical headers except
 //! for the length and checksum fields (and for TCP, the sequence number and
@@ -15,26 +15,29 @@
 //! PSH or a smaller segment closes the superpacket. Only the last record is
 //! ever extended, so packet order is preserved.
 //!
-//! Every TCP or UDP packet directly after the IPv6 header is written with
-//! `NEEDS_CSUM` and a partial checksum, merged or not: the sender may have
-//! left it partial (see `segment`), and the kernel completes it only if the
-//! packet leaves the host again. That also spares the kernel verifying the
+//! Every TCP or UDP packet directly after the IP header (see `Transport`) is
+//! written with `NEEDS_CSUM` and a partial checksum, merged or not: the
+//! sender may have left it partial (see `segment`), and the kernel completes
+//! it only if the packet leaves the host again. That also spares the kernel verifying the
 //! checksum: TUN ignores `DATA_VALID`, so without `NEEDS_CSUM`, it checks
 //! every packet's checksum on delivery. Other packets carry no flags.
 
 use crate::dataplane::{
     pipeline::Output,
     rx::VIRTIO_NET_HDR_LEN,
-    segment::{IPPROTO_TCP, IPPROTO_UDP, Transport, pseudo_header_sum, set_partial_checksum},
+    segment::{
+        IPPROTO_TCP, IPPROTO_UDP, Transport, pseudo_header_sum, set_ip_length, set_partial_checksum,
+    },
 };
 
 /// virtio-net header flags and GSO types used here.
 const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
+const VIRTIO_NET_HDR_GSO_TCPV4: u8 = 1;
 const VIRTIO_NET_HDR_GSO_TCPV6: u8 = 4;
 const VIRTIO_NET_HDR_GSO_UDP_L4: u8 = 5;
 
-const IPV6_HEADER_LEN: usize = 40;
-const UDP_HEADER_LEN: usize = 8;
+/// The longest IP header: IPv4 with 40 bytes of options.
+const MAX_IP_HEADER_LEN: usize = 60;
 
 const TCP_FIN: u8 = 0x01;
 const TCP_SYN: u8 = 0x02;
@@ -45,8 +48,12 @@ const TCP_URG: u8 = 0x20;
 const TCP_ECE: u8 = 0x40;
 const TCP_CWR: u8 = 0x80;
 
-/// The largest IPv6 payload length (without jumbograms).
-const MAX_IPV6_PAYLOAD: usize = 65_535;
+/// IPv4's Don't Fragment flag, in the byte at offset 6.
+const IPV4_DF: u8 = 0x40;
+
+/// The largest value of the IP length fields: IPv6's payload length
+/// (without jumbograms), IPv4's total length.
+const MAX_IP_LENGTH: usize = 65_535;
 
 /// The most datagrams the kernel accepts in one USO superpacket
 /// (`UDP_MAX_SEGMENTS`; later kernels allow more).
@@ -61,83 +68,94 @@ enum Proto {
 /// A TCP segment or UDP datagram that may be coalesced.
 struct Segment {
     proto: Proto,
+    /// Length of the IP header.
+    ip_len: usize,
     /// Length of the TCP or UDP header.
     header_len: usize,
     payload_len: usize,
     /// TCP only.
     seq: u32,
     psh: bool,
+    /// IPv4 only: the identification field.
+    id: Option<u16>,
+}
+
+impl Segment {
+    /// What the IP length field would say for a packet with these headers
+    /// and `payload_len` bytes of payload.
+    fn ip_length(&self, payload_len: usize) -> usize {
+        let ip = if self.id.is_some() { self.ip_len } else { 0 };
+        ip + self.header_len + payload_len
+    }
 }
 
 /// Check whether `packet` (a validated IP packet) can take part in
-/// coalescing: only IPv6 so far. UDP only if `udp` is set, i.e. the TUN
-/// device takes USO.
+/// coalescing. UDP only if `udp` is set, i.e. the TUN device takes USO.
+/// IPv4 only with Don't Fragment: the kernel numbers the segments of a
+/// superpacket consecutively, so merging needs consecutive IDs, and those
+/// only matter for packets that may be fragmented.
 fn parse_segment(packet: &[u8], udp: bool) -> Option<Segment> {
-    if packet[0] >> 4 != 6 {
-        return None;
-    }
-    match packet[6] {
-        IPPROTO_TCP => parse_tcp(packet),
-        IPPROTO_UDP if udp => parse_udp(packet),
+    let transport = Transport::parse(packet)?;
+    let id = if transport.is_ipv4() {
+        if packet[6] & IPV4_DF == 0 {
+            return None;
+        }
+        Some(u16::from_be_bytes([packet[4], packet[5]]))
+    } else {
+        None
+    };
+    let l4 = &packet[transport.ip_len..];
+    let header_len = transport.header_len;
+    let payload_len = l4.len() - header_len;
+    match transport.proto {
+        IPPROTO_TCP => {
+            let flags = l4[13];
+            let forbidden = TCP_FIN | TCP_SYN | TCP_RST | TCP_URG | TCP_ECE | TCP_CWR;
+            if flags & TCP_ACK == 0 || flags & forbidden != 0 || payload_len == 0 {
+                return None;
+            }
+            Some(Segment {
+                proto: Proto::Tcp,
+                ip_len: transport.ip_len,
+                header_len,
+                payload_len,
+                seq: u32::from_be_bytes(l4[4..8].try_into().unwrap()),
+                psh: flags & TCP_PSH != 0,
+                id,
+            })
+        }
+        IPPROTO_UDP if udp => {
+            // the UDP length must match the IP packet's, or merging would
+            // change what the receiver sees
+            if payload_len == 0 || usize::from(u16::from_be_bytes([l4[4], l4[5]])) != l4.len() {
+                return None;
+            }
+            Some(Segment {
+                proto: Proto::Udp,
+                ip_len: transport.ip_len,
+                header_len,
+                payload_len,
+                seq: 0,
+                psh: false,
+                id,
+            })
+        }
         _ => None,
     }
-}
-
-fn parse_tcp(packet: &[u8]) -> Option<Segment> {
-    if packet.len() < IPV6_HEADER_LEN + 20 {
-        return None;
-    }
-    let tcp = &packet[IPV6_HEADER_LEN..];
-    let header_len = usize::from(tcp[12] >> 4) * 4;
-    if header_len < 20 || header_len > tcp.len() {
-        return None;
-    }
-    let flags = tcp[13];
-    let forbidden = TCP_FIN | TCP_SYN | TCP_RST | TCP_URG | TCP_ECE | TCP_CWR;
-    if flags & TCP_ACK == 0 || flags & forbidden != 0 {
-        return None;
-    }
-    let payload_len = tcp.len() - header_len;
-    if payload_len == 0 {
-        return None;
-    }
-    Some(Segment {
-        proto: Proto::Tcp,
-        header_len,
-        payload_len,
-        seq: u32::from_be_bytes(tcp[4..8].try_into().unwrap()),
-        psh: flags & TCP_PSH != 0,
-    })
-}
-
-fn parse_udp(packet: &[u8]) -> Option<Segment> {
-    let udp = &packet[IPV6_HEADER_LEN..];
-    if udp.len() <= UDP_HEADER_LEN {
-        return None;
-    }
-    // the UDP length must match the IPv6 payload length, or merging would
-    // change what the receiver sees
-    if usize::from(u16::from_be_bytes([udp[4], udp[5]])) != udp.len() {
-        return None;
-    }
-    Some(Segment {
-        proto: Proto::Udp,
-        header_len: UDP_HEADER_LEN,
-        payload_len: udp.len() - UDP_HEADER_LEN,
-        seq: 0,
-        psh: false,
-    })
 }
 
 /// The superpacket currently open at the end of the output.
 struct Open {
     proto: Proto,
-    /// IPv6 and TCP/UDP header of the first segment, for comparison.
-    header: [u8; IPV6_HEADER_LEN + 60],
+    /// IP and TCP/UDP header of the first segment, for comparison.
+    header: [u8; MAX_IP_HEADER_LEN + 60],
+    ip_len: usize,
     header_len: usize,
     /// Payload size of every segment except possibly the last.
     gso_size: usize,
     next_seq: u32,
+    /// IPv4: the ID the next segment must have.
+    next_id: Option<u16>,
     segments: usize,
     /// TCP/UDP payload bytes in the superpacket so far.
     payload_len: usize,
@@ -145,23 +163,32 @@ struct Open {
 
 impl Open {
     fn header(&self) -> &[u8] {
-        &self.header[..IPV6_HEADER_LEN + self.header_len]
+        &self.header[..self.ip_len + self.header_len]
     }
 
     /// Whether `packet` continues this superpacket.
     fn accepts(&self, packet: &[u8], segment: &Segment) -> bool {
         if segment.proto != self.proto
+            || segment.ip_len != self.ip_len
             || segment.header_len != self.header_len
             || segment.payload_len > self.gso_size
-            || self.header_len + self.payload_len + segment.payload_len > MAX_IPV6_PAYLOAD
+            || segment.id != self.next_id
+            || segment.ip_length(self.payload_len + segment.payload_len) > MAX_IP_LENGTH
         {
             return false;
         }
         let ours = self.header();
         let theirs = &packet[..ours.len()];
-        let ip = IPV6_HEADER_LEN;
-        // IPv6: everything but the payload length
-        let same_ip = ours[..4] == theirs[..4] && ours[6..ip] == theirs[6..ip];
+        let ip = self.ip_len;
+        let same_ip = if self.next_id.is_some() {
+            // IPv4: everything but the total length, ID and checksum
+            ours[..2] == theirs[..2]
+                && ours[6..10] == theirs[6..10]
+                && ours[12..ip] == theirs[12..ip]
+        } else {
+            // IPv6: everything but the payload length
+            ours[..4] == theirs[..4] && ours[6..ip] == theirs[6..ip]
+        };
         match self.proto {
             Proto::Tcp => {
                 segment.seq == self.next_seq
@@ -229,22 +256,24 @@ impl Coalescer {
         // partial, and is completed by the kernel only if needed.
         if let Some(transport) = Transport::parse(packet) {
             vnet[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
-            vnet[6..8].copy_from_slice(&(IPV6_HEADER_LEN as u16).to_ne_bytes());
+            vnet[6..8].copy_from_slice(&(transport.ip_len as u16).to_ne_bytes());
             vnet[8..10].copy_from_slice(&(transport.csum_offset() as u16).to_ne_bytes());
             set_partial_checksum(ip, transport);
         }
         if let Some(segment) = segment
             && !segment.psh
         {
-            let mut header = [0u8; IPV6_HEADER_LEN + 60];
-            let len = IPV6_HEADER_LEN + segment.header_len;
+            let mut header = [0u8; MAX_IP_HEADER_LEN + 60];
+            let len = segment.ip_len + segment.header_len;
             header[..len].copy_from_slice(&packet[..len]);
             self.open = Some(Open {
                 proto: segment.proto,
                 header,
+                ip_len: segment.ip_len,
                 header_len: segment.header_len,
                 gso_size: segment.payload_len,
                 next_seq: segment.seq.wrapping_add(segment.payload_len as u32),
+                next_id: segment.id.map(|id| id.wrapping_add(1)),
                 segments: 1,
                 payload_len: segment.payload_len,
             });
@@ -256,7 +285,7 @@ impl Coalescer {
     /// `false` if the output has no room left.
     fn extend(&mut self, output: &mut Output, packet: &[u8], segment: &Segment) -> bool {
         let open = self.open.as_mut().unwrap();
-        let payload = &packet[IPV6_HEADER_LEN + segment.header_len..];
+        let payload = &packet[open.ip_len + segment.header_len..];
         let Some(tail) = output.extend_last(payload.len()) else {
             return false;
         };
@@ -264,9 +293,12 @@ impl Coalescer {
         open.segments += 1;
         open.payload_len += segment.payload_len;
         open.next_seq = open.next_seq.wrapping_add(segment.payload_len as u32);
+        open.next_id = open.next_id.map(|id| id.wrapping_add(1));
         self.coalesced += 1;
 
+        let ipv4 = open.next_id.is_some();
         let (gso_type, proto, csum_offset) = match open.proto {
+            Proto::Tcp if ipv4 => (VIRTIO_NET_HDR_GSO_TCPV4, IPPROTO_TCP, 16),
             Proto::Tcp => (VIRTIO_NET_HDR_GSO_TCPV6, IPPROTO_TCP, 16),
             Proto::Udp => (VIRTIO_NET_HDR_GSO_UDP_L4, IPPROTO_UDP, 6),
         };
@@ -276,14 +308,14 @@ impl Coalescer {
             // the record becomes a superpacket, which the kernel segments if
             // it has to (NEEDS_CSUM and the checksum location are already
             // set from the first segment)
-            let hdr_len = (IPV6_HEADER_LEN + open.header_len) as u16;
+            let hdr_len = (open.ip_len + open.header_len) as u16;
             vnet[1] = gso_type;
             vnet[2..4].copy_from_slice(&hdr_len.to_ne_bytes());
             vnet[4..6].copy_from_slice(&(open.gso_size as u16).to_ne_bytes());
         }
+        let l4 = open.ip_len;
         let l4_len = open.header_len + open.payload_len;
-        ip[4..6].copy_from_slice(&(l4_len as u16).to_be_bytes());
-        let l4 = IPV6_HEADER_LEN;
+        set_ip_length(ip, l4, l4 + l4_len);
         match open.proto {
             Proto::Tcp if segment.psh => ip[l4 + 13] |= TCP_PSH,
             Proto::Tcp => {}
@@ -305,6 +337,9 @@ impl Coalescer {
 mod tests {
     use super::*;
     use crate::dataplane::buffer::{BufferPool, OUTPUT_BUF_SIZE};
+
+    const IPV6_HEADER_LEN: usize = 40;
+    const UDP_HEADER_LEN: usize = 8;
     use std::net::Ipv6Addr;
     use tun_rs::VirtioNetHdr;
 
@@ -654,5 +689,127 @@ mod tests {
         let (records, coalesced) = run(&p);
         assert_eq!(records.len(), 2);
         assert_eq!(coalesced as usize, MAX_UDP_SEGMENTS - 1);
+    }
+
+    /// A TCP segment over IPv4 with Don't Fragment and ID `id`, with a
+    /// valid header checksum and a full TCP checksum.
+    fn tcp_v4(seq: u32, id: u16, payload: &[u8]) -> Vec<u8> {
+        let v6 = tcp(seq, payload).build();
+        let t = &v6[IPV6_HEADER_LEN..];
+        let mut p = vec![0u8; 20];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&((20 + t.len()) as u16).to_be_bytes());
+        p[4..6].copy_from_slice(&id.to_be_bytes());
+        p[6] = IPV4_DF;
+        p[8] = 64;
+        p[9] = IPPROTO_TCP;
+        p[12..16].copy_from_slice(&[10, 42, 0, 2]);
+        p[16..20].copy_from_slice(&[10, 42, 0, 1]);
+        crate::dataplane::segment::set_ipv4_header_checksum(&mut p);
+        p.extend_from_slice(t);
+        // the checksum the IPv6 packet had doesn't fit anymore
+        p[36..38].fill(0);
+        let csum = !fold(sum16(
+            &p[20..],
+            u64::from(pseudo_header_sum(&p, IPPROTO_TCP, t.len())),
+        ));
+        p[36..38].copy_from_slice(&csum.to_be_bytes());
+        p
+    }
+
+    fn ipv4_header_valid(ip: &[u8]) -> bool {
+        fold(sum16(&ip[..20], 0)) == 0xffff
+    }
+
+    #[test]
+    fn merges_ipv4_segments() {
+        let p: Vec<Vec<u8>> = (0..4u16)
+            .map(|i| tcp_v4(1000 + u32::from(i) * 100, 7 + i, &[i as u8; 100]))
+            .collect();
+        let (records, coalesced) = run(&p);
+        assert_eq!((records.len(), coalesced), (1, 3));
+        let r = &records[0];
+        let h = vnet(r);
+        assert_eq!(h.flags, VIRTIO_NET_HDR_F_NEEDS_CSUM);
+        assert_eq!(h.gso_type, VIRTIO_NET_HDR_GSO_TCPV4);
+        assert_eq!(
+            (h.hdr_len, h.gso_size, h.csum_start, h.csum_offset),
+            (40, 100, 20, 16)
+        );
+        let ip = &r[VIRTIO_NET_HDR_LEN..];
+        // the total length covers everything, the first segment's ID stays
+        assert_eq!(usize::from(u16::from_be_bytes([ip[2], ip[3]])), ip.len());
+        assert_eq!(ip.len(), 20 + 20 + 400);
+        assert_eq!(u16::from_be_bytes([ip[4], ip[5]]), 7);
+        assert!(ipv4_header_valid(ip));
+        let payload: Vec<u8> = (0..4u8).flat_map(|i| [i; 100]).collect();
+        assert_eq!(&ip[40..], &payload[..]);
+        let partial = u16::from_be_bytes([ip[36], ip[37]]);
+        assert_eq!(partial, pseudo_header_sum(ip, IPPROTO_TCP, 420));
+    }
+
+    #[test]
+    fn single_ipv4_segment_gets_a_partial_checksum() {
+        let p = tcp_v4(1000, 7, b"alone");
+        let mut psh = p.clone();
+        psh[33] |= TCP_PSH;
+        let (records, _) = run(&[psh.clone()]);
+        let h = vnet(&records[0]);
+        assert_eq!((h.flags, h.gso_type), (VIRTIO_NET_HDR_F_NEEDS_CSUM, 0));
+        assert_eq!((h.csum_start, h.csum_offset), (20, 16));
+        let ip = &records[0][VIRTIO_NET_HDR_LEN..];
+        assert_eq!(&ip[..36], &psh[..36]);
+        assert_eq!(&ip[38..], &psh[38..]);
+        assert_eq!(
+            u16::from_be_bytes([ip[36], ip[37]]),
+            pseudo_header_sum(ip, IPPROTO_TCP, ip.len() - 20)
+        );
+    }
+
+    #[test]
+    fn does_not_merge_ipv4_mismatches() {
+        let first = tcp_v4(1000, 7, &[1; 100]);
+        // IDs not consecutive
+        let (records, _) = run(&[first.clone(), tcp_v4(1100, 9, &[2; 100])]);
+        assert_eq!(records.len(), 2);
+        // without Don't Fragment
+        let mut no_df = tcp_v4(1100, 8, &[2; 100]);
+        no_df[6] = 0;
+        crate::dataplane::segment::set_ipv4_header_checksum(&mut no_df);
+        let (records, _) = run(&[first.clone(), no_df]);
+        assert_eq!(records.len(), 2);
+        // another TTL
+        let mut ttl = tcp_v4(1100, 8, &[2; 100]);
+        ttl[8] = 63;
+        crate::dataplane::segment::set_ipv4_header_checksum(&mut ttl);
+        let (records, _) = run(&[first.clone(), ttl]);
+        assert_eq!(records.len(), 2);
+        // IPv6 after IPv4, with the same ports and sequence numbers
+        let (records, _) = run(&[first, tcp(1100, &[2; 100]).build()]);
+        assert_eq!(records.len(), 2);
+    }
+
+    #[test]
+    fn ipv4_fragments_keep_their_checksums() {
+        let mut first = tcp_v4(1000, 7, &[1; 100]);
+        first[6] |= 0x20; // more fragments
+        crate::dataplane::segment::set_ipv4_header_checksum(&mut first);
+        let (records, _) = run(&[first.clone()]);
+        let h = vnet(&records[0]);
+        assert_eq!((h.flags, h.gso_type), (0, 0));
+        assert_eq!(&records[0][VIRTIO_NET_HDR_LEN..], &first[..]);
+    }
+
+    #[test]
+    fn respects_ipv4_total_length_limit() {
+        // segments of 1000 bytes: 65 of them fit (65535 - 40 = 65495)
+        let p: Vec<Vec<u8>> = (0..66u16)
+            .map(|i| tcp_v4(u32::from(i) * 1000, i, &[i as u8; 1000]))
+            .collect();
+        let (records, _) = run(&p);
+        assert_eq!(records.len(), 2);
+        let ip = &records[0][VIRTIO_NET_HDR_LEN..];
+        assert_eq!(ip.len(), 40 + 65_000);
+        assert_eq!(usize::from(u16::from_be_bytes([ip[2], ip[3]])), ip.len());
     }
 }

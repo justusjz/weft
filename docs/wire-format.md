@@ -726,15 +726,17 @@ but mainly, it is there so that every receiver handles padding all the time: an 
 uses tends to stop working without anyone noticing (as TLS found, see RFC 8701), and padding
 must keep working for later uses, such as padding more coarsely or probing the path MTU.
 
-If a TCP or UDP header directly follows the fixed IPv6 header, its checksum may be partial: the
+If a TCP or UDP header directly follows the fixed IPv6 header, or the IPv4 header (with any
+options) of a packet that isn't a fragment, its checksum may be partial: the
 field may hold only the pseudo-header sum (folded, not complemented), as the kernel hands packets
 over with checksum offload. Senders don't need to complete it, because the AEAD already protects
 the whole packet much more strongly. For TSO superpackets, this saves computing a checksum over
 every segment, which the receiver would ignore anyway. Receivers must not rely on such a checksum,
 and must complete it before the packet leaves the host. Weft writes every such packet to TUN with
 `NEEDS_CSUM` and the pseudo-header sum, so the kernel delivers it locally without a check, and
-completes the checksum if it forwards the packet. Packets with extension headers in front, other
-protocols, and IPv4 packets always carry complete checksums.
+completes the checksum if it forwards the packet. Packets with extension headers in front, IPv4
+fragments, and other protocols always carry complete checksums. The IPv4 header checksum is always
+complete.
 
 The receiver must check that the source address of an IP packet (IPv4 or IPv6) is allowed for
 the tunnel it arrived on (currently only the peer's own addresses), and drop it otherwise.

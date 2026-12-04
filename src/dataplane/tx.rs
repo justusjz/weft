@@ -39,6 +39,7 @@ use crate::dataplane::{
 
 const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
 const VIRTIO_NET_HDR_GSO_NONE: u8 = 0;
+const VIRTIO_NET_HDR_GSO_TCPV4: u8 = 1;
 const VIRTIO_NET_HDR_GSO_TCPV6: u8 = 4;
 const VIRTIO_NET_HDR_GSO_UDP_L4: u8 = 5;
 const VIRTIO_NET_HDR_GSO_ECN: u8 = 0x80;
@@ -643,20 +644,21 @@ fn largest_packet(hdr: &VirtioNetHdr, packet: &[u8]) -> usize {
 }
 
 /// The transport header of a packet (or superpacket) whose checksum may be
-/// sent partial: TCP or UDP right after the IPv6 header, with the checksum
+/// sent partial: TCP or UDP right after the IP header (see `Transport`), with the checksum
 /// left to us (or none at all for a superpacket) where the kernel says it
 /// is, and a GSO type that matches. `None` if the checksum must be
 /// completed, or the packet is malformed.
 fn partial_checksum(hdr: &VirtioNetHdr, packet: &[u8]) -> Option<Transport> {
     let transport = Transport::parse(packet)?;
     let expected_gso = match transport.proto {
+        IPPROTO_TCP if transport.is_ipv4() => VIRTIO_NET_HDR_GSO_TCPV4,
         IPPROTO_TCP => VIRTIO_NET_HDR_GSO_TCPV6,
         IPPROTO_UDP => VIRTIO_NET_HDR_GSO_UDP_L4,
         _ => return None,
     };
     let gso_type = hdr.gso_type & !VIRTIO_NET_HDR_GSO_ECN;
     let at_checksum = hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0
-        && usize::from(hdr.csum_start) == IPV6_HEADER_LEN
+        && usize::from(hdr.csum_start) == transport.ip_len
         && usize::from(hdr.csum_offset) == transport.csum_offset();
     let gso_ok = gso_type == VIRTIO_NET_HDR_GSO_NONE || gso_type == expected_gso;
     (at_checksum && gso_ok).then_some(transport)
@@ -1347,6 +1349,22 @@ mod tests {
         header_ok && fold(sum16(transport, sum)) == 0xffff
     }
 
+    /// Whether an IPv4 packet's header checksum is valid, and its TCP or
+    /// UDP checksum left partial, completing to a valid one.
+    fn ipv4_checksum_partial(packet: &[u8]) -> bool {
+        let header_ok = fold(sum16(&packet[..IPV4_MIN_HEADER_LEN], 0)) == 0xffff;
+        let offset = if packet[9] == 6 { 16 } else { 6 };
+        let at = IPV4_MIN_HEADER_LEN + offset;
+        let field = u16::from_be_bytes([packet[at], packet[at + 1]]);
+        let partial = fold(ipv4_pseudo_header_sum(
+            packet,
+            packet.len() - IPV4_MIN_HEADER_LEN,
+        ));
+        let mut completed = packet.to_vec();
+        assert!(finish_checksum(&mut completed, IPV4_MIN_HEADER_LEN, offset));
+        header_ok && field == partial && ipv4_checksums_valid(&completed)
+    }
+
     /// UDP over IPv4 with the checksum left to us, as the kernel hands it
     /// over with NEEDS_CSUM.
     fn udp_v4_needs_csum(body: &[u8]) -> (VirtioNetHdr, Vec<u8>) {
@@ -1378,9 +1396,9 @@ mod tests {
         let got = received(&s);
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].1, plain);
-        // IPv4 checksums are completed before sending
-        assert!(ipv4_checksums_valid(&got[1].1));
-        assert_eq!(got[1].1[..26], udp[..26]);
+        // the UDP checksum stays partial, as with IPv6
+        assert_eq!(got[1].1, udp);
+        assert!(ipv4_checksum_partial(&got[1].1));
     }
 
     #[test]
@@ -1413,7 +1431,10 @@ mod tests {
             assert_eq!(segment[0] >> 4, 4);
             let total = usize::from(u16::from_be_bytes([segment[2], segment[3]]));
             assert_eq!(total, segment.len());
-            assert!(ipv4_checksums_valid(segment), "segment {i}");
+            assert!(ipv4_checksum_partial(segment), "segment {i}");
+            // IDs count up from the superpacket's
+            let id = u16::from_be_bytes([segment[4], segment[5]]);
+            assert_eq!(id, 0x1234 + i as u16);
             let seq = u32::from_be_bytes(segment[24..28].try_into().unwrap());
             assert_eq!(seq, 5000 + 1360 * i as u32);
             reassembled.extend_from_slice(&segment[40..]);
