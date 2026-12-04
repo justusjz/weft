@@ -34,6 +34,10 @@ toml = "1.2.3"
 tun-rs = { version = "2.8.12", default-features = false }
 zeroize = "1.9.2"
 
+[lints.rust]
+# cargo-fuzz builds with --cfg fuzzing, which enables the fuzz module
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
 [features]
 # Static-key test mode for benchmarking the data plane before the control
 # plane is ported. Insecure: never enable this in a real build.
