@@ -138,6 +138,7 @@ pub fn run(args: Args) -> io::Result<()> {
         id,
         remote_id: id,
         peer_overlay: args.peer,
+        addresses: vec![args.peer.into()],
         endpoint: args.peer_endpoint.into(),
         algorithm: AeadAlgorithm::ChaCha20Poly1305,
         send_key: derive_key(&args.insecure_static_key, args.overlay, args.peer),

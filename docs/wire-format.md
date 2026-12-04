@@ -707,9 +707,8 @@ values are used for internal messages:
 | `3`         | Reserved                                                             |
 
 All other values are invalid, and such packets are dropped. For control messages, the low nibble
-of the first byte must be zero; for relayed datagrams, it is 0 or 1. The current implementation
-only carries IPv6 packets, and drops IPv4 packets. An empty payload is a keepalive (see
-Lifecycle).
+of the first byte must be zero; for relayed datagrams, it is 0 or 1. An empty payload is a
+keepalive (see Lifecycle).
 
 #### Padding
 
@@ -734,15 +733,16 @@ the whole packet much more strongly. For TSO superpackets, this saves computing 
 every segment, which the receiver would ignore anyway. Receivers must not rely on such a checksum,
 and must complete it before the packet leaves the host. Weft writes every such packet to TUN with
 `NEEDS_CSUM` and the pseudo-header sum, so the kernel delivers it locally without a check, and
-completes the checksum if it forwards the packet. Packets with extension headers in front, and
-other protocols, always carry complete checksums.
+completes the checksum if it forwards the packet. Packets with extension headers in front, other
+protocols, and IPv4 packets always carry complete checksums.
 
-The receiver must check that the source address of an IP packet is allowed for the tunnel it
-arrived on (currently only the peer's overlay address), and drop it otherwise. Without this
-check, a peer could inject packets with arbitrary source addresses. Likewise, the destination
-address must be the receiver's own overlay address: otherwise, a peer could reach the host's other
-addresses (e.g. loopback, or other interfaces' addresses), and anything beyond it if the host
-forwards packets.
+The receiver must check that the source address of an IP packet (IPv4 or IPv6) is allowed for
+the tunnel it arrived on (currently only the peer's own addresses), and drop it otherwise.
+Without this check, a peer could inject packets with arbitrary source addresses. Likewise, the
+destination address must be one of the receiver's own addresses: otherwise, a peer could reach the
+host's other addresses (e.g. loopback, or other interfaces' addresses), and anything beyond it if
+the host forwards packets. An IPv4 packet's total length must cover its header, and the packet
+must fit into the payload; the receiver doesn't check the IPv4 header checksum (the kernel does).
 
 ## Control Messages
 

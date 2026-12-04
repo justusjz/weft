@@ -28,8 +28,12 @@ pub struct Transport {
 
 impl Transport {
     /// Parse the transport header of an IPv6 packet whose checksum may be
-    /// left partial, or `None` for anything else.
+    /// left partial, or `None` for anything else (IPv4 packets, too, for
+    /// now: they keep complete checksums).
     pub fn parse(packet: &[u8]) -> Option<Transport> {
+        if packet.first()? >> 4 != 6 {
+            return None;
+        }
         let l4 = packet.get(IPV6_HEADER_LEN..)?;
         let (header_len, min) = match packet[6] {
             IPPROTO_TCP if l4.len() >= 20 => (usize::from(l4[12] >> 4) * 4, 20),

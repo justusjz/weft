@@ -69,9 +69,13 @@ struct Segment {
     psh: bool,
 }
 
-/// Check whether `packet` (a validated IPv6 packet) can take part in
-/// coalescing. UDP only if `udp` is set, i.e. the TUN device takes USO.
+/// Check whether `packet` (a validated IP packet) can take part in
+/// coalescing: only IPv6 so far. UDP only if `udp` is set, i.e. the TUN
+/// device takes USO.
 fn parse_segment(packet: &[u8], udp: bool) -> Option<Segment> {
+    if packet[0] >> 4 != 6 {
+        return None;
+    }
     match packet[6] {
         IPPROTO_TCP => parse_tcp(packet),
         IPPROTO_UDP if udp => parse_udp(packet),
@@ -204,7 +208,7 @@ impl Coalescer {
         }
     }
 
-    /// Append a validated IPv6 packet to `output`, merging it into the last
+    /// Append a validated IP packet to `output`, merging it into the last
     /// record if it continues a superpacket there.
     pub fn append(&mut self, output: &mut Output, packet: &[u8]) -> Result<(), NoSpace> {
         let segment = parse_segment(packet, self.udp);

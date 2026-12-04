@@ -12,14 +12,14 @@
 //! authenticated, the kernel doesn't need to verify them, and completes them
 //! only if the packet leaves the host.
 
-use std::net::Ipv6Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::controlplane::message::is_probe;
 
 use crate::dataplane::{
     endpoint::Endpoint,
     firewall::{Conntrack, Verdict, check_inbound},
-    icmp::{self, ADMINISTRATIVELY_PROHIBITED, DESTINATION_UNREACHABLE},
+    icmp,
     relay::{DELIVER, FORWARD, RelayState, parse_payload, push_wrapped},
     tx::seal_payload,
     udp::{ECN_CE, ECN_NOT_ECT},
@@ -46,6 +46,7 @@ pub const VIRTIO_NET_HDR_LEN: usize = 10;
 const OUTER_PACKET_TYPE_HANDSHAKE: u8 = 1;
 
 const IPV6_HEADER_LEN: usize = 40;
+const IPV4_MIN_HEADER_LEN: usize = 20;
 
 /// Per-worker drop counters. Not shared, so counting costs nothing.
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -262,18 +263,18 @@ fn deliver(
     }
     let first = payload[0];
     match first >> 4 {
-        6 => {
-            let packet = match check_ipv6(payload, tunnel, ctx.local) {
+        4 | 6 => {
+            let packet = match check_ip(payload, tunnel, ctx.local) {
                 Ok(packet) => packet,
-                Err(Ipv6Error::Malformed) => {
+                Err(IpError::Malformed) => {
                     ctx.stats.malformed += 1;
                     return;
                 }
-                Err(Ipv6Error::Spoofed) => {
+                Err(IpError::Spoofed) => {
                     ctx.stats.spoofed += 1;
                     return;
                 }
-                Err(Ipv6Error::WrongDestination) => {
+                Err(IpError::WrongDestination) => {
                     ctx.stats.wrong_destination += 1;
                     return;
                 }
@@ -318,13 +319,12 @@ fn deliver(
                 ctx.stats.control_dropped += 1;
             }
         }
-        // IPv4 needs external routes; compressed IPv6 and relaying are
-        // reserved but not implemented
+        // compressed IPv6 and type 3 are reserved
         _ => ctx.stats.unsupported += 1,
     }
 }
 
-enum Ipv6Error {
+enum IpError {
     /// Truncated header, or the payload length doesn't fit.
     Malformed,
     /// The source address is not allowed for this tunnel.
@@ -333,53 +333,91 @@ enum Ipv6Error {
     WrongDestination,
 }
 
-/// Validate an IPv6 packet: complete header, consistent length, and a
-/// source address allowed for the tunnel. Returns the packet without any
-/// trailing padding.
-/// The ECN field of an IPv6 packet (the low bits of its traffic class).
+/// The ECN field of an IP packet: the low bits of IPv6's traffic class, or
+/// of IPv4's TOS byte.
 fn ecn(packet: &[u8]) -> u8 {
-    (packet[1] >> 4) & 3
+    if packet[0] >> 4 == 4 {
+        packet[1] & 3
+    } else {
+        (packet[1] >> 4) & 3
+    }
 }
 
 fn set_ecn(packet: &mut [u8], ecn: u8) {
-    packet[1] = (packet[1] & !0x30) | (ecn << 4);
+    if packet[0] >> 4 == 4 {
+        packet[1] = (packet[1] & !3) | ecn;
+        update_ipv4_checksum(packet);
+    } else {
+        packet[1] = (packet[1] & !0x30) | (ecn << 4);
+    }
 }
 
-fn check_ipv6<'a>(
+/// Recompute the header checksum of an IPv4 packet `check_ip` accepted.
+fn update_ipv4_checksum(packet: &mut [u8]) {
+    let header_len = usize::from(packet[0] & 0x0f) * 4;
+    packet[10..12].fill(0);
+    let mut sum: u32 = packet[..header_len]
+        .chunks_exact(2)
+        .map(|w| u32::from(u16::from_be_bytes([w[0], w[1]])))
+        .sum();
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    packet[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+}
+
+/// Validate an IPv4 or IPv6 packet: complete header, consistent length, a
+/// source address allowed for the tunnel, and one of our addresses as the
+/// destination. Returns the packet without any trailing padding.
+fn check_ip<'a>(
     payload: &'a mut [u8],
     tunnel: &DataTunnel,
     local: &PrefixSet,
-) -> Result<&'a mut [u8], Ipv6Error> {
-    if payload.len() < IPV6_HEADER_LEN {
-        return Err(Ipv6Error::Malformed);
-    }
-    let payload_len = u16::from_be_bytes([payload[4], payload[5]]) as usize;
+) -> Result<&'a mut [u8], IpError> {
+    let (len, src, dst): (usize, IpAddr, IpAddr) = if payload[0] >> 4 == 4 {
+        if payload.len() < IPV4_MIN_HEADER_LEN {
+            return Err(IpError::Malformed);
+        }
+        let header_len = usize::from(payload[0] & 0x0f) * 4;
+        let total_len = usize::from(u16::from_be_bytes([payload[2], payload[3]]));
+        if header_len < IPV4_MIN_HEADER_LEN || total_len < header_len {
+            return Err(IpError::Malformed);
+        }
+        let src: [u8; 4] = payload[12..16].try_into().unwrap();
+        let dst: [u8; 4] = payload[16..20].try_into().unwrap();
+        (
+            total_len,
+            Ipv4Addr::from(src).into(),
+            Ipv4Addr::from(dst).into(),
+        )
+    } else {
+        if payload.len() < IPV6_HEADER_LEN {
+            return Err(IpError::Malformed);
+        }
+        let payload_len = usize::from(u16::from_be_bytes([payload[4], payload[5]]));
+        let src = Ipv6Addr::from_octets(payload[8..24].try_into().unwrap());
+        let dst = Ipv6Addr::from_octets(payload[24..40].try_into().unwrap());
+        (IPV6_HEADER_LEN + payload_len, src.into(), dst.into())
+    };
     let (packet, padding) = payload
-        .split_at_mut_checked(IPV6_HEADER_LEN + payload_len)
-        .ok_or(Ipv6Error::Malformed)?;
+        .split_at_mut_checked(len)
+        .ok_or(IpError::Malformed)?;
     if !is_zero(padding) {
-        return Err(Ipv6Error::Malformed);
+        return Err(IpError::Malformed);
     }
-    let src = Ipv6Addr::from_octets(packet[8..24].try_into().unwrap());
-    if !tunnel.allows_source(src.into()) {
-        return Err(Ipv6Error::Spoofed);
+    if !tunnel.allows_source(src) {
+        return Err(IpError::Spoofed);
     }
-    let dst = Ipv6Addr::from_octets(packet[24..40].try_into().unwrap());
-    if !local.contains(dst.into()) {
-        return Err(Ipv6Error::WrongDestination);
+    if !local.contains(dst) {
+        return Err(IpError::WrongDestination);
     }
     Ok(packet)
 }
 
-/// Answer a packet the inbound firewall rejected: an ICMPv6 Destination
+/// Answer a packet the inbound firewall rejected: an ICMP Destination
 /// Unreachable (administratively prohibited) back through its tunnel.
 fn reject(tunnel: &DataTunnel, packet: &[u8], ctx: &mut RxContext) {
-    let answer = icmp::error(
-        packet,
-        DESTINATION_UNREACHABLE,
-        ADMINISTRATIVELY_PROHIBITED,
-        0,
-    );
+    let answer = icmp::prohibited(packet);
     if ctx.forward.is_none() {
         ctx.forward = Output::new(ctx.output_pool);
     }
@@ -470,7 +508,14 @@ mod tests {
 
     const PEER: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
     const US: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+    const PEER_V4: Ipv4Addr = Ipv4Addr::new(10, 42, 0, 2);
+    const US_V4: Ipv4Addr = Ipv4Addr::new(10, 42, 0, 1);
     const OUR_ID: TunnelId = TunnelId::from_raw(0x0000_0007);
+
+    /// A node's IPv4 address in these tests: 10.42.0.x for fd00::x.
+    fn v4(overlay: Ipv6Addr) -> Ipv4Addr {
+        Ipv4Addr::new(10, 42, 0, overlay.octets()[15])
+    }
     const PEER_ID: TunnelId = TunnelId::from_raw(0x0000_0009);
 
     /// Collects everything the drainer writes, one Vec per record.
@@ -524,6 +569,7 @@ mod tests {
                 id,
                 remote_id,
                 peer_overlay: overlay,
+                addresses: vec![overlay.into(), v4(overlay).into()],
                 endpoint: endpoint(),
                 algorithm: AeadAlgorithm::ChaCha20Poly1305,
                 send_key: send.clone(),
@@ -644,7 +690,10 @@ mod tests {
         let mut ctx = RxContext {
             table: &s.table,
             relay: s.relay,
-            local: Box::leak(Box::new(PrefixSet::new([Prefix::host(US)]))),
+            local: Box::leak(Box::new(PrefixSet::new([
+                Prefix::host(US),
+                Prefix::host(US_V4),
+            ]))),
             forward: None,
             conntrack: Box::leak(Box::new(Conntrack::new(1024, 1024))),
             output_pool: s.output_pool,
@@ -772,13 +821,100 @@ mod tests {
         );
     }
 
+    /// An IPv4 packet (protocol 253, for experiments) with a valid header
+    /// checksum.
+    fn ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, body: &[u8]) -> Vec<u8> {
+        let mut p = vec![0u8; IPV4_MIN_HEADER_LEN];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&((IPV4_MIN_HEADER_LEN + body.len()) as u16).to_be_bytes());
+        p[8] = 64;
+        p[9] = 253;
+        p[12..16].copy_from_slice(&src.octets());
+        p[16..20].copy_from_slice(&dst.octets());
+        update_ipv4_checksum(&mut p);
+        p.extend_from_slice(body);
+        p
+    }
+
+    fn ipv4_checksum_valid(p: &[u8]) -> bool {
+        let header_len = usize::from(p[0] & 0x0f) * 4;
+        let mut sum: u32 = p[..header_len]
+            .chunks_exact(2)
+            .map(|w| u32::from(u16::from_be_bytes([w[0], w[1]])))
+            .sum();
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        sum == 0xffff
+    }
+
+    #[test]
+    fn delivers_ipv4_packets() {
+        let mut s = setup();
+        let p = ipv4_packet(PEER_V4, US_V4, b"over IPv4");
+        // padding after the packet is removed
+        let mut padded = p.clone();
+        padded.resize(48, 0);
+        let d = [seal(&s, &p), seal(&s, &padded)];
+        run(&mut s, endpoint(), &d, None);
+        assert_eq!(captured(&s), [with_vnet_header(&p), with_vnet_header(&p)]);
+        assert_eq!(s.stats.delivered, 2);
+    }
+
+    #[test]
+    fn checks_ipv4_addresses_and_header() {
+        let mut s = setup();
+        let other = Ipv4Addr::new(10, 42, 0, 99);
+        let mut bad_header_len = ipv4_packet(PEER_V4, US_V4, b"x");
+        bad_header_len[0] = 0x44;
+        let mut too_long = ipv4_packet(PEER_V4, US_V4, b"x");
+        too_long[2..4].copy_from_slice(&100u16.to_be_bytes());
+        let mut too_short = ipv4_packet(PEER_V4, US_V4, b"x");
+        too_short[2..4].copy_from_slice(&19u16.to_be_bytes());
+        let d = [
+            seal(&s, &ipv4_packet(other, US_V4, b"spoofed")),
+            seal(&s, &ipv4_packet(PEER_V4, other, b"not for us")),
+            seal(
+                &s,
+                &ipv4_packet(PEER_V4, Ipv4Addr::LOCALHOST, b"not for us"),
+            ),
+            seal(&s, &bad_header_len),
+            seal(&s, &too_long),
+            seal(&s, &too_short),
+            seal(&s, &[0x45; 19]),
+        ];
+        run(&mut s, endpoint(), &d, None);
+        assert!(captured(&s).is_empty());
+        assert_eq!(s.stats.spoofed, 1);
+        assert_eq!(s.stats.wrong_destination, 2);
+        assert_eq!(s.stats.malformed, 4);
+    }
+
+    #[test]
+    fn congestion_marks_reach_ecn_capable_ipv4_packets() {
+        let mut s = setup();
+        let with_ecn = |ecn: u8, body: &[u8]| {
+            let mut p = ipv4_packet(PEER_V4, US_V4, body);
+            set_ecn(&mut p, ecn);
+            p
+        };
+        let d = [
+            seal(&s, &with_ecn(2, b"ect0")),
+            seal(&s, &with_ecn(0, b"not-ect")),
+        ];
+        run_ecn(&mut s, endpoint(), &d, None, ECN_CE);
+        let got = captured(&s);
+        assert_eq!(got, [with_vnet_header(&with_ecn(3, b"ect0"))]);
+        let delivered = &got[0][VIRTIO_NET_HDR_LEN..];
+        assert_eq!(delivered[1] & 3, 3);
+        assert!(ipv4_checksum_valid(delivered));
+        assert_eq!((s.stats.ce_marked, s.stats.ce_dropped), (1, 1));
+    }
+
     #[test]
     fn drops_unsupported_and_reserved_types() {
         let mut s = setup();
-        let mut v4 = vec![0x45u8; 20];
-        v4[0] = 0x45;
         let d = [
-            seal(&s, &v4),
             seal(&s, &[0x01; 48]),
             seal(&s, &[0x30; 48]),
             seal(&s, &[0xf0; 48]),
@@ -787,7 +923,7 @@ mod tests {
         ];
         run(&mut s, endpoint(), &d, None);
         assert!(captured(&s).is_empty());
-        assert_eq!(s.stats.unsupported, 4);
+        assert_eq!(s.stats.unsupported, 3);
         assert_eq!(s.stats.relay_dropped, 1);
     }
 
@@ -990,6 +1126,7 @@ mod tests {
             id: TunnelId::from_raw(21),
             remote_id: TunnelId::from_raw(23),
             peer_overlay: TARGET,
+            addresses: vec![TARGET.into()],
             endpoint: endpoint(),
             algorithm: AeadAlgorithm::ChaCha20Poly1305,
             send_key: Zeroizing::new([5; KEY_LEN]),
@@ -1027,6 +1164,7 @@ mod tests {
             id: TunnelId::from_raw(id),
             remote_id: TunnelId::from_raw(remote_id),
             peer_overlay,
+            addresses: vec![peer_overlay.into()],
             endpoint: "[2001:db8::3]:4242"
                 .parse::<std::net::SocketAddr>()
                 .unwrap()
@@ -1117,5 +1255,30 @@ mod tests {
         // padded to a multiple of 16
         assert_eq!(answer.len() % 16, 0);
         assert!(answer[48 + p.len()..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn ipv4_rejections_are_answered_with_icmpv4() {
+        let mut s = setup();
+        let rejecting = crate::dataplane::firewall::Rules {
+            reject_inbound: true,
+            ..Default::default()
+        };
+        s.table
+            .with_id(OUR_ID, |t| t.set_rules(rejecting.for_peer(PEER, &[])))
+            .unwrap();
+        let p = ipv4_packet(PEER_V4, US_V4, b"not allowed");
+        let d = [seal(&s, &p)];
+        run(&mut s, endpoint(), &d, None);
+        assert_eq!((s.stats.firewall, s.stats.rejected), (1, 1));
+        let forwarded = s.forwarded.0.lock().unwrap();
+        let group = SendGroup::parse(&forwarded[0]);
+        let mut datagram = group.datagrams.to_vec();
+        let answer = s.peer.open(&mut datagram).expect("the peer can decrypt");
+        assert_eq!(&answer[12..16], &US_V4.octets());
+        assert_eq!(&answer[16..20], &PEER_V4.octets());
+        // Destination Unreachable, communication administratively prohibited
+        assert_eq!((answer[9], answer[20], answer[21]), (1, 3, 13));
+        assert_eq!(&answer[28..28 + p.len()], &p[..]);
     }
 }

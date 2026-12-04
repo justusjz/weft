@@ -1364,6 +1364,7 @@ impl Control {
             id: tunnel_id,
             remote_id: TunnelId::from_raw(established.remote_tunnel_id),
             peer_overlay: peer,
+            addresses: vec![peer.into()],
             endpoint,
             algorithm: established.aead,
             send_key: established.send_key,

@@ -13,14 +13,12 @@
 //! size, except possibly the last. The UDP sink sends each group with a
 //! single `sendmsg` using UDP GSO (`UDP_SEGMENT`).
 
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use crate::dataplane::{
     endpoint::{Endpoint, UdpEndpoint},
     firewall::{Conntrack, Verdict, check_outbound},
-    icmp::{
-        self, ADMINISTRATIVELY_PROHIBITED, DESTINATION_UNREACHABLE, IPV6_MIN_MTU, PACKET_TOO_BIG,
-    },
+    icmp::{self, IPV6_MIN_MTU},
     relay::{FORWARD, Hop, OVERHEAD as RELAY_OVERHEAD, seal_for_relay, with_hop},
 };
 use crate::util::prefix::PrefixSet;
@@ -46,6 +44,7 @@ const VIRTIO_NET_HDR_GSO_UDP_L4: u8 = 5;
 const VIRTIO_NET_HDR_GSO_ECN: u8 = 0x80;
 
 const IPV6_HEADER_LEN: usize = 40;
+const IPV4_MIN_HEADER_LEN: usize = 20;
 
 /// Length of the send header in front of every send group:
 ///
@@ -157,10 +156,13 @@ pub struct TxStats {
     pub pending_dropped: u64,
     /// Invalid virtio-net header or IP packet.
     pub malformed: u64,
-    /// Source address isn't our overlay address.
+    /// Source address isn't one of ours.
     pub bad_source: u64,
-    /// IPv4, which isn't routable through the overlay yet.
+    /// Neither IPv4 nor IPv6.
     pub unsupported: u64,
+    /// An IPv4 address without a tunnel: peers can't be looked up by IPv4
+    /// address yet.
+    pub unknown_destination: u64,
     /// The tunnel is closed or reached its packet limit.
     pub closed: u64,
     /// Output buffer pool exhausted or output full.
@@ -170,7 +172,9 @@ pub struct TxStats {
     pub firewall: u64,
     /// Relayed tunnel, but no tunnel to its relay.
     pub no_relay: u64,
-    /// Too large for a relayed tunnel, answered with Packet Too Big.
+    /// Too large for a relayed tunnel: answered with Packet Too Big
+    /// (ICMPv4: Fragmentation Needed), or dropped if it's IPv4 that may be
+    /// fragmented (not supported yet).
     pub too_big: u64,
     /// Rejections answered (also counted as `firewall`).
     pub rejected: u64,
@@ -214,26 +218,61 @@ pub fn handle_tun_work(work: Work, ctx: &mut TxContext) {
     pipeline.complete_with_side(ticket, Some(output), ctx.side.take());
 }
 
+enum IpError {
+    Malformed,
+    Unsupported,
+}
+
+/// The source and destination address of an IPv4 or IPv6 packet from TUN,
+/// if its header is complete.
+fn ip_addresses(packet: &[u8]) -> Result<(IpAddr, IpAddr), IpError> {
+    match packet.first().map(|b| b >> 4) {
+        Some(6) if packet.len() >= IPV6_HEADER_LEN => {
+            let src = Ipv6Addr::from_octets(packet[8..24].try_into().unwrap());
+            let dst = Ipv6Addr::from_octets(packet[24..40].try_into().unwrap());
+            Ok((src.into(), dst.into()))
+        }
+        Some(4) if packet.len() >= IPV4_MIN_HEADER_LEN => {
+            let header_len = usize::from(packet[0] & 0x0f) * 4;
+            if header_len < IPV4_MIN_HEADER_LEN || header_len > packet.len() {
+                return Err(IpError::Malformed);
+            }
+            let src: [u8; 4] = packet[12..16].try_into().unwrap();
+            let dst: [u8; 4] = packet[16..20].try_into().unwrap();
+            Ok((Ipv4Addr::from(src).into(), Ipv4Addr::from(dst).into()))
+        }
+        Some(4 | 6) | None => Err(IpError::Malformed),
+        Some(_) => Err(IpError::Unsupported),
+    }
+}
+
+/// Whether a packet is IPv4 without Don't Fragment: routers must fragment
+/// it rather than answer that it's too big.
+fn may_fragment(packet: &[u8]) -> bool {
+    packet[0] >> 4 == 4 && packet[6] & 0x40 == 0
+}
+
 /// Encrypt one TUN read (virtio-net header plus packet) into send groups
 /// appended to `output`. Also used by the control thread to send queued
 /// packets once their tunnel is up.
 pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut TxContext) {
-    if message.len() < VIRTIO_NET_HDR_LEN + IPV6_HEADER_LEN {
-        ctx.stats.malformed += 1;
-        return;
-    }
     let Ok(hdr) = VirtioNetHdr::decode(message) else {
         ctx.stats.malformed += 1;
         return;
     };
     let packet = &message[VIRTIO_NET_HDR_LEN..];
-    if packet[0] >> 4 != 6 {
-        ctx.stats.unsupported += 1;
-        return;
-    }
-    let src = Ipv6Addr::from_octets(packet[8..24].try_into().unwrap());
-    let dst = Ipv6Addr::from_octets(packet[24..40].try_into().unwrap());
-    if !ctx.local.contains(src.into()) {
+    let (src, dst) = match ip_addresses(packet) {
+        Ok(addresses) => addresses,
+        Err(IpError::Malformed) => {
+            ctx.stats.malformed += 1;
+            return;
+        }
+        Err(IpError::Unsupported) => {
+            ctx.stats.unsupported += 1;
+            return;
+        }
+    };
+    if !ctx.local.contains(src) {
         ctx.stats.bad_source += 1;
         return;
     }
@@ -242,7 +281,7 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
     let side = &mut ctx.side;
     let stats = &mut *ctx.stats;
     let packet = &mut message[VIRTIO_NET_HDR_LEN..];
-    let routed = table.with_overlay(&dst, |tunnel| {
+    let routed = table.with_address(dst, |tunnel| {
         // a superpacket is a single flow, so its first header is enough
         let rules = tunnel.rules();
         let verdict = check_outbound(packet, tunnel.peer_overlay(), &rules, conntrack, tick);
@@ -250,12 +289,7 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
             stats.firewall += 1;
             // tell the application right away, as if from the destination
             if verdict == Verdict::Reject && tunnel.may_answer(tick) {
-                let answer = icmp::error(
-                    packet,
-                    DESTINATION_UNREACHABLE,
-                    ADMINISTRATIVELY_PROHIBITED,
-                    0,
-                );
+                let answer = icmp::prohibited(packet);
                 if push_to_tun(side, pool, &answer) {
                     stats.rejected += 1;
                 }
@@ -266,11 +300,14 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
             if let Some(limit) = relayed_mtu(&hop, mtu)
                 && largest_packet(&hdr, packet) > limit
             {
-                // tell the kernel the smaller MTU towards this peer, which
-                // makes TCP send smaller segments
                 stats.too_big += 1;
-                let answer = icmp::error(packet, PACKET_TOO_BIG, 0, limit as u32);
-                push_to_tun(side, pool, &answer);
+                // tell the kernel the smaller MTU towards this peer, which
+                // makes TCP send smaller segments; IPv4 packets that may be
+                // fragmented must be, instead
+                if !may_fragment(packet) {
+                    let answer = icmp::too_big(packet, limit);
+                    push_to_tun(side, pool, &answer);
+                }
                 return None;
             }
             let segments = send_via(tunnel, &hop, &hdr, packet, output, stats)?;
@@ -289,6 +326,10 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
         }
     });
     if routed.is_none() {
+        let IpAddr::V6(dst) = dst else {
+            ctx.stats.unknown_destination += 1;
+            return;
+        };
         let result = ctx.pending.enqueue(dst, message);
         if result.queued {
             ctx.stats.pending += 1;
@@ -456,7 +497,7 @@ fn send_via(
             &mut slots[..],
             &mut sizes[..],
             prefix + HEADER_LEN,
-            true,
+            packet[0] >> 4 == 6,
         )
         .ok(),
     };
@@ -621,7 +662,7 @@ fn partial_checksum(hdr: &VirtioNetHdr, packet: &[u8]) -> Option<Transport> {
     (at_checksum && gso_ok).then_some(transport)
 }
 
-/// Write a packet back into TUN (an ICMPv6 error for a local application)
+/// Write a packet back into TUN (an ICMP error for a local application)
 /// through the side output, taking it from the pool if needed.
 fn push_to_tun(side: &mut Option<Output>, pool: &'static BufferPool, packet: &[u8]) -> bool {
     if side.is_none() {
@@ -689,7 +730,14 @@ mod tests {
 
     const US: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
     const PEER: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+    const US_V4: Ipv4Addr = Ipv4Addr::new(10, 42, 0, 1);
+    const PEER_V4: Ipv4Addr = Ipv4Addr::new(10, 42, 0, 2);
     const OUR_ID: TunnelId = TunnelId::from_raw(7);
+
+    /// A node's IPv4 address in these tests: 10.42.0.x for fd00::x.
+    fn v4(overlay: Ipv6Addr) -> Ipv4Addr {
+        Ipv4Addr::new(10, 42, 0, overlay.octets()[15])
+    }
     const PEER_ID: TunnelId = TunnelId::from_raw(9);
 
     #[derive(Clone, Default)]
@@ -743,6 +791,7 @@ mod tests {
             id,
             remote_id,
             peer_overlay: overlay,
+            addresses: vec![overlay.into(), v4(overlay).into()],
             endpoint: endpoint(),
             algorithm: AeadAlgorithm::ChaCha20Poly1305,
             send_key: Zeroizing::new([send; KEY_LEN]),
@@ -947,7 +996,10 @@ mod tests {
             pending: &s.pending,
             output_pool: s.output_pool,
             control: &s.control_tx,
-            local: Box::leak(Box::new(PrefixSet::new([Prefix::host(US)]))),
+            local: Box::leak(Box::new(PrefixSet::new([
+                Prefix::host(US),
+                Prefix::host(US_V4),
+            ]))),
             mtu: 1420,
             side: None,
             tick: 3,
@@ -967,6 +1019,7 @@ mod tests {
             Some(b) if b >> 4 == 6 => {
                 40 + usize::from(u16::from_be_bytes([payload[4], payload[5]]))
             }
+            Some(b) if b >> 4 == 4 => usize::from(u16::from_be_bytes([payload[2], payload[3]])),
             Some(0x10) => {
                 let mut rest = &payload[1..];
                 let _: ciborium::Value = ciborium::from_reader(&mut rest).unwrap();
@@ -1263,6 +1316,144 @@ mod tests {
         }
     }
 
+    /// An IPv4 packet with a valid header checksum, and Don't Fragment if
+    /// `df`.
+    fn ipv4(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, transport: &[u8], df: bool) -> Vec<u8> {
+        let mut p = vec![0u8; IPV4_MIN_HEADER_LEN];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&((IPV4_MIN_HEADER_LEN + transport.len()) as u16).to_be_bytes());
+        p[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
+        if df {
+            p[6] = 0x40;
+        }
+        p[8] = 64;
+        p[9] = proto;
+        p[12..16].copy_from_slice(&src.octets());
+        p[16..20].copy_from_slice(&dst.octets());
+        let sum = !fold(sum16(&p, 0));
+        p[10..12].copy_from_slice(&sum.to_be_bytes());
+        p.extend_from_slice(transport);
+        p
+    }
+
+    fn ipv4_pseudo_header_sum(packet: &[u8], transport_len: usize) -> u64 {
+        sum16(&packet[12..20], 0) + transport_len as u64 + u64::from(packet[9])
+    }
+
+    fn ipv4_checksums_valid(packet: &[u8]) -> bool {
+        let header_ok = fold(sum16(&packet[..IPV4_MIN_HEADER_LEN], 0)) == 0xffff;
+        let transport = &packet[IPV4_MIN_HEADER_LEN..];
+        let sum = ipv4_pseudo_header_sum(packet, transport.len());
+        header_ok && fold(sum16(transport, sum)) == 0xffff
+    }
+
+    /// UDP over IPv4 with the checksum left to us, as the kernel hands it
+    /// over with NEEDS_CSUM.
+    fn udp_v4_needs_csum(body: &[u8]) -> (VirtioNetHdr, Vec<u8>) {
+        let len = 8 + body.len();
+        let mut udp = vec![0u8; 8];
+        udp[0..2].copy_from_slice(&1000u16.to_be_bytes());
+        udp[2..4].copy_from_slice(&2000u16.to_be_bytes());
+        udp[4..6].copy_from_slice(&(len as u16).to_be_bytes());
+        udp.extend_from_slice(body);
+        let mut p = ipv4(US_V4, PEER_V4, 17, &udp, true);
+        let partial = fold(ipv4_pseudo_header_sum(&p, len));
+        p[26..28].copy_from_slice(&partial.to_be_bytes());
+        let hdr = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            csum_start: 20,
+            csum_offset: 6,
+            ..no_offload()
+        };
+        (hdr, p)
+    }
+
+    #[test]
+    fn sends_ipv4_packets() {
+        let mut s = setup();
+        let plain = ipv4(US_V4, PEER_V4, 59, b"over IPv4", true);
+        let (hdr, udp) = udp_v4_needs_csum(b"checksum me, odd");
+        assert!(!ipv4_checksums_valid(&udp));
+        run(&mut s, &[(no_offload(), plain.clone()), (hdr, udp.clone())]);
+        let got = received(&s);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].1, plain);
+        // IPv4 checksums are completed before sending
+        assert!(ipv4_checksums_valid(&got[1].1));
+        assert_eq!(got[1].1[..26], udp[..26]);
+    }
+
+    #[test]
+    fn splits_ipv4_tcp_superpackets() {
+        let mut s = setup();
+        let payload: Vec<u8> = (0..5000u32).map(|i| i as u8).collect();
+        let mut tcp = vec![0u8; 20];
+        tcp[0..2].copy_from_slice(&1000u16.to_be_bytes());
+        tcp[2..4].copy_from_slice(&2000u16.to_be_bytes());
+        tcp[4..8].copy_from_slice(&5000u32.to_be_bytes());
+        tcp[12] = 5 << 4;
+        tcp[13] = 0x18;
+        tcp.extend_from_slice(&payload);
+        let mut packet = ipv4(US_V4, PEER_V4, 6, &tcp, true);
+        let partial = fold(ipv4_pseudo_header_sum(&packet, tcp.len()));
+        packet[36..38].copy_from_slice(&partial.to_be_bytes());
+        let hdr = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: tun_rs::VIRTIO_NET_HDR_GSO_TCPV4,
+            hdr_len: 40,
+            gso_size: 1360,
+            csum_start: 20,
+            csum_offset: 16,
+        };
+        run(&mut s, &[(hdr, packet)]);
+        let got = received(&s);
+        assert_eq!(got.len(), 4);
+        let mut reassembled = Vec::new();
+        for (i, (_, segment)) in got.iter().enumerate() {
+            assert_eq!(segment[0] >> 4, 4);
+            let total = usize::from(u16::from_be_bytes([segment[2], segment[3]]));
+            assert_eq!(total, segment.len());
+            assert!(ipv4_checksums_valid(segment), "segment {i}");
+            let seq = u32::from_be_bytes(segment[24..28].try_into().unwrap());
+            assert_eq!(seq, 5000 + 1360 * i as u32);
+            reassembled.extend_from_slice(&segment[40..]);
+        }
+        assert_eq!(reassembled, payload);
+    }
+
+    #[test]
+    fn ipv4_without_a_tunnel_is_dropped() {
+        let mut s = setup();
+        let p = ipv4(US_V4, Ipv4Addr::new(10, 42, 0, 9), 59, b"x", true);
+        run(&mut s, &[(no_offload(), p)]);
+        assert!(received(&s).is_empty());
+        assert_eq!(s.stats.unknown_destination, 1);
+        assert_eq!(s.stats.pending, 0);
+        assert!(s.control_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn ipv4_too_big_for_a_relay() {
+        let mut s = setup();
+        relay_peer(&s);
+        let df = ipv4(US_V4, PEER_V4, 59, &[1u8; 1400], true);
+        let no_df = ipv4(US_V4, PEER_V4, 59, &[2u8; 1400], false);
+        run(&mut s, &[(no_offload(), df.clone()), (no_offload(), no_df)]);
+        assert_eq!(s.stats.too_big, 2);
+        assert!(s.captured.0.lock().unwrap().is_empty());
+        // only the one with Don't Fragment is answered (the other one
+        // would have to be fragmented)
+        let back = s.back.0.lock().unwrap();
+        assert_eq!(back.len(), 1);
+        let answer = &back[0][VIRTIO_NET_HDR_LEN..];
+        assert_eq!(&answer[12..16], &PEER_V4.octets());
+        assert_eq!(&answer[16..20], &US_V4.octets());
+        // Destination Unreachable, Fragmentation Needed, for 1420 - 51
+        assert_eq!((answer[9], answer[20], answer[21]), (1, 3, 4));
+        assert_eq!(u16::from_be_bytes([answer[26], answer[27]]), 1369);
+        assert_eq!(&answer[28..], &df[..answer.len() - 28]);
+    }
+
     #[test]
     fn several_messages_in_one_work_item() {
         let mut s = setup();
@@ -1334,8 +1525,8 @@ mod tests {
     fn drops_bad_source_ipv4_and_garbage() {
         let mut s = setup();
         let spoofed = ipv6("fd00::66".parse().unwrap(), PEER, 59, b"x");
-        let mut v4 = vec![0u8; 60];
-        v4[0] = 0x45;
+        let mut v5 = vec![0u8; 60];
+        v5[0] = 0x55;
         let bad_gso = VirtioNetHdr {
             gso_type: tun_rs::VIRTIO_NET_HDR_GSO_TCPV6,
             gso_size: 0,
@@ -1344,12 +1535,22 @@ mod tests {
         let p = ipv6(US, PEER, 59, b"y");
         run(
             &mut s,
-            &[(no_offload(), spoofed), (no_offload(), v4), (bad_gso, p)],
+            &[
+                (no_offload(), spoofed),
+                (
+                    no_offload(),
+                    ipv4(Ipv4Addr::new(10, 0, 0, 66), PEER_V4, 59, b"x", true),
+                ),
+                (no_offload(), v5),
+                (no_offload(), vec![0x46; 20]),
+                (bad_gso, p),
+            ],
         );
         assert!(received(&s).is_empty());
-        assert_eq!(s.stats.bad_source, 1);
+        assert_eq!(s.stats.bad_source, 2);
         assert_eq!(s.stats.unsupported, 1);
-        assert_eq!(s.stats.malformed, 1);
+        // the IPv4 header length is beyond the packet, and the bad GSO
+        assert_eq!(s.stats.malformed, 2);
         // nothing was reserved for dropped packets
         assert_eq!(
             s.table.with_overlay(&PEER, |t| t.reserve_counters(1)),

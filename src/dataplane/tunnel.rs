@@ -152,7 +152,11 @@ pub enum RecvError {
 pub struct DataTunnelParams {
     pub id: TunnelId,
     pub remote_id: TunnelId,
+    /// The peer's identity: the address it's known by.
     pub peer_overlay: Ipv6Addr,
+    /// The peer's own addresses (from its certificate), including
+    /// `peer_overlay`. It can be reached at, and send from, all of them.
+    pub addresses: Vec<IpAddr>,
     pub endpoint: Endpoint,
     pub algorithm: AeadAlgorithm,
     pub send_key: Zeroizing<[u8; KEY_LEN]>,
@@ -184,6 +188,7 @@ pub struct DataTunnel {
     id: TunnelId,
     remote_id: TunnelId,
     peer_overlay: Ipv6Addr,
+    addresses: Box<[IpAddr]>,
     /// The source addresses the peer may send packets from.
     sources: PrefixSet,
     /// The peer's underlay address. Changes when the peer roams.
@@ -200,7 +205,7 @@ pub struct DataTunnel {
     rx_activity: CachePadded<Activity>,
     tx_activity: CachePadded<Activity>,
     closed: AtomicBool,
-    /// ICMPv6 errors we answered this tunnel's packets with in the current
+    /// ICMP errors we answered this tunnel's packets with in the current
     /// second: (second << 32) | count, for rate limiting.
     answered: AtomicU64,
     /// The largest payload a packet may carry, padding included.
@@ -229,7 +234,8 @@ impl DataTunnel {
             id: params.id,
             remote_id: params.remote_id,
             peer_overlay: params.peer_overlay,
-            sources: PrefixSet::new([Prefix::host(params.peer_overlay)]),
+            sources: PrefixSet::new(params.addresses.iter().map(|&a| Prefix::host(a))),
+            addresses: params.addresses.into(),
             endpoint: ArcSwap::from_pointee(params.endpoint),
             rules: ArcSwap::from_pointee(params.rules),
             send: CachePadded::new(SendState {
@@ -268,6 +274,11 @@ impl DataTunnel {
 
     pub fn peer_overlay(&self) -> Ipv6Addr {
         self.peer_overlay
+    }
+
+    /// The peer's own addresses.
+    pub fn addresses(&self) -> &[IpAddr] {
+        &self.addresses
     }
 
     /// Whether the peer may send packets from `src`.
@@ -410,7 +421,7 @@ impl DataTunnel {
 
     /// Stop sending and receiving on this tunnel. Irreversible.
     /// Whether we may answer another of this tunnel's packets with an
-    /// ICMPv6 error (a firewall rejection, in either direction): at most
+    /// ICMP error (a firewall rejection, in either direction): at most
     /// `MAX_ANSWERS_PER_SECOND`, like the kernel limits its ICMP errors.
     pub fn may_answer(&self, tick: u64) -> bool {
         let second = tick / TICKS_PER_SECOND;
@@ -483,6 +494,7 @@ mod tests {
             id,
             remote_id,
             peer_overlay: Ipv6Addr::LOCALHOST,
+            addresses: vec![Ipv6Addr::LOCALHOST.into()],
             endpoint: "[::1]:4242".parse::<std::net::SocketAddr>().unwrap().into(),
             algorithm: AeadAlgorithm::ChaCha20Poly1305,
             send_key: send.clone(),

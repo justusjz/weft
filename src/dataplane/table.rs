@@ -6,7 +6,8 @@
 //!   `ArcSwapOption` slots. A lookup is a bounds check, at most two atomic
 //!   loads, and a comparison of the full ID (which includes the generation).
 //!   This path is hit by unauthenticated packets, so it does no hashing.
-//! - Send side: overlay IP → tunnel, in a lock-free `papaya` hash map.
+//! - Send side: any of the peer's addresses → tunnel, in a lock-free
+//!   `papaya` hash map.
 //!
 //! Readers never bump a reference count: both lookups hand the tunnel to a
 //! closure while a guard keeps it alive.
@@ -14,7 +15,7 @@
 use crate::dataplane::endpoint::Endpoint;
 use std::{
     collections::VecDeque,
-    net::Ipv6Addr,
+    net::{IpAddr, Ipv6Addr},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
@@ -35,7 +36,7 @@ type Chunk = Box<[ArcSwapOption<DataTunnel>]>;
 pub struct TunnelTable {
     /// Chunks of slots, allocated on first use.
     chunks: Box<[OnceLock<Chunk>]>,
-    by_overlay: papaya::HashMap<Ipv6Addr, Arc<DataTunnel>>,
+    by_address: papaya::HashMap<IpAddr, Arc<DataTunnel>>,
     /// Queues for data that arrives for a tunnel the responder is still
     /// finishing, see `reserve_early`.
     early: papaya::HashMap<TunnelId, Arc<EarlyQueue>>,
@@ -66,7 +67,7 @@ impl TunnelTable {
     pub fn new() -> TunnelTable {
         TunnelTable {
             chunks: (0..CHUNKS).map(|_| OnceLock::new()).collect(),
-            by_overlay: papaya::HashMap::new(),
+            by_address: papaya::HashMap::new(),
             early: papaya::HashMap::new(),
         }
     }
@@ -132,14 +133,21 @@ impl TunnelTable {
         }
     }
 
-    /// Look up the tunnel currently used to reach `overlay` and run `f` on it.
+    /// Look up the tunnel currently used to reach the peer `overlay` (its
+    /// identity) and run `f` on it.
     pub fn with_overlay<R>(
         &self,
         overlay: &Ipv6Addr,
         f: impl FnOnce(&DataTunnel) -> R,
     ) -> Option<R> {
-        let map = self.by_overlay.pin();
-        map.get(overlay).map(|tunnel| f(tunnel))
+        self.with_address((*overlay).into(), f)
+    }
+
+    /// Look up the tunnel to the peer with the address `addr` (any of its
+    /// own) and run `f` on it.
+    pub fn with_address<R>(&self, addr: IpAddr, f: impl FnOnce(&DataTunnel) -> R) -> Option<R> {
+        let map = self.by_address.pin();
+        map.get(&addr).map(|tunnel| f(tunnel))
     }
 
     /// Control thread only: make a tunnel reachable by its ID. Its ID must
@@ -157,11 +165,14 @@ impl TunnelTable {
     /// after a make-before-break rekey.
     pub fn route(&self, tunnel: Arc<DataTunnel>) {
         debug_assert!(self.with_id(tunnel.id(), |_| ()).is_some());
-        self.by_overlay.pin().insert(tunnel.peer_overlay(), tunnel);
+        let map = self.by_address.pin();
+        for &addr in tunnel.addresses() {
+            map.insert(addr, tunnel.clone());
+        }
     }
 
-    /// Control thread only: remove a tunnel from both lookups. The overlay
-    /// route is only removed if it still points to this tunnel, so removing
+    /// Control thread only: remove a tunnel from both lookups. The address
+    /// routes are only removed if they still point to this tunnel, so removing
     /// the old tunnel after a rekey keeps the new one routed. The ID may
     /// be released to the `IdAllocator` afterwards.
     pub fn remove(&self, id: TunnelId) -> Option<Arc<DataTunnel>> {
@@ -172,10 +183,11 @@ impl TunnelTable {
         }
         drop(current);
         let tunnel = slot.swap(None)?;
-        let _ = self
-            .by_overlay
-            .pin()
-            .remove_if(&tunnel.peer_overlay(), |_, routed| routed.id() == id);
+        let map = self.by_address.pin();
+        for addr in tunnel.addresses() {
+            let _ = map.remove_if(addr, |_, routed| routed.id() == id);
+        }
+        drop(map);
         Some(tunnel)
     }
 }
@@ -246,17 +258,22 @@ mod tests {
     use zeroize::Zeroizing;
 
     fn tunnel(id: TunnelId, overlay: u128) -> Arc<DataTunnel> {
-        Arc::new(DataTunnel::new(DataTunnelParams {
+        Arc::new(DataTunnel::new(params(id, overlay)))
+    }
+
+    fn params(id: TunnelId, overlay: u128) -> DataTunnelParams {
+        DataTunnelParams {
             id,
             remote_id: TunnelId::from_raw(1),
             peer_overlay: Ipv6Addr::from_bits(overlay),
+            addresses: vec![Ipv6Addr::from_bits(overlay).into()],
             endpoint: "[::1]:4242".parse::<std::net::SocketAddr>().unwrap().into(),
             algorithm: AeadAlgorithm::ChaCha20Poly1305,
             send_key: Zeroizing::new([0; 32]),
             recv_key: Zeroizing::new([0; 32]),
             max_ciphertext_len: 1400,
             rules: crate::dataplane::firewall::PeerRules::allow_all(),
-        }))
+        }
     }
 
     fn ip(n: u128) -> Ipv6Addr {
@@ -293,6 +310,24 @@ mod tests {
         assert_eq!(table.with_id(id, |_| ()), None);
         assert_eq!(table.with_overlay(&ip(7), |_| ()), None);
         assert!(table.remove(id).is_none());
+    }
+
+    #[test]
+    fn reachable_by_every_address() {
+        let table = TunnelTable::new();
+        let id = TunnelId::new(1, 0);
+        let v4: IpAddr = "10.42.0.7".parse().unwrap();
+        let t = Arc::new(DataTunnel::new(DataTunnelParams {
+            addresses: vec![ip(7).into(), v4],
+            ..params(id, 7)
+        }));
+        table.insert(t.clone());
+        table.route(t);
+        assert_eq!(table.with_overlay(&ip(7), |t| t.id()), Some(id));
+        assert_eq!(table.with_address(v4, |t| t.id()), Some(id));
+        table.remove(id).unwrap();
+        assert_eq!(table.with_address(v4, |_| ()), None);
+        assert_eq!(table.with_overlay(&ip(7), |_| ()), None);
     }
 
     #[test]
