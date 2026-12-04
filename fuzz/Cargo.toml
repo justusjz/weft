@@ -1,0 +1,56 @@
+# Fuzz targets for cargo-fuzz: `cd fuzz && cargo fuzz run <target>` (from
+# here, so that the nightly in rust-toolchain.toml is used). Seeds for the
+# corpora: `cargo test --release write_seeds -- --ignored` in the main
+# project. A crate of its own, outside the main project, so that its
+# dependencies never end up in Weft. The entry points are in src/fuzz.rs.
+[package]
+name = "weft-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+libfuzzer-sys = "0.4"
+weft = { path = ".." }
+
+# not part of a workspace with the main project
+[workspace]
+
+[[bin]]
+name = "packet"
+path = "fuzz_targets/packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "message"
+path = "fuzz_targets/message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "flow"
+path = "fuzz_targets/flow.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "respond"
+path = "fuzz_targets/respond.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "transport"
+path = "fuzz_targets/transport.rs"
+test = false
+doc = false
+bench = false

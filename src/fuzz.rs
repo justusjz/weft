@@ -1,3 +1,321 @@
-//! Entry points for the fuzz targets in `fuzz/`: one function per target,
-//! calling into the otherwise private modules. Only compiled with
-//! `cfg(fuzzing)`, which cargo-fuzz sets.
+//! Entry points for the fuzz targets in `fuzz/`: one function (or type) per
+//! target, calling into the otherwise private modules. Only compiled with
+//! `cfg(fuzzing)`, which cargo-fuzz sets, and in tests: they run every
+//! target on its seeds, so that the harnesses keep up with the code.
+//!
+//! Besides not panicking, the targets check properties: encoding what was
+//! parsed gives the same thing back, the handshake transport stays within
+//! its amplification limit and memory bounds.
+
+use std::{
+    net::Ipv6Addr,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
+
+use crate::{
+    controlplane::{
+        cert::{Certificate, Tbs, TrustAnchor, TrustAnchors},
+        handshake::{Identity, Initiator, respond as respond_to},
+        kem::Suite,
+        message::Message,
+        packet::{
+            Body, FRAGMENT_PAYLOAD, HandshakeId, Header, NO_COOKIE, NO_RESPONDER_ID, Packet,
+            ResponderId, fragment_count,
+        },
+        sign::{MLDSA44_ED25519, SigningKey},
+        transport::{Config, HandshakeTransport, Received},
+    },
+    dataplane::{aead::AeadAlgorithm, firewall::Flow},
+};
+
+/// Handshake packets: whatever parses encodes to bytes that parse to the
+/// same packet.
+pub fn packet(data: &[u8]) {
+    if let Some(packet) = Packet::parse(data) {
+        let encoded = packet.to_vec();
+        assert_eq!(Packet::parse(&encoded), Some(packet));
+    }
+}
+
+/// Control messages (the payload after the type byte): whatever decodes
+/// encodes to bytes that decode to the same message.
+pub fn message(data: &[u8]) {
+    if let Some(message) = Message::decode(data) {
+        let encoded = message.encode();
+        assert_eq!(Message::decode(&encoded[1..]), Some(message));
+    }
+}
+
+/// The firewall's view of an IPv6 packet.
+pub fn flow(data: &[u8]) {
+    let _ = Flow::parse(data);
+}
+
+/// The time handshakes are checked at (certificates are valid around it).
+const NOW: u64 = 1_800_000_000;
+
+/// A CA, and two nodes it certified: the responder the fuzzer talks to, and
+/// an initiator for building valid inputs.
+struct Identities {
+    responder: Identity,
+    initiator: Identity,
+}
+
+fn identities() -> &'static Identities {
+    static IDENTITIES: OnceLock<Identities> = OnceLock::new();
+    IDENTITIES.get_or_init(|| {
+        let ca = SigningKey::generate_for(MLDSA44_ED25519).unwrap();
+        let identity = |address: &str| {
+            let key = SigningKey::generate_for(MLDSA44_ED25519).unwrap();
+            let address: Ipv6Addr = address.parse().unwrap();
+            let certificate = Certificate::issue(
+                Tbs {
+                    name: address.to_string(),
+                    address,
+                    groups: vec!["fuzz".into()],
+                    not_before: NOW - 1000,
+                    not_after: NOW + 1000,
+                    public_key: key.public_key().clone(),
+                },
+                &ca,
+            );
+            Identity {
+                certificate,
+                key,
+                anchors: TrustAnchors::new([TrustAnchor {
+                    public_key: ca.public_key().clone(),
+                    name: None,
+                    not_after: None,
+                }]),
+                suite: Suite::MlKem768X25519,
+                accepted_suites: Suite::ALL.to_vec(),
+                aeads: vec![AeadAlgorithm::ChaCha20Poly1305],
+            }
+        };
+        Identities {
+            responder: identity("fd00::2"),
+            initiator: identity("fd00::1"),
+        }
+    })
+}
+
+/// Message 1 to a responder (and, as a certificate, to certificate
+/// decoding and verification).
+pub fn respond(data: &[u8]) {
+    let identity = &identities().responder;
+    let _ = respond_to(identity, data, NOW, |_| true, || Some(1));
+    if let Ok(certificate) = Certificate::decode(data) {
+        let _ = certificate.verify(&identity.anchors, NOW);
+    }
+}
+
+/// The handshake ID and responder ID of the fuzzed transport. Fixed, so that
+/// the fuzzer can find them (in reality, both are random).
+pub const HANDSHAKE_ID: HandshakeId = [7; 8];
+pub const RESPONDER_ID: ResponderId = [9; 8];
+
+/// A responder's handshake transport, driven by the fuzzer one step at a
+/// time. After every step, it checks that the transport stays within its
+/// amplification limit (until the initiator proved its address, at most
+/// three times what it received) and its memory bounds.
+pub struct Transport {
+    inner: HandshakeTransport,
+    now: Instant,
+    /// Bytes we fed it (counting everything, also what it rejected).
+    received: u64,
+    /// Bytes it sent.
+    sent: u64,
+    /// Whether a packet with our responder ID arrived (the address proof).
+    validated: bool,
+    message_1: bool,
+    replied: bool,
+}
+
+impl Default for Transport {
+    fn default() -> Self {
+        let now = Instant::now();
+        Transport {
+            inner: HandshakeTransport::responder(
+                HANDSHAKE_ID,
+                RESPONDER_ID,
+                Config::default(),
+                now,
+            ),
+            now,
+            received: 0,
+            sent: 0,
+            validated: false,
+            message_1: false,
+            replied: false,
+        }
+    }
+}
+
+impl Transport {
+    /// A packet from the initiator.
+    pub fn packet(&mut self, bytes: &[u8]) {
+        self.received += bytes.len() as u64;
+        if Packet::parse(bytes).is_some_and(|p| p.header.responder_id == RESPONDER_ID) {
+            self.validated = true;
+        }
+        if let Some(Received { message, data }) = self.inner.handle_packet(bytes, self.now) {
+            assert!((1..=3).contains(&message));
+            assert!(data.len() <= Config::default().max_message);
+            self.message_1 |= message == 1;
+        }
+        self.drain();
+    }
+
+    /// Message 2, once message 1 arrived (as the control thread does).
+    pub fn reply(&mut self, len: u32) {
+        if self.message_1 && !self.replied && !self.inner.has_failed() {
+            self.inner
+                .send(vec![0x55; len as usize % 100_000], self.now);
+            self.replied = true;
+            self.drain();
+        }
+    }
+
+    /// Let time pass, and handle timeouts.
+    pub fn advance(&mut self, ms: u16) {
+        self.now += Duration::from_millis(ms.into());
+        self.inner.handle_timeout(self.now);
+        self.drain();
+    }
+
+    fn drain(&mut self) {
+        while let Some(packet) = self.inner.poll_transmit() {
+            assert!(Packet::parse(&packet).is_some(), "sent an invalid packet");
+            self.sent += packet.len() as u64;
+        }
+        assert!(
+            self.validated || self.sent <= 3 * self.received,
+            "amplification: sent {} for {} received",
+            self.sent,
+            self.received
+        );
+        let max = 3 * fragment_count(Config::default().max_message) * FRAGMENT_PAYLOAD;
+        assert!(self.inner.reassembly_bytes() <= max);
+    }
+}
+
+/// A fragment of a message to the fuzzed transport, with its handshake ID.
+pub fn fragment(message: u8, index: u16, count: u16, payload: &[u8], validated: bool) -> Vec<u8> {
+    Packet {
+        header: header(message, validated),
+        body: Body::Fragment {
+            index,
+            count,
+            payload,
+        },
+    }
+    .to_vec()
+}
+
+/// An acknowledgement to the fuzzed transport, with its handshake ID.
+pub fn ack(message: u8, count: u16, bitmap: &[u8], validated: bool) -> Vec<u8> {
+    Packet {
+        header: header(message, validated),
+        body: Body::Ack { count, bitmap },
+    }
+    .to_vec()
+}
+
+fn header(message: u8, validated: bool) -> Header {
+    Header {
+        message,
+        handshake_id: HANDSHAKE_ID,
+        responder_id: if validated {
+            RESPONDER_ID
+        } else {
+            NO_RESPONDER_ID
+        },
+        cookie: NO_COOKIE,
+    }
+}
+
+/// Valid inputs to start the corpora with: (target, input).
+pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
+    let ids = identities();
+    let (_, message_1) = Initiator::start(
+        &ids.initiator,
+        Suite::MlKem768X25519,
+        "fd00::2".parse().unwrap(),
+        1,
+        NOW,
+    );
+    let first = fragment(
+        1,
+        0,
+        1,
+        &message_1[..message_1.len().min(FRAGMENT_PAYLOAD)],
+        false,
+    );
+    let message = Message::Query {
+        overlay: "fd00::2".parse().unwrap(),
+    }
+    .encode();
+    let mut ipv6 = vec![0u8; 48];
+    ipv6[0] = 0x60;
+    ipv6[5] = 8;
+    ipv6[6] = 17; // UDP
+    vec![
+        ("respond", message_1),
+        ("respond", ids.initiator.certificate.as_bytes().to_vec()),
+        ("packet", first),
+        ("packet", ack(2, 3, &[0b101], true)),
+        ("message", message[1..].to_vec()),
+        ("flow", ipv6),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn targets_accept_their_seeds() {
+        for (target, input) in seeds() {
+            match target {
+                "packet" => packet(&input),
+                "message" => message(&input),
+                "flow" => flow(&input),
+                "respond" => respond(&input),
+                _ => panic!("unknown target {target}"),
+            }
+        }
+        // a complete exchange through the transport target
+        let ids = identities();
+        let (_, message_1) = Initiator::start(
+            &ids.initiator,
+            Suite::MlKem768X25519,
+            "fd00::2".parse().unwrap(),
+            1,
+            NOW,
+        );
+        let count = fragment_count(message_1.len()) as u16;
+        let mut transport = Transport::default();
+        for (i, chunk) in message_1.chunks(FRAGMENT_PAYLOAD).enumerate() {
+            transport.packet(&fragment(1, i as u16, count, chunk, false));
+        }
+        assert!(transport.message_1);
+        transport.advance(20);
+        transport.reply(50_000);
+        assert!(transport.sent > 0 && transport.sent <= 3 * transport.received);
+        transport.packet(&ack(2, 42, &[0xff; 6], true));
+        transport.advance(1000);
+    }
+
+    /// Writes the seeds to fuzz/corpus/<target>/ (run with --ignored).
+    #[test]
+    #[ignore]
+    fn write_seeds() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/corpus");
+        for (i, (target, input)) in seeds().into_iter().enumerate() {
+            let dir = root.join(target);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("seed-{i}")), input).unwrap();
+        }
+    }
+}

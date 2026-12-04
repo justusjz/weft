@@ -1,0 +1,6 @@
+# cargo-fuzz needs nightly (sanitizers, libFuzzer's coverage
+# instrumentation). Pinned, so that a new nightly can't break fuzzing
+# unnoticed; update it deliberately.
+[toolchain]
+channel = "nightly-2026-12-04"
+components = ["llvm-tools-preview"]

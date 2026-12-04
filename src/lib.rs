@@ -16,7 +16,8 @@ mod util;
 #[cfg(feature = "insecure-test-mode")]
 mod test_mode;
 
-#[cfg(fuzzing)]
+// also in tests, which check that the targets accept their seeds
+#[cfg(any(fuzzing, test))]
 pub mod fuzz;
 
 /// Run the command line interface.
