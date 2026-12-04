@@ -195,10 +195,11 @@ impl Message {
         out
     }
 
-    /// Decode a message from the payload after the type byte. Returns `None`
-    /// for malformed messages and unknown types; unknown keys are ignored.
+    /// Decode a message from the payload after the type byte, which may be
+    /// padded with zeros. Returns `None` for malformed messages and unknown
+    /// types; unknown keys are ignored.
     pub fn decode(body: &[u8]) -> Option<Message> {
-        let value: Value = cbor::decode(body)?;
+        let value: Value = cbor::decode_padded(body)?;
         let map = value.as_map()?;
         let get = |key: u64| {
             map.iter()
@@ -278,6 +279,16 @@ mod tests {
         roundtrip(Message::NotARelay);
         roundtrip(Message::Close);
         roundtrip(Message::Probe);
+    }
+
+    #[test]
+    fn padding_is_ignored() {
+        let mut bytes = Message::Close.encode();
+        bytes.extend([0; 12]);
+        assert_eq!(Message::decode(&bytes[1..]), Some(Message::Close));
+        assert!(is_probe(&[&Message::Probe.encode()[..], &[0; 12]].concat()));
+        bytes.push(1);
+        assert_eq!(Message::decode(&bytes[1..]), None);
     }
 
     #[test]

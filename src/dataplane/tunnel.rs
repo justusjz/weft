@@ -37,6 +37,24 @@ pub const FLAG_RELAYED: u8 = 0x01;
 pub const OVERHEAD: usize = HEADER_LEN + TAG_LEN;
 /// The maximum ciphertext length of a single data packet.
 pub const MAX_CIPHERTEXT_LEN: usize = 64 * 1024;
+/// Payloads are padded with zeros to a multiple of this (see "Padding" in
+/// docs/wire-format.md).
+pub const PADDING: usize = 16;
+
+/// The padded length of a payload of `len` bytes: the next multiple of
+/// `PADDING`, but at most `max` (and never less than `len`).
+pub fn padded_len(len: usize, max: usize) -> usize {
+    if len >= max {
+        len
+    } else {
+        len.next_multiple_of(PADDING).min(max)
+    }
+}
+
+/// Whether `bytes` are all zero: valid padding, or a padded keepalive.
+pub fn is_zero(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&b| b == 0)
+}
 
 /// A local tunnel ID: the lower `INDEX_BITS` select a slot in the tunnel
 /// table, the upper `GENERATION_BITS` change whenever a slot is reused, so
@@ -180,6 +198,8 @@ pub struct DataTunnel {
     /// ICMPv6 errors we answered this tunnel's packets with in the current
     /// second: (second << 32) | count, for rate limiting.
     answered: AtomicU64,
+    /// The largest payload a packet may carry, padding included.
+    max_payload: usize,
 }
 
 /// The initiator rekeys once 3/4 of a limit is used up.
@@ -221,7 +241,14 @@ impl DataTunnel {
             tx_activity: CachePadded::new(Activity::default()),
             closed: AtomicBool::new(false),
             answered: AtomicU64::new(0),
+            max_payload: params.max_ciphertext_len.saturating_sub(TAG_LEN),
         }
+    }
+
+    /// The padded length of a payload of `len` bytes sent through this
+    /// tunnel, when `overhead` bytes are added on the way (a relay's).
+    pub fn padded_len(&self, len: usize, overhead: usize) -> usize {
+        padded_len(len, self.max_payload.saturating_sub(overhead))
     }
 
     pub fn id(&self) -> TunnelId {
@@ -463,6 +490,19 @@ mod tests {
         p.extend_from_slice(plaintext);
         p.extend_from_slice(&[0u8; TAG_LEN]);
         p
+    }
+
+    #[test]
+    fn padding() {
+        assert_eq!(padded_len(0, 1420), 0);
+        assert_eq!(padded_len(1, 1420), 16);
+        assert_eq!(padded_len(16, 1420), 16);
+        assert_eq!(padded_len(17, 1420), 32);
+        // never beyond the maximum, never shorter than the payload
+        assert_eq!(padded_len(1415, 1420), 1420);
+        assert_eq!(padded_len(1420, 1420), 1420);
+        assert_eq!(padded_len(1500, 1420), 1500);
+        assert!(is_zero(&[]) && is_zero(&[0; 9]) && !is_zero(&[0, 1]));
     }
 
     #[test]

@@ -20,7 +20,7 @@ use crate::dataplane::{
     endpoint::Endpoint,
     firewall::{Conntrack, Verdict, check_inbound},
     icmp::{self, ADMINISTRATIVELY_PROHIBITED, DESTINATION_UNREACHABLE},
-    relay::{DELIVER, FORWARD, RELAY_HEADER_LEN, RelayState, push_wrapped},
+    relay::{DELIVER, FORWARD, RelayState, parse_payload, push_wrapped},
     tx::seal_payload,
     udp::{ECN_CE, ECN_NOT_ECT},
 };
@@ -34,6 +34,7 @@ use crate::dataplane::{
     table::TunnelTable,
     tunnel::{
         DataTunnel, OUTER_PACKET_TYPE_DATA, OUTER_PACKET_TYPE_PUNCH, RecvError, decode_header,
+        is_zero,
     },
 };
 
@@ -220,7 +221,8 @@ pub(crate) fn handle_datagram(
             }
             return Ok(());
         }
-        tunnel.touch_rx(tick, !payload.is_empty());
+        // an empty or all-zero payload is a keepalive (see "Padding")
+        tunnel.touch_rx(tick, !is_zero(payload));
         // the peer roamed: answer to wherever its authenticated packets
         // come from now, like WireGuard does. Only fresh packets get here
         // (replays fail in `open`), so redirecting a tunnel takes an
@@ -253,10 +255,11 @@ fn deliver(
     gro: &mut Coalescer,
     ctx: &mut RxContext,
 ) {
-    let Some(&first) = payload.first() else {
-        // an empty payload is a keepalive
+    if is_zero(payload) {
+        // a keepalive, padded or not
         return;
-    };
+    }
+    let first = payload[0];
     match first >> 4 {
         6 => {
             let packet = match check_ipv6(payload, tunnel.peer_overlay(), ctx.our_overlay) {
@@ -350,9 +353,12 @@ fn check_ipv6(
         return Err(Ipv6Error::Malformed);
     }
     let payload_len = u16::from_be_bytes([payload[4], payload[5]]) as usize;
-    let packet = payload
-        .get_mut(..IPV6_HEADER_LEN + payload_len)
+    let (packet, padding) = payload
+        .split_at_mut_checked(IPV6_HEADER_LEN + payload_len)
         .ok_or(Ipv6Error::Malformed)?;
+    if !is_zero(padding) {
+        return Err(Ipv6Error::Malformed);
+    }
     let src = Ipv6Addr::from_octets(packet[8..24].try_into().unwrap());
     if src != allowed_src {
         return Err(Ipv6Error::Spoofed);
@@ -394,17 +400,15 @@ fn relay(
     gro: &mut Coalescer,
     ctx: &mut RxContext,
 ) {
-    // no chains: nothing relayed travels through a relayed tunnel
-    let Some(peer) = payload.get(1..RELAY_HEADER_LEN) else {
+    let Some((peer, inner)) = parse_payload(payload) else {
         ctx.stats.malformed += 1;
         return;
     };
-    let peer = Ipv6Addr::from_octets(peer.try_into().unwrap());
+    // no chains: nothing relayed travels through a relayed tunnel
     if tunnel.endpoint().is_relayed() {
         ctx.stats.relay_dropped += 1;
         return;
     }
-    let inner = &mut payload[RELAY_HEADER_LEN..];
     match kind {
         FORWARD => {
             // `peer` is the target; tell it where the datagram came from.
@@ -574,6 +578,17 @@ mod tests {
         p
     }
 
+    /// A relay payload: type, overlay address, length, inner datagram, and
+    /// some padding.
+    fn relay_payload(kind: u8, peer: Ipv6Addr, inner: &[u8]) -> Vec<u8> {
+        let mut payload = vec![kind];
+        payload.extend_from_slice(&peer.octets());
+        payload.extend_from_slice(&(inner.len() as u16).to_le_bytes());
+        payload.extend_from_slice(inner);
+        payload.extend_from_slice(&[0; 5]);
+        payload
+    }
+
     /// Encrypt `payload` from the peer's side into a datagram.
     fn seal(s: &Setup, payload: &[u8]) -> Vec<u8> {
         let mut d = vec![0u8; HEADER_LEN];
@@ -726,6 +741,33 @@ mod tests {
         let d = [seal(&s, &padded)];
         run(&mut s, endpoint(), &d, None);
         assert_eq!(captured(&s), [with_vnet_header(&p)]);
+        // padding must be zeros
+        let mut bad = padded;
+        *bad.last_mut().unwrap() = 1;
+        let d = [seal(&s, &bad)];
+        run(&mut s, endpoint(), &d, None);
+        assert_eq!(captured(&s).len(), 1);
+        assert_eq!(s.stats.malformed, 1);
+    }
+
+    #[test]
+    fn padded_keepalives_and_control_messages() {
+        let mut s = setup();
+        // zeros only: a keepalive, not data
+        let d = [seal(&s, &[0; 16])];
+        run(&mut s, endpoint(), &d, None);
+        assert_eq!(s.stats, RxStats::default());
+        assert_eq!(s.table.with_id(OUR_ID, |t| t.last_rx_data()), Some(0));
+        // a padded control message
+        let d = [seal(&s, &[0x10, 0xa0, 0, 0, 0, 0, 0, 0])];
+        run(&mut s, endpoint(), &d, None);
+        assert_eq!(
+            s.control_rx.try_recv().unwrap(),
+            ControlEvent::Message {
+                tunnel: OUR_ID.raw(),
+                message: vec![0xa0, 0, 0, 0, 0, 0, 0]
+            }
+        );
     }
 
     #[test]
@@ -735,11 +777,11 @@ mod tests {
         v4[0] = 0x45;
         let d = [
             seal(&s, &v4),
-            seal(&s, &[0x00; 48]),
+            seal(&s, &[0x01; 48]),
             seal(&s, &[0x30; 48]),
             seal(&s, &[0xf0; 48]),
             // a relay payload, but we relay for nobody
-            seal(&s, &[0x20; 48]),
+            seal(&s, &relay_payload(0x20, PEER, &[0x20; 10])),
         ];
         run(&mut s, endpoint(), &d, None);
         assert!(captured(&s).is_empty());
@@ -961,12 +1003,7 @@ mod tests {
         s.table.insert(target.clone());
         s.table.route(target);
         s.relay.targets.pin().insert(TARGET);
-        let forward = |inner: &[u8]| {
-            let mut payload = vec![crate::dataplane::relay::FORWARD];
-            payload.extend_from_slice(&TARGET.octets());
-            payload.extend_from_slice(inner);
-            payload
-        };
+        let forward = |inner: &[u8]| relay_payload(crate::dataplane::relay::FORWARD, TARGET, inner);
         let d = [seal(&s, &forward(b"marked"))];
         run_ecn(&mut s, endpoint(), &d, None, ECN_CE);
         let d = [seal(&s, &forward(b"unmarked"))];
@@ -1011,13 +1048,8 @@ mod tests {
             inner
         };
         // ... delivered by the relay under the name `sender`
-        let deliver_flagged = |sender: Ipv6Addr, relayed: bool| {
-            let inner = q_packet(relayed);
-            let mut payload = vec![DELIVER];
-            payload.extend_from_slice(&sender.octets());
-            payload.extend_from_slice(&inner);
-            payload
-        };
+        let deliver_flagged =
+            |sender: Ipv6Addr, relayed: bool| relay_payload(DELIVER, sender, &q_packet(relayed));
         let deliver = |sender: Ipv6Addr| deliver_flagged(sender, true);
         let tunnel_endpoint = |s: &Setup| s.table.with_id(TunnelId::from_raw(21), |t| t.endpoint());
 
@@ -1079,6 +1111,9 @@ mod tests {
         assert_eq!(&answer[24..40], &PEER.octets());
         // Destination Unreachable, administratively prohibited
         assert_eq!((answer[6], answer[40], answer[41]), (58, 1, 1));
-        assert_eq!(&answer[48..], &p[..]);
+        assert_eq!(&answer[48..48 + p.len()], &p[..]);
+        // padded to a multiple of 16
+        assert_eq!(answer.len() % 16, 0);
+        assert!(answer[48 + p.len()..].iter().all(|&b| b == 0));
     }
 }

@@ -323,7 +323,8 @@ fn send_via(
 ) -> Option<usize> {
     let gso_type = hdr.gso_type & !VIRTIO_NET_HDR_GSO_ECN;
     let dst = hop.dst();
-    // relayed: each datagram sits at `prefix` inside a larger one
+    // relayed: each datagram sits at `prefix` inside a larger one, and
+    // its padding must leave room for the relay's overhead
     let (prefix, extra) = (hop.prefix(), hop.overhead());
     let relay = match *hop {
         Hop::Direct(_) => None,
@@ -339,8 +340,9 @@ fn send_via(
             stats.malformed += 1;
             return None;
         }
-        let inner_len = OVERHEAD + packet.len();
-        let datagram_len = inner_len + extra;
+        let padded = tunnel.padded_len(packet.len(), extra);
+        let inner_len = OVERHEAD + padded;
+        let datagram_len = hop.datagram_len(inner_len);
         if datagram_len > MAX_GSO_BYTES {
             stats.malformed += 1;
             return None;
@@ -367,6 +369,7 @@ fn send_via(
         write_send_header(header, dst, datagram_len);
         let inner = &mut datagram[prefix..prefix + inner_len];
         inner[HEADER_LEN..HEADER_LEN + packet.len()].copy_from_slice(packet);
+        inner[HEADER_LEN + packet.len()..HEADER_LEN + padded].fill(0);
         tunnel.seal(counter, inner, relay.is_some());
         if let (Some((r, peer)), Some(rc)) = (relay, relay_counter) {
             seal_for_relay(r, FORWARD, peer, datagram, inner_len, rc);
@@ -387,7 +390,14 @@ fn send_via(
     let segments = payload_len.div_ceil(gso_size);
     let full_datagram = OVERHEAD + hdr_len + gso_size;
     let last_datagram = OVERHEAD + hdr_len + (payload_len - (segments - 1) * gso_size);
-    let full_slot = full_datagram + extra;
+    // what is sent: each segment padded, and wrapped for a relay; the full
+    // segments all have the same size, as GSO requires
+    let padded_datagram = |datagram: usize| {
+        let padded = tunnel.padded_len(datagram - OVERHEAD, extra);
+        hop.datagram_len(OVERHEAD + padded)
+    };
+    let full_slot = padded_datagram(full_datagram);
+    let last_slot = padded_datagram(last_datagram);
     let per_group = MAX_GSO_SEGMENTS.min(MAX_GSO_BYTES / full_slot);
     if segments > MAX_SEGMENTS || per_group == 0 || segments.div_ceil(per_group) > MAX_GROUPS {
         stats.malformed += 1;
@@ -470,7 +480,11 @@ fn send_via(
         return None;
     }
     for (i, slot) in slots.iter_mut().enumerate() {
-        let len = OVERHEAD + sizes[i];
+        let size = sizes[i];
+        let padded = tunnel.padded_len(size, extra);
+        let start = prefix + HEADER_LEN;
+        slot[start + size..start + padded].fill(0);
+        let len = OVERHEAD + padded;
         tunnel.seal(
             counter + i as u64,
             &mut slot[prefix..prefix + len],
@@ -482,7 +496,7 @@ fn send_via(
     }
     drop(slots);
     drop(records);
-    output.shrink_last(full_datagram - last_datagram);
+    output.shrink_last(full_slot - last_slot);
     Some(segments)
 }
 
@@ -523,8 +537,9 @@ pub fn seal_payload_to(
     tick: u64,
 ) -> bool {
     with_hop(table, endpoint, |hop| {
-        let inner_len = OVERHEAD + payload.len();
-        let datagram_len = inner_len + hop.overhead();
+        let padded = tunnel.padded_len(payload.len(), hop.overhead());
+        let inner_len = OVERHEAD + padded;
+        let datagram_len = hop.datagram_len(inner_len);
         if datagram_len > MAX_GSO_BYTES {
             return false;
         }
@@ -546,6 +561,7 @@ pub fn seal_payload_to(
         let prefix = hop.prefix();
         let inner = &mut datagram[prefix..prefix + inner_len];
         inner[HEADER_LEN..HEADER_LEN + payload.len()].copy_from_slice(payload);
+        inner[HEADER_LEN + payload.len()..HEADER_LEN + padded].fill(0);
         tunnel.seal(counter, inner, matches!(hop, Hop::Relay { .. }));
         if let (Hop::Relay { relay, peer, .. }, Some(rc)) = (&hop, relay_counter) {
             disable_gso(header);
@@ -654,6 +670,10 @@ fn finish_checksum(packet: &mut [u8], start: usize, offset: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dataplane::{
+        aead::TAG_LEN,
+        tunnel::{PADDING, is_zero},
+    };
     use crate::dataplane::{
         aead::{AeadAlgorithm, KEY_LEN},
         buffer::{OUTPUT_BUF_SIZE, RECV_BUF_SIZE},
@@ -933,8 +953,35 @@ mod tests {
         handle_tun_work(work, &mut ctx);
     }
 
+    /// The largest payload of the test tunnels (max_ciphertext_len 1500).
+    const MAX_PAYLOAD: usize = 1500 - TAG_LEN;
+
+    /// Check a decrypted payload's padding (zeros, to a multiple of 16 or up
+    /// to `max`), and return the payload without it.
+    fn unpad(payload: &[u8], max: usize) -> Vec<u8> {
+        let len = match payload.first() {
+            None => 0,
+            Some(b) if b >> 4 == 6 => {
+                40 + usize::from(u16::from_be_bytes([payload[4], payload[5]]))
+            }
+            Some(0x10) => {
+                let mut rest = &payload[1..];
+                let _: ciborium::Value = ciborium::from_reader(&mut rest).unwrap();
+                payload.len() - rest.len()
+            }
+            Some(b) => panic!("unexpected payload type {b:#x}"),
+        };
+        let padded = payload.len();
+        assert!(
+            padded.is_multiple_of(PADDING) || padded == max || (padded == len && len >= max),
+            "{len} bytes padded to {padded} (max {max})"
+        );
+        assert!(is_zero(&payload[len..]), "padding isn't zeros");
+        payload[..len].to_vec()
+    }
+
     /// Decrypt everything sent, as the peer would. Returns (counter, inner
-    /// packet) per datagram, and checks the send group layout.
+    /// packet) per datagram, and checks the send group layout and padding.
     fn received(s: &Setup) -> Vec<(u64, Vec<u8>)> {
         let mut out = Vec::new();
         for record in s.captured.0.lock().unwrap().iter() {
@@ -947,8 +994,8 @@ mod tests {
             for chunk in chunks {
                 let mut d = chunk.to_vec();
                 let counter = decode_header(&d).unwrap().counter;
-                let inner = s.peer.open(&mut d).expect("peer can decrypt").to_vec();
-                out.push((counter, inner));
+                let inner = s.peer.open(&mut d).expect("peer can decrypt");
+                out.push((counter, unpad(inner, MAX_PAYLOAD)));
             }
         }
         out
@@ -1083,14 +1130,15 @@ mod tests {
             reassembled.extend_from_slice(&segment[60..]);
         }
         assert_eq!(reassembled, payload);
-        // all in one group, with the short datagram last
+        // all in one group, with the short datagram last; every segment
+        // padded to a multiple of 16 (1420 -> 1424, 540 -> 544)
         let captured = s.captured.0.lock().unwrap();
         assert_eq!(captured.len(), 1);
         let group = SendGroup::parse(&captured[0]);
-        assert_eq!(group.segment_size as usize, OVERHEAD + 60 + 1360);
+        assert_eq!(group.segment_size as usize, OVERHEAD + 1424);
         assert_eq!(
             group.datagrams.len(),
-            7 * (OVERHEAD + 1420) + OVERHEAD + 60 + 480
+            7 * (OVERHEAD + 1424) + OVERHEAD + 544
         );
     }
 
@@ -1140,7 +1188,7 @@ mod tests {
     fn relayed_superpacket() {
         let mut s = setup();
         let (relay_end, relay_dst) = relay_peer(&s);
-        // segments that fit the relayed MTU (1420 - 49)
+        // segments that fit the relayed MTU (1420 - 51)
         let payload = vec![0x5au8; 20_000];
         let (hdr, packet) = tcp_superpacket(&payload, 1300);
         run(&mut s, &[(hdr, packet)]);
@@ -1154,11 +1202,15 @@ mod tests {
                 let mut outer = chunk.to_vec();
                 let payload = relay_end.open(&mut outer).expect("R can decrypt");
                 assert_eq!(payload[0], crate::dataplane::relay::FORWARD);
-                assert_eq!(&payload[1..17], &PEER.octets());
-                let mut inner = payload[17..].to_vec();
+                // the outer payload is padded, too
+                assert_eq!(payload.len() % PADDING, 0);
+                let (peer, inner) = crate::dataplane::relay::parse_payload(payload).unwrap();
+                assert_eq!(peer, PEER);
+                let mut inner = inner.to_vec();
                 let counter = decode_header(&inner).unwrap().counter;
                 let segment = s.peer.open(&mut inner).expect("the peer can decrypt");
-                segments.push((counter, segment.to_vec()));
+                let max = MAX_PAYLOAD - crate::dataplane::relay::OVERHEAD;
+                segments.push((counter, unpad(segment, max)));
             }
         }
         assert_eq!(segments.len(), 20_000usize.div_ceil(1300));
@@ -1192,7 +1244,7 @@ mod tests {
         for (record, original) in back.iter().zip([&big, &superpacket]) {
             let ptb = &record[VIRTIO_NET_HDR_LEN..];
             assert!(ptb.len() <= IPV6_MIN_MTU);
-            // from the peer to us, ICMPv6 Packet Too Big for 1420 - 49
+            // from the peer to us, ICMPv6 Packet Too Big for 1420 - 51
             assert_eq!(&ptb[8..24], &PEER.octets());
             assert_eq!(&ptb[24..40], &US.octets());
             assert_eq!(ptb[6], 58);
@@ -1201,7 +1253,7 @@ mod tests {
                 ptb.len() - 40
             );
             assert_eq!(ptb[40], 2);
-            assert_eq!(u32::from_be_bytes(ptb[44..48].try_into().unwrap()), 1371);
+            assert_eq!(u32::from_be_bytes(ptb[44..48].try_into().unwrap()), 1369);
             assert!(transport_checksum_valid(ptb));
             // quoting the start of the original
             assert_eq!(&ptb[48..], &original[..ptb.len() - 48]);
@@ -1319,7 +1371,7 @@ mod tests {
                 let group = SendGroup::parse(r);
                 assert_eq!(group.dst, udp_endpoint());
                 let mut d = group.datagrams.to_vec();
-                s.peer.open(&mut d).unwrap().to_vec()
+                unpad(s.peer.open(&mut d).unwrap(), MAX_PAYLOAD)
             })
             .collect();
         assert_eq!(payloads, [vec![0x10, 0xa0], vec![]]);

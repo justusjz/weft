@@ -18,6 +18,17 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
     rest.is_empty().then_some(value)
 }
 
+/// Decode exactly one CBOR item followed by nothing but zero bytes: a
+/// padded payload, decrypted (see "Padding" in docs/wire-format.md). Only
+/// for data inside a tunnel: the padding is authenticated there, while
+/// signed or hashed data must use [`decode`].
+pub fn decode_padded<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+    let mut scratch = Zeroizing::new([0u8; 4096]);
+    let mut rest = bytes;
+    let value = ciborium::de::from_reader_with_buffer(&mut rest, &mut scratch[..]).ok()?;
+    rest.iter().all(|&b| b == 0).then_some(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -44,6 +55,23 @@ mod tests {
         let mut two = encode(&Value::Integer(1.into()));
         two.extend(encode(&Value::Integer(2.into())));
         assert_eq!(decode::<Value>(&two), None);
+    }
+
+    #[test]
+    fn padded_items() {
+        let mut bytes = encode(&Value::Bytes(vec![7; 10]));
+        assert_eq!(
+            decode_padded::<Value>(&bytes),
+            Some(Value::Bytes(vec![7; 10]))
+        );
+        bytes.extend([0; 5]);
+        assert_eq!(
+            decode_padded::<Value>(&bytes),
+            Some(Value::Bytes(vec![7; 10]))
+        );
+        // padding is zeros only
+        bytes.push(1);
+        assert_eq!(decode_padded::<Value>(&bytes), None);
     }
 
     #[test]

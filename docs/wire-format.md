@@ -708,7 +708,24 @@ values are used for internal messages:
 
 All other values are invalid, and such packets are dropped. For control messages, the low nibble
 of the first byte must be zero; for relayed datagrams, it is 0 or 1. The current implementation
-only carries IPv6 packets, and drops IPv4 packets.
+only carries IPv6 packets, and drops IPv4 packets. An empty payload is a keepalive (see
+Lifecycle).
+
+#### Padding
+
+A payload may be followed by zero bytes, its padding, inside the encryption. Receivers find the
+end of the payload from the payload itself (the IP packet's length field, the end of the control
+message's CBOR item, the relayed datagram's length field), and drop packets whose padding contains
+anything but zeros, so that a later version can give those bytes a meaning. A payload consisting
+only of zeros is a keepalive, like an empty one.
+
+Senders pad every payload with zeros to a multiple of 16 bytes, but never beyond the largest
+payload a packet of the tunnel may carry (the TUN MTU), and never so far that a relayed datagram
+grows beyond it: for a payload that travels inside a relayed datagram, the limit is lower by the
+relaying overhead (see Relays). Keepalives stay empty. The padding blurs packet sizes a little,
+but mainly, it is there so that every receiver handles padding all the time: an option nobody
+uses tends to stop working without anyone noticing (as TLS found, see RFC 8701), and padding
+must keep working for later uses, such as padding more coarsely or probing the path MTU.
 
 If a TCP or UDP header directly follows the fixed IPv6 header, its checksum may be partial: the
 field may hold only the pseudo-header sum (folded, not complemented), as the kernel hands packets
@@ -844,14 +861,18 @@ A relayed datagram is a complete handshake or data packet between two nodes A an
 datagram), carried in the payload of data packets of the tunnels A–R and R–B, for a relay R:
 
 ```
-A → R:  0x20 | B (16 bytes) | inner datagram      ("forward to B")
-R → B:  0x21 | A (16 bytes) | inner datagram      ("from A")
+A → R:  0x20 | B (16 bytes) | length (2 bytes) | inner datagram      ("forward to B")
+R → B:  0x21 | A (16 bytes) | length (2 bytes) | inner datagram      ("from A")
 ```
+
+The length is that of the inner datagram, little-endian; the outer payload is padded like any
+other (see Padding).
 
 R learns A's address from the tunnel the datagram arrived on. It can't read or change inner data
 packets; inner handshake packets are public anyway. B handles the inner datagram as if it had arrived over UDP, with "A through R"
-as its endpoint: answers go back the same way. A relayed datagram is 49 bytes larger than the
-inner one (header, type, address and tag of the outer data packet). An inner data packet carries
+as its endpoint: answers go back the same way. A relayed datagram is 51 bytes larger than the
+inner one (header, type, address, length and tag of the outer data packet), plus the outer
+padding. An inner data packet carries
 the `RELAYED` flag (see Data Packets), so the receiver can tell, and the relay can't hide, that it
 came through a relay.
 
@@ -952,11 +973,11 @@ nobody chose, i.e. on the path, as discussed under Roaming.
 
 ### MTU
 
-Relayed datagrams are 49 bytes larger, so with a TUN MTU that fills the underlay's path MTU,
+Relayed datagrams are 51 bytes larger, so with a TUN MTU that fills the underlay's path MTU,
 relayed packets would exceed it. Instead of letting them be fragmented, a node answers IPv6
 packets that are too large for a relayed tunnel (each segment, for superpackets) with an ICMPv6
-Packet Too Big for the TUN MTU minus 49, written back into its TUN device, as if it came from the
+Packet Too Big for the TUN MTU minus 51, written back into its TUN device, as if it came from the
 destination. The operating system then uses the smaller MTU towards relayed peers only; direct
-peers keep the full MTU. If the TUN MTU minus 49 is below IPv6's minimum of 1280 bytes, which no
+peers keep the full MTU. If the TUN MTU minus 51 is below IPv6's minimum of 1280 bytes, which no
 Packet Too Big can ask for, relayed datagrams are sent anyway, and fragmented by the sender's
 kernel.

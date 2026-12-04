@@ -170,7 +170,7 @@ working. A relay forwards only to and from
 nodes that chose it, and can't read what it forwards. Servers that are reachable directly don't
 need relays.
 
-Relayed packets are 49 bytes larger. Weft tells the operating system to use a correspondingly
+Relayed packets are 51 bytes larger. Weft tells the operating system to use a correspondingly
 smaller MTU towards relayed peers (ICMPv6 Packet Too Big), so nothing needs to be configured for
 that.
 
