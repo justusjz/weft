@@ -160,6 +160,7 @@ pub fn run(args: Args) -> io::Result<()> {
         control: control_tx,
         our_overlay: args.overlay,
         mtu: usize::from(args.mtu),
+        tun_uso: devices[0].udp_gso(),
         epoch: Instant::now(),
     }));
 

@@ -6,8 +6,8 @@
 //! virtio-net header (TUN is always opened with `IFF_VNET_HDR`). Handshake
 //! packets and control messages are passed on to the control thread.
 //!
-//! Consecutive TCP segments of a flow are coalesced into TUN superpackets
-//! (see `gro`). Other packets are written on their own; since they were
+//! Consecutive TCP segments or UDP datagrams of a flow are coalesced into
+//! TUN superpackets (see `gro`). Other packets are written on their own; since they were
 //! authenticated, their header marks their checksums as valid, so the
 //! kernel doesn't verify them again.
 
@@ -99,6 +99,9 @@ pub struct RxContext<'a> {
     pub forward: Option<Output>,
     /// The current coarse timestamp, read once per work item.
     pub tick: u64,
+    /// Whether the TUN device takes UDP superpackets (USO), so that UDP
+    /// datagrams can be coalesced too.
+    pub tun_uso: bool,
     pub stats: &'a mut RxStats,
 }
 
@@ -116,7 +119,7 @@ pub fn handle_udp_work(work: Work, ctx: &mut RxContext) {
         pipeline.complete(ticket, None);
         return;
     };
-    let mut gro = Coalescer::default();
+    let mut gro = Coalescer::new(ctx.tun_uso);
     for message in messages.iter_mut() {
         let MessageMeta::Udp {
             src,
@@ -591,6 +594,7 @@ mod tests {
             output_pool: s.output_pool,
             control: &s.control_tx,
             tick: 1,
+            tun_uso: true,
             stats: &mut s.stats,
         };
         handle_udp_work(work, &mut ctx);

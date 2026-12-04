@@ -234,6 +234,7 @@ fn make_node(cas: &[SigningKey], spec: NodeSpec, start: Instant) -> Node {
         control: control_tx,
         our_overlay: overlay,
         mtu: MTU,
+        tun_uso: true,
         epoch: start,
     }));
     let io = TestIo::default();
@@ -498,7 +499,7 @@ impl Sim {
                 let tick = self.tick();
                 let node = &mut self.nodes[to];
                 let mut output = Output::new(node.shared.output_pool).unwrap();
-                let mut gro = Coalescer::default();
+                let mut gro = Coalescer::new(true);
                 let mut ctx = RxContext {
                     table: &node.shared.table,
                     conntrack: &node.shared.conntrack,
@@ -508,6 +509,7 @@ impl Sim {
                     our_overlay: node.shared.our_overlay,
                     forward: None,
                     tick,
+                    tun_uso: true,
                     stats: &mut node.rx,
                 };
                 handle_datagram(src, false, &mut datagram, &mut output, &mut gro, &mut ctx);

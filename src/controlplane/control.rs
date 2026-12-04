@@ -1145,7 +1145,7 @@ impl Control {
         let Some(mut output) = Output::new(self.shared.output_pool) else {
             return;
         };
-        let mut gro = Coalescer::default();
+        let mut gro = Coalescer::new(self.shared.tun_uso);
         let mut ctx = RxContext {
             table: &self.shared.table,
             conntrack: &self.shared.conntrack,
@@ -1155,6 +1155,7 @@ impl Control {
             our_overlay: self.shared.our_overlay,
             forward: None,
             tick: self.tick(now),
+            tun_uso: self.shared.tun_uso,
             stats: &mut self.rx_stats,
         };
         for mut packet in packets {

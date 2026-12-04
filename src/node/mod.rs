@@ -134,6 +134,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
         control: control_tx,
         our_overlay,
         mtu: usize::from(config.mtu),
+        tun_uso: devices[0].udp_gso(),
         epoch: Instant::now(),
     }));
 

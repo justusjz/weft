@@ -32,6 +32,8 @@ pub struct Shared {
     pub our_overlay: Ipv6Addr,
     /// The TUN device's MTU.
     pub mtu: usize,
+    /// Whether the TUN device takes UDP superpackets (USO, Linux 6.2+).
+    pub tun_uso: bool,
     /// Ticks are counted from here.
     pub epoch: Instant,
 }
@@ -62,6 +64,7 @@ pub fn run(id: usize, work: Receiver<Work>, shared: &Shared, report: Option<Dura
                     our_overlay: shared.our_overlay,
                     forward: None,
                     tick,
+                    tun_uso: shared.tun_uso,
                     stats: &mut rx,
                 },
             ),
