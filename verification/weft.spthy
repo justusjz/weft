@@ -101,7 +101,8 @@ macros:
   responderSigned(m1, body) = <'weft handshake v1 responder', h(<m1, body>)>,
   initiatorSigned(m1, m2) = <'weft handshake v1 initiator', h(<m1, m2>)>,
 
-  // the key schedule, with th = h(<m1, m2, m3>)
+  // the key schedule, with th = h(<m1, m2>): what the initiator signs
+  // (message 3 adds nothing the keys need, see docs/wire-format.md)
   keyIR(sharedSecret, th) =
     expand(extract('weft v1', sharedSecret), <'weft v1 initiator to responder', th>),
   keyRI(sharedSecret, th) =
@@ -186,7 +187,7 @@ rule I_HandleMessage2:
       m2 = <body, sign(responderSigned(m1, body), skB)>
       sharedSecret = decaps(~ephemeralKey, ct)
       m3 = sign(initiatorSigned(m1, m2), ~signingKey)
-      th = h(<m1, m2, m3>)
+      th = h(<m1, m2>)
   in
   [ St_I_AwaitMessage2($A, $B, $offer, ~signingKey, ~caKey, ~ephemeralKey, m1)
   , In(m2) ]
@@ -200,7 +201,7 @@ rule I_HandleMessage2:
 rule R_HandleMessage3:
   let ct = encaps(~sharedSecret, ek)
       m3 = sign(initiatorSigned(m1, m2), skA)
-      th = h(<m1, m2, m3>)
+      th = h(<m1, m2>)
   in
   [ St_R_AwaitMessage3(net, $B, pkB, A, pk(skA), offer, aead, ek, ~sharedSecret, m1, m2)
   , In(m3) ]

@@ -170,7 +170,7 @@ pub struct Established {
     pub recv_key: Zeroizing<[u8; 32]>,
     /// The timestamp from message 1, for tunnel selection.
     pub timestamp: u64,
-    /// `H(msg1, msg2, msg3)`, the tiebreaker for tunnel selection:
+    /// `H(msg1, msg2)`, the tiebreaker for tunnel selection:
     /// both peers compute the same value, and it is authenticated.
     pub transcript_hash: Vec<u8>,
 }
@@ -266,11 +266,13 @@ impl Initiator {
             .secret
             .decapsulate(&body.ciphertext)
             .map_err(HandshakeError::Kem)?;
-        let to_sign = self.suite.hash(&[&self.message_1, message_2]);
+        // what we sign is also the transcript hash for the keys: message 3
+        // adds nothing the keys need (see docs/wire-format.md, "Key
+        // Schedule")
+        let transcript_hash = self.suite.hash(&[&self.message_1, message_2]);
         let message_3 = encode(&Message3 {
-            signature: identity.key.sign(INITIATOR_CONTEXT, &to_sign),
+            signature: identity.key.sign(INITIATOR_CONTEXT, &transcript_hash),
         });
-        let transcript_hash = self.suite.hash(&[&self.message_1, message_2, &message_3]);
         let keys = secrets.derive(&transcript_hash);
         Ok((
             message_3,
@@ -381,18 +383,15 @@ impl Responder {
     /// from now on.
     pub fn handle_message_3(self, message_3: &[u8]) -> Result<Established, HandshakeError> {
         let m3: Message3 = decode(message_3)?;
-        let signed = self.suite.hash(&[&self.message_1, &self.message_2]);
+        let transcript_hash = self.suite.hash(&[&self.message_1, &self.message_2]);
         if !self
             .peer
             .tbs()
             .public_key
-            .verify(INITIATOR_CONTEXT, &signed, &m3.signature)
+            .verify(INITIATOR_CONTEXT, &transcript_hash, &m3.signature)
         {
             return Err(HandshakeError::BadSignature);
         }
-        let transcript_hash = self
-            .suite
-            .hash(&[&self.message_1, &self.message_2, message_3]);
         let keys = self.secrets.derive(&transcript_hash);
         Ok(Established {
             peer: self.peer,

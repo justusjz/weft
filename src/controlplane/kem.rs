@@ -370,7 +370,7 @@ pub struct DataKeys {
 
 impl SharedSecrets {
     /// Derive the data keys, given the hash of the full transcript
-    /// (`H(msg1, msg2, msg3)`). Consumes the secrets.
+    /// (`H(msg1, msg2)`). Consumes the secrets.
     pub fn derive(self, transcript_hash: &[u8]) -> DataKeys {
         let prk = hkdf::Salt::new(self.suite.hkdf(), SALT).extract(&self.secrets);
         let expand = |label: &[u8]| {

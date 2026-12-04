@@ -516,3 +516,21 @@ fn timestamps_far_in_the_future_are_rejected() {
         assert_eq!(err.reject_reason(), Some(REJECT_TIMESTAMP));
     }
 }
+
+/// The transcript hash, and so the keys, cover messages 1 and 2 only: what
+/// the initiator signs. Message 3 adds nothing the keys need, and leaving it
+/// out keeps them independent of the exact bytes of a signature.
+#[test]
+fn transcript_hash_is_what_the_initiator_signs() {
+    let p = pair();
+    let (initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
+    let (responder, m2) = respond(&p.b, &m1, NOW, allow_all, || Some(2)).unwrap();
+    let (m3, a) = initiator.handle_message_2(&p.a, &m2, NOW).unwrap();
+    let b = responder.handle_message_3(&m3).unwrap();
+    let th = SUITE.hash(&[&m1, &m2]);
+    assert_eq!(a.transcript_hash, th);
+    assert_eq!(b.transcript_hash, th);
+    let m3: Message3 = decode(&m3).unwrap();
+    let key = p.a.key.public_key();
+    assert!(key.verify(INITIATOR_CONTEXT, &th, &m3.signature));
+}

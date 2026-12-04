@@ -399,7 +399,7 @@ With `ss_1 .. ss_n` the components' shared secrets in the suite's order:
 
 ```
 prk     = HKDF-Extract(salt = "weft v1", ikm = ss_1 || ... || ss_n)
-th      = H(msg1, msg2, msg3)
+th      = H(msg1, msg2)
 key_I→R = HKDF-Expand(prk, "weft v1 initiator to responder" || th, 32)
 key_R→I = HKDF-Expand(prk, "weft v1 responder to initiator" || th, 32)
 ```
@@ -407,6 +407,16 @@ key_R→I = HKDF-Expand(prk, "weft v1 responder to initiator" || th, 32)
 The shared secrets go into Extract, the transcript into Expand. Since the transcript contains all
 public keys and ciphertexts, the keys are bound to them. The salt is reserved for an optional
 pre-shared key in the future. After deriving the keys, the shared secrets and `prk` are deleted.
+
+The transcript hash is what the initiator signs in message 3; message 3 itself isn't part of it.
+It only adds the initiator's signature, which authenticates the initiator (the responder only
+accepts after verifying it) but contributes nothing the keys need to be bound to. Leaving it out
+also keeps the keys independent of the exact bytes of that signature, which some algorithms (ECDSA)
+let an attacker change without invalidating it.
+
+Generally, signatures may be malleable: a different encoding of a valid signature can be valid
+too. So nothing in Weft may identify a certificate or message by a hash over bytes that include a
+signature; certificates are identified by their public key or their TBS.
 
 ### Tunnel Selection
 
