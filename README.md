@@ -22,14 +22,20 @@ authentication).
   that don't want to rely on structured lattices or 256-bit elliptic curves
 - Fast multithreaded data plane: even a single TCP connection is spread across cores, with
   GSO/GRO on both sides (about 20 Gbit/s for one connection on a single machine)
-- Lighthouses for finding peers, and hole punching through NATs
+- Lighthouses for finding peers, and hole punching through NATs; static peers by IP address or
+  host name
 - Relays for nodes behind NATs that hole punching can't get through, with automatic fallback
   and return to direct connections
 - A stateful firewall (inbound and outbound rules by certificate group or overlay prefix),
   dropping or rejecting what it doesn't allow
 - ECN without revealing the inner packets' ECN field, and ICMPv6 Packet Too Big for relayed peers
-- Reloading the configuration, firewall rules, certificates and CAs on `SIGHUP`, closing tunnels
-  to peers that aren't trusted anymore
+- A blocklist for certificates and keys that shouldn't be trusted anymore, even though a CA
+  signed them
+- Reloading the configuration, firewall rules, certificates, CAs and the blocklist on `SIGHUP`,
+  closing tunnels to peers that aren't trusted anymore
+- Hardening: memory locked (no keys in swap) and kept out of core dumps, the CA key encrypted with
+  a passphrase, and the running node sandboxed (no capabilities, Landlock and seccomp), with host
+  names resolved in a separate unprivileged process
 - A single static binary, also as a Docker image built from scratch
 
 Weft currently runs on Linux, and its overlay network is IPv6 only.
@@ -90,7 +96,8 @@ The node needs `CAP_NET_ADMIN` for its TUN device, and `CAP_IPC_LOCK` to lock it
 keys can't end up in swap (or root for both). Without `CAP_IPC_LOCK`, it refuses to start unless
 `lock_memory = false` is set. Once it's set up, it drops its capabilities and sandboxes itself
 (Landlock and seccomp), so its certificate, key and CA files must be in the configuration file's
-directory. See [docs/configuration.md](docs/configuration.md) for the
+directory. Host names in `[hosts]` need the node to start as root: it resolves them in a helper
+process that runs as user `nobody`. See [docs/configuration.md](docs/configuration.md) for the
 configuration file.
 
 ## Docker
@@ -103,6 +110,10 @@ expects the configuration in `/etc/weft/config.toml`, and needs the TUN device:
 docker run -d --name weft --cap-add NET_ADMIN --cap-add IPC_LOCK --device /dev/net/tun \
   --network host -v /etc/weft:/etc/weft:ro ghcr.io/justusjz/weft:0.1.0
 ```
+
+The image runs Weft as root. For host names in `[hosts]`, keep Docker's default capabilities
+`SETUID` and `SETGID` (don't `--cap-drop ALL`): the resolver needs them to switch to user
+`nobody`.
 
 With the host's network, the node can be reached on its own port. When publishing a port
 instead, publish the same port Weft listens on (e.g. `-p 4242:4242/udp`): otherwise, outgoing
@@ -133,7 +144,7 @@ a mount namespace (see the script); `e2e.sh` benchmarks the data plane alone (bu
 - [x] Explicit Congestion Notification
 - [x] Relays
 - [ ] Logging, metrics and a status command
-- [ ] Certificate blocklist
+- [x] Certificate blocklist
 - [x] Host names in `[hosts]`
 - [ ] External routes
 - [ ] IPv4 in the overlay

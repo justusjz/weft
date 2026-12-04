@@ -18,9 +18,9 @@ listen = "[::]:4242"
 # Lighthouses, which tell nodes where to find each other
 lighthouses = ["fd00::1"]
 
-# Peers reachable at fixed addresses, including the lighthouses
+# Peers reachable at fixed addresses (IP addresses or host names), including the lighthouses
 [hosts]
-"fd00::1" = ["203.0.113.10:4242"]
+"fd00::1" = ["203.0.113.10:4242", "lighthouse.example.org:4242"]
 
 # Accept SSH from admins, and pings from everyone
 [[inbound]]
@@ -67,7 +67,8 @@ memory is locked) and sandboxes itself: with Landlock (Linux 5.13 or later), it 
 files in the configuration file's directory and its subdirectories, and with seccomp, it can only
 make the system calls it needs while running; any other kills it. So the certificate, key and CA
 files must lie in that directory (symlinks are resolved): Weft checks this at startup and on
-reload. Weft refuses to start if it can't enter the sandbox.
+reload. Weft refuses to start if it can't enter the sandbox. Host names in `[hosts]` are resolved by
+a separate, unprivileged process with its own sandbox (see "Host Names").
 
 A tunnel uses the suite of the node that started its handshake, and both peers send through the
 same tunnel, whichever started it. So a node that only wants to use `efrodo976-p384` (see
