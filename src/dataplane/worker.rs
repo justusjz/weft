@@ -59,6 +59,7 @@ pub fn run(id: usize, work: Receiver<Work>, shared: &Shared, report: Option<Dura
                     output_pool: shared.output_pool,
                     control: &shared.control,
                     relay: &shared.relay,
+                    our_overlay: shared.our_overlay,
                     forward: None,
                     tick,
                     stats: &mut rx,

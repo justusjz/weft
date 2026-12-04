@@ -468,7 +468,10 @@ only carries IPv6 packets, and drops IPv4 packets.
 
 The receiver must check that the source address of an IP packet is allowed for the tunnel it
 arrived on (currently only the peer's overlay address), and drop it otherwise. Without this
-check, a peer could inject packets with arbitrary source addresses.
+check, a peer could inject packets with arbitrary source addresses. Likewise, the destination
+address must be the receiver's own overlay address: otherwise, a peer could reach the host's other
+addresses (e.g. loopback, or other interfaces' addresses), and anything beyond it if the host
+forwards packets.
 
 ## Control Messages
 

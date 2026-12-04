@@ -53,6 +53,8 @@ pub struct RxStats {
     pub auth_failed: u64,
     /// IP packet with a source address not allowed for its tunnel.
     pub spoofed: u64,
+    /// IP packet for a destination other than our overlay address.
+    pub wrong_destination: u64,
     /// Unknown inner packet type, or IPv4 (not routable yet).
     pub unsupported: u64,
     pub control_dropped: u64,
@@ -88,6 +90,9 @@ pub struct RxContext<'a> {
     /// its events are dropped (and counted).
     pub control: &'a Sender<ControlEvent>,
     pub relay: &'a RelayState,
+    /// Peers may only send to this address: anything else would reach the
+    /// host's other addresses, or be forwarded beyond it.
+    pub our_overlay: Ipv6Addr,
     /// Datagrams sent back out (forwarded as a relay, firewall rejections),
     /// taken from the pool when the first one comes up.
     pub forward: Option<Output>,
@@ -207,7 +212,7 @@ fn deliver(
     };
     match first >> 4 {
         6 => {
-            let packet = match check_ipv6(payload, tunnel.peer_overlay()) {
+            let packet = match check_ipv6(payload, tunnel.peer_overlay(), ctx.our_overlay) {
                 Ok(packet) => packet,
                 Err(Ipv6Error::Malformed) => {
                     ctx.stats.malformed += 1;
@@ -215,6 +220,10 @@ fn deliver(
                 }
                 Err(Ipv6Error::Spoofed) => {
                     ctx.stats.spoofed += 1;
+                    return;
+                }
+                Err(Ipv6Error::WrongDestination) => {
+                    ctx.stats.wrong_destination += 1;
                     return;
                 }
             };
@@ -269,6 +278,8 @@ enum Ipv6Error {
     Malformed,
     /// The source address is not allowed for this tunnel.
     Spoofed,
+    /// The destination address isn't ours.
+    WrongDestination,
 }
 
 /// Validate an IPv6 packet: complete header, consistent length, and a
@@ -283,7 +294,11 @@ fn set_ecn(packet: &mut [u8], ecn: u8) {
     packet[1] = (packet[1] & !0x30) | (ecn << 4);
 }
 
-fn check_ipv6(payload: &mut [u8], allowed_src: Ipv6Addr) -> Result<&mut [u8], Ipv6Error> {
+fn check_ipv6(
+    payload: &mut [u8],
+    allowed_src: Ipv6Addr,
+    our_overlay: Ipv6Addr,
+) -> Result<&mut [u8], Ipv6Error> {
     if payload.len() < IPV6_HEADER_LEN {
         return Err(Ipv6Error::Malformed);
     }
@@ -294,6 +309,10 @@ fn check_ipv6(payload: &mut [u8], allowed_src: Ipv6Addr) -> Result<&mut [u8], Ip
     let src = Ipv6Addr::from_octets(packet[8..24].try_into().unwrap());
     if src != allowed_src {
         return Err(Ipv6Error::Spoofed);
+    }
+    let dst = Ipv6Addr::from_octets(packet[24..40].try_into().unwrap());
+    if dst != our_overlay {
+        return Err(Ipv6Error::WrongDestination);
     }
     Ok(packet)
 }
@@ -549,6 +568,7 @@ mod tests {
         let mut ctx = RxContext {
             table: &s.table,
             relay: s.relay,
+            our_overlay: US,
             forward: None,
             conntrack: Box::leak(Box::new(Conntrack::new(1024))),
             output_pool: s.output_pool,
@@ -608,6 +628,22 @@ mod tests {
         run(&mut s, endpoint(), &d, None);
         assert!(captured(&s).is_empty());
         assert_eq!(s.stats.spoofed, 1);
+    }
+
+    #[test]
+    fn drops_packets_not_for_us() {
+        let mut s = setup();
+        // e.g. the host's other addresses, or beyond it if it forwards
+        let mut d = Vec::new();
+        for dst in ["::1", "fd00::99", "2001:db8::1", "ff02::1"] {
+            let mut p = ipv6_packet(PEER, b"evil");
+            p[24..40].copy_from_slice(&dst.parse::<Ipv6Addr>().unwrap().octets());
+            d.push(seal(&s, &p));
+        }
+        run(&mut s, endpoint(), &d, None);
+        assert!(captured(&s).is_empty());
+        assert_eq!(s.stats.wrong_destination, 4);
+        assert_eq!(s.stats.delivered, 0);
     }
 
     #[test]

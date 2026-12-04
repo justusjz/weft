@@ -497,6 +497,7 @@ impl Sim {
                     output_pool: node.shared.output_pool,
                     control: &node.shared.control,
                     relay: &node.shared.relay,
+                    our_overlay: node.shared.our_overlay,
                     forward: None,
                     tick,
                     stats: &mut node.rx,

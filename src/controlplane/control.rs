@@ -1144,6 +1144,7 @@ impl Control {
             output_pool: self.shared.output_pool,
             control: &self.shared.control,
             relay: &self.shared.relay,
+            our_overlay: self.shared.our_overlay,
             forward: None,
             tick: self.tick(now),
             stats: &mut self.rx_stats,
