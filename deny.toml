@@ -1,0 +1,39 @@
+# cargo-deny (https://embarkstudios.github.io/cargo-deny/), run in CI.
+
+[graph]
+# what we build: Linux, glibc for development, musl for releases
+targets = ["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl"]
+all-features = true
+
+[advisories]
+# RustSec advisories: vulnerabilities, unsound and unmaintained crates, and
+# yanked versions all fail the check. An exception needs an entry here, with
+# a reason.
+ignore = []
+
+[licenses]
+# Permissive licenses only; a dependency under any other fails the check.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.8
+
+[bans]
+# duplicate versions only cost build time and binary size
+multiple-versions = "warn"
+# a wildcard version would take whatever the registry offers
+wildcards = "deny"
+
+[sources]
+# crates.io only: no other registries, no git dependencies
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
