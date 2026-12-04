@@ -158,6 +158,9 @@ pub struct Established {
     pub recv_key: Zeroizing<[u8; 32]>,
     /// The timestamp from message 1, for tunnel selection.
     pub timestamp: u64,
+    /// `H(msg1 || msg2 || msg3)`, the tiebreaker for tunnel selection:
+    /// both peers compute the same value, and it is authenticated.
+    pub transcript_hash: Vec<u8>,
 }
 
 fn verify_certificate(
@@ -251,7 +254,8 @@ impl Initiator {
         let message_3 = encode(&Message3 {
             signature: identity.key.sign(INITIATOR_CONTEXT, &to_sign),
         });
-        let keys = secrets.derive(&self.suite.hash(&[&self.message_1, message_2, &message_3]));
+        let transcript_hash = self.suite.hash(&[&self.message_1, message_2, &message_3]);
+        let keys = secrets.derive(&transcript_hash);
         Ok((
             message_3,
             Established {
@@ -262,6 +266,7 @@ impl Initiator {
                 send_key: keys.initiator_to_responder,
                 recv_key: keys.responder_to_initiator,
                 timestamp: self.timestamp,
+                transcript_hash,
             },
         ))
     }
@@ -361,12 +366,10 @@ impl Responder {
         {
             return Err(HandshakeError::BadSignature);
         }
-        let keys =
-            self.secrets.derive(
-                &self
-                    .suite
-                    .hash(&[&self.message_1, &self.message_2, message_3]),
-            );
+        let transcript_hash = self
+            .suite
+            .hash(&[&self.message_1, &self.message_2, message_3]);
+        let keys = self.secrets.derive(&transcript_hash);
         Ok(Established {
             peer: self.peer,
             local_tunnel_id: self.local_tunnel_id,
@@ -375,6 +378,7 @@ impl Responder {
             send_key: keys.responder_to_initiator,
             recv_key: keys.initiator_to_responder,
             timestamp: self.timestamp,
+            transcript_hash,
         })
     }
 }

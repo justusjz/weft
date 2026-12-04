@@ -86,6 +86,8 @@ fn complete_handshake() {
     assert_eq!(a.aead, AeadAlgorithm::ChaCha20Poly1305);
     assert_eq!(b.aead, AeadAlgorithm::ChaCha20Poly1305);
     assert_eq!((a.timestamp, b.timestamp), (NOW, NOW));
+    assert_eq!(a.transcript_hash, b.transcript_hash);
+    assert_eq!(a.transcript_hash.len(), 32);
     // ephemeral key and certificate; ciphertext, certificate and signature;
     // signature
     assert!(sizes[0] < 5_500, "{sizes:?}");

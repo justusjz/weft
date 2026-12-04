@@ -322,9 +322,11 @@ tunnels of the same kind.
 
 Two peers can have several tunnels at the same time: during a rekey, or when both started a
 handshake at once. All of them can receive data, but each peer sends through the tunnel with the
-highest `(timestamp, handshake ID)`, where the timestamp is the one from message 1 and handshake
-IDs are compared as unsigned big-endian numbers. Since both values are part of the handshake, both
-peers choose the same tunnel.
+highest `(timestamp, th)`, where the timestamp is the one from message 1 and `th` is the
+transcript hash from the key schedule, compared as an unsigned big-endian number. Both values are
+covered by the handshake signatures, so both peers choose the same tunnel, and an attacker can't
+influence the choice. The handshake ID is deliberately not used: it only serves the transport, and
+isn't authenticated.
 
 ### Lifecycle
 

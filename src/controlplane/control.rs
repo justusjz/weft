@@ -227,6 +227,8 @@ struct Session {
 struct TunnelInfo {
     tunnel: Arc<DataTunnel>,
     timestamp: u64,
+    /// Tiebreaker for equal timestamps (see `rank`).
+    transcript_hash: Vec<u8>,
     handshake_id: HandshakeId,
     initiator: bool,
     established: Instant,
@@ -251,12 +253,15 @@ struct TunnelInfo {
 }
 
 impl TunnelInfo {
-    /// The order for choosing the sending tunnel: direct tunnels first.
-    fn rank(&self) -> (bool, u64, u64) {
+    /// The order for choosing the sending tunnel: direct tunnels first,
+    /// then by timestamp and transcript hash. Both are authenticated by the
+    /// handshake, so both peers choose the same tunnel (the handshake ID
+    /// is not: it only serves the transport).
+    fn rank(&self) -> (bool, u64, &[u8]) {
         (
             !self.tunnel.endpoint().is_relayed(),
             self.timestamp,
-            u64::from_be_bytes(self.handshake_id),
+            &self.transcript_hash,
         )
     }
 }
@@ -1033,6 +1038,7 @@ impl Control {
             .push(TunnelInfo {
                 tunnel,
                 timestamp: established.timestamp,
+                transcript_hash: established.transcript_hash,
                 handshake_id,
                 initiator,
                 established: now,
@@ -1064,10 +1070,10 @@ impl Control {
         }
     }
 
-    /// Send through the confirmed tunnel with the highest (timestamp,
-    /// handshake ID). If none is confirmed (e.g. the acknowledgement of a
-    /// rekey got lost and the old tunnel expired), use the best unconfirmed
-    /// one rather than none.
+    /// Send through the confirmed tunnel with the highest rank (see
+    /// `TunnelInfo::rank`). If none is confirmed (e.g. the acknowledgement
+    /// of a rekey got lost and the old tunnel expired), use the best
+    /// unconfirmed one rather than none.
     fn update_route(&mut self, peer: Ipv6Addr) {
         let Some(p) = self.peers.get(&peer) else {
             return;
@@ -1076,8 +1082,8 @@ impl Control {
             .tunnels
             .iter()
             .filter(|t| t.confirmed)
-            .max_by_key(|t| t.rank())
-            .or_else(|| p.tunnels.iter().max_by_key(|t| t.rank()));
+            .max_by(|a, b| a.rank().cmp(&b.rank()))
+            .or_else(|| p.tunnels.iter().max_by(|a, b| a.rank().cmp(&b.rank())));
         if let Some(best) = best {
             self.shared.table.route(best.tunnel.clone());
         }
