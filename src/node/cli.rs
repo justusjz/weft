@@ -6,7 +6,6 @@
 
 use std::{
     io,
-    net::Ipv6Addr,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -15,7 +14,7 @@ use clap::{Parser, Subcommand};
 
 use crate::{
     controlplane::{
-        cert::{Certificate, Tbs, TrustAnchor},
+        cert::{Certificate, MAX_NETWORKS, Tbs, TrustAnchor, valid_networks},
         sign::{self, Fingerprint, SigningKey},
     },
     node::{
@@ -25,6 +24,7 @@ use crate::{
         },
         memory, passphrase,
     },
+    util::prefix::Prefix,
 };
 use zeroize::Zeroizing;
 
@@ -95,9 +95,11 @@ enum Command {
         public_key: PathBuf,
         #[arg(long)]
         name: String,
-        /// Overlay IPv6 address
-        #[arg(long)]
-        address: Ipv6Addr,
+        /// The node's addresses with the prefix lengths of their networks,
+        /// comma-separated, e.g. fd00::2/64,10.42.0.2/24. The first IPv6
+        /// address (or without one, the first IPv4 address) identifies it
+        #[arg(long, value_delimiter = ',', required = true)]
+        networks: Vec<Prefix>,
         /// Comma-separated groups
         #[arg(long, value_delimiter = ',')]
         groups: Vec<String>,
@@ -228,11 +230,19 @@ pub fn main() -> io::Result<()> {
             passphrase_file,
             public_key,
             name,
-            address,
+            networks,
             groups,
             days,
             out,
         } => {
+            if !valid_networks(&networks) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "a certificate has 1 to {MAX_NETWORKS} networks, each address only once"
+                    ),
+                ));
+            }
             memory::protect_cli()?;
             let ca = load_ca_key(&ca_key, passphrase_file.as_deref())?;
             let public_key = files::decode_public_key(&files::read(&public_key)?)?;
@@ -240,7 +250,7 @@ pub fn main() -> io::Result<()> {
             let certificate = Certificate::issue(
                 Tbs {
                     name: name.clone(),
-                    address,
+                    networks,
                     groups: groups.into_iter().filter(|g| !g.is_empty()).collect(),
                     not_before: now,
                     not_after: now + days * 86_400,
@@ -264,7 +274,8 @@ pub fn main() -> io::Result<()> {
                 let cert = files::decode_certificate(&text)?;
                 let tbs = cert.tbs();
                 println!("certificate {}", tbs.name);
-                println!("  address:    {}", tbs.address);
+                let networks: Vec<String> = tbs.networks.iter().map(Prefix::to_string).collect();
+                println!("  networks:   {}", networks.join(", "));
                 println!("  groups:     {}", tbs.groups.join(", "));
                 println!("  not before: {}", files::format_time(tbs.not_before));
                 println!("  not after:  {}", files::format_time(tbs.not_after));

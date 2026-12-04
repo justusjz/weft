@@ -46,7 +46,6 @@ TOML.
 | `certificate` | (required) | The node's certificate |
 | `key` | (required) | The node's private key |
 | `ca` | (required) | Trusted CAs, at least one |
-| `prefix` | `64` | Prefix length of the overlay network, for the TUN device's route |
 | `tun_name` | chosen by the kernel | Name of the TUN device |
 | `mtu` | `1420` | MTU of the TUN device. 1420 fills a 1500-byte underlay MTU over IPv6 (40 bytes IPv6, 8 UDP, 32 Weft) |
 | `tunnel_lifetime` | `900` | Seconds a tunnel lives before it's replaced by a new handshake (at least 10) |
@@ -83,8 +82,11 @@ PMULL extensions on ARM64), so by default it is only offered and accepted on suc
 `aeads` lists it on a CPU without that support, Weft refuses to start. `"chacha20-poly1305"` must
 always be listed, so that any two nodes can talk to each other.
 
-The node's overlay address comes from its certificate. Weft's overlay is IPv6 only: IPv4 packets
-aren't carried.
+The node's addresses come from its certificate, which lists them with the prefix lengths of their
+networks (`weft sign --networks fd00::2/64,10.42.0.2/24`): the TUN device gets all of them, and
+routes to their networks. A node can have IPv6 addresses, IPv4 addresses, or both; it only
+accepts traffic to its own addresses. Its first IPv6 address (or without one, its first IPv4
+address) identifies it, e.g. in logs. For now, at most one of the addresses can be IPv4.
 
 ### Blocking Certificates and Keys
 
@@ -198,7 +200,7 @@ Each rule has these keys:
 | `proto` | `"tcp"`, `"udp"`, `"icmp"` or `"any"` |
 | `port` | Destination port (TCP and UDP only): ours for inbound rules, the peer's for outbound rules. Absent: all ports |
 | `groups` | The rule applies to peers with any of these certificate groups |
-| `cidrs` | The rule applies to peers with an overlay address in any of these prefixes, e.g. `["fd00::/120"]` |
+| `cidrs` | The rule applies to peers with any of their addresses in any of these prefixes (IPv4 or IPv6), e.g. `["fd00::/120"]` |
 
 A rule has either `groups` or `cidrs`, or neither (then it applies to every peer). To allow both
 some groups and some prefixes, write two rules.
@@ -241,8 +243,8 @@ error and keeps running with the old configuration. Otherwise:
 - A changed tunnel lifetime applies to new tunnels.
 
 These need a restart, and keep their old values until then (Weft logs a warning): `listen`,
-`tun_name`, `mtu`, `prefix`, `threads`, `udp_sockets`, `tun_queues`, `lock_memory` and `sandbox`. A new certificate for a
-different overlay address is rejected; changing the address needs a restart, too.
+`tun_name`, `mtu`, `threads`, `udp_sockets`, `tun_queues`, `lock_memory` and `sandbox`. A new
+certificate with other networks is rejected; changing them needs a restart, too.
 
 ## Logs
 

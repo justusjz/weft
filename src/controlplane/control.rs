@@ -619,8 +619,10 @@ impl Control {
                     continue;
                 }
                 info.valid_until = certificate.valid_until(&self.identity.anchors);
-                let groups = &certificate.tbs().groups;
-                info.tunnel.set_rules(self.rules.for_peer(peer, groups));
+                let tbs = certificate.tbs();
+                let addresses: Vec<IpAddr> = tbs.addresses().collect();
+                info.tunnel
+                    .set_rules(self.rules.for_addresses(&addresses, &tbs.groups));
             }
         }
 
@@ -799,7 +801,7 @@ impl Control {
         // once message 2 is made, the initiator is known: a relay must name
         // it as the sender, as on the first path
         if let Some(responder) = responder
-            && !relay_allows(&src, responder.peer().tbs().address)
+            && !relay_allows(&src, responder.peer().tbs().address())
         {
             self.send_reject(id, REJECT_CERTIFICATE, src);
             return false;
@@ -961,7 +963,7 @@ impl Control {
                     // through a relay, the initiator must be the sender the
                     // relay names: answers go back to that name. Paths that
                     // don't fit are dropped below.
-                    |tbs| endpoints.iter().any(|e| relay_allows(e, tbs.address)),
+                    |tbs| endpoints.iter().any(|e| relay_allows(e, tbs.address())),
                     || {
                         let id = allocator.allocate()?;
                         allocated = Some(id);
@@ -970,7 +972,7 @@ impl Control {
                 );
                 match result {
                     Ok((state, message_2)) => {
-                        let address = state.peer().tbs().address;
+                        let address = state.peer().tbs().address();
                         let wrong: Vec<Endpoint> = endpoints
                             .into_iter()
                             .filter(|e| !relay_allows(e, address))
@@ -1353,7 +1355,9 @@ impl Control {
         initiator: bool,
         now: Instant,
     ) {
-        let peer = established.peer.tbs().address;
+        let tbs = established.peer.tbs();
+        let peer = tbs.address();
+        let addresses: Vec<IpAddr> = tbs.addresses().collect();
         debug_assert_eq!(established.local_tunnel_id, tunnel_id.raw());
         let rekey = self
             .peers
@@ -1364,13 +1368,13 @@ impl Control {
             id: tunnel_id,
             remote_id: TunnelId::from_raw(established.remote_tunnel_id),
             peer_overlay: peer,
-            addresses: vec![peer.into()],
+            rules: self.rules.for_addresses(&addresses, &tbs.groups),
+            addresses,
             endpoint,
             algorithm: established.aead,
             send_key: established.send_key,
             recv_key: established.recv_key,
             max_ciphertext_len: self.max_ciphertext_len,
-            rules: self.rules.for_peer(peer, &established.peer.tbs().groups),
         }));
         // the handshake counts as activity in both directions
         let tick = self.tick(now);

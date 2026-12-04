@@ -246,7 +246,7 @@ impl Initiator {
         let outer: Message2 = decode(message_2)?;
         let body: Body2 = decode(&outer.body)?;
         let peer = verify_certificate(&body.certificate, identity, now)?;
-        if peer.tbs().address != self.peer {
+        if peer.tbs().address() != self.peer {
             return Err(HandshakeError::WrongPeer);
         }
         let aead = AeadAlgorithm::from_id(body.aead)
@@ -330,7 +330,9 @@ pub fn respond(
         .filter(|s| identity.accepted_suites.contains(s))
         .ok_or(HandshakeError::SuiteNotAccepted)?;
     // the cheap checks come before any expensive work
-    if m1.responder != identity.certificate.tbs().address.octets() {
+    // any of our addresses, since the initiator may know us by any of them
+    let requested = <[u8; 16]>::try_from(m1.responder.as_slice()).map(Ipv6Addr::from);
+    if !requested.is_ok_and(|r| identity.certificate.tbs().has_address(r)) {
         return Err(HandshakeError::NotRequestedPeer);
     }
     if m1.timestamp > now.saturating_add(MAX_CLOCK_AHEAD) {

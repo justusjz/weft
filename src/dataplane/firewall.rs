@@ -10,7 +10,7 @@
 //! conntrack entries if their replies wouldn't pass the rules anyway.
 //!
 //! The rules that apply to a peer are decided once per tunnel, from its
-//! certificate (groups or overlay address): `Rules::for_peer` turns them
+//! certificate (groups or addresses): `Rules::for_addresses` turns them
 //! into a small `PeerRules` that only matches protocol and port.
 
 use std::{
@@ -91,15 +91,23 @@ pub struct Rules {
 }
 
 impl Rules {
-    /// The rules for a peer with this overlay address and these groups.
+    /// The rules for a peer with only this address, and these groups.
+    #[cfg(test)]
     pub fn for_peer(&self, overlay: Ipv6Addr, groups: &[String]) -> PeerRules {
+        self.for_addresses(&[overlay.into()], groups)
+    }
+
+    /// The rules for a peer with these addresses (its own, from its
+    /// certificate) and groups. A rule's `cidrs` apply if any of the
+    /// addresses is in them.
+    pub fn for_addresses(&self, addresses: &[IpAddr], groups: &[String]) -> PeerRules {
         let allow = |rules: &[Rule]| {
             let mut allow = Vec::new();
             for rule in rules {
                 let applies = match &rule.peers {
                     Peers::All => true,
                     Peers::Groups(g) => g.iter().any(|g| groups.contains(g)),
-                    Peers::Cidrs(c) => c.iter().any(|c| c.contains(overlay.into())),
+                    Peers::Cidrs(c) => c.iter().any(|c| addresses.iter().any(|&a| c.contains(a))),
                 };
                 if applies && !allow.contains(&(rule.protocol, rule.port)) {
                     allow.push((rule.protocol, rule.port));

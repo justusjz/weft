@@ -10,7 +10,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    net::Ipv6Addr,
+    net::{IpAddr, Ipv6Addr},
 };
 
 use aws_lc_rs::digest;
@@ -19,7 +19,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     controlplane::sign::{Fingerprint, PublicKey, SigningKey},
-    util::cbor,
+    util::{
+        cbor,
+        prefix::{Prefix, to_mapped},
+    },
 };
 
 pub const CERTIFICATE_CONTEXT: &[u8] = b"weft certificate v1";
@@ -50,8 +53,7 @@ struct RawPublicKey {
 struct RawTbs {
     version: u64,
     name: String,
-    #[serde(with = "serde_bytes")]
-    address: Vec<u8>,
+    networks: Vec<serde_bytes::ByteBuf>,
     groups: Vec<String>,
     not_before: u64,
     not_after: u64,
@@ -73,16 +75,54 @@ pub enum CertError {
     Blocked,
 }
 
+/// A certificate has at least one and at most this many networks.
+pub const MAX_NETWORKS: usize = 8;
+
 /// The contents of a certificate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tbs {
     pub name: String,
-    pub address: Ipv6Addr,
+    /// The node's own addresses, each with the prefix length of its
+    /// network. See `address` for the one that identifies the node.
+    pub networks: Vec<Prefix>,
     pub groups: Vec<String>,
     /// Unix seconds.
     pub not_before: u64,
     pub not_after: u64,
     pub public_key: PublicKey,
+}
+
+impl Tbs {
+    /// The address that identifies the node: its first IPv6 address, or if
+    /// it has none, its first IPv4 address (IPv4-mapped).
+    pub fn address(&self) -> Ipv6Addr {
+        let first = |v4: bool| self.networks.iter().find(|n| n.is_ipv4() == v4);
+        let network = first(false)
+            .or_else(|| first(true))
+            .expect("at least one network");
+        to_mapped(network.addr())
+    }
+
+    /// All of the node's own addresses.
+    pub fn addresses(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        self.networks.iter().map(Prefix::addr)
+    }
+
+    /// Whether `addr` (in the 16-byte form, IPv4 as IPv4-mapped) is one of
+    /// the node's own addresses.
+    pub fn has_address(&self, addr: Ipv6Addr) -> bool {
+        self.addresses().any(|a| to_mapped(a) == addr)
+    }
+}
+
+/// Whether `networks` are valid for a certificate: at least one, at most
+/// `MAX_NETWORKS`, and no address twice.
+pub fn valid_networks(networks: &[Prefix]) -> bool {
+    let distinct = networks
+        .iter()
+        .enumerate()
+        .all(|(i, n)| networks[..i].iter().all(|m| m.addr() != n.addr()));
+    !networks.is_empty() && networks.len() <= MAX_NETWORKS && distinct
 }
 
 fn encode<T: Serialize>(value: &T) -> Vec<u8> {
@@ -104,12 +144,18 @@ pub struct Certificate {
 }
 
 impl Certificate {
-    /// Issue a certificate signed by `ca`.
+    /// Issue a certificate signed by `ca`. Its networks must be valid
+    /// (`valid_networks`).
     pub fn issue(tbs: Tbs, ca: &SigningKey) -> Certificate {
+        assert!(valid_networks(&tbs.networks));
         let raw = RawTbs {
             version: VERSION,
             name: tbs.name.clone(),
-            address: tbs.address.octets().to_vec(),
+            networks: tbs
+                .networks
+                .iter()
+                .map(|n| serde_bytes::ByteBuf::from(n.to_wire().to_vec()))
+                .collect(),
             groups: tbs.groups.clone(),
             not_before: tbs.not_before,
             not_after: tbs.not_after,
@@ -143,7 +189,13 @@ impl Certificate {
             return Err(CertError::UnknownVersion);
         }
         let tbs: RawTbs = cbor::decode(&raw.tbs).ok_or(CertError::Malformed)?;
-        let address: [u8; 16] = tbs.address.try_into().map_err(|_| CertError::Malformed)?;
+        let networks = tbs
+            .networks
+            .iter()
+            .map(|n| Prefix::from_wire(n))
+            .collect::<Option<Vec<Prefix>>>()
+            .filter(|n| valid_networks(n))
+            .ok_or(CertError::Malformed)?;
         let issuer: Fingerprint = tbs.issuer.try_into().map_err(|_| CertError::Malformed)?;
         let public_key = PublicKey::new(tbs.public_key.algorithm, tbs.public_key.key)
             .map_err(|_| CertError::Malformed)?;
@@ -157,7 +209,7 @@ impl Certificate {
             signature: raw.signature,
             tbs: Tbs {
                 name: tbs.name,
-                address: Ipv6Addr::from(address),
+                networks,
                 groups: tbs.groups,
                 not_before: tbs.not_before,
                 not_after: tbs.not_after,
@@ -305,7 +357,10 @@ mod tests {
     fn tbs(key: &SigningKey) -> Tbs {
         Tbs {
             name: "node-a".into(),
-            address: "fd00::1".parse().unwrap(),
+            networks: vec![
+                crate::util::prefix::Prefix::new("fd00::1".parse::<Ipv6Addr>().unwrap().into(), 64)
+                    .unwrap(),
+            ],
             groups: vec!["servers".into(), "ssh".into()],
             not_before: NOW - 100,
             not_after: NOW + 100,
@@ -353,12 +408,13 @@ mod tests {
         assert!(field(&outer, "signature").is_bytes());
         let tbs: Value =
             ciborium::from_reader(field(&outer, "tbs").as_bytes().unwrap().as_slice()).unwrap();
-        assert!(field(&tbs, "address").is_bytes());
+        let networks = field(&tbs, "networks");
+        assert!(networks.as_array().unwrap().iter().all(Value::is_bytes));
         assert!(field(&tbs, "issuer").is_bytes());
         assert!(field(&field(&tbs, "public_key"), "key").is_bytes());
         // the encoding adds little beyond the raw binary data; as arrays of
         // integers, each byte >= 24 would take two bytes instead of one
-        let raw = 2484 + 1344 + 32 + 16;
+        let raw = 2484 + 1344 + 32 + 17;
         let len = cert.as_bytes().len();
         assert!(len > raw && len < raw + 200, "{len} bytes");
     }
@@ -411,7 +467,9 @@ mod tests {
         let raw = |version: u64| RawTbs {
             version,
             name: "x".into(),
-            address: vec![0; 16],
+            networks: vec![serde_bytes::ByteBuf::from(
+                "fd00::1/64".parse::<Prefix>().unwrap().to_wire().to_vec(),
+            )],
             groups: vec![],
             not_before: 0,
             not_after: 1,
@@ -441,13 +499,28 @@ mod tests {
             Certificate::decode(&wrap(encode(&value))),
             Err(CertError::Malformed)
         );
-        // wrong address length
-        let mut short = raw(1);
-        short.address = vec![0; 4];
-        assert_eq!(
-            Certificate::decode(&wrap(encode(&short))),
-            Err(CertError::Malformed)
-        );
+        // invalid networks: none, a wrong length, the same address twice,
+        // an IPv4-mapped address with too short a prefix, too many
+        let network = |text: &str| {
+            serde_bytes::ByteBuf::from(text.parse::<Prefix>().unwrap().to_wire().to_vec())
+        };
+        let mut mapped_short = network("10.0.0.1/8");
+        mapped_short[16] = 90;
+        let too_many = (1..=9).map(|i| network(&format!("fd00::{i}/64"))).collect();
+        for networks in [
+            vec![],
+            vec![serde_bytes::ByteBuf::from(vec![0; 16])],
+            vec![network("fd00::1/64"), network("fd00::1/120")],
+            vec![mapped_short],
+            too_many,
+        ] {
+            let mut bad = raw(1);
+            bad.networks = networks;
+            assert_eq!(
+                Certificate::decode(&wrap(encode(&bad))),
+                Err(CertError::Malformed)
+            );
+        }
         assert_eq!(Certificate::decode(b"garbage"), Err(CertError::Malformed));
         // trailing bytes, after the certificate or inside the signed TBS
         let mut trailing = wrap(encode(&raw(1)));
@@ -456,6 +529,32 @@ mod tests {
         let mut tbs = encode(&raw(1));
         tbs.push(0);
         assert_eq!(Certificate::decode(&wrap(tbs)), Err(CertError::Malformed));
+    }
+
+    #[test]
+    fn identity_and_addresses() {
+        let key = SigningKey::generate();
+        let with = |networks: &[&str]| Tbs {
+            networks: networks.iter().map(|n| n.parse().unwrap()).collect(),
+            ..tbs(&key)
+        };
+        // the first IPv6 address, wherever it is
+        let both = with(&["10.42.0.2/24", "fd00::2/64", "fd00::3/64"]);
+        assert_eq!(both.address(), "fd00::2".parse::<Ipv6Addr>().unwrap());
+        assert!(both.has_address("::ffff:10.42.0.2".parse().unwrap()));
+        assert!(both.has_address("fd00::3".parse().unwrap()));
+        assert!(!both.has_address("fd00::4".parse().unwrap()));
+        // without IPv6: the first IPv4 address, IPv4-mapped
+        let v4 = with(&["10.42.0.2/24", "10.43.0.2/24"]);
+        assert_eq!(
+            v4.address(),
+            "::ffff:10.42.0.2".parse::<Ipv6Addr>().unwrap()
+        );
+        // the networks survive encoding
+        let ca = SigningKey::generate();
+        let cert = Certificate::issue(both.clone(), &ca);
+        let decoded = Certificate::decode(cert.as_bytes()).unwrap();
+        assert_eq!(decoded.tbs().networks, both.networks);
     }
 
     #[test]

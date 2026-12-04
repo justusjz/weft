@@ -30,7 +30,7 @@ fn identity_with(ca: &SigningKey, address: &str, not_after: u64) -> Identity {
     let certificate = Certificate::issue(
         Tbs {
             name: address.into(),
-            address: ip(address),
+            networks: vec![crate::util::prefix::Prefix::new(ip(address).into(), 64).unwrap()],
             groups: vec!["test".into()],
             not_before: NOW - 1000,
             not_after,
@@ -85,8 +85,8 @@ fn complete_handshake() {
     assert_eq!(a.send_key, b.recv_key);
     assert_eq!(a.recv_key, b.send_key);
     assert_ne!(a.send_key, a.recv_key);
-    assert_eq!(a.peer.tbs().address, ip("fd00::2"));
-    assert_eq!(b.peer.tbs().address, ip("fd00::1"));
+    assert_eq!(a.peer.tbs().address(), ip("fd00::2"));
+    assert_eq!(b.peer.tbs().address(), ip("fd00::1"));
     assert_eq!((a.local_tunnel_id, a.remote_tunnel_id), (11, 22));
     assert_eq!((b.local_tunnel_id, b.remote_tunnel_id), (22, 11));
     assert_eq!(a.aead, AeadAlgorithm::ChaCha20Poly1305);
@@ -111,7 +111,7 @@ fn conservative_algorithms() {
         let certificate = Certificate::issue(
             Tbs {
                 name: address.into(),
-                address: ip(address),
+                networks: vec![crate::util::prefix::Prefix::new(ip(address).into(), 64).unwrap()],
                 groups: vec!["test".into()],
                 not_before: NOW - 1000,
                 not_after: NOW + 1000,

@@ -7,7 +7,7 @@
 
 use std::{
     io,
-    net::Ipv6Addr,
+    net::{IpAddr, Ipv4Addr},
     os::fd::AsFd,
     sync::{
         Arc,
@@ -31,25 +31,47 @@ use crate::dataplane::{
         MAX_MESSAGES, Message, MessageMeta, Output, Pipeline, PipelineProducer, Sink, Work,
     },
 };
+use crate::util::prefix::Prefix;
 
 const WORK_ITEM_BYTES: usize = 64 * 1024;
 const BACKOFF: Duration = Duration::from_micros(50);
 
 /// Create the TUN device with `queues` queues (each a separate descriptor,
-/// for a separate I/O thread). Fails if offloading isn't available, since
-/// the data plane relies on virtio-net headers.
+/// for a separate I/O thread), and the addresses of `networks` (from our
+/// certificate). Fails if offloading isn't available, since the data plane
+/// relies on virtio-net headers.
 pub fn create_device(
     name: Option<&str>,
-    address: Ipv6Addr,
-    prefix: u8,
+    networks: &[Prefix],
     mtu: u16,
     queues: usize,
 ) -> io::Result<Vec<Arc<SyncDevice>>> {
     let mut builder = DeviceBuilder::new()
-        .ipv6(address, prefix)
         .mtu(mtu)
         .offload(true)
         .multi_queue(queues > 1);
+    // the builder takes only one IPv4 address (more would need netlink)
+    let ipv4: Vec<(Ipv4Addr, u8)> = networks
+        .iter()
+        .filter_map(|n| match n.addr() {
+            IpAddr::V4(a) => Some((a, n.len())),
+            IpAddr::V6(_) => None,
+        })
+        .collect();
+    if ipv4.len() > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the certificate has several IPv4 addresses; only one is supported so far",
+        ));
+    }
+    if let Some(&(addr, len)) = ipv4.first() {
+        builder = builder.ipv4(addr, len, None);
+    }
+    for network in networks {
+        if let IpAddr::V6(addr) = network.addr() {
+            builder = builder.ipv6(addr, network.len());
+        }
+    }
     if let Some(name) = name {
         builder = builder.name(name);
     }

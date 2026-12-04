@@ -19,8 +19,8 @@ cd "$WORK"
 for n in a b; do
   "$BIN" keygen --out $n >/dev/null 2>&1
 done
-"$BIN" sign --ca-key ca.key --public-key a.pub --name a --address fd00::1 --groups test >/dev/null 2>&1
-"$BIN" sign --ca-key ca.key --public-key b.pub --name b --address fd00::2 --groups test >/dev/null 2>&1
+"$BIN" sign --ca-key ca.key --public-key a.pub --name a --networks fd00::1/64 --groups test >/dev/null 2>&1
+"$BIN" sign --ca-key ca.key --public-key b.pub --name b --networks fd00::2/64 --groups test >/dev/null 2>&1
 for n in a b; do
   if [ $n = a ]; then peer=fd00::2; host=b.weft.test; else peer=fd00::1; host=10.9.0.1; fi
   cat > $n.toml <<CONF

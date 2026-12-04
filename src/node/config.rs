@@ -33,9 +33,6 @@ pub struct Config {
     /// Certificates and keys that are not trusted, even if a CA signed them.
     #[serde(default)]
     pub blocked: Vec<Blocked>,
-    /// Prefix length of the overlay network.
-    #[serde(default = "default_prefix")]
-    pub prefix: u8,
     pub tun_name: Option<String>,
     #[serde(default = "default_mtu")]
     pub mtu: u16,
@@ -289,10 +286,6 @@ fn log_level<'de, D: Deserializer<'de>>(d: D) -> Result<log::LevelFilter, D::Err
     }
 }
 
-fn default_prefix() -> u8 {
-    64
-}
-
 fn default_mtu() -> u16 {
     1420
 }
@@ -402,9 +395,6 @@ impl Config {
                 unix_time(t).map_err(|e| format!("blocked: {e}"))?;
             }
         }
-        if self.prefix > 128 {
-            return Err("prefix must be at most 128".into());
-        }
         if self.tunnel_lifetime < 10 {
             return Err("tunnel_lifetime must be at least 10 seconds".into());
         }
@@ -452,10 +442,7 @@ impl Config {
                 ));
             }
             for cidr in rule.cidrs.iter().flatten() {
-                // peers only have IPv6 addresses so far
-                if cidr.parse::<Prefix>()?.is_ipv4() {
-                    return Err(format!("IPv4 prefixes aren't supported yet: {cidr}"));
-                }
+                cidr.parse::<Prefix>()?;
             }
         }
         Ok(())
@@ -551,7 +538,6 @@ listen = "[::]:4242"
 certificate = "/etc/weft/host.crt"
 key = "/etc/weft/host.key"
 ca = ["/etc/weft/ca.crt"]
-prefix = 64
 tun_name = "weft0"
 mtu = 1420
 lighthouses = ["fd00::1"]
@@ -687,8 +673,8 @@ ca = ["ca.crt"]
         )
         .unwrap();
         assert_eq!(
-            (c.prefix, c.mtu, c.threads, c.udp_sockets, c.tun_queues),
-            (64, 1420, 1, 1, 1)
+            (c.mtu, c.threads, c.udp_sockets, c.tun_queues),
+            (1420, 1, 1, 1)
         );
         assert!(c.hosts.is_empty() && c.inbound.is_empty() && !c.am_lighthouse);
         assert_eq!(c.log_level, log::LevelFilter::Info);
@@ -707,9 +693,9 @@ ca = ["ca.crt"]
             ))
         };
         assert!(parse("fd00::/120").is_ok());
+        assert!(parse("10.0.0.0/8").is_ok());
         assert!(parse("fd00::/129").is_err());
-        let err = parse("10.0.0.0/8").unwrap_err();
-        assert!(err.contains("IPv4"), "{err}");
+        assert!(parse("10.0.0.0/33").is_err());
     }
 
     #[test]

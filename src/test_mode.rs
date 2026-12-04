@@ -111,8 +111,8 @@ pub fn run(args: Args) -> io::Result<()> {
 
     let devices = create_device(
         args.tun_name.as_deref(),
-        args.overlay,
-        args.prefix,
+        &[Prefix::new(args.overlay.into(), args.prefix)
+            .ok_or_else(|| invalid("--prefix is too long"))?],
         args.mtu,
         args.tun_queues,
     )?;

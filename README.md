@@ -26,7 +26,7 @@ authentication).
   host name
 - Relays for nodes behind NATs that hole punching can't get through, with automatic fallback
   and return to direct connections
-- A stateful firewall (inbound and outbound rules by certificate group or overlay prefix),
+- A stateful firewall (inbound and outbound rules by certificate group or address prefix),
   dropping or rejecting what it doesn't allow
 - ECN without revealing the inner packets' ECN field, and ICMPv6 Packet Too Big for relayed peers
 - A blocklist for certificates and keys that shouldn't be trusted anymore, even though a CA
@@ -68,7 +68,7 @@ weft keygen --out web1
 
 # on the CA, with web1.pub copied over: asks for the passphrase, writes web1.crt, to copy back
 # to the node
-weft sign --ca-key ca.key --public-key web1.pub --name web1 --address fd00::2 --groups servers
+weft sign --ca-key ca.key --public-key web1.pub --name web1 --networks fd00::2/64 --groups servers
 
 # check files (e.g. that the key fingerprints match on both sides)
 weft print web1.pub

@@ -192,7 +192,7 @@ fn make_identity(cas: &[SigningKey], spec: &NodeSpec) -> Identity {
     let certificate = Certificate::issue(
         Tbs {
             name: spec.overlay.into(),
-            address: overlay,
+            networks: vec![crate::util::prefix::Prefix::new(overlay.into(), 64).unwrap()],
             groups: spec.groups.iter().map(|g| g.to_string()).collect(),
             not_before: real_now - 1000,
             not_after: real_now + 10 * 86_400,

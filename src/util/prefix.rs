@@ -30,8 +30,42 @@ impl Prefix {
         }
     }
 
+    pub fn addr(&self) -> IpAddr {
+        self.addr
+    }
+
+    pub fn len(&self) -> u8 {
+        self.len
+    }
+
     pub fn is_ipv4(&self) -> bool {
         self.addr.is_ipv4()
+    }
+
+    /// The wire form: the address in 16 bytes (IPv4 as IPv4-mapped), then
+    /// the prefix length counted over those 128 bits (an IPv4 /24 is /120).
+    pub fn to_wire(self) -> [u8; 17] {
+        let mut out = [0u8; 17];
+        let (addr, len) = match self.addr {
+            IpAddr::V6(a) => (a, self.len),
+            IpAddr::V4(a) => (a.to_ipv6_mapped(), self.len + 96),
+        };
+        out[..16].copy_from_slice(&addr.octets());
+        out[16] = len;
+        out
+    }
+
+    /// Decode the wire form. An IPv4-mapped address is IPv4, and its prefix
+    /// length must cover the mapping's 96 bits.
+    pub fn from_wire(bytes: &[u8]) -> Option<Prefix> {
+        let bytes: &[u8; 17] = bytes.try_into().ok()?;
+        let addr = Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[..16]).unwrap());
+        let len = bytes[16];
+        match addr.to_ipv4_mapped() {
+            Some(v4) if len >= 96 => Prefix::new(v4.into(), len - 96),
+            Some(_) => None,
+            None => Prefix::new(addr.into(), len),
+        }
     }
 
     pub fn contains(&self, addr: IpAddr) -> bool {
@@ -50,6 +84,14 @@ impl Prefix {
             .checked_shl(128 - u32::from(self.len))
             .unwrap_or(0);
         u128::from(addr) & mask == u128::from(prefix) & mask
+    }
+}
+
+/// An address in the 16-byte form used on the wire: IPv4 as IPv4-mapped.
+pub fn to_mapped(addr: IpAddr) -> Ipv6Addr {
+    match addr {
+        IpAddr::V6(a) => a,
+        IpAddr::V4(a) => a.to_ipv6_mapped(),
     }
 }
 
@@ -150,6 +192,35 @@ mod tests {
         let v4: Prefix = "0.0.0.0/0".parse().unwrap();
         assert!(!v6.contains(ip("10.0.0.1")));
         assert!(!v4.contains(ip("::ffff:10.0.0.1")));
+    }
+
+    #[test]
+    fn wire_form() {
+        for text in [
+            "fd00::2/64",
+            "10.42.0.7/24",
+            "0.0.0.0/0",
+            "::/0",
+            "fd00::1/128",
+        ] {
+            let p: Prefix = text.parse().unwrap();
+            assert_eq!(Prefix::from_wire(&p.to_wire()), Some(p), "{text}");
+        }
+        let v4 = "10.42.0.7/24".parse::<Prefix>().unwrap().to_wire();
+        assert_eq!(&v4[..12], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]);
+        assert_eq!(v4[16], 120);
+        // a mapped address with a prefix shorter than the mapping
+        let mut short = v4;
+        short[16] = 95;
+        assert_eq!(Prefix::from_wire(&short), None);
+        let mut long = v4;
+        long[16] = 129;
+        assert_eq!(Prefix::from_wire(&long), None);
+        assert_eq!(Prefix::from_wire(&v4[..16]), None);
+        assert_eq!(
+            to_mapped(ip("10.0.0.1")),
+            "::ffff:10.0.0.1".parse::<Ipv6Addr>().unwrap()
+        );
     }
 
     #[test]

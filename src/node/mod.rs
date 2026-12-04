@@ -12,7 +12,6 @@ pub mod sandbox;
 
 use std::{
     io,
-    net::Ipv6Addr,
     path::Path,
     sync::Arc,
     thread,
@@ -136,12 +135,12 @@ fn run_node(config_path: &Path) -> io::Result<()> {
         sandbox::check_files(&config, &config_dir)?;
     }
     let identity = load_identity(&config)?;
-    let our_overlay = identity.certificate.tbs().address;
+    let our_overlay = identity.certificate.tbs().address();
+    let networks = identity.certificate.tbs().networks.clone();
 
     let devices = create_device(
         config.tun_name.as_deref(),
-        our_overlay,
-        config.prefix,
+        &networks,
         config.mtu,
         config.tun_queues,
     )?;
@@ -149,7 +148,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     let tbs = identity.certificate.tbs();
     log::info!(
         name = tbs.name.as_str(),
-        overlay:% = our_overlay,
+        networks = networks.iter().map(Prefix::to_string).collect::<Vec<_>>().join(",").as_str(),
         groups = tbs.groups.join(",").as_str(),
         port = sockets[0].local_addr()?.port(),
         tun = devices[0].name()?.as_str();
@@ -187,7 +186,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
         control: control_tx,
         handshakes: handshakes_tx,
         our_overlay,
-        local: PrefixSet::new([Prefix::host(our_overlay)]),
+        local: PrefixSet::new(networks.iter().map(|n| Prefix::host(n.addr()))),
         mtu: usize::from(config.mtu),
         tun_uso: devices[0].udp_gso(),
         epoch: Instant::now(),
@@ -291,7 +290,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
             shut_down(&commands_tx);
             break;
         }
-        match reload(config_path, &config, &config_dir, our_overlay, dns_running) {
+        match reload(config_path, &config, &config_dir, &networks, dns_running) {
             Ok(reload) => {
                 if commands_tx.send(Command::Reload(Box::new(reload))).is_err() {
                     break;
@@ -360,15 +359,15 @@ fn settings(config: &Config) -> Settings {
 }
 
 /// Read the configuration and identity again (on SIGHUP). `running` is
-/// the configuration the node was started with, with `our_overlay` as its
-/// address: settings that only take effect on a restart are reported, and
+/// the configuration the node was started with, with `networks` from its
+/// certificate: settings that only take effect on a restart are reported, and
 /// keep their old values. Host names need the DNS client, which only starts
 /// with them.
 fn reload(
     path: &Path,
     running: &Config,
     config_dir: &Path,
-    our_overlay: Ipv6Addr,
+    networks: &[Prefix],
     dns_running: bool,
 ) -> io::Result<Reload> {
     let config = Config::load(path).map_err(invalid)?;
@@ -382,17 +381,15 @@ fn reload(
         sandbox::check_files(&config, config_dir)?;
     }
     let identity = load_identity(&config)?;
-    let address = identity.certificate.tbs().address;
-    if address != our_overlay {
-        return Err(invalid(format!(
-            "the new certificate is for {address}; changing the overlay address needs a restart"
-        )));
+    if identity.certificate.tbs().networks != networks {
+        return Err(invalid(
+            "the new certificate has other networks; changing them needs a restart",
+        ));
     }
     let restart = [
         ("listen", config.listen != running.listen),
         ("tun_name", config.tun_name != running.tun_name),
         ("mtu", config.mtu != running.mtu),
-        ("prefix", config.prefix != running.prefix),
         ("threads", config.threads != running.threads),
         ("udp_sockets", config.udp_sockets != running.udp_sockets),
         ("tun_queues", config.tun_queues != running.tun_queues),

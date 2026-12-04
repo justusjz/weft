@@ -128,7 +128,7 @@ fn identities() -> &'static Identities {
             let certificate = Certificate::issue(
                 Tbs {
                     name: address.to_string(),
-                    address,
+                    networks: vec![crate::util::prefix::Prefix::new(address.into(), 64).unwrap()],
                     groups: vec!["fuzz".into()],
                     not_before: NOW - 1000,
                     not_after: NOW + 1000,

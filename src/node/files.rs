@@ -528,7 +528,13 @@ mod tests {
         let cert = Certificate::issue(
             Tbs {
                 name: "web1".into(),
-                address: "fd00::2".parse().unwrap(),
+                networks: vec![
+                    crate::util::prefix::Prefix::new(
+                        "fd00::2".parse::<std::net::Ipv6Addr>().unwrap().into(),
+                        64,
+                    )
+                    .unwrap(),
+                ],
                 groups: vec!["servers".into()],
                 not_before: 1_000,
                 not_after: 1_999_999_999,

@@ -252,7 +252,7 @@ single reason byte:
 - 1: unknown handshake version
 - 2: KEM suite not accepted
 - 3: certificate rejected (expired, unknown CA, or not allowed by policy)
-- 4: not the requested peer (`responder` in message 1 isn't the responder's overlay address)
+- 4: not the requested peer (`responder` in message 1 isn't one of the responder's addresses)
 - 5: timestamp too far in the future (the initiator's clock is ahead of the responder's)
 
 Rejections are not authenticated. The initiator only uses them to abort early and to log the
@@ -355,7 +355,7 @@ out of it can't pass as a signature of a different algorithm that uses the same 
 
 ### Certificates
 
-A certificate binds a public key to an overlay address and a set of groups, and is signed by a
+A certificate binds a public key to a node's addresses and a set of groups, and is signed by a
 certificate authority (CA). It is CBOR-encoded; all binary values are byte strings (major type
 2), never arrays.
 
@@ -367,7 +367,7 @@ Certificate {
 TBS {
     version: 1,
     name: text,                 // human-readable
-    address: bstr(16),          // the peer's overlay IPv6 address
+    networks: [bstr(17)],       // the node's addresses, see below
     groups: [text],
     not_before: uint,           // Unix seconds
     not_after: uint,            // Unix seconds
@@ -375,6 +375,16 @@ TBS {
     issuer: bstr(32),           // fingerprint of the CA's key
 }
 ```
+
+Each entry of `networks` is one of the node's own addresses, 16 bytes, followed by the prefix
+length of its network (one byte), counted over those 16 bytes. Addresses are encoded like this
+everywhere on the wire: an IPv4 address is IPv4-mapped (`::ffff:0:0/96`), and its prefix length
+includes the 96 bits of the mapping, so an IPv4 /24 is /120. An IPv4-mapped address with a prefix
+length below 96 is invalid, as is a certificate with no entries, more than 8, or the same address
+twice. Since IPv4-mapped addresses always mean IPv4, the IPv6 addresses in `::ffff:0:0/96` can't
+be used (they must not appear on the wire anyway, RFC 4291). The node is identified by its first
+IPv6 address, or if it has none, by its first IPv4 address; wherever this document speaks of a
+node's overlay address, it means that one.
 
 The CA signs `tbs` with the context `"weft certificate v1"` (see Algorithms). A peer only accepts a certificate with a
 version it knows; security-relevant changes to the format require a new version.
@@ -443,7 +453,7 @@ Message 1 (I → R) {
     aeads: [uint],              // AEADs the initiator offers
     timestamp: uint,            // Unix seconds, see Tunnel Selection
     tunnel_id: uint,            // the initiator's local tunnel ID (32 bits)
-    responder: bstr,            // overlay address the initiator wants to reach (16 bytes)
+    responder: bstr,            // an address of the node the initiator wants to reach (16 bytes)
     ephemeral_key: bstr,        // the suite's ephemeral public key
     certificate: bstr,          // the initiator's certificate
 }
@@ -483,7 +493,7 @@ bytes little-endian (so that the same bytes can't be split into parts in two way
 The responder, on message 1:
 
 1. Rejects unknown versions (reason 1) and suites it doesn't accept (reason 2).
-2. Rejects message 1 if `responder` isn't its own overlay address (reason 4), e.g. because the
+2. Rejects message 1 if `responder` isn't one of its own addresses (reason 4), e.g. because the
    initiator reached it through a stale address of another node (see Endpoints), or if the
    timestamp is more than 5 minutes ahead of its own clock (reason 5, see Tunnel Selection).
 3. Checks the initiator's certificate, including its own policy (reason 3). This happens before
@@ -492,7 +502,7 @@ The responder, on message 1:
 
 The initiator, on message 2:
 
-1. Checks the responder's certificate, and that its address is the one it wanted to reach.
+1. Checks the responder's certificate, and that its overlay address is the one it wanted to reach.
 2. Checks that the chosen AEAD was in its offer.
 3. Verifies the responder's signature. Only then does it decapsulate, so that it never processes
    a ciphertext the responder didn't sign.
