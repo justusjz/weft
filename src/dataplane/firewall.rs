@@ -15,11 +15,11 @@
 
 use std::{
     collections::HashMap,
-    fmt,
     net::Ipv6Addr,
-    str::FromStr,
     sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
+
+use crate::util::prefix::Prefix;
 
 const NEXT_HOP_BY_HOP: u8 = 0;
 const NEXT_TCP: u8 = 6;
@@ -46,43 +46,6 @@ pub enum Protocol {
     Udp,
 }
 
-/// An IPv6 prefix.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Cidr {
-    addr: Ipv6Addr,
-    prefix: u8,
-}
-
-impl Cidr {
-    pub fn contains(&self, addr: Ipv6Addr) -> bool {
-        let mask = u128::MAX
-            .checked_shl(128 - u32::from(self.prefix))
-            .unwrap_or(0);
-        u128::from(addr) & mask == u128::from(self.addr) & mask
-    }
-}
-
-impl FromStr for Cidr {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Cidr, String> {
-        let invalid = || format!("invalid IPv6 prefix: {s}");
-        let (addr, prefix) = s.split_once('/').ok_or_else(invalid)?;
-        let addr: Ipv6Addr = addr.parse().map_err(|_| invalid())?;
-        let prefix: u8 = prefix.parse().map_err(|_| invalid())?;
-        if prefix > 128 {
-            return Err(invalid());
-        }
-        Ok(Cidr { addr, prefix })
-    }
-}
-
-impl fmt::Display for Cidr {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}/{}", self.addr, self.prefix)
-    }
-}
-
 /// Which peers a rule applies to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Peers {
@@ -91,7 +54,7 @@ pub enum Peers {
     /// Peers with any of these certificate groups.
     Groups(Vec<String>),
     /// Peers with an overlay address in any of these prefixes.
-    Cidrs(Vec<Cidr>),
+    Cidrs(Vec<Prefix>),
 }
 
 /// A rule, for either direction.
@@ -125,7 +88,7 @@ impl Rules {
                 let applies = match &rule.peers {
                     Peers::All => true,
                     Peers::Groups(g) => g.iter().any(|g| groups.contains(g)),
-                    Peers::Cidrs(c) => c.iter().any(|c| c.contains(overlay)),
+                    Peers::Cidrs(c) => c.iter().any(|c| c.contains(overlay.into())),
                 };
                 if applies && !allow.contains(&(rule.protocol, rule.port)) {
                     allow.push((rule.protocol, rule.port));
@@ -705,20 +668,6 @@ mod tests {
         // too many extension headers
         let endless: Vec<u8> = [60, 0, 0, 0, 0, 0, 0, 0].repeat(10);
         assert_eq!(Flow::parse(&packet(60, &endless)), None);
-    }
-
-    #[test]
-    fn cidrs() {
-        let c: Cidr = "fd00::/120".parse().unwrap();
-        assert!(c.contains("fd00::ff".parse().unwrap()));
-        assert!(!c.contains("fd00::100".parse().unwrap()));
-        let all: Cidr = "::/0".parse().unwrap();
-        assert!(all.contains(PEER));
-        let one: Cidr = "fd00::2/128".parse().unwrap();
-        assert!(one.contains(PEER) && !one.contains("fd00::3".parse().unwrap()));
-        assert!("fd00::/129".parse::<Cidr>().is_err());
-        assert!("fd00::".parse::<Cidr>().is_err());
-        assert_eq!(c.to_string(), "fd00::/120");
     }
 
     impl Conntrack {

@@ -16,8 +16,9 @@ use crate::{
         message::{MAX_ADDRS, is_usable},
     },
     dataplane::aead::AeadAlgorithm,
-    dataplane::firewall::{self, Cidr, Peers, Rule, Rules},
+    dataplane::firewall::{self, Peers, Rule, Rules},
     node::dns,
+    util::prefix::Prefix,
 };
 
 #[derive(Debug, Deserialize)]
@@ -451,7 +452,10 @@ impl Config {
                 ));
             }
             for cidr in rule.cidrs.iter().flatten() {
-                cidr.parse::<Cidr>()?;
+                // peers only have IPv6 addresses so far
+                if cidr.parse::<Prefix>()?.is_ipv4() {
+                    return Err(format!("IPv4 prefixes aren't supported yet: {cidr}"));
+                }
             }
         }
         Ok(())
@@ -692,6 +696,20 @@ ca = ["ca.crt"]
         assert_eq!(c.accepted_suites, Suite::ALL);
         // memory is locked and the sandbox entered unless explicitly turned off
         assert!(c.lock_memory && c.sandbox);
+    }
+
+    #[test]
+    fn firewall_prefixes() {
+        let parse = |cidr: &str| {
+            Config::parse(&format!(
+                "listen = \"0.0.0.0:4242\"\ncertificate = \"a.crt\"\nkey = \"a.key\"\n\
+                 ca = [\"ca.crt\"]\n[[inbound]]\nproto = \"any\"\ncidrs = [\"{cidr}\"]"
+            ))
+        };
+        assert!(parse("fd00::/120").is_ok());
+        assert!(parse("fd00::/129").is_err());
+        let err = parse("10.0.0.0/8").unwrap_err();
+        assert!(err.contains("IPv4"), "{err}");
     }
 
     #[test]

@@ -33,6 +33,7 @@ use crate::dataplane::{
     udp::{UdpInput, UdpSink, bind_sockets},
     worker::{self, Shared},
 };
+use crate::util::prefix::{Prefix, PrefixSet};
 
 /// Capacity of every reorder ring, in work items.
 const RING_CAPACITY: usize = 256;
@@ -161,6 +162,7 @@ pub fn run(args: Args) -> io::Result<()> {
         control: control_tx,
         handshakes: handshakes_tx,
         our_overlay: args.overlay,
+        local: PrefixSet::new([Prefix::host(args.overlay)]),
         mtu: usize::from(args.mtu),
         tun_uso: devices[0].udp_gso(),
         epoch: Instant::now(),

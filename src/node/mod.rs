@@ -25,6 +25,7 @@ use signal_hook::{
     iterator::Signals,
 };
 
+use crate::util::prefix::{Prefix, PrefixSet};
 use crate::{
     controlplane::{
         cert::TrustAnchors,
@@ -186,6 +187,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
         control: control_tx,
         handshakes: handshakes_tx,
         our_overlay,
+        local: PrefixSet::new([Prefix::host(our_overlay)]),
         mtu: usize::from(config.mtu),
         tun_uso: devices[0].udp_gso(),
         epoch: Instant::now(),

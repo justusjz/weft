@@ -23,6 +23,7 @@ use crate::dataplane::{
     },
     relay::{FORWARD, Hop, OVERHEAD as RELAY_OVERHEAD, seal_for_relay, with_hop},
 };
+use crate::util::prefix::PrefixSet;
 
 use arrayvec::ArrayVec;
 use crossbeam_channel::Sender;
@@ -181,7 +182,8 @@ pub struct TxContext<'a> {
     pub pending: &'a PendingTable,
     pub output_pool: &'static BufferPool,
     pub control: &'a Sender<ControlEvent>,
-    pub our_overlay: Ipv6Addr,
+    /// Our own addresses: packets from TUN must come from one of them.
+    pub local: &'a PrefixSet,
     /// The TUN device's MTU.
     pub mtu: usize,
     /// Packets back to TUN (Packet Too Big), taken from the pool when the
@@ -231,7 +233,7 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
     }
     let src = Ipv6Addr::from_octets(packet[8..24].try_into().unwrap());
     let dst = Ipv6Addr::from_octets(packet[24..40].try_into().unwrap());
-    if src != ctx.our_overlay {
+    if !ctx.local.contains(src.into()) {
         ctx.stats.bad_source += 1;
         return;
     }
@@ -680,6 +682,7 @@ mod tests {
         pipeline::{MAX_MESSAGES, Message, Pipeline, PipelineProducer, Sink},
         tunnel::{DataTunnelParams, TunnelId, decode_header},
     };
+    use crate::util::prefix::Prefix;
     use crossbeam_channel::{Receiver, bounded};
     use std::sync::{Arc, Mutex};
     use zeroize::Zeroizing;
@@ -944,7 +947,7 @@ mod tests {
             pending: &s.pending,
             output_pool: s.output_pool,
             control: &s.control_tx,
-            our_overlay: US,
+            local: Box::leak(Box::new(PrefixSet::new([Prefix::host(US)]))),
             mtu: 1420,
             side: None,
             tick: 3,

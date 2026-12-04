@@ -24,6 +24,7 @@ use crate::dataplane::{
     tx::seal_payload,
     udp::{ECN_CE, ECN_NOT_ECT},
 };
+use crate::util::prefix::PrefixSet;
 
 use crossbeam_channel::Sender;
 
@@ -99,9 +100,9 @@ pub struct RxContext<'a> {
     pub control: &'a Sender<ControlEvent>,
     pub handshakes: &'a Sender<ControlEvent>,
     pub relay: &'a RelayState,
-    /// Peers may only send to this address: anything else would reach the
-    /// host's other addresses, or be forwarded beyond it.
-    pub our_overlay: Ipv6Addr,
+    /// Peers may only send to these addresses: anything else would reach
+    /// the host's other addresses, or be forwarded beyond it.
+    pub local: &'a PrefixSet,
     /// Datagrams sent back out (forwarded as a relay, firewall rejections),
     /// taken from the pool when the first one comes up.
     pub forward: Option<Output>,
@@ -262,7 +263,7 @@ fn deliver(
     let first = payload[0];
     match first >> 4 {
         6 => {
-            let packet = match check_ipv6(payload, tunnel.peer_overlay(), ctx.our_overlay) {
+            let packet = match check_ipv6(payload, tunnel, ctx.local) {
                 Ok(packet) => packet,
                 Err(Ipv6Error::Malformed) => {
                     ctx.stats.malformed += 1;
@@ -344,11 +345,11 @@ fn set_ecn(packet: &mut [u8], ecn: u8) {
     packet[1] = (packet[1] & !0x30) | (ecn << 4);
 }
 
-fn check_ipv6(
-    payload: &mut [u8],
-    allowed_src: Ipv6Addr,
-    our_overlay: Ipv6Addr,
-) -> Result<&mut [u8], Ipv6Error> {
+fn check_ipv6<'a>(
+    payload: &'a mut [u8],
+    tunnel: &DataTunnel,
+    local: &PrefixSet,
+) -> Result<&'a mut [u8], Ipv6Error> {
     if payload.len() < IPV6_HEADER_LEN {
         return Err(Ipv6Error::Malformed);
     }
@@ -360,11 +361,11 @@ fn check_ipv6(
         return Err(Ipv6Error::Malformed);
     }
     let src = Ipv6Addr::from_octets(packet[8..24].try_into().unwrap());
-    if src != allowed_src {
+    if !tunnel.allows_source(src.into()) {
         return Err(Ipv6Error::Spoofed);
     }
     let dst = Ipv6Addr::from_octets(packet[24..40].try_into().unwrap());
-    if dst != our_overlay {
+    if !local.contains(dst.into()) {
         return Err(Ipv6Error::WrongDestination);
     }
     Ok(packet)
@@ -461,6 +462,7 @@ mod tests {
         tunnel::{DataTunnelParams, HEADER_LEN, OVERHEAD, TunnelId},
     };
     use crate::dataplane::{tx::SendGroup, udp::ECN_ECT0};
+    use crate::util::prefix::Prefix;
     use arrayvec::ArrayVec;
     use crossbeam_channel::{Receiver, bounded};
     use std::sync::{Arc, Mutex};
@@ -642,7 +644,7 @@ mod tests {
         let mut ctx = RxContext {
             table: &s.table,
             relay: s.relay,
-            our_overlay: US,
+            local: Box::leak(Box::new(PrefixSet::new([Prefix::host(US)]))),
             forward: None,
             conntrack: Box::leak(Box::new(Conntrack::new(1024, 1024))),
             output_pool: s.output_pool,

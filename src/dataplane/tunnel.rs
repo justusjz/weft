@@ -13,7 +13,7 @@ use crate::dataplane::{
 /// See `DataTunnel::may_answer`.
 const MAX_ANSWERS_PER_SECOND: u64 = 100;
 use std::{
-    net::Ipv6Addr,
+    net::{IpAddr, Ipv6Addr},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
@@ -23,7 +23,10 @@ use zeroize::Zeroizing;
 
 use crate::{
     dataplane::aead::{AeadAlgorithm, AeadKey, KEY_LEN, TAG_LEN},
-    util::replay::ReplayWindow,
+    util::{
+        prefix::{Prefix, PrefixSet},
+        replay::ReplayWindow,
+    },
 };
 
 pub const OUTER_PACKET_TYPE_DATA: u8 = 3;
@@ -181,6 +184,8 @@ pub struct DataTunnel {
     id: TunnelId,
     remote_id: TunnelId,
     peer_overlay: Ipv6Addr,
+    /// The source addresses the peer may send packets from.
+    sources: PrefixSet,
     /// The peer's underlay address. Changes when the peer roams.
     endpoint: ArcSwap<Endpoint>,
     /// The firewall rules for the peer. Changes when the rules are
@@ -224,6 +229,7 @@ impl DataTunnel {
             id: params.id,
             remote_id: params.remote_id,
             peer_overlay: params.peer_overlay,
+            sources: PrefixSet::new([Prefix::host(params.peer_overlay)]),
             endpoint: ArcSwap::from_pointee(params.endpoint),
             rules: ArcSwap::from_pointee(params.rules),
             send: CachePadded::new(SendState {
@@ -262,6 +268,11 @@ impl DataTunnel {
 
     pub fn peer_overlay(&self) -> Ipv6Addr {
         self.peer_overlay
+    }
+
+    /// Whether the peer may send packets from `src`.
+    pub fn allows_source(&self, src: IpAddr) -> bool {
+        self.sources.contains(src)
     }
 
     pub fn endpoint(&self) -> Endpoint {

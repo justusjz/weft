@@ -7,6 +7,7 @@ use std::{collections::HashSet, sync::Mutex};
 use crossbeam_channel::bounded;
 
 use super::*;
+use crate::util::prefix::{Prefix, PrefixSet};
 use crate::{
     controlplane::{
         cert::{Blocklist, Certificate, Tbs, TrustAnchor, TrustAnchors},
@@ -265,6 +266,7 @@ fn make_node(cas: &[SigningKey], spec: NodeSpec, start: Instant) -> Node {
         control: control_tx,
         handshakes: handshakes_tx,
         our_overlay: overlay,
+        local: PrefixSet::new([Prefix::host(overlay)]),
         mtu: MTU,
         tun_uso: true,
         epoch: start,
@@ -513,7 +515,7 @@ impl Sim {
             pending: &node.shared.pending,
             output_pool: node.shared.output_pool,
             control: &node.shared.control,
-            our_overlay: node.overlay,
+            local: &node.shared.local,
             mtu: MTU,
             side: None,
             tick,
@@ -553,7 +555,7 @@ impl Sim {
                     control: &node.shared.control,
                     handshakes: &node.shared.handshakes,
                     relay: &node.shared.relay,
-                    our_overlay: node.shared.our_overlay,
+                    local: &node.shared.local,
                     forward: None,
                     tick,
                     tun_uso: true,
