@@ -16,10 +16,15 @@
 # the branch (3.24), which only gets security updates.
 FROM rust:1.100.1-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS build
 RUN apk add --no-cache musl-dev
+# cargo-auditable embeds the dependency list (from Cargo.lock) in the binary,
+# so that deployed binaries and images can be checked against advisories
+# published later, e.g. with `cargo audit bin`, Trivy or Grype. Built from
+# crates.io with its own lock file, like cargo-deny in CI.
+RUN cargo install --locked cargo-auditable@0.7.8
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src src
-RUN cargo build --release --locked && cp target/release/weft /weft
+RUN cargo auditable build --release --locked && cp target/release/weft /weft
 
 FROM scratch
 COPY --from=build /weft /weft
