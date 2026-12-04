@@ -15,7 +15,7 @@
 
 use std::{
     collections::HashMap,
-    net::Ipv6Addr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
@@ -33,7 +33,18 @@ const NEXT_DEST_OPTS: u8 = 60;
 const ICMP_ECHO_REQUEST: u8 = 128;
 const ICMP_ECHO_REPLY: u8 = 129;
 
+/// IPv4's protocol numbers are the same as IPv6's next headers, except
+/// for ICMP.
+const PROTO_ICMP: u8 = 1;
+const ICMPV4_ECHO_REPLY: u8 = 0;
+const ICMPV4_DESTINATION_UNREACHABLE: u8 = 3;
+const ICMPV4_SOURCE_QUENCH: u8 = 4;
+const ICMPV4_ECHO_REQUEST: u8 = 8;
+const ICMPV4_TIME_EXCEEDED: u8 = 11;
+const ICMPV4_PARAMETER_PROBLEM: u8 = 12;
+
 const IPV6_HEADER_LEN: usize = 40;
+const IPV4_MIN_HEADER_LEN: usize = 20;
 /// More extension headers than this make a packet malformed.
 const MAX_EXTENSION_HEADERS: usize = 8;
 
@@ -176,7 +187,7 @@ impl AllowList {
     }
 }
 
-/// What the firewall needs to know about an IPv6 packet.
+/// What the firewall needs to know about an IP packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flow {
     /// TCP or UDP.
@@ -189,7 +200,9 @@ pub enum Flow {
         request: bool,
         id: u16,
     },
-    /// ICMPv6 error messages (types below 128). `reverse`: the packet it
+    /// ICMP error messages (ICMPv6 types below 128; ICMPv4 Destination
+    /// Unreachable, Source Quench, Time Exceeded and Parameter Problem).
+    /// `reverse`: the packet it
     /// quotes was sent the other way between the same two addresses (from
     /// this error's destination to its source). The overlay is a single
     /// hop, so a peer's errors can only be about packets we sent it; any
@@ -199,7 +212,7 @@ pub enum Flow {
     IcmpError {
         reverse: bool,
     },
-    /// Other ICMPv6 informational messages.
+    /// Other ICMP messages.
     IcmpOther,
     /// Any other protocol.
     Other {
@@ -211,7 +224,7 @@ pub enum Flow {
 
 /// Whether the ICMPv6 error `icmp` (in `packet`) quotes a packet sent from
 /// `packet`'s destination to its source.
-fn quotes_reverse(packet: &[u8], icmp: &[u8]) -> bool {
+fn quotes_reverse_v6(packet: &[u8], icmp: &[u8]) -> bool {
     // the quoted packet starts after the 8-byte ICMPv6 header
     let Some(quoted) = icmp.get(8..8 + IPV6_HEADER_LEN) else {
         return false;
@@ -219,10 +232,84 @@ fn quotes_reverse(packet: &[u8], icmp: &[u8]) -> bool {
     quoted[8..24] == packet[24..40] && quoted[24..40] == packet[8..24]
 }
 
+/// The same for an ICMPv4 error. The quoted header's options don't matter,
+/// the addresses come before them.
+fn quotes_reverse_v4(packet: &[u8], icmp: &[u8]) -> bool {
+    let Some(quoted) = icmp.get(8..8 + IPV4_MIN_HEADER_LEN) else {
+        return false;
+    };
+    quoted[0] >> 4 == 4 && quoted[12..16] == packet[16..20] && quoted[16..20] == packet[12..16]
+}
+
+/// The source and destination address of a packet `Flow::parse` accepted.
+pub fn addresses(packet: &[u8]) -> (IpAddr, IpAddr) {
+    if packet[0] >> 4 == 4 {
+        let src: [u8; 4] = packet[12..16].try_into().unwrap();
+        let dst: [u8; 4] = packet[16..20].try_into().unwrap();
+        (Ipv4Addr::from(src).into(), Ipv4Addr::from(dst).into())
+    } else {
+        let src: [u8; 16] = packet[8..24].try_into().unwrap();
+        let dst: [u8; 16] = packet[24..40].try_into().unwrap();
+        (Ipv6Addr::from(src).into(), Ipv6Addr::from(dst).into())
+    }
+}
+
 impl Flow {
-    /// Parse an IPv6 packet, following extension headers. Returns `None`
-    /// for malformed packets.
+    /// Parse an IP packet (IPv6: following extension headers). Returns
+    /// `None` for malformed packets, and those of other IP versions.
     pub fn parse(packet: &[u8]) -> Option<Flow> {
+        match packet.first()? >> 4 {
+            6 => Self::parse_v6(packet),
+            4 => Self::parse_v4(packet),
+            _ => None,
+        }
+    }
+
+    fn parse_v4(packet: &[u8]) -> Option<Flow> {
+        let header_len = usize::from(packet[0] & 0x0f) * 4;
+        if header_len < IPV4_MIN_HEADER_LEN || packet.len() < header_len {
+            return None;
+        }
+        // the first fragment has the transport header, like an unfragmented
+        // packet; the others have nothing to match
+        let offset = u16::from_be_bytes([packet[6], packet[7]]) & 0x1fff;
+        if offset != 0 {
+            return Some(Flow::Fragment);
+        }
+        let proto = packet[9];
+        let rest = &packet[header_len..];
+        Some(match proto {
+            NEXT_TCP | NEXT_UDP => {
+                let ports = rest.get(..4)?;
+                Flow::Ports {
+                    proto,
+                    src: u16::from_be_bytes([ports[0], ports[1]]),
+                    dst: u16::from_be_bytes([ports[2], ports[3]]),
+                }
+            }
+            PROTO_ICMP => match *rest.first()? {
+                kind @ (ICMPV4_ECHO_REQUEST | ICMPV4_ECHO_REPLY) => {
+                    let id = rest.get(4..6)?;
+                    Flow::IcmpEcho {
+                        request: kind == ICMPV4_ECHO_REQUEST,
+                        id: u16::from_be_bytes([id[0], id[1]]),
+                    }
+                }
+                ICMPV4_DESTINATION_UNREACHABLE
+                | ICMPV4_SOURCE_QUENCH
+                | ICMPV4_TIME_EXCEEDED
+                | ICMPV4_PARAMETER_PROBLEM => Flow::IcmpError {
+                    reverse: quotes_reverse_v4(packet, rest),
+                },
+                // includes redirects, which only the rules can allow, as
+                // with ICMPv6
+                _ => Flow::IcmpOther,
+            },
+            proto => Flow::Other { proto },
+        })
+    }
+
+    fn parse_v6(packet: &[u8]) -> Option<Flow> {
         if packet.len() < IPV6_HEADER_LEN {
             return None;
         }
@@ -250,7 +337,7 @@ impl Flow {
                             }
                         }
                         0..128 => Flow::IcmpError {
-                            reverse: quotes_reverse(packet, rest),
+                            reverse: quotes_reverse_v6(packet, rest),
                         },
                         _ => Flow::IcmpOther,
                     });
@@ -301,14 +388,12 @@ impl Flow {
     /// view: (protocol, our port, the peer's port). ICMP echo uses the
     /// identifier as our port, and who sent the request as the peer's (0:
     /// we did, 1: the peer did), so that a request and its replies share a
-    /// key.
-    fn key(&self, outgoing: bool) -> Option<(u8, u16, u16)> {
+    /// key. `icmp` is the protocol number of ICMP in the packet's family.
+    fn key(&self, outgoing: bool, icmp: u8) -> Option<(u8, u16, u16)> {
         match *self {
             Flow::Ports { proto, src, dst } if outgoing => Some((proto, src, dst)),
             Flow::Ports { proto, src, dst } => Some((proto, dst, src)),
-            Flow::IcmpEcho { request, id } => {
-                Some((NEXT_ICMPV6, id, u16::from(request != outgoing)))
-            }
+            Flow::IcmpEcho { request, id } => Some((icmp, id, u16::from(request != outgoing))),
             Flow::Other { proto } => Some((proto, 0, 0)),
             _ => None,
         }
@@ -323,14 +408,25 @@ pub const TICKS_PER_SECOND: u64 = 10;
 fn timeout(proto: u8) -> u32 {
     match proto {
         NEXT_TCP => 600,
-        NEXT_ICMPV6 => 30,
+        NEXT_ICMPV6 | PROTO_ICMP => 30,
         _ => 180,
     }
 }
 
+/// Who a packet is exchanged with: the peer whose tunnel carries it, and
+/// the packet's addresses from our point of view. A peer can use several
+/// addresses (and reach others, as a gateway), so connections are told
+/// apart by both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Ends {
+    pub peer: Ipv6Addr,
+    pub local: IpAddr,
+    pub remote: IpAddr,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct ConnKey {
-    peer: Ipv6Addr,
+    ends: Ends,
     proto: u8,
     local: u16,
     remote: u16,
@@ -373,49 +469,54 @@ impl Conntrack {
 
     /// An outgoing packet to `peer`: whether it passes. Tracks its
     /// connection if the replies wouldn't pass the inbound rules.
-    pub fn outgoing(&self, peer: Ipv6Addr, flow: &Flow, rules: &PeerRules, tick: u64) -> bool {
+    pub fn outgoing(&self, ends: Ends, flow: &Flow, rules: &PeerRules, tick: u64) -> bool {
         if rules.allows_outbound(flow) {
             if flow.reply().is_some_and(|r| !rules.allows_inbound(&r)) {
-                self.track(peer, flow, true, tick);
+                self.track(ends, flow, true, tick);
             }
             true
         } else {
             // a reply to a connection the peer opened
-            self.contains(peer, flow, true)
+            self.contains(ends, flow, true)
         }
     }
 
     /// An inbound packet from `peer`: whether it passes. Tracks its
     /// connection if the replies wouldn't pass the outbound rules.
-    pub fn inbound(&self, peer: Ipv6Addr, flow: &Flow, rules: &PeerRules, tick: u64) -> bool {
+    pub fn inbound(&self, ends: Ends, flow: &Flow, rules: &PeerRules, tick: u64) -> bool {
         if rules.allows_inbound(flow) {
             if flow.reply().is_some_and(|r| !rules.allows_outbound(&r)) {
-                self.track(peer, flow, false, tick);
+                self.track(ends, flow, false, tick);
             }
             true
         } else {
             // a reply to a connection we opened
-            self.contains(peer, flow, false)
+            self.contains(ends, flow, false)
         }
     }
 
-    fn conn_key(peer: Ipv6Addr, flow: &Flow, outgoing: bool) -> Option<ConnKey> {
-        let (proto, local, remote) = flow.key(outgoing)?;
+    fn conn_key(ends: Ends, flow: &Flow, outgoing: bool) -> Option<ConnKey> {
+        let icmp = if ends.remote.is_ipv4() {
+            PROTO_ICMP
+        } else {
+            NEXT_ICMPV6
+        };
+        let (proto, local, remote) = flow.key(outgoing, icmp)?;
         Some(ConnKey {
-            peer,
+            ends,
             proto,
             local,
             remote,
         })
     }
 
-    fn contains(&self, peer: Ipv6Addr, flow: &Flow, outgoing: bool) -> bool {
-        Self::conn_key(peer, flow, outgoing).is_some_and(|key| self.map.pin().contains_key(&key))
+    fn contains(&self, ends: Ends, flow: &Flow, outgoing: bool) -> bool {
+        Self::conn_key(ends, flow, outgoing).is_some_and(|key| self.map.pin().contains_key(&key))
     }
 
     /// Create or refresh the entry for a packet in its opening direction.
-    fn track(&self, peer: Ipv6Addr, flow: &Flow, outgoing: bool, tick: u64) {
-        let Some(key) = Self::conn_key(peer, flow, outgoing) else {
+    fn track(&self, ends: Ends, flow: &Flow, outgoing: bool, tick: u64) {
+        let Some(key) = Self::conn_key(ends, flow, outgoing) else {
             return;
         };
         let now = (tick / TICKS_PER_SECOND) as u32;
@@ -429,7 +530,7 @@ impl Conntrack {
             return;
         }
         let per_peer = self.per_peer.pin();
-        let count = per_peer.get_or_insert_with(peer, || AtomicUsize::new(0));
+        let count = per_peer.get_or_insert_with(ends.peer, || AtomicUsize::new(0));
         if self.len.load(Ordering::Relaxed) >= self.max
             || count.load(Ordering::Relaxed) >= self.max_per_peer
         {
@@ -458,7 +559,7 @@ impl Conntrack {
         // raced with the removal of a peer's counter
         let mut counts: HashMap<Ipv6Addr, usize> = HashMap::new();
         for key in self.map.pin().keys() {
-            *counts.entry(key.peer).or_default() += 1;
+            *counts.entry(key.ends.peer).or_default() += 1;
         }
         self.per_peer
             .pin()
@@ -477,7 +578,7 @@ impl Conntrack {
 pub enum Verdict {
     Allow,
     Drop,
-    /// Drop, and answer with an ICMPv6 Destination Unreachable.
+    /// Drop, and answer with an ICMP Destination Unreachable.
     Reject,
 }
 
@@ -495,7 +596,7 @@ impl Verdict {
     }
 }
 
-/// Check an inbound IPv6 packet from `peer`.
+/// Check an inbound IP packet from `peer`.
 pub fn check_inbound(
     packet: &[u8],
     peer: Ipv6Addr,
@@ -504,13 +605,21 @@ pub fn check_inbound(
     tick: u64,
 ) -> Verdict {
     let flow = Flow::parse(packet);
+    let ends = || {
+        let (src, dst) = addresses(packet);
+        Ends {
+            peer,
+            local: dst,
+            remote: src,
+        }
+    };
     match &flow {
-        Some(f) if conntrack.inbound(peer, f, rules, tick) => Verdict::Allow,
+        Some(f) if conntrack.inbound(ends(), f, rules, tick) => Verdict::Allow,
         _ => Verdict::denied(rules.reject_inbound, flow.as_ref()),
     }
 }
 
-/// Check an outgoing IPv6 packet to `peer`.
+/// Check an outgoing IP packet to `peer`.
 pub fn check_outbound(
     packet: &[u8],
     peer: Ipv6Addr,
@@ -519,8 +628,16 @@ pub fn check_outbound(
     tick: u64,
 ) -> Verdict {
     let flow = Flow::parse(packet);
+    let ends = || {
+        let (src, dst) = addresses(packet);
+        Ends {
+            peer,
+            local: src,
+            remote: dst,
+        }
+    };
     match &flow {
-        Some(f) if conntrack.outgoing(peer, f, rules, tick) => Verdict::Allow,
+        Some(f) if conntrack.outgoing(ends(), f, rules, tick) => Verdict::Allow,
         // only without outbound rules: the kernel's packet, our problem
         None if !rules.has_outbound_rules() => Verdict::Allow,
         _ => Verdict::denied(rules.reject_outbound, flow.as_ref()),
@@ -532,6 +649,16 @@ mod tests {
     use super::*;
 
     const PEER: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+    const US: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+
+    /// Packets exchanged directly with `peer`'s overlay address.
+    fn at(peer: Ipv6Addr) -> Ends {
+        Ends {
+            peer,
+            local: US.into(),
+            remote: peer.into(),
+        }
+    }
 
     fn packet(next: u8, rest: &[u8]) -> Vec<u8> {
         let mut p = vec![0u8; IPV6_HEADER_LEN];
@@ -568,7 +695,6 @@ mod tests {
 
     #[test]
     fn icmp_errors_must_quote_packets_between_the_two_nodes() {
-        const US: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
         const OTHER: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 3);
         let reverse = |p: Vec<u8>| match Flow::parse(&p) {
             Some(Flow::IcmpError { reverse }) => reverse,
@@ -648,6 +774,185 @@ mod tests {
         assert_eq!(Flow::parse(&[0x60; 20]), None);
     }
 
+    /// An IPv4 packet from `src` to `dst`: a 20-byte header (or longer, with
+    /// `options`), then `rest`.
+    fn packet_v4(proto: u8, src: [u8; 4], dst: [u8; 4], options: usize, rest: &[u8]) -> Vec<u8> {
+        let mut p = vec![0u8; IPV4_MIN_HEADER_LEN + options];
+        p[0] = 0x40 | ((IPV4_MIN_HEADER_LEN + options) / 4) as u8;
+        p[9] = proto;
+        p[12..16].copy_from_slice(&src);
+        p[16..20].copy_from_slice(&dst);
+        p.extend_from_slice(rest);
+        p
+    }
+
+    const V4_US: [u8; 4] = [10, 42, 0, 1];
+    const V4_PEER: [u8; 4] = [10, 42, 0, 2];
+
+    #[test]
+    fn parses_ipv4() {
+        let v4 = |proto, rest: &[u8]| Flow::parse(&packet_v4(proto, V4_PEER, V4_US, 0, rest));
+        assert_eq!(v4(6, &ports(1000, 22)), Some(tcp(1000, 22)));
+        // options are skipped
+        assert_eq!(
+            Flow::parse(&packet_v4(6, V4_PEER, V4_US, 8, &ports(1000, 22))),
+            Some(tcp(1000, 22))
+        );
+        assert_eq!(
+            v4(17, &ports(53, 4000)),
+            Some(Flow::Ports {
+                proto: 17,
+                src: 53,
+                dst: 4000
+            })
+        );
+        assert_eq!(
+            v4(1, &[8, 0, 0, 0, 0x12, 0x34, 0, 1]),
+            Some(Flow::IcmpEcho {
+                request: true,
+                id: 0x1234
+            })
+        );
+        assert_eq!(
+            v4(1, &[0, 0, 0, 0, 0x12, 0x34, 0, 1]),
+            Some(Flow::IcmpEcho {
+                request: false,
+                id: 0x1234
+            })
+        );
+        // a redirect is not an error
+        assert_eq!(v4(1, &[5, 1, 0, 0, 0, 0, 0, 0]), Some(Flow::IcmpOther));
+        assert_eq!(v4(47, &[]), Some(Flow::Other { proto: 47 }));
+        // the first fragment has the ports, later ones don't
+        let mut first = packet_v4(6, V4_PEER, V4_US, 0, &ports(1000, 22));
+        first[6] = 0x20; // more fragments
+        assert_eq!(Flow::parse(&first), Some(tcp(1000, 22)));
+        let mut later = packet_v4(6, V4_PEER, V4_US, 0, &[1, 2, 3]);
+        later[7] = 1; // offset 8
+        assert_eq!(Flow::parse(&later), Some(Flow::Fragment));
+        // truncated: transport header, IPv4 header, header length below 20
+        assert_eq!(v4(6, &[0, 1]), None);
+        assert_eq!(Flow::parse(&[0x45; 19]), None);
+        let mut short = packet_v4(6, V4_PEER, V4_US, 0, &ports(1000, 22));
+        short[0] = 0x44;
+        assert_eq!(Flow::parse(&short), None);
+        // options longer than the packet
+        let mut long = packet_v4(6, V4_PEER, V4_US, 0, &ports(1000, 22));
+        long[0] = 0x4f;
+        assert_eq!(Flow::parse(&long), None);
+        // other versions
+        assert_eq!(Flow::parse(&[0x50; 40]), None);
+        assert_eq!(Flow::parse(&[]), None);
+    }
+
+    #[test]
+    fn icmpv4_errors_must_quote_packets_between_the_two_nodes() {
+        const OTHER: [u8; 4] = [10, 42, 0, 3];
+        let error = |src, dst, quoted_src, quoted_dst, quoted_len: usize| {
+            let quoted = packet_v4(17, quoted_src, quoted_dst, 0, &ports(4000, 53));
+            let mut icmp = vec![3, 4, 0, 0, 0, 0, 5, 0];
+            icmp.extend_from_slice(&quoted[..quoted_len]);
+            match Flow::parse(&packet_v4(1, src, dst, 0, &icmp)) {
+                Some(Flow::IcmpError { reverse }) => reverse,
+                flow => panic!("{flow:?}"),
+            }
+        };
+        assert!(error(V4_PEER, V4_US, V4_US, V4_PEER, 28));
+        assert!(error(V4_US, V4_PEER, V4_PEER, V4_US, 20));
+        assert!(!error(V4_PEER, V4_US, V4_US, OTHER, 28));
+        assert!(!error(V4_PEER, V4_US, OTHER, V4_PEER, 28));
+        assert!(!error(V4_PEER, V4_US, V4_PEER, V4_US, 28));
+        assert!(!error(V4_PEER, V4_US, V4_US, V4_PEER, 19));
+    }
+
+    #[test]
+    fn addresses_of_both_families() {
+        let v4 = packet_v4(6, V4_PEER, V4_US, 0, &ports(1, 2));
+        assert_eq!(addresses(&v4), (IpAddr::from(V4_PEER), IpAddr::from(V4_US)));
+        let mut v6 = packet(6, &ports(1, 2));
+        v6[8..24].copy_from_slice(&PEER.octets());
+        v6[24..40].copy_from_slice(&US.octets());
+        assert_eq!(addresses(&v6), (PEER.into(), US.into()));
+    }
+
+    #[test]
+    fn connections_are_told_apart_by_address() {
+        let ct = Conntrack::new(100, 100);
+        let rules = PeerRules::default();
+        // through the same peer (a gateway), to one host behind it
+        let host = |last: u8| Ends {
+            peer: PEER,
+            local: US.into(),
+            remote: IpAddr::from([192, 168, 1, last]),
+        };
+        ct.outgoing(host(5), &tcp(40000, 443), &rules, 0);
+        assert!(ct.allows(host(5), &tcp(443, 40000)));
+        // not from another host, nor to another of our addresses
+        assert!(!ct.allows(host(6), &tcp(443, 40000)));
+        let other_local = Ends {
+            local: IpAddr::from(V4_US),
+            ..host(5)
+        };
+        assert!(!ct.allows(other_local, &tcp(443, 40000)));
+        // nor through another peer
+        let other_peer = Ends {
+            peer: "fd00::3".parse().unwrap(),
+            ..host(5)
+        };
+        assert!(!ct.allows(other_peer, &tcp(443, 40000)));
+        // ICMPv4 echo is tracked like ICMPv6, and expires as quickly
+        let ping = Ends {
+            peer: PEER,
+            local: IpAddr::from(V4_US),
+            remote: IpAddr::from(V4_PEER),
+        };
+        ct.outgoing(
+            ping,
+            &Flow::IcmpEcho {
+                request: true,
+                id: 7,
+            },
+            &rules,
+            0,
+        );
+        let reply = Flow::IcmpEcho {
+            request: false,
+            id: 7,
+        };
+        assert!(ct.allows(ping, &reply));
+        assert!(!ct.allows(at(PEER), &reply));
+        ct.expire(30 * TICKS_PER_SECOND);
+        assert!(!ct.allows(ping, &reply));
+        assert!(ct.allows(host(5), &tcp(443, 40000)));
+    }
+
+    #[test]
+    fn checks_ipv4_packets() {
+        let ct = Conntrack::new(100, 100);
+        let rules = Rules {
+            inbound: vec![Rule {
+                protocol: Protocol::Tcp,
+                port: Some(22),
+                peers: Peers::All,
+            }],
+            ..Rules::default()
+        }
+        .for_peer(PEER, &[]);
+        let tcp_v4 = |src, dst, sport, dport| packet_v4(6, src, dst, 0, &ports(sport, dport));
+        let inbound = |p: &[u8]| check_inbound(p, PEER, &rules, &ct, 0);
+        assert_eq!(inbound(&tcp_v4(V4_PEER, V4_US, 1000, 22)), Verdict::Allow);
+        assert_eq!(inbound(&tcp_v4(V4_PEER, V4_US, 1000, 23)), Verdict::Drop);
+        // our connection out, and its replies
+        let out = tcp_v4(V4_US, V4_PEER, 40000, 80);
+        assert_eq!(check_outbound(&out, PEER, &rules, &ct, 0), Verdict::Allow);
+        assert_eq!(inbound(&tcp_v4(V4_PEER, V4_US, 80, 40000)), Verdict::Allow);
+        // the same ports over IPv6 aren't part of it
+        let mut v6 = packet(6, &ports(80, 40000));
+        v6[8..24].copy_from_slice(&PEER.octets());
+        v6[24..40].copy_from_slice(&US.octets());
+        assert_eq!(inbound(&v6), Verdict::Drop);
+    }
+
     #[test]
     fn follows_extension_headers() {
         // hop-by-hop (8 bytes), destination options (16 bytes), then TCP
@@ -672,8 +977,8 @@ mod tests {
 
     impl Conntrack {
         /// Whether an inbound packet answers a tracked connection.
-        fn allows(&self, peer: Ipv6Addr, flow: &Flow) -> bool {
-            self.contains(peer, flow, false)
+        fn allows(&self, ends: Ends, flow: &Flow) -> bool {
+            self.contains(ends, flow, false)
         }
     }
 
@@ -743,13 +1048,13 @@ mod tests {
         let ct = Conntrack::new(100, 100);
         let rules = PeerRules::default();
         // we connect to the peer's port 80 from 40000
-        ct.outgoing(PEER, &tcp(40000, 80), &rules, 0);
-        assert!(ct.allows(PEER, &tcp(80, 40000)));
+        ct.outgoing(at(PEER), &tcp(40000, 80), &rules, 0);
+        assert!(ct.allows(at(PEER), &tcp(80, 40000)));
         // not from another peer, port or protocol
-        assert!(!ct.allows("fd00::3".parse().unwrap(), &tcp(80, 40000)));
-        assert!(!ct.allows(PEER, &tcp(81, 40000)));
+        assert!(!ct.allows(at("fd00::3".parse().unwrap()), &tcp(80, 40000)));
+        assert!(!ct.allows(at(PEER), &tcp(81, 40000)));
         assert!(!ct.allows(
-            PEER,
+            at(PEER),
             &Flow::Ports {
                 proto: NEXT_UDP,
                 src: 80,
@@ -758,7 +1063,7 @@ mod tests {
         ));
         // ping: the reply with the same identifier passes, a request doesn't
         ct.outgoing(
-            PEER,
+            at(PEER),
             &Flow::IcmpEcho {
                 request: true,
                 id: 7,
@@ -767,14 +1072,14 @@ mod tests {
             0,
         );
         assert!(ct.allows(
-            PEER,
+            at(PEER),
             &Flow::IcmpEcho {
                 request: false,
                 id: 7
             }
         ));
         assert!(!ct.allows(
-            PEER,
+            at(PEER),
             &Flow::IcmpEcho {
                 request: true,
                 id: 7
@@ -788,9 +1093,9 @@ mod tests {
         let ct = Conntrack::new(100, 100);
         let rules = rules().for_peer(PEER, &["admins".into()]);
         // our SSH server answering: replies (to port 22) pass the rules
-        ct.outgoing(PEER, &tcp(22, 50000), &rules, 0);
+        ct.outgoing(at(PEER), &tcp(22, 50000), &rules, 0);
         assert_eq!(ct.len(), 0);
-        ct.outgoing(PEER, &tcp(50000, 443), &rules, 0);
+        ct.outgoing(at(PEER), &tcp(50000, 443), &rules, 0);
         assert_eq!(ct.len(), 1);
     }
 
@@ -803,20 +1108,20 @@ mod tests {
             src: 5000,
             dst: 53,
         };
-        ct.outgoing(PEER, &tcp(40000, 80), &rules, 0);
-        ct.outgoing(PEER, &udp, &rules, 0);
+        ct.outgoing(at(PEER), &tcp(40000, 80), &rules, 0);
+        ct.outgoing(at(PEER), &udp, &rules, 0);
         // UDP times out after 3 minutes, TCP after 10
         ct.expire(179 * TICKS_PER_SECOND);
         assert_eq!(ct.len(), 2);
         ct.expire(180 * TICKS_PER_SECOND);
         assert_eq!(ct.len(), 1);
         // traffic keeps a connection alive
-        ct.outgoing(PEER, &tcp(40000, 80), &rules, 500 * TICKS_PER_SECOND);
+        ct.outgoing(at(PEER), &tcp(40000, 80), &rules, 500 * TICKS_PER_SECOND);
         ct.expire(1000 * TICKS_PER_SECOND);
         assert_eq!(ct.len(), 1);
         ct.expire(1100 * TICKS_PER_SECOND);
         assert_eq!(ct.len(), 0);
-        assert!(!ct.allows(PEER, &tcp(80, 40000)));
+        assert!(!ct.allows(at(PEER), &tcp(80, 40000)));
     }
 
     #[test]
@@ -824,13 +1129,13 @@ mod tests {
         let ct = Conntrack::new(2, 2);
         let rules = PeerRules::default();
         for port in 1..=3 {
-            ct.outgoing(PEER, &tcp(port, 80), &rules, 0);
+            ct.outgoing(at(PEER), &tcp(port, 80), &rules, 0);
         }
         assert_eq!(ct.len(), 2);
         assert_eq!(ct.full.load(Ordering::Relaxed), 1);
-        assert!(!ct.allows(PEER, &tcp(80, 3)));
+        assert!(!ct.allows(at(PEER), &tcp(80, 3)));
         // existing connections are still refreshed
-        ct.outgoing(PEER, &tcp(1, 80), &rules, 0);
+        ct.outgoing(at(PEER), &tcp(1, 80), &rules, 0);
         assert_eq!(ct.full.load(Ordering::Relaxed), 1);
     }
 
@@ -840,24 +1145,24 @@ mod tests {
         let rules = PeerRules::default();
         let other: Ipv6Addr = "fd00::3".parse().unwrap();
         for port in 1..=5 {
-            ct.outgoing(PEER, &tcp(port, 80), &rules, 0);
+            ct.outgoing(at(PEER), &tcp(port, 80), &rules, 0);
         }
         assert_eq!(ct.len(), 3);
-        assert!(!ct.allows(PEER, &tcp(80, 4)));
+        assert!(!ct.allows(at(PEER), &tcp(80, 4)));
         // other peers aren't affected
-        ct.outgoing(other, &tcp(1, 80), &rules, 0);
-        assert!(ct.allows(other, &tcp(80, 1)));
+        ct.outgoing(at(other), &tcp(1, 80), &rules, 0);
+        assert!(ct.allows(at(other), &tcp(80, 1)));
         // once some of the peer's connections expire, it gets new ones (one
         // is still in use here, so two)
-        ct.outgoing(PEER, &tcp(1, 80), &rules, 100 * TICKS_PER_SECOND);
+        ct.outgoing(at(PEER), &tcp(1, 80), &rules, 100 * TICKS_PER_SECOND);
         ct.expire(700 * TICKS_PER_SECOND - 1);
         assert_eq!(ct.len(), 1);
         for port in 10..=12 {
-            ct.outgoing(PEER, &tcp(port, 80), &rules, 700 * TICKS_PER_SECOND);
+            ct.outgoing(at(PEER), &tcp(port, 80), &rules, 700 * TICKS_PER_SECOND);
         }
         assert_eq!(ct.len(), 3);
-        assert!(ct.allows(PEER, &tcp(80, 11)));
-        assert!(!ct.allows(PEER, &tcp(80, 12)));
+        assert!(ct.allows(at(PEER), &tcp(80, 11)));
+        assert!(!ct.allows(at(PEER), &tcp(80, 12)));
     }
 
     fn outbound_rules() -> Rules {
@@ -888,8 +1193,8 @@ mod tests {
         let ct = Conntrack::new(100, 100);
         let rules = rules().for_peer(PEER, &[]);
         assert!(!rules.has_outbound_rules());
-        assert!(ct.outgoing(PEER, &tcp(40000, 9999), &rules, 0));
-        assert!(ct.outgoing(PEER, &Flow::Other { proto: 59 }, &rules, 0));
+        assert!(ct.outgoing(at(PEER), &tcp(40000, 9999), &rules, 0));
+        assert!(ct.outgoing(at(PEER), &Flow::Other { proto: 59 }, &rules, 0));
     }
 
     #[test]
@@ -898,16 +1203,16 @@ mod tests {
         let db = outbound_rules().for_peer(PEER, &["databases".into()]);
         let web = outbound_rules().for_peer(PEER, &["web".into()]);
         let other: Ipv6Addr = "fd00::3".parse().unwrap();
-        assert!(ct.outgoing(PEER, &tcp(40000, 5432), &db, 0));
-        assert!(!ct.outgoing(PEER, &tcp(40000, 80), &db, 0));
-        assert!(!ct.outgoing(other, &tcp(40000, 5432), &web, 0));
-        assert!(!ct.outgoing(PEER, &Flow::Other { proto: 59 }, &db, 0));
+        assert!(ct.outgoing(at(PEER), &tcp(40000, 5432), &db, 0));
+        assert!(!ct.outgoing(at(PEER), &tcp(40000, 80), &db, 0));
+        assert!(!ct.outgoing(at(other), &tcp(40000, 5432), &web, 0));
+        assert!(!ct.outgoing(at(PEER), &Flow::Other { proto: 59 }, &db, 0));
         // errors and later fragments still go out
-        assert!(ct.outgoing(other, &Flow::IcmpError { reverse: true }, &web, 0));
-        assert!(!ct.outgoing(other, &Flow::IcmpError { reverse: false }, &web, 0));
-        assert!(ct.outgoing(other, &Flow::Fragment, &web, 0));
+        assert!(ct.outgoing(at(other), &Flow::IcmpError { reverse: true }, &web, 0));
+        assert!(!ct.outgoing(at(other), &Flow::IcmpError { reverse: false }, &web, 0));
+        assert!(ct.outgoing(at(other), &Flow::Fragment, &web, 0));
         // the database's replies come back in
-        assert!(ct.inbound(PEER, &tcp(5432, 40000), &db, 0));
+        assert!(ct.inbound(at(PEER), &tcp(5432, 40000), &db, 0));
     }
 
     #[test]
@@ -915,12 +1220,12 @@ mod tests {
         let ct = Conntrack::new(100, 100);
         let web = outbound_rules().for_peer(PEER, &["web".into()]);
         // the peer connects to our SSH server: our replies pass
-        assert!(ct.inbound(PEER, &tcp(50000, 22), &web, 0));
-        assert!(ct.outgoing(PEER, &tcp(22, 50000), &web, 0));
+        assert!(ct.inbound(at(PEER), &tcp(50000, 22), &web, 0));
+        assert!(ct.outgoing(at(PEER), &tcp(22, 50000), &web, 0));
         // but not to another port of the peer
-        assert!(!ct.outgoing(PEER, &tcp(22, 50001), &web, 0));
+        assert!(!ct.outgoing(at(PEER), &tcp(22, 50001), &web, 0));
         // nor does the entry let the peer in elsewhere
-        assert!(!ct.inbound(PEER, &tcp(50000, 23), &web, 0));
+        assert!(!ct.inbound(at(PEER), &tcp(50000, 23), &web, 0));
         // the peer pings us: our reply passes, our own ping doesn't
         let request = Flow::IcmpEcho {
             request: true,
@@ -930,15 +1235,15 @@ mod tests {
             request: false,
             id: 9,
         };
-        assert!(ct.inbound(PEER, &request, &web, 0));
-        assert!(ct.outgoing(PEER, &reply, &web, 0));
-        assert!(!ct.outgoing(PEER, &request, &web, 0));
+        assert!(ct.inbound(at(PEER), &request, &web, 0));
+        assert!(ct.outgoing(at(PEER), &reply, &web, 0));
+        assert!(!ct.outgoing(at(PEER), &request, &web, 0));
         assert_eq!(ct.len(), 2);
         // entries of inbound connections are refreshed by inbound packets
-        ct.inbound(PEER, &tcp(50000, 22), &web, 500 * TICKS_PER_SECOND);
+        ct.inbound(at(PEER), &tcp(50000, 22), &web, 500 * TICKS_PER_SECOND);
         ct.expire(700 * TICKS_PER_SECOND);
-        assert!(ct.outgoing(PEER, &tcp(22, 50000), &web, 0));
-        assert!(!ct.outgoing(PEER, &reply, &web, 0));
+        assert!(ct.outgoing(at(PEER), &tcp(22, 50000), &web, 0));
+        assert!(!ct.outgoing(at(PEER), &reply, &web, 0));
     }
 
     #[test]
@@ -946,7 +1251,7 @@ mod tests {
         let ct = Conntrack::new(100, 100);
         // no outbound rules: inbound connections need no entries
         let rules = rules().for_peer(PEER, &["admins".into()]);
-        assert!(ct.inbound(PEER, &tcp(50000, 22), &rules, 0));
+        assert!(ct.inbound(at(PEER), &tcp(50000, 22), &rules, 0));
         assert_eq!(ct.len(), 0);
     }
 

@@ -47,7 +47,7 @@ pub fn message(data: &[u8]) {
     }
 }
 
-/// The firewall's view of an IPv6 packet. The result goes through
+/// The firewall's view of an IP packet. The result goes through
 /// `black_box`: the parser is a pure function, and with its result unused,
 /// the compiler removed most of it (the first runs never got past the IPv6
 /// header).
@@ -368,6 +368,9 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
     ipv6[0] = 0x60;
     ipv6[5] = 8;
     ipv6[6] = 17; // UDP
+    let mut ipv4 = vec![0u8; 28];
+    ipv4[0] = 0x45;
+    ipv4[9] = 6; // TCP
     vec![
         ("respond", message_1),
         ("respond", ids.initiator.certificate.as_bytes().to_vec()),
@@ -375,6 +378,7 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         ("packet", ack(2, 3, &[0b101], false, true)),
         ("message", message[1..].to_vec()),
         ("flow", ipv6),
+        ("flow", ipv4),
         ("dns", dns_seed()),
     ]
 }

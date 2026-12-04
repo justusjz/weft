@@ -245,7 +245,7 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
     let routed = table.with_overlay(&dst, |tunnel| {
         // a superpacket is a single flow, so its first header is enough
         let rules = tunnel.rules();
-        let verdict = check_outbound(packet, dst, &rules, conntrack, tick);
+        let verdict = check_outbound(packet, tunnel.peer_overlay(), &rules, conntrack, tick);
         if verdict != Verdict::Allow {
             stats.firewall += 1;
             // tell the application right away, as if from the destination
