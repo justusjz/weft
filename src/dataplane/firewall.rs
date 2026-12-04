@@ -201,9 +201,12 @@ impl AllowList {
             }
             Flow::IcmpEcho { .. } | Flow::IcmpOther => matches(Protocol::Icmp, None),
             Flow::Other { .. } => allow.contains(&(Protocol::Any, None)),
-            // errors are needed (e.g. Packet Too Big); fragments after the
-            // first can't be reassembled without it, which was checked
-            Flow::IcmpError | Flow::Fragment => true,
+            // errors are needed (e.g. Packet Too Big), but only about
+            // packets between the same two nodes (see `Flow::IcmpError`);
+            // fragments after the first can't be reassembled without it,
+            // which was checked
+            Flow::IcmpError { reverse } => reverse,
+            Flow::Fragment => true,
         }
     }
 }
@@ -214,14 +217,32 @@ pub enum Flow {
     /// TCP or UDP.
     Ports { proto: u8, src: u16, dst: u16 },
     IcmpEcho { request: bool, id: u16 },
-    /// ICMPv6 error messages (types below 128).
-    IcmpError,
+    /// ICMPv6 error messages (types below 128). `reverse`: the packet it
+    /// quotes was sent the other way between the same two addresses (from
+    /// this error's destination to its source). The overlay is a single
+    /// hop, so a peer's errors can only be about packets we sent it; any
+    /// other error would let it affect our traffic with other peers (the
+    /// kernel acts on the quoted addresses). Also false if the quoted
+    /// header is incomplete.
+    IcmpError {
+        reverse: bool,
+    },
     /// Other ICMPv6 informational messages.
     IcmpOther,
     /// Any other protocol.
     Other { proto: u8 },
     /// A fragment other than the first.
     Fragment,
+}
+
+/// Whether the ICMPv6 error `icmp` (in `packet`) quotes a packet sent from
+/// `packet`'s destination to its source.
+fn quotes_reverse(packet: &[u8], icmp: &[u8]) -> bool {
+    // the quoted packet starts after the 8-byte ICMPv6 header
+    let Some(quoted) = icmp.get(8..8 + IPV6_HEADER_LEN) else {
+        return false;
+    };
+    quoted[8..24] == packet[24..40] && quoted[24..40] == packet[8..24]
 }
 
 impl Flow {
@@ -254,7 +275,9 @@ impl Flow {
                                 id: u16::from_be_bytes([id[0], id[1]]),
                             }
                         }
-                        0..128 => Flow::IcmpError,
+                        0..128 => Flow::IcmpError {
+                            reverse: quotes_reverse(packet, rest),
+                        },
                         _ => Flow::IcmpOther,
                     });
                 }
@@ -462,7 +485,7 @@ impl Verdict {
     /// after the first are never answered, nor are unparseable packets.
     fn denied(reject: bool, flow: Option<&Flow>) -> Verdict {
         match flow {
-            Some(flow) if reject && !matches!(flow, Flow::IcmpError | Flow::Fragment) => {
+            Some(flow) if reject && !matches!(flow, Flow::IcmpError { .. } | Flow::Fragment) => {
                 Verdict::Reject
             }
             _ => Verdict::Drop,
@@ -516,6 +539,59 @@ mod tests {
         p
     }
 
+    /// An ICMPv6 Packet Too Big from `src` to `dst`, quoting the first
+    /// `quoted_len` bytes of a UDP packet from `quoted_src` to `quoted_dst`.
+    fn packet_too_big(
+        src: Ipv6Addr,
+        dst: Ipv6Addr,
+        quoted_src: Ipv6Addr,
+        quoted_dst: Ipv6Addr,
+        quoted_len: usize,
+    ) -> Vec<u8> {
+        let header = |next: u8, src: Ipv6Addr, dst: Ipv6Addr| {
+            let mut h = vec![0u8; IPV6_HEADER_LEN];
+            h[0] = 0x60;
+            h[6] = next;
+            h[8..24].copy_from_slice(&src.octets());
+            h[24..40].copy_from_slice(&dst.octets());
+            h
+        };
+        let mut quoted = header(NEXT_UDP, quoted_src, quoted_dst);
+        quoted.extend_from_slice(&ports(4000, 53));
+        let mut p = header(NEXT_ICMPV6, src, dst);
+        p.extend_from_slice(&[2, 0, 0, 0, 0, 0, 5, 0]);
+        p.extend_from_slice(&quoted[..quoted_len]);
+        p
+    }
+
+    #[test]
+    fn icmp_errors_must_quote_packets_between_the_two_nodes() {
+        const US: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+        const OTHER: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 3);
+        let reverse = |p: Vec<u8>| match Flow::parse(&p) {
+            Some(Flow::IcmpError { reverse }) => reverse,
+            flow => panic!("{flow:?}"),
+        };
+        // the peer's error about a packet we sent it
+        assert!(reverse(packet_too_big(PEER, US, US, PEER, 60)));
+        // and ours about a packet it sent us
+        assert!(reverse(packet_too_big(US, PEER, PEER, US, 60)));
+        // the IPv6 header is all that's needed
+        assert!(reverse(packet_too_big(PEER, US, US, PEER, IPV6_HEADER_LEN)));
+        // about our packets to another peer, or not from us at all
+        assert!(!reverse(packet_too_big(PEER, US, US, OTHER, 60)));
+        assert!(!reverse(packet_too_big(PEER, US, OTHER, PEER, 60)));
+        assert!(!reverse(packet_too_big(PEER, US, PEER, US, 60)));
+        // a truncated quote
+        assert!(!reverse(packet_too_big(
+            PEER,
+            US,
+            US,
+            PEER,
+            IPV6_HEADER_LEN - 1
+        )));
+    }
+
     fn ports(src: u16, dst: u16) -> Vec<u8> {
         let mut v = src.to_be_bytes().to_vec();
         v.extend_from_slice(&dst.to_be_bytes());
@@ -551,7 +627,8 @@ mod tests {
         );
         assert_eq!(
             Flow::parse(&packet(58, &[2, 0, 0, 0, 0, 0, 5, 0])),
-            Some(Flow::IcmpError)
+            // without a quoted packet
+            Some(Flow::IcmpError { reverse: false })
         );
         assert_eq!(
             Flow::parse(&packet(58, &[135, 0, 0, 0])),
@@ -660,7 +737,10 @@ mod tests {
         assert!(PeerRules::allow_all().allows_inbound(&Flow::Other { proto: 59 }));
         // always
         let nothing = PeerRules::default();
-        assert!(nothing.allows_inbound(&Flow::IcmpError) && nothing.allows_inbound(&Flow::Fragment));
+        assert!(nothing.allows_inbound(&Flow::IcmpError { reverse: true }));
+        assert!(nothing.allows_inbound(&Flow::Fragment));
+        // but not errors about other packets
+        assert!(!PeerRules::allow_all().allows_inbound(&Flow::IcmpError { reverse: false }));
         assert!(!nothing.allows_inbound(&ping));
     }
 
@@ -803,7 +883,8 @@ mod tests {
         assert!(!ct.outgoing(other, &tcp(40000, 5432), &web, 0));
         assert!(!ct.outgoing(PEER, &Flow::Other { proto: 59 }, &db, 0));
         // errors and later fragments still go out
-        assert!(ct.outgoing(other, &Flow::IcmpError, &web, 0));
+        assert!(ct.outgoing(other, &Flow::IcmpError { reverse: true }, &web, 0));
+        assert!(!ct.outgoing(other, &Flow::IcmpError { reverse: false }, &web, 0));
         assert!(ct.outgoing(other, &Flow::Fragment, &web, 0));
         // the database's replies come back in
         assert!(ct.inbound(PEER, &tcp(5432, 40000), &db, 0));
@@ -886,9 +967,14 @@ mod tests {
         // don't allow them here)
         assert_eq!(check_outbound(&truncated, PEER, &r, &ct, 0), Verdict::Drop);
         assert_eq!(check_inbound(&truncated, PEER, &r, &ct, 0), Verdict::Drop);
-        assert_eq!(check_inbound(&error, PEER, &r, &ct, 0), Verdict::Allow);
+        // an error without a quoted packet is dropped, not answered
+        assert_eq!(check_inbound(&error, PEER, &r, &ct, 0), Verdict::Drop);
+        let us: Ipv6Addr = "fd00::1".parse().unwrap();
+        let valid = packet_too_big(PEER, us, us, PEER, 60);
+        assert_eq!(check_inbound(&valid, PEER, &r, &ct, 0), Verdict::Allow);
         assert_eq!(check_inbound(&fragment, PEER, &r, &ct, 0), Verdict::Allow);
-        assert_eq!(Verdict::denied(true, Some(&Flow::IcmpError)), Verdict::Drop);
+        let error = Flow::IcmpError { reverse: false };
+        assert_eq!(Verdict::denied(true, Some(&error)), Verdict::Drop);
         assert_eq!(Verdict::denied(true, Some(&Flow::Fragment)), Verdict::Drop);
     }
 }

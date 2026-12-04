@@ -110,7 +110,10 @@ All rules allow traffic; there are no deny rules.
 - Outbound, everything is allowed as long as there is no `[[outbound]]` rule. With at least one,
   everything else is denied.
 - Replies to allowed connections are always allowed, in both directions (connection tracking).
-- ICMPv6 errors (e.g. Packet Too Big) and fragments after the first one always pass.
+- ICMPv6 errors (e.g. Packet Too Big) and fragments after the first one always pass, but only
+  errors about packets between the two nodes: the operating system acts on the packet an error
+  quotes, so an error from one peer about traffic with another peer could otherwise lower the
+  MTU toward that peer, or break its UDP connections.
 
 Each rule has these keys:
 
