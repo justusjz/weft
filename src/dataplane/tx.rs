@@ -174,9 +174,11 @@ pub struct TxStats {
     /// Relayed tunnel, but no tunnel to its relay.
     pub no_relay: u64,
     /// Too large for a relayed tunnel: answered with Packet Too Big
-    /// (ICMPv4: Fragmentation Needed), or dropped if it's IPv4 that may be
-    /// fragmented (not supported yet).
+    /// (ICMPv4: Fragmentation Needed), or dropped if it's an IPv4
+    /// superpacket that may be fragmented.
     pub too_big: u64,
+    /// IPv4 packets fragmented for a relayed tunnel.
+    pub fragmented: u64,
     /// Rejections answered (also counted as `firewall`).
     pub rejected: u64,
 }
@@ -253,6 +255,50 @@ fn may_fragment(packet: &[u8]) -> bool {
     packet[0] >> 4 == 4 && packet[6] & 0x40 == 0
 }
 
+/// Fragment an IPv4 packet that's too big for `hop` into fragments of at
+/// most `limit` bytes, and send them. Fragments carry complete checksums,
+/// since the transport checksum covers the reassembled packet. Superpackets
+/// are dropped: the kernel only builds them for TCP, which always sets
+/// Don't Fragment, and UDP with segmentation offload, which normally does.
+fn send_fragments(
+    tunnel: &DataTunnel,
+    hop: &Hop,
+    hdr: &VirtioNetHdr,
+    packet: &mut [u8],
+    limit: usize,
+    output: &mut Output,
+    stats: &mut TxStats,
+) -> Option<usize> {
+    if hdr.gso_type & !VIRTIO_NET_HDR_GSO_ECN != VIRTIO_NET_HDR_GSO_NONE {
+        stats.too_big += 1;
+        return None;
+    }
+    if hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0
+        && !finish_checksum(packet, hdr.csum_start.into(), hdr.csum_offset.into())
+    {
+        stats.malformed += 1;
+        return None;
+    }
+    let plain = VirtioNetHdr {
+        flags: 0,
+        gso_type: VIRTIO_NET_HDR_GSO_NONE,
+        hdr_len: 0,
+        gso_size: 0,
+        csum_start: 0,
+        csum_offset: 0,
+    };
+    let mut sent = 0;
+    let valid = segment::fragment_ipv4(packet, limit, |fragment| {
+        sent += send_via(tunnel, hop, &plain, fragment, output, stats).unwrap_or(0);
+    });
+    if !valid {
+        stats.malformed += 1;
+        return None;
+    }
+    stats.fragmented += 1;
+    (sent > 0).then_some(sent)
+}
+
 /// Encrypt one TUN read (virtio-net header plus packet) into send groups
 /// appended to `output`. Also used by the control thread to send queued
 /// packets once their tunnel is up.
@@ -298,20 +344,22 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
             return;
         }
         let sent = with_hop(table, tunnel.endpoint(), |hop| {
-            if let Some(limit) = relayed_mtu(&hop, mtu)
-                && largest_packet(&hdr, packet) > limit
-            {
-                stats.too_big += 1;
-                // tell the kernel the smaller MTU towards this peer, which
-                // makes TCP send smaller segments; IPv4 packets that may be
-                // fragmented must be, instead
-                if !may_fragment(packet) {
+            let too_big = relayed_mtu(&hop, mtu).filter(|&l| largest_packet(&hdr, packet) > l);
+            let segments = match too_big {
+                // IPv4 that may be fragmented must be
+                Some(limit) if may_fragment(packet) => {
+                    send_fragments(tunnel, &hop, &hdr, packet, limit, output, stats)?
+                }
+                Some(limit) => {
+                    // tell the kernel the smaller MTU towards this peer,
+                    // which makes TCP send smaller segments
+                    stats.too_big += 1;
                     let answer = icmp::too_big(packet, limit);
                     push_to_tun(side, pool, &answer);
+                    return None;
                 }
-                return None;
-            }
-            let segments = send_via(tunnel, &hop, &hdr, packet, output, stats)?;
+                None => send_via(tunnel, &hop, &hdr, packet, output, stats)?,
+            };
             if let Hop::Relay { relay, .. } = hop {
                 relay.touch_tx(tick, true);
             }
@@ -1453,17 +1501,58 @@ mod tests {
         assert!(s.control_rx.try_recv().is_err());
     }
 
+    /// Decrypt what was sent through the relay R, as R and the peer would.
+    fn received_via_relay(s: &Setup, relay_end: &DataTunnel) -> Vec<Vec<u8>> {
+        let mut packets = Vec::new();
+        for record in s.captured.0.lock().unwrap().iter() {
+            let group = SendGroup::parse(record);
+            for chunk in group.datagrams.chunks(group.segment_size as usize) {
+                let mut outer = chunk.to_vec();
+                let payload = relay_end.open(&mut outer).expect("R can decrypt");
+                let (_, inner) = crate::dataplane::relay::parse_payload(payload).unwrap();
+                let mut inner = inner.to_vec();
+                let packet = s.peer.open(&mut inner).expect("the peer can decrypt");
+                let max = MAX_PAYLOAD - crate::dataplane::relay::OVERHEAD;
+                packets.push(unpad(packet, max));
+            }
+        }
+        packets
+    }
+
     #[test]
     fn ipv4_too_big_for_a_relay() {
         let mut s = setup();
-        relay_peer(&s);
+        let (relay_end, _) = relay_peer(&s);
         let df = ipv4(US_V4, PEER_V4, 59, &[1u8; 1400], true);
-        let no_df = ipv4(US_V4, PEER_V4, 59, &[2u8; 1400], false);
-        run(&mut s, &[(no_offload(), df.clone()), (no_offload(), no_df)]);
-        assert_eq!(s.stats.too_big, 2);
-        assert!(s.captured.0.lock().unwrap().is_empty());
-        // only the one with Don't Fragment is answered (the other one
-        // would have to be fragmented)
+        let body: Vec<u8> = (0..1400u32).map(|i| i as u8).collect();
+        let no_df = ipv4(US_V4, PEER_V4, 59, &body, false);
+        run(
+            &mut s,
+            &[(no_offload(), df.clone()), (no_offload(), no_df.clone())],
+        );
+        assert_eq!((s.stats.too_big, s.stats.fragmented), (1, 1));
+        // the one without Don't Fragment went out in two fragments of at
+        // most 1420 - 51 bytes: 1344 bytes of data, then 56
+        let fragments = received_via_relay(&s, &relay_end);
+        assert_eq!(fragments.len(), 2);
+        assert_eq!(s.stats.sent, 2);
+        assert_eq!(fragments[0].len(), 20 + 1344);
+        assert_eq!(fragments[1].len(), 20 + 56);
+        assert_eq!(
+            u16::from_be_bytes([fragments[0][6], fragments[0][7]]),
+            0x2000
+        );
+        assert_eq!(
+            u16::from_be_bytes([fragments[1][6], fragments[1][7]]),
+            1344 / 8
+        );
+        let data: Vec<u8> = fragments.iter().flat_map(|f| f[20..].to_vec()).collect();
+        assert_eq!(data, body);
+        for f in &fragments {
+            assert_eq!(fold(sum16(&f[..20], 0)), 0xffff);
+            assert_eq!(&f[4..6], &no_df[4..6], "fragments share the ID");
+        }
+        // the one with Don't Fragment is answered
         let back = s.back.0.lock().unwrap();
         assert_eq!(back.len(), 1);
         let answer = &back[0][VIRTIO_NET_HDR_LEN..];

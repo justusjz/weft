@@ -196,6 +196,86 @@ pub fn split(
     Some(count)
 }
 
+/// The options of an IPv4 header (between the fixed header and
+/// `header_len`) that every fragment must repeat: those with the "copied"
+/// flag (RFC 791). Returns them padded to a multiple of 4 bytes, or `None`
+/// if the options are malformed.
+fn copied_options(options: &[u8]) -> Option<Vec<u8>> {
+    let mut copied = Vec::new();
+    let mut rest = options;
+    while let Some(&kind) = rest.first() {
+        let len = match kind {
+            // end of the options; no-operation
+            0 => break,
+            1 => 1,
+            _ => usize::from(*rest.get(1)?),
+        };
+        if len < 1 || (kind > 1 && len < 2) || len > rest.len() {
+            return None;
+        }
+        if kind & 0x80 != 0 {
+            copied.extend_from_slice(&rest[..len]);
+        }
+        rest = &rest[len..];
+    }
+    copied.resize(copied.len().next_multiple_of(4), 0);
+    Some(copied)
+}
+
+/// Fragment an IPv4 packet (which may be a fragment itself) into fragments
+/// of at most `mtu` bytes, passing each to `emit`. Returns `false`, before
+/// emitting anything, if the packet is malformed or `mtu` too small for
+/// any data.
+pub fn fragment_ipv4(packet: &[u8], mtu: usize, mut emit: impl FnMut(&mut [u8])) -> bool {
+    if packet.len() < IPV4_MIN_HEADER_LEN {
+        return false;
+    }
+    let header_len = usize::from(packet[0] & 0x0f) * 4;
+    let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+    if header_len < IPV4_MIN_HEADER_LEN || total_len < header_len || total_len > packet.len() {
+        return false;
+    }
+    let Some(copied) = copied_options(&packet[IPV4_MIN_HEADER_LEN..header_len]) else {
+        return false;
+    };
+    let field = u16::from_be_bytes([packet[6], packet[7]]);
+    let (more, offset) = (field & 0x2000 != 0, usize::from(field & 0x1fff) * 8);
+    let data = &packet[header_len..total_len];
+    // the first fragment keeps all options, the others only the copied ones
+    let later_header_len = IPV4_MIN_HEADER_LEN + copied.len();
+    let per_fragment = |header: usize| mtu.saturating_sub(header) / 8 * 8;
+    if per_fragment(header_len) == 0 || per_fragment(later_header_len) == 0 {
+        return false;
+    }
+    let mut buf = vec![0u8; mtu];
+    let mut at = 0;
+    while at < data.len() {
+        let header = if at == 0 {
+            header_len
+        } else {
+            later_header_len
+        };
+        let len = per_fragment(header).min(data.len() - at);
+        let last = at + len == data.len();
+        let out = &mut buf[..header + len];
+        out[..IPV4_MIN_HEADER_LEN].copy_from_slice(&packet[..IPV4_MIN_HEADER_LEN]);
+        if at == 0 {
+            out[IPV4_MIN_HEADER_LEN..header]
+                .copy_from_slice(&packet[IPV4_MIN_HEADER_LEN..header_len]);
+        } else {
+            out[IPV4_MIN_HEADER_LEN..header].copy_from_slice(&copied);
+        }
+        out[0] = 0x40 | (header / 4) as u8;
+        let field = (((offset + at) / 8) as u16) | if last && !more { 0 } else { 0x2000 };
+        out[6..8].copy_from_slice(&field.to_be_bytes());
+        out[header..].copy_from_slice(&data[at..at + len]);
+        set_ip_length(out, header, header + len);
+        emit(out);
+        at += len;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,5 +412,73 @@ mod tests {
             let partial = u16::from_be_bytes([s[40], s[41]]);
             assert_eq!(partial, pseudo_header_sum(s, IPPROTO_TCP, sizes[i] - 24));
         }
+    }
+
+    /// Run `fragment_ipv4` and collect the fragments.
+    fn fragments(packet: &[u8], mtu: usize) -> Option<Vec<Vec<u8>>> {
+        let mut out = Vec::new();
+        fragment_ipv4(packet, mtu, |f| out.push(f.to_vec())).then_some(out)
+    }
+
+    fn fragment_field(p: &[u8]) -> (bool, usize) {
+        let field = u16::from_be_bytes([p[6], p[7]]);
+        (field & 0x2000 != 0, usize::from(field & 0x1fff) * 8)
+    }
+
+    #[test]
+    fn fragments_ipv4() {
+        let data: Vec<u8> = (0..1000u32).map(|i| i as u8).collect();
+        let mut p = ipv4(IPPROTO_UDP, 0, &data);
+        p[6] = 0;
+        set_ipv4_header_checksum(&mut p);
+        let f = fragments(&p, 420).unwrap();
+        // 400 bytes of data each (a multiple of 8), then the rest
+        let lens: Vec<usize> = f.iter().map(Vec::len).collect();
+        assert_eq!(lens, [420, 420, 220]);
+        let fields: Vec<(bool, usize)> = f.iter().map(|f| fragment_field(f)).collect();
+        assert_eq!(fields, [(true, 0), (true, 400), (false, 800)]);
+        for frag in &f {
+            assert!(ipv4_header_valid(frag));
+            assert_eq!(
+                usize::from(u16::from_be_bytes([frag[2], frag[3]])),
+                frag.len()
+            );
+            assert_eq!(&frag[4..6], &p[4..6]);
+            // TTL, protocol and addresses; the checksum differs
+            assert_eq!(&frag[8..10], &p[8..10]);
+            assert_eq!(&frag[12..20], &p[12..20]);
+        }
+        let joined: Vec<u8> = f.iter().flat_map(|f| f[20..].to_vec()).collect();
+        assert_eq!(joined, data);
+    }
+
+    #[test]
+    fn fragments_keep_copied_options_and_offsets() {
+        let data = vec![7u8; 100];
+        // options: a copied one (type 0x94, router alert, 4 bytes), one
+        // that's not copied (0x07, record route, 7 bytes), a NOP and EOL
+        let mut p = ipv4(IPPROTO_UDP, 16, &data);
+        p[20..36].copy_from_slice(&[0x94, 4, 0, 0, 0x07, 7, 4, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
+        // already a fragment at offset 80, with more to come
+        p[6..8].copy_from_slice(&(0x2000u16 | 10).to_be_bytes());
+        set_ipv4_header_checksum(&mut p);
+        let f = fragments(&p, 36 + 56).unwrap();
+        assert_eq!(f[0].len(), 36 + 56);
+        assert_eq!(&f[0][20..36], &p[20..36], "the first has all options");
+        assert_eq!(f[1][0] & 0x0f, 6, "the others only the copied one");
+        assert_eq!(&f[1][20..24], &[0x94, 4, 0, 0]);
+        assert_eq!(f[1].len(), 24 + 44);
+        // the last fragment of a fragment keeps its "more fragments"
+        assert_eq!(fragment_field(&f[0]), (true, 80));
+        assert_eq!(fragment_field(&f[1]), (true, 136));
+        assert!(f.iter().all(|f| ipv4_header_valid(f)));
+        // malformed options, a total length beyond the packet, no room
+        let mut bad = p.clone();
+        bad[21] = 40;
+        assert!(fragments(&bad, 92).is_none());
+        let mut long = p.clone();
+        long[2..4].copy_from_slice(&2000u16.to_be_bytes());
+        assert!(fragments(&long, 92).is_none());
+        assert!(fragments(&p, 40).is_none());
     }
 }
