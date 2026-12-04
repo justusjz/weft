@@ -2,19 +2,20 @@
 //! `docs/wire-format.md`, "Handshake Packets").
 
 pub const OUTER_PACKET_TYPE_HANDSHAKE: u8 = 1;
-pub const HEADER_LEN: usize = 36;
+pub const HEADER_LEN: usize = 28;
 /// Payload of every fragment except the last one of a message.
-pub const FRAGMENT_PAYLOAD: usize = 1192;
+pub const FRAGMENT_PAYLOAD: usize = 1200;
 /// The largest handshake packet: a full fragment.
 pub const MAX_PACKET_LEN: usize = HEADER_LEN + 4 + FRAGMENT_PAYLOAD;
 const _: () = assert!(MAX_PACKET_LEN == 1232);
 
 pub type HandshakeId = [u8; 8];
-pub type ResponderId = [u8; 8];
-pub type Cookie = [u8; 16];
+/// The responder's proof that the initiator receives packets at an
+/// endpoint (see "Tokens" in docs/wire-format.md).
+pub type Token = [u8; 16];
 
-pub const NO_RESPONDER_ID: ResponderId = [0; 8];
-pub const NO_COOKIE: Cookie = [0; 16];
+/// No token (yet).
+pub const NO_TOKEN: Token = [0; 16];
 
 const KIND_FRAGMENT: u8 = 0;
 const KIND_ACK: u8 = 1;
@@ -26,8 +27,7 @@ pub struct Header {
     /// Message number: 1, 2 or 3.
     pub message: u8,
     pub handshake_id: HandshakeId,
-    pub responder_id: ResponderId,
-    pub cookie: Cookie,
+    pub token: Token,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,7 +67,9 @@ pub fn bitmap_len(count: u16) -> usize {
 impl<'a> Packet<'a> {
     /// Parse a handshake packet. Returns `None` for anything malformed.
     pub fn parse(data: &'a [u8]) -> Option<Packet<'a>> {
-        if data.len() < HEADER_LEN || data[0] != OUTER_PACKET_TYPE_HANDSHAKE {
+        // the reserved byte must be zero, so that a later version can give
+        // it a meaning we don't silently misread
+        if data.len() < HEADER_LEN || data[0] != OUTER_PACKET_TYPE_HANDSHAKE || data[3] != 0 {
             return None;
         }
         let message = data[2];
@@ -77,8 +79,7 @@ impl<'a> Packet<'a> {
         let header = Header {
             message,
             handshake_id: data[4..12].try_into().unwrap(),
-            responder_id: data[12..20].try_into().unwrap(),
-            cookie: data[20..36].try_into().unwrap(),
+            token: data[12..28].try_into().unwrap(),
         };
         let rest = &data[HEADER_LEN..];
         let body = match data[1] {
@@ -126,8 +127,7 @@ impl<'a> Packet<'a> {
         };
         out.extend_from_slice(&[OUTER_PACKET_TYPE_HANDSHAKE, kind, self.header.message, 0]);
         out.extend_from_slice(&self.header.handshake_id);
-        out.extend_from_slice(&self.header.responder_id);
-        out.extend_from_slice(&self.header.cookie);
+        out.extend_from_slice(&self.header.token);
         match self.body {
             Body::Fragment {
                 index,
@@ -162,8 +162,7 @@ mod tests {
         Header {
             message: 2,
             handshake_id: [1; 8],
-            responder_id: [2; 8],
-            cookie: [3; 16],
+            token: [3; 16],
         }
     }
 
@@ -221,8 +220,7 @@ mod tests {
         assert_eq!(bytes.len(), HEADER_LEN);
         assert_eq!(&bytes[..4], &[1, 2, 2, 0]);
         assert_eq!(&bytes[4..12], &[1; 8]);
-        assert_eq!(&bytes[12..20], &[2; 8]);
-        assert_eq!(&bytes[20..36], &[3; 16]);
+        assert_eq!(&bytes[12..28], &[3; 16]);
     }
 
     #[test]
@@ -266,6 +264,10 @@ mod tests {
         assert!(Packet::parse(&p).is_none());
         let mut p = fragment(0, 1, b"x");
         p[2] = 4;
+        assert!(Packet::parse(&p).is_none());
+        // the reserved byte must be zero
+        let mut p = fragment(0, 1, b"x");
+        p[3] = 1;
         assert!(Packet::parse(&p).is_none());
         assert!(Packet::parse(&fragment(0, 1, b"x")[..HEADER_LEN + 2]).is_none());
         // cookie packets have no body

@@ -23,6 +23,7 @@ const TYPE_PUNCH: u64 = 4;
 const TYPE_RELAY_REGISTER: u64 = 5;
 const TYPE_NOT_A_RELAY: u64 = 6;
 const TYPE_CLOSE: u64 = 7;
+const TYPE_PROBE: u64 = 8;
 
 /// Encoded size of an underlay address: IPv6 (IPv4 as IPv4-mapped) and
 /// the port in big endian.
@@ -63,6 +64,16 @@ pub enum Message {
     /// Either way: I removed the tunnel this arrived on (shutting down, or
     /// you're not trusted anymore); remove it too.
     Close,
+    /// Either way: answer right away with a keepalive along the path this
+    /// arrived on, without moving the tunnel there (see "Path Migration" in
+    /// docs/wire-format.md).
+    Probe,
+}
+
+/// Whether a decrypted payload (including the type byte) is a Probe, which
+/// must not move the tunnel's endpoint.
+pub fn is_probe(payload: &[u8]) -> bool {
+    payload.first() == Some(&PAYLOAD_TYPE) && Message::decode(&payload[1..]) == Some(Message::Probe)
 }
 
 fn encode_addr(addr: &SocketAddr) -> Value {
@@ -176,6 +187,7 @@ impl Message {
             Message::RelayRegister => field(KEY_TYPE, TYPE_RELAY_REGISTER.into()),
             Message::NotARelay => field(KEY_TYPE, TYPE_NOT_A_RELAY.into()),
             Message::Close => field(KEY_TYPE, TYPE_CLOSE.into()),
+            Message::Probe => field(KEY_TYPE, TYPE_PROBE.into()),
         }
         let mut out = vec![PAYLOAD_TYPE];
         ciborium::into_writer(&Value::Map(fields), &mut out)
@@ -214,6 +226,7 @@ impl Message {
             TYPE_RELAY_REGISTER => Message::RelayRegister,
             TYPE_NOT_A_RELAY => Message::NotARelay,
             TYPE_CLOSE => Message::Close,
+            TYPE_PROBE => Message::Probe,
             _ => return None,
         })
     }
@@ -264,6 +277,19 @@ mod tests {
         roundtrip(Message::RelayRegister);
         roundtrip(Message::NotARelay);
         roundtrip(Message::Close);
+        roundtrip(Message::Probe);
+    }
+
+    #[test]
+    fn probes_are_recognized() {
+        assert!(is_probe(&Message::Probe.encode()));
+        // however they are encoded
+        let mut extra = vec![PAYLOAD_TYPE];
+        extra.extend(encode_map(vec![(0.into(), 8.into()), (9.into(), 1.into())]));
+        assert!(is_probe(&extra));
+        assert!(!is_probe(&Message::Close.encode()));
+        assert!(!is_probe(&[]));
+        assert!(!is_probe(&[0x60, 0, 0, 0]));
     }
 
     #[test]

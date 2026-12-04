@@ -199,7 +199,8 @@ pub fn seal_for_relay(
 ) {
     slot[HEADER_LEN] = kind;
     slot[HEADER_LEN + 1..PREFIX].copy_from_slice(&peer.octets());
-    relay.seal(counter, &mut slot[..inner_len + OVERHEAD]);
+    // the tunnel to a relay is always direct (no chains)
+    relay.seal(counter, &mut slot[..inner_len + OVERHEAD], false);
 }
 
 /// Copy `inner` into a new send group in `output`, wrapped into the tunnel

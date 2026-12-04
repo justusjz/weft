@@ -113,6 +113,9 @@ struct Sim {
     handshake_delay: Duration,
     drop: Option<DropFn>,
     tamper: Option<EventFn>,
+    /// Pairs of nodes whose direct path is broken: UDP between them is
+    /// lost both ways (relayed datagrams pass, through the relay's path).
+    cut: Vec<(usize, usize)>,
 }
 
 #[derive(Clone)]
@@ -329,6 +332,7 @@ impl Sim {
             handshake_delay: Duration::ZERO,
             drop: None,
             tamper: None,
+            cut: Vec::new(),
         }
     }
 
@@ -409,6 +413,9 @@ impl Sim {
         if let Some(to) = self.nodes.iter().position(|n| {
             n.addr == to_addr || n.public == Some(to_addr) || n.aliases.contains(&to_addr)
         }) {
+            if self.cut.contains(&(from, to)) || self.cut.contains(&(to, from)) {
+                return;
+            }
             // the local address the packet arrives at (behind a NAT: the
             // node's own)
             let node = &self.nodes[to];
@@ -1755,7 +1762,7 @@ fn first_fragment(sim: &mut Sim) -> Vec<u8> {
 }
 
 /// Hand B a copy of `fragment` with handshake ID `id` (and fragment count
-/// `count`, if given) from `src`, with a valid cookie.
+/// `count`, if given) from `src`, with a valid token.
 fn open_at_b(sim: &mut Sim, fragment: &[u8], id: u64, count: Option<u16>, src: Endpoint) {
     let mut packet = Packet::parse(fragment).unwrap();
     packet.header.handshake_id = id.to_le_bytes();
@@ -1764,11 +1771,7 @@ fn open_at_b(sim: &mut Sim, fragment: &[u8], id: u64, count: Option<u16>, src: E
     }
     let now = sim.now;
     let control = &mut sim.nodes[1].control;
-    if let Some(remote) = src.remote() {
-        packet.header.cookie = control
-            .cookies
-            .make(now, remote, &packet.header.handshake_id);
-    }
+    packet.header.token = control.tokens.make(now, &src, &packet.header.handshake_id);
     control.handle_event(
         ControlEvent::Handshake {
             src,
@@ -1821,6 +1824,43 @@ fn relayed_handshakes_are_capped() {
 
 fn udp(addr: &str) -> Endpoint {
     Endpoint::new(addr.parse().unwrap(), None)
+}
+
+/// The same message 1 on several paths (e.g. directly and through a
+/// relay) is one handshake with several endpoints, not one per path.
+#[test]
+fn message_1_on_several_paths_is_one_handshake() {
+    let mut sim = Sim::pair();
+    let first = first_fragment(&mut sim);
+    let relayed = Endpoint::Relay {
+        relay: "fd00::5".parse().unwrap(),
+        peer: "fd00::1".parse().unwrap(),
+    };
+    open_at_b(&mut sim, &first, 1, None, udp("10.0.0.1:4242"));
+    open_at_b(&mut sim, &first, 1, None, relayed);
+    let sessions = &sim.nodes[1].control.sessions;
+    assert_eq!(sessions.len(), 1);
+    let session = sessions.values().next().unwrap();
+    assert_eq!(session.transport.endpoints().count(), 2);
+}
+
+/// A fragment of message 1 with a token that isn't valid (e.g. expired)
+/// starts nothing; the initiator gets a new token instead.
+#[test]
+fn wrong_tokens_start_nothing() {
+    let mut sim = Sim::pair();
+    let first = first_fragment(&mut sim);
+    let mut packet = Packet::parse(&first).unwrap();
+    packet.header.token = [1; 16];
+    let now = sim.now;
+    sim.nodes[1].control.handle_event(
+        ControlEvent::Handshake {
+            src: udp("10.0.0.1:4242"),
+            packet: packet.to_vec(),
+        },
+        now,
+    );
+    assert!(sim.nodes[1].control.sessions.is_empty());
 }
 
 /// However many sources there are, B keeps at most 4096 incomplete
@@ -2072,10 +2112,12 @@ fn path(sim: &Sim, i: usize, j: usize) -> Option<Endpoint> {
 
 #[test]
 fn relay_found_through_the_lighthouse() {
-    // B doesn't punch, so A's direct handshake never gets through B's NAT
+    // B neither punches nor probes, so nothing of A's gets through B's NAT
+    // directly
     let mut sim = relayed_lighthouse_net(|i, s| {
         if i == 2 {
             s.timers.punches = 0;
+            s.timers.probes = 0;
         }
     });
     // R starts at the same time as B, so B may only find it on its second
@@ -2119,26 +2161,119 @@ fn direct_tunnels_are_preferred() {
 }
 
 #[test]
+fn one_tunnel_over_all_paths() {
+    // a single handshake, directly and through the relay: one tunnel
+    let mut sim = relayed_lighthouse_net(|_, _| {});
+    sim.advance(Duration::from_secs(7));
+    sim.send(1, 2, b"first");
+    sim.advance(Duration::from_secs(3));
+    assert_eq!(sim.payloads(2), [b"first".to_vec()]);
+    assert_eq!(sim.tunnels(1, 2), 1);
+    assert_eq!(sim.tunnels(2, 1), 1);
+}
+
+#[test]
 fn relayed_tunnels_move_to_the_direct_path() {
-    // at first, only the relay works
+    // at first, only the relay works: B doesn't open its NAT
     let mut sim = relayed_lighthouse_net(|i, s| {
-        short_lifetime(s);
         if i == 2 {
             s.timers.punches = 0;
+            s.timers.probes = 0;
         }
     });
     sim.advance(Duration::from_secs(7));
     sim.send(1, 2, b"relayed");
     sim.advance(Duration::from_secs(2));
     assert!(matches!(path(&sim, 1, 2), Some(Endpoint::Relay { .. })));
-    // then B's NAT opens up; the next rekey finds the direct path
+    let b = sim.nodes[2].overlay;
+    let tunnel = sim.nodes[1].shared.table.with_overlay(&b, |t| t.id());
+    // then B's NAT opens up: A's next round of Probes finds the direct
+    // path, and B follows with A's first direct packet
     sim.nodes[2].restricted = false;
-    for i in 0..10u8 {
+    for i in 0..4u8 {
         sim.send(1, 2, &[i]);
         sim.advance(Duration::from_secs(10));
     }
     assert!(matches!(path(&sim, 1, 2), Some(Endpoint::Udp(_))));
-    assert_eq!(sim.payloads(2).len(), 11);
+    assert!(matches!(path(&sim, 2, 1), Some(Endpoint::Udp(_))));
+    assert_eq!(sim.payloads(2).len(), 5);
+    // the same tunnel moved: no new handshake
+    assert_eq!(
+        sim.nodes[1].shared.table.with_overlay(&b, |t| t.id()),
+        tunnel
+    );
+    assert_eq!(sim.tunnels(1, 2), 1);
+    assert!(sim.nodes[1].control.peers[&b].probing.is_none());
+}
+
+#[test]
+fn hole_punching_moves_a_relayed_tunnel_right_away() {
+    // the handshake's answer comes through the relay first (the direct one
+    // is slower), but Probes find the direct path within seconds
+    let mut sim = relayed_lighthouse_net(|_, _| {});
+    sim.advance(Duration::from_secs(7));
+    // A's tunnel to the relay first
+    sim.send(1, 3, b"to R");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.tunnels(1, 3), 1);
+    // from now on, direct handshake packets are lost (relayed ones travel
+    // inside data packets), so only the relay carries the handshake
+    sim.drop = Some(Box::new(|_, wire, _| matches!(wire, Wire::Handshake(_))));
+    let relayed_before = sim.nodes[3].rx.relayed;
+    sim.send(1, 2, b"first");
+    sim.advance(Duration::from_millis(300));
+    assert_eq!(sim.payloads(2), [b"first".to_vec()]);
+    // the handshake went through the relay (B's punching opened its NAT,
+    // so the tunnel may have moved already)
+    assert!(sim.nodes[3].rx.relayed > relayed_before);
+    let b = sim.nodes[2].overlay;
+    let tunnel = sim.nodes[1].shared.table.with_overlay(&b, |t| t.id());
+    sim.drop = None;
+    // within a few seconds, without waiting for a rekey
+    sim.advance(Duration::from_secs(3));
+    assert!(matches!(path(&sim, 1, 2), Some(Endpoint::Udp(_))));
+    assert!(matches!(path(&sim, 2, 1), Some(Endpoint::Udp(_))));
+    assert_eq!(
+        sim.nodes[1].shared.table.with_overlay(&b, |t| t.id()),
+        tunnel
+    );
+    // traffic goes direct now
+    assert_eq!(sim.tunnels(1, 2), 1);
+    let relayed_before = sim.nodes[3].rx.relayed;
+    sim.send(1, 2, b"direct");
+    sim.send(2, 1, b"back");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(1), [b"back".to_vec()]);
+    assert_eq!(sim.nodes[3].rx.relayed, relayed_before);
+}
+
+#[test]
+fn broken_direct_paths_fall_back_to_a_relay() {
+    let mut sim = relayed_lighthouse_net(|_, _| {});
+    sim.advance(Duration::from_secs(7));
+    sim.send(1, 2, b"direct");
+    sim.advance(Duration::from_secs(3));
+    assert!(matches!(path(&sim, 1, 2), Some(Endpoint::Udp(_))));
+    // the direct path breaks; A keeps sending, and after the dead timeout,
+    // moves the tunnel to B's relay instead of giving up on it
+    sim.cut.push((1, 2));
+    for i in 0..20u8 {
+        sim.send(1, 2, &[i]);
+        sim.advance(Duration::from_secs(1));
+    }
+    assert!(matches!(path(&sim, 1, 2), Some(Endpoint::Relay { .. })));
+    assert!(matches!(path(&sim, 2, 1), Some(Endpoint::Relay { .. })));
+    assert_eq!(sim.tunnels(1, 2), 1);
+    // packets get through again, both ways
+    sim.send(1, 2, b"relayed");
+    sim.send(2, 1, b"back");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(2).last().unwrap(), b"relayed");
+    assert_eq!(sim.payloads(1), [b"back".to_vec()]);
+    // and once the direct path works again, the tunnel moves back
+    sim.cut.clear();
+    sim.advance(Duration::from_secs(40));
+    assert!(matches!(path(&sim, 1, 2), Some(Endpoint::Udp(_))));
 }
 
 #[test]

@@ -1,10 +1,11 @@
 //! Signature algorithms (see `docs/wire-format.md`, "Algorithms").
 //!
 //! The algorithm is a property of the public key; signatures carry no
-//! algorithm identifier. Every signature covers a context string followed by
-//! the signed data, so that a signature made for one purpose is never valid
-//! for another. All algorithms are composites: keys and signatures are
-//! concatenated, and all components must verify.
+//! algorithm identifier. Every signature covers a length-prefixed context
+//! string and the algorithm ID before the signed data, so that a signature
+//! made for one purpose is never valid for another, and no component of a
+//! composite passes for another algorithm. All algorithms are composites:
+//! keys and signatures are concatenated, and all components must verify.
 
 use aws_lc_rs::{
     agreement, digest,
@@ -93,6 +94,21 @@ fn lengths(algorithm: u16) -> Option<(usize, usize, usize)> {
     }
 }
 
+/// The message every signature covers (see "Algorithms" in
+/// docs/wire-format.md): `len(context) || context || algorithm || data`,
+/// with the length and the algorithm ID as 2 bytes little-endian. The length
+/// prefix keeps contexts apart even if one is a prefix of another; the
+/// algorithm ID binds each component of a composite to the whole composite.
+fn signed_message(algorithm: u16, context: &[u8], data: &[u8]) -> Vec<u8> {
+    let len = u16::try_from(context.len()).expect("context strings are short");
+    let mut message = Vec::with_capacity(4 + context.len() + data.len());
+    message.extend_from_slice(&len.to_le_bytes());
+    message.extend_from_slice(context);
+    message.extend_from_slice(&algorithm.to_le_bytes());
+    message.extend_from_slice(data);
+    message
+}
+
 /// A public key together with its signature algorithm.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PublicKey {
@@ -127,7 +143,7 @@ impl PublicKey {
         ctx.finish().as_ref().try_into().unwrap()
     }
 
-    /// Verify `signature` over `context || data`.
+    /// Verify `signature` over `data` with `context` (see `signed_message`).
     #[must_use]
     pub fn verify(&self, context: &[u8], data: &[u8], signature: &[u8]) -> bool {
         let Some((_, signature_len, _)) = lengths(self.algorithm) else {
@@ -136,7 +152,7 @@ impl PublicKey {
         if signature.len() != signature_len {
             return false;
         }
-        let message = [context, data].concat();
+        let message = signed_message(self.algorithm, context, data);
         // all components are always checked, without short-circuiting
         match self.algorithm {
             MLDSA44_ED25519 => {
@@ -274,9 +290,9 @@ impl SigningKey {
         &self.public_key
     }
 
-    /// Sign `context || data`.
+    /// Sign `data` with `context` (see `signed_message`).
     pub fn sign(&self, context: &[u8], data: &[u8]) -> Vec<u8> {
-        let message = [context, data].concat();
+        let message = signed_message(self.public_key.algorithm, context, data);
         match &self.inner {
             Inner::MlDsa44Ed25519 { mldsa, ed25519 } => {
                 let mut signature = vec![0u8; MLDSA44_SIGNATURE_LEN + ED25519_SIGNATURE_LEN];
@@ -400,6 +416,40 @@ mod tests {
                 assert_ne!(key.sign(b"ctx", b"data"), sig);
             }
         }
+    }
+
+    #[test]
+    fn signed_message_layout() {
+        assert_eq!(
+            signed_message(0x0201, b"ab", b"xy"),
+            [2, 0, b'a', b'b', 0x01, 0x02, b'x', b'y']
+        );
+    }
+
+    #[test]
+    fn contexts_are_length_prefixed() {
+        // without the length prefix, "ab" || "cdata" == "abc" || "data"
+        let key = SigningKey::generate();
+        let sig = key.sign(b"ab", b"cdata");
+        assert!(!key.public_key().verify(b"abc", b"data", &sig));
+    }
+
+    #[test]
+    fn components_are_bound_to_the_composite() {
+        // the ML-DSA half doesn't verify over the message without the
+        // algorithm ID, as it would for a different algorithm
+        let key = SigningKey::generate();
+        let sig = key.sign(b"ctx", b"data");
+        let mldsa_key = &key.public_key().key()[..MLDSA44_PUBLIC_KEY_LEN];
+        let mldsa_sig = &sig[..MLDSA44_SIGNATURE_LEN];
+        let verify = |message: &[u8]| {
+            UnparsedPublicKey::new(&ML_DSA_44, mldsa_key)
+                .verify(message, mldsa_sig)
+                .is_ok()
+        };
+        assert!(verify(&signed_message(MLDSA44_ED25519, b"ctx", b"data")));
+        assert!(!verify(b"ctxdata"));
+        assert!(!verify(&signed_message(SLHDSA128F_P384, b"ctx", b"data")));
     }
 
     #[test]

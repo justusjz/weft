@@ -379,6 +379,11 @@ pub fn respond(
 }
 
 impl Responder {
+    /// The initiator's certificate from message 1 (verified).
+    pub fn peer(&self) -> &Certificate {
+        &self.peer
+    }
+
     /// Process message 3. Returns the tunnel; the responder may send data
     /// from now on.
     pub fn handle_message_3(self, message_3: &[u8]) -> Result<Established, HandshakeError> {

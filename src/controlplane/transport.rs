@@ -7,6 +7,15 @@
 //! whatever `poll_transmit` returns (until it returns `None`) after every
 //! input, and calls `handle_timeout` at `next_deadline`.
 //!
+//! A handshake can run over several paths (endpoints) at once: the
+//! initiator sends message 1 to all candidates, and the same message 1 can
+//! reach the responder on several paths. Each path has its own token and
+//! amplification limit; messages are reassembled from fragments of all
+//! paths. Each side sends to all of its paths until it locks to one: the
+//! initiator to the first that answers, the responder to the first that
+//! proves its address after message 2 (see "Endpoints" in
+//! docs/wire-format.md).
+//!
 //! Initiator: sends message 1, receives message 2, sends message 3.
 //! Responder: receives message 1, sends message 2, receives message 3.
 
@@ -15,9 +24,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::controlplane::packet::{
-    Body, Cookie, FRAGMENT_PAYLOAD, HandshakeId, Header, NO_COOKIE, NO_RESPONDER_ID, Packet,
-    ResponderId, bitmap_len, fragment_count,
+use crate::{
+    controlplane::packet::{
+        Body, FRAGMENT_PAYLOAD, HandshakeId, Header, NO_TOKEN, Packet, Token, bitmap_len,
+        fragment_count,
+    },
+    dataplane::endpoint::Endpoint,
 };
 
 #[derive(Clone, Debug)]
@@ -47,6 +59,10 @@ impl Default for Config {
     }
 }
 
+/// The most endpoints a handshake has: 8 direct addresses and 8 relays,
+/// plus a tunnel's current endpoint on a rekey.
+pub const MAX_ENDPOINTS: usize = 17;
+
 /// The amplification factor allowed before the initiator proved its address.
 const AMPLIFICATION_FACTOR: u64 = 3;
 
@@ -70,9 +86,6 @@ struct Outgoing {
     count: u16,
     acked: Vec<bool>,
     unacked: usize,
-    /// Fragments to (re)transmit, in order.
-    queue: VecDeque<u16>,
-    queued: Vec<bool>,
     /// When unacknowledged fragments are retransmitted.
     deadline: Instant,
     /// First transmission, for the round trip time sample.
@@ -85,32 +98,15 @@ struct Outgoing {
 impl Outgoing {
     fn new(message: u8, data: Vec<u8>, now: Instant, rto: Duration) -> Outgoing {
         let count = fragment_count(data.len());
-        let count16 = u16::try_from(count).expect("message too large");
         Outgoing {
             message,
             data,
-            count: count16,
+            count: u16::try_from(count).expect("message too large"),
             acked: vec![false; count],
             unacked: count,
-            queue: (0..count16).collect(),
-            queued: vec![true; count],
             deadline: now + rto,
             sent_at: now,
             retransmitted: false,
-        }
-    }
-
-    fn requeue(&mut self, index: u16) {
-        let i = usize::from(index);
-        if !self.acked[i] && !self.queued[i] {
-            self.queued[i] = true;
-            self.queue.push_back(index);
-        }
-    }
-
-    fn requeue_unacked(&mut self) {
-        for index in 0..self.count {
-            self.requeue(index);
         }
     }
 
@@ -155,22 +151,91 @@ impl Incoming {
     }
 }
 
+/// One endpoint of the handshake.
+struct Path {
+    endpoint: Endpoint,
+    /// The responder's token for this endpoint: our own as responder,
+    /// learned as initiator (zero until then).
+    token: Token,
+    /// Fragments of the outgoing message to (re)transmit here, in order.
+    queue: VecDeque<u16>,
+    queued: Vec<bool>,
+    /// Acknowledgements to send here, by message number.
+    acks: VecDeque<u8>,
+    // amplification limit (responder only)
+    received_bytes: u64,
+    sent_bytes: u64,
+    validated: bool,
+}
+
+impl Path {
+    fn new(endpoint: Endpoint, token: Token) -> Path {
+        Path {
+            endpoint,
+            token,
+            queue: VecDeque::new(),
+            queued: Vec::new(),
+            acks: VecDeque::new(),
+            received_bytes: 0,
+            sent_bytes: 0,
+            validated: false,
+        }
+    }
+
+    /// Start over for a new outgoing message: queue all of its fragments,
+    /// or none.
+    fn reset_queue(&mut self, outgoing: &Outgoing, all: bool) {
+        let count = usize::from(outgoing.count);
+        self.queued = vec![false; count];
+        self.queue.clear();
+        if all {
+            self.requeue_unacked(outgoing);
+        }
+    }
+
+    fn requeue_unacked(&mut self, outgoing: &Outgoing) {
+        if self.queued.len() != usize::from(outgoing.count) {
+            self.queued = vec![false; usize::from(outgoing.count)];
+            self.queue.clear();
+        }
+        for index in 0..outgoing.count {
+            let i = usize::from(index);
+            if !outgoing.acked[i] && !self.queued[i] {
+                self.queued[i] = true;
+                self.queue.push_back(index);
+            }
+        }
+    }
+
+    fn queue_ack(&mut self, message: u8) {
+        if !self.acks.contains(&message) {
+            self.acks.push_back(message);
+        }
+    }
+
+    /// The responder may send at most three times what it received here,
+    /// until the initiator proved this address.
+    fn within_budget(&self, role: Role, len: usize) -> bool {
+        role == Role::Initiator
+            || self.validated
+            || self.sent_bytes + len as u64 <= AMPLIFICATION_FACTOR * self.received_bytes
+    }
+}
+
 pub struct HandshakeTransport {
     role: Role,
     config: Config,
     handshake_id: HandshakeId,
-    /// The responder's ID: our own as responder, learned as initiator
-    /// (zero until then).
-    responder_id: ResponderId,
-    /// The cookie the responder demanded (initiator only).
-    cookie: Cookie,
+    paths: Vec<Path>,
+    /// The only path we send to, once known.
+    locked: Option<usize>,
+    /// The highest message number we started sending.
+    last_sent: u8,
     outgoing: Option<Outgoing>,
     /// Messages being received or received, by message number - 1.
     incoming: [Option<Incoming>; 3],
     /// Pending acknowledgement timer: message number and deadline.
     ack_timer: Option<(u8, Instant)>,
-    /// Acknowledgements to send now, by message number.
-    ack_queue: VecDeque<u8>,
     /// The retransmission timeout without backoff: from the first round
     /// trip sample, or the initial one.
     base_rto: Duration,
@@ -178,76 +243,124 @@ pub struct HandshakeTransport {
     /// reset to `base_rto` whenever an acknowledgement shows progress.
     rto: Duration,
     has_rtt: bool,
-    // amplification limit (responder only)
-    received_bytes: u64,
-    sent_bytes: u64,
-    validated: bool,
     started: Instant,
     done: bool,
     failed: bool,
 }
 
 impl HandshakeTransport {
-    fn new(
-        role: Role,
-        handshake_id: HandshakeId,
-        responder_id: ResponderId,
-        config: Config,
-        now: Instant,
-    ) -> Self {
+    fn new(role: Role, handshake_id: HandshakeId, config: Config, now: Instant) -> Self {
         let rto = config.initial_rto;
         HandshakeTransport {
             role,
             config,
             handshake_id,
-            responder_id,
-            cookie: NO_COOKIE,
+            paths: Vec::new(),
+            locked: None,
+            last_sent: 0,
             outgoing: None,
             incoming: [None, None, None],
             ack_timer: None,
-            ack_queue: VecDeque::new(),
             base_rto: rto,
             rto,
             has_rtt: false,
-            received_bytes: 0,
-            sent_bytes: 0,
-            validated: false,
             started: now,
             done: false,
             failed: false,
         }
     }
 
-    /// Start a handshake as initiator, sending `message_1`.
+    /// Start a handshake as initiator, sending `message_1` to all of
+    /// `endpoints` (at most `MAX_ENDPOINTS`, at least one).
     pub fn initiator(
         handshake_id: HandshakeId,
         message_1: Vec<u8>,
+        endpoints: Vec<Endpoint>,
         config: Config,
         now: Instant,
     ) -> Self {
-        let mut t = Self::new(Role::Initiator, handshake_id, NO_RESPONDER_ID, config, now);
-        t.outgoing = Some(Outgoing::new(1, message_1, now, t.rto));
+        assert!(!endpoints.is_empty() && endpoints.len() <= MAX_ENDPOINTS);
+        let mut t = Self::new(Role::Initiator, handshake_id, config, now);
+        for endpoint in endpoints {
+            if !t.has_endpoint(&endpoint) {
+                t.paths.push(Path::new(endpoint, NO_TOKEN));
+            }
+        }
+        t.start_sending(Outgoing::new(1, message_1, now, t.rto));
         t
     }
 
-    /// Accept a handshake as responder. Feed it the packet that started it
-    /// with `handle_packet`. `responder_id` must be random.
-    pub fn responder(
-        handshake_id: HandshakeId,
-        responder_id: ResponderId,
-        config: Config,
-        now: Instant,
-    ) -> Self {
-        assert_ne!(
-            responder_id, NO_RESPONDER_ID,
-            "responder ID must not be zero"
-        );
-        Self::new(Role::Responder, handshake_id, responder_id, config, now)
+    /// Accept a handshake as responder. Add the endpoint of the packet
+    /// that started it with `add_endpoint`, then feed it the packet with
+    /// `handle_packet`.
+    pub fn responder(handshake_id: HandshakeId, config: Config, now: Instant) -> Self {
+        Self::new(Role::Responder, handshake_id, config, now)
     }
 
     #[cfg(test)]
     pub fn handshake_id(&self) -> HandshakeId {
         self.handshake_id
+    }
+
+    /// Responder: a new endpoint delivers fragments of message 1, with
+    /// `token` as ours for it (checked or made by the caller, never zero).
+    /// If message 2 was already made, it is sent there too. Returns `false`
+    /// if the endpoint can't be added: there are too many, or the
+    /// handshake is already locked to one.
+    pub fn add_endpoint(&mut self, endpoint: Endpoint, token: Token) -> bool {
+        assert_eq!(self.role, Role::Responder);
+        assert_ne!(token, NO_TOKEN, "tokens are never zero");
+        if self.has_endpoint(&endpoint) {
+            return true;
+        }
+        if self.locked.is_some() || self.paths.len() >= MAX_ENDPOINTS {
+            return false;
+        }
+        let mut path = Path::new(endpoint, token);
+        if let Some(outgoing) = &self.outgoing {
+            path.reset_queue(outgoing, true);
+        }
+        self.paths.push(path);
+        true
+    }
+
+    /// Stop using `endpoint`, e.g. after a rejection from it, or because
+    /// it failed a check. Returns how many endpoints are left.
+    pub fn remove_endpoint(&mut self, endpoint: &Endpoint) -> usize {
+        if let Some(i) = self.path_index(endpoint) {
+            self.paths.remove(i);
+            self.locked = match self.locked {
+                Some(l) if l == i => None,
+                Some(l) if l > i => Some(l - 1),
+                l => l,
+            };
+        }
+        self.paths.len()
+    }
+
+    /// Whether `endpoint` is one of the handshake's (by its remote address).
+    pub fn has_endpoint(&self, endpoint: &Endpoint) -> bool {
+        self.path_index(endpoint).is_some()
+    }
+
+    fn path_index(&self, endpoint: &Endpoint) -> Option<usize> {
+        self.paths
+            .iter()
+            .position(|p| p.endpoint.same_path(endpoint))
+    }
+
+    /// All endpoints of the handshake.
+    pub fn endpoints(&self) -> impl Iterator<Item = Endpoint> + '_ {
+        self.paths.iter().map(|p| p.endpoint)
+    }
+
+    /// The endpoint the handshake is locked to, if it is.
+    pub fn endpoint(&self) -> Option<Endpoint> {
+        self.locked.map(|l| self.paths[l].endpoint)
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.locked.is_some()
     }
 
     /// Whether the transport finished: the initiator's message 3 was
@@ -266,6 +379,23 @@ impl HandshakeTransport {
         self.incoming.iter().flatten().map(|m| m.data.len()).sum()
     }
 
+    /// The paths we send to: the locked one, or all.
+    fn sending(&self) -> std::ops::Range<usize> {
+        match self.locked {
+            Some(l) => l..l + 1,
+            None => 0..self.paths.len(),
+        }
+    }
+
+    fn start_sending(&mut self, outgoing: Outgoing) {
+        let sending = self.sending();
+        for (i, path) in self.paths.iter_mut().enumerate() {
+            path.reset_queue(&outgoing, sending.contains(&i));
+        }
+        self.last_sent = outgoing.message;
+        self.outgoing = Some(outgoing);
+    }
+
     /// Send the next message: message 2 as responder (after message 1 was
     /// received), message 3 as initiator (after message 2 was received).
     pub fn send(&mut self, data: Vec<u8>, now: Instant) {
@@ -281,7 +411,7 @@ impl HandshakeTransport {
             self.outgoing.is_none() && !self.failed,
             "message {message} sent twice"
         );
-        self.outgoing = Some(Outgoing::new(message, data, now, self.rto));
+        self.start_sending(Outgoing::new(message, data, now, self.rto));
     }
 
     /// The initiator received an authenticated data packet from the
@@ -293,31 +423,59 @@ impl HandshakeTransport {
         }
     }
 
-    /// Handle a received handshake packet. Returns a message once it is
-    /// complete (each message only once).
-    pub fn handle_packet(&mut self, bytes: &[u8], now: Instant) -> Option<Received> {
+    /// From now on, send only to path `p`.
+    fn lock(&mut self, p: usize) {
+        self.locked = Some(p);
+        for (i, path) in self.paths.iter_mut().enumerate() {
+            if i != p {
+                path.queue.clear();
+                path.queued.fill(false);
+                path.acks.clear();
+            }
+        }
+    }
+
+    /// Handle a received handshake packet from `src`. Returns a message
+    /// once it is complete (each message only once).
+    pub fn handle_packet(&mut self, src: Endpoint, bytes: &[u8], now: Instant) -> Option<Received> {
         if self.failed {
             return None;
         }
         let packet = Packet::parse(bytes)?;
         let header = packet.header;
-        if header.handshake_id != self.handshake_id
-            || !self.accepts_responder_id(&header, &packet.body)
-        {
+        if header.handshake_id != self.handshake_id {
             return None;
         }
+        let p = self.path_index(&src)?;
+        if !self.accepts_token(p, &header, &packet.body) {
+            return None;
+        }
+        // answer from the local address the peer's packets arrive at
+        self.paths[p].endpoint = src;
         match self.role {
             Role::Responder => {
-                self.received_bytes += bytes.len() as u64;
-                if header.responder_id == self.responder_id {
-                    self.validated = true;
+                let path = &mut self.paths[p];
+                path.received_bytes += bytes.len() as u64;
+                if header.token == path.token {
+                    path.validated = true;
+                    // the first proof of an address after message 2 decides
+                    // where the rest of the handshake goes
+                    if self.locked.is_none() && self.last_sent == 2 {
+                        self.lock(p);
+                    }
                 }
             }
             Role::Initiator => {
-                if self.responder_id == NO_RESPONDER_ID
-                    && !matches!(packet.body, Body::Cookie | Body::Reject { .. })
-                {
-                    self.responder_id = header.responder_id;
+                if matches!(packet.body, Body::Fragment { .. } | Body::Ack { .. }) {
+                    // tokens are fixed once message 2 arrives, so that a
+                    // forged packet can't change them later
+                    if self.incoming[1].is_none() {
+                        self.paths[p].token = header.token;
+                    }
+                    // the first answer decides where the rest goes
+                    if self.locked.is_none() {
+                        self.lock(p);
+                    }
                 }
             }
         }
@@ -332,7 +490,7 @@ impl HandshakeTransport {
                 None
             }
             Body::Cookie => {
-                self.handle_cookie(&header, now);
+                self.handle_cookie(p, &header, now);
                 None
             }
             // rejections are handled by whoever owns the handshake
@@ -340,26 +498,29 @@ impl HandshakeTransport {
         }
     }
 
-    /// Check the responder ID of a packet from the peer.
-    fn accepts_responder_id(&self, header: &Header, body: &Body) -> bool {
+    /// Check the token of a packet from path `p`.
+    fn accepts_token(&self, p: usize, header: &Header, body: &Body) -> bool {
+        let token = self.paths[p].token;
         match self.role {
             // until the initiator received anything from us, it doesn't
-            // know our ID, so message 1 may come without it; everything
+            // know our token, so message 1 may come without it; everything
             // else proves the initiator's address
             Role::Responder => {
-                header.responder_id == self.responder_id
-                    || (header.responder_id == NO_RESPONDER_ID
+                header.token == token
+                    || (header.token == NO_TOKEN
                         && header.message == 1
                         && matches!(body, Body::Fragment { .. }))
             }
-            // a cookie comes before the responder has an ID; afterwards,
-            // everything must carry the ID we learned first
             Role::Initiator => match body {
-                Body::Cookie | Body::Reject { .. } => header.responder_id == NO_RESPONDER_ID,
+                Body::Reject { .. } => header.token == NO_TOKEN,
+                Body::Cookie => header.token != NO_TOKEN,
+                // once message 2 arrives, the locked path's token is fixed;
+                // other paths may still deliver fragments of message 2
                 _ => {
-                    header.responder_id != NO_RESPONDER_ID
-                        && (self.responder_id == NO_RESPONDER_ID
-                            || header.responder_id == self.responder_id)
+                    header.token != NO_TOKEN
+                        && (self.incoming[1].is_none()
+                            || self.locked != Some(p)
+                            || header.token == token)
                 }
             },
         }
@@ -369,6 +530,13 @@ impl HandshakeTransport {
         match self.role {
             Role::Initiator => message == 2,
             Role::Responder => message == 1 || message == 3,
+        }
+    }
+
+    /// Acknowledge `message` on every path we send to.
+    fn queue_ack(&mut self, message: u8) {
+        for i in self.sending() {
+            self.paths[i].queue_ack(message);
         }
     }
 
@@ -420,7 +588,7 @@ impl HandshakeTransport {
         self.ack_timer = None;
         if message == 3 {
             // nothing else acknowledges message 3
-            self.ack_queue.push_back(3);
+            self.queue_ack(3);
             self.done = true;
         }
         Some(Received { message, data })
@@ -454,30 +622,35 @@ impl HandshakeTransport {
         // retransmit the gaps right away
         let rto = self.rto;
         let outgoing = self.outgoing.as_mut().unwrap();
-        outgoing.requeue_unacked();
         outgoing.retransmitted = true;
         outgoing.deadline = now + rto;
+        for i in self.sending() {
+            self.paths[i].requeue_unacked(self.outgoing.as_ref().unwrap());
+        }
     }
 
-    fn handle_cookie(&mut self, header: &Header, now: Instant) {
+    fn handle_cookie(&mut self, p: usize, header: &Header, now: Instant) {
         // only meaningful while message 1 hasn't reached the responder
         let sending_first = self.outgoing.as_ref().is_some_and(|o| o.message == 1);
         if self.role != Role::Initiator
             || header.message != 1
             || !sending_first
             || self.incoming[1].is_some()
-            // the responder answers every fragment with the same cookie
-            || header.cookie == self.cookie
+            // the responder answers every fragment with the same token
+            || header.token == self.paths[p].token
         {
             return;
         }
-        self.cookie = header.cookie;
+        self.paths[p].token = header.token;
+        // the responder kept nothing: everything goes again
+        let rto = self.rto;
         let outgoing = self.outgoing.as_mut().unwrap();
         outgoing.acked.fill(false);
         outgoing.unacked = usize::from(outgoing.count);
-        outgoing.requeue_unacked();
-        outgoing.deadline = now + self.rto;
+        outgoing.deadline = now + rto;
         outgoing.retransmitted = true;
+        let outgoing = self.outgoing.as_ref().unwrap();
+        self.paths[p].reset_queue(outgoing, true);
     }
 
     fn sample_rtt(&mut self, now: Instant) {
@@ -500,6 +673,10 @@ impl HandshakeTransport {
         {
             self.done = true;
         }
+        for path in &mut self.paths {
+            path.queue.clear();
+            path.queued.clear();
+        }
     }
 
     /// Handle timers. Call at `next_deadline` (calling it early is harmless).
@@ -511,23 +688,28 @@ impl HandshakeTransport {
             self.failed = true;
             self.outgoing = None;
             self.ack_timer = None;
-            self.ack_queue.clear();
+            for path in &mut self.paths {
+                path.acks.clear();
+                path.queue.clear();
+            }
             return;
         }
         if let Some((message, deadline)) = self.ack_timer
             && now >= deadline
         {
             self.ack_timer = None;
-            self.ack_queue.push_back(message);
+            self.queue_ack(message);
         }
         let max_rto = self.config.max_rto;
         if let Some(outgoing) = self.outgoing.as_mut()
             && now >= outgoing.deadline
         {
-            outgoing.requeue_unacked();
             outgoing.retransmitted = true;
             self.rto = (self.rto * 2).min(max_rto);
             outgoing.deadline = now + self.rto;
+            for i in self.sending() {
+                self.paths[i].requeue_unacked(self.outgoing.as_ref().unwrap());
+            }
         }
     }
 
@@ -542,71 +724,78 @@ impl HandshakeTransport {
         [give_up, ack, retransmit].into_iter().flatten().min()
     }
 
-    /// The next packet to send, if any.
-    pub fn poll_transmit(&mut self) -> Option<Vec<u8>> {
+    /// The next packet to send and where to, if any.
+    pub fn poll_transmit(&mut self) -> Option<(Endpoint, Vec<u8>)> {
         if self.failed {
             return None;
         }
-        let packet = if let Some(&message) = self.ack_queue.front() {
-            let incoming = self.incoming[usize::from(message) - 1].as_ref()?;
-            let bitmap = incoming.bitmap();
+        for p in self.sending() {
+            if let Some(packet) = self.poll_path(p) {
+                let path = &mut self.paths[p];
+                path.sent_bytes += packet.len() as u64;
+                return Some((path.endpoint, packet));
+            }
+        }
+        None
+    }
+
+    /// The next packet for path `p`, if any is due and within its budget.
+    fn poll_path(&mut self, p: usize) -> Option<Vec<u8>> {
+        let (handshake_id, token) = (self.handshake_id, self.paths[p].token);
+        let header = |message| Header {
+            message,
+            handshake_id,
+            token,
+        };
+        while let Some(&message) = self.paths[p].acks.front() {
+            let Some(incoming) = self.incoming[usize::from(message) - 1].as_ref() else {
+                self.paths[p].acks.pop_front();
+                continue;
+            };
             let bytes = Packet {
-                header: self.header(message),
+                header: header(message),
                 body: Body::Ack {
                     count: incoming.count,
-                    bitmap: &bitmap,
+                    bitmap: &incoming.bitmap(),
                 },
             }
             .to_vec();
-            if !self.within_budget(bytes.len()) {
+            if !self.paths[p].within_budget(self.role, bytes.len()) {
                 return None;
             }
-            self.ack_queue.pop_front();
-            bytes
-        } else {
-            let outgoing = self.outgoing.as_ref()?;
-            let &index = outgoing.queue.front()?;
-            let bytes = Packet {
-                header: self.header(outgoing.message),
-                body: Body::Fragment {
-                    index,
-                    count: outgoing.count,
-                    payload: outgoing.fragment(index),
-                },
+            self.paths[p].acks.pop_front();
+            return Some(bytes);
+        }
+        let outgoing = self.outgoing.as_ref()?;
+        // fragments acknowledged since they were queued are skipped
+        let path = &mut self.paths[p];
+        while let Some(&index) = path.queue.front() {
+            if !outgoing.acked[usize::from(index)] {
+                break;
             }
-            .to_vec();
-            if !self.within_budget(bytes.len()) {
-                return None;
-            }
-            let outgoing = self.outgoing.as_mut().unwrap();
-            outgoing.queue.pop_front();
-            outgoing.queued[usize::from(index)] = false;
-            bytes
-        };
-        self.sent_bytes += packet.len() as u64;
-        Some(packet)
-    }
-
-    fn header(&self, message: u8) -> Header {
-        Header {
-            message,
-            handshake_id: self.handshake_id,
-            responder_id: self.responder_id,
-            // only message 1 carries the cookie
-            cookie: if message == 1 && self.role == Role::Initiator {
-                self.cookie
-            } else {
-                NO_COOKIE
+            path.queue.pop_front();
+            path.queued[usize::from(index)] = false;
+        }
+        let &index = path.queue.front()?;
+        let bytes = Packet {
+            header: Header {
+                message: outgoing.message,
+                handshake_id: self.handshake_id,
+                token: path.token,
+            },
+            body: Body::Fragment {
+                index,
+                count: outgoing.count,
+                payload: outgoing.fragment(index),
             },
         }
-    }
-
-    /// The responder may send at most three times what it received, until
-    /// the initiator proved its address.
-    fn within_budget(&self, len: usize) -> bool {
-        self.role == Role::Initiator
-            || self.validated
-            || self.sent_bytes + len as u64 <= AMPLIFICATION_FACTOR * self.received_bytes
+        .to_vec();
+        if !path.within_budget(self.role, bytes.len()) {
+            return None;
+        }
+        path.queue.pop_front();
+        path.queued[usize::from(index)] = false;
+        Some(bytes)
     }
 }
 

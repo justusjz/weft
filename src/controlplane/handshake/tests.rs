@@ -1,10 +1,13 @@
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::controlplane::{
-    cert::TrustAnchor,
-    sign,
-    transport::{Config, HandshakeTransport},
+use crate::{
+    controlplane::{
+        cert::TrustAnchor,
+        sign,
+        transport::{Config, HandshakeTransport},
+    },
+    dataplane::endpoint::Endpoint,
 };
 
 const NOW: u64 = 1_800_000_000;
@@ -385,15 +388,26 @@ fn over_the_transport() {
     let p = pair();
     let start = Instant::now();
     let (initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 11, NOW);
-    let mut ti = HandshakeTransport::initiator([1; 8], m1, Config::default(), start);
-    let mut tr = HandshakeTransport::responder([1; 8], [2; 8], Config::default(), start);
+    let (to_i, to_r): (Endpoint, Endpoint) = (
+        "[2001:db8::1]:1"
+            .parse::<std::net::SocketAddr>()
+            .unwrap()
+            .into(),
+        "[2001:db8::2]:1"
+            .parse::<std::net::SocketAddr>()
+            .unwrap()
+            .into(),
+    );
+    let mut ti = HandshakeTransport::initiator([1; 8], m1, vec![to_r], Config::default(), start);
+    let mut tr = HandshakeTransport::responder([1; 8], Config::default(), start);
+    tr.add_endpoint(to_i, [2; 16]);
     let mut initiator = Some(initiator);
     let mut responder = None;
     let mut done = (None, None);
     let now = start + Duration::from_millis(1);
     for _ in 0..1000 {
-        while let Some(packet) = ti.poll_transmit() {
-            if let Some(received) = tr.handle_packet(&packet, now) {
+        while let Some((_, packet)) = ti.poll_transmit() {
+            if let Some(received) = tr.handle_packet(to_i, &packet, now) {
                 match received.message {
                     1 => {
                         let (r, m2) =
@@ -414,8 +428,8 @@ fn over_the_transport() {
                 }
             }
         }
-        while let Some(packet) = tr.poll_transmit() {
-            if let Some(received) = ti.handle_packet(&packet, now) {
+        while let Some((_, packet)) = tr.poll_transmit() {
+            if let Some(received) = ti.handle_packet(to_r, &packet, now) {
                 let (m3, established) = initiator
                     .take()
                     .unwrap()

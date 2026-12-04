@@ -1,10 +1,10 @@
 pub mod cert;
 pub mod control;
-pub mod cookie;
 pub mod handshake;
 pub mod hosts;
 pub mod kem;
 pub mod message;
 pub mod packet;
 pub mod sign;
+pub mod token;
 pub mod transport;

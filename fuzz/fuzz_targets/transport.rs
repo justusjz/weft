@@ -1,6 +1,7 @@
-//! A responder's handshake transport, driven by a sequence of operations:
-//! packets (well-formed ones with the right handshake ID, and arbitrary
-//! bytes), message 2 once message 1 arrived, and time passing.
+//! A responder's handshake transport with two paths, driven by a sequence
+//! of operations: packets on either path (well-formed ones with the right
+//! handshake ID, and arbitrary bytes), message 2 once message 1 arrived,
+//! and time passing.
 
 #![no_main]
 
@@ -15,15 +16,17 @@ enum Op {
         index: u16,
         count: u16,
         payload: Vec<u8>,
+        path: bool,
         validated: bool,
     },
     Ack {
         message: u8,
         count: u16,
         bitmap: Vec<u8>,
+        path: bool,
         validated: bool,
     },
-    Raw(Vec<u8>),
+    Raw(bool, Vec<u8>),
     Reply(u32),
     Advance(u16),
 }
@@ -37,15 +40,20 @@ fuzz_target!(|ops: Vec<Op>| {
                 index,
                 count,
                 payload,
+                path,
                 validated,
-            } => transport.packet(&fragment(message, index, count, &payload, validated)),
+            } => transport.packet(
+                path,
+                &fragment(message, index, count, &payload, path, validated),
+            ),
             Op::Ack {
                 message,
                 count,
                 bitmap,
+                path,
                 validated,
-            } => transport.packet(&ack(message, count, &bitmap, validated)),
-            Op::Raw(bytes) => transport.packet(&bytes),
+            } => transport.packet(path, &ack(message, count, &bitmap, path, validated)),
+            Op::Raw(path, bytes) => transport.packet(path, &bytes),
             Op::Reply(len) => transport.reply(len),
             Op::Advance(ms) => transport.advance(ms),
         }

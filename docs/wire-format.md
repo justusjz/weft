@@ -36,20 +36,18 @@ All integers are little-endian. Every handshake packet starts with this header:
 | 2      | 1    | Message number: 1, 2 or 3                                   |
 | 3      | 1    | Reserved, must be zero                                      |
 | 4      | 8    | Handshake ID                                                |
-| 12     | 8    | Responder ID                                                |
-| 20     | 16   | Cookie                                                      |
+| 12     | 16   | Token                                                       |
+
+Receivers drop packets whose reserved byte isn't zero, so that a later version can give it a
+meaning that older peers don't silently misread.
 
 The handshake ID is chosen randomly by the initiator, and identifies the handshake on both sides.
-Since it can't be guessed, it also keeps off-path attackers from injecting packets into a
-handshake. The handshake's security doesn't depend on it: a successful guess can only make a
-handshake fail.
+Since it can't be guessed, it keeps off-path attackers from injecting packets into a handshake.
+Everyone who sees message 1 learns it, though (see Endpoints, Injection). The handshake's security
+doesn't depend on it: injected packets can only make a handshake fail.
 
-The responder ID is chosen randomly by the responder, and sent in all of its packets. The
-initiator sets it to zero until it received any packet from the responder, and then echoes it in
-all of its packets. It proves that the initiator really receives packets at its address (see
-Amplification Limit).
-
-The cookie is zero, unless the responder demanded one (see Cookies).
+The token is the responder's proof that the initiator receives packets at its address (see
+Tokens). The initiator sends zero until it received a token, and then echoes it.
 
 ### Fragments
 
@@ -57,11 +55,11 @@ Each message is split into fragments, which are sent as packets of kind `FRAGMEN
 
 | Offset | Size  | Field                                     |
 |--------|-------|-------------------------------------------|
-| 36     | 2     | Fragment index (0-based)                  |
-| 38     | 2     | Fragment count                            |
-| 40     | ≤1192 | Fragment payload                          |
+| 28     | 2     | Fragment index (0-based)                  |
+| 30     | 2     | Fragment count                            |
+| 32     | ≤1200 | Fragment payload                          |
 
-All fragments of a message except the last one carry exactly 1192 bytes of payload, so that every
+All fragments of a message except the last one carry exactly 1200 bytes of payload, so that every
 fragment fits into 1232 bytes of UDP payload, the minimum guaranteed by IPv6. The fragment count
 must be the same in all fragments of a message. Implementations may limit the size of messages
 they accept (by default 1 MiB).
@@ -72,8 +70,8 @@ The receiver of a message acknowledges the fragments it has received with packet
 
 | Offset | Size | Field                                                         |
 |--------|------|---------------------------------------------------------------|
-| 36     | 2    | Fragment count of the acknowledged message                    |
-| 38     | n    | Bitmap of received fragments, n = ceil(count / 8) bytes       |
+| 28     | 2    | Fragment count of the acknowledged message                    |
+| 30     | n    | Bitmap of received fragments, n = ceil(count / 8) bytes       |
 
 Bit `i % 8` of byte `i / 8` of the bitmap is set if fragment `i` was received. The message
 number in the header is the number of the acknowledged message.
@@ -100,10 +98,40 @@ whenever an acknowledgement shows progress. A handshake is abandoned after 30 s.
 
 ### Endpoints
 
-A peer may have several candidate endpoints (from the configuration or a lighthouse), most of
-which may not work. The initiator sends message 1 to all of them at once, with the same handshake
-ID, and from the first packet that comes back on, only uses the endpoint it came from. A responder
-answers a handshake ID only at the endpoint its first packet came from.
+A peer may have several candidate endpoints, most of which may not work: its direct addresses
+(from the configuration or a lighthouse), and its relays (see Relays). An initiator runs a single
+handshake per peer at a time, over all of them: it sends message 1 to every candidate at once,
+direct and relayed, with the same handshake ID, and from the first answer on, sends only to the
+endpoint it came from (see below). So connecting to a peer costs one key generation, one
+decapsulation, one signature and one verification on the initiator's side, however many paths
+there are. If the first answer comes through a relay, the tunnel starts out relayed and moves to a
+direct path later (see Path Migration).
+
+The same message 1 can therefore reach a responder on several paths, e.g. at a LAN and a public
+address, or directly and through a relay. These copies are identical (a message contains nothing
+specific to a path, and every path fragments it the same way), so each side reassembles a
+message in a single buffer per handshake ID, from fragments of all of the handshake's endpoints:
+a fragment lost on one path can arrive on another. In particular, the responder processes
+message 1 once, however many paths it arrives on, so encapsulating and signing happen once per
+handshake.
+
+Each side records the endpoints of a handshake (at most 17: 8 direct addresses and 8 relays, see
+Lighthouses, plus a tunnel's current endpoint on a rekey):
+
+- The initiator's are the candidates it sent message 1 to. It accepts fragments of message 2 from
+  all of them. It sends acknowledgements and message 3 only to the endpoint of the first answer
+  that isn't a `COOKIE` or `REJECT`, and drops the other candidates from then on, except as
+  sources of fragments of message 2.
+- The responder's are the endpoints that delivered fragments of message 1, each with its own token
+  and amplification limit (see Tokens). It sends message 2 to every one of them that passes the
+  cheap checks for that endpoint (for relayed datagrams, that the certificate is for the sender
+  the relay names, see Relayed Handshakes), including endpoints whose first fragment arrives after
+  message 2 was made. It accepts fragments of message 3 from all of them. The first packet with a
+  correct token after message 2 (an acknowledgement or a fragment of message 3) locks it to that
+  endpoint: from then on it sends only there.
+
+Each side's tunnel starts with the endpoint it locked to; if the two picked different paths,
+roaming lets them agree with the first data packets (see Roaming).
 
 Both sides send packets to a peer from the local address that the peer's packets arrive at, not
 from whatever address the routing table would choose. Otherwise, a host with several addresses
@@ -116,26 +144,58 @@ endpoint turns out to be wrong later (a rejection after all, or a message 2 that
 verification), the initiator starts a new handshake with the remaining candidates. Neither changes
 any parameters of the handshake, so it is no downgrade.
 
-### Amplification Limit
+### Tokens
 
-Until the initiator has proven its address, the responder sends at most three times as many bytes
-for a handshake as it has received for it, including retransmissions. The initiator proves its
-address with any packet containing the correct responder ID. The responder ignores
-acknowledgements for message 2 without the correct responder ID, so that an attacker spoofing the
-initiator's address can't trigger retransmissions.
+A token proves that the initiator receives packets at an endpoint: the responder sends it there,
+and only someone who receives packets there can echo it. The responder computes it without
+keeping state, e.g. as a MAC with a secret key over the endpoint and the handshake ID; how is up
+to the implementation, but tokens must be bound to the endpoint and the handshake ID, must not be
+predictable for anyone else, and must stop being accepted for new handshakes after a few minutes
+(e.g. by rotating the key). So every endpoint of a handshake has its own token, and someone who
+receives message 2 at one endpoint can't prove another endpoint's address. Once a handshake
+exists, the responder keeps the tokens it handed out for it, so that rotating the key doesn't
+interrupt it.
 
-### Cookies
+The responder puts an endpoint's token into every packet it sends there, except rejections. The
+initiator keeps one token per candidate endpoint: zero at first, then the one from the latest
+packet that came from there, until the first fragment of message 2 arrives; after that, a token
+doesn't change anymore, so that a forged `COOKIE` can't interrupt the handshake later. It puts
+the endpoint's token into every packet it sends there.
 
-A responder under load (for example, with too many incomplete handshakes) may refuse to store
-fragments of message 1, and instead reply with a packet of kind `COOKIE`. It consists only of
-the header, with the cookie in the cookie field, message number 1, and a zero responder ID (the
-responder keeps no state for the handshake yet).
+**Amplification limit.** Until an endpoint has proven its address, the responder sends at most
+three times as many bytes there as it has received from there for the handshake, including
+retransmissions. The initiator proves an endpoint's address with any packet that carries the
+endpoint's token. The responder ignores acknowledgements for message 2 without the correct token,
+so that an attacker spoofing the initiator's address can't trigger retransmissions.
 
-The initiator then sends message 1 again, with the cookie in the header of every fragment. The
-responder checks the cookie without keeping any state; how it computes cookies is up to the
-implementation, but they must be bound to the initiator's address and the handshake ID, and
-expire after a few minutes. A cookie costs one round trip, so responders should only demand them
-under load.
+**Cookies.** A responder under load (for example, with too many incomplete handshakes) may refuse
+to start new handshakes for fragments without a correct token, and reply with a packet of kind
+`COOKIE` instead: only the header, with message number 1 and the endpoint's token. It keeps no
+state for it. The initiator then sends message 1 again, with the token in the header of every
+fragment, and the responder checks it without having stored anything. This costs one round trip,
+so responders should only demand tokens under load; otherwise they start the handshake right away,
+and the token in their answers serves the amplification limit. A fragment of message 1 with a
+token that isn't valid (e.g. an expired one) starts nothing either way, and gets a `COOKIE` with a
+new token.
+
+### Injection
+
+Everyone who receives message 1 learns the handshake ID: every candidate endpoint (including
+hosts at stale addresses, or at a private address that means another host in the initiator's
+network), and everyone on those paths. Any of them can send fragments with that ID, and since the
+first copy of each fragment is the one that counts, a fragment with different contents corrupts the
+message: the handshake fails when its signature doesn't verify, and the initiator starts a new one
+with a new ID. Reassembling per endpoint wouldn't prevent this, since such hosts can usually spoof
+the initiator's address (a host in the initiator's network goes out through the same NAT
+mapping), and it would cost the benefit of combining fragments from several paths.
+
+This is the same as for other protocols whose handshakes are reassembled from several packets
+before anything can be authenticated: TCP, and QUIC's Initial packets (their keys follow from a
+connection ID visible on the wire), so TLS over either. An attacker who sees the traffic and can
+inject packets can make handshakes fail, but it can't make a handshake succeed with the wrong
+peer or keys, which the signatures prevent. Single-packet handshakes like WireGuard's avoid this,
+since a packet that doesn't verify changes no state; with post-quantum keys and signatures,
+messages don't fit into one packet.
 
 ### Responder Limits
 
@@ -150,10 +210,14 @@ limits incomplete handshakes (recommended values in parentheses):
   (64 MiB). A message 1 whose first fragment would exceed that is dropped. Honest messages 1 are
   a few KB (about 25 KB with the conservative algorithms), so this only bites messages that
   announce many fragments.
-- Under load, i.e. while it demands cookies (from 1024), per source (16): an IPv4 address, or an
-  IPv6 /64, since that is what a single host typically gets. The cookie proves the address, so
+- Under load, i.e. while it demands tokens (from 1024), per source (16): an IPv4 address, or an
+  IPv6 /64, since that is what a single host typically gets. The token proves the address, so
   this limits real senders. Not without load, since many honest nodes behind one NAT may
   connect at once.
+
+These limits apply to fragments that would start a new handshake. A fragment with the ID of a
+handshake in progress joins it, from a new endpoint as well (up to the limit of 17 endpoints), and
+costs no more than a note of that endpoint, since the handshake has one buffer per message.
 
 Dropped fragments get no answer; the initiator's retransmissions get in once there is room. An
 attacker with many addresses can still fill the total limits and delay other handshakes, but
@@ -164,7 +228,7 @@ responder's handshake processing busy.
 
 ### Relayed Handshakes
 
-Cookies prove nothing for handshakes through a relay (see Relays): the relay's tunnel already
+Tokens prove nothing for handshakes through a relay (see Relays): the relay's tunnel already
 authenticates where the datagrams come from. Instead, the responder knows the sender: relays only
 deliver for senders they have a tunnel with, i.e. certified nodes, and the responder only accepts
 datagrams from relays it trusts. So it limits incomplete handshakes through relays per sender the
@@ -182,7 +246,7 @@ relay names before it verifies the certificate's signature, so mismatches cost a
 ### Rejections
 
 A responder that won't continue a handshake after message 1 (see Handshake) may reply with a
-packet of kind `REJECT`: the header with message number 1 and a zero responder ID, followed by a
+packet of kind `REJECT`: the header with message number 1 and a zero token, followed by a
 single reason byte:
 
 - 1: unknown handshake version
@@ -257,7 +321,9 @@ roughly 5 to 20 ms on a desktop CPU, depending on SHA-2 hardware support. Algori
 for CAs: its signatures are smaller, but signing takes hundreds of milliseconds, which is only
 acceptable for issuing certificates.
 
-SLH-DSA is used in its pure form (FIPS 205, not HashSLH-DSA) with an empty context string.
+SLH-DSA is used in its pure form (FIPS 205, not HashSLH-DSA) with an empty FIPS 205 context
+string; Weft's own context is part of the signed message instead, for all components alike (see
+below).
 ECDSA public keys are uncompressed points (97 bytes); signatures are the fixed-length `r || s`
 (96 bytes), not DER.
 
@@ -273,9 +339,19 @@ nodes can always build a tunnel. AES-256-GCM is much faster on CPUs with AES ins
 slower without them, and then usually not constant-time: nodes should only offer and accept it
 with hardware support. Weft refuses to start if it is configured without.
 
-All signatures cover a context string followed by the signed data, so that a signature made for
-one purpose can never be valid for another. The context strings are given below, and are used
-without a terminating zero byte.
+Every signature covers this message, never the signed data alone:
+
+```
+len(context) || context || algorithm || data
+```
+
+where `context` is a context string given below (without a terminating zero byte), `len` its
+length as 2 bytes little-endian, and `algorithm` the signature algorithm's ID as 2 bytes
+little-endian. The context keeps a signature made for one purpose from being valid for another,
+and its length prefix makes that hold for any set of context strings, not only for ones that
+happen not to be prefixes of each other. The algorithm ID binds a composite signature to the
+composite: each component signs a message that names the whole algorithm, so a component taken
+out of it can't pass as a signature of a different algorithm that uses the same component key.
 
 ### Certificates
 
@@ -300,7 +376,7 @@ TBS {
 }
 ```
 
-The signature covers `"weft certificate v1" || tbs`. A peer only accepts a certificate with a
+The CA signs `tbs` with the context `"weft certificate v1"` (see Algorithms). A peer only accepts a certificate with a
 version it knows; security-relevant changes to the format require a new version.
 
 CAs are not certificates: a CA is a trust anchor, configured locally on every peer, consisting of
@@ -397,8 +473,10 @@ With `H` the suite's hash, messages as the exact bytes that were sent, and
 `H(a, b, ...) = H(len(a) || a || len(b) || b || ...)`, where `len` is the length in bytes as 8
 bytes little-endian (so that the same bytes can't be split into parts in two ways):
 
-- The responder signs `"weft handshake v1 responder" || H(msg1, body)`.
-- The initiator signs `"weft handshake v1 initiator" || H(msg1, msg2)`.
+- The responder signs `H(msg1, body)` with the context `"weft handshake v1 responder"`.
+- The initiator signs `H(msg1, msg2)` with the context `"weft handshake v1 initiator"`.
+
+(Both as described in Algorithms, i.e. with the context's length and the algorithm ID.)
 
 ### Processing
 
@@ -450,16 +528,20 @@ signature; certificates are identified by their public key or their TBS.
 
 ### Tunnel Selection
 
-Direct tunnels are always preferred over relayed ones (see Relays); the rules below apply among
-tunnels of the same kind.
-
 Two peers can have several tunnels at the same time: during a rekey, or when both started a
 handshake at once. All of them can receive data, but each peer sends through the tunnel with the
 highest `(timestamp, th)`, where the timestamp is the one from message 1 and `th` is the
-transcript hash from the key schedule, compared as an unsigned big-endian number. Both values are
-covered by the handshake signatures, so both peers choose the same tunnel, and an attacker can't
-influence the choice. The handshake ID is deliberately not used: it only serves the transport, and
-isn't authenticated.
+transcript hash from the key schedule. Timestamps compare as numbers; transcript hashes compare
+byte by byte, lexicographically (if one is a prefix of the other, which only happens between
+suites with different hash lengths, the shorter one is lower).
+
+The ranking uses nothing but these two values, because both peers must choose the same tunnel:
+otherwise each would keep its own tunnel in use, and both would be rekeyed forever, doubling the
+handshake load. Both values are covered by the handshake signatures, so the peers agree, and an
+attacker can't influence the choice. The handshake ID is deliberately not used: it only serves the
+transport, and isn't authenticated. Neither is the path a tunnel currently takes: each peer sees
+only its own view of it, and the path changes while the tunnel lives (see Path Migration). Since a
+tunnel moves to the best path by itself, no tunnel needs to be preferred for its path.
 
 The initiator chooses the timestamp, so a peer can make its own tunnels win against its other
 tunnels with the same node, which gains it nothing. Still, responders reject timestamps more than
@@ -479,7 +561,9 @@ Recommended values are given in parentheses.
   it sends a keepalive, which is a data packet with an empty payload.
 - If a peer sent data through a tunnel but hasn't received anything through it for a while
   (15 seconds), the tunnel is considered dead and removed. Further packets use the next best
-  tunnel, or start a new handshake if there is none.
+  tunnel, or start a new handshake if there is none. A direct tunnel to a peer with relays falls
+  back to a relay at this point instead (see Path Migration), and is only considered dead after
+  another 15 seconds without receiving anything.
 - A tunnel must not be used after the peer's certificate expired, or the CA that issued it, and
   must be closed as soon as the peer's certificate isn't trusted anymore (e.g. because its CA
   was removed from the configuration, or the certificate or its key was blocked).
@@ -502,13 +586,29 @@ format of all data packets is this (all integers little-endian):
 | Offset | Size | Field                                 |
 |--------|------|---------------------------------------|
 | 0      | 1    | Outer packet type (`DATA`)            |
-| 1      | 3    | Reserved, must be zero                |
+| 1      | 1    | Flags                                 |
+| 2      | 2    | Reserved, must be zero                |
 | 4      | 4    | Tunnel ID (receiver's local ID)       |
 | 8      | 8    | Counter (u64)                         |
 | 16     | n    | Payload (encrypted)                   |
 | 16 + n | 16   | Authentication tag                    |
 
 That makes 32 bytes of overhead on top of UDP. The ciphertext starts at a 16-byte aligned offset.
+
+Flags:
+
+- Bit 0, `RELAYED`: the sender sent this packet through a relay (see Relays). It must be set
+  exactly when the packet travels as a relayed datagram.
+- All other bits are reserved, and must be zero.
+
+Receivers drop data packets with reserved bits or bytes that aren't zero, and data packets whose
+`RELAYED` flag doesn't match how they arrived (set on a packet that came directly over UDP, or
+clear on one a relay delivered), before decrypting them. The flags are authenticated with the
+rest of the header (see below), so nobody but the sender can change them, not even a relay: a
+relay that sends copies of the packets it relays directly, to make a tunnel look direct, only
+produces packets that are dropped. The flag reveals nothing: a relayed packet's header is only
+visible to the relay, inside the encrypted tunnels to and from it, and a packet sent directly is
+recognizably direct anyway.
 
 The symmetric AEAD is negotiated per tunnel during the handshake (see Algorithms): ChaCha20-Poly1305
 or AES-256-GCM. The 12-byte AEAD nonce is 4 zero bytes
@@ -528,9 +628,10 @@ implementation-dependent.
 ### Roaming
 
 A tunnel's endpoint (where its datagrams are sent) follows the peer: whenever a data packet passes
-authentication and the replay check, the path it arrived on becomes the tunnel's endpoint. That
-path is either a UDP address, or "sender X through relay R" (see Relays). So tunnels survive a
-peer changing networks or a NAT changing its mapping, as in WireGuard.
+authentication and the replay check, the path it arrived on becomes the tunnel's endpoint, unless
+it is a Probe (see Path Migration). That path is either a UDP address, or "sender X through relay
+R" (see Relays). So tunnels survive a peer changing networks or a NAT changing its mapping, as in
+WireGuard, and follow a peer that moved them between a relay and a direct path.
 
 Anyone can send packets from any address, so it matters who can move a tunnel this way:
 
@@ -648,6 +749,13 @@ of unknown types are dropped.
 | 5    | RelayRegister | (none)        | node → relay        |
 | 6    | NotARelay | (none)            | relay → node        |
 | 7    | Close    | (none)             | either              |
+| 8    | Probe    | (none)             | either              |
+
+A Probe asks the other peer to answer right away: it sends a keepalive back through the same
+tunnel, along the path the Probe arrived on (to its source address, or through the relay that
+delivered it), from the local address it arrived at, without making that path the tunnel's
+endpoint. Receiving a Probe never moves the endpoint either (see Roaming); the answer moves the
+prober's endpoint like any other packet. See Path Migration for how Probes are used.
 
 A message is malformed (and dropped) if a field its type needs is missing or has the wrong
 encoding.
@@ -707,10 +815,15 @@ Weft accepts this, within limits:
 A NAT usually only lets packets in from addresses the node behind it has sent packets to. So
 when a lighthouse answers a Query for a node it has a tunnel to, it also sends that node a Punch:
 `overlay` and `addrs` are the requester's overlay address and its addresses (as in an Answer). The
-node then sends a few PUNCH packets to each address (recommended: 3, one second apart), unless it
-already has a tunnel to the requester. They open its NAT for the requester's handshake, which the
-requester retransmits in the meantime; the requester's own NAT is already open, since it sent
-message 1 to the node first. Nodes only accept Punch messages from lighthouses, and limit how many
+node then sends a few PUNCH packets to each address (recommended: 3, one second apart). They open
+its NAT for the requester's handshake, which the requester retransmits in the meantime; the
+requester's own NAT is already open, since it sent message 1 to the node first.
+
+If the node already has a tunnel to the requester, it doesn't send PUNCH packets. If that tunnel is
+relayed, the requester is looking for a direct path (see Path Migration), and the node sends Probes
+to the addresses instead: they open its NAT just the same, and since they are authenticated, they
+can also move the tunnel to the direct path. PUNCH packets are only for when there is no tunnel
+yet, and thus no keys to authenticate anything with. Nodes only accept Punch messages from lighthouses, and limit how many
 addresses they punch at once.
 
 This relies on timing: each side's first packet must leave its own NAT before the other side's
@@ -735,10 +848,12 @@ A → R:  0x20 | B (16 bytes) | inner datagram      ("forward to B")
 R → B:  0x21 | A (16 bytes) | inner datagram      ("from A")
 ```
 
-R learns A's address from the tunnel the datagram arrived on, and never sees the contents of the
-inner datagram. B handles the inner datagram as if it had arrived over UDP, with "A through R"
+R learns A's address from the tunnel the datagram arrived on. It can't read or change inner data
+packets; inner handshake packets are public anyway. B handles the inner datagram as if it had arrived over UDP, with "A through R"
 as its endpoint: answers go back the same way. A relayed datagram is 49 bytes larger than the
-inner one (header, type, address and tag of the outer data packet).
+inner one (header, type, address and tag of the outer data packet). An inner data packet carries
+the `RELAYED` flag (see Data Packets), so the receiver can tell, and the relay can't hide, that it
+came through a relay.
 
 Only relays B trusts can deliver to it at all (see Registration): its own relays, for any sender,
 and relays it reaches a peer A through itself, only under the name A. The sender's name is
@@ -777,13 +892,63 @@ Relayed Datagrams).
 
 ### Connecting
 
-A node connects to a peer with two handshakes in parallel: one to all of the peer's direct
-addresses at once (see Endpoints), and one through all of its relays at once, if it has any.
-Both may succeed; then the direct tunnel is used, and the relayed one stays as a fallback until
-it expires unused (see Tunnel Selection, where direct tunnels rank above relayed ones).
+A node connects to a peer with a single handshake, sent to all of the peer's direct addresses and
+through all of its relays at once (see Endpoints). Rekeys do the same, with the tunnel's current
+endpoint, the peer's known direct addresses and its relays as candidates. Whichever path answers
+first carries the new tunnel; there are never separate tunnels for separate paths.
 
-When a relayed tunnel is rekeyed, the initiator also tries the peer's direct addresses again, so
-that the connection moves to the direct path as soon as that works.
+### Path Migration
+
+A tunnel isn't tied to the path its handshake took. It moves to a direct path as soon as one
+works, and back to a relay if the direct path stops working. Falling back is the rare case (a
+network that worked broke), so it may take a while; moving to a direct path is the common one
+(the handshake's answer came through a relay first, often because hole punching takes a moment),
+so it should happen as soon as the path works.
+
+**To a direct path.** A node probes for a direct path while the tunnel's endpoint is a relay:
+
+1. It sends a Query for the peer to its lighthouses. The Answer refreshes the peer's direct
+   addresses, and the lighthouse sends the peer a Punch with the node's addresses, as when
+   connecting (see Hole Punching).
+2. It sends Probes through the tunnel directly to each of the peer's direct addresses, with the
+   `RELAYED` flag clear, once a second for a while (recommended: 10 seconds). The peer, on the
+   Punch, does the same towards the node's addresses, since it has a relayed tunnel to the node
+   (see Hole Punching). Both sides' Probes open their own NATs for the other's, like PUNCH
+   packets.
+3. A peer that receives a Probe answers with a keepalive along the same path, without moving its
+   endpoint (see Control Messages). When the answer arrives, it moves the prober's endpoint to the
+   direct path, by the usual rule (see Roaming). The prober's next packets go directly, and the
+   other peer's endpoint follows with the first of them.
+
+The first round starts as soon as a tunnel's endpoint becomes a relay: when it is established
+through one, or falls back to one. While the tunnel stays relayed, further rounds follow with a
+growing interval (recommended: 30 s, doubling up to 8 minutes; from 30 s again when the peer's
+addresses change). Probes and their answers don't count as data (see Lifecycle), so probing
+doesn't keep an unused tunnel alive or get it rekeyed.
+
+The answer proves that the path works in both directions before either peer uses it: a Probe that
+only gets through one way changes nothing. That is why a Probe isn't just a keepalive sent
+directly: any other packet moves the receiver's endpoint, and could move it to a path that only
+works in one direction.
+
+**Back to a relay.** When a direct tunnel would be considered dead (see Lifecycle: data sent, but
+nothing received for 15 seconds), a node that knows relays of the peer and has a tunnel to one of
+them moves the tunnel's endpoint to "the peer through that relay" instead, and sends there, with
+the `RELAYED` flag set. The peer's endpoint follows with the first relayed packet. It has to be
+one of the peer's relays, where the peer is registered: the node's own relays only forward to the
+peer while the peer uses them itself (see Registration). The tunnel is only considered dead if
+nothing arrives for another 15 seconds after that. Probing for a direct path starts with the
+fallback.
+
+**Security.** Moving a tunnel takes fresh authenticated packets from the peer, as for roaming in
+general, and the `RELAYED` flag keeps a relay from presenting relayed packets as direct ones. The
+answers to Probes go to the path a Probe came from, so whoever delivers a copy of a Probe first
+gets a keepalive at most, and only if it is on the Probe's path. A host at one of the peer's
+direct addresses that isn't the peer (a stale address, or a private address that means another
+host in the node's network) can forward the Probe to the peer and the answer back, and so carry
+the tunnel's datagrams from then on. It still can't read or change them, and the same host can
+already do this with messages 1 and 2 of a handshake (see Endpoints): it becomes a relay that
+nobody chose, i.e. on the path, as discussed under Roaming.
 
 ### MTU
 

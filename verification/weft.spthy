@@ -30,8 +30,9 @@ begin
  * - Likewise, there are no version fields in message 1 and the certificate:
  *   there is only one version, and the context strings in the signatures and
  *   the key schedule separate it from future ones.
- * - The handshake ID, responder ID and cookie only serve the transport and
- *   are left out: the attacker can deliver any message to any session.
+ * - The handshake ID and the token only serve the transport and are left
+ *   out: the attacker can deliver any message to any session, over any
+ *   path.
  * - Each CA is its own network, and each node trusts exactly the CA that
  *   certified it, so certificates from other networks are rejected. Several
  *   trusted CAs per node (e.g. during a CA rotation) aren't modeled.
@@ -61,7 +62,10 @@ begin
  *   against what it must cover, rather than with verify(): that's equivalent
  *   for Tamarin's ideal signatures, and lets Tamarin see from the context
  *   string which rule could have made a signature. Weaker signature
- *   properties (e.g. key substitution) would need verify() again.
+ *   properties (e.g. key substitution) would need verify() again. That
+ *   contexts can't be confused rests on the implementation signing
+ *   len(context) || context || algorithm || data (see "Algorithms" in
+ *   docs/wire-format.md), not on the strings themselves.
  * - Messages are tuples, so their parts can't be confused. That rests on
  *   two properties of the implementation: transcript hashes prefix each
  *   message with its length, and CBOR decoding rejects trailing bytes.

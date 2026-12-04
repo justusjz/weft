@@ -14,6 +14,8 @@
 
 use std::net::Ipv6Addr;
 
+use crate::controlplane::message::is_probe;
+
 use crate::dataplane::{
     endpoint::Endpoint,
     firewall::{Conntrack, Verdict, check_inbound},
@@ -67,6 +69,8 @@ pub struct RxStats {
     pub early: u64,
     /// Hole punching packets (dropped).
     pub punches: u64,
+    /// Data packets whose relayed flag doesn't match how they arrived.
+    pub wrong_path: u64,
     /// Dropped by the firewall.
     pub firewall: u64,
     /// Datagrams forwarded as a relay.
@@ -176,10 +180,19 @@ pub(crate) fn handle_datagram(
             return;
         }
     }
-    let Some((id, _)) = decode_header(datagram) else {
+    let Some(header) = decode_header(datagram) else {
         ctx.stats.malformed += 1;
         return;
     };
+    // the sender says (authenticated) whether it sent through a relay; a
+    // packet that arrived differently was rerouted by someone else, e.g. a
+    // relay sending copies directly to make the tunnel look direct (see
+    // "Data Packets" in docs/wire-format.md). Dropped before decrypting.
+    if header.relayed != src.is_relayed() {
+        ctx.stats.wrong_path += 1;
+        return;
+    }
+    let id = header.id;
     let (table, tick) = (ctx.table, ctx.tick);
     let result = table.with_id(id, |tunnel| {
         // a relay names the sender it delivers for; that must be the peer
@@ -192,6 +205,21 @@ pub(crate) fn handle_datagram(
             return Ok(());
         }
         let payload = tunnel.open(datagram)?;
+        // a Probe asks for an answer along the path it came, but must not
+        // move the tunnel there: the path may only work in one direction
+        // (see "Path Migration" in docs/wire-format.md). It isn't data
+        // either, so probing doesn't keep an idle tunnel alive.
+        if is_probe(payload) {
+            tunnel.touch_rx(tick, false);
+            let event = ControlEvent::Probe {
+                tunnel: tunnel.id().raw(),
+                src,
+            };
+            if ctx.control.try_send(event).is_err() {
+                ctx.stats.control_dropped += 1;
+            }
+            return Ok(());
+        }
         tunnel.touch_rx(tick, !payload.is_empty());
         // the peer roamed: answer to wherever its authenticated packets
         // come from now, like WireGuard does. Only fresh packets get here
@@ -551,7 +579,8 @@ mod tests {
         let mut d = vec![0u8; HEADER_LEN];
         d.extend_from_slice(payload);
         d.extend_from_slice(&[0u8; TAG_LEN]);
-        s.peer.seal(s.peer.reserve_counters(1).unwrap(), &mut d);
+        s.peer
+            .seal(s.peer.reserve_counters(1).unwrap(), &mut d, false);
         d
     }
 
@@ -834,6 +863,26 @@ mod tests {
     }
 
     #[test]
+    fn probes_are_answered_but_dont_move_the_endpoint() {
+        let mut s = setup();
+        let before = s.table.with_id(OUR_ID, |t| t.endpoint());
+        let elsewhere = Endpoint::new("[2001:db8::3]:5000".parse().unwrap(), None);
+        let d = [seal(&s, &[0x10, 0xa1, 0x00, 0x08])];
+        run(&mut s, elsewhere, &d, None);
+        assert_eq!(s.table.with_id(OUR_ID, |t| t.endpoint()), before);
+        assert_eq!(
+            s.control_rx.try_recv().unwrap(),
+            ControlEvent::Probe {
+                tunnel: OUR_ID.raw(),
+                src: elsewhere
+            }
+        );
+        // a Probe isn't data
+        assert_eq!(s.table.with_id(OUR_ID, |t| t.last_rx_data()), Some(0));
+        assert!(captured(&s).is_empty());
+    }
+
+    #[test]
     fn drops_work_when_output_pool_is_empty() {
         let mut s = setup();
         let held: Vec<_> = (0..4).map(|_| s.output_pool.get().unwrap()).collect();
@@ -953,17 +1002,23 @@ mod tests {
         let direct = ours.endpoint();
         s.table.insert(ours);
         let q_side = DataTunnel::new(params(23, 21, US, 6, 5));
-        // Q's data packet, delivered by the relay under the name `sender`
-        let deliver = |sender: Ipv6Addr| {
+        // Q's data packet, with the relayed flag as given
+        let q_packet = |relayed: bool| {
             let mut inner = vec![0u8; HEADER_LEN];
             inner.extend_from_slice(&ipv6_packet_to(Q, US, b"hi"));
             inner.extend_from_slice(&[0u8; TAG_LEN]);
-            q_side.seal(q_side.reserve_counters(1).unwrap(), &mut inner);
+            q_side.seal(q_side.reserve_counters(1).unwrap(), &mut inner, relayed);
+            inner
+        };
+        // ... delivered by the relay under the name `sender`
+        let deliver_flagged = |sender: Ipv6Addr, relayed: bool| {
+            let inner = q_packet(relayed);
             let mut payload = vec![DELIVER];
             payload.extend_from_slice(&sender.octets());
             payload.extend_from_slice(&inner);
             payload
         };
+        let deliver = |sender: Ipv6Addr| deliver_flagged(sender, true);
         let tunnel_endpoint = |s: &Setup| s.table.with_id(TunnelId::from_raw(21), |t| t.endpoint());
 
         // a wrong name: dropped, before decryption, and the path stays
@@ -971,6 +1026,18 @@ mod tests {
         run(&mut s, endpoint(), &d, None);
         assert!(captured(&s).is_empty());
         assert_eq!(s.stats.relay_dropped, 1);
+        assert_eq!(s.stats.auth_failed + s.stats.replayed, 0);
+        assert_eq!(tunnel_endpoint(&s), Some(direct));
+
+        // the relayed flag must match how the packet arrived: a relay can't
+        // pass off a direct packet as relayed, nor send a relayed one
+        // directly. Both are dropped before decryption, and don't roam.
+        let d = [seal(&s, &deliver_flagged(Q, false))];
+        run(&mut s, endpoint(), &d, None);
+        let d = [q_packet(true)];
+        run(&mut s, endpoint(), &d, None);
+        assert!(captured(&s).is_empty());
+        assert_eq!(s.stats.wrong_path, 2);
         assert_eq!(s.stats.auth_failed + s.stats.replayed, 0);
         assert_eq!(tunnel_endpoint(&s), Some(direct));
 

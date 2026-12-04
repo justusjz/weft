@@ -4,7 +4,10 @@
 use std::net::SocketAddr;
 
 use super::*;
-use crate::controlplane::{cookie::CookieJar, packet::fragment_count};
+use crate::controlplane::{
+    packet::{HEADER_LEN, NO_TOKEN, fragment_count},
+    token::TokenJar,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Dir {
@@ -20,7 +23,8 @@ struct Sim {
     now: Instant,
     initiator: HandshakeTransport,
     responder: Option<HandshakeTransport>,
-    responder_id: ResponderId,
+    /// The responder's token for the initiator's address.
+    token: Token,
     in_flight: Vec<(Instant, Dir, Vec<u8>)>,
     rng: u64,
     latency: Duration,
@@ -28,8 +32,8 @@ struct Sim {
     loss: f64,
     duplicate: f64,
     drop: Option<DropFn>,
-    /// The responder demands cookies (it's "under load").
-    cookies: Option<CookieJar>,
+    /// The responder demands tokens (it's "under load").
+    cookies: Option<TokenJar>,
     messages: [Vec<u8>; 3],
     received_by_initiator: Vec<Received>,
     received_by_responder: Vec<Received>,
@@ -41,8 +45,22 @@ struct Sim {
     sent: [u64; 2],
 }
 
-fn addr() -> SocketAddr {
-    "[2001:db8::1]:4242".parse().unwrap()
+/// The initiator's address, as the responder sees it.
+fn i_addr() -> Endpoint {
+    "[2001:db8::1]:4242".parse::<SocketAddr>().unwrap().into()
+}
+
+/// The responder's address, as the initiator sees it.
+fn r_addr() -> Endpoint {
+    "[2001:db8::2]:4242".parse::<SocketAddr>().unwrap().into()
+}
+
+/// The responder's path through a relay, as the initiator sees it.
+fn r_relay() -> Endpoint {
+    Endpoint::Relay {
+        relay: "fd00::5".parse().unwrap(),
+        peer: "fd00::2".parse().unwrap(),
+    }
 }
 
 fn message(len: usize, seed: u8) -> Vec<u8> {
@@ -65,11 +83,12 @@ impl Sim {
             initiator: HandshakeTransport::initiator(
                 [7; 8],
                 messages[0].clone(),
+                vec![r_addr()],
                 Config::default(),
                 start,
             ),
             responder: None,
-            responder_id: [9; 8],
+            token: [9; 16],
             in_flight: Vec::new(),
             rng: 0x1234_5678_9abc_def1,
             latency: Duration::from_millis(20),
@@ -129,10 +148,12 @@ impl Sim {
     }
 
     fn flush(&mut self) {
-        while let Some(p) = self.initiator.poll_transmit() {
+        while let Some((to, p)) = self.initiator.poll_transmit() {
+            assert_eq!(to, r_addr());
             self.transmit(Dir::ToResponder, p);
         }
-        while let Some(p) = self.responder.as_mut().and_then(|r| r.poll_transmit()) {
+        while let Some((to, p)) = self.responder.as_mut().and_then(|r| r.poll_transmit()) {
+            assert_eq!(to, i_addr());
             self.transmit(Dir::ToInitiator, p);
         }
     }
@@ -140,7 +161,7 @@ impl Sim {
     fn deliver(&mut self, dir: Dir, bytes: Vec<u8>) {
         match dir {
             Dir::ToInitiator => {
-                if let Some(received) = self.initiator.handle_packet(&bytes, self.now) {
+                if let Some(received) = self.initiator.handle_packet(r_addr(), &bytes, self.now) {
                     assert_eq!(received.message, 2);
                     self.received_by_initiator.push(received);
                     self.initiator.send(self.messages[2].clone(), self.now);
@@ -155,14 +176,13 @@ impl Sim {
                     }
                     if let Some(jar) = self.cookies.as_mut() {
                         let id = packet.header.handshake_id;
-                        if !jar.check(self.now, addr(), &id, &packet.header.cookie) {
-                            let cookie = jar.make(self.now, addr(), &id);
+                        if !jar.check(self.now, &i_addr(), &id, &packet.header.token) {
+                            let token = jar.make(self.now, &i_addr(), &id);
                             let reply = Packet {
                                 header: Header {
                                     message: 1,
                                     handshake_id: id,
-                                    responder_id: NO_RESPONDER_ID,
-                                    cookie,
+                                    token,
                                 },
                                 body: Body::Cookie,
                             };
@@ -173,22 +193,24 @@ impl Sim {
                             ));
                             return;
                         }
+                        self.token = packet.header.token;
                     }
-                    self.responder = Some(HandshakeTransport::responder(
+                    let mut responder = HandshakeTransport::responder(
                         packet.header.handshake_id,
-                        self.responder_id,
                         Config::default(),
                         self.now,
-                    ));
+                    );
+                    assert!(responder.add_endpoint(i_addr(), self.token));
+                    self.responder = Some(responder);
                 }
                 if packet.header.handshake_id == self.initiator.handshake_id() {
                     self.responder_received += bytes.len() as u64;
                 }
-                if packet.header.responder_id == self.responder_id {
+                if packet.header.token == self.token {
                     self.validated = true;
                 }
                 let responder = self.responder.as_mut().unwrap();
-                if let Some(received) = responder.handle_packet(&bytes, self.now) {
+                if let Some(received) = responder.handle_packet(i_addr(), &bytes, self.now) {
                     if received.message == 1 {
                         responder.send(self.messages[1].clone(), self.now);
                     }
@@ -366,13 +388,13 @@ fn responder_waits_for_address_proof() {
 #[test]
 fn spoofed_acks_are_ignored() {
     let start = Instant::now();
-    let mut r = HandshakeTransport::responder([7; 8], [9; 8], Config::default(), start);
+    let mut r = HandshakeTransport::responder([7; 8], Config::default(), start);
+    r.add_endpoint(i_addr(), [9; 16]);
     let msg1 = Packet {
         header: Header {
             message: 1,
             handshake_id: [7; 8],
-            responder_id: NO_RESPONDER_ID,
-            cookie: NO_COOKIE,
+            token: NO_TOKEN,
         },
         body: Body::Fragment {
             index: 0,
@@ -381,18 +403,17 @@ fn spoofed_acks_are_ignored() {
         },
     }
     .to_vec();
-    assert!(r.handle_packet(&msg1, start).is_some());
+    assert!(r.handle_packet(i_addr(), &msg1, start).is_some());
     r.send(vec![2; 1000], start);
     assert!(r.poll_transmit().is_some());
     assert!(r.poll_transmit().is_none());
-    // an attacker without the responder ID claims nothing arrived
-    let ack = |responder_id| {
+    // an attacker without the token claims nothing arrived
+    let ack = |token| {
         Packet {
             header: Header {
                 message: 2,
                 handshake_id: [7; 8],
-                responder_id,
-                cookie: NO_COOKIE,
+                token,
             },
             body: Body::Ack {
                 count: 1,
@@ -401,21 +422,21 @@ fn spoofed_acks_are_ignored() {
         }
         .to_vec()
     };
-    r.handle_packet(&ack(NO_RESPONDER_ID), start);
-    r.handle_packet(&ack([8; 8]), start);
+    r.handle_packet(i_addr(), &ack(NO_TOKEN), start);
+    r.handle_packet(i_addr(), &ack([8; 16]), start);
     assert!(
         r.poll_transmit().is_none(),
         "spoofed ACK triggered a retransmission"
     );
     // the real initiator's ACK does
-    r.handle_packet(&ack([9; 8]), start);
+    r.handle_packet(i_addr(), &ack([9; 16]), start);
     assert!(r.poll_transmit().is_some());
 }
 
 #[test]
 fn cookie_round_trip() {
     let mut sim = Sim::paranoid();
-    sim.cookies = Some(CookieJar::new(sim.start));
+    sim.cookies = Some(TokenJar::new(sim.start));
     let took = sim.run();
     sim.assert_complete();
     // one extra round trip for the cookie
@@ -477,14 +498,14 @@ fn rejects_oversized_messages() {
         max_message: 2 * FRAGMENT_PAYLOAD,
         ..Config::default()
     };
-    let mut r = HandshakeTransport::responder([7; 8], [9; 8], config, start);
+    let mut r = HandshakeTransport::responder([7; 8], config, start);
+    r.add_endpoint(i_addr(), [9; 16]);
     let fragment = |count| {
         Packet {
             header: Header {
                 message: 1,
                 handshake_id: [7; 8],
-                responder_id: NO_RESPONDER_ID,
-                cookie: NO_COOKIE,
+                token: NO_TOKEN,
             },
             body: Body::Fragment {
                 index: count - 1,
@@ -494,20 +515,25 @@ fn rejects_oversized_messages() {
         }
         .to_vec()
     };
-    assert!(r.handle_packet(&fragment(3), start).is_none());
-    assert!(r.handle_packet(&fragment(1), start).is_some());
+    assert!(r.handle_packet(i_addr(), &fragment(3), start).is_none());
+    assert!(r.handle_packet(i_addr(), &fragment(1), start).is_some());
 }
 
 #[test]
 fn foreign_handshake_ids_are_ignored() {
     let start = Instant::now();
-    let mut i = HandshakeTransport::initiator([7; 8], vec![1; 100], Config::default(), start);
+    let mut i = HandshakeTransport::initiator(
+        [7; 8],
+        vec![1; 100],
+        vec![r_addr()],
+        Config::default(),
+        start,
+    );
     let foreign = Packet {
         header: Header {
             message: 2,
             handshake_id: [8; 8],
-            responder_id: [9; 8],
-            cookie: NO_COOKIE,
+            token: [9; 16],
         },
         body: Body::Fragment {
             index: 0,
@@ -516,7 +542,270 @@ fn foreign_handshake_ids_are_ignored() {
         },
     }
     .to_vec();
-    assert!(i.handle_packet(&foreign, start).is_none());
+    assert!(i.handle_packet(r_addr(), &foreign, start).is_none());
     // message 1 is still unacknowledged
     assert!(i.poll_transmit().is_some());
+}
+
+/// The initiator's path through a relay, as the responder sees it.
+fn i_relay() -> Endpoint {
+    Endpoint::Relay {
+        relay: "fd00::5".parse().unwrap(),
+        peer: "fd00::1".parse().unwrap(),
+    }
+}
+
+/// Two paths between an initiator and a responder: 0 is direct, 1 goes
+/// through a relay.
+struct TwoPaths {
+    now: Instant,
+    initiator: HandshakeTransport,
+    responder: HandshakeTransport,
+    messages: [Vec<u8>; 3],
+    /// Received by the initiator and the responder.
+    received: [Vec<u8>; 3],
+    /// Packets sent towards the initiator / the responder, by path.
+    sent: [[u64; 2]; 2],
+}
+
+const PATH_TOKENS: [Token; 2] = [[9; 16], [10; 16]];
+
+impl TwoPaths {
+    fn new() -> TwoPaths {
+        let now = Instant::now();
+        let messages = [message(5000, 1), message(7000, 2), message(3000, 3)];
+        TwoPaths {
+            now,
+            initiator: HandshakeTransport::initiator(
+                [7; 8],
+                messages[0].clone(),
+                vec![r_addr(), r_relay()],
+                Config::default(),
+                now,
+            ),
+            responder: HandshakeTransport::responder([7; 8], Config::default(), now),
+            messages,
+            received: Default::default(),
+            sent: [[0; 2]; 2],
+        }
+    }
+
+    /// Exchange packets until there are none left; `keep` decides which
+    /// arrive: (towards the responder, path, packet).
+    fn pump(&mut self, mut keep: impl FnMut(bool, usize, &Packet) -> bool) {
+        for _ in 0..1000 {
+            let mut any = false;
+            while let Some((to, bytes)) = self.initiator.poll_transmit() {
+                any = true;
+                let path = usize::from(to != r_addr());
+                assert_eq!(to, [r_addr(), r_relay()][path]);
+                self.sent[1][path] += 1;
+                if !keep(true, path, &Packet::parse(&bytes).unwrap()) {
+                    continue;
+                }
+                let src = [i_addr(), i_relay()][path];
+                if !self.responder.has_endpoint(&src) {
+                    // what the control thread does for message 1 on a new path
+                    let packet = Packet::parse(&bytes).unwrap();
+                    if packet.header.message != 1 {
+                        continue;
+                    }
+                    self.responder.add_endpoint(src, PATH_TOKENS[path]);
+                }
+                if let Some(r) = self.responder.handle_packet(src, &bytes, self.now) {
+                    if r.message == 1 {
+                        self.responder.send(self.messages[1].clone(), self.now);
+                    }
+                    self.received[usize::from(r.message) - 1] = r.data;
+                }
+            }
+            while let Some((to, bytes)) = self.responder.poll_transmit() {
+                any = true;
+                let path = usize::from(to != i_addr());
+                assert_eq!(to, [i_addr(), i_relay()][path]);
+                self.sent[0][path] += 1;
+                if !keep(false, path, &Packet::parse(&bytes).unwrap()) {
+                    continue;
+                }
+                let src = [r_addr(), r_relay()][path];
+                if let Some(r) = self.initiator.handle_packet(src, &bytes, self.now) {
+                    self.initiator.send(self.messages[2].clone(), self.now);
+                    self.received[1] = r.data;
+                }
+            }
+            if !any {
+                return;
+            }
+            self.now += Duration::from_millis(20);
+            self.initiator.handle_timeout(self.now);
+            self.responder.handle_timeout(self.now);
+        }
+        panic!("didn't settle");
+    }
+
+    fn assert_complete(&self) {
+        assert!(self.initiator.is_done() && self.responder.is_done());
+        assert_eq!(self.received, self.messages);
+    }
+}
+
+#[test]
+fn message_1_goes_to_all_paths_and_the_first_answer_locks() {
+    let mut t = TwoPaths::new();
+    // the direct path doesn't work
+    t.pump(|_, path, _| path == 1);
+    t.assert_complete();
+    assert_eq!(t.initiator.endpoint(), Some(r_relay()));
+    assert_eq!(t.responder.endpoint(), Some(i_relay()));
+    // message 1 went both ways once; after the answer, only the relay
+    let fragments = fragment_count(5000) as u64;
+    assert_eq!(t.sent[1][0], fragments);
+    assert_eq!(t.sent[1][1], fragments + fragment_count(3000) as u64);
+}
+
+#[test]
+fn messages_are_combined_from_all_paths() {
+    let mut t = TwoPaths::new();
+    // each path loses every other fragment, in a different phase, until
+    // the handshake is locked
+    t.pump(|_, path, p| match p.body {
+        Body::Fragment { index, .. } if p.header.message < 3 => usize::from(index) % 2 == path,
+        _ => true,
+    });
+    t.assert_complete();
+}
+
+#[test]
+fn responder_answers_every_path_and_locks_to_the_first_proof() {
+    let mut t = TwoPaths::new();
+    // message 1 arrives on both paths; the initiator only hears the
+    // responder through the relay
+    t.pump(|to_responder, path, _| to_responder || path == 1);
+    t.assert_complete();
+    // message 2 went out on both paths (within each one's limit), and the
+    // rest only through the relay
+    assert!(t.sent[0][0] > 0);
+    assert_eq!(t.responder.endpoint(), Some(i_relay()));
+}
+
+#[test]
+fn responder_amplification_limit_is_per_path() {
+    let start = Instant::now();
+    let mut r = HandshakeTransport::responder([7; 8], Config::default(), start);
+    r.add_endpoint(i_addr(), PATH_TOKENS[0]);
+    let msg1 = |index, payload: &[u8]| {
+        Packet {
+            header: Header {
+                message: 1,
+                handshake_id: [7; 8],
+                token: NO_TOKEN,
+            },
+            body: Body::Fragment {
+                index,
+                count: 2,
+                payload,
+            },
+        }
+        .to_vec()
+    };
+    // almost all of message 1 comes directly, a tiny last fragment through
+    // the relay
+    r.handle_packet(i_addr(), &msg1(0, &[1; FRAGMENT_PAYLOAD]), start);
+    r.add_endpoint(i_relay(), PATH_TOKENS[1]);
+    let small = msg1(1, &[1; 10]);
+    assert!(r.handle_packet(i_relay(), &small, start).is_some());
+    r.send(vec![2; 20_000], start);
+    let mut sent = [0u64; 2];
+    while let Some((to, bytes)) = r.poll_transmit() {
+        sent[usize::from(to == i_relay())] += bytes.len() as u64;
+    }
+    let budget = |received: usize| 3 * received as u64;
+    assert!(sent[0] > 0 && sent[0] <= budget(HEADER_LEN + 4 + FRAGMENT_PAYLOAD));
+    assert!(sent[1] <= budget(small.len()));
+}
+
+#[test]
+fn cookies_dont_lock_and_only_affect_their_path() {
+    let start = Instant::now();
+    let mut i = HandshakeTransport::initiator(
+        [7; 8],
+        vec![1; 100],
+        vec![r_addr(), r_relay()],
+        Config::default(),
+        start,
+    );
+    while i.poll_transmit().is_some() {}
+    let cookie = Packet {
+        header: Header {
+            message: 1,
+            handshake_id: [7; 8],
+            token: [5; 16],
+        },
+        body: Body::Cookie,
+    }
+    .to_vec();
+    i.handle_packet(r_relay(), &cookie, start);
+    assert!(!i.is_locked());
+    // message 1 again, with the token, to that path only
+    let (to, bytes) = i.poll_transmit().unwrap();
+    assert_eq!(to, r_relay());
+    assert_eq!(Packet::parse(&bytes).unwrap().header.token, [5; 16]);
+    assert!(i.poll_transmit().is_none());
+}
+
+#[test]
+fn tokens_are_fixed_once_message_2_arrives() {
+    let start = Instant::now();
+    let mut i = HandshakeTransport::initiator(
+        [7; 8],
+        vec![1; 100],
+        vec![r_addr(), r_relay()],
+        Config::default(),
+        start,
+    );
+    while i.poll_transmit().is_some() {}
+    let packet = |token, body| {
+        Packet {
+            header: Header {
+                message: if matches!(body, Body::Cookie) { 1 } else { 2 },
+                handshake_id: [7; 8],
+                token,
+            },
+            body,
+        }
+        .to_vec()
+    };
+    let fragment = |index| Body::Fragment {
+        index,
+        count: 3,
+        payload: &[2; FRAGMENT_PAYLOAD],
+    };
+    i.handle_packet(r_addr(), &packet([5; 16], fragment(0)), start);
+    assert_eq!(i.endpoint(), Some(r_addr()));
+    // a different token on the locked path, or a late cookie: ignored
+    i.handle_packet(r_addr(), &packet([6; 16], fragment(1)), start);
+    i.handle_packet(r_addr(), &packet([6; 16], Body::Cookie), start);
+    i.handle_timeout(start + Duration::from_millis(20));
+    let (to, ack) = i.poll_transmit().unwrap();
+    assert_eq!(to, r_addr());
+    let ack = Packet::parse(&ack).unwrap();
+    assert_eq!(ack.header.token, [5; 16]);
+    assert_eq!(
+        ack.body,
+        Body::Ack {
+            count: 3,
+            bitmap: &[0b001]
+        }
+    );
+    // other paths may still deliver fragments
+    i.handle_packet(r_relay(), &packet([7; 16], fragment(1)), start);
+    i.handle_timeout(start + Duration::from_millis(40));
+    let (_, ack) = i.poll_transmit().unwrap();
+    assert_eq!(
+        Packet::parse(&ack).unwrap().body,
+        Body::Ack {
+            count: 3,
+            bitmap: &[0b011]
+        }
+    );
 }

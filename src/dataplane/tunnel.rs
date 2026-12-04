@@ -29,8 +29,10 @@ use crate::{
 pub const OUTER_PACKET_TYPE_DATA: u8 = 3;
 /// Hole punching: opens NAT mappings, dropped on receipt.
 pub const OUTER_PACKET_TYPE_PUNCH: u8 = 4;
-/// type (1) | reserved (3) | tunnel ID (4) | counter (8)
+/// type (1) | flags (1) | reserved (2) | tunnel ID (4) | counter (8)
 pub const HEADER_LEN: usize = 16;
+/// Header flag: the sender sent the packet through a relay.
+pub const FLAG_RELAYED: u8 = 0x01;
 /// Header plus authentication tag.
 pub const OVERHEAD: usize = HEADER_LEN + TAG_LEN;
 /// The maximum ciphertext length of a single data packet.
@@ -71,25 +73,45 @@ impl TunnelId {
     }
 }
 
-/// Encode a data packet header. The reserved bytes are always zero.
-pub fn encode_header(remote_id: TunnelId, counter: u64) -> [u8; HEADER_LEN] {
+/// Encode a data packet header; `relayed` says whether the packet is sent
+/// through a relay. The reserved bits and bytes are always zero.
+pub fn encode_header(remote_id: TunnelId, counter: u64, relayed: bool) -> [u8; HEADER_LEN] {
     let mut header = [0u8; HEADER_LEN];
     header[0] = OUTER_PACKET_TYPE_DATA;
+    if relayed {
+        header[1] = FLAG_RELAYED;
+    }
     header[4..8].copy_from_slice(&remote_id.raw().to_le_bytes());
     header[8..16].copy_from_slice(&counter.to_le_bytes());
     header
 }
 
-/// Decode the tunnel ID and counter of a data packet. Returns `None` if
-/// this is not a data packet or too short to hold header and tag. Reserved
-/// bytes are not checked here: they are authenticated as associated data.
-pub fn decode_header(packet: &[u8]) -> Option<(TunnelId, u64)> {
-    if packet.len() < OVERHEAD || packet[0] != OUTER_PACKET_TYPE_DATA {
+/// The fields of a data packet header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DataHeader {
+    pub id: TunnelId,
+    pub counter: u64,
+    /// The sender sent the packet through a relay.
+    pub relayed: bool,
+}
+
+/// Decode a data packet header. Returns `None` if this is not a data
+/// packet, it is too short to hold header and tag, or reserved bits or
+/// bytes aren't zero (so that a later version can give them a meaning that
+/// we don't silently misread).
+pub fn decode_header(packet: &[u8]) -> Option<DataHeader> {
+    if packet.len() < OVERHEAD
+        || packet[0] != OUTER_PACKET_TYPE_DATA
+        || packet[1] & !FLAG_RELAYED != 0
+        || packet[2..4] != [0, 0]
+    {
         return None;
     }
-    let id = u32::from_le_bytes(packet[4..8].try_into().unwrap());
-    let counter = u64::from_le_bytes(packet[8..16].try_into().unwrap());
-    Some((TunnelId(id), counter))
+    Some(DataHeader {
+        id: TunnelId(u32::from_le_bytes(packet[4..8].try_into().unwrap())),
+        counter: u64::from_le_bytes(packet[8..16].try_into().unwrap()),
+        relayed: packet[1] & FLAG_RELAYED != 0,
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -256,11 +278,12 @@ impl DataTunnel {
     /// `[header space | plaintext | tag space]`, i.e. `HEADER_LEN` bytes,
     /// the plaintext, and `TAG_LEN` bytes. Header and tag are written here.
     /// `counter` must come from `reserve_counters` and be used only once.
-    pub fn seal(&self, counter: u64, packet: &mut [u8]) {
+    /// `relayed` must say whether the packet goes through a relay.
+    pub fn seal(&self, counter: u64, packet: &mut [u8], relayed: bool) {
         assert!(packet.len() >= OVERHEAD);
         assert!(packet.len() - HEADER_LEN <= MAX_CIPHERTEXT_LEN);
         let (header, rest) = packet.split_at_mut(HEADER_LEN);
-        header.copy_from_slice(&encode_header(self.remote_id, counter));
+        header.copy_from_slice(&encode_header(self.remote_id, counter, relayed));
         let (payload, tag) = rest.split_at_mut(rest.len() - TAG_LEN);
         tag.copy_from_slice(&self.send.key.seal(counter, header, payload));
     }
@@ -269,7 +292,7 @@ impl DataTunnel {
     /// already looked up this tunnel by the ID in the header. On success,
     /// returns the decrypted payload (between header and tag).
     pub fn open<'a>(&self, packet: &'a mut [u8]) -> Result<&'a mut [u8], RecvError> {
-        let (id, counter) = decode_header(packet).ok_or(RecvError::Malformed)?;
+        let DataHeader { id, counter, .. } = decode_header(packet).ok_or(RecvError::Malformed)?;
         if id != self.id || packet.len() - HEADER_LEN > MAX_CIPHERTEXT_LEN {
             return Err(RecvError::Malformed);
         }
@@ -453,15 +476,35 @@ mod tests {
 
     #[test]
     fn header_layout() {
-        let h = encode_header(TunnelId::from_raw(0x0403_0201), 0x0c0b_0a09_0807_0605);
+        let id = TunnelId::from_raw(0x0403_0201);
+        let h = encode_header(id, 0x0c0b_0a09_0807_0605, false);
         assert_eq!(h, [3, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
         let mut p = h.to_vec();
         p.extend_from_slice(&[0u8; TAG_LEN]);
+        let header = DataHeader {
+            id,
+            counter: 0x0c0b_0a09_0807_0605,
+            relayed: false,
+        };
+        assert_eq!(decode_header(&p), Some(header));
+        assert_eq!(decode_header(&p[..OVERHEAD - 1]), None);
+        // the relayed flag
+        let relayed = encode_header(id, 0x0c0b_0a09_0807_0605, true);
+        assert_eq!(relayed[1], FLAG_RELAYED);
+        p[..HEADER_LEN].copy_from_slice(&relayed);
         assert_eq!(
             decode_header(&p),
-            Some((TunnelId::from_raw(0x0403_0201), 0x0c0b_0a09_0807_0605))
+            Some(DataHeader {
+                relayed: true,
+                ..header
+            })
         );
-        assert_eq!(decode_header(&p[..OVERHEAD - 1]), None);
+        // reserved bits and bytes must be zero
+        for (i, bit) in [(1, 0x02), (1, 0x80), (2, 0x01), (3, 0x80)] {
+            let mut q = p.clone();
+            q[i] |= bit;
+            assert_eq!(decode_header(&q), None, "byte {i} bit {bit:#x}");
+        }
         p[0] = 1;
         assert_eq!(decode_header(&p), None);
     }
@@ -471,8 +514,8 @@ mod tests {
         let (a, b) = pair();
         let mut p = packet(b"inner packet");
         let c = a.reserve_counters(1).unwrap();
-        a.seal(c, &mut p);
-        assert_eq!(decode_header(&p), Some((B, 0)));
+        a.seal(c, &mut p, false);
+        assert_eq!(decode_header(&p).map(|h| (h.id, h.counter)), Some((B, 0)));
         assert_eq!(b.open(&mut p).unwrap(), b"inner packet");
     }
 
@@ -480,7 +523,7 @@ mod tests {
     fn rejects_replays() {
         let (a, b) = pair();
         let mut p = packet(b"x");
-        a.seal(a.reserve_counters(1).unwrap(), &mut p);
+        a.seal(a.reserve_counters(1).unwrap(), &mut p, false);
         let copy = p.clone();
         b.open(&mut p).unwrap();
         let mut p = copy;
@@ -491,7 +534,7 @@ mod tests {
     fn rejects_tampering_and_wrong_tunnel() {
         let (a, b) = pair();
         let mut p = packet(b"payload");
-        a.seal(a.reserve_counters(1).unwrap(), &mut p);
+        a.seal(a.reserve_counters(1).unwrap(), &mut p, false);
 
         // reserved byte, counter, ciphertext, tag
         for i in [1, 8, HEADER_LEN, p.len() - 1] {
@@ -540,7 +583,7 @@ mod tests {
         a.send.max_packets = 1024;
         let seal_and_open = |counter: u64| {
             let mut p = packet(b"x");
-            b.seal(counter, &mut p);
+            b.seal(counter, &mut p, false);
             a.open(&mut p).unwrap();
         };
         seal_and_open(700);
@@ -558,7 +601,7 @@ mod tests {
         let (a, mut b) = pair();
         b.recv.max_failed = 4;
         let mut p = packet(b"x");
-        a.seal(a.reserve_counters(1).unwrap(), &mut p);
+        a.seal(a.reserve_counters(1).unwrap(), &mut p, false);
         let mut bad = p.clone();
         let last = bad.len() - 1;
         bad[last] ^= 1;
@@ -578,7 +621,7 @@ mod tests {
     fn closed_tunnel_refuses_everything() {
         let (a, b) = pair();
         let mut p = packet(b"x");
-        a.seal(a.reserve_counters(1).unwrap(), &mut p);
+        a.seal(a.reserve_counters(1).unwrap(), &mut p, false);
         a.close();
         b.close();
         assert_eq!(a.reserve_counters(1), None);
@@ -611,7 +654,7 @@ mod tests {
                 s.spawn(move || {
                     for _ in 0..PER_THREAD {
                         let mut p = packet(b"data");
-                        a.seal(a.reserve_counters(1).unwrap(), &mut p);
+                        a.seal(a.reserve_counters(1).unwrap(), &mut p, false);
                         // send everything twice to provoke replay races
                         tx.send(p.clone()).unwrap();
                         tx.send(p).unwrap();
@@ -629,7 +672,7 @@ mod tests {
                 let (b, accepted, packets) = (&b, &accepted, &packets);
                 s.spawn(move || {
                     for p in packets.iter().skip(t).step_by(4) {
-                        let (_, counter) = decode_header(p).unwrap();
+                        let counter = decode_header(p).unwrap().counter;
                         if b.open(&mut p.clone()).is_ok() {
                             accepted[counter as usize].fetch_add(1, Ordering::Relaxed);
                         }

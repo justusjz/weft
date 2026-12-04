@@ -20,13 +20,12 @@ use crate::{
         kem::Suite,
         message::Message,
         packet::{
-            Body, FRAGMENT_PAYLOAD, HandshakeId, Header, NO_COOKIE, NO_RESPONDER_ID, Packet,
-            ResponderId, fragment_count,
+            Body, FRAGMENT_PAYLOAD, HandshakeId, Header, NO_TOKEN, Packet, Token, fragment_count,
         },
         sign::{MLDSA44_ED25519, SigningKey},
         transport::{Config, HandshakeTransport, Received},
     },
-    dataplane::{aead::AeadAlgorithm, firewall::Flow},
+    dataplane::{aead::AeadAlgorithm, endpoint::Endpoint, firewall::Flow},
     node::dns,
 };
 
@@ -167,24 +166,48 @@ pub fn respond(data: &[u8]) {
     }
 }
 
-/// The handshake ID and responder ID of the fuzzed transport. Fixed, so that
-/// the fuzzer can find them (in reality, both are random).
+/// The handshake ID of the fuzzed transport, and the responder's tokens for
+/// its two paths. Fixed, so that the fuzzer can find them (in reality, the
+/// ID is random and the tokens are MACs).
 pub const HANDSHAKE_ID: HandshakeId = [7; 8];
-pub const RESPONDER_ID: ResponderId = [9; 8];
+pub const TOKENS: [Token; 2] = [[9; 16], [10; 16]];
 
-/// A responder's handshake transport, driven by the fuzzer one step at a
-/// time. After every step, it checks that the transport stays within its
-/// amplification limit (until the initiator proved its address, at most
-/// three times what it received) and its memory bounds.
-pub struct Transport {
-    inner: HandshakeTransport,
-    now: Instant,
+/// The two paths of the fuzzed transport, e.g. a direct one and one through
+/// a relay.
+fn path_endpoint(path: bool) -> Endpoint {
+    if path {
+        Endpoint::Relay {
+            relay: Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 5),
+            peer: Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1),
+        }
+    } else {
+        "[2001:db8::1]:4242"
+            .parse::<std::net::SocketAddr>()
+            .unwrap()
+            .into()
+    }
+}
+
+/// What a path of the fuzzed transport received and sent.
+#[derive(Default)]
+struct PathStats {
     /// Bytes we fed it (counting everything, also what it rejected).
     received: u64,
     /// Bytes it sent.
     sent: u64,
-    /// Whether a packet with our responder ID arrived (the address proof).
+    /// Whether a packet with the path's token arrived (the address proof).
     validated: bool,
+}
+
+/// A responder's handshake transport with two paths, driven by the fuzzer
+/// one step at a time. After every step, it checks that the transport stays
+/// within its amplification limit on every path (until the initiator
+/// proved that path's address, at most three times what it received there)
+/// and its memory bounds.
+pub struct Transport {
+    inner: HandshakeTransport,
+    now: Instant,
+    paths: [PathStats; 2],
     message_1: bool,
     replied: bool,
 }
@@ -192,17 +215,13 @@ pub struct Transport {
 impl Default for Transport {
     fn default() -> Self {
         let now = Instant::now();
+        let mut inner = HandshakeTransport::responder(HANDSHAKE_ID, Config::default(), now);
+        assert!(inner.add_endpoint(path_endpoint(false), TOKENS[0]));
+        assert!(inner.add_endpoint(path_endpoint(true), TOKENS[1]));
         Transport {
-            inner: HandshakeTransport::responder(
-                HANDSHAKE_ID,
-                RESPONDER_ID,
-                Config::default(),
-                now,
-            ),
+            inner,
             now,
-            received: 0,
-            sent: 0,
-            validated: false,
+            paths: Default::default(),
             message_1: false,
             replied: false,
         }
@@ -210,13 +229,17 @@ impl Default for Transport {
 }
 
 impl Transport {
-    /// A packet from the initiator.
-    pub fn packet(&mut self, bytes: &[u8]) {
-        self.received += bytes.len() as u64;
-        if Packet::parse(bytes).is_some_and(|p| p.header.responder_id == RESPONDER_ID) {
-            self.validated = true;
+    /// A packet from the initiator, on one of the two paths.
+    pub fn packet(&mut self, path: bool, bytes: &[u8]) {
+        let stats = &mut self.paths[usize::from(path)];
+        stats.received += bytes.len() as u64;
+        if Packet::parse(bytes).is_some_and(|p| p.header.token == TOKENS[usize::from(path)]) {
+            stats.validated = true;
         }
-        if let Some(Received { message, data }) = self.inner.handle_packet(bytes, self.now) {
+        if let Some(Received { message, data }) =
+            self.inner
+                .handle_packet(path_endpoint(path), bytes, self.now)
+        {
             assert!((1..=3).contains(&message));
             assert!(data.len() <= Config::default().max_message);
             self.message_1 |= message == 1;
@@ -242,25 +265,52 @@ impl Transport {
     }
 
     fn drain(&mut self) {
-        while let Some(packet) = self.inner.poll_transmit() {
-            assert!(Packet::parse(&packet).is_some(), "sent an invalid packet");
-            self.sent += packet.len() as u64;
+        while let Some((to, packet)) = self.inner.poll_transmit() {
+            let parsed = Packet::parse(&packet).expect("sent an invalid packet");
+            let path = if to == path_endpoint(false) {
+                false
+            } else {
+                assert_eq!(to, path_endpoint(true), "sent to an unknown endpoint");
+                true
+            };
+            assert_eq!(parsed.header.token, TOKENS[usize::from(path)]);
+            self.paths[usize::from(path)].sent += packet.len() as u64;
         }
-        assert!(
-            self.validated || self.sent <= 3 * self.received,
-            "amplification: sent {} for {} received",
-            self.sent,
-            self.received
-        );
+        for (i, stats) in self.paths.iter().enumerate() {
+            assert!(
+                stats.validated || stats.sent <= 3 * stats.received,
+                "amplification on path {i}: sent {} for {} received",
+                stats.sent,
+                stats.received
+            );
+        }
         let max = 3 * fragment_count(Config::default().max_message) * FRAGMENT_PAYLOAD;
         assert!(self.inner.reassembly_bytes() <= max);
     }
+
+    #[cfg(test)]
+    fn sent(&self) -> u64 {
+        self.paths.iter().map(|p| p.sent).sum()
+    }
+
+    #[cfg(test)]
+    fn received(&self) -> u64 {
+        self.paths.iter().map(|p| p.received).sum()
+    }
 }
 
-/// A fragment of a message to the fuzzed transport, with its handshake ID.
-pub fn fragment(message: u8, index: u16, count: u16, payload: &[u8], validated: bool) -> Vec<u8> {
+/// A fragment of a message to the fuzzed transport, with its handshake ID,
+/// and the token of `path` if `validated`.
+pub fn fragment(
+    message: u8,
+    index: u16,
+    count: u16,
+    payload: &[u8],
+    path: bool,
+    validated: bool,
+) -> Vec<u8> {
     Packet {
-        header: header(message, validated),
+        header: header(message, path, validated),
         body: Body::Fragment {
             index,
             count,
@@ -270,25 +320,25 @@ pub fn fragment(message: u8, index: u16, count: u16, payload: &[u8], validated: 
     .to_vec()
 }
 
-/// An acknowledgement to the fuzzed transport, with its handshake ID.
-pub fn ack(message: u8, count: u16, bitmap: &[u8], validated: bool) -> Vec<u8> {
+/// An acknowledgement to the fuzzed transport, with its handshake ID, and
+/// the token of `path` if `validated`.
+pub fn ack(message: u8, count: u16, bitmap: &[u8], path: bool, validated: bool) -> Vec<u8> {
     Packet {
-        header: header(message, validated),
+        header: header(message, path, validated),
         body: Body::Ack { count, bitmap },
     }
     .to_vec()
 }
 
-fn header(message: u8, validated: bool) -> Header {
+fn header(message: u8, path: bool, validated: bool) -> Header {
     Header {
         message,
         handshake_id: HANDSHAKE_ID,
-        responder_id: if validated {
-            RESPONDER_ID
+        token: if validated {
+            TOKENS[usize::from(path)]
         } else {
-            NO_RESPONDER_ID
+            NO_TOKEN
         },
-        cookie: NO_COOKIE,
     }
 }
 
@@ -308,6 +358,7 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         1,
         &message_1[..message_1.len().min(FRAGMENT_PAYLOAD)],
         false,
+        false,
     );
     let message = Message::Query {
         overlay: "fd00::2".parse().unwrap(),
@@ -321,7 +372,7 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         ("respond", message_1),
         ("respond", ids.initiator.certificate.as_bytes().to_vec()),
         ("packet", first),
-        ("packet", ack(2, 3, &[0b101], true)),
+        ("packet", ack(2, 3, &[0b101], false, true)),
         ("message", message[1..].to_vec()),
         ("flow", ipv6),
         ("dns", dns_seed()),
@@ -367,7 +418,8 @@ mod tests {
             )
             .is_ok()
         );
-        // a complete exchange through the transport target
+        // a complete exchange through the transport target, with message 1
+        // arriving on both paths
         let ids = identities();
         let (_, message_1) = Initiator::start(
             &ids.initiator,
@@ -379,13 +431,14 @@ mod tests {
         let count = fragment_count(message_1.len()) as u16;
         let mut transport = Transport::default();
         for (i, chunk) in message_1.chunks(FRAGMENT_PAYLOAD).enumerate() {
-            transport.packet(&fragment(1, i as u16, count, chunk, false));
+            let path = i % 2 == 1;
+            transport.packet(path, &fragment(1, i as u16, count, chunk, path, false));
         }
         assert!(transport.message_1);
         transport.advance(20);
         transport.reply(50_000);
-        assert!(transport.sent > 0 && transport.sent <= 3 * transport.received);
-        transport.packet(&ack(2, 42, &[0xff; 6], true));
+        assert!(transport.sent() > 0 && transport.sent() <= 3 * transport.received());
+        transport.packet(true, &ack(2, 42, &[0xff; 6], true, true));
         transport.advance(1000);
     }
 

@@ -16,7 +16,7 @@
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 use crate::dataplane::{
-    endpoint::UdpEndpoint,
+    endpoint::{Endpoint, UdpEndpoint},
     firewall::{Conntrack, Verdict, check_outbound},
     icmp::{
         self, ADMINISTRATIVELY_PROHIBITED, DESTINATION_UNREACHABLE, IPV6_MIN_MTU, PACKET_TOO_BIG,
@@ -367,7 +367,7 @@ fn send_via(
         write_send_header(header, dst, datagram_len);
         let inner = &mut datagram[prefix..prefix + inner_len];
         inner[HEADER_LEN..HEADER_LEN + packet.len()].copy_from_slice(packet);
-        tunnel.seal(counter, inner);
+        tunnel.seal(counter, inner, relay.is_some());
         if let (Some((r, peer)), Some(rc)) = (relay, relay_counter) {
             seal_for_relay(r, FORWARD, peer, datagram, inner_len, rc);
         }
@@ -471,7 +471,11 @@ fn send_via(
     }
     for (i, slot) in slots.iter_mut().enumerate() {
         let len = OVERHEAD + sizes[i];
-        tunnel.seal(counter + i as u64, &mut slot[prefix..prefix + len]);
+        tunnel.seal(
+            counter + i as u64,
+            &mut slot[prefix..prefix + len],
+            relay.is_some(),
+        );
         if let (Some((r, peer)), Some(rc)) = (relay, relay_counter) {
             seal_for_relay(r, FORWARD, peer, slot, len, rc + i as u64);
         }
@@ -493,7 +497,32 @@ pub fn seal_payload(
     output: &mut Output,
     tick: u64,
 ) -> bool {
-    with_hop(table, tunnel.endpoint(), |hop| {
+    let data = !payload.is_empty();
+    seal_payload_to(
+        table,
+        tunnel,
+        tunnel.endpoint(),
+        payload,
+        data,
+        output,
+        tick,
+    )
+}
+
+/// Like `seal_payload`, but sent to `endpoint` rather than the tunnel's
+/// own, e.g. Probes and their answers (see "Path Migration" in
+/// docs/wire-format.md). `data` says whether it counts as data for the
+/// tunnel's lifecycle (keepalives and probes don't).
+pub fn seal_payload_to(
+    table: &TunnelTable,
+    tunnel: &DataTunnel,
+    endpoint: Endpoint,
+    payload: &[u8],
+    data: bool,
+    output: &mut Output,
+    tick: u64,
+) -> bool {
+    with_hop(table, endpoint, |hop| {
         let inner_len = OVERHEAD + payload.len();
         let datagram_len = inner_len + hop.overhead();
         if datagram_len > MAX_GSO_BYTES {
@@ -517,13 +546,13 @@ pub fn seal_payload(
         let prefix = hop.prefix();
         let inner = &mut datagram[prefix..prefix + inner_len];
         inner[HEADER_LEN..HEADER_LEN + payload.len()].copy_from_slice(payload);
-        tunnel.seal(counter, inner);
+        tunnel.seal(counter, inner, matches!(hop, Hop::Relay { .. }));
         if let (Hop::Relay { relay, peer, .. }, Some(rc)) = (&hop, relay_counter) {
             disable_gso(header);
             seal_for_relay(relay, FORWARD, *peer, datagram, inner_len, rc);
             relay.touch_tx(tick, true);
         }
-        tunnel.touch_tx(tick, !payload.is_empty());
+        tunnel.touch_tx(tick, data);
         true
     })
     .unwrap_or(false)
@@ -917,7 +946,7 @@ mod tests {
             assert!(group.datagrams.len() <= MAX_GSO_BYTES);
             for chunk in chunks {
                 let mut d = chunk.to_vec();
-                let (_, counter) = decode_header(&d).unwrap();
+                let counter = decode_header(&d).unwrap().counter;
                 let inner = s.peer.open(&mut d).expect("peer can decrypt").to_vec();
                 out.push((counter, inner));
             }
@@ -1127,7 +1156,7 @@ mod tests {
                 assert_eq!(payload[0], crate::dataplane::relay::FORWARD);
                 assert_eq!(&payload[1..17], &PEER.octets());
                 let mut inner = payload[17..].to_vec();
-                let (_, counter) = decode_header(&inner).unwrap();
+                let counter = decode_header(&inner).unwrap().counter;
                 let segment = s.peer.open(&mut inner).expect("the peer can decrypt");
                 segments.push((counter, segment.to_vec()));
             }
