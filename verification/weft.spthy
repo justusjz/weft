@@ -42,9 +42,14 @@ begin
  *   keys, which breaks authentication for all later handshakes in its
  *   network, but not the secrecy of past sessions: the CA key isn't used in
  *   key derivation.
- * - Within a network, each address belongs to at most one key: either an
- *   honest node's, or one the attacker registered for itself (an insider).
- *   Different networks may use the same addresses.
+ * - A network may certify several keys for the same address: an honest
+ *   node may get a new certificate (e.g. after a key rotation) while the
+ *   old one is still valid, and the CA (or a second CA a node trusts) may
+ *   certify an attacker's key for an address an honest node uses. The
+ *   lemmas authenticate addresses: they hold as long as every key the
+ *   network certified for the peer's address is an honest one that hasn't
+ *   leaked (see "Security" below). Different networks may use the same
+ *   addresses.
  * - The responder's AEAD choice is a deterministic function of the offer,
  *   pick(offer). The initiator accepts any AEAD it supports, which the model
  *   over-approximates as any AEAD at all.
@@ -98,10 +103,6 @@ macros:
   keyRI(sharedSecret, th) =
     expand(extract('weft v1', sharedSecret), <'weft v1 responder to initiator', th>)
 
-// Within a network, an address belongs to at most one key.
-restriction OneOwner:
-  "All ca a #i #j. Owner(ca, a) @ #i & Owner(ca, a) @ #j ==> #i = #j"
-
 /* ---------------------------------------------------------------- Setup */
 
 // A CA, i.e. a network.
@@ -111,21 +112,23 @@ rule CA_Setup:
   [ !CA(~caKey), Out(pk(~caKey)) ]
 
 // An honest node: it generates its signing key, and a CA certifies it. The
-// node trusts that CA, and only that one.
+// node trusts that CA, and only that one. A node may be set up several times
+// with the same address (several valid certificates, e.g. after a key
+// rotation).
 rule Node_Setup:
   [ Fr(~signingKey), !CA(~caKey) ]
-  --[ Owner(pk(~caKey), $A)
-    , Certified(pk(~caKey), $A, pk(~signingKey))
-    , Honest(pk(~caKey), $A, pk(~signingKey)) ]->
+  --[ Certified(pk(~caKey), $A, pk(~signingKey))
+    , NodeKey(pk(~caKey), $A, pk(~signingKey)) ]->
   [ !Node($A, ~signingKey, ~caKey)
   , Out(certificate($A, ~signingKey, ~caKey)) ]
 
 // An insider: the attacker gets a certificate for a key of its own choice,
-// for an address no honest node has. Only the CA's signature is sent: the
-// attacker knows the TBS already.
+// for any address, including one an honest node uses (which compromises
+// that address). Only the CA's signature is sent: the attacker knows the
+// TBS already.
 rule Insider_Setup:
   [ In(<$E, publicKey>), !CA(~caKey) ]
-  --[ Owner(pk(~caKey), $E), Certified(pk(~caKey), $E, publicKey), Insider($E) ]->
+  --[ Certified(pk(~caKey), $E, publicKey), Insider(pk(~caKey), $E) ]->
   [ Out(sign(certificateSigned($E, publicKey), ~caKey)) ]
 
 /* ------------------------------------------------------------ Handshake */
@@ -213,7 +216,7 @@ rule R_HandleMessage3:
 
 rule Reveal_SigningKey:
   [ !Node(A, ~signingKey, ~caKey) ]
-  --[ RevealSigningKey(A, pk(~signingKey)) ]->
+  --[ RevealSigningKey(pk(~caKey), A, pk(~signingKey)) ]->
   [ Out(~signingKey) ]
 
 // The initiator's ephemeral KEM key, identified by its public key.
@@ -250,11 +253,11 @@ lemma certificate_origin [reuse]:
 
 predicates:
   NoCompromise() <=>
-      not (Ex X Y #r. RevealSigningKey(X, Y) @ #r)
+      not (Ex N X Y #r. RevealSigningKey(N, X, Y) @ #r)
     & not (Ex X #r. RevealEphemeral(X) @ #r)
     & not (Ex X #r. RevealSharedSecret(X) @ #r)
     & not (Ex X #r. RevealSession(X) @ #r)
-    & not (Ex X #r. Insider(X) @ #r)
+    & not (Ex N X #r. Insider(N, X) @ #r)
 
 // An honest handshake completes, with both peers agreeing on everything.
 lemma executable:
@@ -277,27 +280,44 @@ lemma executable_twice:
      & not (th1 = th2)
      & NoCompromise()"
 
+// A handshake completes while the responder's address has a second valid
+// certificate, e.g. after a key rotation: the model covers several keys
+// per address.
+lemma executable_two_keys:
+  exists-trace
+  "Ex net A pkA B pkB offer aead ek ct th kIR kRI otherKey #i #j #h.
+       IAccept(net, A, pkA, B, pkB, offer, aead, ek, ct, th, kIR, kRI) @ #i
+     & RAccept(net, B, pkB, A, pkA, offer, aead, ek, ct, th, kIR, kRI) @ #j
+     & NodeKey(net, B, otherKey) @ #h
+     & not (otherKey = pkB)
+     & not (A = B)
+     & NoCompromise()"
+
 /* ------------------------------------------------------------- Security */
 
 /*
  * Conventions: the peer's address is what a node asks for (initiator) or
- * learns (responder). The lemmas assume that this address belongs to an
- * honest node in the node's own network, Honest(net, address, key), and
- * conclude that the accepted key is that node's key. (Conditioning on the
- * accepted key instead would make the lemmas vacuous exactly when a peer
- * accepts a wrong certificate.) That key may leak after the handshake
- * (forward secrecy), and the own key may leak at any time (key-compromise
- * impersonation).
+ * learns (responder). The lemmas authenticate that address: they assume it
+ * wasn't compromised in the node's network before the node accepted, i.e.
+ * the CA hadn't certified an attacker's key for it (Insider), and none of
+ * the keys certified for honest nodes with that address had leaked. They
+ * conclude that the node agrees with the honest node that has that address,
+ * which implies that the accepted key is one of its keys. Keys may leak
+ * after the handshake (forward secrecy), and the own key may leak at any
+ * time (key-compromise impersonation).
+ *
+ * The premise doesn't mention the accepted key: conditioning on it would
+ * make the lemmas vacuous exactly when a node accepts a wrong certificate.
  */
 
-// The initiator's keys are secret, unless the responder's signing key
-// leaked before the handshake completed, or this handshake's KEM secrets or
-// session keys were revealed.
+// The initiator's keys are secret, unless the responder's address was
+// compromised before the handshake completed, or this handshake's KEM
+// secrets or session keys were revealed.
 lemma secrecy_initiator:
-  "All net A pkA B pkB offer aead ek ct th kIR kRI honestKey #i #h.
+  "All net A pkA B pkB offer aead ek ct th kIR kRI #i.
        IAccept(net, A, pkA, B, pkB, offer, aead, ek, ct, th, kIR, kRI) @ #i
-     & Honest(net, B, honestKey) @ #h
-     & not (Ex #r. RevealSigningKey(B, honestKey) @ #r & #r < #i)
+     & not (Ex #r. Insider(net, B) @ #r & #r < #i)
+     & not (Ex key #r. RevealSigningKey(net, B, key) @ #r & #r < #i)
      & not (Ex #r. RevealEphemeral(ek) @ #r)
      & not (Ex #r. RevealSharedSecret(ct) @ #r)
      & not (Ex #r. RevealSession(th) @ #r)
@@ -305,37 +325,38 @@ lemma secrecy_initiator:
 
 // Likewise for the responder.
 lemma secrecy_responder:
-  "All net B pkB A pkA offer aead ek ct th kIR kRI honestKey #i #h.
+  "All net B pkB A pkA offer aead ek ct th kIR kRI #i.
        RAccept(net, B, pkB, A, pkA, offer, aead, ek, ct, th, kIR, kRI) @ #i
-     & Honest(net, A, honestKey) @ #h
-     & not (Ex #r. RevealSigningKey(A, honestKey) @ #r & #r < #i)
+     & not (Ex #r. Insider(net, A) @ #r & #r < #i)
+     & not (Ex key #r. RevealSigningKey(net, A, key) @ #r & #r < #i)
      & not (Ex #r. RevealEphemeral(ek) @ #r)
      & not (Ex #r. RevealSharedSecret(ct) @ #r)
      & not (Ex #r. RevealSession(th) @ #r)
    ==> not (Ex #k. K(kIR) @ #k) & not (Ex #k. K(kRI) @ #k)"
 
-// When the initiator accepts, it accepted the honest responder's key, and
-// the responder ran the handshake with it, with the same offer, AEAD,
-// ephemeral key and ciphertext. The responder hasn't accepted yet at this
-// point (see no_key_confirmation_initiator).
+// When the initiator accepts, the honest node with the responder's address
+// ran the handshake, with the key the initiator accepted, and the same
+// offer, AEAD, ephemeral key and ciphertext. (Only honest nodes emit
+// RRunning, with their own key, so the accepted key is one of that node's
+// keys.) The responder hasn't accepted yet at this point (see
+// no_key_confirmation_initiator).
 lemma agreement_initiator:
-  "All net A pkA B pkB offer aead ek ct th kIR kRI honestKey #i #h.
+  "All net A pkA B pkB offer aead ek ct th kIR kRI #i.
        IAccept(net, A, pkA, B, pkB, offer, aead, ek, ct, th, kIR, kRI) @ #i
-     & Honest(net, B, honestKey) @ #h
-     & not (Ex #r. RevealSigningKey(B, honestKey) @ #r & #r < #i)
-   ==> pkB = honestKey
-     & (Ex #j. RRunning(net, B, pkB, A, pkA, offer, aead, ek, ct) @ #j & #j < #i)"
+     & not (Ex #r. Insider(net, B) @ #r & #r < #i)
+     & not (Ex key #r. RevealSigningKey(net, B, key) @ #r & #r < #i)
+   ==> (Ex #j. RRunning(net, B, pkB, A, pkA, offer, aead, ek, ct) @ #j & #j < #i)"
 
-// When the responder accepts, it accepted the honest initiator's key, and
-// the initiator accepted the same handshake with the same transcript and
-// keys, and no other responder session accepted it (no replays).
+// When the responder accepts, the honest node with the initiator's address
+// accepted the same handshake, with the key the responder accepted, the
+// same transcript and the same keys (so the accepted key is one of that
+// node's keys), and no other responder session accepted it (no replays).
 lemma agreement_responder:
-  "All net B pkB A pkA offer aead ek ct th kIR kRI honestKey #i #h.
+  "All net B pkB A pkA offer aead ek ct th kIR kRI #i.
        RAccept(net, B, pkB, A, pkA, offer, aead, ek, ct, th, kIR, kRI) @ #i
-     & Honest(net, A, honestKey) @ #h
-     & not (Ex #r. RevealSigningKey(A, honestKey) @ #r & #r < #i)
-   ==> pkA = honestKey
-     & (Ex #j. IAccept(net, A, pkA, B, pkB, offer, aead, ek, ct, th, kIR, kRI) @ #j & #j < #i)
+     & not (Ex #r. Insider(net, A) @ #r & #r < #i)
+     & not (Ex key #r. RevealSigningKey(net, A, key) @ #r & #r < #i)
+   ==> (Ex #j. IAccept(net, A, pkA, B, pkB, offer, aead, ek, ct, th, kIR, kRI) @ #j & #j < #i)
      & not (Ex net2 B2 pkB2 A2 pkA2 offer2 aead2 ek2 ct2 kIR2 kRI2 #i2.
               RAccept(net2, B2, pkB2, A2, pkA2, offer2, aead2, ek2, ct2, th, kIR2, kRI2) @ #i2
             & not (#i2 = #i))"
@@ -343,10 +364,10 @@ lemma agreement_responder:
 // No AEAD downgrade: the AEAD the initiator accepts is the one an honest
 // responder chooses from the initiator's own offer.
 lemma aead_downgrade:
-  "All net A pkA B pkB offer aead ek ct th kIR kRI honestKey #i #h.
+  "All net A pkA B pkB offer aead ek ct th kIR kRI #i.
        IAccept(net, A, pkA, B, pkB, offer, aead, ek, ct, th, kIR, kRI) @ #i
-     & Honest(net, B, honestKey) @ #h
-     & not (Ex #r. RevealSigningKey(B, honestKey) @ #r & #r < #i)
+     & not (Ex #r. Insider(net, B) @ #r & #r < #i)
+     & not (Ex key #r. RevealSigningKey(net, B, key) @ #r & #r < #i)
    ==> aead = pick(offer)"
 
 // Expected: the initiator has no key confirmation. It can accept although

@@ -266,6 +266,19 @@ A certificate is valid if its version is known, the current time is within its v
 its issuer is a configured CA (whose optional expiry hasn't passed), and the signature verifies
 with that CA's key.
 
+An address may have several valid certificates at once: a node gets a new key and certificate
+while the old one is still valid, or two trusted CAs (e.g. during a CA rotation) certify the
+same address. The handshake authenticates addresses, and that stays secure as long as every
+valid certificate for an address belongs to its rightful owner and that key hasn't leaked (this
+is what the Tamarin model in `verification/` proves). There is nothing more to it in the
+protocol, but operators have to keep it true:
+
+- A key that leaked (or a device that was lost) stays usable until its certificate expires,
+  even if the node has a new one. Short certificate lifetimes limit this.
+- A CA, or any of several trusted CAs, must never certify an address for anyone but its owner.
+  Whoever holds a valid certificate for an address can act as that address, e.g. receive the
+  traffic peers send to it.
+
 ### Messages
 
 All messages are CBOR maps with the field names given here.
