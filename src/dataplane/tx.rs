@@ -290,6 +290,9 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
         if result.evicted {
             ctx.stats.pending_dropped += 1;
         }
+        // the entry stands for a request the control thread received: if it
+        // can't be sent, remove the entry again, so that the next packet
+        // asks again instead of waiting forever (see pending.rs)
         if result.new_peer
             && ctx
                 .control
@@ -297,6 +300,7 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
                 .is_err()
         {
             ctx.stats.control_dropped += 1;
+            ctx.pending.abandon(&dst);
         }
     }
 }
@@ -1206,6 +1210,27 @@ mod tests {
         let queued: Vec<Vec<u8>> = s.pending.take(&other).iter().map(|b| b.to_vec()).collect();
         assert_eq!(queued[0][VIRTIO_NET_HDR_LEN..], p1[..]);
         assert_eq!(queued[1][VIRTIO_NET_HDR_LEN..], p2[..]);
+    }
+
+    #[test]
+    fn asks_again_when_the_request_was_lost() {
+        let mut s = setup();
+        let other: Ipv6Addr = "fd00::3".parse().unwrap();
+        // the control channel is full: the request is lost, and so is the
+        // entry with the packet
+        let filler = || ControlEvent::NeedTunnel { overlay: US };
+        while s.control_tx.try_send(filler()).is_ok() {}
+        run(&mut s, &[(no_offload(), ipv6(US, other, 59, b"1"))]);
+        assert_eq!(s.stats.control_dropped, 1);
+        assert!(!s.pending.contains(&other));
+        // once there's room, the next packet asks again
+        while s.control_rx.try_recv().is_ok() {}
+        run(&mut s, &[(no_offload(), ipv6(US, other, 59, b"2"))]);
+        assert_eq!(
+            s.control_rx.try_recv(),
+            Ok(ControlEvent::NeedTunnel { overlay: other })
+        );
+        assert!(s.pending.contains(&other));
     }
 
     #[test]

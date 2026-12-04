@@ -5,6 +5,12 @@
 //! peer. Only creating a peer's entry notifies the control thread, which
 //! then establishes the tunnel, takes the queued packets and sends them.
 //!
+//! An entry stands for a request the control thread received: later packets
+//! only queue themselves. So the entry is created before the request is
+//! sent (the control thread may handle the request, and clear the entry,
+//! right away), and removed again if the request can't be sent, so that the
+//! next packet asks again.
+//!
 //! The dedicated pool keeps queued packets from holding receive buffers:
 //! otherwise traffic to many unreachable addresses could exhaust the
 //! receive pool and stall the I/O threads.
@@ -78,6 +84,14 @@ impl PendingTable {
             return Vec::new();
         };
         std::iter::from_fn(|| queue.pop()).collect()
+    }
+
+    /// Remove the peer's entry, dropping its packets: for the worker that
+    /// created it, if the control thread couldn't be told. Packets other
+    /// workers queued meanwhile are dropped too; the next packet creates a
+    /// new entry and asks again.
+    pub fn abandon(&self, peer: &Ipv6Addr) {
+        drop(self.take(peer));
     }
 
     #[cfg(test)]
