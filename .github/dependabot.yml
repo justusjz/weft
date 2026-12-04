@@ -1,0 +1,46 @@
+# Dependabot: weekly pull requests, so that the pinned actions, the pinned
+# base image and the dependencies don't silently fall behind.
+#
+# - Each update waits a week after its release (cooldown), so that a
+#   compromised release has time to be noticed and withdrawn first. This
+#   only affects version updates: security updates come right away (they
+#   need Dependabot security updates enabled in the repository settings).
+# - Minor and patch updates are grouped into one pull request per
+#   ecosystem; major updates come separately, since they may change
+#   behaviour and need a closer look.
+#
+# Not covered, and to be updated by hand: the versions in
+# `cargo install --locked cargo-deny@...` (.github/workflows) and
+# `cargo install --locked cargo-auditable@...` (Dockerfile).
+version: 2
+updates:
+  # actions are pinned to commits, with the version as a comment
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  # the build image in the Dockerfile, pinned by tag and digest
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      cargo:
+        patterns: ["*"]
+        update-types: [minor, patch]
