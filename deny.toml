@@ -6,10 +6,16 @@ targets = ["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl"]
 all-features = true
 
 [advisories]
-# RustSec advisories: vulnerabilities, unsound and unmaintained crates, and
-# yanked versions all fail the check. An exception needs an entry here, with
-# a reason.
-ignore = []
+# RustSec advisories fail the check: vulnerabilities, and (stricter than
+# cargo-deny's defaults, which only look at direct dependencies, or only
+# warn) unsound and unmaintained crates anywhere in the graph, and yanked
+# versions. An exception needs an entry here, with a reason.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained, with no fixed version; it comes through tun-rs (netconfig-rs, netlink-packet-core) and is a procedural macro, so it only runs at compile time and puts no code of its own into the binary" },
+]
 
 [licenses]
 # Permissive licenses only; a dependency under any other fails the check.
