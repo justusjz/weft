@@ -1,11 +1,12 @@
 //! Send path: packets read from TUN → encrypted UDP datagrams.
 //!
 //! Every TUN read starts with a virtio-net header. If it's a TSO/USO
-//! superpacket, `gso_split` cuts it into segments (fixing up headers and
-//! checksums) directly into the output buffer, leaving room for our header
-//! in front of each segment. Single packets whose checksum was left to us
-//! get it computed here. Each segment is then encrypted in place, with
-//! counters reserved once per superpacket.
+//! superpacket, it is cut into segments (fixing up headers) directly into
+//! the output buffer, leaving room for our header in front of each segment.
+//! TCP and UDP checksums the kernel left to us stay partial (see `segment`),
+//! unless extension headers come first; then `gso_split` and
+//! `finish_checksum` complete them. Each segment is then encrypted in place,
+//! with counters reserved once per superpacket.
 //!
 //! The output consists of send groups, one record each: a send header
 //! (destination and segment size) followed by datagrams of exactly that
@@ -30,12 +31,15 @@ use crate::dataplane::{
     pending::PendingTable,
     pipeline::{ControlEvent, MessageMeta, Output, Work},
     rx::VIRTIO_NET_HDR_LEN,
+    segment::{self, IPPROTO_TCP, IPPROTO_UDP, Transport},
     table::TunnelTable,
     tunnel::{DataTunnel, HEADER_LEN, OVERHEAD},
 };
 
 const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
 const VIRTIO_NET_HDR_GSO_NONE: u8 = 0;
+const VIRTIO_NET_HDR_GSO_TCPV6: u8 = 4;
+const VIRTIO_NET_HDR_GSO_UDP_L4: u8 = 5;
 const VIRTIO_NET_HDR_GSO_ECN: u8 = 0x80;
 
 const IPV6_HEADER_LEN: usize = 40;
@@ -316,8 +320,10 @@ fn send_via(
         Hop::Relay { relay, peer, .. } => Some((relay, peer)),
     };
 
+    let partial = partial_checksum(hdr, packet);
     if gso_type == VIRTIO_NET_HDR_GSO_NONE {
         if hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0
+            && partial.is_none()
             && !finish_checksum(packet, hdr.csum_start.into(), hdr.csum_offset.into())
         {
             stats.malformed += 1;
@@ -359,8 +365,9 @@ fn send_via(
     }
 
     // a superpacket: hdr_len bytes of headers, then the payload, which is
-    // cut into gso_size chunks
-    let hdr_len = usize::from(hdr.hdr_len);
+    // cut into gso_size chunks. The kernel's hdr_len may cover more than the
+    // headers, so take it from the packet where we can.
+    let hdr_len = partial.map_or(usize::from(hdr.hdr_len), Transport::headers_len);
     let gso_size = usize::from(hdr.gso_size);
     if gso_size == 0 || hdr_len >= packet.len() {
         stats.malformed += 1;
@@ -377,7 +384,8 @@ fn send_via(
         return None;
     }
     // every slot is allocated at full size, since gso_split requires that
-    // even for the last segment; the last record is shrunk afterwards
+    // even for the last segment (and it keeps this simple); the last record
+    // is shrunk afterwards
     let mut lens = ArrayVec::<usize, MAX_GROUPS>::new();
     let mut remaining = segments;
     while remaining > 0 {
@@ -411,16 +419,27 @@ fn send_via(
         slots.extend(datagrams.chunks_mut(full_slot));
     }
     let mut sizes = [0usize; MAX_SEGMENTS];
-    let split = gso_split(
-        packet,
-        *hdr,
-        &mut slots[..],
-        &mut sizes[..],
-        prefix + HEADER_LEN,
-        true,
-    );
+    let split = match partial {
+        Some(transport) => segment::split(
+            packet,
+            transport,
+            gso_size,
+            &mut slots[..],
+            &mut sizes[..],
+            prefix + HEADER_LEN,
+        ),
+        None => gso_split(
+            packet,
+            *hdr,
+            &mut slots[..],
+            &mut sizes[..],
+            prefix + HEADER_LEN,
+            true,
+        )
+        .ok(),
+    };
     let valid = match split {
-        Ok(n) => {
+        Some(n) => {
             n == segments
                 && sizes[..n].iter().enumerate().all(|(i, &size)| {
                     let expected = if i + 1 == n {
@@ -431,7 +450,7 @@ fn send_via(
                     OVERHEAD + size == expected
                 })
         }
-        Err(_) => false,
+        None => false,
     };
     if !valid {
         drop(slots);
@@ -517,8 +536,30 @@ fn largest_packet(hdr: &VirtioNetHdr, packet: &[u8]) -> usize {
     if hdr.gso_type & !VIRTIO_NET_HDR_GSO_ECN == VIRTIO_NET_HDR_GSO_NONE {
         packet.len()
     } else {
-        usize::from(hdr.hdr_len) + usize::from(hdr.gso_size)
+        let headers = partial_checksum(hdr, packet)
+            .map_or(usize::from(hdr.hdr_len), Transport::headers_len);
+        headers + usize::from(hdr.gso_size)
     }
+}
+
+/// The transport header of a packet (or superpacket) whose checksum may be
+/// sent partial: TCP or UDP right after the IPv6 header, with the checksum
+/// left to us (or none at all for a superpacket) where the kernel says it
+/// is, and a GSO type that matches. `None` if the checksum must be
+/// completed, or the packet is malformed.
+fn partial_checksum(hdr: &VirtioNetHdr, packet: &[u8]) -> Option<Transport> {
+    let transport = Transport::parse(packet)?;
+    let expected_gso = match transport.proto {
+        IPPROTO_TCP => VIRTIO_NET_HDR_GSO_TCPV6,
+        IPPROTO_UDP => VIRTIO_NET_HDR_GSO_UDP_L4,
+        _ => return None,
+    };
+    let gso_type = hdr.gso_type & !VIRTIO_NET_HDR_GSO_ECN;
+    let at_checksum = hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0
+        && usize::from(hdr.csum_start) == IPV6_HEADER_LEN
+        && usize::from(hdr.csum_offset) == transport.csum_offset();
+    let gso_ok = gso_type == VIRTIO_NET_HDR_GSO_NONE || gso_type == expected_gso;
+    (at_checksum && gso_ok).then_some(transport)
 }
 
 /// Write a packet back into TUN (an ICMPv6 error for a local application)
@@ -748,6 +789,41 @@ mod tests {
         p
     }
 
+    /// Whether the TCP or UDP checksum of `packet` was left partial (the
+    /// pseudo-header sum), as the receiver's kernel expects with NEEDS_CSUM.
+    fn checksum_partial(packet: &[u8]) -> bool {
+        let at = IPV6_HEADER_LEN + if packet[6] == 6 { 16 } else { 6 };
+        let field = u16::from_be_bytes([packet[at], packet[at + 1]]);
+        let len = packet.len() - IPV6_HEADER_LEN;
+        let partial = fold(pseudo_header_sum(packet, packet[6], len));
+        // and the kernel's result would be a valid checksum
+        let mut completed = packet.to_vec();
+        assert!(finish_checksum(&mut completed, IPV6_HEADER_LEN, at - IPV6_HEADER_LEN));
+        field == partial && transport_checksum_valid(&completed)
+    }
+
+    /// Insert an 8-byte Hop-by-Hop Options header (only padding) in front of
+    /// the transport header.
+    fn with_hop_by_hop(packet: &[u8]) -> Vec<u8> {
+        let mut p = packet[..IPV6_HEADER_LEN].to_vec();
+        let len = u16::from_be_bytes([p[4], p[5]]) + 8;
+        p[4..6].copy_from_slice(&len.to_be_bytes());
+        p[6] = 0;
+        p.extend_from_slice(&[packet[6], 0, 1, 4, 0, 0, 0, 0]);
+        p.extend_from_slice(&packet[IPV6_HEADER_LEN..]);
+        p
+    }
+
+    /// Whether the transport checksum of a packet with one 8-byte extension
+    /// header is valid.
+    fn checksum_valid_after_extension(packet: &[u8]) -> bool {
+        let transport = &packet[IPV6_HEADER_LEN + 8..];
+        fold(sum16(
+            transport,
+            pseudo_header_sum(packet, packet[40], transport.len()),
+        )) == 0xffff
+    }
+
     /// A UDP packet whose checksum field holds only the pseudo-header sum,
     /// as the kernel hands it to us with NEEDS_CSUM.
     fn udp_partial_checksum(body: &[u8]) -> Vec<u8> {
@@ -849,7 +925,7 @@ mod tests {
     }
 
     #[test]
-    fn finishes_partial_checksum() {
+    fn leaves_partial_checksum() {
         let mut s = setup();
         let p = udp_partial_checksum(b"hello, odd length");
         assert!(!transport_checksum_valid(&p));
@@ -859,10 +935,89 @@ mod tests {
             csum_offset: 6,
             ..no_offload()
         };
+        run(&mut s, &[(hdr, p.clone())]);
+        let got = received(&s);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1, p);
+        assert!(checksum_partial(&got[0].1));
+    }
+
+    #[test]
+    fn finishes_checksum_after_extension_headers() {
+        let mut s = setup();
+        let p = with_hop_by_hop(&udp_partial_checksum(b"hello, odd length"));
+        // the partial sum is the same, the checksum just starts later
+        let hdr = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            csum_start: 48,
+            csum_offset: 6,
+            ..no_offload()
+        };
         run(&mut s, &[(hdr, p)]);
         let got = received(&s);
         assert_eq!(got.len(), 1);
-        assert!(transport_checksum_valid(&got[0].1));
+        assert!(checksum_valid_after_extension(&got[0].1));
+    }
+
+    #[test]
+    fn splits_with_extension_headers() {
+        let mut s = setup();
+        let (mut hdr, packet) = tcp_superpacket(&[7u8; 3000], 1000);
+        let packet = with_hop_by_hop(&packet);
+        hdr.csum_start += 8;
+        hdr.hdr_len += 8;
+        run(&mut s, &[(hdr, packet)]);
+        let got = received(&s);
+        assert_eq!(got.len(), 3);
+        for (_, segment) in &got {
+            assert_eq!(segment.len(), 68 + 1000);
+            assert!(checksum_valid_after_extension(segment));
+        }
+    }
+
+    #[test]
+    fn splits_by_actual_header_length() {
+        // the kernel's hdr_len is skb_headlen(), which may include payload
+        let mut s = setup();
+        let payload: Vec<u8> = (0..3000u32).map(|i| i as u8).collect();
+        let (mut hdr, packet) = tcp_superpacket(&payload, 1000);
+        hdr.hdr_len = 200;
+        run(&mut s, &[(hdr, packet)]);
+        let got = received(&s);
+        assert_eq!(got.len(), 3);
+        let reassembled: Vec<u8> = got.iter().flat_map(|(_, seg)| seg[60..].to_vec()).collect();
+        assert_eq!(reassembled, payload);
+        assert!(got.iter().all(|(_, seg)| checksum_partial(seg)));
+    }
+
+    #[test]
+    fn splits_udp_superpacket() {
+        let mut s = setup();
+        let mut udp = vec![0u8; 8];
+        udp[0..2].copy_from_slice(&1000u16.to_be_bytes());
+        udp[2..4].copy_from_slice(&2000u16.to_be_bytes());
+        udp.extend((0..2500u32).map(|i| i as u8));
+        let udp_len = udp.len() as u16;
+        udp[4..6].copy_from_slice(&udp_len.to_be_bytes());
+        let packet = ipv6(US, PEER, 17, &udp);
+        let hdr = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: tun_rs::VIRTIO_NET_HDR_GSO_UDP_L4,
+            hdr_len: 48,
+            gso_size: 1200,
+            csum_start: 40,
+            csum_offset: 6,
+        };
+        run(&mut s, &[(hdr, packet)]);
+        let got = received(&s);
+        assert_eq!(got.len(), 3);
+        for (i, (_, d)) in got.iter().enumerate() {
+            let len = if i == 2 { 100 } else { 1200 };
+            assert_eq!(d.len(), 48 + len);
+            assert_eq!(usize::from(u16::from_be_bytes([d[44], d[45]])), 8 + len);
+            assert_eq!(&d[48..], &udp[8 + i * 1200..8 + i * 1200 + len]);
+            assert!(checksum_partial(d), "datagram {i}");
+        }
     }
 
     #[test]
@@ -877,7 +1032,7 @@ mod tests {
         let mut reassembled = Vec::new();
         for (i, (counter, segment)) in got.iter().enumerate() {
             assert_eq!(*counter, i as u64, "counters are consecutive");
-            assert!(transport_checksum_valid(segment), "segment {i} checksum");
+            assert!(checksum_partial(segment), "segment {i} checksum");
             let seq = u32::from_be_bytes(segment[44..48].try_into().unwrap());
             assert_eq!(seq, 5000 + 1360 * i as u32);
             let flags = segment[53];
@@ -911,7 +1066,7 @@ mod tests {
         assert!(s.captured.0.lock().unwrap().len() >= 2);
         let counters: Vec<u64> = got.iter().map(|(c, _)| *c).collect();
         assert_eq!(counters, (0..got.len() as u64).collect::<Vec<_>>());
-        assert!(got.iter().all(|(_, seg)| transport_checksum_valid(seg)));
+        assert!(got.iter().all(|(_, seg)| checksum_partial(seg)));
     }
 
     const RELAY: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 5);
@@ -967,7 +1122,7 @@ mod tests {
         assert!(s.back.0.lock().unwrap().is_empty());
         let counters: Vec<u64> = segments.iter().map(|(c, _)| *c).collect();
         assert_eq!(counters, (0..segments.len() as u64).collect::<Vec<_>>());
-        assert!(segments.iter().all(|(_, seg)| transport_checksum_valid(seg)));
+        assert!(segments.iter().all(|(_, seg)| checksum_partial(seg)));
     }
 
     #[test]

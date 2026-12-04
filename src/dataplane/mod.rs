@@ -8,6 +8,7 @@ pub mod pending;
 pub mod pipeline;
 pub mod relay;
 pub mod rx;
+pub mod segment;
 pub mod table;
 pub mod tun;
 pub mod tunnel;

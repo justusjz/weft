@@ -527,6 +527,16 @@ All other values are invalid, and such packets are dropped. For control messages
 of the first byte must be zero; for relayed datagrams, it is 0 or 1. The current implementation
 only carries IPv6 packets, and drops IPv4 packets.
 
+If a TCP or UDP header directly follows the fixed IPv6 header, its checksum may be partial: the
+field may hold only the pseudo-header sum (folded, not complemented), as the kernel hands packets
+over with checksum offload. Senders don't need to complete it, because the AEAD already protects
+the whole packet much more strongly. For TSO superpackets, this saves computing a checksum over
+every segment, which the receiver would ignore anyway. Receivers must not rely on such a checksum,
+and must complete it before the packet leaves the host. Weft writes every such packet to TUN with
+`NEEDS_CSUM` and the pseudo-header sum, so the kernel delivers it locally without a check, and
+completes the checksum if it forwards the packet. Packets with extension headers in front, and
+other protocols, always carry complete checksums.
+
 The receiver must check that the source address of an IP packet is allowed for the tunnel it
 arrived on (currently only the peer's overlay address), and drop it otherwise. Without this
 check, a peer could inject packets with arbitrary source addresses. Likewise, the destination

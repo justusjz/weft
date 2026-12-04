@@ -7,9 +7,10 @@
 //! packets and control messages are passed on to the control thread.
 //!
 //! Consecutive TCP segments or UDP datagrams of a flow are coalesced into
-//! TUN superpackets (see `gro`). Other packets are written on their own; since they were
-//! authenticated, their header marks their checksums as valid, so the
-//! kernel doesn't verify them again.
+//! TUN superpackets (see `gro`). TCP and UDP checksums, which the sender may
+//! have left partial, are written as partial too: since the packets were
+//! authenticated, the kernel doesn't need to verify them, and completes them
+//! only if the packet leaves the host.
 
 use std::net::Ipv6Addr;
 
@@ -606,7 +607,6 @@ mod tests {
 
     fn with_vnet_header(packet: &[u8]) -> Vec<u8> {
         let mut r = vec![0u8; VIRTIO_NET_HDR_LEN];
-        r[0] = crate::dataplane::gro::VIRTIO_NET_HDR_F_DATA_VALID;
         r.extend_from_slice(packet);
         r
     }

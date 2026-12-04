@@ -14,18 +14,26 @@
 //! with payload; all segments of the same size, except a smaller last one.
 //! PSH or a smaller segment closes the superpacket. Only the last record is
 //! ever extended, so packet order is preserved.
+//!
+//! Every TCP or UDP packet directly after the IPv6 header is written with
+//! `NEEDS_CSUM` and a partial checksum, merged or not: the sender may have
+//! left it partial (see `segment`), and the kernel completes it only if the
+//! packet leaves the host again. That also spares the kernel verifying the
+//! checksum: TUN ignores `DATA_VALID`, so without `NEEDS_CSUM`, it checks
+//! every packet's checksum on delivery. Other packets carry no flags.
 
-use crate::dataplane::{pipeline::Output, rx::VIRTIO_NET_HDR_LEN};
+use crate::dataplane::{
+    pipeline::Output,
+    rx::VIRTIO_NET_HDR_LEN,
+    segment::{IPPROTO_TCP, IPPROTO_UDP, Transport, pseudo_header_sum, set_partial_checksum},
+};
 
 /// virtio-net header flags and GSO types used here.
 const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
-pub const VIRTIO_NET_HDR_F_DATA_VALID: u8 = 2;
 const VIRTIO_NET_HDR_GSO_TCPV6: u8 = 4;
 const VIRTIO_NET_HDR_GSO_UDP_L4: u8 = 5;
 
 const IPV6_HEADER_LEN: usize = 40;
-const IPPROTO_TCP: u8 = 6;
-const IPPROTO_UDP: u8 = 17;
 const UDP_HEADER_LEN: usize = 8;
 
 const TCP_FIN: u8 = 0x01;
@@ -210,12 +218,17 @@ impl Coalescer {
         let record = output
             .push(VIRTIO_NET_HDR_LEN + packet.len())
             .ok_or(NoSpace)?;
-        // a single packet: no segmentation, and since it was authenticated,
-        // only the peer could have produced it, so the kernel doesn't need to
-        // verify its checksums again
-        record[..VIRTIO_NET_HDR_LEN].fill(0);
-        record[0] = VIRTIO_NET_HDR_F_DATA_VALID;
-        record[VIRTIO_NET_HDR_LEN..].copy_from_slice(packet);
+        let (vnet, ip) = record.split_at_mut(VIRTIO_NET_HDR_LEN);
+        vnet.fill(0);
+        ip.copy_from_slice(packet);
+        // a single packet: no segmentation. A TCP or UDP checksum may be
+        // partial, and is completed by the kernel only if needed.
+        if let Some(transport) = Transport::parse(packet) {
+            vnet[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+            vnet[6..8].copy_from_slice(&(IPV6_HEADER_LEN as u16).to_ne_bytes());
+            vnet[8..10].copy_from_slice(&(transport.csum_offset() as u16).to_ne_bytes());
+            set_partial_checksum(ip, transport);
+        }
         if let Some(segment) = segment
             && !segment.psh
         {
@@ -256,15 +269,13 @@ impl Coalescer {
         let record = output.last_mut().unwrap();
         let (vnet, ip) = record.split_at_mut(VIRTIO_NET_HDR_LEN);
         if open.segments == 2 {
-            // the record becomes a superpacket: the kernel segments it if it
-            // has to, and computes the checksum from the partial one
+            // the record becomes a superpacket, which the kernel segments if
+            // it has to (NEEDS_CSUM and the checksum location are already
+            // set from the first segment)
             let hdr_len = (IPV6_HEADER_LEN + open.header_len) as u16;
-            vnet[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
             vnet[1] = gso_type;
             vnet[2..4].copy_from_slice(&hdr_len.to_ne_bytes());
             vnet[4..6].copy_from_slice(&(open.gso_size as u16).to_ne_bytes());
-            vnet[6..8].copy_from_slice(&(IPV6_HEADER_LEN as u16).to_ne_bytes());
-            vnet[8..10].copy_from_slice(&(csum_offset as u16).to_ne_bytes());
         }
         let l4_len = open.header_len + open.payload_len;
         ip[4..6].copy_from_slice(&(l4_len as u16).to_be_bytes());
@@ -284,21 +295,6 @@ impl Coalescer {
         }
         true
     }
-}
-
-/// The folded (not inverted) TCP/UDP pseudo-header checksum for IPv6, as
-/// the kernel expects it in the checksum field with `NEEDS_CSUM`.
-fn pseudo_header_sum(ip: &[u8], proto: u8, l4_len: usize) -> u16 {
-    let mut sum: u64 = 0;
-    for pair in ip[8..40].chunks_exact(2) {
-        sum += u64::from(u16::from_be_bytes([pair[0], pair[1]]));
-    }
-    sum += l4_len as u64;
-    sum += u64::from(proto);
-    while sum > 0xffff {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    sum as u16
 }
 
 #[cfg(test)]
@@ -421,12 +417,33 @@ mod tests {
         assert_eq!(partial, pseudo_header_sum(ip, IPPROTO_TCP, 420));
     }
 
+    /// Check that `record` holds `packet` unsegmented, with its checksum
+    /// at `csum_offset` left to the kernel.
+    fn assert_partial(record: &[u8], packet: &[u8], csum_offset: usize) {
+        let h = vnet(record);
+        assert_eq!((h.flags, h.gso_type), (VIRTIO_NET_HDR_F_NEEDS_CSUM, 0));
+        assert_eq!((h.csum_start, h.csum_offset), (40, csum_offset as u16));
+        let ip = &record[VIRTIO_NET_HDR_LEN..];
+        let at = 40 + csum_offset;
+        assert_eq!(&ip[..at], &packet[..at]);
+        assert_eq!(&ip[at + 2..], &packet[at + 2..]);
+        let partial = u16::from_be_bytes([ip[at], ip[at + 1]]);
+        assert_eq!(partial, pseudo_header_sum(ip, ip[6], ip.len() - 40));
+    }
+
     #[test]
     fn single_segment_stays_plain() {
         let p = tcp(1, b"x").build();
         let (records, _) = run(std::slice::from_ref(&p));
-        assert_eq!(vnet(&records[0]).gso_type, 0);
-        assert_eq!(vnet(&records[0]).flags, VIRTIO_NET_HDR_F_DATA_VALID);
+        assert_partial(&records[0], &p, 16);
+    }
+
+    #[test]
+    fn other_packets_stay_unchanged() {
+        let mut p = udp(b"x");
+        p[6] = 59; // no next header
+        let (records, _) = run(std::slice::from_ref(&p));
+        assert_eq!(vnet(&records[0]).flags, 0);
         assert_eq!(&records[0][VIRTIO_NET_HDR_LEN..], &p[..]);
     }
 
@@ -578,8 +595,7 @@ mod tests {
         let (records, coalesced) = run_with(false, &p);
         assert_eq!((records.len(), coalesced), (3, 0));
         for (r, p) in records.iter().zip(&p) {
-            assert_eq!(vnet(r).flags, VIRTIO_NET_HDR_F_DATA_VALID);
-            assert_eq!(&r[VIRTIO_NET_HDR_LEN..], &p[..]);
+            assert_partial(r, p, 6);
         }
         // TCP is still merged
         let p: Vec<Vec<u8>> = (0..2u32).map(|i| tcp(i * 100, &[0; 100]).build()).collect();
