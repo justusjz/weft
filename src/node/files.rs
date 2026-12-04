@@ -20,6 +20,7 @@ pub const LABEL_PRIVATE_KEY: &str = "WEFT PRIVATE KEY";
 pub const LABEL_CA_PRIVATE_KEY: &str = "WEFT CA PRIVATE KEY";
 pub const LABEL_CA: &str = "WEFT CA";
 pub const LABEL_CERTIFICATE: &str = "WEFT CERTIFICATE";
+pub const LABEL_PUBLIC_KEY: &str = "WEFT PUBLIC KEY";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +28,14 @@ struct KeyFile {
     algorithm: u16,
     #[serde(with = "serde_bytes")]
     seeds: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicKeyFile {
+    algorithm: u16,
+    #[serde(with = "serde_bytes")]
+    key: Vec<u8>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -111,6 +120,23 @@ pub fn decode_key(label: &str, text: &str) -> io::Result<SigningKey> {
     let file: KeyFile = from_cbor(&decode_pem(label, text)?, "private key")?;
     SigningKey::from_seeds(file.algorithm, &file.seeds)
         .map_err(|e| invalid(format!("invalid private key: {e:?}")))
+}
+
+/// A node's public key, to take to the CA for signing.
+pub fn encode_public_key(key: &PublicKey) -> String {
+    encode_pem(
+        LABEL_PUBLIC_KEY,
+        &cbor(&PublicKeyFile {
+            algorithm: key.algorithm(),
+            key: key.key().to_vec(),
+        }),
+    )
+}
+
+pub fn decode_public_key(text: &str) -> io::Result<PublicKey> {
+    let file: PublicKeyFile = from_cbor(&decode_pem(LABEL_PUBLIC_KEY, text)?, "public key")?;
+    PublicKey::new(file.algorithm, file.key)
+        .map_err(|e| invalid(format!("invalid public key: {e:?}")))
 }
 
 pub fn encode_ca(anchor: &TrustAnchor) -> String {
@@ -208,7 +234,11 @@ mod tests {
         assert_eq!(ca.name.as_deref(), Some("Test CA"));
         assert_eq!(ca.not_after, Some(2_000_000_000));
 
+        // the node's key stays on the node; only its public key travels
         let host = SigningKey::generate();
+        let public = decode_public_key(&encode_public_key(host.public_key())).unwrap();
+        assert_eq!(&public, host.public_key());
+        assert!(decode_public_key(&encode_ca(&anchor)).is_err());
         let cert = Certificate::issue(
             Tbs {
                 name: "web1".into(),

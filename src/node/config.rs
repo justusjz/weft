@@ -222,7 +222,7 @@ mod tests {
 listen = "[::]:4242"
 certificate = "/etc/weft/host.crt"
 key = "/etc/weft/host.key"
-ca = ["/etc/weft/ca.pub"]
+ca = ["/etc/weft/ca.crt"]
 prefix = 64
 tun_name = "weft0"
 mtu = 1420
@@ -264,7 +264,7 @@ groups = ["databases"]
     fn parses_the_documented_example() {
         let c = Config::parse(EXAMPLE).unwrap();
         assert_eq!(c.listen, "[::]:4242".parse().unwrap());
-        assert_eq!(c.ca, [PathBuf::from("/etc/weft/ca.pub")]);
+        assert_eq!(c.ca, [PathBuf::from("/etc/weft/ca.crt")]);
         assert_eq!(c.threads, 4);
         assert_eq!(c.lighthouses, ["fd00::1".parse::<Ipv6Addr>().unwrap()]);
         assert_eq!(c.advertise, ["203.0.113.5:4242".parse().unwrap()]);
@@ -301,7 +301,7 @@ groups = ["databases"]
 listen = "0.0.0.0:4242"
 certificate = "a.crt"
 key = "a.key"
-ca = ["ca.pub"]
+ca = ["ca.crt"]
 "#,
         )
         .unwrap();

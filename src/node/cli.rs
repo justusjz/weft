@@ -1,4 +1,8 @@
 //! Command line interface.
+//!
+//! Keys are generated where they're used and never travel: a node runs
+//! `keygen`, takes its public key to the CA, which runs `sign`, and gets
+//! the certificate back.
 
 use std::{
     io,
@@ -14,7 +18,10 @@ use crate::{
         cert::{Certificate, Tbs, TrustAnchor},
         sign::{Fingerprint, SigningKey},
     },
-    node::files::{self, LABEL_CA, LABEL_CA_PRIVATE_KEY, LABEL_CERTIFICATE, LABEL_PRIVATE_KEY},
+    node::files::{
+        self, LABEL_CA, LABEL_CA_PRIVATE_KEY, LABEL_CERTIFICATE, LABEL_PRIVATE_KEY,
+        LABEL_PUBLIC_KEY,
+    },
 };
 
 #[derive(Parser)]
@@ -26,7 +33,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Create a new CA: writes <OUT>.key (secret) and <OUT>.pub (the trust anchor)
+    /// Create a new CA: writes <OUT>.key (secret) and <OUT>.crt (the trust
+    /// anchor, for the nodes' `ca` setting)
     Ca {
         #[arg(long)]
         name: String,
@@ -36,10 +44,19 @@ enum Command {
         #[arg(long, default_value = "ca")]
         out: PathBuf,
     },
-    /// Issue a certificate with a fresh key pair: writes <OUT>.key and <OUT>.crt
+    /// Create a node's key pair, on the node: writes <OUT>.key (secret, stays
+    /// here) and <OUT>.pub (to take to the CA)
+    Keygen {
+        #[arg(long, default_value = "host")]
+        out: PathBuf,
+    },
+    /// Issue a certificate for a node's public key: writes <OUT>.crt
     Sign {
         #[arg(long)]
         ca_key: PathBuf,
+        /// The node's public key file, from `keygen`
+        #[arg(long)]
+        public_key: PathBuf,
         #[arg(long)]
         name: String,
         /// Overlay IPv6 address
@@ -55,7 +72,7 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Show a certificate or CA file
+    /// Show a certificate, CA or public key file
     Print { file: PathBuf },
     /// Run a node
     Run {
@@ -95,19 +112,31 @@ pub fn main() -> io::Result<()> {
                 not_after: days.map(|d| now() + d * 86_400),
             };
             let key_path = with_extension(&out, "key");
-            let pub_path = with_extension(&out, "pub");
+            let crt_path = with_extension(&out, "crt");
             files::write_new(
                 &key_path,
                 &files::encode_key(LABEL_CA_PRIVATE_KEY, &key),
                 true,
             )?;
-            files::write_new(&pub_path, &files::encode_ca(&anchor), false)?;
-            println!("wrote {} and {}", key_path.display(), pub_path.display());
+            files::write_new(&crt_path, &files::encode_ca(&anchor), false)?;
+            println!("wrote {} and {}", key_path.display(), crt_path.display());
             println!("fingerprint: {}", hex(&anchor.public_key.fingerprint()));
+            Ok(())
+        }
+        Command::Keygen { out } => {
+            let key = SigningKey::generate();
+            let key_path = with_extension(&out, "key");
+            let pub_path = with_extension(&out, "pub");
+            files::write_new(&key_path, &files::encode_key(LABEL_PRIVATE_KEY, &key), true)?;
+            files::write_new(&pub_path, &files::encode_public_key(key.public_key()), false)?;
+            println!("wrote {} and {}", key_path.display(), pub_path.display());
+            println!("take {} to the CA; {} stays here", pub_path.display(), key_path.display());
+            println!("fingerprint: {}", hex(&key.public_key().fingerprint()));
             Ok(())
         }
         Command::Sign {
             ca_key,
+            public_key,
             name,
             address,
             groups,
@@ -115,7 +144,7 @@ pub fn main() -> io::Result<()> {
             out,
         } => {
             let ca = files::decode_key(LABEL_CA_PRIVATE_KEY, &files::read(&ca_key)?)?;
-            let key = SigningKey::generate();
+            let public_key = files::decode_public_key(&files::read(&public_key)?)?;
             let now = now();
             let certificate = Certificate::issue(
                 Tbs {
@@ -124,16 +153,14 @@ pub fn main() -> io::Result<()> {
                     groups: groups.into_iter().filter(|g| !g.is_empty()).collect(),
                     not_before: now,
                     not_after: now + days * 86_400,
-                    public_key: key.public_key().clone(),
+                    public_key: public_key.clone(),
                 },
                 &ca,
             );
             let base = out.unwrap_or_else(|| PathBuf::from(&name));
-            let key_path = with_extension(&base, "key");
             let crt_path = with_extension(&base, "crt");
-            files::write_new(&key_path, &files::encode_key(LABEL_PRIVATE_KEY, &key), true)?;
             files::write_new(&crt_path, &files::encode_certificate(&certificate), false)?;
-            println!("wrote {} and {}", key_path.display(), crt_path.display());
+            println!("wrote {} for key {}", crt_path.display(), hex(&public_key.fingerprint()));
             Ok(())
         }
         Command::Print { file } => {
@@ -157,10 +184,15 @@ pub fn main() -> io::Result<()> {
                 }
                 println!("  algorithm:   {}", ca.public_key.algorithm());
                 println!("  fingerprint: {}", hex(&ca.public_key.fingerprint()));
+            } else if text.contains(&format!("BEGIN {LABEL_PUBLIC_KEY}-")) {
+                let key = files::decode_public_key(&text)?;
+                println!("public key");
+                println!("  algorithm:   {}", key.algorithm());
+                println!("  fingerprint: {}", hex(&key.fingerprint()));
             } else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "neither a certificate nor a CA file",
+                    "not a certificate, CA or public key file",
                 ));
             }
             Ok(())

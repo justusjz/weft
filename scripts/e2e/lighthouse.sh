@@ -12,15 +12,18 @@ DIR=$(dirname "$(realpath "$0")")
 WORK=$(mktemp -d)
 cd "$WORK"
 "$BIN" ca --name "e2e CA" >/dev/null
-"$BIN" sign --ca-key ca.key --name l --address fd00::1 --groups test >/dev/null
-"$BIN" sign --ca-key ca.key --name a --address fd00::2 --groups test >/dev/null
-"$BIN" sign --ca-key ca.key --name b --address fd00::3 --groups test >/dev/null
+"$BIN" keygen --out l >/dev/null
+"$BIN" sign --ca-key ca.key --public-key l.pub --name l --address fd00::1 --groups test >/dev/null
+"$BIN" keygen --out a >/dev/null
+"$BIN" sign --ca-key ca.key --public-key a.pub --name a --address fd00::2 --groups test >/dev/null
+"$BIN" keygen --out b >/dev/null
+"$BIN" sign --ca-key ca.key --public-key b.pub --name b --address fd00::3 --groups test >/dev/null
 for n in l a b; do
   cat > $n.toml <<CONF
 listen = "[::]:4242"
 certificate = "$WORK/$n.crt"
 key = "$WORK/$n.key"
-ca = ["$WORK/ca.pub"]
+ca = ["$WORK/ca.crt"]
 threads = $THREADS
 CONF
 done

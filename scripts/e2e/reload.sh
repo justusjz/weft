@@ -18,17 +18,20 @@ BIN=$(realpath "$1")
 WORK=$(mktemp -d)
 cd "$WORK"
 "$BIN" ca --name "e2e CA" >/dev/null
-"$BIN" sign --ca-key ca.key --name a --address fd00::1 --groups test >/dev/null
-"$BIN" sign --ca-key ca.key --name b --address fd00::2 --groups test >/dev/null
+"$BIN" keygen --out a >/dev/null
+"$BIN" sign --ca-key ca.key --public-key a.pub --name a --address fd00::1 --groups test >/dev/null
+"$BIN" keygen --out b >/dev/null
+"$BIN" sign --ca-key ca.key --public-key b.pub --name b --address fd00::2 --groups test >/dev/null
 # B's next certificate
-"$BIN" sign --ca-key ca.key --name b --address fd00::2 --groups test,new --out b2 >/dev/null
+"$BIN" keygen --out b2 >/dev/null
+"$BIN" sign --ca-key ca.key --public-key b2.pub --name b --address fd00::2 --groups test,new --out b2 >/dev/null
 config() {
   n=$1; crt=$2; peer=$3; peer_ip=$4; rules=$5
   cat <<CONF
 listen = "[::]:4242"
 certificate = "$WORK/$crt.crt"
 key = "$WORK/$crt.key"
-ca = ["$WORK/ca.pub"]
+ca = ["$WORK/ca.crt"]
 $6
 
 [hosts]
