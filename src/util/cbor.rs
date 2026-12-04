@@ -6,11 +6,15 @@
 //! Weft goes through [`decode`], which rejects trailing bytes.
 
 use serde::de::DeserializeOwned;
+use zeroize::Zeroizing;
 
-/// Decode exactly one CBOR item that spans all of `bytes`.
+/// Decode exactly one CBOR item that spans all of `bytes`. ciborium copies
+/// short strings through a scratch buffer; ours is wiped afterwards, since
+/// some of what we decode are secret keys.
 pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+    let mut scratch = Zeroizing::new([0u8; 4096]);
     let mut rest = bytes;
-    let value = ciborium::from_reader(&mut rest).ok()?;
+    let value = ciborium::de::from_reader_with_buffer(&mut rest, &mut scratch[..]).ok()?;
     rest.is_empty().then_some(value)
 }
 

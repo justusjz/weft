@@ -186,8 +186,7 @@ impl Suite {
                         .expect("X25519 public key")
                         .as_ref(),
                 );
-                let mut secrets = Zeroizing::new(mlkem_ss.as_ref().to_vec());
-                secrets.extend_from_slice(&x25519_ss[..]);
+                let secrets = concat_secrets(&[mlkem_ss.as_ref(), &x25519_ss[..]]);
                 Ok((
                     ciphertext,
                     SharedSecrets {
@@ -213,9 +212,8 @@ impl Suite {
                         .expect("P-384 public key")
                         .as_ref(),
                 );
-                let mut secrets = Zeroizing::new(frodo_ss.value().to_vec());
-                drop(Zeroizing::new(frodo_ss));
-                secrets.extend_from_slice(&p384_ss[..]);
+                let frodo_ss = Zeroizing::new(frodo_ss);
+                let secrets = concat_secrets(&[frodo_ss.value(), &p384_ss[..]]);
                 Ok((
                     ciphertext,
                     SharedSecrets {
@@ -226,6 +224,19 @@ impl Suite {
             }
         }
     }
+}
+
+/// Concatenate shared secrets into a single allocation of the right size:
+/// growing a `Vec` would reallocate and leave a copy of the first secrets in
+/// freed memory, which `Zeroizing` can't reach.
+fn concat_secrets(parts: &[&[u8]]) -> Zeroizing<Vec<u8>> {
+    let len = parts.iter().map(|p| p.len()).sum();
+    let mut secrets = Zeroizing::new(Vec::with_capacity(len));
+    for part in parts {
+        secrets.extend_from_slice(part);
+    }
+    debug_assert_eq!(secrets.capacity(), len, "reallocated");
+    secrets
 }
 
 /// X25519 with the all-zero check.
@@ -328,9 +339,7 @@ impl EphemeralSecret {
                     .decapsulate(Ciphertext::from(mlkem_ct))
                     .map_err(|_| KemError::Invalid)?;
                 let x25519_ss = x25519(&ours, x25519_ct)?;
-                let mut secrets = Zeroizing::new(mlkem_ss.as_ref().to_vec());
-                secrets.extend_from_slice(&x25519_ss[..]);
-                secrets
+                concat_secrets(&[mlkem_ss.as_ref(), &x25519_ss[..]])
             }
             Inner::EFrodo976P384 { frodo, p384: ours } => {
                 let (frodo_ct, p384_ct) = ciphertext.split_at(EFRODO976_CIPHERTEXT_LEN);
@@ -344,9 +353,7 @@ impl EphemeralSecret {
                 drop(Zeroizing::new(message));
                 let frodo_ss = Zeroizing::new(frodo_ss);
                 let p384_ss = p384(&ours, p384_ct)?;
-                let mut secrets = Zeroizing::new(frodo_ss.value().to_vec());
-                secrets.extend_from_slice(&p384_ss[..]);
-                secrets
+                concat_secrets(&[frodo_ss.value(), &p384_ss[..]])
             }
         };
         Ok(SharedSecrets {
@@ -450,6 +457,13 @@ mod tests {
                 digest::digest(algorithm, &framed).as_ref()
             );
         }
+    }
+
+    #[test]
+    fn shared_secrets_are_one_allocation() {
+        let secrets = concat_secrets(&[&[1; 32], &[2; 48]]);
+        assert_eq!(secrets.len(), 80);
+        assert_eq!(secrets.capacity(), 80);
     }
 
     #[test]

@@ -22,7 +22,7 @@ rand_core = { version = "0.10", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_bytes = "0.11.19"
 signal-hook = "0.4.5"
-slh-dsa = "0.2.0"
+slh-dsa = { version = "0.2.0", features = ["zeroize"] }
 socket2 = { version = "0.6.5", features = ["all"] }
 toml = "1.2.3"
 tun-rs = "2.8.12"

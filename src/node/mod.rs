@@ -38,7 +38,7 @@ use crate::{
     },
     node::{
         config::Config,
-        files::{LABEL_PRIVATE_KEY, decode_ca, decode_certificate, decode_key, read},
+        files::{LABEL_PRIVATE_KEY, decode_ca, decode_certificate, decode_key, read, read_secret},
     },
 };
 
@@ -59,7 +59,7 @@ fn invalid(msg: impl Into<String>) -> io::Error {
 /// together, so that misconfigurations show up at startup.
 fn load_identity(config: &Config) -> io::Result<Identity> {
     let certificate = decode_certificate(&read(&config.certificate)?)?;
-    let key = decode_key(LABEL_PRIVATE_KEY, &read(&config.key)?)?;
+    let key = decode_key(LABEL_PRIVATE_KEY, &read_secret(&config.key)?)?;
     let anchors = config
         .ca
         .iter()

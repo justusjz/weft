@@ -175,7 +175,7 @@ pub fn main() -> io::Result<()> {
             days,
             out,
         } => {
-            let ca = files::decode_key(LABEL_CA_PRIVATE_KEY, &files::read(&ca_key)?)?;
+            let ca = files::decode_key(LABEL_CA_PRIVATE_KEY, &files::read_secret(&ca_key)?)?;
             let public_key = files::decode_public_key(&files::read(&public_key)?)?;
             let now = now();
             let certificate = Certificate::issue(

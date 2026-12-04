@@ -12,6 +12,7 @@ use std::{
 };
 
 use aws_lc_rs::{constant_time, hmac, rand};
+use zeroize::Zeroizing;
 
 use crate::controlplane::packet::{Cookie, HandshakeId};
 
@@ -24,9 +25,9 @@ pub struct CookieJar {
 }
 
 fn random_key() -> hmac::Key {
-    let mut secret = [0u8; 32];
-    rand::fill(&mut secret).expect("system randomness unavailable");
-    hmac::Key::new(hmac::HMAC_SHA256, &secret)
+    let mut secret = Zeroizing::new([0u8; 32]);
+    rand::fill(&mut secret[..]).expect("system randomness unavailable");
+    hmac::Key::new(hmac::HMAC_SHA256, &secret[..])
 }
 
 fn compute(key: &hmac::Key, addr: SocketAddr, handshake_id: &HandshakeId) -> Cookie {

@@ -3,13 +3,14 @@
 
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::Path,
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::controlplane::{
     cert::{Certificate, TrustAnchor},
@@ -29,6 +30,16 @@ struct KeyFile {
     #[serde(with = "serde_bytes")]
     seeds: Vec<u8>,
 }
+
+impl Drop for KeyFile {
+    fn drop(&mut self) {
+        self.seeds.zeroize();
+    }
+}
+
+/// Room for an encoded `KeyFile` (the longest seeds are 96 bytes), so that
+/// encoding never reallocates and leaves copies of the seeds behind.
+const KEY_FILE_CAPACITY: usize = 256;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,18 +64,27 @@ fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
-pub fn encode_pem(label: &str, data: &[u8]) -> String {
-    let encoded = STANDARD.encode(data);
-    let mut out = format!("-----BEGIN {label}-----\n");
+/// Encode `data` as PEM. The result is wiped when dropped, and built in a
+/// single allocation, since `data` may be a secret key.
+pub fn encode_pem(label: &str, data: &[u8]) -> Zeroizing<String> {
+    let encoded = Zeroizing::new(STANDARD.encode(data));
+    let begin = format!("-----BEGIN {label}-----\n");
+    let end = format!("-----END {label}-----\n");
+    let len = begin.len() + encoded.len() + encoded.len().div_ceil(64) + end.len();
+    let mut out = Zeroizing::new(String::with_capacity(len));
+    out.push_str(&begin);
     for line in encoded.as_bytes().chunks(64) {
         out.push_str(std::str::from_utf8(line).unwrap());
         out.push('\n');
     }
-    out.push_str(&format!("-----END {label}-----\n"));
+    out.push_str(&end);
+    assert_eq!(out.capacity(), len, "reallocated");
     out
 }
 
-pub fn decode_pem(label: &str, text: &str) -> io::Result<Vec<u8>> {
+/// Decode PEM. The result, and the intermediate copies, are wiped when
+/// dropped, since the contents may be a secret key.
+pub fn decode_pem(label: &str, text: &str) -> io::Result<Zeroizing<Vec<u8>>> {
     let begin = format!("-----BEGIN {label}-----");
     let end = format!("-----END {label}-----");
     let start = text
@@ -75,12 +95,11 @@ pub fn decode_pem(label: &str, text: &str) -> io::Result<Vec<u8>> {
         .find(&end)
         .ok_or_else(|| invalid(format!("unterminated {label}")))?
         + start;
-    let body: String = text[start..stop]
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
+    let mut body = Zeroizing::new(String::with_capacity(stop - start));
+    body.extend(text[start..stop].chars().filter(|c| !c.is_whitespace()));
     STANDARD
-        .decode(body)
+        .decode(body.as_bytes())
+        .map(Zeroizing::new)
         .map_err(|_| invalid(format!("invalid base64 in {label}")))
 }
 
@@ -106,14 +125,15 @@ pub fn write_new(path: &Path, contents: &str, secret: bool) -> io::Result<()> {
     file.write_all(contents.as_bytes())
 }
 
-pub fn encode_key(label: &str, key: &SigningKey) -> String {
-    encode_pem(
-        label,
-        &cbor(&KeyFile {
-            algorithm: key.public_key().algorithm(),
-            seeds: key.seeds().to_vec(),
-        }),
-    )
+pub fn encode_key(label: &str, key: &SigningKey) -> Zeroizing<String> {
+    let file = KeyFile {
+        algorithm: key.public_key().algorithm(),
+        seeds: key.seeds().to_vec(),
+    };
+    let mut encoded = Zeroizing::new(Vec::with_capacity(KEY_FILE_CAPACITY));
+    ciborium::into_writer(&file, &mut *encoded).expect("CBOR encoding into a Vec can't fail");
+    assert_eq!(encoded.capacity(), KEY_FILE_CAPACITY, "reallocated");
+    encode_pem(label, &encoded)
 }
 
 pub fn decode_key(label: &str, text: &str) -> io::Result<SigningKey> {
@@ -131,6 +151,7 @@ pub fn encode_public_key(key: &PublicKey) -> String {
             key: key.key().to_vec(),
         }),
     )
+    .to_string()
 }
 
 pub fn decode_public_key(text: &str) -> io::Result<PublicKey> {
@@ -149,6 +170,7 @@ pub fn encode_ca(anchor: &TrustAnchor) -> String {
             not_after: anchor.not_after,
         }),
     )
+    .to_string()
 }
 
 pub fn decode_ca(text: &str) -> io::Result<TrustAnchor> {
@@ -163,7 +185,7 @@ pub fn decode_ca(text: &str) -> io::Result<TrustAnchor> {
 }
 
 pub fn encode_certificate(certificate: &Certificate) -> String {
-    encode_pem(LABEL_CERTIFICATE, certificate.as_bytes())
+    encode_pem(LABEL_CERTIFICATE, certificate.as_bytes()).to_string()
 }
 
 pub fn decode_certificate(text: &str) -> io::Result<Certificate> {
@@ -174,6 +196,24 @@ pub fn decode_certificate(text: &str) -> io::Result<Certificate> {
 pub fn read(path: &Path) -> io::Result<String> {
     fs::read_to_string(path)
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+}
+
+/// Read a file with a secret key: into a buffer of the file's size (one
+/// allocation, so no copies are left behind), wiped when dropped.
+pub fn read_secret(path: &Path) -> io::Result<Zeroizing<String>> {
+    let context = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+    let mut file = fs::File::open(path).map_err(context)?;
+    let len = file.metadata().map_err(context)?.len() as usize;
+    // one spare byte, so that reading to the end doesn't grow the buffer
+    let mut bytes = Zeroizing::new(Vec::with_capacity(len + 1));
+    file.read_to_end(&mut bytes).map_err(context)?;
+    match String::from_utf8(std::mem::take(&mut *bytes)) {
+        Ok(text) => Ok(Zeroizing::new(text)),
+        Err(e) => {
+            e.into_bytes().zeroize();
+            Err(invalid(format!("{}: not UTF-8", path.display())))
+        }
+    }
 }
 
 /// Format Unix seconds as a UTC date and time (YYYY-MM-DD HH:MM:SS).
@@ -203,16 +243,36 @@ mod tests {
     use super::*;
     use crate::controlplane::cert::{Tbs, TrustAnchors};
 
+    /// Key files of every algorithm fit `KEY_FILE_CAPACITY` (`encode_key`
+    /// asserts that it never reallocates), and read back through
+    /// `read_secret`.
+    #[test]
+    fn key_files_of_all_algorithms() {
+        use crate::controlplane::sign::{MLDSA44_ED25519, SLHDSA128F_P384, SLHDSA128S_P384};
+        let dir = std::env::temp_dir().join(format!("weft-key-files-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for algorithm in [MLDSA44_ED25519, SLHDSA128F_P384, SLHDSA128S_P384] {
+            let key = SigningKey::generate_for(algorithm).unwrap();
+            let path = dir.join(format!("{algorithm}.key"));
+            let _ = fs::remove_file(&path);
+            write_new(&path, &encode_key(LABEL_PRIVATE_KEY, &key), true).unwrap();
+            let restored = decode_key(LABEL_PRIVATE_KEY, &read_secret(&path).unwrap()).unwrap();
+            assert_eq!(restored.public_key(), key.public_key());
+            assert_eq!(restored.seeds(), key.seeds());
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn pem_roundtrip() {
         let data: Vec<u8> = (0..=255).collect();
         let pem = encode_pem("WEFT TEST", &data);
         assert!(pem.lines().all(|l| l.len() <= 64 || l.starts_with("-----")));
-        assert_eq!(decode_pem("WEFT TEST", &pem).unwrap(), data);
+        assert_eq!(*decode_pem("WEFT TEST", &pem).unwrap(), data);
         assert!(decode_pem("WEFT OTHER", &pem).is_err());
         // surrounding text and whitespace are fine
         let noisy = format!("comment\n{}\n", pem.replace('\n', "\r\n"));
-        assert_eq!(decode_pem("WEFT TEST", &noisy).unwrap(), data);
+        assert_eq!(*decode_pem("WEFT TEST", &noisy).unwrap(), data);
     }
 
     #[test]
