@@ -51,8 +51,12 @@ begin
  *   leaked (see "Security" below). Different networks may use the same
  *   addresses.
  * - The responder's AEAD choice is a deterministic function of the offer,
- *   pick(offer). The initiator accepts any AEAD it supports, which the model
- *   over-approximates as any AEAD at all.
+ *   pick(offer): the first AEAD in the initiator's order that the responder
+ *   accepts. What it accepts is its own configuration, which the model
+ *   leaves out by using one function for all responders. That doesn't
+ *   matter for aead_downgrade, which is about the offer itself being
+ *   changed (e.g. reordered or shortened). The initiator accepts any AEAD
+ *   it offered, which the model over-approximates as any AEAD at all.
  * - Signatures are checked by pattern matching the received signature
  *   against what it must cover, rather than with verify(): that's equivalent
  *   for Tamarin's ideal signatures, and lets Tamarin see from the context

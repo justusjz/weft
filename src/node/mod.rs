@@ -76,6 +76,7 @@ fn load_identity(config: &Config) -> io::Result<Identity> {
         anchors,
         suite: config.suite,
         accepted_suites: config.accepted_suites.clone(),
+        aeads: config.aeads.clone(),
     })
 }
 

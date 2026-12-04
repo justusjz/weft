@@ -51,12 +51,20 @@ before the first table (`[hosts]`, `[[inbound]]`, `[[outbound]]`), as usual in T
 | `tunnel_lifetime` | `900` | Seconds a tunnel lives before it's replaced by a new handshake (at least 10) |
 | `suite` | `"mlkem768-x25519"` | KEM suite for handshakes this node starts: `"mlkem768-x25519"` or `"efrodo976-p384"` |
 | `accepted_suites` | all suites | KEM suites accepted for handshakes other nodes start |
+| `aeads` | `["aes-256-gcm", "chacha20-poly1305"]`, or only ChaCha without AES hardware | Ciphers for data packets, in order of preference (see below) |
 
 A tunnel uses the suite of the node that started its handshake, and both peers send through the
 same tunnel, whichever started it. So a node that only wants to use `efrodo976-p384` (see
 `wire-format.md`, "Algorithms") must also set `accepted_suites = ["efrodo976-p384"]`. Nodes that
 use another suite can then no longer start handshakes with it: there is no negotiation and no
 fallback. In practice, the whole network should switch.
+
+The cipher for data packets is negotiated: the node that starts a handshake offers its `aeads` in
+order, and the other node picks the first one it lists as well. AES-256-GCM is much faster than
+ChaCha20-Poly1305, but only with hardware support (AES-NI and PCLMULQDQ on x86-64, the AES and
+PMULL extensions on ARM64), so by default it is only offered and accepted on such CPUs. If
+`aeads` lists it on a CPU without that support, Weft refuses to start. `"chacha20-poly1305"` must
+always be listed, so that any two nodes can talk to each other.
 
 The node's overlay address comes from its certificate. Weft's overlay is IPv6 only: IPv4 packets
 aren't carried.

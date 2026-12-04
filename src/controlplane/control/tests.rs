@@ -15,7 +15,7 @@ use crate::{
         sign::SigningKey,
     },
     dataplane::{
-        aead::TAG_LEN,
+        aead::{AeadAlgorithm, TAG_LEN},
         buffer::{BufferPool, OUTPUT_BUF_SIZE, RECV_BUF_SIZE},
         pending::PendingTable,
         firewall::{Conntrack, Peers, Protocol, Rule},
@@ -133,6 +133,8 @@ struct NodeSpec {
     timers: Timers,
     suite: Suite,
     accepted_suites: Vec<Suite>,
+    /// The TUN MTU, which determines the AEAD's packet limit.
+    mtu: usize,
 }
 
 fn allow_all() -> Rules {
@@ -169,6 +171,7 @@ fn spec(
         timers: Timers::default(),
         suite: Suite::MlKem768X25519,
         accepted_suites: vec![Suite::MlKem768X25519],
+        mtu: MTU,
     }
 }
 
@@ -198,6 +201,7 @@ fn make_identity(cas: &[SigningKey], spec: &NodeSpec) -> Identity {
         })),
         suite: spec.suite,
         accepted_suites: spec.accepted_suites.clone(),
+        aeads: AeadAlgorithm::ALL.to_vec(),
     }
 }
 
@@ -218,7 +222,7 @@ fn make_settings(spec: &NodeSpec) -> Settings {
         relay: spec.relay.clone(),
         rules: spec.rules.clone(),
         timers: spec.timers.clone(),
-        max_ciphertext_len: MTU + TAG_LEN,
+        max_ciphertext_len: spec.mtu + TAG_LEN,
     }
 }
 
@@ -334,6 +338,7 @@ impl Sim {
                 anchors: make_identity(&self.cas, &spec).anchors,
                 suite: spec.suite,
                 accepted_suites: spec.accepted_suites.clone(),
+                aeads: AeadAlgorithm::ALL.to_vec(),
             }
         };
         let settings = make_settings(&spec);
@@ -707,6 +712,83 @@ fn one_directional_traffic_is_rekeyed_too() {
         false,
     );
     assert!(tunnels >= 4, "only {tunnels} tunnels used");
+}
+
+/// Burn send counters of node `i`'s tunnel to node `j`, up to `fraction`
+/// of its AES-GCM packet limit (with the default MTU, unless given).
+fn use_up_counters(sim: &Sim, i: usize, j: usize, fraction: f64, mtu: usize) {
+    let limit = AeadAlgorithm::Aes256Gcm.max_packets(mtu + TAG_LEN);
+    sim.nodes[i]
+        .shared
+        .table
+        .with_overlay(&sim.nodes[j].overlay, |t| {
+            t.reserve_counters((limit as f64 * fraction) as u64).unwrap();
+        })
+        .unwrap();
+}
+
+#[test]
+fn initiator_rekeys_for_the_responders_key_limit() {
+    let mut sim = Sim::pair();
+    sim.send(0, 1, b"hello");
+    sim.advance(Duration::from_secs(1));
+    let first = sim.route(0, 1).unwrap();
+    // B (the responder) has used up 80% of its key: A sees that from B's
+    // counters, and rekeys although B wouldn't yet
+    use_up_counters(&sim, 1, 0, 0.8, MTU);
+    let tunnels = steady_traffic(&mut sim, Duration::from_secs(10), Duration::from_millis(250), true);
+    assert_eq!(tunnels, 2, "rekeyed once");
+    let second = sim.route(0, 1).unwrap();
+    assert_ne!(first, second);
+    let initiator = |i: usize, j: usize, id: TunnelId| {
+        let peer = &sim.nodes[i].control.peers[&sim.nodes[j].overlay];
+        peer.tunnels.iter().find(|t| t.tunnel.id() == id).map(|t| t.initiator)
+    };
+    assert_eq!(initiator(0, 1, second.0), Some(true), "A started it");
+}
+
+#[test]
+fn responder_rekeys_for_its_own_key_limit() {
+    // B has a much larger MTU, so its packet limit is lower than A
+    // estimates: at 90% of B's limit, A doesn't see a reason to rekey
+    let mut a = spec("fd00::1", "10.0.0.1:4242", "fd00::2", "10.0.0.2:4242");
+    let mut b = spec("fd00::2", "10.0.0.2:4242", "fd00::1", "10.0.0.1:4242");
+    a.mtu = MTU;
+    b.mtu = 9000;
+    let mut sim = Sim::new(vec![a, b]);
+    sim.send(0, 1, b"hello");
+    sim.advance(Duration::from_secs(1));
+    let first = sim.route(0, 1).unwrap();
+    use_up_counters(&sim, 1, 0, 0.9, 9000);
+    let tunnels = steady_traffic(&mut sim, Duration::from_secs(10), Duration::from_millis(250), false);
+    assert_eq!(tunnels, 2, "rekeyed once");
+    let (_, b_side) = sim.route(0, 1).unwrap();
+    assert_ne!(first.1, b_side);
+    let peer = &sim.nodes[1].control.peers[&sim.nodes[0].overlay];
+    let info = peer.tunnels.iter().find(|t| t.tunnel.id() == b_side).unwrap();
+    assert!(info.initiator, "B started it");
+}
+
+#[test]
+fn reaching_the_key_limit_closes_the_tunnel() {
+    let mut sim = Sim::pair();
+    sim.send(0, 1, b"hello");
+    sim.advance(Duration::from_secs(1));
+    let first = sim.route(0, 1).unwrap();
+    // leave a few counters (the handshake's data used some already)
+    let limit = AeadAlgorithm::Aes256Gcm.max_packets(MTU + TAG_LEN);
+    use_up_counters(&sim, 0, 1, (limit - 10) as f64 / limit as f64, MTU);
+    // A rekeys right away, but traffic keeps using the old tunnel until
+    // it's full: then it closes, and the new tunnel carries the rest
+    for i in 0..20u8 {
+        sim.send(0, 1, &[i]);
+    }
+    sim.advance(Duration::from_secs(1));
+    sim.send(0, 1, b"after");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(1).last().unwrap(), b"after");
+    assert_ne!(sim.route(0, 1).unwrap(), first);
+    assert_eq!(sim.tunnels(0, 1), 1, "the closed tunnel is gone");
 }
 
 #[test]

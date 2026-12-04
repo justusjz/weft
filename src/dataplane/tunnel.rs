@@ -125,10 +125,9 @@ struct SendState {
     key: AeadKey,
     /// The next counter to use.
     counter: AtomicU64,
-    /// Hard limit: counters at or above this are never used.
+    /// Hard limit: counters at or above this are never used, and reaching
+    /// it closes the tunnel.
     max_packets: u64,
-    /// Soft limit: from here on, the tunnel asks for a rekey.
-    rekey_packets: u64,
 }
 
 struct RecvState {
@@ -136,7 +135,6 @@ struct RecvState {
     replay: ReplayWindow,
     failed: AtomicU64,
     max_failed: u64,
-    rekey_failed: u64,
 }
 
 pub struct DataTunnel {
@@ -162,9 +160,16 @@ pub struct DataTunnel {
     answered: AtomicU64,
 }
 
-/// Rekey once 3/4 of a limit is used up.
+/// The initiator rekeys once 3/4 of a limit is used up.
 fn soft_limit(limit: u64) -> u64 {
     limit - limit / 4
+}
+
+/// The responder only rekeys if the initiator hasn't by 7/8 of its send
+/// limit (e.g. because the responder's limit is lower than the initiator
+/// estimated it).
+fn responder_limit(limit: u64) -> u64 {
+    limit - limit / 8
 }
 
 impl DataTunnel {
@@ -183,14 +188,12 @@ impl DataTunnel {
                 key: algorithm.key(&params.send_key),
                 counter: AtomicU64::new(0),
                 max_packets,
-                rekey_packets: soft_limit(max_packets),
             }),
             recv: CachePadded::new(RecvState {
                 key: algorithm.key(&params.recv_key),
                 replay: ReplayWindow::new(),
                 failed: AtomicU64::new(0),
                 max_failed,
-                rekey_failed: soft_limit(max_failed),
             }),
             rx_activity: CachePadded::new(Activity::default()),
             tx_activity: CachePadded::new(Activity::default()),
@@ -231,7 +234,8 @@ impl DataTunnel {
 
     /// Reserve `n` consecutive counters for sending, e.g. one per segment
     /// of a superpacket. Returns the first counter, or `None` if the tunnel
-    /// is closed or the reservation would exceed the AEAD's packet limit.
+    /// is closed or the reservation would exceed the AEAD's packet limit,
+    /// which closes the tunnel.
     pub fn reserve_counters(&self, n: u64) -> Option<u64> {
         if self.is_closed() {
             return None;
@@ -239,7 +243,8 @@ impl DataTunnel {
         // counters past the limit are simply burnt; with the limit at most
         // 2^63 the counter can't wrap in practice
         let start = self.send.counter.fetch_add(n, Ordering::Relaxed);
-        if start.checked_add(n)? > self.send.max_packets {
+        if start.checked_add(n).is_none_or(|end| end > self.send.max_packets) {
+            self.close();
             return None;
         }
         Some(start)
@@ -290,11 +295,23 @@ impl DataTunnel {
         Ok(payload)
     }
 
-    /// Whether the tunnel should be replaced by a new handshake soon,
-    /// because one of the AEAD limits is getting close.
-    pub fn needs_rekey(&self) -> bool {
-        self.send.counter.load(Ordering::Relaxed) >= self.send.rekey_packets
-            || self.recv.failed.load(Ordering::Relaxed) >= self.recv.rekey_failed
+    /// Whether this side should replace the tunnel by a new handshake
+    /// soon, because one of the AEAD limits is getting close. The initiator
+    /// watches both directions: the peer's counter is what we received, and
+    /// its limit is estimated with ours (the peer's MTU may differ). So that
+    /// a busy tunnel normally causes only one handshake, the responder only
+    /// steps in later, for its own send limit. Failed decryptions only show
+    /// on the receiving side, so each side watches its own.
+    pub fn needs_rekey(&self, initiator: bool) -> bool {
+        let max = self.send.max_packets;
+        let sent = self.send.counter.load(Ordering::Relaxed);
+        let failed = self.recv.failed.load(Ordering::Relaxed) >= soft_limit(self.recv.max_failed);
+        if initiator {
+            let received = self.recv.replay.highest_block_start();
+            failed || sent >= soft_limit(max) || received >= soft_limit(max)
+        } else {
+            failed || sent >= responder_limit(max)
+        }
     }
 
     /// Record that a packet was received at `tick`; `data` is false for
@@ -498,22 +515,46 @@ mod tests {
     #[test]
     fn send_limit_is_enforced() {
         let (mut a, _) = pair();
-        a.send.max_packets = 10;
-        a.send.rekey_packets = soft_limit(10);
-        assert_eq!(a.reserve_counters(7), Some(0));
-        assert!(!a.needs_rekey());
-        assert_eq!(a.reserve_counters(1), Some(7));
-        assert!(a.needs_rekey());
-        // would cross the limit: refused, and those counters are burnt
+        a.send.max_packets = 16;
+        assert_eq!(a.reserve_counters(11), Some(0));
+        assert!(!a.needs_rekey(true));
+        // the initiator rekeys at 12 of 16, the responder at 14
+        assert_eq!(a.reserve_counters(1), Some(11));
+        assert!(a.needs_rekey(true));
+        assert!(!a.needs_rekey(false));
+        assert_eq!(a.reserve_counters(2), Some(12));
+        assert!(a.needs_rekey(false));
+        // would cross the limit: refused, and the tunnel is closed
+        assert!(!a.is_closed());
         assert_eq!(a.reserve_counters(3), None);
+        assert!(a.is_closed());
         assert_eq!(a.reserve_counters(1), None);
+    }
+
+    #[test]
+    fn initiator_watches_the_peers_counter() {
+        let (mut a, b) = pair();
+        // with a limit of 1024, the initiator rekeys once the peer used 768
+        a.send.max_packets = 1024;
+        let seal_and_open = |counter: u64| {
+            let mut p = packet(b"x");
+            b.seal(counter, &mut p);
+            a.open(&mut p).unwrap();
+        };
+        seal_and_open(700);
+        assert!(!a.needs_rekey(true));
+        seal_and_open(767);
+        assert!(!a.needs_rekey(true), "block 704..768 doesn't reach 768 yet");
+        seal_and_open(770);
+        assert!(a.needs_rekey(true));
+        // the responder doesn't watch the other direction
+        assert!(!a.needs_rekey(false));
     }
 
     #[test]
     fn failed_decryption_limit_closes_tunnel() {
         let (a, mut b) = pair();
         b.recv.max_failed = 4;
-        b.recv.rekey_failed = soft_limit(4);
         let mut p = packet(b"x");
         a.seal(a.reserve_counters(1).unwrap(), &mut p);
         let mut bad = p.clone();
@@ -522,7 +563,9 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(b.open(&mut bad.clone()), Err(RecvError::AuthFailed));
         }
-        assert!(b.needs_rekey());
+        // both sides watch their own failed decryptions
+        assert!(b.needs_rekey(true));
+        assert!(b.needs_rekey(false));
         assert!(!b.is_closed());
         assert_eq!(b.open(&mut bad.clone()), Err(RecvError::AuthFailed));
         assert!(b.is_closed());

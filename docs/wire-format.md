@@ -263,10 +263,15 @@ ECDSA public keys are uncompressed points (97 bytes); signatures are the fixed-l
 
 AEADs for data packets:
 
-| ID | Algorithm                                                  |
-|----|------------------------------------------------------------|
-| 1  | ChaCha20-Poly1305 (mandatory)                              |
-| 2  | Reserved for AES-256-GCM (not supported yet)               |
+| ID | Algorithm                     |
+|----|-------------------------------|
+| 1  | ChaCha20-Poly1305 (mandatory) |
+| 2  | AES-256-GCM                   |
+
+Every node supports ChaCha20-Poly1305, and offers and accepts it in every handshake, so any two
+nodes can always build a tunnel. AES-256-GCM is much faster on CPUs with AES instructions, but
+slower without them, and then usually not constant-time: nodes should only offer and accept it
+with hardware support. Weft refuses to start if it is configured without.
 
 All signatures cover a context string followed by the signed data, so that a signature made for
 one purpose can never be valid for another. The context strings are given below, and are used
@@ -354,8 +359,9 @@ Message 3 (I → R) {
 ```
 
 Each side sends data packets to the other with the tunnel ID the other one chose. The initiator
-only offers AEADs it can run efficiently; the responder chooses the first AEAD in the order
-AES-256-GCM, ChaCha20-Poly1305 that both offer (the initiator always offers ChaCha20-Poly1305).
+offers its AEADs in order of preference; the responder chooses the first one in that order that it
+accepts as well. Since message 1 is part of the transcript both sides sign, an attacker can't
+reorder or shorten the offer to force a less preferred AEAD.
 
 With `H` the suite's hash, messages as the exact bytes that were sent, and
 `H(a, b, ...) = H(len(a) || a || len(b) || b || ...)`, where `len` is the length in bytes as 8
@@ -379,7 +385,7 @@ The responder, on message 1:
 The initiator, on message 2:
 
 1. Checks the responder's certificate, and that its address is the one it wanted to reach.
-2. Checks that the chosen AEAD follows from its offer.
+2. Checks that the chosen AEAD was in its offer.
 3. Verifies the responder's signature. Only then does it decapsulate, so that it never processes
    a ciphertext the responder didn't sign.
 4. Derives the keys, signs message 3, and creates the tunnel.
@@ -462,8 +468,8 @@ format of all data packets is this (all integers little-endian):
 
 That makes 32 bytes of overhead on top of UDP. The ciphertext starts at a 16-byte aligned offset.
 
-The symmetric AEAD is negotiated per tunnel during the handshake. Currently, this is always
-ChaCha20-Poly1305; AES-256-GCM may be added later. The 12-byte AEAD nonce is 4 zero bytes
+The symmetric AEAD is negotiated per tunnel during the handshake (see Algorithms): ChaCha20-Poly1305
+or AES-256-GCM. The 12-byte AEAD nonce is 4 zero bytes
 followed by the counter. The 16-byte header (bytes 0..16) is passed as associated data, so the
 reserved bytes are authenticated as well.
 
@@ -523,15 +529,24 @@ handshake, which establishes a new tunnel alongside the old one (make-before-bre
 time-based rekeying, each AEAD imposes limits on how much a single key may be used:
 
 - Encryption: the sender must not exceed the AEAD's limit for the data encrypted under a key.
-  For ChaCha20-Poly1305 there is no practical limit beyond the 64-bit counter. For AES-256-GCM
-  (if added), the limit is 2^36 AES blocks per key, which keeps the confidentiality bound at
+  For ChaCha20-Poly1305 there is no practical limit beyond the 64-bit counter. For AES-256-GCM,
+  the limit is 2^36 AES blocks per key, which keeps the confidentiality bound at
   2^-57. Since the ciphertext of a data packet is at most 64 KiB, a sender can enforce this
   exactly through the counter, by deriving a packet limit from the largest packets it sends.
 - Decryption: the receiver counts packets that fail authentication. Once the AEAD's limit
   is reached (2^36 for ChaCha20-Poly1305, 2^52 for AES-256-GCM), the key must not be used anymore.
 
 Implementations should start a new handshake well before a limit is reached, and must stop
-using the key once it is reached.
+using the key once it is reached. Weft closes the tunnel at that point, so the next packet starts
+a new handshake if the rekey didn't succeed in time.
+
+So that a busy tunnel normally causes a single handshake, not one from each side, the initiator
+watches both directions: its own counter, and the peer's as seen in the packets it receives. It
+starts a new handshake once either reaches 3/4 of the encryption limit. For the peer's direction,
+it can only estimate the limit, with its own largest packet size; a peer with a larger MTU has a
+lower limit. The responder therefore starts a handshake itself only once its own counter reaches
+7/8 of its limit, if the initiator hasn't rekeyed by then. Failed decryptions are only visible to
+the receiver, so each side starts a new handshake itself at 3/4 of that limit.
 
 ### Payload
 

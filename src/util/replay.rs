@@ -86,6 +86,18 @@ impl ReplayWindow {
         Self::mark_in_slot(slot_value, counter).is_some()
     }
 
+    /// A lower bound for the highest counter marked so far, accurate to
+    /// `SLOT_BITS`: the start of the newest block any slot holds. Reads
+    /// every slot, so it's meant for occasional checks, not the data path.
+    pub fn highest_block_start(&self) -> u64 {
+        self.slots
+            .iter()
+            .map(|slot| (slot.load(Ordering::Relaxed) >> 64) as u64)
+            .max()
+            .unwrap_or(0)
+            * SLOT_BITS
+    }
+
     /// Atomically checks whether `counter` is fresh and marks it. Returns
     /// `true` exactly once per counter, even under concurrent calls.
     /// Only call this for authenticated packets, since marking moves the

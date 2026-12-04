@@ -1707,14 +1707,14 @@ impl Control {
                     }
                 }
 
-                // rekey: the initiator, shortly before the end, if used
+                // rekey: the initiator, shortly before the end, if used;
+                // either side when a key limit is close (see needs_rekey)
                 let ending =
                     now + info.rekey_margin >= info.established + info.lifetime;
                 let used = t.last_rx_data().max(t.last_tx_data()) + ticks(info.rekey_margin) >= tick;
-                if info.initiator
-                    && !info.rekeyed
+                if !info.rekeyed
                     && !initiating
-                    && ((ending && used) || t.needs_rekey())
+                    && ((info.initiator && ending && used) || t.needs_rekey(info.initiator))
                 {
                     info.rekeyed = true;
                     // the current endpoint keeps its local address

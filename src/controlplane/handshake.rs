@@ -25,22 +25,6 @@ const VERSION: u64 = 1;
 const RESPONDER_CONTEXT: &[u8] = b"weft handshake v1 responder";
 const INITIATOR_CONTEXT: &[u8] = b"weft handshake v1 initiator";
 
-/// AEAD identifiers on the wire.
-const AEAD_CHACHA20_POLY1305: u16 = 1;
-/// AEADs in the order of preference fixed by the protocol.
-const AEAD_PRIORITY: [u16; 2] = [2, AEAD_CHACHA20_POLY1305];
-
-fn aead_algorithm(id: u16) -> Option<AeadAlgorithm> {
-    match id {
-        AEAD_CHACHA20_POLY1305 => Some(AeadAlgorithm::ChaCha20Poly1305),
-        _ => None,
-    }
-}
-
-/// The AEADs this implementation offers: only those it runs efficiently.
-/// AES-256-GCM (2) is not supported yet.
-pub const SUPPORTED_AEADS: &[u16] = &[AEAD_CHACHA20_POLY1305];
-
 // Wire representations; all binary fields are CBOR byte strings.
 
 #[derive(Serialize, Deserialize)]
@@ -170,6 +154,9 @@ pub struct Identity {
     pub suite: Suite,
     /// KEM suites accepted as responder.
     pub accepted_suites: Vec<Suite>,
+    /// AEADs offered as initiator, in order of preference, and accepted as
+    /// responder.
+    pub aeads: Vec<AeadAlgorithm>,
 }
 
 /// The parameters of an established tunnel.
@@ -203,6 +190,8 @@ fn verify_certificate(
 /// The initiator's state between messages 1 and 2.
 pub struct Initiator {
     suite: Suite,
+    /// The AEAD identifiers offered in message 1.
+    offered: Vec<u16>,
     secret: EphemeralSecret,
     message_1: Vec<u8>,
     peer: Ipv6Addr,
@@ -221,10 +210,11 @@ impl Initiator {
         timestamp: u64,
     ) -> (Initiator, Vec<u8>) {
         let (secret, ephemeral_key) = suite.generate();
+        let offered: Vec<u16> = identity.aeads.iter().map(|a| a.id()).collect();
         let message_1 = encode(&Message1 {
             version: VERSION,
             suite: suite.id(),
-            aeads: SUPPORTED_AEADS.to_vec(),
+            aeads: offered.clone(),
             timestamp,
             tunnel_id: local_tunnel_id,
             responder: peer.octets().to_vec(),
@@ -234,6 +224,7 @@ impl Initiator {
         (
             Initiator {
                 suite,
+                offered,
                 secret,
                 message_1: message_1.clone(),
                 peer,
@@ -258,8 +249,8 @@ impl Initiator {
         if peer.tbs().address != self.peer {
             return Err(HandshakeError::WrongPeer);
         }
-        let aead = aead_algorithm(body.aead)
-            .filter(|_| SUPPORTED_AEADS.contains(&body.aead))
+        let aead = AeadAlgorithm::from_id(body.aead)
+            .filter(|_| self.offered.contains(&body.aead))
             .ok_or(HandshakeError::NoCommonAead)?;
         // verify before decapsulating: we never touch a ciphertext the
         // responder didn't sign
@@ -349,17 +340,19 @@ pub fn respond(
     }
     peer.verify(&identity.anchors, now)
         .map_err(HandshakeError::Certificate)?;
-    let aead_id = AEAD_PRIORITY
-        .into_iter()
-        .find(|id| m1.aeads.contains(id) && SUPPORTED_AEADS.contains(id))
+    // the initiator's most preferred AEAD that we accept
+    let aead = m1
+        .aeads
+        .iter()
+        .filter_map(|&id| AeadAlgorithm::from_id(id))
+        .find(|a| identity.aeads.contains(a))
         .ok_or(HandshakeError::NoCommonAead)?;
-    let aead = aead_algorithm(aead_id).ok_or(HandshakeError::NoCommonAead)?;
     let (ciphertext, secrets) = suite
         .encapsulate(&m1.ephemeral_key)
         .map_err(HandshakeError::Kem)?;
     let local_tunnel_id = allocate().ok_or(HandshakeError::NoTunnelId)?;
     let body = encode(&Body2 {
-        aead: aead_id,
+        aead: aead.id(),
         tunnel_id: local_tunnel_id,
         ciphertext,
         certificate: identity.certificate.as_bytes().to_vec(),

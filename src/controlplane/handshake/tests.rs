@@ -41,6 +41,7 @@ fn identity_with(ca: &SigningKey, address: &str, not_after: u64) -> Identity {
         anchors: TrustAnchors::new([anchor(ca)]),
         suite: SUITE,
         accepted_suites: vec![SUITE],
+        aeads: vec![AeadAlgorithm::ChaCha20Poly1305],
     }
 }
 
@@ -121,6 +122,7 @@ fn conservative_algorithms() {
             anchors: TrustAnchors::new([anchor(&ca)]),
             suite: Suite::EFrodo976P384,
             accepted_suites: vec![Suite::EFrodo976P384],
+            aeads: vec![AeadAlgorithm::ChaCha20Poly1305],
         }
     };
     let (a, b) = (conservative("fd00::1"), conservative("fd00::2"));
@@ -227,6 +229,52 @@ fn modified_offer_is_detected() {
     let p = pair();
     let (initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
     let modified = modify_m1(&m1, |m| m.aeads.push(2));
+    let (_, m2) = respond(&p.b, &modified, NOW, allow_all, || Some(2)).unwrap();
+    assert_eq!(
+        initiator.handle_message_2(&p.a, &m2, NOW).err(),
+        Some(HandshakeError::BadSignature)
+    );
+}
+
+/// Run a handshake between an initiator offering `offer` and a responder
+/// accepting `accept`; returns the AEAD both ended up with.
+fn negotiate(
+    offer: &[AeadAlgorithm],
+    accept: &[AeadAlgorithm],
+) -> Result<AeadAlgorithm, HandshakeError> {
+    let mut p = pair();
+    p.a.aeads = offer.to_vec();
+    p.b.aeads = accept.to_vec();
+    let (initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
+    let (responder, m2) = respond(&p.b, &m1, NOW, allow_all, || Some(2))?;
+    let (m3, a) = initiator.handle_message_2(&p.a, &m2, NOW)?;
+    let b = responder.handle_message_3(&m3)?;
+    assert_eq!(a.aead, b.aead);
+    Ok(a.aead)
+}
+
+#[test]
+fn initiator_preference_decides_the_aead() {
+    use AeadAlgorithm::{Aes256Gcm as Aes, ChaCha20Poly1305 as ChaCha};
+    assert_eq!(negotiate(&[Aes, ChaCha], &[ChaCha, Aes]), Ok(Aes));
+    assert_eq!(negotiate(&[ChaCha, Aes], &[Aes, ChaCha]), Ok(ChaCha));
+    assert_eq!(negotiate(&[Aes, ChaCha], &[ChaCha]), Ok(ChaCha));
+    assert_eq!(negotiate(&[ChaCha], &[Aes, ChaCha]), Ok(ChaCha));
+    assert_eq!(
+        negotiate(&[Aes], &[ChaCha]),
+        Err(HandshakeError::NoCommonAead)
+    );
+}
+
+#[test]
+fn reordered_offer_is_detected() {
+    // an attacker reorders the offer to force the weaker preference: the
+    // responder follows it, but signs the offer it saw
+    let mut p = pair();
+    p.a.aeads = vec![AeadAlgorithm::Aes256Gcm, AeadAlgorithm::ChaCha20Poly1305];
+    p.b.aeads = p.a.aeads.clone();
+    let (initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
+    let modified = modify_m1(&m1, |m| m.aeads.reverse());
     let (_, m2) = respond(&p.b, &modified, NOW, allow_all, || Some(2)).unwrap();
     assert_eq!(
         initiator.handle_message_2(&p.a, &m2, NOW).err(),
@@ -439,7 +487,7 @@ fn spliced_transcript_is_rejected() {
     let m1_parsed: Message1 = decode(&m1).unwrap();
     let (ciphertext, _) = SUITE.encapsulate(&m1_parsed.ephemeral_key).unwrap();
     let x = encode(&Body2 {
-        aead: AEAD_CHACHA20_POLY1305,
+        aead: AeadAlgorithm::ChaCha20Poly1305.id(),
         tunnel_id: 99,
         ciphertext,
         certificate: p.b.certificate.as_bytes().to_vec(),

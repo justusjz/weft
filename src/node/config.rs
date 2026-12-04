@@ -10,6 +10,7 @@ use serde::{Deserialize, Deserializer, de::Error};
 
 use crate::{
     controlplane::{kem::Suite, message::MAX_ADDRS},
+    dataplane::aead::AeadAlgorithm,
     dataplane::firewall::{self, Cidr, Peers, Rule, Rules},
 };
 
@@ -59,6 +60,11 @@ pub struct Config {
     /// KEM suites accepted for handshakes peers start.
     #[serde(default = "default_accepted_suites", deserialize_with = "suites")]
     pub accepted_suites: Vec<Suite>,
+    /// AEADs for data packets, in order of preference: offered in this
+    /// order for handshakes we start, and accepted for handshakes peers
+    /// start.
+    #[serde(default = "AeadAlgorithm::defaults", deserialize_with = "aeads")]
+    pub aeads: Vec<AeadAlgorithm>,
     /// Static underlay addresses of peers (all are tried at once).
     #[serde(default)]
     pub hosts: BTreeMap<Ipv6Addr, Vec<SocketAddr>>,
@@ -146,6 +152,41 @@ fn suite<'de, D: Deserializer<'de>>(d: D) -> Result<Suite, D::Error> {
     parse_suite(&String::deserialize(d)?)
 }
 
+fn aeads<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<AeadAlgorithm>, D::Error> {
+    Vec::<String>::deserialize(d)?
+        .iter()
+        .map(|name| {
+            AeadAlgorithm::from_name(name).ok_or_else(|| {
+                let known: Vec<_> = AeadAlgorithm::ALL.iter().map(|a| a.name()).collect();
+                D::Error::custom(format!("unknown AEAD {name:?}, expected one of {known:?}"))
+            })
+        })
+        .collect()
+}
+
+/// Check the `aeads` setting: ChaCha20-Poly1305 is mandatory (for now),
+/// no duplicates, and only algorithms this CPU runs in hardware.
+fn validate_aeads(
+    aeads: &[AeadAlgorithm],
+    hardware_supported: impl Fn(AeadAlgorithm) -> bool,
+) -> Result<(), String> {
+    if !aeads.contains(&AeadAlgorithm::ChaCha20Poly1305) {
+        return Err("aeads must contain \"chacha20-poly1305\"".into());
+    }
+    for (i, a) in aeads.iter().enumerate() {
+        if aeads[..i].contains(a) {
+            return Err(format!("aeads lists {:?} twice", a.name()));
+        }
+        if !hardware_supported(*a) {
+            return Err(format!(
+                "{:?} needs hardware support, which this CPU doesn't have",
+                a.name()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn suites<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Suite>, D::Error> {
     Vec::<String>::deserialize(d)?
         .iter()
@@ -178,6 +219,7 @@ impl Config {
         if self.accepted_suites.is_empty() {
             return Err("accepted_suites must not be empty".into());
         }
+        validate_aeads(&self.aeads, AeadAlgorithm::hardware_supported)?;
         if self.threads == 0 || self.udp_sockets == 0 || self.tun_queues == 0 {
             return Err("threads, udp_sockets and tun_queues must be at least 1".into());
         }
@@ -369,6 +411,36 @@ ca = ["ca.crt"]
         assert!(parse("suite = 1").is_err());
         assert!(parse("accepted_suites = [\"mlkem768-x25519\", \"x\"]").is_err());
         assert!(parse("accepted_suites = []").is_err());
+    }
+
+    #[test]
+    fn aeads() {
+        use AeadAlgorithm::{Aes256Gcm as Aes, ChaCha20Poly1305 as ChaCha};
+        let parse = |extra: &str| {
+            Config::parse(&format!(
+                "listen = \"0.0.0.0:4242\"\ncertificate = \"a.crt\"\nkey = \"a.key\"\n\
+                 ca = [\"ca.crt\"]\n{extra}"
+            ))
+        };
+        // by default, whatever runs in hardware, AES first
+        assert_eq!(parse("").unwrap().aeads, AeadAlgorithm::defaults());
+        let c = parse("aeads = [\"chacha20-poly1305\"]").unwrap();
+        assert_eq!(c.aeads, [ChaCha]);
+        let err = parse("aeads = [\"aes-128-gcm\"]").unwrap_err();
+        assert!(err.contains("aes-256-gcm"), "lists the known AEADs: {err}");
+
+        let all = |_| true;
+        assert_eq!(validate_aeads(&[Aes, ChaCha], all), Ok(()));
+        assert_eq!(validate_aeads(&[ChaCha, Aes], all), Ok(()));
+        // ChaCha20-Poly1305 is mandatory
+        assert!(validate_aeads(&[Aes], all).is_err());
+        assert!(validate_aeads(&[], all).is_err());
+        assert!(validate_aeads(&[ChaCha, Aes, ChaCha], all).is_err());
+        // AES-GCM without hardware support refuses to start
+        let no_aes = |a| a != Aes;
+        let err = validate_aeads(&[Aes, ChaCha], no_aes).unwrap_err();
+        assert!(err.contains("hardware"), "{err}");
+        assert_eq!(validate_aeads(&[ChaCha], no_aes), Ok(()));
     }
 
     #[test]
