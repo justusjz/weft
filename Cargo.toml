@@ -31,7 +31,7 @@ signal-hook = "0.4.5"
 slh-dsa = { version = "0.2.0", features = ["zeroize"] }
 socket2 = { version = "0.6.5", features = ["all"] }
 toml = "1.2.3"
-tun-rs = "2.8.12"
+tun-rs = { version = "2.8.12", default-features = false }
 zeroize = "1.9.2"
 
 [features]
