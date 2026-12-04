@@ -574,10 +574,12 @@ R → B:  0x21 | A (16 bytes) | inner datagram      ("from A")
 
 R learns A's address from the tunnel the datagram arrived on, and never sees the contents of the
 inner datagram. B handles the inner datagram as if it had arrived over UDP, with "A through R"
-as its endpoint: answers go back the same way.
+as its endpoint: answers go back the same way. A relayed datagram is 49 bytes larger than the
+inner one (header, type, address and tag of the outer data packet).
 
-The address in a delivered datagram is the sender's name, as R states it: B can't verify it, and
-only uses it to send answers back. So B checks that the name and the inner datagram agree:
+Only relays B trusts can deliver to it at all (see Registration): its own relays, for any sender,
+and relays it reaches a peer A through itself, only under the name A. The sender's name is
+written by R, so it isn't authenticated by itself, but B checks it against what is:
 
 - A data packet delivered under the name A must belong to a tunnel with peer A. Otherwise, it is
   dropped before decryption, and the tunnel doesn't roam.
@@ -586,11 +588,11 @@ only uses it to send answers back. So B checks that the name and the inner datag
 - An initiator connecting to B through R accepts answers through R only under the name B, since
   it chose that path itself, and it checks the responder's certificate for B as usual.
 
-These checks catch broken relays, and keep a relay that a node only uses for some of its peers
-(see Registration) from moving the tunnels of other peers to itself. They don't stop a relay that
-names the right sender. Such a relay still can't read or change anything, and it can only move a
-tunnel to itself with fresh packets of that tunnel, which is the on-path case under Roaming. A relayed datagram is 49 bytes larger than the
-inner one (header, type, address and tag of the outer data packet).
+So a relay can only deliver a sender's authenticated datagrams under that sender's own name, which
+is just relaying. (Without the first check, a relay that B only reaches A through could deliver
+another peer's datagrams under the name A.) The relay can't read or change the datagrams, and it
+can only move a tunnel to itself with fresh packets of that tunnel, i.e. by being on its path
+(see Roaming).
 
 ### Registration
 
