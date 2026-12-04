@@ -10,6 +10,7 @@ use serde::{Deserialize, Deserializer, de::Error};
 
 use crate::{
     controlplane::{
+        cert::Blocklist,
         kem::Suite,
         message::{MAX_ADDRS, is_usable},
     },
@@ -26,6 +27,9 @@ pub struct Config {
     pub key: PathBuf,
     /// Trusted CAs.
     pub ca: Vec<PathBuf>,
+    /// Certificates and keys that are not trusted, even if a CA signed them.
+    #[serde(default)]
+    pub blocked: Vec<Blocked>,
     /// Prefix length of the overlay network.
     #[serde(default = "default_prefix")]
     pub prefix: u8,
@@ -84,6 +88,73 @@ pub struct Config {
     /// What happens to packets the outbound rules don't allow.
     #[serde(default)]
     pub outbound_action: Action,
+}
+
+/// A blocklist entry: a certificate ID or a key fingerprint (both as shown
+/// by `weft print`), and optionally when the blocked certificate expires.
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Blocked {
+    pub certificate: Option<String>,
+    pub key: Option<String>,
+    /// Only informational: after this, the entry is no longer needed, and
+    /// Weft says so. It never unblocks anything.
+    pub not_after: Option<toml::value::Datetime>,
+}
+
+impl Blocked {
+    /// The entry as text, for messages.
+    pub fn describe(&self) -> String {
+        match (&self.certificate, &self.key) {
+            (Some(id), _) => format!("certificate {id}"),
+            (None, Some(fingerprint)) => format!("key {fingerprint}"),
+            (None, None) => "(empty)".into(),
+        }
+    }
+}
+
+fn parse_hash(hex: &str) -> Result<[u8; 32], String> {
+    let invalid = || format!("{hex:?} is not 64 hexadecimal digits");
+    // from_str_radix alone would accept a sign, e.g. "+1"
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid());
+    }
+    let mut out = [0; 32];
+    for (byte, pair) in out.iter_mut().zip(hex.as_bytes().chunks(2)) {
+        let pair = std::str::from_utf8(pair).unwrap();
+        *byte = u8::from_str_radix(pair, 16).map_err(|_| invalid())?;
+    }
+    Ok(out)
+}
+
+/// Unix seconds of a TOML date (midnight UTC) or date and time with offset.
+/// A time without an offset is ambiguous, and an error.
+fn unix_time(t: &toml::value::Datetime) -> Result<u64, String> {
+    use toml::value::Offset;
+    let date = t.date.ok_or_else(|| format!("{t} has no date"))?;
+    let seconds = match (t.time, t.offset) {
+        (None, _) => 0,
+        (Some(_), None) => return Err(format!("{t} needs a time zone, e.g. Z for UTC")),
+        (Some(time), Some(offset)) => {
+            let offset = match offset {
+                Offset::Z => 0,
+                Offset::Custom { minutes } => i64::from(minutes) * 60,
+            };
+            i64::from(time.hour) * 3600
+                + i64::from(time.minute) * 60
+                + i64::from(time.second.unwrap_or(0))
+                - offset
+        }
+    };
+    // days since 1970-01-01 (Howard Hinnant's algorithm)
+    let (month, day) = (i64::from(date.month), i64::from(date.day));
+    let year = i64::from(date.year) - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let yoe = year.rem_euclid(400);
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + seconds).map_err(|_| format!("{t} is before 1970"))
 }
 
 /// What happens to packets the firewall doesn't allow.
@@ -213,6 +284,22 @@ impl Config {
         if self.ca.is_empty() {
             return Err("at least one CA must be configured".into());
         }
+        for entry in &self.blocked {
+            match (&entry.certificate, &entry.key) {
+                (Some(hash), None) | (None, Some(hash)) => {
+                    parse_hash(hash).map_err(|e| format!("blocked: {e}"))?;
+                }
+                _ => {
+                    return Err(
+                        "a blocked entry has either certificate or key; for both, write two entries"
+                            .into(),
+                    );
+                }
+            }
+            if let Some(t) = &entry.not_after {
+                unix_time(t).map_err(|e| format!("blocked: {e}"))?;
+            }
+        }
         if self.prefix > 128 {
             return Err("prefix must be at most 128".into());
         }
@@ -267,6 +354,32 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// The blocklist.
+    pub fn blocklist(&self) -> Blocklist {
+        let mut blocklist = Blocklist::default();
+        for entry in &self.blocked {
+            // validated when loading
+            if let Some(id) = &entry.certificate {
+                blocklist.certificates.insert(parse_hash(id).unwrap());
+            }
+            if let Some(fingerprint) = &entry.key {
+                blocklist.keys.insert(parse_hash(fingerprint).unwrap());
+            }
+        }
+        blocklist
+    }
+
+    /// Blocklist entries whose `not_after` passed at `now` (Unix seconds):
+    /// they could be removed.
+    pub fn expired_blocks(&self, now: u64) -> impl Iterator<Item = &Blocked> {
+        self.blocked.iter().filter(move |entry| {
+            entry
+                .not_after
+                .as_ref()
+                .is_some_and(|t| unix_time(t).is_ok_and(|t| t < now))
+        })
     }
 
     /// The rules for the firewall.
@@ -452,6 +565,77 @@ ca = ["ca.crt"]
         let err = validate_aeads(&[Aes, ChaCha], no_aes).unwrap_err();
         assert!(err.contains("hardware"), "{err}");
         assert_eq!(validate_aeads(&[ChaCha], no_aes), Ok(()));
+    }
+
+    #[test]
+    fn blocklist() {
+        let id = "9c".repeat(32);
+        let key = "0A".repeat(32);
+        let c = Config::parse(&format!(
+            r#"
+listen = "0.0.0.0:4242"
+certificate = "a.crt"
+key = "a.key"
+ca = ["ca.crt"]
+
+[[blocked]]
+certificate = "{id}"
+not_after = 2027-06-01
+
+[[blocked]]
+key = "{key}"
+not_after = 2027-06-01T12:00:00+02:00
+"#
+        ))
+        .unwrap();
+        let blocklist = c.blocklist();
+        assert_eq!(blocklist.certificates, [[0x9c; 32]].into());
+        assert_eq!(blocklist.keys, [[0x0a; 32]].into());
+        // 2027-06-01 is 1_811_808_000
+        let expired: Vec<_> = c.expired_blocks(1_811_808_001).collect();
+        assert_eq!(expired, [&c.blocked[0]]);
+        assert_eq!(c.expired_blocks(1_811_808_000 + 10 * 3600 + 1).count(), 2);
+        assert_eq!(c.expired_blocks(1_811_808_000).count(), 0);
+
+        let with = |entry: &str| {
+            Config::parse(&format!(
+                "listen = \"0.0.0.0:4242\"\ncertificate = \"a.crt\"\nkey = \"a.key\"\n\
+                 ca = [\"ca.crt\"]\n[[blocked]]\n{entry}"
+            ))
+        };
+        assert!(with(&format!("certificate = \"{id}\"")).is_ok());
+        // both, neither, wrong length, not hex
+        assert!(with(&format!("certificate = \"{id}\"\nkey = \"{key}\"")).is_err());
+        assert!(with("not_after = 2027-06-01").is_err());
+        assert!(with(&format!("key = \"{}\"", &key[2..])).is_err());
+        assert!(with(&format!("key = \"{}zz\"", &key[2..])).is_err());
+        assert!(with(&format!("key = \"{}+1\"", &key[2..])).is_err());
+        // a time without time zone, a time without date
+        assert!(with(&format!("key = \"{key}\"\nnot_after = 2027-06-01T12:00:00")).is_err());
+        assert!(with(&format!("key = \"{key}\"\nnot_after = 12:00:00")).is_err());
+        assert!(
+            with(&format!(
+                "key = \"{key}\"\nnot_after = 2027-06-01T12:00:00Z"
+            ))
+            .is_ok()
+        );
+        assert!(with(&format!("key = \"{key}\"\ncomment = \"x\"")).is_err());
+    }
+
+    #[test]
+    fn unix_times() {
+        let t = |s: &str| unix_time(&s.parse().unwrap());
+        assert_eq!(t("1970-01-01"), Ok(0));
+        assert_eq!(t("2000-03-01"), Ok(951_868_800));
+        assert_eq!(t("2024-02-29T23:59:59Z"), Ok(1_709_251_199));
+        assert_eq!(t("2024-03-01T01:00:00+01:00"), Ok(1_709_251_200));
+        assert_eq!(t("2024-02-29T23:30:00-00:30"), Ok(1_709_251_200));
+        assert!(t("1969-12-31").is_err());
+        for unix in [0, 951_868_800, 1_709_251_199, 4_102_444_800 + 12_345] {
+            let formatted = crate::node::files::format_time(unix);
+            let iso = formatted.trim_end_matches(" UTC").replace(' ', "T") + "Z";
+            assert_eq!(t(&iso), Ok(unix), "{formatted}");
+        }
     }
 
     #[test]

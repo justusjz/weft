@@ -18,7 +18,10 @@ use crate::{
     controlplane::{
         cert::Certificate,
         cookie::CookieJar,
-        handshake::{Established, Identity, Initiator, Responder, reject_reason_text, respond},
+        handshake::{
+            Established, HandshakeError, Identity, Initiator, Responder, reject_reason_text,
+            respond,
+        },
         message::{MAX_ADDRS, Message},
         packet::{
             Body, FRAGMENT_PAYLOAD, HandshakeId, Header, NO_COOKIE, NO_RESPONDER_ID, Packet,
@@ -877,7 +880,16 @@ impl Control {
                 let Some(state) = responder.take() else {
                     return;
                 };
-                match state.handle_message_3(data) {
+                // the configuration may have changed since message 1 (see
+                // `reload`), e.g. the peer's certificate may be blocked now
+                let result = state.handle_message_3(data).and_then(|established| {
+                    established
+                        .peer
+                        .verify(&self.identity.anchors, unix)
+                        .map_err(HandshakeError::Certificate)?;
+                    Ok(established)
+                });
+                match result {
                     Ok(established) => {
                         let tunnel_id = session.tunnel_id.take().unwrap();
                         session.finished_at = Some(now);

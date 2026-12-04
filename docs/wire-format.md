@@ -310,8 +310,37 @@ rotation. Several CAs can be trusted at the same time. A CA's fingerprint is
 certificate's security rests on the signature check against that CA's key.
 
 A certificate is valid if its version is known, the current time is within its validity period,
-its issuer is a configured CA (whose optional expiry hasn't passed), and the signature verifies
-with that CA's key.
+neither the certificate nor its key is blocked (see below), its issuer is a configured CA (whose
+optional expiry hasn't passed), and the signature verifies with that CA's key.
+
+#### Blocklist
+
+Every peer has a local blocklist of certificates and keys that it doesn't trust, even though a
+CA signed them, e.g. because a key leaked. It is configured like the CAs; nothing about it goes
+over the wire. Entries are hashes:
+
+- A certificate's ID is `SHA-256(tbs)`, over the exact TBS bytes. Not the whole certificate:
+  signing is randomized, so the CA (or anyone else, if the signature scheme isn't strongly
+  unforgeable) can make further valid signatures over the same TBS, and each would give the
+  whole certificate a new hash. A TBS can't be changed without a new CA signature, so no one but
+  the CA can make a variant of a blocked certificate. The TBS contains the issuer, so the same
+  contents from two CAs have different IDs.
+- A key's fingerprint is computed like a CA's, `SHA-256(algorithm as 2 bytes little-endian ||
+  key)`. It blocks every certificate for the key, including older ones that haven't expired yet
+  and ones issued later. Usually the better choice when a key leaked or a device was lost.
+
+Hash collisions can't help get around the blocklist: a certificate that isn't blocked but is as
+good as a blocked one would need a new TBS with a CA signature. A collision could at most make an
+entry block a second certificate, if a CA signed two colliding TBSes. So these hashes are
+identifiers, and fixed to SHA-256 rather than bound to an algorithm (see Algorithms). A key entry
+blocks one encoding of the key; a CA must not certify a blocked key again, in any encoding.
+
+Peers check the blocklist wherever they check certificates, and reject a blocked certificate in a
+handshake like any other invalid one (`REJECT` reason 3, without saying why). When the blocklist
+changes, tunnels to peers whose certificates are now blocked are closed right away (see
+Lifecycle), and so are handshakes in progress: the responder checks the initiator's certificate
+again before it installs the tunnel on message 3, because the configuration may have changed
+since message 1.
 
 An address may have several valid certificates at once: a node gets a new key and certificate
 while the old one is still valid, or two trusted CAs (e.g. during a CA rotation) certify the
@@ -321,7 +350,8 @@ is what the Tamarin model in `verification/` proves). There is nothing more to i
 protocol, but operators have to keep it true:
 
 - A key that leaked (or a device that was lost) stays usable until its certificate expires,
-  even if the node has a new one. Short certificate lifetimes limit this.
+  even if the node has a new one, unless every peer blocks it. Short certificate lifetimes limit
+  this, also for peers whose blocklist isn't up to date.
 - A CA, or any of several trusted CAs, must never certify an address for anyone but its owner.
   Whoever holds a valid certificate for an address can act as that address, e.g. receive the
   traffic peers send to it.
@@ -452,7 +482,7 @@ Recommended values are given in parentheses.
   tunnel, or start a new handshake if there is none.
 - A tunnel must not be used after the peer's certificate expired, or the CA that issued it, and
   must be closed as soon as the peer's certificate isn't trusted anymore (e.g. because its CA
-  was removed from the configuration).
+  was removed from the configuration, or the certificate or its key was blocked).
 
 The initiator may send data as soon as it sent message 3, so data can reach the responder before
 it processed message 3. Responders should therefore briefly queue data for tunnels they are still

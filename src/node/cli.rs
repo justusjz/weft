@@ -200,6 +200,7 @@ pub fn main() -> io::Result<()> {
                 println!("  algorithm:  {}", algorithm_name(tbs.public_key.algorithm()));
                 println!("  key:        {}", hex(&tbs.public_key.fingerprint()));
                 println!("  issuer:     {}", hex(cert.issuer()));
+                println!("  id:         {}", hex(cert.id()));
             } else if text.contains(&format!("BEGIN {LABEL_CA}-")) {
                 let ca = files::decode_ca(&text)?;
                 println!("CA {}", ca.name.as_deref().unwrap_or("(unnamed)"));

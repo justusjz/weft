@@ -35,7 +35,8 @@ proto = "icmp"
 ## Settings
 
 All keys except `listen`, `certificate`, `key` and `ca` are optional. Top-level keys must come
-before the first table (`[hosts]`, `[[inbound]]`, `[[outbound]]`), as usual in TOML.
+before the first table (`[hosts]`, `[[blocked]]`, `[[inbound]]`, `[[outbound]]`), as usual in
+TOML.
 
 ### Identity and Network
 
@@ -68,6 +69,36 @@ always be listed, so that any two nodes can talk to each other.
 
 The node's overlay address comes from its certificate. Weft's overlay is IPv6 only: IPv4 packets
 aren't carried.
+
+### Blocking Certificates and Keys
+
+Certificates and keys that shouldn't be trusted anymore, though a CA signed them (e.g. a leaked
+key, a lost device), go into `[[blocked]]` entries. Each blocks either one certificate, by its
+`id`, or all certificates for a key, by its fingerprint; `weft print` shows both:
+
+```toml
+# web1's key leaked: blocks all its certificates
+[[blocked]]
+key = "4f0c...e1"          # "key" from `weft print web1.crt`
+not_after = 2027-06-01     # optional: when the last of them expires
+
+# only this one certificate (e.g. wrong groups)
+[[blocked]]
+certificate = "9a3b...07"  # "id" from `weft print`
+```
+
+| Key | Meaning |
+|-----|---------|
+| `certificate` | A certificate's ID, 64 hex digits |
+| `key` | A key's fingerprint, 64 hex digits |
+| `not_after` | Optional, only informational: a date (`2027-06-01`, midnight UTC) or date and time with time zone (`2027-06-01T12:00:00Z`) after which the entry isn't needed anymore, because what it blocks has expired. Weft then says on start and reload that it can be removed, but keeps blocking |
+
+An entry has either `certificate` or `key`. Blocking the key is usually the better choice: it
+also covers older certificates that are still valid, and any the CA issues for that key by
+mistake later. Blocked peers are treated like peers with an invalid certificate: their
+handshakes are rejected, and after a reload, existing tunnels to them are closed right away.
+
+Weft doesn't start with its own certificate blocked.
 
 ### Finding Peers
 
@@ -158,8 +189,9 @@ error and keeps running with the old configuration. Otherwise:
 
 - New firewall rules apply to existing tunnels right away. Established connections keep working,
   like with Linux's connection tracking.
-- Every peer's certificate is checked against the (new) CAs; tunnels to peers that aren't trusted
-  anymore are closed immediately.
+- Every peer's certificate is checked against the (new) CAs and blocklist; tunnels to peers that
+  aren't trusted anymore are closed immediately, and so are handshakes with them that are in
+  progress.
 - A new certificate or key of this node is used for new handshakes, and all tunnels are rekeyed
   right away, so that peers see it (e.g. new groups).
 - Changed hosts, lighthouses, relays and advertised addresses take effect for new connections.

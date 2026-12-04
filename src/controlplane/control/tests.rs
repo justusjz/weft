@@ -9,7 +9,7 @@ use crossbeam_channel::bounded;
 use super::*;
 use crate::{
     controlplane::{
-        cert::{Certificate, Tbs, TrustAnchor, TrustAnchors},
+        cert::{Blocklist, Certificate, Tbs, TrustAnchor, TrustAnchors},
         kem::Suite,
         packet::Packet,
         sign::SigningKey,
@@ -129,6 +129,7 @@ struct NodeSpec {
     issuer: usize,
     /// The CAs the node trusts, with their expiry.
     trusted: Vec<(usize, Option<u64>)>,
+    blocked: Blocklist,
     rules: Rules,
     timers: Timers,
     suite: Suite,
@@ -167,6 +168,7 @@ fn spec(
         groups: vec!["test"],
         issuer: 0,
         trusted: vec![(0, None), (1, None)],
+        blocked: Blocklist::default(),
         rules: allow_all(),
         timers: Timers::default(),
         suite: Suite::MlKem768X25519,
@@ -198,7 +200,8 @@ fn make_identity(cas: &[SigningKey], spec: &NodeSpec) -> Identity {
             public_key: cas[ca].public_key().clone(),
             name: None,
             not_after,
-        })),
+        }))
+        .with_blocklist(spec.blocked.clone()),
         suite: spec.suite,
         accepted_suites: spec.accepted_suites.clone(),
         aeads: AeadAlgorithm::ALL.to_vec(),
@@ -1319,6 +1322,59 @@ fn reload_closes_tunnels_to_peers_that_are_no_longer_trusted() {
     sim.send(2, 1, b"again from C");
     sim.advance(Duration::from_secs(2));
     assert_eq!(sim.payloads(1).len(), 2);
+}
+
+#[test]
+fn reload_closes_tunnels_to_blocked_peers() {
+    let mut sim = Sim::new(vec![
+        spec("fd00::1", "10.0.0.1:4242", "fd00::2", "10.0.0.2:4242"),
+        NodeSpec {
+            hosts: vec![],
+            ..spec("fd00::2", "10.0.0.2:4242", "fd00::1", "10.0.0.1:4242")
+        },
+        spec("fd00::3", "10.0.0.3:4242", "fd00::2", "10.0.0.2:4242"),
+    ]);
+    sim.send(0, 1, b"from A");
+    sim.send(2, 1, b"from C");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(1).len(), 2);
+    // B blocks C's certificate
+    let c = *sim.nodes[2].control.identity.certificate.id();
+    sim.reload(1, false, |s| {
+        s.blocked.certificates.insert(c);
+    });
+    assert_eq!(sim.tunnels(1, 2), 0);
+    assert!(sim.route(1, 2).is_none());
+    assert_eq!(sim.tunnels(1, 0), 1);
+    sim.send(2, 1, b"again from C");
+    sim.advance(Duration::from_secs(2));
+    assert_eq!(sim.payloads(1).len(), 2);
+    // and then A's key
+    let a = sim.nodes[0].control.identity.key.public_key().fingerprint();
+    sim.reload(1, false, |s| {
+        s.blocked.keys.insert(a);
+    });
+    assert_eq!(sim.tunnels(1, 0), 0);
+    sim.send(0, 1, b"again from A");
+    sim.advance(Duration::from_secs(2));
+    assert_eq!(sim.payloads(1).len(), 2);
+}
+
+#[test]
+fn peer_blocked_during_its_handshake_gets_no_tunnel() {
+    let mut sim = Sim::pair();
+    sim.handshake_delay = Duration::from_millis(100);
+    sim.send(0, 1, b"hello");
+    // B answered message 1, message 3 isn't there yet
+    sim.advance(Duration::from_millis(150));
+    assert_eq!(sim.tunnels(1, 0), 0);
+    let a = *sim.nodes[0].control.identity.certificate.id();
+    sim.reload(1, false, |s| {
+        s.blocked.certificates.insert(a);
+    });
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.tunnels(1, 0), 0);
+    assert!(sim.payloads(1).is_empty());
 }
 
 #[test]

@@ -5,9 +5,15 @@
 //! string, and the CA's signature over `"weft certificate v1" || tbs`. CAs
 //! are not certificates, but trust anchors configured locally: a public key,
 //! plus an optional name and expiry. Certificates name their CA by the
-//! fingerprint of its key.
+//! fingerprint of its key. Certificates and keys can be blocked locally, by
+//! their IDs (see `Blocklist`).
 
-use std::{collections::HashMap, net::Ipv6Addr};
+use std::{
+    collections::{HashMap, HashSet},
+    net::Ipv6Addr,
+};
+
+use aws_lc_rs::digest;
 
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +69,8 @@ pub enum CertError {
     /// No configured CA with this fingerprint, or it expired.
     UnknownIssuer,
     BadSignature,
+    /// The certificate or its key is on the blocklist.
+    Blocked,
 }
 
 /// The contents of a certificate.
@@ -92,6 +100,7 @@ pub struct Certificate {
     signature: Vec<u8>,
     tbs: Tbs,
     issuer: Fingerprint,
+    id: Fingerprint,
 }
 
 impl Certificate {
@@ -138,6 +147,10 @@ impl Certificate {
         let issuer: Fingerprint = tbs.issuer.try_into().map_err(|_| CertError::Malformed)?;
         let public_key = PublicKey::new(tbs.public_key.algorithm, tbs.public_key.key)
             .map_err(|_| CertError::Malformed)?;
+        let id = digest::digest(&digest::SHA256, &raw.tbs)
+            .as_ref()
+            .try_into()
+            .unwrap();
         Ok(Certificate {
             bytes: bytes.to_vec(),
             tbs_bytes: raw.tbs,
@@ -151,6 +164,7 @@ impl Certificate {
                 public_key,
             },
             issuer,
+            id,
         })
     }
 
@@ -162,6 +176,9 @@ impl Certificate {
         }
         if now > self.tbs.not_after {
             return Err(CertError::Expired);
+        }
+        if anchors.blocked.blocks(self) {
+            return Err(CertError::Blocked);
         }
         let candidates = anchors.find(&self.issuer, now);
         if candidates.is_empty() {
@@ -199,6 +216,13 @@ impl Certificate {
         self.tbs.not_after.min(ca)
     }
 
+    /// `SHA-256(tbs)`: identifies the certificate, e.g. on the blocklist.
+    /// The TBS rather than the whole certificate, because a TBS can have
+    /// several valid signatures (signing is randomized).
+    pub fn id(&self) -> &Fingerprint {
+        &self.id
+    }
+
     pub fn issuer(&self) -> &Fingerprint {
         &self.issuer
     }
@@ -217,10 +241,30 @@ pub struct TrustAnchor {
     pub not_after: Option<u64>,
 }
 
-/// The set of configured CAs.
+/// Certificates and keys that are not trusted, even if a CA signed them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Blocklist {
+    /// Certificate IDs (`Certificate::id`).
+    pub certificates: HashSet<Fingerprint>,
+    /// Key fingerprints (`PublicKey::fingerprint`).
+    pub keys: HashSet<Fingerprint>,
+}
+
+impl Blocklist {
+    fn blocks(&self, certificate: &Certificate) -> bool {
+        self.certificates.contains(certificate.id())
+            || self
+                .keys
+                .contains(&certificate.tbs.public_key.fingerprint())
+    }
+}
+
+/// The set of configured CAs, and the blocklist: everything `verify` checks
+/// a certificate against.
 #[derive(Default)]
 pub struct TrustAnchors {
     by_fingerprint: HashMap<Fingerprint, Vec<TrustAnchor>>,
+    blocked: Blocklist,
 }
 
 impl TrustAnchors {
@@ -232,7 +276,14 @@ impl TrustAnchors {
                 .or_default()
                 .push(anchor);
         }
-        TrustAnchors { by_fingerprint }
+        TrustAnchors {
+            by_fingerprint,
+            blocked: Blocklist::default(),
+        }
+    }
+
+    pub fn with_blocklist(self, blocked: Blocklist) -> TrustAnchors {
+        TrustAnchors { blocked, ..self }
     }
 
     fn find(&self, fingerprint: &Fingerprint, now: u64) -> Vec<&TrustAnchor> {
@@ -416,5 +467,53 @@ mod tests {
             let cert = Certificate::issue(tbs(&SigningKey::generate()), ca);
             assert!(cert.verify(&anchors, NOW).is_ok());
         }
+    }
+
+    #[test]
+    fn blocklist() {
+        let ca = SigningKey::generate();
+        let node = SigningKey::generate();
+        let cert = Certificate::issue(tbs(&node), &ca);
+        let anchors = |blocked: Blocklist| TrustAnchors::new([anchor(&ca)]).with_blocklist(blocked);
+        let by_id = Blocklist {
+            certificates: HashSet::from([*cert.id()]),
+            ..Blocklist::default()
+        };
+        assert_eq!(
+            cert.verify(&anchors(by_id.clone()), NOW),
+            Err(CertError::Blocked)
+        );
+        // the same TBS with another signature (signing is randomized)
+        let mut raw: RawCertificate = ciborium::from_reader(cert.as_bytes()).unwrap();
+        raw.signature = ca.sign(CERTIFICATE_CONTEXT, &raw.tbs);
+        let resigned = Certificate::decode(&encode(&raw)).unwrap();
+        assert_ne!(resigned.as_bytes(), cert.as_bytes());
+        assert!(resigned.verify(&anchors(Blocklist::default()), NOW).is_ok());
+        assert_eq!(
+            resigned.verify(&anchors(by_id.clone()), NOW),
+            Err(CertError::Blocked)
+        );
+        // a new certificate for the same key is only blocked by key
+        let renewed = Certificate::issue(
+            Tbs {
+                not_after: NOW + 200,
+                ..tbs(&node)
+            },
+            &ca,
+        );
+        assert!(renewed.verify(&anchors(by_id), NOW).is_ok());
+        let by_key = Blocklist {
+            keys: HashSet::from([node.public_key().fingerprint()]),
+            ..Blocklist::default()
+        };
+        for c in [&cert, &renewed] {
+            assert_eq!(
+                c.verify(&anchors(by_key.clone()), NOW),
+                Err(CertError::Blocked)
+            );
+        }
+        // other certificates are unaffected
+        let other = Certificate::issue(tbs(&SigningKey::generate()), &ca);
+        assert!(other.verify(&anchors(by_key), NOW).is_ok());
     }
 }
