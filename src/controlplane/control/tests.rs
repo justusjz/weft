@@ -1413,10 +1413,77 @@ fn reload_closes_tunnels_to_peers_that_are_no_longer_trusted() {
     assert_eq!(sim.tunnels(1, 2), 0);
     assert!(sim.route(1, 2).is_none());
     assert_eq!(sim.tunnels(1, 0), 1);
+    // and tells C, which closes its side right away, not after 15 s
+    sim.collect(1);
+    sim.advance(Duration::from_millis(100));
+    assert_eq!(sim.tunnels(2, 1), 0);
+    assert_eq!(sim.tunnels(0, 1), 1);
     // C can't get back in
     sim.send(2, 1, b"again from C");
     sim.advance(Duration::from_secs(2));
     assert_eq!(sim.payloads(1).len(), 2);
+}
+
+/// Two nodes with two tunnels between them, as during a rekey.
+fn rekeyed_pair() -> Sim {
+    let mut sim = Sim::new(vec![
+        spec("fd00::1", "10.0.0.1:4242", "fd00::2", "10.0.0.2:4242"),
+        spec("fd00::2", "10.0.0.2:4242", "fd00::1", "10.0.0.1:4242"),
+    ]);
+    sim.send(0, 1, b"x");
+    sim.advance(Duration::from_secs(1));
+    let (now, b) = (sim.now, sim.nodes[1].overlay);
+    let endpoint = sim.nodes[0]
+        .shared
+        .table
+        .with_overlay(&b, |t| t.endpoint())
+        .unwrap();
+    sim.nodes[0].control.rekey(b, endpoint, now);
+    sim.collect(0);
+    sim.advance(Duration::from_millis(200));
+    assert_eq!(sim.tunnels(0, 1), 2);
+    assert_eq!(sim.tunnels(1, 0), 2);
+    sim
+}
+
+#[test]
+fn shutdown_closes_the_peers_tunnels() {
+    let mut sim = rekeyed_pair();
+    let now = sim.now;
+    sim.nodes[0].control.shutdown(now);
+    sim.collect(0);
+    sim.advance(Duration::from_millis(100));
+    assert_eq!(sim.tunnels(1, 0), 0);
+    assert!(sim.route(1, 0).is_none());
+}
+
+#[test]
+fn a_close_only_removes_its_own_tunnel() {
+    let mut sim = rekeyed_pair();
+    let a = sim.nodes[0].overlay;
+    let old = sim.nodes[1].control.peers[&a].tunnels[0].tunnel.id();
+    sim.nodes[1].control.handle_close(a, old);
+    assert_eq!(sim.tunnels(1, 0), 1);
+    // again (e.g. delayed): nothing else is removed
+    sim.nodes[1].control.handle_close(a, old);
+    assert_eq!(sim.tunnels(1, 0), 1);
+    sim.send(1, 0, b"still there");
+    sim.advance(Duration::from_millis(100));
+    assert_eq!(sim.payloads(0).last().unwrap(), b"still there");
+}
+
+#[test]
+fn lighthouse_forgets_a_node_that_shut_down() {
+    let mut sim = lighthouse_net(|_, _| {});
+    sim.advance(Duration::from_secs(1));
+    let a = sim.nodes[1].overlay;
+    assert!(sim.nodes[0].control.records.contains_key(&a));
+    let now = sim.now;
+    sim.nodes[1].control.shutdown(now);
+    sim.collect(1);
+    sim.advance(Duration::from_millis(100));
+    assert!(!sim.nodes[0].control.records.contains_key(&a));
+    assert_eq!(sim.tunnels(0, 1), 0);
 }
 
 #[test]

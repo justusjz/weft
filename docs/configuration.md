@@ -238,6 +238,14 @@ These need a restart, and keep their old values until then (Weft logs a warning)
 `tun_name`, `mtu`, `prefix`, `threads`, `udp_sockets`, `tun_queues`, `lock_memory` and `sandbox`. A new certificate for a
 different overlay address is rejected; changing the address needs a restart, too.
 
+## Stopping
+
+On `SIGTERM` or `SIGINT`, Weft tells every peer it has a tunnel to that the tunnel is closed, then
+exits (after at most a second, even if that doesn't finish). So peers start a new handshake with
+the next packet instead of sending into the old tunnel for 15 s, which matters most for restarts;
+lighthouses and relays forget the node right away. Peers running older versions of Weft ignore the
+message, and find out after 15 s as before.
+
 ## NATs and Containers
 
 - Behind a NAT that preserves ports (like Linux's), nothing needs to be configured: the

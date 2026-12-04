@@ -483,6 +483,8 @@ Recommended values are given in parentheses.
 - A tunnel must not be used after the peer's certificate expired, or the CA that issued it, and
   must be closed as soon as the peer's certificate isn't trusted anymore (e.g. because its CA
   was removed from the configuration, or the certificate or its key was blocked).
+- A peer that removes a tunnel on purpose (shutting down, or no longer trusting the other peer)
+  tells the other peer with a Close message (see Closing Tunnels).
 
 The initiator may send data as soon as it sent message 3, so data can reach the responder before
 it processed message 3. Responders should therefore briefly queue data for tunnels they are still
@@ -645,9 +647,25 @@ of unknown types are dropped.
 | 4    | Punch    | `overlay`, `addrs` | lighthouse → node   |
 | 5    | RelayRegister | (none)        | node → relay        |
 | 6    | NotARelay | (none)            | relay → node        |
+| 7    | Close    | (none)             | either              |
 
 A message is malformed (and dropped) if a field its type needs is missing or has the wrong
 encoding.
+
+### Closing Tunnels
+
+A peer that removes a tunnel on purpose sends Close through it first: when it shuts down (through
+every tunnel it has), and when it stops trusting the other peer's certificate (see Lifecycle).
+The receiver removes the tunnel the Close arrived on, and only that one: a Close that is delayed
+can't hit a newer tunnel, e.g. one established after a quick restart. Without a tunnel to the
+sender left, a lighthouse forgets the sender's Report and a relay its registration; a restarted
+node reports and registers again. A Close is sent once; if it gets lost, the receiver finds out
+when the tunnel goes dead, as without it.
+
+Without Close, a peer keeps sending through its tunnel to a node that restarted until the tunnel
+goes dead (15 s): the restarted node doesn't know the tunnel, and drops its packets. Like all
+control messages, Close is authenticated and replay-protected by the tunnel, so only the peer
+itself can close its tunnels, which it could also do by going silent.
 
 ### Lighthouses
 

@@ -22,6 +22,7 @@ const TYPE_ANSWER: u64 = 3;
 const TYPE_PUNCH: u64 = 4;
 const TYPE_RELAY_REGISTER: u64 = 5;
 const TYPE_NOT_A_RELAY: u64 = 6;
+const TYPE_CLOSE: u64 = 7;
 
 /// Encoded size of an underlay address: IPv6 (IPv4 as IPv4-mapped) and
 /// the port in big endian.
@@ -59,6 +60,9 @@ pub enum Message {
     RelayRegister,
     /// Relay → node: I'm not a relay (answer to `RelayRegister`).
     NotARelay,
+    /// Either way: I removed the tunnel this arrived on (shutting down, or
+    /// you're not trusted anymore); remove it too.
+    Close,
 }
 
 fn encode_addr(addr: &SocketAddr) -> Value {
@@ -171,6 +175,7 @@ impl Message {
             }
             Message::RelayRegister => field(KEY_TYPE, TYPE_RELAY_REGISTER.into()),
             Message::NotARelay => field(KEY_TYPE, TYPE_NOT_A_RELAY.into()),
+            Message::Close => field(KEY_TYPE, TYPE_CLOSE.into()),
         }
         let mut out = vec![PAYLOAD_TYPE];
         ciborium::into_writer(&Value::Map(fields), &mut out)
@@ -208,6 +213,7 @@ impl Message {
             },
             TYPE_RELAY_REGISTER => Message::RelayRegister,
             TYPE_NOT_A_RELAY => Message::NotARelay,
+            TYPE_CLOSE => Message::Close,
             _ => return None,
         })
     }
@@ -257,6 +263,7 @@ mod tests {
         });
         roundtrip(Message::RelayRegister);
         roundtrip(Message::NotARelay);
+        roundtrip(Message::Close);
     }
 
     #[test]

@@ -26,7 +26,7 @@ use signal_hook::{
 use crate::{
     controlplane::{
         cert::TrustAnchors,
-        control::{Control, Lighthouses, NetIo, Relays, Reload, Settings, Timers},
+        control::{Command, Control, Lighthouses, NetIo, Relays, Reload, Settings, Timers},
         handshake::Identity,
         hosts::{Lookups, Resolved},
     },
@@ -52,6 +52,9 @@ use crate::{
 const RING_CAPACITY: usize = 256;
 const PENDING_BUFFERS: usize = 256;
 const PENDING_PER_PEER: usize = 16;
+/// How long shutting down may wait for the control thread, each for
+/// handing it the request and for its answer.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 /// Connections tracked at most.
 const CONNTRACK_MAX: usize = 65_536;
 /// So that one peer can't fill the table (see `Conntrack`).
@@ -258,14 +261,15 @@ pub fn run(config_path: &Path) -> io::Result<()> {
         lookups,
         Instant::now(),
     );
-    let (reload_tx, reload_rx) = bounded(1);
+    let (commands_tx, commands_rx) = bounded(1);
     thread::Builder::new()
         .name("control".into())
-        .spawn(move || control.run(control_rx, handshakes_rx, reload_rx, resolved_rx))?;
+        .spawn(move || control.run(control_rx, handshakes_rx, commands_rx, resolved_rx))?;
 
     for signal in signals.forever() {
         if signal != SIGHUP {
             eprintln!("received signal {signal}, exiting");
+            shut_down(&commands_tx);
             break;
         }
         match reload(
@@ -276,7 +280,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
             resolver_running,
         ) {
             Ok(reload) => {
-                if reload_tx.send(reload).is_err() {
+                if commands_tx.send(Command::Reload(Box::new(reload))).is_err() {
                     break;
                 }
             }
@@ -284,6 +288,16 @@ pub fn run(config_path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Let the control thread tell all peers that their tunnels are closed, but
+/// don't wait for it for long: exiting matters more.
+fn shut_down(commands: &Sender<Command>) {
+    let (done_tx, done_rx) = bounded(1);
+    let sent = commands.send_timeout(Command::Shutdown(done_tx), SHUTDOWN_TIMEOUT);
+    if sent.is_err() || done_rx.recv_timeout(SHUTDOWN_TIMEOUT).is_err() {
+        eprintln!("the control thread didn't finish in time, exiting anyway");
+    }
 }
 
 /// Pass the resolver's replies to the control thread until it exits (which

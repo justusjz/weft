@@ -155,6 +155,13 @@ pub struct Reload {
     pub settings: Settings,
 }
 
+/// What the main thread tells the control thread.
+pub enum Command {
+    Reload(Box<Reload>),
+    /// Close all tunnels (telling the peers), then say so and stop.
+    Shutdown(crossbeam_channel::Sender<()>),
+}
+
 /// A node's report, kept by a lighthouse.
 struct Record {
     addrs: Vec<SocketAddr>,
@@ -462,7 +469,7 @@ impl Control {
         mut self,
         events: Receiver<ControlEvent>,
         handshakes: Receiver<ControlEvent>,
-        mut reloads: Receiver<Reload>,
+        mut commands: Receiver<Command>,
         mut resolved: Receiver<Resolved>,
     ) {
         loop {
@@ -479,9 +486,14 @@ impl Control {
                     Ok(event) => self.handle_event(event, Instant::now()),
                     Err(_) => return,
                 },
-                recv(reloads) -> reload => match reload {
-                    Ok(reload) => self.reload(reload, Instant::now()),
-                    Err(_) => reloads = crossbeam_channel::never(),
+                recv(commands) -> command => match command {
+                    Ok(Command::Reload(reload)) => self.reload(*reload, Instant::now()),
+                    Ok(Command::Shutdown(done)) => {
+                        self.shutdown(Instant::now());
+                        let _ = done.send(());
+                        return;
+                    }
+                    Err(_) => commands = crossbeam_channel::never(),
                 },
                 recv(resolved) -> result => match result {
                     Ok(result) => self.handle_resolved(result, Instant::now()),
@@ -561,6 +573,8 @@ impl Control {
                 let certificate = &info.peer_certificate;
                 if let Err(e) = certificate.verify(&self.identity.anchors, unix) {
                     let why = format!("peer certificate no longer valid ({e:?})");
+                    let id = info.tunnel.id();
+                    self.send_close(id, now);
                     self.remove_tunnel(peer, index, &why);
                     continue;
                 }
@@ -1493,12 +1507,69 @@ impl Control {
             Message::NotARelay if self.relay.relays.contains(&from) => {
                 eprintln!("{from} is configured as our relay, but isn't one (am_relay is off)");
             }
+            Message::Close => self.handle_close(from, tunnel),
             Message::Punch { overlay, addrs } if self.lighthouse.lighthouses.contains(&from) => {
                 if self.shared.table.with_overlay(&overlay, |_| ()).is_none() {
                     self.punch(addrs, now);
                 }
             }
             _ => {}
+        }
+    }
+
+    /// `from` removed `tunnel`: remove it too. Without any tunnel left to
+    /// it, a lighthouse forgets its report and a relay its registration
+    /// (a restarted node reports and registers again).
+    fn handle_close(&mut self, from: Ipv6Addr, tunnel: TunnelId) {
+        let Some(index) = self
+            .peers
+            .get(&from)
+            .and_then(|p| p.tunnels.iter().position(|t| t.tunnel.id() == tunnel))
+        else {
+            return;
+        };
+        self.remove_tunnel(from, index, "closed by the peer");
+        if self.peers.get(&from).is_none_or(|p| p.tunnels.is_empty()) {
+            self.records.remove(&from);
+            if self.registrations.remove(&from).is_some() {
+                self.shared.relay.targets.pin().remove(&from);
+            }
+        }
+    }
+
+    /// Tell the peer of `tunnel` that we're removing it (see
+    /// `Message::Close`). Sent once: if it's lost, the peer finds out when
+    /// the tunnel goes dead.
+    fn send_close(&mut self, tunnel: TunnelId, now: Instant) {
+        let tick = self.tick(now);
+        let payload = Message::Close.encode();
+        let Some(mut output) = Output::new(self.shared.output_pool) else {
+            return;
+        };
+        let sealed = self.shared.table.with_id(tunnel, |t| {
+            seal_payload(&self.shared.table, t, &payload, &mut output, tick)
+        });
+        if sealed == Some(true) {
+            self.io.send_data(output);
+        }
+    }
+
+    /// Shutting down: tell the peer of every tunnel, so that they don't
+    /// keep sending into them until they go dead (with a restart, their
+    /// packets would get lost for that long). The tunnels stay until the
+    /// process exits.
+    pub fn shutdown(&mut self, now: Instant) {
+        let tunnels: Vec<TunnelId> = self
+            .peers
+            .values()
+            .flat_map(|p| p.tunnels.iter().map(|t| t.tunnel.id()))
+            .collect();
+        for &id in &tunnels {
+            self.send_close(id, now);
+        }
+        match tunnels.len() {
+            1 => eprintln!("closed 1 tunnel"),
+            n => eprintln!("closed {n} tunnels"),
         }
     }
 

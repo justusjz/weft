@@ -133,10 +133,10 @@ cargo build --release
 unshare -Urn scripts/e2e/nodes.sh target/release/weft 4 5   # two nodes, 4 threads, 5 s of TCP
 ```
 
-`lighthouse.sh`, `nat.sh` (hole punching through real NATs), `relay.sh` (symmetric NATs) and
-`reload.sh` work the same way; `names.sh` (host names in `[hosts]`) needs subordinate user IDs and
-a mount namespace (see the script); `e2e.sh` benchmarks the data plane alone (build with
-`--features insecure-test-mode`).
+`lighthouse.sh`, `nat.sh` (hole punching through real NATs), `relay.sh` (symmetric NATs),
+`reload.sh` and `restart.sh` (clean shutdown) work the same way; `names.sh` (host names in
+`[hosts]`) needs subordinate user IDs and a mount namespace (see the script); `e2e.sh` benchmarks
+the data plane alone (build with `--features insecure-test-mode`).
 
 ## Roadmap
 
