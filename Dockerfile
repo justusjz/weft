@@ -22,8 +22,9 @@ RUN apk add --no-cache musl-dev
 # crates.io with its own lock file, like cargo-deny in CI.
 RUN cargo install --locked cargo-auditable@0.7.8
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY src src
+COPY vendor vendor
 RUN cargo auditable build --release --locked && cp target/release/weft /weft
 
 FROM scratch

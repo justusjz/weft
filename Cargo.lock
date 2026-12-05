@@ -1274,6 +1274,7 @@ dependencies = [
  "aws-lc-rs",
  "base64",
  "caps",
+ "cc",
  "ciborium",
  "clap",
  "crossbeam-channel",

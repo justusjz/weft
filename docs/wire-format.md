@@ -77,7 +77,7 @@ Receivers learn the size from the first fragment other than the last that arrive
 fragments that don't match it, as well as a first such fragment that is smaller than a last one
 that arrived before; as with fragments that differ in content, the first copy counts (see
 Injection). Implementations may limit the size of messages they accept (by default 128 KiB; the
-largest messages today are about 50 KB, message 2 with the conservative algorithms), and drop
+largest messages today are about 50 to 60 KB, message 2 with the conservative algorithms), and drop
 fragments whose count and size imply a larger message.
 
 ### Acknowledgements
@@ -308,6 +308,7 @@ suite's order; all components have fixed lengths.
 | 1  | ML-KEM-768, X25519          | SHA-256 |
 | 2  | eFrodoKEM-976-SHAKE, P-384  | SHA-384 |
 | 3  | ML-KEM-1024, P-384          | SHA-384 |
+| 4  | eFrodoKEM-976-SHAKE, HQC-192, P-384 | SHA-384 |
 
 Suite 1 is the default. Suite 2 is the conservative choice: it relies on unstructured LWE and on
 an elliptic curve larger than 256 bits, at the cost of larger messages (public key 15,729 bytes,
@@ -321,6 +322,19 @@ algorithm for Module-LWE over power-of-two cyclotomic rings ("Galactic quasi-pol
 algorithms for integral and module lattices", 2026) takes `2^(C (k² log n + k⁴)²)` steps for rank
 `k`, so a larger rank raises the exponent far more than a larger ring would. That algorithm is
 not practical for any ML-KEM parameter set, but rank is the margin to have if it improves.
+
+Suite 4 is suite 2 with a code-based KEM added: against a quantum attacker it holds as long as
+either unstructured LWE or HQC's assumption (decoding random quasi-cyclic codes) holds, two
+problems without shared mathematics; P-384 is the classical hedge. That covers even a break of
+all lattice problems, at about 4.5 KB more in message 1 and 9 KB more in message 2 than suite 2
+(public key 20,243 bytes, ciphertext 24,819 bytes).
+
+HQC-192 is HQC-3 as specified in version 5.1 of the HQC specification (2026-10-26), which
+FIPS 207 is expected to standardize, possibly with changes; a version with a different encoding
+will get a new suite ID. The public key is `seed (32 bytes) || s (4482 bytes)`, the ciphertext
+`u (4482 bytes) || v (4480 bytes) || salt (16 bytes)`; `s` and `u` hold 35,851 bits each, so
+the top five bits of their last byte are padding, which must be zero: receivers reject public
+keys and ciphertexts with any of them set.
 
 For the elliptic curve components (X25519, P-384), the "public key" is the initiator's ephemeral
 public value, the "ciphertext" the responder's ephemeral public value, and the shared secret the
@@ -1036,8 +1050,8 @@ Weft accepts this, within limits:
 
 - Only 8 entries of a list are used (addresses, and likewise relays), more than honest nodes need
   (the address the lighthouse sees, port forwardings, LAN addresses). So a node that others want
-  to reach can make each of them send at most about 8 times its message 1 (a few KB, about 25 KB
-  with the conservative algorithms) per retransmission to addresses of its choice, and only
+  to reach can make each of them send at most about 8 times its message 1 (a few KB, about 25 to
+  40 KB with the conservative algorithms) per retransmission to addresses of its choice, and only
   while they try to reach it.
 - PUNCH packets are a single byte, nodes punch each address only a few times at once, and the
   answers go to the punching node, so they can't be used to probe networks.

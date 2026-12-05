@@ -115,6 +115,11 @@ fn larger_lattices_and_p384() {
     handshake_with(Suite::MlKem1024P384, sign::MLDSA65_P384);
 }
 
+#[test]
+fn ultra_conservative() {
+    handshake_with(Suite::EFrodo976Hqc192P384, sign::SLHDSA128F_P384);
+}
+
 /// A full handshake between two nodes whose CA and keys use `algorithm`.
 fn handshake_with(suite: Suite, algorithm: u16) {
     let ca = SigningKey::generate_for(algorithm).unwrap();

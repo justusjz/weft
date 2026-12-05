@@ -14,7 +14,7 @@ use aws_lc_rs::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::controlplane::psk::PSK_LEN;
+use crate::controlplane::{hqc, psk::PSK_LEN};
 
 const MLKEM768_PUBLIC_KEY_LEN: usize = 1184;
 const MLKEM768_CIPHERTEXT_LEN: usize = 1088;
@@ -40,6 +40,8 @@ pub enum Suite {
     EFrodo976P384,
     /// ML-KEM-1024 and P-384, with SHA-384.
     MlKem1024P384,
+    /// eFrodoKEM-976-SHAKE, HQC-192 and P-384, with SHA-384.
+    EFrodo976Hqc192P384,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -52,10 +54,11 @@ pub enum KemError {
 
 impl Suite {
     /// All known suites.
-    pub const ALL: [Suite; 3] = [
+    pub const ALL: [Suite; 4] = [
         Suite::MlKem768X25519,
         Suite::EFrodo976P384,
         Suite::MlKem1024P384,
+        Suite::EFrodo976Hqc192P384,
     ];
 
     /// The suite's name in the configuration and in logs.
@@ -64,6 +67,7 @@ impl Suite {
             Suite::MlKem768X25519 => "mlkem768-x25519",
             Suite::EFrodo976P384 => "efrodo976-p384",
             Suite::MlKem1024P384 => "mlkem1024-p384",
+            Suite::EFrodo976Hqc192P384 => "efrodo976-hqc192-p384",
         }
     }
 
@@ -80,6 +84,7 @@ impl Suite {
             Suite::MlKem768X25519 => 1,
             Suite::EFrodo976P384 => 2,
             Suite::MlKem1024P384 => 3,
+            Suite::EFrodo976Hqc192P384 => 4,
         }
     }
 
@@ -90,6 +95,9 @@ impl Suite {
             Suite::MlKem768X25519 => &[Component::MlKem768, Component::X25519],
             Suite::EFrodo976P384 => &[Component::EFrodo976, Component::P384],
             Suite::MlKem1024P384 => &[Component::MlKem1024, Component::P384],
+            Suite::EFrodo976Hqc192P384 => {
+                &[Component::EFrodo976, Component::Hqc192, Component::P384]
+            }
         }
     }
 
@@ -112,7 +120,7 @@ impl Suite {
     fn digest(self) -> &'static digest::Algorithm {
         match self {
             Suite::MlKem768X25519 => &digest::SHA256,
-            Suite::EFrodo976P384 | Suite::MlKem1024P384 => &digest::SHA384,
+            _ => &digest::SHA384,
         }
     }
 
@@ -132,7 +140,7 @@ impl Suite {
     fn hkdf(self) -> hkdf::Algorithm {
         match self {
             Suite::MlKem768X25519 => hkdf::HKDF_SHA256,
-            Suite::EFrodo976P384 | Suite::MlKem1024P384 => hkdf::HKDF_SHA384,
+            _ => hkdf::HKDF_SHA384,
         }
     }
 
@@ -189,6 +197,8 @@ enum Component {
     MlKem768,
     MlKem1024,
     EFrodo976,
+    /// HQC-3 of the HQC 5.1 specification.
+    Hqc192,
     X25519,
     P384,
 }
@@ -199,6 +209,7 @@ impl Component {
             Component::MlKem768 => MLKEM768_PUBLIC_KEY_LEN,
             Component::MlKem1024 => MLKEM1024_PUBLIC_KEY_LEN,
             Component::EFrodo976 => EFRODO976_PUBLIC_KEY_LEN,
+            Component::Hqc192 => hqc::PUBLIC_KEY_LEN,
             Component::X25519 => X25519_LEN,
             Component::P384 => P384_LEN,
         }
@@ -209,6 +220,7 @@ impl Component {
             Component::MlKem768 => MLKEM768_CIPHERTEXT_LEN,
             Component::MlKem1024 => MLKEM1024_CIPHERTEXT_LEN,
             Component::EFrodo976 => EFRODO976_CIPHERTEXT_LEN,
+            Component::Hqc192 => hqc::CIPHERTEXT_LEN,
             Component::X25519 => X25519_LEN,
             Component::P384 => P384_LEN,
         }
@@ -217,6 +229,7 @@ impl Component {
     fn secret_len(self) -> usize {
         match self {
             Component::MlKem768 | Component::MlKem1024 | Component::X25519 => 32,
+            Component::Hqc192 => hqc::SHARED_SECRET_LEN,
             Component::EFrodo976 => 24,
             Component::P384 => 48,
         }
@@ -256,6 +269,11 @@ impl Component {
                 public.extend_from_slice(frodo_public.value());
                 ComponentSecret::EFrodo976(FrodoSecret(frodo))
             }
+            Component::Hqc192 => {
+                let (secret, hqc_public) = hqc::generate();
+                public.extend_from_slice(&hqc_public);
+                ComponentSecret::Hqc192(secret)
+            }
             Component::X25519 | Component::P384 => {
                 let key =
                     agreement::PrivateKey::generate(self.ecdh()).expect("ECDH key generation");
@@ -292,6 +310,11 @@ impl Component {
                 let ss = Zeroizing::new(ss);
                 ciphertext.extend_from_slice(ct.value());
                 secrets.extend_from_slice(ss.value());
+            }
+            Component::Hqc192 => {
+                let (ct, ss) = hqc::encapsulate(public_key).map_err(|_| KemError::Invalid)?;
+                ciphertext.extend_from_slice(&ct);
+                secrets.extend_from_slice(&ss[..]);
             }
             Component::X25519 | Component::P384 => {
                 let ours =
@@ -398,6 +421,7 @@ pub struct EphemeralSecret {
 enum ComponentSecret {
     MlKem(DecapsulationKey<AlgorithmId>),
     EFrodo976(FrodoSecret),
+    Hqc192(hqc::SecretKey),
     Ecdh(Component, agreement::PrivateKey),
 }
 
@@ -427,6 +451,10 @@ impl ComponentSecret {
                 drop(Zeroizing::new(message));
                 let ss = Zeroizing::new(ss);
                 secrets.extend_from_slice(ss.value());
+            }
+            ComponentSecret::Hqc192(key) => {
+                let ss = hqc::decapsulate(&key, ciphertext).map_err(|_| KemError::Invalid)?;
+                secrets.extend_from_slice(&ss[..]);
             }
             ComponentSecret::Ecdh(curve, ours) => ecdh(curve, &ours, ciphertext, secrets)?,
         }
@@ -508,12 +536,9 @@ impl hkdf::KeyType for KeyLen32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::controlplane::kat::{NistDrbg, hex, sha256, unhex};
 
-    const SUITES: [Suite; 3] = Suite::ALL;
-
-    fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
-    }
+    const SUITES: [Suite; 4] = Suite::ALL;
 
     #[test]
     fn ids() {
@@ -523,8 +548,9 @@ mod tests {
         assert_eq!(Suite::MlKem768X25519.id(), 1);
         assert_eq!(Suite::EFrodo976P384.id(), 2);
         assert_eq!(Suite::MlKem1024P384.id(), 3);
+        assert_eq!(Suite::EFrodo976Hqc192P384.id(), 4);
         assert_eq!(Suite::from_id(0), None);
-        assert_eq!(Suite::from_id(4), None);
+        assert_eq!(Suite::from_id(5), None);
     }
 
     #[test]
@@ -535,6 +561,7 @@ mod tests {
         assert_eq!(Suite::MlKem768X25519.name(), "mlkem768-x25519");
         assert_eq!(Suite::EFrodo976P384.name(), "efrodo976-p384");
         assert_eq!(Suite::MlKem1024P384.name(), "mlkem1024-p384");
+        assert_eq!(Suite::EFrodo976Hqc192P384.name(), "efrodo976-hqc192-p384");
         assert_eq!(Suite::from_name("1"), None);
     }
 
@@ -548,7 +575,7 @@ mod tests {
             // the documented encoding
             let algorithm = match suite {
                 Suite::MlKem768X25519 => &digest::SHA256,
-                Suite::EFrodo976P384 | Suite::MlKem1024P384 => &digest::SHA384,
+                _ => &digest::SHA384,
             };
             let framed = [
                 &[2, 0, 0, 0, 0, 0, 0, 0][..],
@@ -574,6 +601,9 @@ mod tests {
         assert_eq!(Suite::EFrodo976P384.ciphertext_len(), 15841);
         assert_eq!(Suite::MlKem1024P384.public_key_len(), 1665);
         assert_eq!(Suite::MlKem1024P384.ciphertext_len(), 1665);
+        assert_eq!(Suite::EFrodo976Hqc192P384.hash(&[b"x"]).len(), 48);
+        assert_eq!(Suite::EFrodo976Hqc192P384.public_key_len(), 20243);
+        assert_eq!(Suite::EFrodo976Hqc192P384.ciphertext_len(), 24819);
     }
 
     #[test]
@@ -601,6 +631,7 @@ mod tests {
             (Suite::MlKem768X25519, 64),
             (Suite::EFrodo976P384, 72),
             (Suite::MlKem1024P384, 80),
+            (Suite::EFrodo976Hqc192P384, 104),
         ] {
             let (secret, public) = suite.generate();
             let (ciphertext, responder) = suite.encapsulate(&public).unwrap();
@@ -615,54 +646,72 @@ mod tests {
     /// and with a PSK (32 bytes of 9).
     #[test]
     fn key_schedule_known_answer() {
-        // (suite, length of each component's secret, keys)
-        let cases = [
+        // (suite, length of each component's secret, PSK, keys)
+        type Case = (
+            Suite,
+            &'static [usize],
+            Option<[u8; PSK_LEN]>,
+            &'static str,
+            &'static str,
+        );
+        let cases: [Case; 7] = [
             (
                 Suite::MlKem768X25519,
-                [32, 32],
+                &[32, 32],
                 None,
                 "0480c535fe71ff9e0ce3bcc2948fdfece7c7840773b1d48001faa3134ef3e418",
                 "bbf5be43297c5394e174e9c03aa8f10065ba33028024ad79c16fd86476841464",
             ),
             (
                 Suite::MlKem768X25519,
-                [32, 32],
+                &[32, 32],
                 Some([9u8; PSK_LEN]),
                 "e2ae0c69cd926dcbd9cdacd4a3bd9c7292cf19bab6f222038527edec0f3f34b7",
                 "fbf9878530b2979f37d1e2d8ee2cb4d271ac71d981201dc900bf1bf5b6549bbd",
             ),
             (
                 Suite::EFrodo976P384,
-                [24, 48],
+                &[24, 48],
                 None,
                 "1574cb3cea5970da452688024f65f4f8ac0725ba2520df2478d5bbec12bb18d5",
                 "fd27f48ddec41b7bcbc5028dedc208b78b37b2796e43c4ea94faeb940c1f75cb",
             ),
             (
                 Suite::EFrodo976P384,
-                [24, 48],
+                &[24, 48],
                 Some([9u8; PSK_LEN]),
                 "14ac901e4a3ce7f852cf4c43edfdb0f591e367d94bd0fd58dcba2dac63e981a1",
                 "131ce330ed34f13ded837cd396cba73a858cb74a0fd6dd1220f043457c3ccb07",
             ),
             (
                 Suite::MlKem1024P384,
-                [32, 48],
+                &[32, 48],
                 None,
                 "9e1a057679a835177f484614ef1735e67689910e394acca0351133636a72b689",
                 "f5a27e28535676bad259b7b2d42e7b0a54d62fec1dd4655eaf4cdb2ce5f5d679",
             ),
             (
                 Suite::MlKem1024P384,
-                [32, 48],
+                &[32, 48],
                 Some([9u8; PSK_LEN]),
                 "0993a19744e87f9dbf8ac00150f7699233bdd1ee32de3d39b4e66ccd87cadfe9",
                 "b341ccb4f1bae6de92177127365ea6ffe541c5b0aada5de5f32691927684aae3",
             ),
+            (
+                Suite::EFrodo976Hqc192P384,
+                &[24, 32, 48],
+                None,
+                "202b627cb75f66f50e8c3767bff14455aacc189afe76ef8c7bd5bd30784952b8",
+                "b7f1d6d072b17d595fdb20c7dda137b56bb67a05e62b2ad6c731dd5a5370760b",
+            ),
         ];
-        for (suite, [first, second], psk, i_to_r, r_to_i) in cases {
-            let mut secrets = vec![1u8; first];
-            secrets.extend(std::iter::repeat_n(2u8, second));
+        for (suite, lengths, psk, i_to_r, r_to_i) in cases {
+            // component i's secret is all bytes i + 1
+            let secrets: Vec<u8> = lengths
+                .iter()
+                .zip(1u8..)
+                .flat_map(|(&len, byte)| std::iter::repeat_n(byte, len))
+                .collect();
             // a transcript hash of the suite's length
             let th = vec![3u8; suite.hash(&[]).len()];
             let keys = SharedSecrets {
@@ -692,12 +741,21 @@ mod tests {
         for suite in SUITES {
             let (secret, public) = suite.generate();
             let (mut ciphertext, responder) = suite.encapsulate(&public).unwrap();
-            // both PQ KEMs reject implicitly: a modified ciphertext yields a
+            // the PQ KEMs reject implicitly: a modified ciphertext yields a
             // pseudorandom, different secret instead of an error
             ciphertext[0] ^= 1;
             let initiator = secret.decapsulate(&ciphertext).unwrap();
             assert_ne!(&initiator.secrets[..], &responder.secrets[..]);
         }
+        // also in HQC, the middle component of suite 4
+        let suite = Suite::EFrodo976Hqc192P384;
+        let (secret, public) = suite.generate();
+        let (mut ciphertext, responder) = suite.encapsulate(&public).unwrap();
+        ciphertext[EFRODO976_CIPHERTEXT_LEN + 100] ^= 1;
+        let initiator = secret.decapsulate(&ciphertext).unwrap();
+        // eFrodoKEM's secret is unchanged, HQC's differs
+        assert_eq!(initiator.secrets[..24], responder.secrets[..24]);
+        assert_ne!(initiator.secrets[24..56], responder.secrets[24..56]);
     }
 
     #[test]
@@ -744,7 +802,11 @@ mod tests {
     #[test]
     fn rejects_invalid_p384_points() {
         // P-384 is the last component of these suites
-        for suite in [Suite::EFrodo976P384, Suite::MlKem1024P384] {
+        for suite in [
+            Suite::EFrodo976P384,
+            Suite::MlKem1024P384,
+            Suite::EFrodo976Hqc192P384,
+        ] {
             let (_, public) = suite.generate();
             let (ciphertext, _) = suite.encapsulate(&public).unwrap();
             let ct_at = ciphertext.len() - P384_LEN;
@@ -769,95 +831,18 @@ mod tests {
         }
     }
 
-    /// The NIST AES-256 CTR DRBG used to generate the official known-answer
-    /// test vectors (`rng.c` in the NIST PQC submission package).
-    struct NistDrbg {
-        key: [u8; 32],
-        v: [u8; 16],
-    }
-
-    impl NistDrbg {
-        fn new(seed: &[u8; 48]) -> NistDrbg {
-            let mut drbg = NistDrbg {
-                key: [0; 32],
-                v: [0; 16],
-            };
-            drbg.update(Some(seed));
-            drbg
-        }
-
-        fn block(&mut self) -> [u8; 16] {
-            use aws_lc_rs::cipher::{AES_256, EncryptingKey, UnboundCipherKey};
-            for byte in self.v.iter_mut().rev() {
-                *byte = byte.wrapping_add(1);
-                if *byte != 0 {
-                    break;
-                }
-            }
-            let key =
-                EncryptingKey::ecb(UnboundCipherKey::new(&AES_256, &self.key).unwrap()).unwrap();
-            let mut block = self.v;
-            key.encrypt(&mut block).unwrap();
-            block
-        }
-
-        fn update(&mut self, provided: Option<&[u8; 48]>) {
-            let mut temp = [0u8; 48];
-            for chunk in temp.chunks_mut(16) {
-                chunk.copy_from_slice(&self.block());
-            }
-            if let Some(provided) = provided {
-                temp.iter_mut().zip(provided).for_each(|(t, p)| *t ^= p);
-            }
-            self.key.copy_from_slice(&temp[..32]);
-            self.v.copy_from_slice(&temp[32..]);
-        }
-    }
-
-    impl rand_core::TryRng for NistDrbg {
-        type Error = Infallible;
-
-        fn try_next_u32(&mut self) -> Result<u32, Infallible> {
-            unimplemented!("the KEM only uses fill_bytes")
-        }
-
-        fn try_next_u64(&mut self) -> Result<u64, Infallible> {
-            unimplemented!("the KEM only uses fill_bytes")
-        }
-
-        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Infallible> {
-            for chunk in dst.chunks_mut(16) {
-                let block = self.block();
-                chunk.copy_from_slice(&block[..chunk.len()]);
-            }
-            self.update(None);
-            Ok(())
-        }
-    }
-
-    impl rand_core::TryCryptoRng for NistDrbg {}
-
-    fn sha256(bytes: &[u8]) -> String {
-        hex(digest::digest(&digest::SHA256, bytes).as_ref())
-    }
-
     /// Entry `count = 0` of the official eFrodoKEM-976-SHAKE vectors from the
     /// FrodoKEM team, `eFrodoKEM/KAT/PQCkemKAT_31296_shake.rsp` in
     /// github.com/microsoft/PQCrypto-LWEKE. The large values are compared by
     /// their SHA-256.
     #[test]
     fn efrodo976_known_answer() {
-        let seed: [u8; 48] = (0..48)
-            .map(|i| {
-                u8::from_str_radix(
-                    &"061550234D158C5EC95595FE04EF7A25767F2E24CC2BC479D09D86DC9ABCFDE7056A8C266F9EF97ED08541DBD2E1FFA1"[2 * i..2 * i + 2],
-                    16,
-                )
-                .unwrap()
-            })
-            .collect::<Vec<_>>()
-            .try_into()
-            .unwrap();
+        let seed: [u8; 48] = unhex(
+            "061550234D158C5EC95595FE04EF7A25767F2E24CC2BC479D09D86DC9ABCFDE7\
+             056A8C266F9EF97ED08541DBD2E1FFA1",
+        )
+        .try_into()
+        .unwrap();
         let mut rng = NistDrbg::new(&seed);
         let (pk, sk) = EFRODO976.generate_keypair(&mut rng);
         let (ct, ss) = EFRODO976.encapsulate_with_rng(&pk, &mut rng).unwrap();

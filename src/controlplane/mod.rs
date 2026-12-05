@@ -3,6 +3,9 @@ pub mod claims;
 pub mod control;
 pub mod handshake;
 pub mod hosts;
+pub mod hqc;
+#[cfg(test)]
+pub mod kat;
 pub mod kem;
 pub mod message;
 pub mod packet;
