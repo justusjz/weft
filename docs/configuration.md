@@ -86,7 +86,7 @@ The node's addresses come from its certificate, which lists them with the prefix
 networks (`weft sign --networks fd00::2/64,10.42.0.2/24`): the TUN device gets all of them, and
 routes to their networks. A node can have IPv6 addresses, IPv4 addresses, or both; it only
 accepts traffic to its own addresses. Its first IPv6 address (or without one, its first IPv4
-address) identifies it, e.g. in logs. For now, at most one of the addresses can be IPv4.
+address) identifies it, e.g. in logs.
 
 ### Blocking Certificates and Keys
 

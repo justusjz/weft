@@ -25,6 +25,7 @@ use nix::{
 };
 use tun_rs::{DeviceBuilder, SyncDevice};
 
+use crate::dataplane::netlink;
 use crate::dataplane::{
     buffer::BufferPool,
     pipeline::{
@@ -50,7 +51,7 @@ pub fn create_device(
         .mtu(mtu)
         .offload(true)
         .multi_queue(queues > 1);
-    // the builder takes only one IPv4 address (more would need netlink)
+    // the builder takes one IPv4 address; further ones are added below
     let ipv4: Vec<(Ipv4Addr, u8)> = networks
         .iter()
         .filter_map(|n| match n.addr() {
@@ -58,12 +59,6 @@ pub fn create_device(
             IpAddr::V6(_) => None,
         })
         .collect();
-    if ipv4.len() > 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "the certificate has several IPv4 addresses; only one is supported so far",
-        ));
-    }
     if let Some(&(addr, len)) = ipv4.first() {
         builder = builder.ipv4(addr, len, None);
     }
@@ -76,6 +71,9 @@ pub fn create_device(
         builder = builder.name(name);
     }
     let first = builder.build_sync()?;
+    for &(addr, len) in ipv4.iter().skip(1) {
+        netlink::add_ipv4_address(first.if_index()?, addr, len)?;
+    }
     if !first.tcp_gso() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,

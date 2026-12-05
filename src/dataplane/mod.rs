@@ -4,6 +4,7 @@ pub mod endpoint;
 pub mod firewall;
 pub mod gro;
 pub mod icmp;
+pub mod netlink;
 pub mod pending;
 pub mod pipeline;
 pub mod relay;
