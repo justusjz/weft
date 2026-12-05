@@ -108,6 +108,11 @@ impl<'a> Packet<'a> {
                 if count == 0 || bitmap.len() != bitmap_len(count) {
                     return None;
                 }
+                // the bits past the last fragment are reserved, too
+                let used = (u32::from(count) - 1) % 8 + 1;
+                if bitmap[bitmap.len() - 1].checked_shr(used).unwrap_or(0) != 0 {
+                    return None;
+                }
                 Body::Ack { count, bitmap }
             }
             KIND_COOKIE if rest.is_empty() => Body::Cookie,
@@ -255,6 +260,20 @@ mod tests {
         }
         .to_vec();
         assert!(Packet::parse(&ack).is_none());
+        // bits past the last fragment must be zero: 9 fragments use one bit
+        // of the second byte, 8 all bits of the only one
+        let ack = |count: u16, bitmap: &[u8]| {
+            Packet {
+                header: header(),
+                body: Body::Ack { count, bitmap },
+            }
+            .to_vec()
+        };
+        assert!(Packet::parse(&ack(9, &[0xff, 0x01])).is_some());
+        assert!(Packet::parse(&ack(9, &[0xff, 0x02])).is_none());
+        assert!(Packet::parse(&ack(8, &[0xff])).is_some());
+        assert!(Packet::parse(&ack(1, &[0x01])).is_some());
+        assert!(Packet::parse(&ack(1, &[0x81])).is_none());
         // bad outer type, kind, message number, truncation
         let mut p = fragment(0, 1, b"x");
         p[0] = 3;

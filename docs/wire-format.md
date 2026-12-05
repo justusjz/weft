@@ -73,7 +73,8 @@ The receiver of a message acknowledges the fragments it has received with packet
 | 28     | 2    | Fragment count of the acknowledged message                    |
 | 30     | n    | Bitmap of received fragments, n = ceil(count / 8) bytes       |
 
-Bit `i % 8` of byte `i / 8` of the bitmap is set if fragment `i` was received. The message
+Bit `i % 8` of byte `i / 8` of the bitmap is set if fragment `i` was received. The bits past the
+last fragment are reserved and must be zero; receivers drop acknowledgements where they aren't. The message
 number in the header is the number of the acknowledged message.
 
 A message is also acknowledged implicitly by any fragment of the reply: a fragment of message 2
