@@ -1,13 +1,17 @@
-//! Weft as a library, only for its binary (`src/main.rs`) and, with
-//! `cfg(fuzzing)` (set by cargo-fuzz), the fuzz targets in `fuzz/`. The
-//! modules stay private, so that the compiler still warns about unused code:
-//! in a library, everything public counts as used.
+//! Weft as a library, for its binary (`src/main.rs`), the Android app's
+//! JNI bridge (`android/native`) and, with `cfg(fuzzing)` (set by
+//! cargo-fuzz), the fuzz targets in `fuzz/`. The modules stay private and
+//! only what these need is exported, so that the compiler still warns
+//! about unused code: in a library, everything public counts as used.
 
 // Unsafe code is only allowed where it's encapsulated behind a safe API:
 // the reorder ring (util::reorder), the UDP system calls
 // (dataplane::udp_sys), seccomp's log mode (node::sandbox::notify) and the
 // vendored C code of HQC and sntrup (controlplane::hqc, controlplane::sntrup).
 #![deny(unsafe_code)]
+// Without the command line (Android), what only it uses (generating keys,
+// issuing certificates, ...) is unused: Linux builds still catch dead code.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 mod controlplane;
 mod dataplane;
@@ -20,6 +24,15 @@ mod test_mode;
 // also in tests, which check that the targets accept their seeds
 #[cfg(any(fuzzing, test))]
 pub mod fuzz;
+
+// For the Android app: check a configuration, and run a node on a TUN
+// device it was handed.
+pub use node::{
+    config::Config,
+    instance::{Interface, Node, Prepared, Tun, inspect},
+    logging::message as log_message,
+};
+pub use util::prefix::Prefix;
 
 /// Run the command line interface.
 #[cfg(target_os = "linux")]

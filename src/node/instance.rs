@@ -51,6 +51,39 @@ const CONNTRACK_MAX: usize = 65_536;
 /// So that one peer can't fill the table (see `Conntrack`).
 const CONNTRACK_PER_PEER: usize = CONNTRACK_MAX / 16;
 
+/// What a TUN device for a node needs, for whoever sets it up (Android's
+/// `VpnService.Builder`).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Interface {
+    /// The certificate's name.
+    pub name: String,
+    /// Our addresses, from the certificate, with their networks' lengths.
+    pub addresses: Vec<Prefix>,
+    /// The overlay networks (those of our addresses), and the `routes`.
+    pub routes: Vec<Prefix>,
+    pub mtu: u16,
+}
+
+/// Check a configuration as `Prepared::new` would (certificate, key, CAs,
+/// PSKs), and say what its TUN device needs.
+pub fn inspect(config: &Config) -> io::Result<Interface> {
+    let identity = load_identity(config)?;
+    let tbs = identity.certificate.tbs();
+    let mut routes: Vec<Prefix> = Vec::new();
+    let networks = tbs.addresses.iter().map(|a| a.network());
+    for route in networks.chain(config.routes.iter().map(|r| r.prefix)) {
+        if !routes.contains(&route) {
+            routes.push(route);
+        }
+    }
+    Ok(Interface {
+        name: tbs.name.clone(),
+        addresses: tbs.addresses.clone(),
+        routes,
+        mtu: config.mtu,
+    })
+}
+
 /// Where the node's TUN device comes from.
 pub enum Tun {
     /// Create it, with the addresses from our certificate and the routes,
@@ -60,7 +93,6 @@ pub enum Tun {
     /// A device someone else set up, with its addresses and routes, e.g.
     /// Android's `VpnService`: one queue, plain packets without
     /// virtio-net headers. Its MTU must be the configuration's.
-    #[allow(dead_code)] // until the Android bridge
     Fd(OwnedFd),
 }
 
@@ -529,6 +561,34 @@ mod tests {
         p[44..46].copy_from_slice(&(udp_len as u16).to_be_bytes());
         p[48..].copy_from_slice(payload);
         p
+    }
+
+    #[test]
+    fn inspect_says_what_the_device_needs() {
+        let ca_key = SigningKey::generate();
+        let ca = encode_ca(&TrustAnchor {
+            public_key: ca_key.public_key().clone(),
+            name: None,
+            not_after: None,
+        });
+        let routes = "mtu = 1280\n[[routes]]\nprefix = \"192.168.1.0/24\"\nvia = \"fd00::1\"\n\
+                      [[routes]]\nprefix = \"fd00::/64\"\nvia = \"fd00::1\"\n";
+        let interface = inspect(&config(&ca_key, &ca, 2, routes)).unwrap();
+        assert_eq!(
+            interface,
+            Interface {
+                name: "node2".into(),
+                addresses: vec!["fd00::2/64".parse().unwrap()],
+                // the overlay network only once
+                routes: vec!["fd00::/64".parse().unwrap(), "192.168.1.0/24".parse().unwrap()],
+                mtu: 1280,
+            }
+        );
+        // a key that doesn't belong to the certificate
+        let other = config(&ca_key, &ca, 3, "");
+        let mut broken = config(&ca_key, &ca, 2, "");
+        broken.key = other.key;
+        assert!(inspect(&broken).is_err());
     }
 
     /// Two nodes in one process, each with a TUN device handed to it (as

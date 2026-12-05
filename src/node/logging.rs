@@ -64,14 +64,22 @@ impl Log for Logger {
             line.push_str(level_name(record.level()));
             line.push(' ');
         }
-        escape_into(&mut line, &record.args().to_string());
-        let _ = record.key_values().visit(&mut Fields(&mut line));
+        line.push_str(&message(record));
         line.push('\n');
         // one write per line, so that lines from several threads don't mix
         let _ = io::stderr().lock().write_all(line.as_bytes());
     }
 
     fn flush(&self) {}
+}
+
+/// A record's message and fields, on one line: `tunnel established
+/// peer=fd00::2 name=b`. For other loggers, e.g. Android's.
+pub fn message(record: &Record) -> String {
+    let mut line = String::with_capacity(128);
+    escape_into(&mut line, &record.args().to_string());
+    let _ = record.key_values().visit(&mut Fields(&mut line));
+    line
 }
 
 fn level_name(level: Level) -> &'static str {
