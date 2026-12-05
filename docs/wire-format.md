@@ -307,10 +307,20 @@ suite's order; all components have fixed lengths.
 |----|-----------------------------|---------|
 | 1  | ML-KEM-768, X25519          | SHA-256 |
 | 2  | eFrodoKEM-976-SHAKE, P-384  | SHA-384 |
+| 3  | ML-KEM-1024, P-384          | SHA-384 |
 
 Suite 1 is the default. Suite 2 is the conservative choice: it relies on unstructured LWE and on
 an elliptic curve larger than 256 bits, at the cost of larger messages (public key 15,729 bytes,
 ciphertext 15,841 bytes) and some milliseconds of CPU time per handshake.
+
+Suite 3 is one step up from suite 1 at little cost (public key and ciphertext 1665 bytes each).
+P-384 keeps the classical half of the hybrid meaningful if 256-bit elliptic curves (X25519)
+should fall to a classical attack. ML-KEM-1024 has module rank 4 instead of 3, which is
+the parameter that known structural attacks are most sensitive to: the quasi-polynomial quantum
+algorithm for Module-LWE over power-of-two cyclotomic rings ("Galactic quasi-polynomial quantum
+algorithms for integral and module lattices", 2026) takes `2^(C (k² log n + k⁴)²)` steps for rank
+`k`, so a larger rank raises the exponent far more than a larger ring would. That algorithm is
+not practical for any ML-KEM parameter set, but rank is the margin to have if it improves.
 
 For the elliptic curve components (X25519, P-384), the "public key" is the initiator's ephemeral
 public value, the "ciphertext" the responder's ephemeral public value, and the shared secret the
@@ -333,12 +343,16 @@ a signature is only valid if all components verify.
 | 1  | ML-DSA-44 and Ed25519                        | 1344 bytes | 2484 bytes   |
 | 2  | SLH-DSA-SHA2-128f and ECDSA-P-384-SHA-384    | 129 bytes  | 17,184 bytes |
 | 3  | SLH-DSA-SHA2-128s and ECDSA-P-384-SHA-384    | 129 bytes  | 7952 bytes   |
+| 4  | ML-DSA-65 and ECDSA-P-384-SHA-384            | 2049 bytes | 3405 bytes   |
 
 Algorithm 1 is the default. Algorithm 2 is the conservative choice for peers: its security rests
 on hash functions alone, with ECDSA as a hedge against implementation errors. Signing takes
 roughly 5 to 20 ms on a desktop CPU, depending on SHA-2 hardware support. Algorithm 3 is intended
 for CAs: its signatures are smaller, but signing takes hundreds of milliseconds, which is only
-acceptable for issuing certificates.
+acceptable for issuing certificates. Algorithm 4 is one step up from algorithm 1, for the same
+reasons as suite 3, and stays fast. It uses ML-DSA-65 rather than ML-DSA-87 even next to the
+category-5 ML-KEM-1024: a signature only has to resist attacks at the time of the handshake, while
+a KEM protects recorded traffic for as long as it must stay confidential.
 
 SLH-DSA is used in its pure form (FIPS 205, not HashSLH-DSA) with an empty FIPS 205 context
 string; Weft's own context is part of the signed message instead, for all components alike (see

@@ -51,7 +51,7 @@ TOML.
 | `tun_name` | chosen by the kernel | Name of the TUN device |
 | `mtu` | `1420` | MTU of the TUN device. 1420 fills a 1500-byte underlay MTU over IPv6 (40 bytes IPv6, 8 UDP, 32 Weft) |
 | `tunnel_lifetime` | `900` | Seconds a tunnel lives before it's replaced by a new handshake (at least 10) |
-| `suite` | `"mlkem768-x25519"` | KEM suite for handshakes this node starts: `"mlkem768-x25519"` or `"efrodo976-p384"` |
+| `suite` | `"mlkem768-x25519"` | KEM suite for handshakes this node starts: `"mlkem768-x25519"`, `"mlkem1024-p384"` or `"efrodo976-p384"` |
 | `accepted_suites` | all suites | KEM suites accepted for handshakes other nodes start |
 | `aeads` | `["aes-256-gcm", "chacha20-poly1305"]`, or only ChaCha without AES hardware | Ciphers for data packets, in order of preference (see below) |
 | `psk` | none | The network's pre-shared key file, from `weft psk` (see "Pre-Shared Keys") |

@@ -10,7 +10,7 @@ use std::convert::Infallible;
 
 use aws_lc_rs::{
     agreement, digest, hkdf,
-    kem::{Ciphertext, DecapsulationKey, EncapsulationKey, ML_KEM_768},
+    kem::{AlgorithmId, Ciphertext, DecapsulationKey, EncapsulationKey, ML_KEM_768, ML_KEM_1024},
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -18,6 +18,8 @@ use crate::controlplane::psk::PSK_LEN;
 
 const MLKEM768_PUBLIC_KEY_LEN: usize = 1184;
 const MLKEM768_CIPHERTEXT_LEN: usize = 1088;
+const MLKEM1024_PUBLIC_KEY_LEN: usize = 1568;
+const MLKEM1024_CIPHERTEXT_LEN: usize = 1568;
 const X25519_LEN: usize = 32;
 const EFRODO976_PUBLIC_KEY_LEN: usize = 15632;
 const EFRODO976_CIPHERTEXT_LEN: usize = 15744;
@@ -36,6 +38,8 @@ pub enum Suite {
     MlKem768X25519,
     /// eFrodoKEM-976-SHAKE and P-384, with SHA-384.
     EFrodo976P384,
+    /// ML-KEM-1024 and P-384, with SHA-384.
+    MlKem1024P384,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -48,13 +52,18 @@ pub enum KemError {
 
 impl Suite {
     /// All known suites.
-    pub const ALL: [Suite; 2] = [Suite::MlKem768X25519, Suite::EFrodo976P384];
+    pub const ALL: [Suite; 3] = [
+        Suite::MlKem768X25519,
+        Suite::EFrodo976P384,
+        Suite::MlKem1024P384,
+    ];
 
     /// The suite's name in the configuration and in logs.
     pub fn name(self) -> &'static str {
         match self {
             Suite::MlKem768X25519 => "mlkem768-x25519",
             Suite::EFrodo976P384 => "efrodo976-p384",
+            Suite::MlKem1024P384 => "mlkem1024-p384",
         }
     }
 
@@ -63,31 +72,47 @@ impl Suite {
     }
 
     pub fn from_id(id: u16) -> Option<Suite> {
-        match id {
-            1 => Some(Suite::MlKem768X25519),
-            2 => Some(Suite::EFrodo976P384),
-            _ => None,
-        }
+        Suite::ALL.into_iter().find(|s| s.id() == id)
     }
 
     pub fn id(self) -> u16 {
         match self {
             Suite::MlKem768X25519 => 1,
             Suite::EFrodo976P384 => 2,
+            Suite::MlKem1024P384 => 3,
+        }
+    }
+
+    /// The component KEMs, in the order of their keys, ciphertexts and
+    /// shared secrets.
+    fn components(self) -> &'static [Component] {
+        match self {
+            Suite::MlKem768X25519 => &[Component::MlKem768, Component::X25519],
+            Suite::EFrodo976P384 => &[Component::EFrodo976, Component::P384],
+            Suite::MlKem1024P384 => &[Component::MlKem1024, Component::P384],
         }
     }
 
     pub fn public_key_len(self) -> usize {
-        match self {
-            Suite::MlKem768X25519 => MLKEM768_PUBLIC_KEY_LEN + X25519_LEN,
-            Suite::EFrodo976P384 => EFRODO976_PUBLIC_KEY_LEN + P384_LEN,
-        }
+        self.components().iter().map(|c| c.public_key_len()).sum()
     }
 
     pub fn ciphertext_len(self) -> usize {
+        self.components().iter().map(|c| c.ciphertext_len()).sum()
+    }
+
+    /// An empty buffer for the shared secrets, allocated once with the right
+    /// size: growing a `Vec` would reallocate and leave a copy of the first
+    /// secrets in freed memory, which `Zeroizing` can't reach.
+    fn secrets_buffer(self) -> Zeroizing<Vec<u8>> {
+        let len = self.components().iter().map(|c| c.secret_len()).sum();
+        Zeroizing::new(Vec::with_capacity(len))
+    }
+
+    fn digest(self) -> &'static digest::Algorithm {
         match self {
-            Suite::MlKem768X25519 => MLKEM768_CIPHERTEXT_LEN + X25519_LEN,
-            Suite::EFrodo976P384 => EFRODO976_CIPHERTEXT_LEN + P384_LEN,
+            Suite::MlKem768X25519 => &digest::SHA256,
+            Suite::EFrodo976P384 | Suite::MlKem1024P384 => &digest::SHA384,
         }
     }
 
@@ -96,11 +121,7 @@ impl Suite {
     /// little-endian), so that no two different sequences hash the same
     /// input, however their bytes are split.
     pub fn hash(self, parts: &[&[u8]]) -> Vec<u8> {
-        let algorithm = match self {
-            Suite::MlKem768X25519 => &digest::SHA256,
-            Suite::EFrodo976P384 => &digest::SHA384,
-        };
-        let mut ctx = digest::Context::new(algorithm);
+        let mut ctx = digest::Context::new(self.digest());
         for part in parts {
             ctx.update(&(part.len() as u64).to_le_bytes());
             ctx.update(part);
@@ -111,60 +132,27 @@ impl Suite {
     fn hkdf(self) -> hkdf::Algorithm {
         match self {
             Suite::MlKem768X25519 => hkdf::HKDF_SHA256,
-            Suite::EFrodo976P384 => hkdf::HKDF_SHA384,
+            Suite::EFrodo976P384 | Suite::MlKem1024P384 => hkdf::HKDF_SHA384,
         }
     }
 
     /// Generate an ephemeral key pair (initiator). Returns the secret and
     /// the public key for message 1.
     pub fn generate(self) -> (EphemeralSecret, Vec<u8>) {
-        match self {
-            Suite::MlKem768X25519 => {
-                let mlkem = DecapsulationKey::generate(&ML_KEM_768).expect("ML-KEM key generation");
-                let x25519 = agreement::PrivateKey::generate(&agreement::X25519)
-                    .expect("X25519 key generation");
-                let mut public = mlkem
-                    .encapsulation_key()
-                    .and_then(|k| k.key_bytes())
-                    .expect("ML-KEM public key")
-                    .as_ref()
-                    .to_vec();
-                public.extend_from_slice(
-                    x25519
-                        .compute_public_key()
-                        .expect("X25519 public key")
-                        .as_ref(),
-                );
-                (
-                    EphemeralSecret {
-                        suite: self,
-                        inner: Inner::MlKem768X25519 { mlkem, x25519 },
-                    },
-                    public,
-                )
-            }
-            Suite::EFrodo976P384 => {
-                let (frodo_public, frodo) = EFRODO976.generate_keypair(&mut SystemRng);
-                let p384 = agreement::PrivateKey::generate(&agreement::ECDH_P384)
-                    .expect("P-384 key generation");
-                let mut public = frodo_public.value().to_vec();
-                public.extend_from_slice(
-                    p384.compute_public_key()
-                        .expect("P-384 public key")
-                        .as_ref(),
-                );
-                (
-                    EphemeralSecret {
-                        suite: self,
-                        inner: Inner::EFrodo976P384 {
-                            frodo: FrodoSecret(frodo),
-                            p384,
-                        },
-                    },
-                    public,
-                )
-            }
-        }
+        let mut public = Vec::with_capacity(self.public_key_len());
+        let components = self
+            .components()
+            .iter()
+            .map(|c| c.generate(&mut public))
+            .collect();
+        debug_assert_eq!(public.len(), self.public_key_len());
+        (
+            EphemeralSecret {
+                suite: self,
+                components,
+            },
+            public,
+        )
     }
 
     /// Encapsulate to an ephemeral public key (responder). Returns the
@@ -173,72 +161,165 @@ impl Suite {
         if public_key.len() != self.public_key_len() {
             return Err(KemError::Invalid);
         }
-        match self {
-            Suite::MlKem768X25519 => {
-                let (mlkem_key, x25519_key) = public_key.split_at(MLKEM768_PUBLIC_KEY_LEN);
-                let mlkem =
-                    EncapsulationKey::new(&ML_KEM_768, mlkem_key).map_err(|_| KemError::Invalid)?;
-                let (mlkem_ct, mlkem_ss) = mlkem.encapsulate().map_err(|_| KemError::Invalid)?;
-                let ours = agreement::PrivateKey::generate(&agreement::X25519)
-                    .expect("X25519 key generation");
-                let x25519_ss = x25519(&ours, x25519_key)?;
-                let mut ciphertext = mlkem_ct.as_ref().to_vec();
-                ciphertext.extend_from_slice(
-                    ours.compute_public_key()
-                        .expect("X25519 public key")
-                        .as_ref(),
-                );
-                let secrets = concat_secrets(&[mlkem_ss.as_ref(), &x25519_ss[..]]);
-                Ok((
-                    ciphertext,
-                    SharedSecrets {
-                        suite: self,
-                        secrets,
-                    },
-                ))
-            }
-            Suite::EFrodo976P384 => {
-                let (frodo_key, p384_key) = public_key.split_at(EFRODO976_PUBLIC_KEY_LEN);
-                let frodo = EFRODO976
-                    .encryption_key_from_bytes(frodo_key)
-                    .map_err(|_| KemError::Invalid)?;
-                let (frodo_ct, frodo_ss) = EFRODO976
-                    .encapsulate_with_rng(&frodo, &mut SystemRng)
-                    .map_err(|_| KemError::Invalid)?;
-                let ours = agreement::PrivateKey::generate(&agreement::ECDH_P384)
-                    .expect("P-384 key generation");
-                let p384_ss = p384(&ours, p384_key)?;
-                let mut ciphertext = frodo_ct.value().to_vec();
-                ciphertext.extend_from_slice(
-                    ours.compute_public_key()
-                        .expect("P-384 public key")
-                        .as_ref(),
-                );
-                let frodo_ss = Zeroizing::new(frodo_ss);
-                let secrets = concat_secrets(&[frodo_ss.value(), &p384_ss[..]]);
-                Ok((
-                    ciphertext,
-                    SharedSecrets {
-                        suite: self,
-                        secrets,
-                    },
-                ))
-            }
+        let mut ciphertext = Vec::with_capacity(self.ciphertext_len());
+        let mut secrets = self.secrets_buffer();
+        let mut rest = public_key;
+        for component in self.components() {
+            let (key, tail) = rest.split_at(component.public_key_len());
+            rest = tail;
+            component.encapsulate(key, &mut ciphertext, &mut secrets)?;
         }
+        debug_assert_eq!(ciphertext.len(), self.ciphertext_len());
+        debug_assert_eq!(secrets.len(), secrets.capacity(), "reallocated");
+        Ok((
+            ciphertext,
+            SharedSecrets {
+                suite: self,
+                secrets,
+            },
+        ))
     }
 }
 
-/// Concatenate shared secrets into a single allocation of the right size:
-/// growing a `Vec` would reallocate and leave a copy of the first secrets in
-/// freed memory, which `Zeroizing` can't reach.
-fn concat_secrets(parts: &[&[u8]]) -> Zeroizing<Vec<u8>> {
-    let len = parts.iter().map(|p| p.len()).sum();
-    let mut secrets = Zeroizing::new(Vec::with_capacity(len));
-    for part in parts {
-        secrets.extend_from_slice(part);
+/// A component KEM of a suite. Elliptic curves act as KEMs: the public key
+/// is the initiator's ephemeral public value, the ciphertext the
+/// responder's, the shared secret the Diffie-Hellman result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Component {
+    MlKem768,
+    MlKem1024,
+    EFrodo976,
+    X25519,
+    P384,
+}
+
+impl Component {
+    fn public_key_len(self) -> usize {
+        match self {
+            Component::MlKem768 => MLKEM768_PUBLIC_KEY_LEN,
+            Component::MlKem1024 => MLKEM1024_PUBLIC_KEY_LEN,
+            Component::EFrodo976 => EFRODO976_PUBLIC_KEY_LEN,
+            Component::X25519 => X25519_LEN,
+            Component::P384 => P384_LEN,
+        }
     }
-    debug_assert_eq!(secrets.capacity(), len, "reallocated");
-    secrets
+
+    fn ciphertext_len(self) -> usize {
+        match self {
+            Component::MlKem768 => MLKEM768_CIPHERTEXT_LEN,
+            Component::MlKem1024 => MLKEM1024_CIPHERTEXT_LEN,
+            Component::EFrodo976 => EFRODO976_CIPHERTEXT_LEN,
+            Component::X25519 => X25519_LEN,
+            Component::P384 => P384_LEN,
+        }
+    }
+
+    fn secret_len(self) -> usize {
+        match self {
+            Component::MlKem768 | Component::MlKem1024 | Component::X25519 => 32,
+            Component::EFrodo976 => 24,
+            Component::P384 => 48,
+        }
+    }
+
+    fn mlkem(self) -> &'static aws_lc_rs::kem::Algorithm<AlgorithmId> {
+        match self {
+            Component::MlKem768 => &ML_KEM_768,
+            Component::MlKem1024 => &ML_KEM_1024,
+            _ => unreachable!("not ML-KEM"),
+        }
+    }
+
+    fn ecdh(self) -> &'static agreement::Algorithm {
+        match self {
+            Component::X25519 => &agreement::X25519,
+            Component::P384 => &agreement::ECDH_P384,
+            _ => unreachable!("not an elliptic curve"),
+        }
+    }
+
+    /// Generate a key pair, appending the public key to `public`.
+    fn generate(self, public: &mut Vec<u8>) -> ComponentSecret {
+        match self {
+            Component::MlKem768 | Component::MlKem1024 => {
+                let key = DecapsulationKey::generate(self.mlkem()).expect("ML-KEM key generation");
+                public.extend_from_slice(
+                    key.encapsulation_key()
+                        .and_then(|k| k.key_bytes())
+                        .expect("ML-KEM public key")
+                        .as_ref(),
+                );
+                ComponentSecret::MlKem(key)
+            }
+            Component::EFrodo976 => {
+                let (frodo_public, frodo) = EFRODO976.generate_keypair(&mut SystemRng);
+                public.extend_from_slice(frodo_public.value());
+                ComponentSecret::EFrodo976(FrodoSecret(frodo))
+            }
+            Component::X25519 | Component::P384 => {
+                let key =
+                    agreement::PrivateKey::generate(self.ecdh()).expect("ECDH key generation");
+                public
+                    .extend_from_slice(key.compute_public_key().expect("ECDH public key").as_ref());
+                ComponentSecret::Ecdh(self, key)
+            }
+        }
+    }
+
+    /// Encapsulate to `public_key` (already of the right length), appending
+    /// the ciphertext to `ciphertext` and the shared secret to `secrets`.
+    fn encapsulate(
+        self,
+        public_key: &[u8],
+        ciphertext: &mut Vec<u8>,
+        secrets: &mut Zeroizing<Vec<u8>>,
+    ) -> Result<(), KemError> {
+        match self {
+            Component::MlKem768 | Component::MlKem1024 => {
+                let key = EncapsulationKey::new(self.mlkem(), public_key)
+                    .map_err(|_| KemError::Invalid)?;
+                let (ct, ss) = key.encapsulate().map_err(|_| KemError::Invalid)?;
+                ciphertext.extend_from_slice(ct.as_ref());
+                secrets.extend_from_slice(ss.as_ref());
+            }
+            Component::EFrodo976 => {
+                let key = EFRODO976
+                    .encryption_key_from_bytes(public_key)
+                    .map_err(|_| KemError::Invalid)?;
+                let (ct, ss) = EFRODO976
+                    .encapsulate_with_rng(&key, &mut SystemRng)
+                    .map_err(|_| KemError::Invalid)?;
+                let ss = Zeroizing::new(ss);
+                ciphertext.extend_from_slice(ct.value());
+                secrets.extend_from_slice(ss.value());
+            }
+            Component::X25519 | Component::P384 => {
+                let ours =
+                    agreement::PrivateKey::generate(self.ecdh()).expect("ECDH key generation");
+                ecdh(self, &ours, public_key, secrets)?;
+                ciphertext.extend_from_slice(
+                    ours.compute_public_key().expect("ECDH public key").as_ref(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Diffie-Hellman with the checks of the curve, appending the shared secret
+/// to `secrets`.
+fn ecdh(
+    curve: Component,
+    ours: &agreement::PrivateKey,
+    theirs: &[u8],
+    secrets: &mut Zeroizing<Vec<u8>>,
+) -> Result<(), KemError> {
+    match curve {
+        Component::X25519 => secrets.extend_from_slice(&x25519(ours, theirs)?[..]),
+        Component::P384 => secrets.extend_from_slice(&p384(ours, theirs)?[..]),
+        _ => unreachable!("not an elliptic curve"),
+    }
+    Ok(())
 }
 
 /// X25519 with the all-zero check.
@@ -310,18 +391,47 @@ impl Drop for FrodoSecret {
 /// eFrodoKEM is only secure if a key pair never sees a second ciphertext.
 pub struct EphemeralSecret {
     suite: Suite,
-    inner: Inner,
+    /// One per component, in the suite's order.
+    components: Vec<ComponentSecret>,
 }
 
-enum Inner {
-    MlKem768X25519 {
-        mlkem: DecapsulationKey<aws_lc_rs::kem::AlgorithmId>,
-        x25519: agreement::PrivateKey,
-    },
-    EFrodo976P384 {
-        frodo: FrodoSecret,
-        p384: agreement::PrivateKey,
-    },
+enum ComponentSecret {
+    MlKem(DecapsulationKey<AlgorithmId>),
+    EFrodo976(FrodoSecret),
+    Ecdh(Component, agreement::PrivateKey),
+}
+
+impl ComponentSecret {
+    /// Decapsulate `ciphertext` (already of the right length), appending
+    /// the shared secret to `secrets`.
+    fn decapsulate(
+        self,
+        ciphertext: &[u8],
+        secrets: &mut Zeroizing<Vec<u8>>,
+    ) -> Result<(), KemError> {
+        match self {
+            ComponentSecret::MlKem(key) => {
+                let ss = key
+                    .decapsulate(Ciphertext::from(ciphertext))
+                    .map_err(|_| KemError::Invalid)?;
+                secrets.extend_from_slice(ss.as_ref());
+            }
+            ComponentSecret::EFrodo976(key) => {
+                let ct = EFRODO976
+                    .ciphertext_from_bytes(ciphertext)
+                    .map_err(|_| KemError::Invalid)?;
+                let (ss, message) = EFRODO976
+                    .decapsulate(&key.0, &ct)
+                    .map_err(|_| KemError::Invalid)?;
+                // the decrypted message is as secret as the shared secret
+                drop(Zeroizing::new(message));
+                let ss = Zeroizing::new(ss);
+                secrets.extend_from_slice(ss.value());
+            }
+            ComponentSecret::Ecdh(curve, ours) => ecdh(curve, &ours, ciphertext, secrets)?,
+        }
+        Ok(())
+    }
 }
 
 impl EphemeralSecret {
@@ -331,33 +441,14 @@ impl EphemeralSecret {
         if ciphertext.len() != self.suite.ciphertext_len() {
             return Err(KemError::Invalid);
         }
-        let secrets = match self.inner {
-            Inner::MlKem768X25519 {
-                mlkem,
-                x25519: ours,
-            } => {
-                let (mlkem_ct, x25519_ct) = ciphertext.split_at(MLKEM768_CIPHERTEXT_LEN);
-                let mlkem_ss = mlkem
-                    .decapsulate(Ciphertext::from(mlkem_ct))
-                    .map_err(|_| KemError::Invalid)?;
-                let x25519_ss = x25519(&ours, x25519_ct)?;
-                concat_secrets(&[mlkem_ss.as_ref(), &x25519_ss[..]])
-            }
-            Inner::EFrodo976P384 { frodo, p384: ours } => {
-                let (frodo_ct, p384_ct) = ciphertext.split_at(EFRODO976_CIPHERTEXT_LEN);
-                let frodo_ct = EFRODO976
-                    .ciphertext_from_bytes(frodo_ct)
-                    .map_err(|_| KemError::Invalid)?;
-                let (frodo_ss, message) = EFRODO976
-                    .decapsulate(&frodo.0, &frodo_ct)
-                    .map_err(|_| KemError::Invalid)?;
-                // the decrypted message is as secret as the shared secret
-                drop(Zeroizing::new(message));
-                let frodo_ss = Zeroizing::new(frodo_ss);
-                let p384_ss = p384(&ours, p384_ct)?;
-                concat_secrets(&[frodo_ss.value(), &p384_ss[..]])
-            }
-        };
+        let mut secrets = self.suite.secrets_buffer();
+        let mut rest = ciphertext;
+        for (component, secret) in self.suite.components().iter().zip(self.components) {
+            let (ct, tail) = rest.split_at(component.ciphertext_len());
+            rest = tail;
+            secret.decapsulate(ct, &mut secrets)?;
+        }
+        debug_assert_eq!(secrets.len(), secrets.capacity(), "reallocated");
         Ok(SharedSecrets {
             suite: self.suite,
             secrets,
@@ -418,7 +509,7 @@ impl hkdf::KeyType for KeyLen32 {
 mod tests {
     use super::*;
 
-    const SUITES: [Suite; 2] = Suite::ALL;
+    const SUITES: [Suite; 3] = Suite::ALL;
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -431,8 +522,9 @@ mod tests {
         }
         assert_eq!(Suite::MlKem768X25519.id(), 1);
         assert_eq!(Suite::EFrodo976P384.id(), 2);
+        assert_eq!(Suite::MlKem1024P384.id(), 3);
         assert_eq!(Suite::from_id(0), None);
-        assert_eq!(Suite::from_id(3), None);
+        assert_eq!(Suite::from_id(4), None);
     }
 
     #[test]
@@ -442,12 +534,13 @@ mod tests {
         }
         assert_eq!(Suite::MlKem768X25519.name(), "mlkem768-x25519");
         assert_eq!(Suite::EFrodo976P384.name(), "efrodo976-p384");
+        assert_eq!(Suite::MlKem1024P384.name(), "mlkem1024-p384");
         assert_eq!(Suite::from_name("1"), None);
     }
 
     #[test]
     fn hash_frames_its_parts() {
-        for suite in [Suite::MlKem768X25519, Suite::EFrodo976P384] {
+        for suite in SUITES {
             let h = |parts: &[&[u8]]| suite.hash(parts);
             assert_ne!(h(&[b"ab", b"c"]), h(&[b"a", b"bc"]));
             assert_ne!(h(&[b"abc"]), h(&[b"abc", b""]));
@@ -455,7 +548,7 @@ mod tests {
             // the documented encoding
             let algorithm = match suite {
                 Suite::MlKem768X25519 => &digest::SHA256,
-                Suite::EFrodo976P384 => &digest::SHA384,
+                Suite::EFrodo976P384 | Suite::MlKem1024P384 => &digest::SHA384,
             };
             let framed = [
                 &[2, 0, 0, 0, 0, 0, 0, 0][..],
@@ -472,19 +565,15 @@ mod tests {
     }
 
     #[test]
-    fn shared_secrets_are_one_allocation() {
-        let secrets = concat_secrets(&[&[1; 32], &[2; 48]]);
-        assert_eq!(secrets.len(), 80);
-        assert_eq!(secrets.capacity(), 80);
-    }
-
-    #[test]
     fn lengths() {
         assert_eq!(Suite::MlKem768X25519.hash(&[b"x"]).len(), 32);
         assert_eq!(Suite::EFrodo976P384.hash(&[b"x"]).len(), 48);
+        assert_eq!(Suite::MlKem1024P384.hash(&[b"x"]).len(), 48);
         // as documented in docs/wire-format.md
         assert_eq!(Suite::EFrodo976P384.public_key_len(), 15729);
         assert_eq!(Suite::EFrodo976P384.ciphertext_len(), 15841);
+        assert_eq!(Suite::MlKem1024P384.public_key_len(), 1665);
+        assert_eq!(Suite::MlKem1024P384.ciphertext_len(), 1665);
     }
 
     #[test]
@@ -507,11 +596,18 @@ mod tests {
 
     #[test]
     fn secret_lengths() {
-        // eFrodoKEM-976: 24 bytes, P-384: 48 bytes
-        let suite = Suite::EFrodo976P384;
-        let (secret, public) = suite.generate();
-        let (ciphertext, _) = suite.encapsulate(&public).unwrap();
-        assert_eq!(secret.decapsulate(&ciphertext).unwrap().secrets.len(), 72);
+        // ML-KEM and X25519: 32 bytes, eFrodoKEM-976: 24, P-384: 48
+        for (suite, len) in [
+            (Suite::MlKem768X25519, 64),
+            (Suite::EFrodo976P384, 72),
+            (Suite::MlKem1024P384, 80),
+        ] {
+            let (secret, public) = suite.generate();
+            let (ciphertext, responder) = suite.encapsulate(&public).unwrap();
+            assert_eq!(responder.secrets.len(), len);
+            assert_eq!(responder.secrets.capacity(), len);
+            assert_eq!(secret.decapsulate(&ciphertext).unwrap().secrets.len(), len);
+        }
     }
 
     /// Known answers, computed independently with Python's hmac/hashlib:
@@ -548,6 +644,20 @@ mod tests {
                 Some([9u8; PSK_LEN]),
                 "14ac901e4a3ce7f852cf4c43edfdb0f591e367d94bd0fd58dcba2dac63e981a1",
                 "131ce330ed34f13ded837cd396cba73a858cb74a0fd6dd1220f043457c3ccb07",
+            ),
+            (
+                Suite::MlKem1024P384,
+                [32, 48],
+                None,
+                "9e1a057679a835177f484614ef1735e67689910e394acca0351133636a72b689",
+                "f5a27e28535676bad259b7b2d42e7b0a54d62fec1dd4655eaf4cdb2ce5f5d679",
+            ),
+            (
+                Suite::MlKem1024P384,
+                [32, 48],
+                Some([9u8; PSK_LEN]),
+                "0993a19744e87f9dbf8ac00150f7699233bdd1ee32de3d39b4e66ccd87cadfe9",
+                "b341ccb4f1bae6de92177127365ea6ffe541c5b0aada5de5f32691927684aae3",
             ),
         ];
         for (suite, [first, second], psk, i_to_r, r_to_i) in cases {
@@ -633,25 +743,29 @@ mod tests {
 
     #[test]
     fn rejects_invalid_p384_points() {
-        let suite = Suite::EFrodo976P384;
-        let (_, public) = suite.generate();
-        let (ciphertext, _) = suite.encapsulate(&public).unwrap();
-        let mut off_curve = ciphertext[EFRODO976_CIPHERTEXT_LEN..].to_vec();
-        off_curve[96] ^= 1;
-        // compressed prefix padded to the fixed length
-        let mut compressed = ciphertext[EFRODO976_CIPHERTEXT_LEN..].to_vec();
-        compressed[0] = 0x02;
-        for point in [off_curve, compressed, vec![0; P384_LEN]] {
-            let mut bad = ciphertext.clone();
-            bad[EFRODO976_CIPHERTEXT_LEN..].copy_from_slice(&point);
-            let (secret, _) = suite.generate();
-            assert_eq!(secret.decapsulate(&bad).err(), Some(KemError::Invalid));
-            let mut bad_public = public.clone();
-            bad_public[EFRODO976_PUBLIC_KEY_LEN..].copy_from_slice(&point);
-            assert_eq!(
-                suite.encapsulate(&bad_public).err(),
-                Some(KemError::Invalid)
-            );
+        // P-384 is the last component of these suites
+        for suite in [Suite::EFrodo976P384, Suite::MlKem1024P384] {
+            let (_, public) = suite.generate();
+            let (ciphertext, _) = suite.encapsulate(&public).unwrap();
+            let ct_at = ciphertext.len() - P384_LEN;
+            let pk_at = public.len() - P384_LEN;
+            let mut off_curve = ciphertext[ct_at..].to_vec();
+            off_curve[96] ^= 1;
+            // compressed prefix padded to the fixed length
+            let mut compressed = ciphertext[ct_at..].to_vec();
+            compressed[0] = 0x02;
+            for point in [off_curve, compressed, vec![0; P384_LEN]] {
+                let mut bad = ciphertext.clone();
+                bad[ct_at..].copy_from_slice(&point);
+                let (secret, _) = suite.generate();
+                assert_eq!(secret.decapsulate(&bad).err(), Some(KemError::Invalid));
+                let mut bad_public = public.clone();
+                bad_public[pk_at..].copy_from_slice(&point);
+                assert_eq!(
+                    suite.encapsulate(&bad_public).err(),
+                    Some(KemError::Invalid)
+                );
+            }
         }
     }
 

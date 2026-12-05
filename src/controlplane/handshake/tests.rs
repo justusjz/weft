@@ -107,9 +107,19 @@ fn complete_handshake() {
 fn conservative_algorithms() {
     // suite 2 and signature algorithm 2 for the nodes; the CA also uses
     // algorithm 2 here, since algorithm 3 signs too slowly in debug builds
-    let ca = SigningKey::generate_for(sign::SLHDSA128F_P384).unwrap();
+    handshake_with(Suite::EFrodo976P384, sign::SLHDSA128F_P384);
+}
+
+#[test]
+fn larger_lattices_and_p384() {
+    handshake_with(Suite::MlKem1024P384, sign::MLDSA65_P384);
+}
+
+/// A full handshake between two nodes whose CA and keys use `algorithm`.
+fn handshake_with(suite: Suite, algorithm: u16) {
+    let ca = SigningKey::generate_for(algorithm).unwrap();
     let conservative = |address: &str| {
-        let key = SigningKey::generate_for(sign::SLHDSA128F_P384).unwrap();
+        let key = SigningKey::generate_for(algorithm).unwrap();
         let certificate = Certificate::issue(
             Tbs {
                 name: address.into(),
@@ -125,14 +135,14 @@ fn conservative_algorithms() {
             certificate,
             key: key.into(),
             anchors: TrustAnchors::new([anchor(&ca)]),
-            suite: Suite::EFrodo976P384,
-            accepted_suites: vec![Suite::EFrodo976P384],
+            suite,
+            accepted_suites: vec![suite],
             aeads: vec![AeadAlgorithm::ChaCha20Poly1305],
             psk: Default::default(),
         }
     };
     let (a, b) = (conservative("fd00::1"), conservative("fd00::2"));
-    let (initiator, m1) = Initiator::start(&a, Suite::EFrodo976P384, ip("fd00::2"), 11, NOW);
+    let (initiator, m1) = Initiator::start(&a, suite, ip("fd00::2"), 11, NOW);
     let (responder, m2) = respond(&b, &m1, NOW, allow_all, || Some(22)).unwrap();
     let (m3, a) = initiator.handle_message_2(&a, &m2, NOW).unwrap();
     let b = responder.handle_message_3(&m3).unwrap();

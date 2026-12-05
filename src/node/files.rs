@@ -438,10 +438,17 @@ mod tests {
     /// `read_secret`.
     #[test]
     fn key_files_of_all_algorithms() {
-        use crate::controlplane::sign::{MLDSA44_ED25519, SLHDSA128F_P384, SLHDSA128S_P384};
+        use crate::controlplane::sign::{
+            MLDSA44_ED25519, MLDSA65_P384, SLHDSA128F_P384, SLHDSA128S_P384,
+        };
         let dir = std::env::temp_dir().join(format!("weft-key-files-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        for algorithm in [MLDSA44_ED25519, SLHDSA128F_P384, SLHDSA128S_P384] {
+        for algorithm in [
+            MLDSA44_ED25519,
+            SLHDSA128F_P384,
+            SLHDSA128S_P384,
+            MLDSA65_P384,
+        ] {
             let key = SigningKey::generate_for(algorithm).unwrap();
             let path = dir.join(format!("{algorithm}.key"));
             let _ = fs::remove_file(&path);

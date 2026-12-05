@@ -90,8 +90,8 @@ commands keep keys out of core dumps, and lock their memory if they can (as root
 `CAP_IPC_LOCK`), warning otherwise: a CA machine should have no swap, or encrypted swap.
 
 `weft ca` and `weft keygen` take `--algorithm` to choose the signature algorithm: the default
-`mldsa44-ed25519`, or the conservative `slhdsa128s-p384` for CAs and `slhdsa128f-p384` for nodes
-(see [docs/wire-format.md](docs/wire-format.md), "Algorithms"). The KEM suite is chosen in the
+`mldsa44-ed25519`, the larger `mldsa65-p384`, or the conservative `slhdsa128s-p384` for CAs and
+`slhdsa128f-p384` for nodes (see [docs/wire-format.md](docs/wire-format.md), "Algorithms"). The KEM suite is chosen in the
 configuration file.
 
 Small networks, like a home VPN, can do without a CA, like WireGuard: each node creates an

@@ -592,7 +592,7 @@ impl Harness {
                     0 => s.rules = Rules::default(),
                     1 => s.rules = allow_all(),
                     2 if frodo() => {
-                        s.suite = Suite::ALL[usize::from(arg) % 2];
+                        s.suite = Suite::ALL[usize::from(arg) % Suite::ALL.len()];
                         s.accepted_suites = if arg & 2 == 0 {
                             Suite::ALL.to_vec()
                         } else {
