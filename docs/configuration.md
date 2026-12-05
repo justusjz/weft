@@ -97,6 +97,11 @@ make the system calls it needs while running; any other kills it. So the certifi
 and pre-shared key files (unless they're inline) must lie in that directory (symlinks are resolved): Weft checks this at startup and on
 reload. Weft refuses to start if it can't enter the sandbox.
 
+Without capabilities, file permissions apply to Weft even as root: the configuration file and
+the files it refers to must be readable by the user Weft runs as, e.g. owned by root with mode
+600 (a key owned by another user, as with files mounted into a container from the host, isn't).
+Weft checks this once in the sandbox, so that a reload can't fail on it later.
+
 With `sandbox = "log"`, everything stays the same, except that seccomp doesn't kill Weft on a
 system call outside its allowlist: Weft logs it as a warning (`system call outside the seccomp
 allowlist`, with the system call's number and arguments, e.g. `syscall=257`; `ausyscall 257`

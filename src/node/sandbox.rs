@@ -51,13 +51,7 @@ pub fn config_dir(config_path: &Path) -> io::Result<PathBuf> {
 /// (after resolving symlinks): the sandbox can't read anything else, so a
 /// reload would fail later.
 pub fn check_files(config: &Config, dir: &Path) -> io::Result<()> {
-    let files = [&config.certificate, &config.key]
-        .into_iter()
-        .chain(&config.ca)
-        .chain(&config.psk)
-        .chain(&config.accepted_psks)
-        .filter_map(|source| source.path());
-    for file in files {
+    for file in files(config) {
         let resolved = file
             .canonicalize()
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", file.display())))?;
@@ -70,6 +64,40 @@ pub fn check_files(config: &Config, dir: &Path) -> io::Result<()> {
                     file.display(),
                     dir.display()
                 ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The files the configuration refers to (not inline values).
+fn files(config: &Config) -> impl Iterator<Item = &Path> {
+    [&config.certificate, &config.key]
+        .into_iter()
+        .chain(&config.ca)
+        .chain(&config.psk)
+        .chain(&config.accepted_psks)
+        .filter_map(|source| source.path())
+}
+
+/// Check, once in the sandbox, that the configuration file and the files it
+/// refers to can still be opened, as a reload will. Without capabilities,
+/// root is subject to file permissions like any user: e.g. a key with mode
+/// 600 owned by another user (typical for files mounted into a container)
+/// was readable at startup, but a reload would fail. Opening is enough:
+/// that's where permissions and Landlock are checked.
+pub fn check_readable(config_path: &Path, config: &Config) -> io::Result<()> {
+    for file in std::iter::once(config_path).chain(files(config)) {
+        if let Err(e) = std::fs::File::open(file) {
+            let hint = if e.kind() == io::ErrorKind::PermissionDenied {
+                ". In the sandbox, Weft has no capabilities, so file permissions apply to it even \
+                 as root: make the user Weft runs as own the file (e.g. chown root)"
+            } else {
+                ""
+            };
+            return Err(io::Error::new(
+                e.kind(),
+                format!("{}: {e}{hint}", file.display()),
             ));
         }
     }

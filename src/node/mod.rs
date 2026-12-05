@@ -188,21 +188,10 @@ fn run_node(config_path: &Path) -> io::Result<()> {
         config.tun_queues,
     )?;
     let sockets = bind_sockets(config.listen, config.udp_sockets)?;
-    let tbs = identity.certificate.tbs();
-    log::info!(
-        name = tbs.name.as_str(),
-        addresses = addresses.iter().map(Prefix::to_string).collect::<Vec<_>>().join(",").as_str(),
-        groups = tbs.groups.join(",").as_str(),
-        port = sockets[0].local_addr()?.port(),
-        tun = devices[0].name()?.as_str();
-        "started"
-    );
-    let served = config.rules().served();
-    if !served.is_empty() {
-        // a rule with a broad local_cidrs makes us forward far: say so
-        log::info!(networks:% = served; "serving networks behind this node");
-    }
-
+    // for the "started" line, logged once in the sandbox, which may not
+    // allow the system calls behind these
+    let port = sockets[0].local_addr()?.port();
+    let tun_name = devices[0].name()?;
     let inputs = config.udp_sockets + config.tun_queues;
     // every I/O thread holds up to 32 receive buffers, plus work in flight
     let recv_pool = BufferPool::new(512 + 64 * inputs, RECV_BUF_SIZE);
@@ -266,6 +255,24 @@ fn run_node(config_path: &Path) -> io::Result<()> {
             );
         }
         Sandbox::Off => log::warn!("no sandbox (sandbox = false): only for debugging"),
+    }
+    if config.sandbox.enabled() {
+        sandbox::check_readable(config_path, &config)?;
+    }
+    // only now: a failed check above would make "started" misleading
+    let tbs = identity.certificate.tbs();
+    log::info!(
+        name = tbs.name.as_str(),
+        addresses = addresses.iter().map(Prefix::to_string).collect::<Vec<_>>().join(",").as_str(),
+        groups = tbs.groups.join(",").as_str(),
+        port,
+        tun = tun_name.as_str();
+        "started"
+    );
+    let served = config.rules().served();
+    if !served.is_empty() {
+        // a rule with a broad local_cidrs makes us forward far: say so
+        log::info!(networks:% = served; "serving networks behind this node");
     }
 
     // UDP socket i writes received packets to TUN queue i % tun_queues,
