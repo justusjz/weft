@@ -8,7 +8,6 @@
 use std::{
     io,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use clap::{Parser, Subcommand};
@@ -24,7 +23,7 @@ use crate::{
             self, KdfParams, LABEL_CA, LABEL_CA_PRIVATE_KEY, LABEL_CERTIFICATE, LABEL_PRIVATE_KEY,
             LABEL_PSK, LABEL_PUBLIC_KEY,
         },
-        memory, passphrase,
+        memory, now, passphrase,
     },
     util::prefix::Prefix,
 };
@@ -211,13 +210,6 @@ impl CertificateArgs {
         files::write_new(&crt_path, &files::encode_certificate(certificate), false)?;
         Ok(crt_path)
     }
-}
-
-pub fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock before 1970")
-        .as_secs()
 }
 
 fn with_extension(base: &Path, extension: &str) -> PathBuf {
@@ -474,7 +466,7 @@ pub fn main() -> io::Result<()> {
             );
             Ok(())
         }
-        Command::Run { config } => crate::node::run(&config),
+        Command::Run { config } => crate::node::daemon::run(&config),
         #[cfg(feature = "insecure-test-mode")]
         Command::TestMode(args) => crate::test_mode::run(args),
     }

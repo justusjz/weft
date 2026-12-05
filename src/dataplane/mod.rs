@@ -5,6 +5,7 @@ pub mod endpoint;
 pub mod firewall;
 pub mod gro;
 pub mod icmp;
+#[cfg(target_os = "linux")]
 pub mod netlink;
 pub mod pending;
 pub mod pipeline;
@@ -17,4 +18,5 @@ pub mod tunnel;
 pub mod tx;
 pub mod udp;
 pub mod udp_sys;
+pub mod vnet;
 pub mod worker;

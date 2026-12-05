@@ -31,7 +31,7 @@ use crate::{
         pending::PendingTable,
         pipeline::Pipeline,
         table::TunnelTable,
-        tun::{TunDevice, TunInput, TunSink, create_device},
+        tun::{TunDevice, TunInput, TunSink},
         udp::{UdpInput, UdpSink, bind_sockets, gso_supported},
         worker::{self, Shared},
     },
@@ -55,6 +55,7 @@ const CONNTRACK_PER_PEER: usize = CONNTRACK_MAX / 16;
 pub enum Tun {
     /// Create it, with the addresses from our certificate and the routes,
     /// name, MTU and queues from the configuration (Linux).
+    #[cfg(target_os = "linux")]
     Create,
     /// A device someone else set up, with its addresses and routes, e.g.
     /// Android's `VpnService`: one queue, plain packets without
@@ -86,11 +87,11 @@ impl Prepared {
     /// /etc/hosts now).
     pub fn new(config: Config, tun: Tun) -> io::Result<Prepared> {
         let identity = load_identity(&config)?;
-        let addresses = &identity.certificate.tbs().addresses;
         let devices = match tun {
-            Tun::Create => create_device(
+            #[cfg(target_os = "linux")]
+            Tun::Create => crate::dataplane::tun::create_device(
                 config.tun_name.as_deref(),
-                addresses,
+                &identity.certificate.tbs().addresses,
                 &config.routes.iter().map(|r| r.prefix).collect::<Vec<_>>(),
                 config.mtu,
                 config.tun_queues,
@@ -467,7 +468,6 @@ mod tests {
     };
     use crate::dataplane::segment::{checksum, pseudo_header_sum};
     use crate::node::{
-        cli,
         files::{LABEL_PRIVATE_KEY, encode_ca, encode_certificate, encode_key},
     };
     use nix::{
@@ -485,7 +485,7 @@ mod tests {
                 addresses: vec![format!("fd00::{n}/64").parse().unwrap()],
                 groups: vec![],
                 issued_at: 0,
-                not_after: cli::now() + 86_400,
+                not_after: crate::node::now() + 86_400,
                 public_key: key.public_key().clone(),
             },
             ca_key,

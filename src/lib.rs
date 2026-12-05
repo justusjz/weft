@@ -14,7 +14,7 @@ mod dataplane;
 mod node;
 mod util;
 
-#[cfg(feature = "insecure-test-mode")]
+#[cfg(all(feature = "insecure-test-mode", target_os = "linux"))]
 mod test_mode;
 
 // also in tests, which check that the targets accept their seeds
@@ -22,6 +22,7 @@ mod test_mode;
 pub mod fuzz;
 
 /// Run the command line interface.
+#[cfg(target_os = "linux")]
 pub fn run() -> std::io::Result<()> {
     node::cli::main()
 }

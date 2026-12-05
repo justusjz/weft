@@ -1,8 +1,14 @@
 # cargo-deny (https://embarkstudios.github.io/cargo-deny/), run in CI.
 
 [graph]
-# what we build: Linux, glibc for development, musl for releases
-targets = ["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl"]
+# what we build: Linux, glibc for development, musl for releases; and
+# the library for Android (ARM64 phones, x86-64 emulators)
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-linux-android",
+    "x86_64-linux-android",
+]
 all-features = true
 
 [advisories]

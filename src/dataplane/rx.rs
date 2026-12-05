@@ -40,9 +40,7 @@ use crate::dataplane::{
     },
 };
 
-/// Length of the virtio-net header in front of every TUN read and write
-/// (`struct virtio_net_hdr`, without `num_buffers`).
-pub const VIRTIO_NET_HDR_LEN: usize = 10;
+pub use crate::dataplane::vnet::VIRTIO_NET_HDR_LEN;
 
 const OUTER_PACKET_TYPE_HANDSHAKE: u8 = 1;
 

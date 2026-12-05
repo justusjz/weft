@@ -15,7 +15,6 @@
 
 use std::{
     io::{self, IoSlice},
-    net::{IpAddr, Ipv4Addr},
     os::fd::{AsFd, BorrowedFd, OwnedFd},
     sync::{
         Arc,
@@ -33,19 +32,25 @@ use nix::{
     poll::{PollFd, PollFlags, PollTimeout, poll},
     sys::uio::writev,
 };
-use tun_rs::{DeviceBuilder, SyncDevice, VirtioNetHdr};
+#[cfg(target_os = "linux")]
+use tun_rs::{DeviceBuilder, SyncDevice};
 
+#[cfg(target_os = "linux")]
 use crate::dataplane::netlink;
 use crate::dataplane::{
     buffer::BufferPool,
-    gro::{TunOffload, VIRTIO_NET_HDR_F_NEEDS_CSUM},
-    rx::VIRTIO_NET_HDR_LEN,
+    gro::TunOffload,
+    vnet::{VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_LEN, VirtioNetHdr},
     segment::checksum,
     pipeline::{
         MAX_MESSAGES, Message, MessageMeta, Output, Pipeline, PipelineProducer, Sink, Work,
     },
 };
-use crate::util::{prefix::Prefix, stop::Stop};
+use crate::util::stop::Stop;
+#[cfg(target_os = "linux")]
+use crate::util::prefix::Prefix;
+#[cfg(target_os = "linux")]
+use std::net::{IpAddr, Ipv4Addr};
 
 const WORK_ITEM_BYTES: usize = 64 * 1024;
 const BACKOFF: Duration = Duration::from_micros(50);
@@ -63,6 +68,7 @@ pub struct TunDevice {
 }
 
 enum Descriptor {
+    #[cfg(target_os = "linux")]
     Created(SyncDevice),
     Given(OwnedFd),
 }
@@ -85,12 +91,14 @@ impl TunDevice {
 impl AsFd for TunDevice {
     fn as_fd(&self) -> BorrowedFd<'_> {
         match &self.fd {
+            #[cfg(target_os = "linux")]
             Descriptor::Created(device) => device.as_fd(),
             Descriptor::Given(fd) => fd.as_fd(),
         }
     }
 }
 
+#[cfg(target_os = "linux")]
 /// Create the TUN device with `queues` queues (each a separate descriptor,
 /// for a separate I/O thread), and `addresses` (from our
 /// certificate). Fails if offloading isn't available, since the data plane

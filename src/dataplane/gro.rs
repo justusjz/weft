@@ -25,16 +25,15 @@
 use crate::dataplane::{
     pipeline::Output,
     rx::VIRTIO_NET_HDR_LEN,
+    vnet::{
+        VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_GSO_TCPV6,
+        VIRTIO_NET_HDR_GSO_UDP_L4,
+    },
     segment::{
         IPPROTO_TCP, IPPROTO_UDP, Transport, pseudo_header_sum, set_ip_length, set_partial_checksum,
     },
 };
 
-/// virtio-net header flags and GSO types used here.
-pub const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
-const VIRTIO_NET_HDR_GSO_TCPV4: u8 = 1;
-const VIRTIO_NET_HDR_GSO_TCPV6: u8 = 4;
-const VIRTIO_NET_HDR_GSO_UDP_L4: u8 = 5;
 
 /// The longest IP header: IPv4 with 40 bytes of options.
 const MAX_IP_HEADER_LEN: usize = 60;
@@ -356,7 +355,7 @@ mod tests {
     const IPV6_HEADER_LEN: usize = 40;
     const UDP_HEADER_LEN: usize = 8;
     use std::net::Ipv6Addr;
-    use tun_rs::VirtioNetHdr;
+    use crate::dataplane::vnet::VirtioNetHdr;
 
     const SRC: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
     const DST: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);

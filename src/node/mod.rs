@@ -1,23 +1,30 @@
 //! Running a node: configuration, files, command line, and wiring the data
 //! and control planes together.
 
+// the command line, and running the node from it: only on Linux, where
+// the TUN device is ours to create and the sandbox exists
+#[cfg(target_os = "linux")]
 pub mod cli;
 pub mod config;
+#[cfg(target_os = "linux")]
+pub mod daemon;
 pub mod dns;
 pub mod files;
 pub mod instance;
 pub mod logging;
+#[cfg(target_os = "linux")]
 pub mod memory;
+#[cfg(target_os = "linux")]
 pub mod passphrase;
+#[cfg(target_os = "linux")]
 pub mod sandbox;
 
-use std::{io, path::Path, thread, time::Duration};
+use std::{
+    io,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use crossbeam_channel::Sender;
-use signal_hook::{
-    consts::{SIGHUP, SIGINT, SIGTERM},
-    iterator::Signals,
-};
 
 use crate::{
     controlplane::{
@@ -29,11 +36,18 @@ use crate::{
     },
     dataplane::aead::TAG_LEN,
     node::{
-        config::{Config, Sandbox, Source},
+        config::{Config, Source},
         files::{LABEL_PRIVATE_KEY, decode_ca, decode_certificate, decode_key, decode_psk},
-        instance::{Prepared, Tun},
     },
 };
+
+/// The current Unix time, in seconds.
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock before 1970")
+        .as_secs()
+}
 
 fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
@@ -52,14 +66,14 @@ fn load_identity(config: &Config) -> io::Result<Identity> {
     let anchors = TrustAnchors::new(anchors)
         .with_pinned(config.trusted.iter().copied())
         .with_blocklist(config.blocklist());
-    for entry in config.expired_blocks(cli::now()) {
+    for entry in config.expired_blocks(now()) {
         log::warn!(
             entry = entry.describe();
             "a blocked certificate or key has expired, and could be removed from the configuration"
         );
     }
     // an unsigned certificate is for our peers to pin, not us
-    match certificate.verify(&anchors, cli::now()) {
+    match certificate.verify(&anchors, now()) {
         Ok(_) | Err(CertError::NotPinned) => {}
         Err(e) => return Err(invalid(format!("our own certificate is not valid: {e:?}"))),
     }
@@ -90,123 +104,6 @@ fn load_identity(config: &Config) -> io::Result<Identity> {
             accepted,
             require: config.require_psk(),
         },
-    })
-}
-
-/// Warn if the configuration holds a secret but others may read it. Only
-/// a warning, since Weft never checked this before.
-fn warn_if_readable(path: &Path, config: &Config) {
-    use std::os::unix::fs::PermissionsExt;
-    if !config.has_inline_secrets() {
-        return;
-    }
-    if let Ok(meta) = std::fs::metadata(path)
-        && meta.permissions().mode() & 0o077 != 0
-    {
-        log::warn!(
-            file:% = path.display(),
-            mode = format!("{:o}", meta.permissions().mode() & 0o777).as_str();
-            "the configuration holds an inline key or PSK, but others can read it: chmod 600 it"
-        );
-    }
-}
-
-/// Keep secrets out of swap and core dumps. Runs before any secret is loaded.
-fn protect_memory(lock: bool) -> io::Result<()> {
-    memory::no_dumps()?;
-    if !lock {
-        log::warn!("memory isn't locked (lock_memory = false): keys may be swapped out");
-        return Ok(());
-    }
-    memory::lock_all().map_err(|reason| {
-        invalid(format!(
-            "can't lock memory ({reason}). Weft locks its memory so that keys can't end up in swap. \
-             Run it as root or with CAP_IPC_LOCK (Docker: --cap-add IPC_LOCK), or raise the \
-             memlock limit. Only if swapping is acceptable on this machine (no swap, or \
-             encrypted swap), set lock_memory = false."
-        ))
-    })
-}
-
-/// Run a node with the given configuration file, until SIGINT or SIGTERM.
-/// Errors are logged, and end the process.
-pub fn run(config_path: &Path) -> io::Result<()> {
-    logging::init();
-    if let Err(e) = run_node(config_path) {
-        log::error!("{e}");
-        std::process::exit(1);
-    }
-    Ok(())
-}
-
-/// The command line's node: reads the configuration file (again on
-/// SIGHUP), protects its memory, and runs the node in the sandbox.
-fn run_node(config_path: &Path) -> io::Result<()> {
-    let config = Config::load(config_path).map_err(invalid)?;
-    logging::set_level(config.log_level);
-    warn_if_readable(config_path, &config);
-    protect_memory(config.lock_memory)?;
-    let config_dir = sandbox::config_dir(config_path)?;
-    let sandboxed = config.sandbox;
-    if sandboxed.enabled() {
-        sandbox::check_files(&config, &config_dir)?;
-    }
-    let lock_memory = config.lock_memory;
-    // before the sandbox: this needs a socket pair and signal handlers
-    let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
-    let prepared = Prepared::new(config, Tun::Create)?;
-    // before any thread starts, so that they all inherit it
-    match sandboxed {
-        Sandbox::On => sandbox::enter(&config_dir, lock_memory, false)?,
-        Sandbox::Log => {
-            sandbox::enter(&config_dir, lock_memory, true)?;
-            log::warn!(
-                "seccomp only logs system calls outside the allowlist (sandbox = \"log\"), \
-                 instead of ending Weft"
-            );
-        }
-        Sandbox::Off => log::warn!("no sandbox (sandbox = false): only for debugging"),
-    }
-    if sandboxed.enabled() {
-        sandbox::check_readable(config_path, prepared.config())?;
-    }
-    // only now: a failed check above would make "started" misleading
-    let node = prepared.start()?;
-    let signals_handle = signals.handle();
-    thread::scope(|scope| {
-        let node = &node;
-        thread::Builder::new()
-            .name("signals".into())
-            .spawn_scoped(scope, move || {
-                for signal in signals.forever() {
-                    if signal != SIGHUP {
-                        let name = match signal {
-                            SIGINT => "SIGINT",
-                            SIGTERM => "SIGTERM",
-                            _ => "?",
-                        };
-                        log::info!(signal = name; "stopping");
-                        node.stop();
-                        return;
-                    }
-                    let reloaded = reload(config_path, &config_dir, sandboxed).and_then(|config| {
-                        let level = config.log_level;
-                        node.reload(config)?;
-                        Ok(level)
-                    });
-                    match reloaded {
-                        Ok(level) => logging::set_level(level),
-                        Err(e) => {
-                            log::error!(error:% = e; "reload failed, keeping the current configuration")
-                        }
-                    }
-                }
-            })?;
-        // stopped by a signal, or by an error; either way, the signal
-        // thread is done
-        let result = node.wait();
-        signals_handle.close();
-        result
     })
 }
 
@@ -254,19 +151,10 @@ fn settings(config: &Config) -> Settings {
     }
 }
 
-/// Read the configuration file again (on SIGHUP), for `Node::reload`.
-fn reload(path: &Path, config_dir: &Path, sandboxed: Sandbox) -> io::Result<Config> {
-    let config = Config::load(path).map_err(invalid)?;
-    warn_if_readable(path, &config);
-    if sandboxed.enabled() {
-        sandbox::check_files(&config, config_dir)?;
-    }
-    Ok(config)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use crate::controlplane::{
         cert::{Certificate, Tbs, TrustAnchor},
         sign::SigningKey,
@@ -289,7 +177,7 @@ mod tests {
                 addresses: vec!["fd00::2/64".parse().unwrap()],
                 groups: vec![],
                 issued_at: 0,
-                not_after: cli::now() + 86_400,
+                not_after: now() + 86_400,
                 public_key: key.public_key().clone(),
             },
             &ca_key,

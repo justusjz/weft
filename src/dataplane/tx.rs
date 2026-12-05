@@ -26,24 +26,24 @@ use crate::util::prefix::to_mapped;
 
 use arrayvec::ArrayVec;
 use crossbeam_channel::Sender;
-use tun_rs::{VirtioNetHdr, gso_split};
+#[cfg(target_os = "linux")]
+use tun_rs::gso_split;
 
 use crate::dataplane::{
     buffer::BufferPool,
     pending::PendingTable,
     pipeline::{ControlEvent, MessageMeta, Output, Work},
     rx::VIRTIO_NET_HDR_LEN,
+    vnet::{
+        VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_ECN, VIRTIO_NET_HDR_GSO_NONE,
+        VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_GSO_TCPV6, VIRTIO_NET_HDR_GSO_UDP_L4,
+        VirtioNetHdr,
+    },
     segment::{self, IPPROTO_TCP, IPPROTO_UDP, Transport},
     table::TunnelTable,
     tunnel::{DataTunnel, HEADER_LEN, OVERHEAD},
 };
 
-const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
-const VIRTIO_NET_HDR_GSO_NONE: u8 = 0;
-const VIRTIO_NET_HDR_GSO_TCPV4: u8 = 1;
-const VIRTIO_NET_HDR_GSO_TCPV6: u8 = 4;
-const VIRTIO_NET_HDR_GSO_UDP_L4: u8 = 5;
-const VIRTIO_NET_HDR_GSO_ECN: u8 = 0x80;
 
 const IPV6_HEADER_LEN: usize = 40;
 const IPV4_MIN_HEADER_LEN: usize = 20;
@@ -568,15 +568,20 @@ fn send_via(
             &mut sizes[..],
             prefix + HEADER_LEN,
         ),
+        #[cfg(target_os = "linux")]
         None => gso_split(
             packet,
-            *hdr,
+            (*hdr).into(),
             &mut slots[..],
             &mut sizes[..],
             prefix + HEADER_LEN,
             packet[0] >> 4 == 6,
         )
         .ok(),
+        // only devices with headers make superpackets, and only Linux has
+        // those
+        #[cfg(not(target_os = "linux"))]
+        None => None,
     };
     let valid = match split {
         Some(n) => {
@@ -1043,7 +1048,7 @@ mod tests {
         let packet = ipv6(US, PEER, 6, &tcp);
         let hdr = VirtioNetHdr {
             flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
-            gso_type: tun_rs::VIRTIO_NET_HDR_GSO_TCPV6,
+            gso_type: VIRTIO_NET_HDR_GSO_TCPV6,
             hdr_len: 60,
             gso_size: mss,
             csum_start: 40,
@@ -1238,7 +1243,7 @@ mod tests {
         let packet = ipv6(US, PEER, 17, &udp);
         let hdr = VirtioNetHdr {
             flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
-            gso_type: tun_rs::VIRTIO_NET_HDR_GSO_UDP_L4,
+            gso_type: VIRTIO_NET_HDR_GSO_UDP_L4,
             hdr_len: 48,
             gso_size: 1200,
             csum_start: 40,
@@ -1508,7 +1513,7 @@ mod tests {
         packet[36..38].copy_from_slice(&partial.to_be_bytes());
         let hdr = VirtioNetHdr {
             flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
-            gso_type: tun_rs::VIRTIO_NET_HDR_GSO_TCPV4,
+            gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
             hdr_len: 40,
             gso_size: 1360,
             csum_start: 20,
@@ -1686,7 +1691,7 @@ mod tests {
         let mut v5 = vec![0u8; 60];
         v5[0] = 0x55;
         let bad_gso = VirtioNetHdr {
-            gso_type: tun_rs::VIRTIO_NET_HDR_GSO_TCPV6,
+            gso_type: VIRTIO_NET_HDR_GSO_TCPV6,
             gso_size: 0,
             ..no_offload()
         };
