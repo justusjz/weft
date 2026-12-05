@@ -25,7 +25,10 @@ use signal_hook::{
 };
 
 use crate::dataplane::addressing::{Addressing, Routes};
-use crate::util::prefix::{Prefix, PrefixSet};
+use crate::util::{
+    prefix::{Prefix, PrefixSet},
+    stop::Stop,
+};
 use crate::{
     controlplane::{
         cert::{CertError, TrustAnchors},
@@ -232,6 +235,8 @@ fn run_node(config_path: &Path) -> io::Result<()> {
 
     // before the sandbox: this needs a socket pair and signal handlers
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
+    // and this an eventfd
+    let stop = Stop::new()?;
     // before the sandbox too: this reads /etc and creates sockets. Only for
     // host names, so that nodes without them have no DNS sockets
     let (resolved_tx, resolved_rx) = bounded(64);
@@ -302,8 +307,8 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     // after the pipelines: work items borrow them
     let (work_tx, work_rx) = bounded(inputs * RING_CAPACITY);
 
-    // Every thread borrows the pools, pipelines and shared state above.
-    // The threads don't stop yet, so the process exits from in here.
+    // Every thread borrows the pools, pipelines and shared state above, so
+    // they all end with the scope.
     thread::scope(|scope| {
         let result: io::Result<()> = (|| {
             for (i, ((socket, pipeline), producer)) in
@@ -315,6 +320,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
                     pipeline,
                     producer,
                     work_tx.clone(),
+                    &stop,
                 );
                 thread::Builder::new()
                     .name(format!("udp-{i}"))
@@ -323,12 +329,20 @@ fn run_node(config_path: &Path) -> io::Result<()> {
             for (j, ((device, pipeline), producer)) in
                 devices.iter().zip(&tun_pipelines).zip(tun_producers).enumerate()
             {
-                let input =
-                    TunInput::new(device.clone(), &recv_pool, pipeline, producer, work_tx.clone());
+                let input = TunInput::new(
+                    device.clone(),
+                    &recv_pool,
+                    pipeline,
+                    producer,
+                    work_tx.clone(),
+                    &stop,
+                );
                 thread::Builder::new()
                     .name(format!("tun-{j}"))
                     .spawn_scoped(scope, move || input.run().expect("TUN I/O thread failed"))?;
             }
+            // the workers end once the I/O threads have, and with them
+            // every sender of work
             drop(work_tx);
 
             for id in 0..config.threads {
@@ -342,9 +356,10 @@ fn run_node(config_path: &Path) -> io::Result<()> {
             let lookups: Option<Box<dyn Lookups>> = match dns {
                 Some(client) => {
                     let runner = client.clone();
+                    let stop = &stop;
                     thread::Builder::new()
                         .name("dns".into())
-                        .spawn_scoped(scope, move || runner.run())?;
+                        .spawn_scoped(scope, move || runner.run(stop))?;
                     Some(Box::new(client))
                 }
                 None => None,
@@ -389,21 +404,22 @@ fn run_node(config_path: &Path) -> io::Result<()> {
             }
             Ok(())
         })();
-        if let Err(e) = result {
-            log::error!("{e}");
-            std::process::exit(1);
-        }
-        std::process::exit(0)
+        // Stopped, or failed to start: the control thread has ended
+        // (shut down above, or because the commands' sender is gone), and
+        // this ends the others, which the scope then waits for.
+        stop.stop();
+        result
     })
 }
 
 /// Let the control thread tell all peers that their tunnels are closed, but
-/// don't wait for it for long: exiting matters more.
+/// don't wait for it for long: stopping matters more. If it doesn't finish
+/// in time, it ends once it gets to the next command (see `Control::run`).
 fn shut_down(commands: &Sender<Command>) {
     let (done_tx, done_rx) = bounded(1);
     let sent = commands.send_timeout(Command::Shutdown(done_tx), SHUTDOWN_TIMEOUT);
     if sent.is_err() || done_rx.recv_timeout(SHUTDOWN_TIMEOUT).is_err() {
-        log::warn!("the control thread didn't finish in time, exiting anyway");
+        log::warn!("the control thread didn't shut down in time, stopping the other threads anyway");
     }
 }
 

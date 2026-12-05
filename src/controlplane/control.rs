@@ -616,7 +616,7 @@ impl<'n, 'a> Control<'n, 'a> {
         mut self,
         events: Receiver<ControlEvent>,
         handshakes: Receiver<ControlEvent>,
-        mut commands: Receiver<Command>,
+        commands: Receiver<Command>,
         mut resolved: Receiver<Resolved>,
     ) {
         loop {
@@ -640,7 +640,9 @@ impl<'n, 'a> Control<'n, 'a> {
                         let _ = done.send(());
                         return;
                     }
-                    Err(_) => commands = crossbeam_channel::never(),
+                    // the node is stopping without a shutdown (it failed
+                    // to start, or the shutdown timed out)
+                    Err(_) => return,
                 },
                 recv(resolved) -> result => match result {
                     Ok(result) => self.handle_resolved(result, Instant::now()),

@@ -34,7 +34,10 @@ use crate::dataplane::{
     udp::{UdpInput, UdpSink, bind_sockets},
     worker::{self, Shared},
 };
-use crate::util::prefix::{Prefix, PrefixSet};
+use crate::util::{
+    prefix::{Prefix, PrefixSet},
+    stop::Stop,
+};
 
 /// Capacity of every reorder ring, in work items.
 const RING_CAPACITY: usize = 256;
@@ -174,6 +177,8 @@ pub fn run(args: Args) -> io::Result<()> {
 
     // UDP socket i writes received packets to TUN queue i % tun_queues,
     // TUN queue j sends through socket j % udp_sockets
+    // test mode ends with the process
+    let stop: &'static Stop = Box::leak(Box::new(Stop::new()?));
     for (i, socket) in sockets.iter().enumerate() {
         let sink = TunSink::new(devices[i % devices.len()].clone());
         let (pipeline, producer) = Pipeline::leaked(RING_CAPACITY, Box::new(sink), None);
@@ -183,6 +188,7 @@ pub fn run(args: Args) -> io::Result<()> {
             pipeline,
             producer,
             work_tx.clone(),
+            stop,
         );
         thread::Builder::new()
             .name(format!("udp-{i}"))
@@ -197,6 +203,7 @@ pub fn run(args: Args) -> io::Result<()> {
             pipeline,
             producer,
             work_tx.clone(),
+            stop,
         );
         thread::Builder::new()
             .name(format!("tun-{j}"))

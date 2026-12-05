@@ -34,6 +34,7 @@ use crossbeam_channel::Sender;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 
 use crate::controlplane::hosts::{Lookups, Resolved};
+use crate::util::stop::Stop;
 
 /// Longest host name (in its text form, without a trailing dot).
 const MAX_NAME_LEN: usize = 253;
@@ -503,12 +504,12 @@ impl Client {
             .min()
     }
 
-    /// Receive replies and handle timeouts, forever (in a thread of its
-    /// own).
-    pub fn run(&self) {
+    /// Receive replies and handle timeouts until stopped (in a thread of
+    /// its own).
+    pub fn run(&self, stop: &Stop) {
         let mut buf = vec![0; usize::from(UDP_SIZE)];
         let sockets: Vec<&UdpSocket> = self.v4.iter().chain(&self.v6).collect();
-        loop {
+        while !stop.is_stopped() {
             let next = self.handle_timeouts(Instant::now());
             // wake up at least every second: lookups started meanwhile have
             // deadlines too
@@ -520,6 +521,7 @@ impl Client {
             let mut fds: Vec<PollFd> = sockets
                 .iter()
                 .map(|s| PollFd::new(s.as_fd(), PollFlags::POLLIN))
+                .chain([PollFd::new(stop.as_fd(), PollFlags::POLLIN)])
                 .collect();
             let timeout = PollTimeout::try_from(wait).unwrap_or(PollTimeout::MAX);
             if poll(&mut fds, timeout).is_err() {
@@ -815,6 +817,23 @@ pub mod tests {
         (addr, handle)
     }
 
+    /// For client threads that run until the test ends.
+    fn never_stopped() -> &'static Stop {
+        Box::leak(Box::new(Stop::new().unwrap()))
+    }
+
+    #[test]
+    fn client_stops() {
+        let (tx, _rx) = bounded(16);
+        let server = "[::1]:53".parse().unwrap();
+        let client = Client::new(vec![server], Default::default(), tx).unwrap();
+        let stop = Stop::new().unwrap();
+        thread::scope(|s| {
+            s.spawn(|| client.run(&stop));
+            stop.stop();
+        });
+    }
+
     #[test]
     fn client_resolves_from_hosts_and_servers() {
         let v4: IpAddr = "192.0.2.1".parse().unwrap();
@@ -829,7 +848,7 @@ pub mod tests {
             Client::new(vec![refusing, answering], hosts.clone(), tx.clone()).unwrap(),
         );
         let runner = client.clone();
-        thread::spawn(move || runner.run());
+        thread::spawn(move || runner.run(never_stopped()));
 
         client.send(1, "fixed.example", 4242).unwrap();
         client.send(2, "lh.example.org", 4242).unwrap();
@@ -847,7 +866,7 @@ pub mod tests {
         // a name that doesn't exist
         let client = std::sync::Arc::new(Client::new(vec![missing], hosts, tx).unwrap());
         let runner = client.clone();
-        thread::spawn(move || runner.run());
+        thread::spawn(move || runner.run(never_stopped()));
         client.send(3, "nope.example", 1).unwrap();
         let r = rx.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(r.result, Err("no such host name".into()));
@@ -862,7 +881,7 @@ pub mod tests {
             Client::new(vec![silent.local_addr().unwrap()], HashMap::new(), tx).unwrap(),
         );
         let runner = client.clone();
-        thread::spawn(move || runner.run());
+        thread::spawn(move || runner.run(never_stopped()));
         let start = Instant::now();
         client.send(1, "lh.example.org", 1).unwrap();
         let r = rx.recv_timeout(Duration::from_secs(10)).unwrap();

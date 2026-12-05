@@ -23,6 +23,7 @@
 
 use std::{
     io, mem,
+    os::fd::AsFd,
     net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     thread,
@@ -31,7 +32,11 @@ use std::{
 
 use arrayvec::ArrayVec;
 use crossbeam_channel::Sender;
-use nix::sys::socket::{setsockopt, sockopt};
+use nix::{
+    errno::Errno,
+    poll::{PollFd, PollFlags, PollTimeout, poll},
+    sys::socket::{setsockopt, sockopt},
+};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use crate::dataplane::{
@@ -43,6 +48,7 @@ use crate::dataplane::{
     tx::SendGroup,
     udp_sys::{self, SendMsg},
 };
+use crate::util::stop::Stop;
 
 /// Messages received per `recvmmsg` call.
 const RECV_BATCH: usize = 32;
@@ -146,6 +152,7 @@ pub struct UdpInput<'n, 'a> {
     pipeline: &'n Pipeline<'a>,
     producer: PipelineProducer<'a>,
     work: Sender<Work<'n, 'a>>,
+    stop: &'n Stop,
     /// One buffer per message of the next `recvmmsg` call.
     bufs: [Option<Buffer<'a>>; RECV_BATCH],
     /// Messages dropped because they were truncated or malformed.
@@ -159,6 +166,7 @@ impl<'n, 'a> UdpInput<'n, 'a> {
         pipeline: &'n Pipeline<'a>,
         producer: PipelineProducer<'a>,
         work: Sender<Work<'n, 'a>>,
+        stop: &'n Stop,
     ) -> UdpInput<'n, 'a> {
         UdpInput {
             socket,
@@ -166,22 +174,25 @@ impl<'n, 'a> UdpInput<'n, 'a> {
             pipeline,
             producer,
             work,
+            stop,
             bufs: [const { None }; RECV_BATCH],
             dropped: 0,
         }
     }
 
-    /// Run until the work queue is closed.
+    /// Run until stopped or the work queue is closed.
     pub fn run(mut self) -> io::Result<()> {
-        loop {
+        while !self.stop.is_stopped() {
             if !self.run_once()? {
-                return Ok(());
+                break;
             }
         }
+        Ok(())
     }
 
-    /// Receive one batch (blocking until at least one message arrives) and
-    /// dispatch it. Returns `false` once the work queue is closed.
+    /// Receive one batch (waiting until at least one message arrives, or
+    /// we're stopped) and dispatch it. Returns `false` once the work queue
+    /// is closed, or when stopped while waiting for room in the pipeline.
     pub fn run_once(&mut self) -> io::Result<bool> {
         let received = self.receive()?;
         self.dispatch(received)
@@ -192,21 +203,39 @@ impl<'n, 'a> UdpInput<'n, 'a> {
             while slot.is_none() {
                 *slot = self.pool.get();
                 if slot.is_none() {
+                    if self.stop.is_stopped() {
+                        return;
+                    }
                     thread::sleep(BACKOFF);
                 }
             }
         }
     }
 
+    /// Receive a batch: nothing if we're stopped meanwhile. Without
+    /// anything waiting, `recvmmsg` returns right away and we `poll`, which
+    /// also wakes up when stopped; under load, there's no `poll` at all.
     fn receive(&mut self) -> io::Result<ArrayVec<Received<'a>, RECV_BATCH>> {
         self.refill();
-        let metas = {
+        if self.bufs.iter().any(Option::is_none) {
+            // stopped while waiting for buffers
+            return Ok(ArrayVec::new());
+        }
+        let result = {
             let mut slices: ArrayVec<&mut [u8], RECV_BATCH> = self
                 .bufs
                 .iter_mut()
                 .map(|b| b.as_mut().unwrap().spare_mut())
                 .collect();
-            udp_sys::recvmmsg(&self.socket, &mut slices)?
+            udp_sys::recvmmsg(&self.socket, &mut slices)
+        };
+        let metas = match result {
+            Ok(metas) => metas,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                self.wait_readable()?;
+                return Ok(ArrayVec::new());
+            }
+            Err(e) => return Err(e),
         };
         let mut received = ArrayVec::new();
         for (i, meta) in metas.into_iter().enumerate() {
@@ -258,10 +287,26 @@ impl<'n, 'a> UdpInput<'n, 'a> {
         Ok(true)
     }
 
+    /// Wait until the socket is readable, or we're stopped.
+    fn wait_readable(&self) -> io::Result<()> {
+        let mut fds = [
+            PollFd::new(self.socket.as_fd(), PollFlags::POLLIN),
+            PollFd::new(self.stop.as_fd(), PollFlags::POLLIN),
+        ];
+        loop {
+            match poll(&mut fds, PollTimeout::NONE) {
+                Ok(_) => return Ok(()),
+                Err(Errno::EINTR) => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+
     fn send_work(&mut self, messages: ArrayVec<Message<'a>, MAX_MESSAGES>) -> bool {
         let ticket = loop {
             match self.producer.reserve() {
                 Some(ticket) => break ticket,
+                None if self.stop.is_stopped() => return false,
                 None => thread::sleep(BACKOFF),
             }
         };
@@ -483,6 +528,7 @@ mod tests {
         work: Receiver<Work<'static, 'static>>,
         dst: SocketAddr,
         output_pool: &'static BufferPool,
+        stop: &'static Stop,
     }
 
     /// A sink socket sending to an input socket over loopback (IPv6 or IPv4).
@@ -503,6 +549,7 @@ mod tests {
         }
         let (pipeline, producer) = Pipeline::leaked(16, Box::new(Discard), None);
         let (tx, rx) = bounded(16);
+        let stop = Box::leak(Box::new(Stop::new().unwrap()));
         Loopback {
             input: UdpInput::new(
                 receiver,
@@ -510,12 +557,27 @@ mod tests {
                 pipeline,
                 producer,
                 tx,
+                stop,
             ),
             sink: UdpSink::new(sender),
             work: rx,
             dst: format!("{ip}:{port}").parse().unwrap(),
             output_pool: BufferPool::leaked(4, OUTPUT_BUF_SIZE),
+            stop,
         }
+    }
+
+    /// An idle input waits in `poll`, which stopping ends.
+    #[test]
+    fn stopping_ends_an_idle_input() {
+        let lb = loopback("[::1]");
+        let (input, stop) = (lb.input, lb.stop);
+        std::thread::scope(|s| {
+            let running = s.spawn(move || input.run());
+            std::thread::sleep(Duration::from_millis(50));
+            stop.stop();
+            running.join().unwrap().unwrap();
+        });
     }
 
     /// Build an output with one send group of `datagrams`, which must all

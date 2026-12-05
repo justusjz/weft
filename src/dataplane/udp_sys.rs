@@ -41,9 +41,10 @@ pub struct RecvMeta {
     pub ecn: u8,
 }
 
-/// Receive up to `bufs.len()` messages, one per buffer, blocking until at
-/// least one arrives. Entry `i` of the result belongs to `bufs[i]`; `None`
-/// means the message was truncated or malformed and must be dropped.
+/// Receive up to `bufs.len()` messages, one per buffer, without blocking
+/// (`WouldBlock` if none is waiting). Entry `i` of the result belongs to
+/// `bufs[i]`; `None` means the message was truncated or malformed and must
+/// be dropped.
 pub fn recvmmsg(
     socket: &UdpSocket,
     bufs: &mut [&mut [u8]],
@@ -78,7 +79,7 @@ pub fn recvmmsg(
                 socket.as_raw_fd(),
                 msgs.as_mut_ptr(),
                 count as libc::c_uint,
-                libc::MSG_WAITFORONE as _,
+                (libc::MSG_WAITFORONE | libc::MSG_DONTWAIT) as _,
                 std::ptr::null_mut(),
             )
         };

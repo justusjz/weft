@@ -32,7 +32,7 @@ use crate::dataplane::{
         MAX_MESSAGES, Message, MessageMeta, Output, Pipeline, PipelineProducer, Sink, Work,
     },
 };
-use crate::util::prefix::Prefix;
+use crate::util::{prefix::Prefix, stop::Stop};
 
 const WORK_ITEM_BYTES: usize = 64 * 1024;
 const BACKOFF: Duration = Duration::from_micros(50);
@@ -105,6 +105,7 @@ pub struct TunInput<'n, 'a> {
     pipeline: &'n Pipeline<'a>,
     producer: PipelineProducer<'a>,
     work: Sender<Work<'n, 'a>>,
+    stop: &'n Stop,
     /// A packet that didn't fit into the previous work item anymore. The
     /// size of a TUN read is only known after reading it.
     carry: Option<Message<'a>>,
@@ -117,6 +118,7 @@ impl<'n, 'a> TunInput<'n, 'a> {
         pipeline: &'n Pipeline<'a>,
         producer: PipelineProducer<'a>,
         work: Sender<Work<'n, 'a>>,
+        stop: &'n Stop,
     ) -> TunInput<'n, 'a> {
         TunInput {
             device,
@@ -124,21 +126,24 @@ impl<'n, 'a> TunInput<'n, 'a> {
             pipeline,
             producer,
             work,
+            stop,
             carry: None,
         }
     }
 
-    /// Run until the work queue is closed.
+    /// Run until stopped or the work queue is closed.
     pub fn run(mut self) -> io::Result<()> {
-        loop {
+        while !self.stop.is_stopped() {
             if !self.run_once()? {
-                return Ok(());
+                break;
             }
         }
+        Ok(())
     }
 
     /// Wait for packets, read as many as fit into one work item, and
-    /// dispatch it. Returns `false` once the work queue is closed.
+    /// dispatch it. Returns `false` once the work queue is closed, or when
+    /// stopped while waiting for room in the pipeline.
     pub fn run_once(&mut self) -> io::Result<bool> {
         if self.carry.is_none() {
             self.wait_readable()?;
@@ -169,6 +174,7 @@ impl<'n, 'a> TunInput<'n, 'a> {
         let ticket = loop {
             match self.producer.reserve() {
                 Some(ticket) => break ticket,
+                None if self.stop.is_stopped() => return Ok(false),
                 None => thread::sleep(BACKOFF),
             }
         };
@@ -187,11 +193,13 @@ impl<'n, 'a> TunInput<'n, 'a> {
         }
     }
 
-    /// Read one packet, or `None` if there is nothing to read right now.
+    /// Read one packet, or `None` if there is nothing to read right now
+    /// (or we're stopped while waiting for a buffer).
     fn read(&mut self) -> io::Result<Option<Message<'a>>> {
         let mut buf = loop {
             match self.pool.get() {
                 Some(buf) => break buf,
+                None if self.stop.is_stopped() => return Ok(None),
                 None => thread::sleep(BACKOFF),
             }
         };
@@ -211,8 +219,12 @@ impl<'n, 'a> TunInput<'n, 'a> {
         }
     }
 
+    /// Wait until the device is readable, or we're stopped.
     fn wait_readable(&self) -> io::Result<()> {
-        let mut fds = [PollFd::new(self.device.as_fd(), PollFlags::POLLIN)];
+        let mut fds = [
+            PollFd::new(self.device.as_fd(), PollFlags::POLLIN),
+            PollFd::new(self.stop.as_fd(), PollFlags::POLLIN),
+        ];
         loop {
             match poll(&mut fds, PollTimeout::NONE) {
                 Ok(_) => return Ok(()),
