@@ -820,7 +820,10 @@ fn rekeys_without_loss() {
     assert!(tunnels >= 4, "only {tunnels} tunnels used");
     // at most the current tunnel and the one being replaced
     assert!(sim.tunnels(0, 1) <= 2 && sim.tunnels(1, 0) <= 2);
-    assert_eq!(sim.nodes[1].rx.unknown_tunnel, 0);
+    // no data for removed tunnels (nothing was lost, see steady_traffic);
+    // only the Close of each expired tunnel, which crosses B's own expiry
+    // of it (same lifetime)
+    assert!(sim.nodes[1].rx.unknown_tunnel as usize <= tunnels);
 }
 
 #[test]
@@ -2824,4 +2827,53 @@ fn rejected_handshakes_with_the_lighthouse_back_off() {
     sim.advance(Duration::from_secs(120));
     let started = ids.lock().unwrap().len();
     assert!(started <= 20, "{started} handshakes in 2 minutes");
+}
+
+/// Found by the `net` fuzz target: each node expires a tunnel by its own
+/// lifetime, and nothing tells the peer (Close is only sent on shutdown
+/// and for untrusted peers). A peer with a shorter lifetime rekeys every
+/// few seconds, and we keep every one of its tunnels for our full lifetime:
+/// here, 15 minutes against 40 s gives ~30 tunnels to one peer. Nothing
+/// caps tunnels per peer (an authenticated peer can also just complete
+/// handshakes), and when such a peer restarts, dead peer detection has to
+/// time out each of them in turn (FINDINGS.md, 4).
+#[test]
+fn tunnels_dont_pile_up_when_lifetimes_differ() {
+    let mut sim = Sim::pair_with(|s| {
+        if s.overlay == "fd00::1" {
+            s.timers = Timers::with_lifetime(Duration::from_secs(40));
+        }
+    });
+    for _ in 0..600 {
+        sim.send(0, 1, b"x");
+        sim.send(1, 0, b"y");
+        sim.advance(Duration::from_secs(1));
+    }
+    let (a, b) = (sim.tunnels(0, 1), sim.tunnels(1, 0));
+    assert!(b <= 3, "A has {a} tunnels to B, B has {b} to A");
+}
+
+/// However many handshakes a peer completes, we keep at most
+/// `MAX_TUNNELS_PER_PEER` tunnels to it, dropping the lowest-ranked ones
+/// (and telling the peer), and traffic keeps flowing.
+#[test]
+fn tunnels_per_peer_are_capped() {
+    let mut sim = Sim::pair();
+    sim.send(0, 1, b"x");
+    sim.advance(Duration::from_secs(1));
+    let b = sim.nodes[1].overlay;
+    for _ in 0..12 {
+        let now = sim.now;
+        let endpoint = sim.nodes[0].shared.table.with_overlay(&b, |t| t.endpoint());
+        sim.nodes[0].control.rekey(b, endpoint.unwrap(), now);
+        sim.collect(0);
+        sim.advance(Duration::from_secs(1));
+    }
+    assert_eq!(sim.tunnels(0, 1), MAX_TUNNELS_PER_PEER);
+    assert_eq!(sim.tunnels(1, 0), MAX_TUNNELS_PER_PEER);
+    sim.send(0, 1, b"still");
+    sim.send(1, 0, b"there");
+    sim.advance(Duration::from_millis(100));
+    assert_eq!(sim.payloads(1).last().unwrap(), b"still");
+    assert_eq!(sim.payloads(0).last().unwrap(), b"there");
 }

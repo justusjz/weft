@@ -922,7 +922,10 @@ further entries without looking at them, so that a later version can raise the l
 ### Closing Tunnels
 
 A peer that removes a tunnel on purpose sends Close through it first: when it shuts down (through
-every tunnel it has), and when it stops trusting the other peer's certificate (see Lifecycle).
+every tunnel it has), when it stops trusting the other peer's certificate (see Lifecycle), and
+when the tunnel expires. Each peer expires tunnels by its own `tunnel_lifetime`; without the
+Close, a peer with a longer lifetime would keep every tunnel the other replaced by a rekey until
+its own lifetime ends.
 The receiver removes the tunnel the Close arrived on, and only that one: a Close that is delayed
 can't hit a newer tunnel, e.g. one established after a quick restart. Without a tunnel to the
 sender left, a lighthouse forgets the sender's Report and a relay its registration; a restarted

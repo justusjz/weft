@@ -46,6 +46,9 @@ use crate::{
     util::prefix::to_mapped,
 };
 
+/// The most tunnels kept to one peer (see `Control::cap_tunnels`).
+const MAX_TUNNELS_PER_PEER: usize = 8;
+
 /// Timers and limits of the tunnel lifecycle.
 #[derive(Clone, Debug)]
 pub struct Timers {
@@ -1614,6 +1617,7 @@ impl Control {
         );
         self.unreachable.remove(&peer);
         self.update_route(peer);
+        self.cap_tunnels(peer, now);
         if !superseded.is_empty() {
             self.close_superseded(&superseded, now);
         }
@@ -1633,6 +1637,26 @@ impl Control {
             for overlay in waiting {
                 self.send_message(peer, &Message::Query { overlay }, now);
             }
+        }
+    }
+
+    /// Remove `peer`'s lowest-ranked tunnels beyond `MAX_TUNNELS_PER_PEER`,
+    /// telling the peer. A peer has two or three at most (the current one,
+    /// one being replaced, rarely one from simultaneous handshakes), but a
+    /// misbehaving one could complete handshakes to make us hold more.
+    fn cap_tunnels(&mut self, peer: Ipv6Addr, now: Instant) {
+        while let Some(p) = self.peers.get(&peer)
+            && p.tunnels.len() > MAX_TUNNELS_PER_PEER
+        {
+            let (index, id) = p
+                .tunnels
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| a.rank().cmp(&b.rank()))
+                .map(|(i, t)| (i, t.tunnel.id()))
+                .unwrap();
+            self.send_close(id, now);
+            self.remove_tunnel(peer, index, "too many tunnels");
         }
     }
 
@@ -2451,6 +2475,9 @@ impl Control {
                 let t = info.tunnel.clone();
 
                 if now >= info.established + info.lifetime {
+                    // the peer's lifetime may be longer: it would keep the
+                    // tunnel (and every later one) until then
+                    self.send_close(t.id(), now);
                     self.remove_tunnel(peer, index, "expired");
                     continue;
                 }
