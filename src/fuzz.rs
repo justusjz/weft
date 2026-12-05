@@ -373,7 +373,7 @@ pub fn files(data: &[u8]) {
 pub fn gro(data: &[u8]) {
     use crate::dataplane::{
         buffer::{BufferPool, OUTPUT_BUF_SIZE},
-        gro::Coalescer,
+        gro::{Coalescer, TunOffload},
         pipeline::Output,
         rx::VIRTIO_NET_HDR_LEN,
         segment::{self, Transport},
@@ -389,7 +389,13 @@ pub fn gro(data: &[u8]) {
     let flags = next();
     let v4 = flags & 1 != 0;
     let udp = flags & 2 != 0;
-    let tun_uso = flags & 4 != 0;
+    let offload = if flags & 8 != 0 {
+        TunOffload::None
+    } else if flags & 4 != 0 {
+        TunOffload::TcpUdp
+    } else {
+        TunOffload::Tcp
+    };
     let ip_options = if v4 { usize::from(next() % 4) * 4 } else { 0 };
     let tcp_options = if udp { 0 } else { usize::from(next() % 4) * 4 };
     let ip_len = if v4 { 20 + ip_options } else { 40 };
@@ -496,7 +502,7 @@ pub fn gro(data: &[u8]) {
     }
     // coalesce, as the receive path does
     let mut output = Output::new(pool).unwrap();
-    let mut coalescer = Coalescer::new(tun_uso);
+    let mut coalescer = Coalescer::new(offload);
     let mut appended = 0;
     for p in &packets {
         if coalescer.append(&mut output, p).is_err() {

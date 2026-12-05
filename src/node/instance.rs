@@ -220,7 +220,7 @@ impl Prepared {
                 Routes::new(config.routes.iter().map(|r| (r.prefix, r.via))),
             ),
             mtu: usize::from(config.mtu),
-            tun_uso: devices[0].uso,
+            tun_offload: devices[0].offload,
             epoch: Instant::now(),
         };
 

@@ -31,7 +31,7 @@ use crossbeam_channel::Sender;
 
 use crate::dataplane::{
     buffer::BufferPool,
-    gro::Coalescer,
+    gro::{Coalescer, TunOffload},
     pipeline::{ControlEvent, MessageMeta, Output, Work},
     table::TunnelTable,
     tunnel::{
@@ -111,9 +111,8 @@ pub struct RxContext<'a, 'p> {
     pub forward: Option<Output<'p>>,
     /// The current coarse timestamp, read once per work item.
     pub tick: u64,
-    /// Whether the TUN device takes UDP superpackets (USO), so that UDP
-    /// datagrams can be coalesced too.
-    pub tun_uso: bool,
+    /// Which superpackets the TUN device takes, and so what is coalesced.
+    pub tun_offload: TunOffload,
     pub stats: &'a mut RxStats,
 }
 
@@ -131,7 +130,7 @@ pub fn handle_udp_work<'p>(work: Work<'_, 'p>, ctx: &mut RxContext<'_, 'p>) {
         pipeline.complete(ticket, None);
         return;
     };
-    let mut gro = Coalescer::new(ctx.tun_uso);
+    let mut gro = Coalescer::new(ctx.tun_offload);
     for message in messages.iter_mut() {
         let MessageMeta::Udp {
             src,
@@ -694,7 +693,7 @@ mod tests {
             control: &s.control_tx,
             handshakes: &s.handshakes_tx,
             tick: 1,
-            tun_uso: true,
+            tun_offload: TunOffload::TcpUdp,
             stats: &mut s.stats,
         };
         handle_udp_work(work, &mut ctx);

@@ -17,6 +17,7 @@ use crossbeam_channel::bounded;
 use super::*;
 use crate::controlplane::psk::{PSK_LEN, Psk, PskConfig};
 use crate::dataplane::addressing::Addressing;
+use crate::dataplane::gro::TunOffload;
 use crate::util::prefix::{Prefix, PrefixSet};
 use crate::{
     controlplane::{
@@ -378,7 +379,7 @@ fn make_node_at(cas: &[SigningKey], spec: NodeSpec, start: Instant, now: Instant
             ),
         ),
         mtu: MTU,
-        tun_uso: true,
+        tun_offload: TunOffload::TcpUdp,
         epoch: start,
     }));
     let io = TestIo::default();
@@ -685,7 +686,7 @@ impl Sim {
                 let tick = self.tick();
                 let node = &mut self.nodes[to];
                 let mut output = Output::new(node.shared.output_pool).unwrap();
-                let mut gro = Coalescer::new(true);
+                let mut gro = Coalescer::new(TunOffload::TcpUdp);
                 let mut ctx = RxContext {
                     table: &node.shared.table,
                     conntrack: &node.shared.conntrack,
@@ -696,7 +697,7 @@ impl Sim {
                     addressing: &node.shared.addressing,
                     forward: None,
                     tick,
-                    tun_uso: true,
+                    tun_offload: TunOffload::TcpUdp,
                     stats: &mut node.rx,
                 };
                 handle_datagram(src, false, &mut datagram, &mut output, &mut gro, &mut ctx);

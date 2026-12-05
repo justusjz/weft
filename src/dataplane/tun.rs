@@ -30,6 +30,7 @@ use tun_rs::{DeviceBuilder, SyncDevice};
 use crate::dataplane::netlink;
 use crate::dataplane::{
     buffer::BufferPool,
+    gro::TunOffload,
     pipeline::{
         MAX_MESSAGES, Message, MessageMeta, Output, Pipeline, PipelineProducer, Sink, Work,
     },
@@ -45,8 +46,8 @@ pub struct TunDevice {
     /// Every read and write starts with a virtio-net header, and reads may
     /// be superpackets (TSO).
     pub vnet_hdr: bool,
-    /// The device takes UDP superpackets (USO, Linux 6.2+).
-    pub uso: bool,
+    /// Which superpackets the device takes.
+    pub offload: TunOffload,
     /// The interface's name, if we know it.
     pub name: Option<String>,
 }
@@ -65,7 +66,7 @@ impl TunDevice {
         Ok(TunDevice {
             fd: Descriptor::Given(fd),
             vnet_hdr: false,
-            uso: false,
+            offload: TunOffload::None,
             name: None,
         })
     }
@@ -130,7 +131,11 @@ pub fn create_device(
         ));
     }
     let name = first.name()?;
-    let uso = first.udp_gso();
+    let offload = if first.udp_gso() {
+        TunOffload::TcpUdp
+    } else {
+        TunOffload::Tcp
+    };
     let mut all = Vec::with_capacity(queues);
     for _ in 1..queues {
         all.push(first.try_clone()?);
@@ -143,7 +148,7 @@ pub fn create_device(
             Ok(Arc::new(TunDevice {
                 fd: Descriptor::Created(device),
                 vnet_hdr: true,
-                uso,
+                offload,
                 name: Some(name.clone()),
             }))
         })

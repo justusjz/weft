@@ -171,7 +171,7 @@ pub fn run(args: Args) -> io::Result<()> {
         our_overlay: args.overlay,
         addressing: Addressing::own(PrefixSet::new([Prefix::host(args.overlay)])),
         mtu: usize::from(args.mtu),
-        tun_uso: devices[0].uso,
+        tun_offload: devices[0].offload,
         epoch: Instant::now(),
     }));
 

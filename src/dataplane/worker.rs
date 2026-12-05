@@ -11,6 +11,7 @@ use crate::dataplane::addressing::Addressing;
 use crate::dataplane::{
     buffer::BufferPool,
     firewall::Conntrack,
+    gro::TunOffload,
     pending::PendingTable,
     pipeline::{ControlEvent, MessageMeta, Work},
     relay::RelayState,
@@ -40,8 +41,8 @@ pub struct Shared<'a> {
     pub addressing: Addressing,
     /// The TUN device's MTU.
     pub mtu: usize,
-    /// Whether the TUN device takes UDP superpackets (USO, Linux 6.2+).
-    pub tun_uso: bool,
+    /// Which superpackets the TUN device takes.
+    pub tun_offload: TunOffload,
     /// Ticks are counted from here.
     pub epoch: Instant,
 }
@@ -78,7 +79,7 @@ pub fn run<'a>(
                     addressing: &shared.addressing,
                     forward: None,
                     tick,
-                    tun_uso: shared.tun_uso,
+                    tun_offload: shared.tun_offload,
                     stats: &mut rx,
                 },
             ),

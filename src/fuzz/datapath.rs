@@ -24,7 +24,7 @@ use crate::dataplane::{
     buffer::{BufferPool, OUTPUT_BUF_SIZE, RECV_BUF_SIZE},
     endpoint::{Endpoint, UdpEndpoint},
     firewall::{Conntrack, PeerRules},
-    gro::Coalescer,
+    gro::{Coalescer, TunOffload},
     pending::PendingTable,
     pipeline::Output,
     relay::RelayState,
@@ -170,7 +170,7 @@ impl Reader<'_> {
 struct Datapath {
     sides: [Side; 2],
     mtu: usize,
-    tun_uso: bool,
+    tun_offload: TunOffload,
     tick: u64,
     /// Datagrams sent, for replays and corruption: (to side, bytes).
     sent: Vec<(usize, Vec<u8>)>,
@@ -192,7 +192,7 @@ impl Datapath {
         let (control, _control_rx) = bounded(16);
         let (handshakes, _handshakes_rx) = bounded(16);
         let mut output = Output::new(pool_out).unwrap();
-        let mut gro = Coalescer::new(self.tun_uso);
+        let mut gro = Coalescer::new(self.tun_offload);
         let mut ctx = RxContext {
             table: &s.table,
             conntrack: &s.conntrack,
@@ -203,7 +203,7 @@ impl Datapath {
             addressing: &s.addressing,
             forward: None,
             tick: self.tick,
-            tun_uso: self.tun_uso,
+            tun_offload: self.tun_offload,
             stats: &mut s.rx,
         };
         handle_datagram(src, false, &mut datagram, &mut output, &mut gro, &mut ctx);
@@ -241,7 +241,13 @@ pub fn run(data: &[u8]) {
             Side::new(2, 1, mtu, algorithm),
         ],
         mtu,
-        tun_uso: flags & 8 != 0,
+        tun_offload: if flags & 16 != 0 {
+            TunOffload::None
+        } else if flags & 8 != 0 {
+            TunOffload::TcpUdp
+        } else {
+            TunOffload::Tcp
+        },
         tick: 1,
         sent: vec![],
     };

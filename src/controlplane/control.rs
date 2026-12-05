@@ -1781,7 +1781,7 @@ impl<'n, 'a> Control<'n, 'a> {
         let Some(mut output) = Output::new(self.shared.output_pool) else {
             return;
         };
-        let mut gro = Coalescer::new(self.shared.tun_uso);
+        let mut gro = Coalescer::new(self.shared.tun_offload);
         let mut ctx = RxContext {
             table: &self.shared.table,
             conntrack: &self.shared.conntrack,
@@ -1792,7 +1792,7 @@ impl<'n, 'a> Control<'n, 'a> {
             addressing: &self.shared.addressing,
             forward: None,
             tick: self.tick(now),
-            tun_uso: self.shared.tun_uso,
+            tun_offload: self.shared.tun_offload,
             stats: &mut self.rx_stats,
         };
         for mut packet in packets {

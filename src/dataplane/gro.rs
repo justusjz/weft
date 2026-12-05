@@ -212,11 +212,21 @@ impl Open {
     }
 }
 
+/// Which superpackets the TUN device takes, and so what is coalesced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TunOffload {
+    /// None: plain packets, without virtio-net headers (e.g. Android).
+    None,
+    /// TCP superpackets (TSO).
+    Tcp,
+    /// TCP and UDP superpackets (TSO and USO, Linux 6.2+).
+    TcpUdp,
+}
+
 /// Builds the output of a receive work item, coalescing where possible.
 pub struct Coalescer {
     open: Option<Open>,
-    /// Whether UDP datagrams may be merged (the TUN device takes USO).
-    udp: bool,
+    offload: TunOffload,
     /// Segments merged into a previous one.
     pub coalesced: u64,
 }
@@ -225,12 +235,13 @@ pub struct Coalescer {
 pub struct NoSpace;
 
 impl Coalescer {
-    /// A coalescer for one output. TCP segments are always merged, UDP
-    /// datagrams only if `udp` is set.
-    pub fn new(udp: bool) -> Coalescer {
+    /// A coalescer for one output, merging what the TUN device takes.
+    /// Records always start with a virtio-net header; for a device
+    /// without them, the TUN sink completes and strips it (see `tun`).
+    pub fn new(offload: TunOffload) -> Coalescer {
         Coalescer {
             open: None,
-            udp,
+            offload,
             coalesced: 0,
         }
     }
@@ -238,7 +249,11 @@ impl Coalescer {
     /// Append a validated IP packet to `output`, merging it into the last
     /// record if it continues a superpacket there.
     pub fn append(&mut self, output: &mut Output, packet: &[u8]) -> Result<(), NoSpace> {
-        let segment = parse_segment(packet, self.udp);
+        let segment = match self.offload {
+            TunOffload::None => None,
+            TunOffload::Tcp => parse_segment(packet, false),
+            TunOffload::TcpUdp => parse_segment(packet, true),
+        };
         if let (Some(open), Some(segment)) = (&self.open, &segment)
             && open.accepts(packet, segment)
             && self.extend(output, packet, segment)
@@ -415,12 +430,12 @@ mod tests {
     }
 
     fn run(packets: &[Vec<u8>]) -> (Vec<Vec<u8>>, u64) {
-        run_with(true, packets)
+        run_with(TunOffload::TcpUdp, packets)
     }
 
-    fn run_with(udp: bool, packets: &[Vec<u8>]) -> (Vec<Vec<u8>>, u64) {
+    fn run_with(offload: TunOffload, packets: &[Vec<u8>]) -> (Vec<Vec<u8>>, u64) {
         let mut out = Output::new(BufferPool::leaked(1, OUTPUT_BUF_SIZE)).unwrap();
-        let mut c = Coalescer::new(udp);
+        let mut c = Coalescer::new(offload);
         for p in packets {
             c.append(&mut out, p).unwrap();
         }
@@ -631,14 +646,30 @@ mod tests {
     #[test]
     fn udp_needs_uso() {
         let p: Vec<Vec<u8>> = (0..3u8).map(|i| udp(&[i; 100])).collect();
-        let (records, coalesced) = run_with(false, &p);
+        let (records, coalesced) = run_with(TunOffload::Tcp, &p);
         assert_eq!((records.len(), coalesced), (3, 0));
         for (r, p) in records.iter().zip(&p) {
             assert_partial(r, p, 6);
         }
         // TCP is still merged
         let p: Vec<Vec<u8>> = (0..2u32).map(|i| tcp(i * 100, &[0; 100]).build()).collect();
-        assert_eq!(run_with(false, &p).1, 1);
+        assert_eq!(run_with(TunOffload::Tcp, &p).1, 1);
+    }
+
+    /// Without offloads, nothing is merged, but checksums are still left
+    /// partial for the TUN sink to complete.
+    #[test]
+    fn nothing_merged_without_offload() {
+        let p: Vec<Vec<u8>> = (0..3u8).map(|i| udp(&[i; 100])).collect();
+        let (records, coalesced) = run_with(TunOffload::None, &p);
+        assert_eq!((records.len(), coalesced), (3, 0));
+        for (r, p) in records.iter().zip(&p) {
+            assert_partial(r, p, 6);
+        }
+        let p: Vec<Vec<u8>> = (0..3u32).map(|i| tcp(i * 100, &[0; 100]).build()).collect();
+        let (records, coalesced) = run_with(TunOffload::None, &p);
+        assert_eq!((records.len(), coalesced), (3, 0));
+        assert!(records.iter().all(|r| vnet(r).gso_type == 0));
     }
 
     #[test]
