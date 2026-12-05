@@ -1,0 +1,59 @@
+# One Weft node per network, each with its own directory:
+#
+#   systemctl enable --now weft@home     # reads /etc/weft/home/config.toml
+#   systemctl reload weft@home           # SIGHUP: configuration, certificates,
+#                                        # CAs and blocklist again
+#
+# The certificate, key and CA files must be in that directory (or inline in
+# the configuration): once set up, the node sandboxes itself and can't read
+# anything else.
+#
+# It runs as root, but with only the two capabilities it needs (CAP_NET_ADMIN
+# for the TUN device and its routes, CAP_IPC_LOCK to lock its memory), and
+# drops those itself once it's set up. The settings below are a second layer
+# around its own sandbox (Landlock and seccomp). There is deliberately no
+# SystemCallFilter=: the node installs its own seccomp filter, and a second
+# list here would only break when the two drift apart.
+[Unit]
+Description=Weft overlay network (%i)
+Documentation=https://github.com/justusjz/weft
+After=network-online.target nss-lookup.target
+Wants=network-online.target
+ConditionPathExists=/etc/weft/%i/config.toml
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/weft run --config /etc/weft/%i/config.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5s
+
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_IPC_LOCK
+AmbientCapabilities=CAP_NET_ADMIN CAP_IPC_LOCK
+NoNewPrivileges=yes
+UMask=0077
+
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+# UDP, DNS lookups, and netlink for the TUN device's addresses and routes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target
