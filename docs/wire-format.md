@@ -311,7 +311,7 @@ suite's order; all components have fixed lengths.
 | 4  | eFrodoKEM-976-SHAKE, HQC-192, P-384 | SHA-384 |
 | 5  | sntrup1277, HQC-192, P-384  | SHA-384 |
 
-Suite 1 is the default. Suite 2 is the conservative choice: it relies on unstructured LWE and on
+Suite 3 is the default (suite 1 was until December 2026). Suite 2 is the conservative choice: it relies on unstructured LWE and on
 an elliptic curve larger than 256 bits, at the cost of larger messages (public key 15,729 bytes,
 ciphertext 15,841 bytes) and some milliseconds of CPU time per handshake.
 
@@ -372,7 +372,7 @@ a signature is only valid if all components verify.
 | 3  | SLH-DSA-SHA2-128s and ECDSA-P-384-SHA-384    | 129 bytes  | 7952 bytes   |
 | 4  | ML-DSA-65 and ECDSA-P-384-SHA-384            | 2049 bytes | 3405 bytes   |
 
-Algorithm 1 is the default. Algorithm 2 is the conservative choice for peers: its security rests
+Algorithm 4 is the default (algorithm 1 was until December 2026). Algorithm 2 is the conservative choice for peers: its security rests
 on hash functions alone, with ECDSA as a hedge against implementation errors. Signing takes
 roughly 5 to 20 ms on a desktop CPU, depending on SHA-2 hardware support. Algorithm 3 is intended
 for CAs: its signatures are smaller, but signing takes hundreds of milliseconds, which is only
