@@ -125,7 +125,7 @@ pub fn run(args: Args) -> io::Result<()> {
     eprintln!(
         "listening on port {}, TUN device {}",
         sockets[0].local_addr()?.port(),
-        devices[0].name()?
+        devices[0].name.clone().unwrap_or_default()
     );
 
     let inputs = args.udp_sockets + args.tun_queues;
@@ -171,7 +171,7 @@ pub fn run(args: Args) -> io::Result<()> {
         our_overlay: args.overlay,
         addressing: Addressing::own(PrefixSet::new([Prefix::host(args.overlay)])),
         mtu: usize::from(args.mtu),
-        tun_uso: devices[0].udp_gso(),
+        tun_uso: devices[0].uso,
         epoch: Instant::now(),
     }));
 

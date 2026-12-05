@@ -16,7 +16,6 @@ use std::{
 };
 
 use crossbeam_channel::{Receiver, Sender, bounded};
-use tun_rs::SyncDevice;
 
 use super::{dns, dns_client, invalid, load_identity, settings};
 use crate::{
@@ -32,7 +31,7 @@ use crate::{
         pending::PendingTable,
         pipeline::Pipeline,
         table::TunnelTable,
-        tun::{TunInput, TunSink, create_device},
+        tun::{TunDevice, TunInput, TunSink, create_device},
         udp::{UdpInput, UdpSink, bind_sockets},
         worker::{self, Shared},
     },
@@ -57,8 +56,9 @@ pub enum Tun {
     /// Create it, with the addresses from our certificate and the routes,
     /// name, MTU and queues from the configuration (Linux).
     Create,
-    /// A device someone else set up, e.g. Android's `VpnService`. Not
-    /// supported yet.
+    /// A device someone else set up, with its addresses and routes, e.g.
+    /// Android's `VpnService`. Not supported yet: it has no virtio-net
+    /// headers.
     #[allow(dead_code)]
     Fd(OwnedFd),
 }
@@ -67,7 +67,7 @@ pub enum Tun {
 pub struct Prepared {
     config: Arc<Config>,
     identity: Identity,
-    devices: Vec<Arc<SyncDevice>>,
+    devices: Vec<Arc<TunDevice>>,
     sockets: Vec<UdpSocket>,
     dns: Option<Arc<dns::Client>>,
     resolved: Receiver<Resolved>,
@@ -93,16 +93,17 @@ impl Prepared {
                 config.mtu,
                 config.tun_queues,
             )?,
-            Tun::Fd(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "a TUN device from a file descriptor is not supported yet",
-                ));
-            }
+            Tun::Fd(fd) => vec![Arc::new(TunDevice::from_fd(fd)?)],
         };
+        if !devices[0].vnet_hdr {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "TUN devices without virtio-net headers are not supported yet",
+            ));
+        }
         let sockets = bind_sockets(config.listen, config.udp_sockets)?;
         let port = sockets[0].local_addr()?.port();
-        let tun_name = devices[0].name()?;
+        let tun_name = devices[0].name.clone().unwrap_or_else(|| "(given)".into());
         // only for host names, so that nodes without them have no DNS
         // sockets
         let (resolved_tx, resolved) = bounded(64);
@@ -219,7 +220,7 @@ impl Prepared {
                 Routes::new(config.routes.iter().map(|r| (r.prefix, r.via))),
             ),
             mtu: usize::from(config.mtu),
-            tun_uso: devices[0].udp_gso(),
+            tun_uso: devices[0].uso,
             epoch: Instant::now(),
         };
 

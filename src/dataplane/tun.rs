@@ -1,14 +1,15 @@
 //! TUN device, the TUN I/O thread, and the TUN sink.
 //!
-//! The device is always opened with `IFF_VNET_HDR` and TSO/checksum offload
-//! (via `tun-rs`), so every read and write starts with a virtio-net header.
-//! The data path itself bypasses `tun-rs` and uses plain `read`/`write` on
-//! the queue's file descriptor.
+//! A device we create is opened with `IFF_VNET_HDR` and TSO/checksum
+//! offload (via `tun-rs`), so every read and write starts with a
+//! virtio-net header. One we're handed (Android's `VpnService`) has no
+//! headers. The data path itself bypasses `tun-rs` and uses plain
+//! `read`/`write` on the queue's file descriptor.
 
 use std::{
     io,
     net::{IpAddr, Ipv4Addr},
-    os::fd::AsFd,
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -21,6 +22,7 @@ use arrayvec::ArrayVec;
 use crossbeam_channel::Sender;
 use nix::{
     errno::Errno,
+    fcntl::{FcntlArg, OFlag, fcntl},
     poll::{PollFd, PollFlags, PollTimeout, poll},
 };
 use tun_rs::{DeviceBuilder, SyncDevice};
@@ -37,6 +39,47 @@ use crate::util::{prefix::Prefix, stop::Stop};
 const WORK_ITEM_BYTES: usize = 64 * 1024;
 const BACKOFF: Duration = Duration::from_micros(50);
 
+/// One queue of a TUN device: its descriptor and what it supports.
+pub struct TunDevice {
+    fd: Descriptor,
+    /// Every read and write starts with a virtio-net header, and reads may
+    /// be superpackets (TSO).
+    pub vnet_hdr: bool,
+    /// The device takes UDP superpackets (USO, Linux 6.2+).
+    pub uso: bool,
+    /// The interface's name, if we know it.
+    pub name: Option<String>,
+}
+
+enum Descriptor {
+    Created(SyncDevice),
+    Given(OwnedFd),
+}
+
+impl TunDevice {
+    /// A device someone else set up, e.g. Android's `VpnService`, with
+    /// its addresses and routes: plain IP packets, no virtio-net headers.
+    pub fn from_fd(fd: OwnedFd) -> io::Result<TunDevice> {
+        let flags = OFlag::from_bits_retain(fcntl(&fd, FcntlArg::F_GETFL)?);
+        fcntl(&fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+        Ok(TunDevice {
+            fd: Descriptor::Given(fd),
+            vnet_hdr: false,
+            uso: false,
+            name: None,
+        })
+    }
+}
+
+impl AsFd for TunDevice {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match &self.fd {
+            Descriptor::Created(device) => device.as_fd(),
+            Descriptor::Given(fd) => fd.as_fd(),
+        }
+    }
+}
+
 /// Create the TUN device with `queues` queues (each a separate descriptor,
 /// for a separate I/O thread), and `addresses` (from our
 /// certificate). Fails if offloading isn't available, since the data plane
@@ -47,7 +90,7 @@ pub fn create_device(
     routes: &[Prefix],
     mtu: u16,
     queues: usize,
-) -> io::Result<Vec<Arc<SyncDevice>>> {
+) -> io::Result<Vec<Arc<TunDevice>>> {
     let mut builder = DeviceBuilder::new()
         .mtu(mtu)
         .offload(true)
@@ -86,21 +129,31 @@ pub fn create_device(
             "TUN offload (IFF_VNET_HDR with TSO) is not available",
         ));
     }
-    let mut devices = Vec::with_capacity(queues);
+    let name = first.name()?;
+    let uso = first.udp_gso();
+    let mut all = Vec::with_capacity(queues);
     for _ in 1..queues {
-        devices.push(Arc::new(first.try_clone()?));
+        all.push(first.try_clone()?);
     }
-    devices.insert(0, Arc::new(first));
-    for device in &devices {
-        device.set_nonblocking(true)?;
-    }
-    Ok(devices)
+    all.insert(0, first);
+    all
+        .into_iter()
+        .map(|device| {
+            device.set_nonblocking(true)?;
+            Ok(Arc::new(TunDevice {
+                fd: Descriptor::Created(device),
+                vnet_hdr: true,
+                uso,
+                name: Some(name.clone()),
+            }))
+        })
+        .collect()
 }
 
 /// The I/O thread for one TUN queue: reads packets and dispatches them as
 /// work items to the work queue, in order through its pipeline.
 pub struct TunInput<'n, 'a> {
-    device: Arc<SyncDevice>,
+    device: Arc<TunDevice>,
     pool: &'a BufferPool,
     pipeline: &'n Pipeline<'a>,
     producer: PipelineProducer<'a>,
@@ -113,7 +166,7 @@ pub struct TunInput<'n, 'a> {
 
 impl<'n, 'a> TunInput<'n, 'a> {
     pub fn new(
-        device: Arc<SyncDevice>,
+        device: Arc<TunDevice>,
         pool: &'a BufferPool,
         pipeline: &'n Pipeline<'a>,
         producer: PipelineProducer<'a>,
@@ -238,13 +291,13 @@ impl<'n, 'a> TunInput<'n, 'a> {
 /// Writes every output record (virtio-net header plus packet) to a TUN
 /// queue, one `write` each.
 pub struct TunSink {
-    device: Arc<SyncDevice>,
+    device: Arc<TunDevice>,
     pub written: AtomicU64,
     pub errors: AtomicU64,
 }
 
 impl TunSink {
-    pub fn new(device: Arc<SyncDevice>) -> TunSink {
+    pub fn new(device: Arc<TunDevice>) -> TunSink {
         TunSink {
             device,
             written: AtomicU64::new(0),
