@@ -15,7 +15,7 @@ use clap::{Parser, Subcommand};
 
 use crate::{
     controlplane::{
-        cert::{Certificate, MAX_ADDRESSES, Tbs, TrustAnchor, valid_addresses},
+        cert::{Certificate, MAX_ADDRESSES, NEVER, Tbs, TrustAnchor, valid_addresses},
         psk::Psk,
         sign::{self, SigningKey},
     },
@@ -138,12 +138,31 @@ struct CertificateArgs {
     #[arg(long, value_delimiter = ',')]
     groups: Vec<String>,
     /// Validity from now: a number with a unit (s, m, h or d), or
-    /// several, e.g. 15m, 12h, 1h30m or 365d
-    #[arg(long, default_value = "365d", value_parser = parse_duration)]
-    valid_for: u64,
+    /// several, e.g. 15m, 12h, 1h30m or 365d. For `cert` only, also `forever`
+    #[arg(long, value_parser = parse_validity)]
+    valid_for: Validity,
     /// Output file name without extension (default: the name)
     #[arg(long)]
     out: Option<PathBuf>,
+}
+
+/// How long a certificate is valid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Validity {
+    /// Seconds from now.
+    For(u64),
+    /// No expiry, only for unsigned certificates: their peers stop trusting
+    /// them by removing the pin.
+    Forever,
+}
+
+fn parse_validity(text: &str) -> Result<Validity, String> {
+    if text == "forever" {
+        return Ok(Validity::Forever);
+    }
+    parse_duration(text)
+        .map(Validity::For)
+        .map_err(|e| format!("{e}, or forever"))
 }
 
 impl CertificateArgs {
@@ -157,6 +176,14 @@ impl CertificateArgs {
         }
         let public_key = files::decode_public_key(&files::read(&self.public_key)?)?;
         let now = now();
+        let not_after = match self.valid_for {
+            Validity::Forever => NEVER,
+            // forever by accident would be wrong, also for `sign`
+            Validity::For(d) => now
+                .checked_add(d)
+                .filter(|&t| t != NEVER)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "duration too long"))?,
+        };
         Ok(Tbs {
             name: self.name.clone(),
             addresses: self.addresses.clone(),
@@ -167,7 +194,7 @@ impl CertificateArgs {
                 .cloned()
                 .collect(),
             issued_at: now,
-            not_after: now.saturating_add(self.valid_for),
+            not_after,
             public_key,
         })
     }
@@ -322,6 +349,13 @@ pub fn main() -> io::Result<()> {
             passphrase_file,
             certificate: args,
         } => {
+            if args.valid_for == Validity::Forever {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a CA-signed certificate must expire; only unsigned ones (`weft cert`) can be \
+                     valid forever",
+                ));
+            }
             let tbs = args.tbs()?;
             memory::protect_cli()?;
             let ca = load_ca_key(&ca_key, passphrase_file.as_deref())?;
@@ -446,7 +480,16 @@ pub fn main() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_duration;
+    use super::{Validity, parse_duration, parse_validity};
+
+    #[test]
+    fn validities() {
+        assert_eq!(parse_validity("forever"), Ok(Validity::Forever));
+        assert_eq!(parse_validity("15m"), Ok(Validity::For(900)));
+        for bad in ["", "Forever", "never", "0s"] {
+            assert!(parse_validity(bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn durations() {

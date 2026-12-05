@@ -402,8 +402,12 @@ pub fn read_secret(path: &Path) -> io::Result<Zeroizing<String>> {
     }
 }
 
-/// Format Unix seconds as a UTC date and time (YYYY-MM-DD HH:MM:SS).
+/// Format Unix seconds as a UTC date and time (YYYY-MM-DD HH:MM:SS), or
+/// "never" for `NEVER`.
 pub fn format_time(unix: u64) -> String {
+    if unix == crate::controlplane::cert::NEVER {
+        return "never".into();
+    }
     let days = (unix / 86_400) as i64;
     let secs = unix % 86_400;
     // civil date from days since 1970-01-01 (Howard Hinnant's algorithm)
@@ -583,5 +587,6 @@ mod tests {
         assert_eq!(format_time(0), "1970-01-01 00:00:00 UTC");
         assert_eq!(format_time(951_782_400), "2000-02-29 00:00:00 UTC");
         assert_eq!(format_time(1_800_000_000), "2027-01-15 08:00:00 UTC");
+        assert_eq!(format_time(u64::MAX), "never");
     }
 }

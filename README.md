@@ -70,8 +70,8 @@ weft ca --name "Example CA"
 weft keygen --out web1
 
 # on the CA, with web1.pub copied over: asks for the passphrase, writes web1.crt, to copy back
-# to the node. Valid for a year unless --valid-for says otherwise (e.g. 15m, 12h, 1h30m, 90d)
-weft sign --ca-key ca.key --public-key web1.pub --name web1 --addresses fd00::2/64 --groups servers
+# to the node. --valid-for is required (e.g. 15m, 12h, 1h30m, 90d)
+weft sign --ca-key ca.key --public-key web1.pub --name web1 --addresses fd00::2/64 --groups servers --valid-for 365d
 
 # check files (e.g. that the key fingerprints match on both sides)
 weft print web1.pub
@@ -96,7 +96,7 @@ configuration file.
 
 Small networks, like a home VPN, can do without a CA, like WireGuard: each node creates an
 unsigned certificate for itself with `weft cert` (same options as `weft sign`, without
-`--ca-key`), and its peers trust it by its ID (see [docs/configuration.md](docs/configuration.md),
+`--ca-key`, and `--valid-for forever` is allowed), and its peers trust it by its ID (see [docs/configuration.md](docs/configuration.md),
 "Without a CA").
 
 Optionally, `weft psk` creates a pre-shared key for the whole network, as a hedge against broken

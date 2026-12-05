@@ -405,6 +405,11 @@ be used (they must not appear on the wire anyway, RFC 4291). The node is identif
 entry, IPv4 or IPv6; wherever this document speaks of a node's overlay address, it means that
 one.
 
+A `not_after` of 2^64 − 1 is a time that never comes, so the certificate never expires; nothing
+else treats it specially. Weft only creates such certificates unsigned (see Pinned Certificates):
+a CA-signed certificate should expire, since that limits how long one that leaked stays usable on
+peers whose blocklist isn't up to date.
+
 `issued_at` is when the CA signed the certificate. Peers don't check it against their clock: a
 "not before" check would only reject new certificates on peers whose clock is a little behind the
 CA's, which happens all the time with short-lived certificates (e.g. 15 minutes). It protects

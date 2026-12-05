@@ -81,6 +81,11 @@ pub enum CertError {
     Blocked,
 }
 
+/// `not_after` of a certificate that never expires. Only `weft cert` makes
+/// such certificates, unsigned ones; to the protocol, it's just a time
+/// that never comes.
+pub const NEVER: u64 = u64::MAX;
+
 /// A certificate has at least one and at most this many addresses.
 pub const MAX_ADDRESSES: usize = 8;
 

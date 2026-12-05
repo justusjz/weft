@@ -176,7 +176,7 @@ certificate, unsigned, and every node lists the IDs of its peers' certificates i
 ```
 # on each node: writes laptop.key (secret) and laptop.pub, then laptop.crt
 weft keygen --out laptop
-weft cert --public-key laptop.pub --name laptop --addresses fd00::2/64 --groups admins --valid-for 3650d
+weft cert --public-key laptop.pub --name laptop --addresses fd00::2/64 --groups admins --valid-for forever
 ```
 
 `weft cert` prints the certificate's ID (`weft print laptop.crt` shows it again, with the
@@ -195,9 +195,11 @@ trusted = [
 A pin trusts exactly that certificate: its key, addresses, groups and expiry. So check them with
 `weft print` before pinning; whoever's certificate is pinned can use all of its addresses, and is
 in all of its groups as far as firewall rules go. The certificate can't change without every peer
-pinning the new one: renewing it (pick a long `--valid-for` for that reason, `weft cert` defaults
-to a year like `weft sign`), changing its addresses or groups, or a new key. To stop trusting a
-peer, remove its ID; after a reload, tunnels with it are closed right away. If its key leaked,
+pinning the new one: renewing it, changing its addresses or groups, or a new key. That's why
+`weft cert` accepts `--valid-for forever` (CA-signed certificates must expire): what ends the trust
+in a pinned certificate is its peers removing the pin, not its expiry. A duration works too, if
+the certificate should stop working by itself. To stop trusting a peer, remove its ID; after a
+reload, tunnels with it are closed right away. If its key leaked,
 block the key as well (see "Blocking Certificates and Keys"), in case some peer still pins it.
 
 Pins and CAs can be mixed: a pinned certificate may also be CA-signed (it's then trusted whatever

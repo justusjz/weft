@@ -14,9 +14,9 @@ WORK=$(mktemp -d)
 cd "$WORK"
 "$BIN" ca --unencrypted --name "e2e CA" >/dev/null
 "$BIN" keygen --out a >/dev/null
-"$BIN" sign --ca-key ca.key --public-key a.pub --name a --addresses fd00::1/64,10.42.0.1/24,10.43.0.1/16 --groups test >/dev/null
+"$BIN" sign --ca-key ca.key --valid-for 1d --public-key a.pub --name a --addresses fd00::1/64,10.42.0.1/24,10.43.0.1/16 --groups test >/dev/null
 "$BIN" keygen --out b >/dev/null
-"$BIN" sign --ca-key ca.key --public-key b.pub --name b --addresses fd00::2/64,10.42.0.2/24,10.43.0.2/16 --groups test >/dev/null
+"$BIN" sign --ca-key ca.key --valid-for 1d --public-key b.pub --name b --addresses fd00::2/64,10.42.0.2/24,10.43.0.2/16 --groups test >/dev/null
 for n in a b; do
   if [ $n = a ]; then peer=fd00::2; peer_ip=10.9.0.2; else peer=fd00::1; peer_ip=10.9.0.1; fi
   cat > $n.toml <<CONF
