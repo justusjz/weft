@@ -170,11 +170,11 @@ pub struct Reload {
     pub settings: Settings,
 }
 
-/// What the main thread tells the control thread.
+/// What the node tells the control thread.
 pub enum Command {
     Reload(Box<Reload>),
-    /// Close all tunnels (telling the peers), then say so and stop.
-    Shutdown(crossbeam_channel::Sender<()>),
+    /// Close all tunnels (telling the peers), then stop.
+    Shutdown,
 }
 
 /// A node's report, kept by a lighthouse.
@@ -635,13 +635,11 @@ impl<'n, 'a> Control<'n, 'a> {
                 },
                 recv(commands) -> command => match command {
                     Ok(Command::Reload(reload)) => self.reload(*reload, Instant::now()),
-                    Ok(Command::Shutdown(done)) => {
+                    Ok(Command::Shutdown) => {
                         self.shutdown(Instant::now());
-                        let _ = done.send(());
                         return;
                     }
-                    // the node is stopping without a shutdown (it failed
-                    // to start, or the shutdown timed out)
+                    // every handle to the node is gone
                     Err(_) => return,
                 },
                 recv(resolved) -> result => match result {

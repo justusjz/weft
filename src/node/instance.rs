@@ -1,0 +1,456 @@
+//! A node's lifetime: prepared (everything opened that needs privileges),
+//! then running in threads of its own until stopped.
+//!
+//! The two phases leave room for the sandbox in between (see `node::run`):
+//! creating the TUN device and binding sockets needs capabilities that the
+//! sandbox drops, and the sandbox has to be in place before any thread
+//! starts, since every thread inherits it from the one that creates it.
+
+use std::{
+    io,
+    net::UdpSocket,
+    os::fd::OwnedFd,
+    sync::{Arc, Mutex},
+    thread::{self, JoinHandle},
+    time::Instant,
+};
+
+use crossbeam_channel::{Receiver, Sender, bounded};
+use tun_rs::SyncDevice;
+
+use super::{dns, dns_client, invalid, load_identity, settings};
+use crate::{
+    controlplane::{
+        control::{Command, Control, NetIo, Reload},
+        handshake::Identity,
+        hosts::{Lookups, Resolved},
+    },
+    dataplane::{
+        addressing::{Addressing, Routes},
+        buffer::{BufferPool, OUTPUT_BUF_SIZE, RECV_BUF_SIZE},
+        firewall::Conntrack,
+        pending::PendingTable,
+        pipeline::Pipeline,
+        table::TunnelTable,
+        tun::{TunInput, TunSink, create_device},
+        udp::{UdpInput, UdpSink, bind_sockets},
+        worker::{self, Shared},
+    },
+    node::config::Config,
+    util::{
+        prefix::{Prefix, PrefixSet},
+        stop::Stop,
+    },
+};
+
+/// Capacity of every reorder ring, in work items.
+const RING_CAPACITY: usize = 256;
+const PENDING_BUFFERS: usize = 256;
+const PENDING_PER_PEER: usize = 16;
+/// Connections tracked at most.
+const CONNTRACK_MAX: usize = 65_536;
+/// So that one peer can't fill the table (see `Conntrack`).
+const CONNTRACK_PER_PEER: usize = CONNTRACK_MAX / 16;
+
+/// Where the node's TUN device comes from.
+pub enum Tun {
+    /// Create it, with the addresses from our certificate and the routes,
+    /// name, MTU and queues from the configuration (Linux).
+    Create,
+    /// A device someone else set up, e.g. Android's `VpnService`. Not
+    /// supported yet.
+    #[allow(dead_code)]
+    Fd(OwnedFd),
+}
+
+/// A node with everything opened, nothing running yet.
+pub struct Prepared {
+    config: Arc<Config>,
+    identity: Identity,
+    devices: Vec<Arc<SyncDevice>>,
+    sockets: Vec<UdpSocket>,
+    dns: Option<Arc<dns::Client>>,
+    resolved: Receiver<Resolved>,
+    stop: Stop,
+    /// For the "started" line: getting these may need system calls the
+    /// sandbox doesn't allow.
+    port: u16,
+    tun_name: String,
+}
+
+impl Prepared {
+    /// Load the identity, and open the TUN device, the sockets and, for
+    /// host names, the DNS client (which reads /etc/resolv.conf and
+    /// /etc/hosts now).
+    pub fn new(config: Config, tun: Tun) -> io::Result<Prepared> {
+        let identity = load_identity(&config)?;
+        let addresses = &identity.certificate.tbs().addresses;
+        let devices = match tun {
+            Tun::Create => create_device(
+                config.tun_name.as_deref(),
+                addresses,
+                &config.routes.iter().map(|r| r.prefix).collect::<Vec<_>>(),
+                config.mtu,
+                config.tun_queues,
+            )?,
+            Tun::Fd(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "a TUN device from a file descriptor is not supported yet",
+                ));
+            }
+        };
+        let sockets = bind_sockets(config.listen, config.udp_sockets)?;
+        let port = sockets[0].local_addr()?.port();
+        let tun_name = devices[0].name()?;
+        // only for host names, so that nodes without them have no DNS
+        // sockets
+        let (resolved_tx, resolved) = bounded(64);
+        let dns = if config.has_host_names() {
+            Some(Arc::new(dns_client(&config, resolved_tx)?))
+        } else {
+            None
+        };
+        Ok(Prepared {
+            config: Arc::new(config),
+            identity,
+            devices,
+            sockets,
+            dns,
+            resolved,
+            stop: Stop::new()?,
+            port,
+            tun_name,
+        })
+    }
+
+    /// The configuration the node runs with.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Start the node's threads. They run in a thread of the node's own,
+    /// which owns what they share; errors after this point are returned
+    /// by `Node::wait`.
+    pub fn start(self) -> io::Result<Node> {
+        let tbs = self.identity.certificate.tbs();
+        let addresses = tbs.addresses.clone();
+        log::info!(
+            name = tbs.name.as_str(),
+            addresses = addresses.iter().map(Prefix::to_string).collect::<Vec<_>>().join(",").as_str(),
+            groups = tbs.groups.join(",").as_str(),
+            port = self.port,
+            tun = self.tun_name.as_str();
+            "started"
+        );
+        let served = self.config.rules().served();
+        if !served.is_empty() {
+            // a rule with a broad local_cidrs makes us forward far: say so
+            log::info!(networks:% = served; "serving networks behind this node");
+        }
+        let (commands_tx, commands_rx) = bounded(1);
+        let (events_tx, events_rx) = bounded(16);
+        let node = Node {
+            config: self.config.clone(),
+            addresses,
+            dns_running: self.dns.is_some(),
+            commands: commands_tx.clone(),
+            events: events_tx.clone(),
+            thread: Mutex::new(None),
+        };
+        let thread = thread::Builder::new()
+            .name("node".into())
+            .spawn(move || self.run(commands_tx, commands_rx, events_tx, events_rx))?;
+        *node.thread.lock().unwrap() = Some(thread);
+        Ok(node)
+    }
+
+    /// The node's own thread: set up what the threads share, run them,
+    /// and stop them on request or on the first error.
+    fn run(
+        self,
+        commands_tx: Sender<Command>,
+        commands_rx: Receiver<Command>,
+        events_tx: Sender<Event>,
+        events_rx: Receiver<Event>,
+    ) -> io::Result<()> {
+        let Prepared {
+            config,
+            identity,
+            devices,
+            sockets,
+            dns,
+            resolved,
+            stop,
+            ..
+        } = self;
+        let inputs = config.udp_sockets + config.tun_queues;
+        // every I/O thread holds up to 32 receive buffers, plus work in
+        // flight
+        let recv_pool = BufferPool::new(512 + 64 * inputs, RECV_BUF_SIZE);
+        // enough for every ring slot plus one per worker and the control
+        // thread, so outputs never run out; a relay's UDP inputs may need a
+        // second one per slot for forwarded datagrams
+        let forward_outputs = if config.am_relay {
+            config.udp_sockets * RING_CAPACITY
+        } else {
+            0
+        };
+        let output_pool = BufferPool::new(
+            inputs * RING_CAPACITY + forward_outputs + config.threads + 1,
+            OUTPUT_BUF_SIZE,
+        );
+        let pending_pool = BufferPool::new(PENDING_BUFFERS, RECV_BUF_SIZE);
+        let (control_tx, control_rx) = bounded(1024);
+        let (handshakes_tx, handshakes_rx) = bounded(1024);
+        let addresses = &identity.certificate.tbs().addresses;
+        let shared = Shared {
+            table: TunnelTable::new(),
+            relay: Default::default(),
+            conntrack: Conntrack::new(CONNTRACK_MAX, CONNTRACK_PER_PEER),
+            pending: PendingTable::new(&pending_pool, PENDING_PER_PEER),
+            output_pool: &output_pool,
+            control: control_tx,
+            handshakes: handshakes_tx,
+            our_overlay: identity.certificate.tbs().address(),
+            addressing: Addressing::new(
+                PrefixSet::new(addresses.iter().map(|n| Prefix::host(n.addr()))),
+                config.rules().served(),
+                Routes::new(config.routes.iter().map(|r| (r.prefix, r.via))),
+            ),
+            mtu: usize::from(config.mtu),
+            tun_uso: devices[0].udp_gso(),
+            epoch: Instant::now(),
+        };
+
+        // UDP socket i writes received packets to TUN queue i % tun_queues,
+        // TUN queue j sends through socket j % udp_sockets
+        let mut udp_pipelines = Vec::with_capacity(sockets.len());
+        for (i, socket) in sockets.iter().enumerate() {
+            let sink = TunSink::new(devices[i % devices.len()].clone());
+            // forwarded datagrams leave through the socket they arrived on
+            let forward = UdpSink::new(socket.try_clone()?);
+            udp_pipelines.push(Pipeline::with_side(
+                RING_CAPACITY,
+                Box::new(sink),
+                Some(Box::new(forward)),
+            ));
+        }
+        let mut tun_pipelines = Vec::with_capacity(devices.len());
+        for (j, device) in devices.iter().enumerate() {
+            let sink = UdpSink::new(sockets[j % sockets.len()].try_clone()?);
+            // Packet Too Big goes back into the same queue
+            let back = TunSink::new(device.clone());
+            tun_pipelines.push(Pipeline::with_side(
+                RING_CAPACITY,
+                Box::new(sink),
+                Some(Box::new(back)),
+            ));
+        }
+        let (udp_pipelines, udp_producers): (Vec<_>, Vec<_>) = udp_pipelines.into_iter().unzip();
+        let (tun_pipelines, tun_producers): (Vec<_>, Vec<_>) = tun_pipelines.into_iter().unzip();
+
+        // after the pipelines: work items borrow them
+        let (work_tx, work_rx) = bounded(inputs * RING_CAPACITY);
+
+        // an I/O thread's error stops the node
+        let fail = |what: String, e: io::Error| {
+            let error = io::Error::new(e.kind(), format!("{what}: {e}"));
+            let _ = events_tx.try_send(Event::Failed(error));
+        };
+        let fail = &fail;
+
+        // Every thread borrows the pools, pipelines and shared state above,
+        // so they all end with the scope.
+        thread::scope(|scope| {
+            let mut control_running = false;
+            let result: io::Result<()> = (|| {
+                for (i, ((socket, pipeline), producer)) in
+                    sockets.iter().zip(&udp_pipelines).zip(udp_producers).enumerate()
+                {
+                    let input = UdpInput::new(
+                        socket.try_clone()?,
+                        &recv_pool,
+                        pipeline,
+                        producer,
+                        work_tx.clone(),
+                        &stop,
+                    );
+                    thread::Builder::new()
+                        .name(format!("udp-{i}"))
+                        .spawn_scoped(scope, move || {
+                            if let Err(e) = input.run() {
+                                fail(format!("UDP socket {i}"), e);
+                            }
+                        })?;
+                }
+                for (j, ((device, pipeline), producer)) in
+                    devices.iter().zip(&tun_pipelines).zip(tun_producers).enumerate()
+                {
+                    let input = TunInput::new(
+                        device.clone(),
+                        &recv_pool,
+                        pipeline,
+                        producer,
+                        work_tx.clone(),
+                        &stop,
+                    );
+                    thread::Builder::new()
+                        .name(format!("tun-{j}"))
+                        .spawn_scoped(scope, move || {
+                            if let Err(e) = input.run() {
+                                fail(format!("TUN queue {j}"), e);
+                            }
+                        })?;
+                }
+                // the workers end once the I/O threads have, and with them
+                // every sender of work
+                drop(work_tx);
+
+                for id in 0..config.threads {
+                    let work_rx = work_rx.clone();
+                    let shared = &shared;
+                    thread::Builder::new()
+                        .name(format!("worker-{id}"))
+                        .spawn_scoped(scope, move || worker::run(id, work_rx, shared, None))?;
+                }
+
+                let lookups: Option<Box<dyn Lookups>> = match dns {
+                    Some(client) => {
+                        let runner = client.clone();
+                        let stop = &stop;
+                        thread::Builder::new()
+                            .name("dns".into())
+                            .spawn_scoped(scope, move || runner.run(stop))?;
+                        Some(Box::new(client))
+                    }
+                    None => None,
+                };
+                let io = NetIo::new(sockets[0].try_clone()?, TunSink::new(devices[0].clone()));
+                let control = Control::new(
+                    identity,
+                    &shared,
+                    Box::new(io),
+                    settings(&config),
+                    lookups,
+                    Instant::now(),
+                );
+                thread::Builder::new()
+                    .name("control".into())
+                    .spawn_scoped(scope, move || {
+                        control.run(control_rx, handshakes_rx, commands_rx, resolved)
+                    })?;
+                control_running = true;
+
+                // until stopped, or the first error
+                match events_rx.recv() {
+                    Ok(Event::Failed(e)) => Err(e),
+                    Ok(Event::Stop) | Err(_) => Ok(()),
+                }
+            })();
+            if control_running {
+                // tell the peers, even after an error: the other side
+                // (UDP or TUN) may still work
+                shut_down(&commands_tx);
+            }
+            // this ends the other threads, which the scope then waits for
+            stop.stop();
+            result
+        })
+    }
+}
+
+/// What the node's own thread waits for.
+enum Event {
+    Stop,
+    Failed(io::Error),
+}
+
+/// A running node. Dropping it stops it, and waits for that.
+pub struct Node {
+    /// What it was started with, to compare reloads with.
+    config: Arc<Config>,
+    addresses: Vec<Prefix>,
+    dns_running: bool,
+    commands: Sender<Command>,
+    events: Sender<Event>,
+    thread: Mutex<Option<JoinHandle<io::Result<()>>>>,
+}
+
+impl Node {
+    /// Tell the peers that their tunnels are closed, and stop. Returns
+    /// right away; `wait` waits for the end.
+    pub fn stop(&self) {
+        let _ = self.events.try_send(Event::Stop);
+    }
+
+    /// Apply a new configuration: identity, peers, rules and timers.
+    /// Settings that only take effect on a restart are logged, and keep
+    /// their old values. Fails if the configuration doesn't fit the
+    /// running node, or the node has stopped.
+    pub fn reload(&self, config: Config) -> io::Result<()> {
+        let running = &self.config;
+        if config.has_host_names() && !self.dns_running {
+            return Err(invalid(
+                "[hosts] has host names now: the DNS client for them only starts with Weft, so \
+                 this needs a restart",
+            ));
+        }
+        let identity = load_identity(&config)?;
+        if identity.certificate.tbs().addresses != self.addresses {
+            return Err(invalid(
+                "the new certificate has other addresses; changing them needs a restart",
+            ));
+        }
+        let restart = [
+            ("listen", config.listen != running.listen),
+            ("tun_name", config.tun_name != running.tun_name),
+            ("mtu", config.mtu != running.mtu),
+            ("threads", config.threads != running.threads),
+            ("udp_sockets", config.udp_sockets != running.udp_sockets),
+            ("tun_queues", config.tun_queues != running.tun_queues),
+            ("lock_memory", config.lock_memory != running.lock_memory),
+            ("sandbox", config.sandbox != running.sandbox),
+            ("dns_servers", config.dns_servers != running.dns_servers),
+            ("routes", config.routes != running.routes),
+        ];
+        for (name, changed) in restart {
+            if changed {
+                log::warn!(setting = name; "a setting changed that only takes effect on a restart");
+            }
+        }
+        let reload = Reload {
+            identity,
+            settings: settings(&config),
+        };
+        self.commands
+            .send(Command::Reload(Box::new(reload)))
+            .map_err(|_| io::Error::other("the node has stopped"))
+    }
+
+    /// Wait until the node has stopped: `Ok` after `stop`, or the error
+    /// that stopped it. Only the first call gets the result; later ones
+    /// return `Ok` right away.
+    pub fn wait(&self) -> io::Result<()> {
+        let Some(thread) = self.thread.lock().unwrap().take() else {
+            return Ok(());
+        };
+        thread
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("the node's thread panicked")))
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.stop();
+        let _ = self.wait();
+    }
+}
+
+/// Let the control thread tell all peers that their tunnels are closed and
+/// end. It may be busy with a reload first; the scope waits for it either
+/// way.
+fn shut_down(commands: &Sender<Command>) {
+    let _ = commands.send(Command::Shutdown);
+}
