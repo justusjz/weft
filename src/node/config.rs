@@ -2,7 +2,7 @@
 
 use std::{
     collections::BTreeMap,
-    net::{Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
 };
 
@@ -18,7 +18,7 @@ use crate::{
     dataplane::aead::AeadAlgorithm,
     dataplane::firewall::{self, Peers, Rule, Rules},
     node::dns,
-    util::prefix::Prefix,
+    util::prefix::{Prefix, to_mapped},
 };
 
 #[derive(Debug, Deserialize)]
@@ -36,14 +36,15 @@ pub struct Config {
     pub tun_name: Option<String>,
     #[serde(default = "default_mtu")]
     pub mtu: u16,
-    /// Overlay addresses of the lighthouses.
-    #[serde(default)]
+    /// Addresses of the lighthouses (any of theirs; IPv4 as IPv4-mapped,
+    /// like everywhere inside Weft).
+    #[serde(default, deserialize_with = "addresses")]
     pub lighthouses: Vec<Ipv6Addr>,
     #[serde(default)]
     pub am_lighthouse: bool,
-    /// Overlay addresses of our relays: nodes that can't be reached
-    /// directly (e.g. mobile devices) choose relays to be reached through.
-    #[serde(default)]
+    /// Addresses of our relays: nodes that can't be reached directly (e.g.
+    /// mobile devices) choose relays to be reached through.
+    #[serde(default, deserialize_with = "addresses")]
     pub relays: Vec<Ipv6Addr>,
     /// Whether we relay for nodes that chose us.
     #[serde(default)]
@@ -255,10 +256,19 @@ fn dns_servers<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<SocketAddr>, D::Er
         .collect()
 }
 
+/// Peers' addresses, IPv4 or IPv6, in the 16-byte form used inside Weft.
+fn addresses<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Ipv6Addr>, D::Error> {
+    Ok(Vec::<IpAddr>::deserialize(d)?
+        .into_iter()
+        .map(to_mapped)
+        .collect())
+}
+
 fn hosts<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<Ipv6Addr, Vec<HostAddr>>, D::Error> {
-    BTreeMap::<Ipv6Addr, Vec<String>>::deserialize(d)?
+    BTreeMap::<IpAddr, Vec<String>>::deserialize(d)?
         .into_iter()
         .map(|(peer, entries)| {
+            let peer = to_mapped(peer);
             let addrs = entries
                 .iter()
                 .map(|e| HostAddr::parse(e))
@@ -659,6 +669,28 @@ groups = ["databases"]
             (Action::Reject, Action::Drop)
         );
         assert!(c.rules().reject_inbound && !c.rules().reject_outbound);
+    }
+
+    #[test]
+    fn peers_by_ipv4_addresses() {
+        let c = Config::parse(
+            r#"
+listen = "0.0.0.0:4242"
+certificate = "a.crt"
+key = "a.key"
+ca = ["ca.crt"]
+lighthouses = ["10.42.0.1"]
+relays = ["10.42.0.5", "fd00::6"]
+
+[hosts]
+"10.42.0.1" = ["198.51.100.1:4242"]
+"#,
+        )
+        .unwrap();
+        let mapped = |s: &str| format!("::ffff:{s}").parse::<Ipv6Addr>().unwrap();
+        assert_eq!(c.lighthouses, [mapped("10.42.0.1")]);
+        assert_eq!(c.relays, [mapped("10.42.0.5"), "fd00::6".parse().unwrap()]);
+        assert!(c.hosts.contains_key(&mapped("10.42.0.1")));
     }
 
     #[test]

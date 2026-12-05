@@ -2,7 +2,7 @@
 //! and receive path) against each other on a simulated link, with a clock
 //! the test controls. Only TUN and sockets are replaced.
 
-use std::{collections::HashSet, sync::Mutex};
+use std::{collections::HashSet, net::Ipv4Addr, sync::Mutex};
 
 use crossbeam_channel::bounded;
 
@@ -143,6 +143,31 @@ struct NodeSpec {
     accepted_suites: Vec<Suite>,
     /// The TUN MTU, which determines the AEAD's packet limit.
     mtu: usize,
+    /// The certificate's networks; empty: just `overlay`/64. Otherwise,
+    /// `overlay` must be the address that identifies the node.
+    networks: Vec<&'static str>,
+}
+
+impl NodeSpec {
+    fn networks(&self) -> Vec<Prefix> {
+        if self.networks.is_empty() {
+            let overlay: Ipv6Addr = self.overlay.parse().unwrap();
+            vec![Prefix::new(overlay.into(), 64).unwrap()]
+        } else {
+            self.networks.iter().map(|n| n.parse().unwrap()).collect()
+        }
+    }
+
+    /// The node's first IPv4 address.
+    fn ipv4(&self) -> Ipv4Addr {
+        self.networks()
+            .iter()
+            .find_map(|n| match n.addr() {
+                IpAddr::V4(a) => Some(a),
+                IpAddr::V6(_) => None,
+            })
+            .expect("an IPv4 address")
+    }
 }
 
 fn allow_all() -> Rules {
@@ -181,18 +206,18 @@ fn spec(
         suite: Suite::MlKem768X25519,
         accepted_suites: vec![Suite::MlKem768X25519],
         mtu: MTU,
+        networks: vec![],
     }
 }
 
 /// A new key and certificate for a node.
 fn make_identity(cas: &[SigningKey], spec: &NodeSpec) -> Identity {
-    let overlay: Ipv6Addr = spec.overlay.parse().unwrap();
     let key = SigningKey::generate();
     let real_now = unix_now();
     let certificate = Certificate::issue(
         Tbs {
             name: spec.overlay.into(),
-            networks: vec![crate::util::prefix::Prefix::new(overlay.into(), 64).unwrap()],
+            networks: spec.networks(),
             groups: spec.groups.iter().map(|g| g.to_string()).collect(),
             not_before: real_now - 1000,
             not_after: real_now + 10 * 86_400,
@@ -255,6 +280,7 @@ fn make_settings(spec: &NodeSpec) -> Settings {
 fn make_node(cas: &[SigningKey], spec: NodeSpec, start: Instant) -> Node {
     let overlay: Ipv6Addr = spec.overlay.parse().unwrap();
     let identity = make_identity(cas, &spec);
+    assert_eq!(identity.certificate.tbs().address(), overlay);
     let (control_tx, control_rx) = bounded(1024);
     let (handshakes_tx, handshakes_rx) = bounded(1024);
     let shared: &'static Shared = Box::leak(Box::new(Shared {
@@ -266,7 +292,7 @@ fn make_node(cas: &[SigningKey], spec: NodeSpec, start: Instant) -> Node {
         control: control_tx,
         handshakes: handshakes_tx,
         our_overlay: overlay,
-        local: PrefixSet::new([Prefix::host(overlay)]),
+        local: PrefixSet::new(spec.networks().iter().map(|n| Prefix::host(n.addr()))),
         mtu: MTU,
         tun_uso: true,
         epoch: start,
@@ -299,6 +325,20 @@ fn make_node(cas: &[SigningKey], spec: NodeSpec, start: Instant) -> Node {
         rx: RxStats::default(),
         tx: TxStats::default(),
     }
+}
+
+/// An IPv4 packet (protocol 253, for experiments).
+fn ipv4(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
+    let mut p = vec![0u8; 20];
+    p[0] = 0x45;
+    p[2..4].copy_from_slice(&((20 + payload.len()) as u16).to_be_bytes());
+    p[8] = 64;
+    p[9] = 253;
+    p[12..16].copy_from_slice(&src.octets());
+    p[16..20].copy_from_slice(&dst.octets());
+    crate::dataplane::segment::set_ipv4_header_checksum(&mut p);
+    p.extend_from_slice(payload);
+    p
 }
 
 fn ipv6(src: Ipv6Addr, dst: Ipv6Addr, payload: &[u8]) -> Vec<u8> {
@@ -492,6 +532,12 @@ impl Sim {
         self.send_packet(from, packet);
     }
 
+    /// Send an IPv4 packet from node `from`'s IPv4 address to `to`.
+    fn send_v4(&mut self, from: usize, to: Ipv4Addr, payload: &[u8]) {
+        let packet = ipv4(self.nodes[from].spec.ipv4(), to, payload);
+        self.send_packet(from, packet);
+    }
+
     /// Send a TCP segment (header only, no checksum) with `payload`.
     fn send_tcp(&mut self, from: usize, to: usize, ports: (u16, u16), payload: &[u8]) {
         let mut segment = vec![0u8; 20];
@@ -630,7 +676,7 @@ impl Sim {
         self.nodes[i]
             .delivered
             .iter()
-            .map(|p| p[40..].to_vec())
+            .map(|p| p[if p[0] >> 4 == 4 { 20 } else { 40 }..].to_vec())
             .collect()
     }
 }
@@ -1058,6 +1104,81 @@ fn lighthouse_introduces_peers() {
         Some(addr("198.51.100.3:30003"))
     );
     assert!(sim.nodes[1].control.lookups.is_empty());
+}
+
+/// Nodes with IPv6 and IPv4 addresses: fd00::x and 10.42.0.x.
+fn dual_stack(i: usize, spec: &mut NodeSpec) {
+    spec.networks = [
+        vec!["fd00::1/64", "10.42.0.1/24"],
+        vec!["fd00::2/64", "10.42.0.2/24"],
+        vec!["fd00::3/64", "10.42.0.3/24"],
+        vec!["fd00::5/64", "10.42.0.5/24"],
+    ][i]
+        .clone();
+}
+
+#[test]
+fn reaches_a_peer_by_its_ipv4_address() {
+    let mut sim = lighthouse_net(dual_stack);
+    sim.advance(Duration::from_secs(1));
+    // the lighthouse finds B by its IPv4 address, too
+    sim.send_v4(1, Ipv4Addr::new(10, 42, 0, 3), b"hello B");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(2), [b"hello B".to_vec()]);
+    // the tunnel is kept under B's overlay address, reachable by both
+    assert_eq!(sim.tunnels(1, 2), 1);
+    let mapped: Ipv6Addr = "::ffff:10.42.0.3".parse().unwrap();
+    let a = &sim.nodes[1].control;
+    assert_eq!(a.resolve(mapped), sim.nodes[2].overlay);
+    assert!(a.lookups.is_empty());
+    assert!(!a.peers.contains_key(&mapped));
+    sim.send(1, 2, b"over IPv6");
+    sim.send_v4(2, Ipv4Addr::new(10, 42, 0, 2), b"back over IPv4");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(1), [b"back over IPv4".to_vec()]);
+    assert_eq!(sim.tunnels(1, 2), 1);
+}
+
+#[test]
+fn ipv4_only_nodes() {
+    let mut sim = lighthouse_net(|i, spec| {
+        if i > 0 {
+            spec.overlay = ["", "::ffff:10.42.0.2", "::ffff:10.42.0.3"][i];
+            spec.networks = vec![["", "10.42.0.2/24", "10.42.0.3/24"][i]];
+        }
+    });
+    sim.advance(Duration::from_secs(1));
+    sim.send_v4(1, Ipv4Addr::new(10, 42, 0, 3), b"hello B");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(2), [b"hello B".to_vec()]);
+    assert_eq!(sim.tunnels(1, 2), 1);
+    assert_eq!(sim.tunnels(2, 1), 1);
+}
+
+#[test]
+fn configuration_may_name_peers_by_any_address() {
+    // the lighthouse by its IPv4 address, in `lighthouses` and `[hosts]`
+    let mut sim = lighthouse_net(|i, spec| {
+        dual_stack(i, spec);
+        if i > 0 {
+            spec.lighthouse.lighthouses = vec!["::ffff:10.42.0.1".parse().unwrap()];
+            spec.hosts = vec![("::ffff:10.42.0.1", vec!["10.0.0.1:4242"])];
+        }
+    });
+    sim.advance(Duration::from_secs(1));
+    // the tunnel to it is kept under its overlay address
+    assert_eq!(sim.tunnels(1, 0), 1);
+    assert!(
+        !sim.nodes[1]
+            .control
+            .peers
+            .contains_key(&"::ffff:10.42.0.1".parse().unwrap())
+    );
+    // and reports and queries reach it
+    sim.send(1, 2, b"hello B");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(2), [b"hello B".to_vec()]);
+    assert_eq!(sim.tunnels(1, 2), 1);
 }
 
 #[test]
@@ -2136,6 +2257,35 @@ fn relay_found_through_the_lighthouse() {
     assert_eq!(sim.payloads(2), [b"hello B".to_vec()]);
     assert!(matches!(path(&sim, 1, 2), Some(Endpoint::Relay { .. })));
     sim.send(2, 1, b"hello A");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(1), [b"hello A".to_vec()]);
+}
+
+#[test]
+fn relayed_by_ipv4_addresses() {
+    // B names its relay by the relay's IPv4 address, and A sends to B's
+    let mut sim = relayed_lighthouse_net(|i, s| {
+        dual_stack(i, s);
+        if i == 2 {
+            s.relay.relays = vec!["::ffff:10.42.0.5".parse().unwrap()];
+            s.timers.punches = 0;
+            s.timers.probes = 0;
+        }
+    });
+    sim.advance(Duration::from_secs(7));
+    assert!(
+        sim.nodes[3]
+            .control
+            .registrations
+            .contains_key(&sim.nodes[2].overlay)
+    );
+    sim.send_v4(1, Ipv4Addr::new(10, 42, 0, 3), b"hello B");
+    sim.advance(Duration::from_secs(2));
+    assert_eq!(sim.payloads(2), [b"hello B".to_vec()]);
+    // through the relay, by its overlay address
+    let relay = sim.nodes[3].overlay;
+    assert!(matches!(path(&sim, 1, 2), Some(Endpoint::Relay { relay: r, .. }) if r == relay));
+    sim.send_v4(2, Ipv4Addr::new(10, 42, 0, 2), b"hello A");
     sim.advance(Duration::from_secs(1));
     assert_eq!(sim.payloads(1), [b"hello A".to_vec()]);
 }

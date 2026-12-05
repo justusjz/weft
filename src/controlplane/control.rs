@@ -16,7 +16,7 @@ use crossbeam_channel::Receiver;
 
 use crate::{
     controlplane::{
-        cert::Certificate,
+        cert::{Certificate, Tbs},
         handshake::{
             Established, HandshakeError, Identity, Initiator, REJECT_CERTIFICATE, Responder,
             reject_reason_text, respond,
@@ -41,6 +41,7 @@ use crate::{
         udp::UdpSink,
         worker::{Shared, TICK},
     },
+    util::prefix::to_mapped,
 };
 
 /// Timers and limits of the tunnel lifecycle.
@@ -180,6 +181,11 @@ struct Record {
 
 /// Peers remembered as unreachable at most (see `Control::unreachable`).
 const MAX_UNREACHABLE: usize = 4096;
+
+/// Aliases remembered at most (see `Control::aliases`). Each peer adds at
+/// most `MAX_NETWORKS - 1`; this only bounds memory over a long time with
+/// many peers coming and going.
+const MAX_ALIASES: usize = 65_536;
 
 /// At most this many addresses are being punched at once.
 const MAX_PUNCHES: usize = 1024;
@@ -432,6 +438,12 @@ pub struct Control {
     unreachable: HashSet<Ipv6Addr>,
     /// Relays we warned about not being relays.
     not_relays: HashSet<Ipv6Addr>,
+    /// Peers' other addresses (in the 16-byte form, IPv4 as IPv4-mapped),
+    /// each to the overlay address of the peer it belongs to: from the
+    /// certificates of our tunnels, and from lighthouses' answers. A peer
+    /// can be named by any of its addresses (in `[hosts]`, as a lighthouse
+    /// or relay, or by sending to it), but is kept by its overlay address.
+    aliases: HashMap<Ipv6Addr, Ipv6Addr>,
 }
 
 impl Control {
@@ -482,9 +494,67 @@ impl Control {
             rx_stats: RxStats::default(),
             unreachable: HashSet::new(),
             not_relays: HashSet::new(),
+            aliases: HashMap::new(),
         };
         control.update_accepted_relays();
         control
+    }
+
+    /// The overlay address of the peer `addr` belongs to, as far as we
+    /// know: `addr` itself if it's not one of a peer's other addresses.
+    fn resolve(&self, addr: Ipv6Addr) -> Ipv6Addr {
+        self.aliases.get(&addr).copied().unwrap_or(addr)
+    }
+
+    /// Remember that `alias` belongs to the peer `peer`.
+    fn add_alias(&mut self, alias: Ipv6Addr, peer: Ipv6Addr) {
+        if alias == peer {
+            return;
+        }
+        if self.aliases.len() >= MAX_ALIASES {
+            self.aliases.clear();
+        }
+        self.aliases.insert(alias, peer);
+        // a peer's overlay address is no alias of another one
+        self.aliases.remove(&peer);
+    }
+
+    /// Learn a peer's addresses from its certificate, forgetting those it
+    /// doesn't have anymore.
+    fn learn_aliases(&mut self, tbs: &Tbs) {
+        let peer = tbs.address();
+        self.aliases
+            .retain(|&alias, &mut p| p != peer || tbs.has_address(alias));
+        for addr in tbs.addresses() {
+            self.add_alias(to_mapped(addr), peer);
+        }
+    }
+
+    /// Whether `peer` (an overlay address) is one of our lighthouses, which
+    /// the configuration may name by any of their addresses.
+    fn is_lighthouse(&self, peer: Ipv6Addr) -> bool {
+        self.lighthouse
+            .lighthouses
+            .iter()
+            .any(|&l| self.resolve(l) == peer)
+    }
+
+    /// The same for our relays.
+    fn is_relay(&self, peer: Ipv6Addr) -> bool {
+        self.relay.relays.iter().any(|&r| self.resolve(r) == peer)
+    }
+
+    /// Our relays by their overlay addresses, as far as we know them.
+    fn our_relays(&self) -> Vec<Ipv6Addr> {
+        self.relay.relays.iter().map(|&r| self.resolve(r)).collect()
+    }
+
+    /// Move the packets waiting for `from` to `to`, one of the peer's
+    /// other addresses to its overlay address.
+    fn move_pending(&mut self, from: Ipv6Addr, to: Ipv6Addr) {
+        for buf in self.shared.pending.take(&from) {
+            self.shared.pending.enqueue(to, &buf);
+        }
     }
 
     /// Unix seconds at `now`.
@@ -1028,7 +1098,7 @@ impl Control {
                     Err(e) => {
                         crate::limited!(
                             log::Level::Warn,
-                            peer:% = peer,
+                            peer:% = peer.to_canonical(),
                             addr:% = endpoint,
                             error:? = e;
                             "handshake failed"
@@ -1087,7 +1157,25 @@ impl Control {
             if let Some(p) = self.peers.get_mut(&peer) {
                 p.initiating.retain(|h| h != id);
             }
-            self.confirm(peer, *id);
+            // started for another of the peer's addresses: what we knew
+            // under it belongs to the peer now
+            let overlay = self.resolve(peer);
+            if overlay != peer
+                && let Some(alias) = self.peers.remove_entry(&peer).map(|(_, p)| p)
+            {
+                if alias.initiating.is_empty() && alias.tunnels.is_empty() {
+                    let p = self.peers.entry(overlay).or_default();
+                    if p.addrs.is_empty() {
+                        p.addrs = alias.addrs;
+                    }
+                    if p.relays.is_empty() {
+                        p.relays = alias.relays;
+                    }
+                } else {
+                    self.peers.insert(peer, alias);
+                }
+            }
+            self.confirm(overlay, *id);
         }
     }
 
@@ -1144,7 +1232,23 @@ impl Control {
         }
     }
 
-    fn need_tunnel(&mut self, peer: Ipv6Addr, now: Instant) {
+    fn need_tunnel(&mut self, addr: Ipv6Addr, now: Instant) {
+        if self.shared.table.with_overlay(&addr, |_| ()).is_some() {
+            // the tunnel came up since the packets were queued
+            self.flush_pending(addr, now);
+            return;
+        }
+        let mut peer = self.resolve(addr);
+        if peer != addr {
+            if self.shared.table.with_overlay(&peer, |_| ()).is_some() {
+                // a tunnel to the peer without this address: it's no
+                // longer the peer's
+                self.aliases.remove(&addr);
+                peer = addr;
+            } else {
+                self.move_pending(addr, peer);
+            }
+        }
         if self
             .peers
             .get(&peer)
@@ -1164,7 +1268,7 @@ impl Control {
         }
         if !addrs.is_empty() || !relays.is_empty() {
             self.connect(peer, addrs, relays, now);
-        } else if self.reports_lighthouses() && !self.lighthouse.lighthouses.contains(&peer) {
+        } else if self.reports_lighthouses() && !self.is_lighthouse(peer) {
             if !self.lookups.contains_key(&peer) {
                 self.lookups.insert(
                     peer,
@@ -1193,19 +1297,29 @@ impl Control {
             self.unreachable.clear();
         }
         if self.unreachable.insert(peer) {
-            log::info!(peer:% = peer, reason; "peer unreachable");
+            log::info!(peer:% = peer.to_canonical(), reason; "peer unreachable");
         } else {
-            log::debug!(peer:% = peer, reason; "peer still unreachable");
+            log::debug!(peer:% = peer.to_canonical(), reason; "peer still unreachable");
         }
     }
 
     /// `peer`'s addresses from `[hosts]`: IP addresses, then what its host
     /// names resolved to.
+    /// `[hosts]` may name the peer by any of its addresses.
     fn host_addrs(&self, peer: Ipv6Addr) -> Vec<SocketAddr> {
-        let mut addrs = self.hosts.get(&peer).cloned().unwrap_or_default();
-        for addr in self.names.addrs(peer) {
-            if !addrs.contains(&addr) {
-                addrs.push(addr);
+        let names = std::iter::once(peer).chain(
+            self.aliases
+                .iter()
+                .filter(|&(_, &p)| p == peer)
+                .map(|(&alias, _)| alias),
+        );
+        let mut addrs = Vec::new();
+        for name in names {
+            let configured = self.hosts.get(&name).into_iter().flatten().copied();
+            for addr in configured.chain(self.names.addrs(name)) {
+                if !addrs.contains(&addr) {
+                    addrs.push(addr);
+                }
             }
         }
         addrs
@@ -1238,6 +1352,7 @@ impl Control {
         let us = self.shared.our_overlay;
         let relays: Vec<Ipv6Addr> = relays
             .into_iter()
+            .map(|r| self.resolve(r))
             .filter(|&r| r != us && r != peer)
             .collect();
         let p = self.peers.entry(peer).or_default();
@@ -1302,7 +1417,7 @@ impl Control {
             return;
         }
         let Some(tunnel_id) = self.allocator.allocate() else {
-            crate::limited!(log::Level::Error, peer:% = peer; "no tunnel: out of tunnel IDs");
+            crate::limited!(log::Level::Error, peer:% = peer.to_canonical(); "no tunnel: out of tunnel IDs");
             return;
         };
         let (initiator, message_1) = Initiator::start(
@@ -1358,6 +1473,7 @@ impl Control {
         let tbs = established.peer.tbs();
         let peer = tbs.address();
         let addresses: Vec<IpAddr> = tbs.addresses().collect();
+        self.learn_aliases(tbs);
         debug_assert_eq!(established.local_tunnel_id, tunnel_id.raw());
         let rekey = self
             .peers
@@ -1369,7 +1485,7 @@ impl Control {
             remote_id: TunnelId::from_raw(established.remote_tunnel_id),
             peer_overlay: peer,
             rules: self.rules.for_addresses(&addresses, &tbs.groups),
-            addresses,
+            addresses: addresses.clone(),
             endpoint,
             algorithm: established.aead,
             send_key: established.send_key,
@@ -1408,7 +1524,7 @@ impl Control {
         };
         log::log!(
             level,
-            peer:% = peer,
+            peer:% = peer.to_canonical(),
             name = established.peer.tbs().name.as_str(),
             addr:% = endpoint,
             role = if initiator { "initiator" } else { "responder" };
@@ -1419,11 +1535,14 @@ impl Control {
         self.update_accepted_relays();
         // through a relay: look for a direct path right away
         self.start_probing(peer, now, now);
-        self.flush_pending(peer, now);
-        if !rekey && self.relay.relays.contains(&peer) {
+        // packets may wait under any of the peer's addresses
+        for addr in addresses {
+            self.flush_pending(to_mapped(addr), now);
+        }
+        if !rekey && self.is_relay(peer) {
             self.send_message(peer, &Message::RelayRegister, now);
         }
-        if !rekey && self.reports_lighthouses() && self.lighthouse.lighthouses.contains(&peer) {
+        if !rekey && self.reports_lighthouses() && self.is_lighthouse(peer) {
             self.report_to(peer, now);
             let waiting: Vec<Ipv6Addr> = self.lookups.keys().copied().collect();
             for overlay in waiting {
@@ -1465,7 +1584,7 @@ impl Control {
         } else {
             log::Level::Debug
         };
-        log::log!(level, peer:% = peer, reason = why; "tunnel removed");
+        log::log!(level, peer:% = peer.to_canonical(), reason = why; "tunnel removed");
         self.update_route(peer);
         if self
             .peers
@@ -1582,7 +1701,7 @@ impl Control {
         if relayed != Some(true) || p.probing.is_some() {
             return;
         }
-        log::debug!(peer:% = peer; "tunnel is relayed, looking for a direct path");
+        log::debug!(peer:% = peer.to_canonical(); "tunnel is relayed, looking for a direct path");
         p.probing = Some(Probing {
             addrs: Vec::new(),
             left: 0,
@@ -1637,7 +1756,7 @@ impl Control {
             if relayed != Some(true) {
                 p.probing = None;
                 if relayed == Some(false) {
-                    log::debug!(peer:% = peer; "tunnel moved to a direct path");
+                    log::debug!(peer:% = peer.to_canonical(); "tunnel moved to a direct path");
                 }
                 continue;
             }
@@ -1733,7 +1852,7 @@ impl Control {
             return false;
         };
         tunnel.set_endpoint(Endpoint::Relay { relay, peer });
-        log::debug!(peer:% = peer, relay:% = relay; "direct path not responding, falling back to a relay");
+        log::debug!(peer:% = peer.to_canonical(), relay:% = relay.to_canonical(); "direct path not responding, falling back to a relay");
         self.update_accepted_relays();
         self.start_probing(peer, now, now);
         true
@@ -1815,21 +1934,24 @@ impl Control {
                 );
             }
             Message::Query { overlay } if self.lighthouse.am_lighthouse => {
-                let addrs = self.locate(overlay);
-                let relays = self.relays_of(overlay);
+                // asked for any of the node's addresses
+                let node = self.resolve(overlay);
+                let addrs = self.locate(node);
+                let relays = self.relays_of(node);
                 let direct = !addrs.is_empty();
                 let answer = Message::Answer {
                     overlay,
+                    node,
                     addrs,
                     relays,
                 };
                 self.send_message(from, &answer, now);
                 // the requester's handshake is on its way: let the target
                 // open its NAT for it
-                if direct && overlay != self.shared.our_overlay {
+                if direct && node != self.shared.our_overlay {
                     let addrs = self.locate(from);
                     self.send_message(
-                        overlay,
+                        node,
                         &Message::Punch {
                             overlay: from,
                             addrs,
@@ -1840,10 +1962,11 @@ impl Control {
             }
             Message::Answer {
                 overlay,
+                node,
                 addrs,
                 relays,
-            } if self.lighthouse.lighthouses.contains(&from) => {
-                self.handle_answer(from, overlay, addrs, relays, now);
+            } if self.is_lighthouse(from) => {
+                self.handle_answer(from, overlay, node, addrs, relays, now);
             }
             Message::RelayRegister if self.relay.am_relay => {
                 if self.registrations.insert(from, now).is_none() {
@@ -1853,17 +1976,17 @@ impl Control {
             Message::RelayRegister => {
                 self.send_message(from, &Message::NotARelay, now);
             }
-            Message::NotARelay if self.relay.relays.contains(&from) => {
+            Message::NotARelay if self.is_relay(from) => {
                 // once, not on every registration
                 if self.not_relays.insert(from) {
                     log::warn!(
-                        relay:% = from;
+                        relay:% = from.to_canonical();
                         "configured as our relay, but isn't one (am_relay is off there)"
                     );
                 }
             }
             Message::Close => self.handle_close(from, tunnel),
-            Message::Punch { overlay, addrs } if self.lighthouse.lighthouses.contains(&from) => {
+            Message::Punch { overlay, addrs } if self.is_lighthouse(from) => {
                 // with a tunnel, only a relayed one: the requester looks for
                 // a direct path, and authenticated Probes open our NAT as
                 // well as PUNCH packets (see "Hole Punching")
@@ -1985,10 +2108,20 @@ impl Control {
         &mut self,
         lighthouse: Ipv6Addr,
         overlay: Ipv6Addr,
+        node: Ipv6Addr,
         addrs: Vec<SocketAddr>,
         relays: Vec<Ipv6Addr>,
         now: Instant,
     ) {
+        if node != overlay && self.lookups.contains_key(&overlay) {
+            // we asked for another of the node's addresses: from now on,
+            // it's handled by its overlay address
+            self.add_alias(overlay, node);
+            self.move_pending(overlay, node);
+            let lookup = self.lookups.remove(&overlay).unwrap();
+            self.lookups.entry(node).or_insert(lookup);
+        }
+        let overlay = node;
         let Some(lookup) = self.lookups.get_mut(&overlay) else {
             // not a lookup: a probing round asked for fresh addresses
             if self
@@ -1996,6 +2129,7 @@ impl Control {
                 .get(&overlay)
                 .is_some_and(|p| p.probing.is_some())
             {
+                let relays: Vec<Ipv6Addr> = relays.iter().map(|&r| self.resolve(r)).collect();
                 let p = self.peers.get_mut(&overlay).unwrap();
                 if !relays.is_empty() {
                     p.relays = relays;
@@ -2028,12 +2162,17 @@ impl Control {
         self.connect(overlay, addrs, relays, now);
     }
 
-    /// Lighthouse: the relays a node reported.
+    /// Lighthouse: the relays a node reported, by their overlay addresses
+    /// as far as we know them (the node may name them by other addresses,
+    /// and report before it knows theirs). Others need the overlay
+    /// addresses, which relayed datagrams carry.
     fn relays_of(&self, overlay: Ipv6Addr) -> Vec<Ipv6Addr> {
         self.records
             .get(&overlay)
-            .map(|r| r.relays.clone())
-            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|r| &r.relays)
+            .map(|&relay| self.resolve(relay))
+            .collect()
     }
 
     /// Tell the data plane which relayed datagrams we accept: anything
@@ -2041,8 +2180,9 @@ impl Control {
     /// tunnels reach through a relay, through that relay.
     fn update_accepted_relays(&self) {
         let state = &self.shared.relay;
-        if **state.ours.load() != self.relay.relays {
-            state.ours.store(self.relay.relays.clone().into());
+        let ours = self.our_relays();
+        if **state.ours.load() != ours {
+            state.ours.store(ours.into());
         }
         let mut paths = Vec::new();
         let session_paths = self
@@ -2129,7 +2269,7 @@ impl Control {
     fn report_to(&mut self, lighthouse: Ipv6Addr, now: Instant) {
         let report = Message::Report {
             addrs: self.lighthouse.advertise.clone(),
-            relays: self.relay.relays.clone(),
+            relays: self.our_relays(),
         };
         self.send_message(lighthouse, &report, now);
     }

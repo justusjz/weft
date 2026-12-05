@@ -140,6 +140,6 @@ way; `e2e.sh` benchmarks the data plane alone (build with `--features insecure-t
 - [x] Certificate blocklist
 - [x] Host names in `[hosts]`
 - [ ] External routes
-- [ ] IPv4 in the overlay
+- [x] IPv4 in the overlay
 - [ ] Other platforms
 - [ ] Hardening, fuzzing and security review

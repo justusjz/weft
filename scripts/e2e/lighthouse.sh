@@ -15,9 +15,9 @@ cd "$WORK"
 "$BIN" keygen --out l >/dev/null
 "$BIN" sign --ca-key ca.key --public-key l.pub --name l --networks fd00::1/64 --groups test >/dev/null
 "$BIN" keygen --out a >/dev/null
-"$BIN" sign --ca-key ca.key --public-key a.pub --name a --networks fd00::2/64 --groups test >/dev/null
+"$BIN" sign --ca-key ca.key --public-key a.pub --name a --networks fd00::2/64,10.42.0.2/24 --groups test >/dev/null
 "$BIN" keygen --out b >/dev/null
-"$BIN" sign --ca-key ca.key --public-key b.pub --name b --networks fd00::3/64 --groups test >/dev/null
+"$BIN" sign --ca-key ca.key --public-key b.pub --name b --networks 10.42.0.3/24 --groups test >/dev/null
 for n in l a b; do
   cat > $n.toml <<CONF
 listen = "[::]:4242"
@@ -73,12 +73,13 @@ A=$!
 inb "$BIN" run --config b.toml 2>b.log &
 B=$!
 sleep 1
-# the first ping triggers the lookup and the handshake
-ina ping -6 -c 5 -i 0.2 fd00::3 | tail -2
+# the first ping triggers the lookup and the handshake; B has only an IPv4
+# address, which the lighthouse finds it by
+ina ping -4 -c 5 -i 0.2 10.42.0.3 | tail -2
 inb python3 -I "$DIR/tput.py" server 5001 &
 S=$!
 sleep 0.5
-ina python3 -I "$DIR/tput.py" client fd00::3 5001 "$SECS"
+ina python3 -I "$DIR/tput.py" client 10.42.0.3 5001 "$SECS"
 sleep 0.5
 # the bracket keeps these patterns from matching the shell running them
 kill $S $L $A $B 2>/dev/null || true

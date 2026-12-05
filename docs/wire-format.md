@@ -768,12 +768,13 @@ of unknown types are dropped.
 | 1   | `overlay` | bstr, an overlay address (16 bytes)                                      |
 | 2   | `addrs`   | array of bstr, underlay addresses: IPv6 address (IPv4 as IPv4-mapped) and port in big endian (18 bytes each), at most 8 |
 | 3   | `relays`  | array of bstr, overlay addresses (16 bytes each), at most 8; optional, absent means empty |
+| 4   | `node`    | bstr, an overlay address (16 bytes); optional, absent means the same as `overlay` |
 
 | Type | Message  | Fields             | Direction           |
 |------|----------|--------------------|---------------------|
 | 1    | Report   | `addrs`, `relays`  | node → lighthouse   |
 | 2    | Query    | `overlay`          | node → lighthouse   |
-| 3    | Answer   | `overlay`, `addrs`, `relays` | lighthouse → node |
+| 3    | Answer   | `overlay`, `node`, `addrs`, `relays` | lighthouse → node |
 | 4    | Punch    | `overlay`, `addrs` | lighthouse → node   |
 | 5    | RelayRegister | (none)        | node → relay        |
 | 6    | NotARelay | (none)            | relay → node        |
@@ -815,9 +816,14 @@ tunnel it arrived on, so that nodes can only report for themselves, and forgets 
 without a new one (recommended: 90 s).
 
 To reach a peer it has no address for, a node sends a Query to all lighthouses (recommended:
-again every second, for up to 5 s). A lighthouse answers with the endpoint of its tunnel to the
-peer first (the address the peer's NAT shows), then the reported addresses, then any it has
-configured, and the peer's relays; empty lists mean it doesn't know the peer. The node takes the
+again every second, for up to 5 s). The Query may name any of the peer's addresses (see
+Certificates), e.g. an IPv4 address a local program sends to: the lighthouse knows them from the
+certificates of its tunnels. It answers with the address as queried (`overlay`), the peer's
+overlay address (`node`), the endpoint of its tunnel to the peer first (the address the peer's NAT
+shows), then the reported addresses, then any it has configured, and the peer's relays, by their
+overlay addresses; empty lists mean it doesn't know the peer. The node then handles the peer by
+its overlay address: it starts the handshake for that address, and finds the peer by the other
+one from then on. The node takes the
 first non-empty Answer and connects (see Relays, Connecting), and gives up once all lighthouses
 answered with empty lists. Nodes only accept Answers from lighthouses, and only lighthouses
 accept Reports and Queries.

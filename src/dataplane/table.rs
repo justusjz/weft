@@ -133,14 +133,15 @@ impl TunnelTable {
         }
     }
 
-    /// Look up the tunnel currently used to reach the peer `overlay` (its
-    /// identity) and run `f` on it.
+    /// Look up the tunnel to the peer with the address `overlay`, in the
+    /// 16-byte form (IPv4 as IPv4-mapped): usually its overlay address,
+    /// but any of its own addresses will do. Runs `f` on it.
     pub fn with_overlay<R>(
         &self,
         overlay: &Ipv6Addr,
         f: impl FnOnce(&DataTunnel) -> R,
     ) -> Option<R> {
-        self.with_address((*overlay).into(), f)
+        self.with_address(overlay.to_canonical(), f)
     }
 
     /// Look up the tunnel to the peer with the address `addr` (any of its

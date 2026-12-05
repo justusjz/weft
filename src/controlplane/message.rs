@@ -15,6 +15,7 @@ const KEY_TYPE: u64 = 0;
 const KEY_OVERLAY: u64 = 1;
 const KEY_ADDRS: u64 = 2;
 const KEY_RELAYS: u64 = 3;
+const KEY_NODE: u64 = 4;
 
 const TYPE_REPORT: u64 = 1;
 const TYPE_QUERY: u64 = 2;
@@ -44,10 +45,12 @@ pub enum Message {
     },
     /// Node → lighthouse: where can `overlay` be reached?
     Query { overlay: Ipv6Addr },
-    /// Lighthouse → node: `overlay` can be reached at `addrs` and through
+    /// Lighthouse → node: `overlay` (as queried) belongs to the node `node`
+    /// (its overlay address), which can be reached at `addrs` and through
     /// `relays` (both empty if unknown).
     Answer {
         overlay: Ipv6Addr,
+        node: Ipv6Addr,
         addrs: Vec<SocketAddr>,
         relays: Vec<Ipv6Addr>,
     },
@@ -169,11 +172,15 @@ impl Message {
             }
             Message::Answer {
                 overlay,
+                node,
                 addrs,
                 relays,
             } => {
                 field(KEY_TYPE, TYPE_ANSWER.into());
                 field(KEY_OVERLAY, Value::Bytes(overlay.octets().to_vec()));
+                if node != overlay {
+                    field(KEY_NODE, Value::Bytes(node.octets().to_vec()));
+                }
                 field(KEY_ADDRS, encode_addrs(addrs));
                 if !relays.is_empty() {
                     field(KEY_RELAYS, encode_overlays(relays));
@@ -215,11 +222,19 @@ impl Message {
             TYPE_QUERY => Message::Query {
                 overlay: decode_overlay(get(KEY_OVERLAY))?,
             },
-            TYPE_ANSWER => Message::Answer {
-                overlay: decode_overlay(get(KEY_OVERLAY))?,
-                addrs: decode_addrs(get(KEY_ADDRS))?,
-                relays: decode_overlays(get(KEY_RELAYS))?,
-            },
+            TYPE_ANSWER => {
+                let overlay = decode_overlay(get(KEY_OVERLAY))?;
+                let node = match get(KEY_NODE) {
+                    Some(node) => decode_overlay(Some(node))?,
+                    None => overlay,
+                };
+                Message::Answer {
+                    overlay,
+                    node,
+                    addrs: decode_addrs(get(KEY_ADDRS))?,
+                    relays: decode_overlays(get(KEY_RELAYS))?,
+                }
+            }
             TYPE_PUNCH => Message::Punch {
                 overlay: decode_overlay(get(KEY_OVERLAY))?,
                 addrs: decode_addrs(get(KEY_ADDRS))?,
@@ -263,11 +278,20 @@ mod tests {
         });
         roundtrip(Message::Answer {
             overlay: "fd00::7".parse().unwrap(),
+            node: "fd00::7".parse().unwrap(),
             addrs: addrs.clone(),
             relays,
         });
         roundtrip(Message::Answer {
             overlay: "fd00::7".parse().unwrap(),
+            node: "fd00::7".parse().unwrap(),
+            addrs: addrs.clone(),
+            relays: vec![],
+        });
+        // asked for another of the node's addresses, e.g. an IPv4 one
+        roundtrip(Message::Answer {
+            overlay: "::ffff:10.42.0.7".parse().unwrap(),
+            node: "fd00::7".parse().unwrap(),
             addrs: addrs.clone(),
             relays: vec![],
         });

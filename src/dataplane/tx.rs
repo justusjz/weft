@@ -21,7 +21,7 @@ use crate::dataplane::{
     icmp::{self, IPV6_MIN_MTU},
     relay::{FORWARD, Hop, OVERHEAD as RELAY_OVERHEAD, seal_for_relay, with_hop},
 };
-use crate::util::prefix::PrefixSet;
+use crate::util::prefix::{PrefixSet, to_mapped};
 
 use arrayvec::ArrayVec;
 use crossbeam_channel::Sender;
@@ -161,9 +161,6 @@ pub struct TxStats {
     pub bad_source: u64,
     /// Neither IPv4 nor IPv6.
     pub unsupported: u64,
-    /// An IPv4 address without a tunnel: peers can't be looked up by IPv4
-    /// address yet.
-    pub unknown_destination: u64,
     /// The tunnel is closed or reached its packet limit.
     pub closed: u64,
     /// Output buffer pool exhausted or output full.
@@ -375,10 +372,8 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
         }
     });
     if routed.is_none() {
-        let IpAddr::V6(dst) = dst else {
-            ctx.stats.unknown_destination += 1;
-            return;
-        };
+        // the control thread finds the peer by any of its addresses
+        let dst = to_mapped(dst);
         let result = ctx.pending.enqueue(dst, message);
         if result.queued {
             ctx.stats.pending += 1;
@@ -1491,14 +1486,19 @@ mod tests {
     }
 
     #[test]
-    fn ipv4_without_a_tunnel_is_dropped() {
+    fn ipv4_without_a_tunnel_waits_like_ipv6() {
         let mut s = setup();
         let p = ipv4(US_V4, Ipv4Addr::new(10, 42, 0, 9), 59, b"x", true);
         run(&mut s, &[(no_offload(), p)]);
         assert!(received(&s).is_empty());
-        assert_eq!(s.stats.unknown_destination, 1);
-        assert_eq!(s.stats.pending, 0);
-        assert!(s.control_rx.try_recv().is_err());
+        assert_eq!(s.stats.pending, 1);
+        // under the IPv4-mapped address
+        let mapped: Ipv6Addr = "::ffff:10.42.0.9".parse().unwrap();
+        assert_eq!(
+            s.control_rx.try_recv(),
+            Ok(ControlEvent::NeedTunnel { overlay: mapped })
+        );
+        assert!(s.pending.contains(&mapped));
     }
 
     /// Decrypt what was sent through the relay R, as R and the peer would.

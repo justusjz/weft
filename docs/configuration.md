@@ -86,7 +86,9 @@ The node's addresses come from its certificate, which lists them with the prefix
 networks (`weft sign --networks fd00::2/64,10.42.0.2/24`): the TUN device gets all of them, and
 routes to their networks. A node can have IPv6 addresses, IPv4 addresses, or both; it only
 accepts traffic to its own addresses. Its first IPv6 address (or without one, its first IPv4
-address) identifies it, e.g. in logs.
+address) identifies it, e.g. in logs. Other nodes reach it at any of its addresses, and the
+configuration (`[hosts]`, `lighthouses`, `relays`) may name it by any of them, IPv4 ones in the
+usual form (`"10.42.0.2" = ["198.51.100.7:4242"]`).
 
 ### Blocking Certificates and Keys
 
@@ -123,8 +125,8 @@ Weft doesn't start with its own certificate blocked.
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `dns_servers` | the `nameserver`s in `/etc/resolv.conf` | DNS servers for host names in `[hosts]`: IP addresses, with port 53 unless given (`"192.0.2.53"`, `"[2001:db8::53]:5353"`). Changes need a restart |
-| `[hosts]` | none | Fixed underlay addresses of peers, by overlay address: IP addresses or host names, each with a port: `"fd00::2" = ["198.51.100.7:4242", "[2001:db8::7]:4242", "weft.example.org:4242"]`. All addresses of a peer are tried at once |
-| `lighthouses` | none | Overlay addresses of the lighthouses. Each needs an entry in `[hosts]` |
+| `[hosts]` | none | Fixed underlay addresses of peers, by any of their addresses (see below): IP addresses or host names, each with a port: `"fd00::2" = ["198.51.100.7:4242", "[2001:db8::7]:4242", "weft.example.org:4242"]`. All addresses of a peer are tried at once |
+| `lighthouses` | none | Addresses of the lighthouses. Each needs an entry in `[hosts]` |
 | `am_lighthouse` | `false` | Whether this node is a lighthouse |
 | `advertise` | none | Underlay addresses to report to the lighthouses in addition to the one they see, e.g. a port forwarding. At most 8, and only addresses that can be sent to (not unspecified, multicast, broadcast or port 0) |
 
@@ -161,7 +163,7 @@ tamper with the traffic could anyway.
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `relays` | none | Overlay addresses of this node's relays, at most 8. Each needs an entry in `[hosts]`, or lighthouses to find it |
+| `relays` | none | Addresses of this node's relays, at most 8. Each needs an entry in `[hosts]`, or lighthouses to find it |
 | `am_relay` | `false` | Whether this node relays for nodes that chose it |
 
 A node that may not be reachable directly, even with hole punching (e.g. a mobile device behind

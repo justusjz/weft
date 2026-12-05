@@ -246,7 +246,8 @@ impl Initiator {
         let outer: Message2 = decode(message_2)?;
         let body: Body2 = decode(&outer.body)?;
         let peer = verify_certificate(&body.certificate, identity, now)?;
-        if peer.tbs().address() != self.peer {
+        // we may know the peer by any of its addresses
+        if !peer.tbs().has_address(self.peer) {
             return Err(HandshakeError::WrongPeer);
         }
         let aead = AeadAlgorithm::from_id(body.aead)
