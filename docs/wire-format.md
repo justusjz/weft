@@ -558,7 +558,12 @@ used once confirmed, like the pre-shared key (see Pre-Shared Keys): an older res
 request and confirms nothing. Fields in `Body2` that don't answer a request can only be
 informational: message 3 shows that the initiator received them, not that it understood them. The outer map of message 2 and
 message 3 don't ignore unknown fields: the responder's signature doesn't cover the former, and no
-signature covers the latter. Certificates don't either (see Certificates): an older peer that
+signature covers the latter. For the same reason, both must use CBOR's deterministic encoding
+(RFC 8949, section 4.2.1: the shortest form of every integer and length, definite lengths, and
+map keys sorted by their encoded bytes, i.e. `body` before `signature`); the receiver rejects
+any other encoding as malformed. Otherwise an attacker could re-encode message 2 on the way: the
+responder's signature still verifies, but the initiator's transcript wouldn't match the
+responder's. Certificates don't either (see Certificates): an older peer that
 ignored a new restriction would accept more than the CA meant.
 
 ### Processing

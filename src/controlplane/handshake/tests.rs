@@ -750,3 +750,53 @@ fn psk_id_in_message_1() {
     let id = &p.a.psk.send.as_ref().unwrap().id()[..];
     assert_eq!(decode::<Message1>(&m1).unwrap().psk_id, id);
 }
+
+/// The outer maps of messages 2 and 3 aren't signed by themselves, so only
+/// their deterministic encoding is accepted (found while writing the
+/// handshake fuzz target): a re-encoded message 2 still passed the
+/// responder's signature, but the initiator's transcript then didn't match
+/// the responder's, and message 3 failed after the initiator had installed
+/// the tunnel.
+#[test]
+fn only_the_deterministic_encoding_of_unsigned_maps_is_accepted() {
+    let p = pair();
+    let (initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 11, NOW);
+    let (responder, m2) = respond(&p.b, &m1, NOW, allow_all, || Some(22)).unwrap();
+    let encode = |v: &ciborium::Value| {
+        let mut out = Vec::new();
+        ciborium::into_writer(v, &mut out).unwrap();
+        out
+    };
+    // a byte string at the end with its 2-byte length (0x59) in the 4-byte
+    // form (0x5a): longer than needed
+    let longer_length = |m: &[u8], len: usize| {
+        let at = m.len() - len - 3;
+        assert_eq!(m[at], 0x59);
+        [&m[..at], &[0x5a, 0, 0], &m[at + 1..]].concat()
+    };
+    // message 2: the keys the other way round, or a longer length
+    let outer: ciborium::Value = cbor::decode(&m2).unwrap();
+    let mut entries = outer.into_map().unwrap();
+    entries.reverse();
+    let reordered = encode(&ciborium::Value::Map(entries));
+    let signature_len = cbor::decode::<Message2>(&m2).unwrap().signature.len();
+    let longer = longer_length(&m2, signature_len);
+    for bad in [reordered, longer] {
+        assert!(cbor::decode::<ciborium::Value>(&bad).is_some());
+        let (i, _) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 11, NOW);
+        // (a different message 1, but the encoding is checked first)
+        assert!(matches!(
+            i.handle_message_2(&p.a, &bad, NOW),
+            Err(HandshakeError::Malformed)
+        ));
+    }
+    // the deterministic encoding works, and so does message 3's
+    let (m3, _) = initiator.handle_message_2(&p.a, &m2, NOW).unwrap();
+    let longer = longer_length(&m3, signature_len);
+    let (responder2, _) = respond(&p.b, &m1, NOW, allow_all, || Some(22)).unwrap();
+    assert!(matches!(
+        responder2.handle_message_3(&longer),
+        Err(HandshakeError::Malformed)
+    ));
+    assert!(responder.handle_message_3(&m3).is_ok());
+}

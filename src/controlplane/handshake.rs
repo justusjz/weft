@@ -33,7 +33,8 @@ const INITIATOR_CONTEXT: &[u8] = b"weft handshake v1 initiator";
 // docs/wire-format.md): both signatures cover their exact bytes, so nobody
 // can add or strip fields on the way. The outer map of message 2 and
 // message 3 aren't covered by a signature by themselves, so they stay
-// strict.
+// strict: no unknown fields, and only the deterministic encoding (RFC 8949,
+// section 4.2.1), which is what `encode` produces.
 
 #[derive(Serialize, Deserialize)]
 struct Message1 {
@@ -300,6 +301,12 @@ impl Initiator {
         now: u64,
     ) -> Result<(Vec<u8>, Established), HandshakeError> {
         let outer: Message2 = decode(message_2)?;
+        // the transcript covers the bytes, the signature only the body:
+        // another encoding of the same map would pass the signature check,
+        // and fail message 3 at the responder
+        if encode(&outer) != message_2 {
+            return Err(HandshakeError::Malformed);
+        }
         let body: Body2 = from_map(&decode(&outer.body)?)?;
         let peer = verify_certificate(&body.certificate, identity, now)?;
         // we may know the peer by any of its addresses
@@ -465,6 +472,9 @@ impl Responder {
     /// from now on.
     pub fn handle_message_3(self, message_3: &[u8]) -> Result<Established, HandshakeError> {
         let m3: Message3 = decode(message_3)?;
+        if encode(&m3) != message_3 {
+            return Err(HandshakeError::Malformed);
+        }
         let transcript_hash = self.suite.hash(&[&self.message_1, &self.message_2]);
         if !self
             .peer
