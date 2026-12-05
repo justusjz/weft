@@ -9,10 +9,11 @@ post-quantum cryptography, both for key encapsulation (ML-KEM-768 + X25519) and 
 both now (against harvest now, decrypt later) and once they actually exist (to protect
 authentication).
 
-> [!CAUTION]
-> Weft is not ready for production use yet. There are sharp edges (there are no metrics yet,
-> and there are still cases where it panics, e.g. on I/O errors), and there has not been any
-> significant security review of Weft. DO NOT USE IT for anything that matters!
+> [!WARNING]
+> Weft is young and has not had an independent security review. The code that handles what
+> peers send is fuzzed, but there are rough edges: for example, an unexpected error reading from the UDP socket or
+> the TUN device stops that I/O thread instead of being handled. Don't rely on it
+> for anything critical yet.
 
 ## Features
 
