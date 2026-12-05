@@ -14,7 +14,7 @@ use aws_lc_rs::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::controlplane::{hqc, psk::PSK_LEN};
+use crate::controlplane::{hqc, psk::PSK_LEN, sntrup};
 
 const MLKEM768_PUBLIC_KEY_LEN: usize = 1184;
 const MLKEM768_CIPHERTEXT_LEN: usize = 1088;
@@ -42,6 +42,8 @@ pub enum Suite {
     MlKem1024P384,
     /// eFrodoKEM-976-SHAKE, HQC-192 and P-384, with SHA-384.
     EFrodo976Hqc192P384,
+    /// sntrup1277, HQC-192 and P-384, with SHA-384.
+    Sntrup1277Hqc192P384,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -54,11 +56,12 @@ pub enum KemError {
 
 impl Suite {
     /// All known suites.
-    pub const ALL: [Suite; 4] = [
+    pub const ALL: [Suite; 5] = [
         Suite::MlKem768X25519,
         Suite::EFrodo976P384,
         Suite::MlKem1024P384,
         Suite::EFrodo976Hqc192P384,
+        Suite::Sntrup1277Hqc192P384,
     ];
 
     /// The suite's name in the configuration and in logs.
@@ -68,6 +71,7 @@ impl Suite {
             Suite::EFrodo976P384 => "efrodo976-p384",
             Suite::MlKem1024P384 => "mlkem1024-p384",
             Suite::EFrodo976Hqc192P384 => "efrodo976-hqc192-p384",
+            Suite::Sntrup1277Hqc192P384 => "sntrup1277-hqc192-p384",
         }
     }
 
@@ -85,6 +89,7 @@ impl Suite {
             Suite::EFrodo976P384 => 2,
             Suite::MlKem1024P384 => 3,
             Suite::EFrodo976Hqc192P384 => 4,
+            Suite::Sntrup1277Hqc192P384 => 5,
         }
     }
 
@@ -97,6 +102,9 @@ impl Suite {
             Suite::MlKem1024P384 => &[Component::MlKem1024, Component::P384],
             Suite::EFrodo976Hqc192P384 => {
                 &[Component::EFrodo976, Component::Hqc192, Component::P384]
+            }
+            Suite::Sntrup1277Hqc192P384 => {
+                &[Component::Sntrup1277, Component::Hqc192, Component::P384]
             }
         }
     }
@@ -197,6 +205,7 @@ enum Component {
     MlKem768,
     MlKem1024,
     EFrodo976,
+    Sntrup1277,
     /// HQC-3 of the HQC 5.1 specification.
     Hqc192,
     X25519,
@@ -209,6 +218,7 @@ impl Component {
             Component::MlKem768 => MLKEM768_PUBLIC_KEY_LEN,
             Component::MlKem1024 => MLKEM1024_PUBLIC_KEY_LEN,
             Component::EFrodo976 => EFRODO976_PUBLIC_KEY_LEN,
+            Component::Sntrup1277 => sntrup::PUBLIC_KEY_LEN,
             Component::Hqc192 => hqc::PUBLIC_KEY_LEN,
             Component::X25519 => X25519_LEN,
             Component::P384 => P384_LEN,
@@ -220,6 +230,7 @@ impl Component {
             Component::MlKem768 => MLKEM768_CIPHERTEXT_LEN,
             Component::MlKem1024 => MLKEM1024_CIPHERTEXT_LEN,
             Component::EFrodo976 => EFRODO976_CIPHERTEXT_LEN,
+            Component::Sntrup1277 => sntrup::CIPHERTEXT_LEN,
             Component::Hqc192 => hqc::CIPHERTEXT_LEN,
             Component::X25519 => X25519_LEN,
             Component::P384 => P384_LEN,
@@ -229,6 +240,7 @@ impl Component {
     fn secret_len(self) -> usize {
         match self {
             Component::MlKem768 | Component::MlKem1024 | Component::X25519 => 32,
+            Component::Sntrup1277 => sntrup::SHARED_SECRET_LEN,
             Component::Hqc192 => hqc::SHARED_SECRET_LEN,
             Component::EFrodo976 => 24,
             Component::P384 => 48,
@@ -268,6 +280,11 @@ impl Component {
                 let (frodo_public, frodo) = EFRODO976.generate_keypair(&mut SystemRng);
                 public.extend_from_slice(frodo_public.value());
                 ComponentSecret::EFrodo976(FrodoSecret(frodo))
+            }
+            Component::Sntrup1277 => {
+                let (secret, sntrup_public) = sntrup::generate();
+                public.extend_from_slice(&sntrup_public);
+                ComponentSecret::Sntrup1277(secret)
             }
             Component::Hqc192 => {
                 let (secret, hqc_public) = hqc::generate();
@@ -310,6 +327,11 @@ impl Component {
                 let ss = Zeroizing::new(ss);
                 ciphertext.extend_from_slice(ct.value());
                 secrets.extend_from_slice(ss.value());
+            }
+            Component::Sntrup1277 => {
+                let (ct, ss) = sntrup::encapsulate(public_key).map_err(|_| KemError::Invalid)?;
+                ciphertext.extend_from_slice(&ct);
+                secrets.extend_from_slice(&ss[..]);
             }
             Component::Hqc192 => {
                 let (ct, ss) = hqc::encapsulate(public_key).map_err(|_| KemError::Invalid)?;
@@ -421,6 +443,7 @@ pub struct EphemeralSecret {
 enum ComponentSecret {
     MlKem(DecapsulationKey<AlgorithmId>),
     EFrodo976(FrodoSecret),
+    Sntrup1277(sntrup::SecretKey),
     Hqc192(hqc::SecretKey),
     Ecdh(Component, agreement::PrivateKey),
 }
@@ -451,6 +474,10 @@ impl ComponentSecret {
                 drop(Zeroizing::new(message));
                 let ss = Zeroizing::new(ss);
                 secrets.extend_from_slice(ss.value());
+            }
+            ComponentSecret::Sntrup1277(key) => {
+                let ss = sntrup::decapsulate(&key, ciphertext).map_err(|_| KemError::Invalid)?;
+                secrets.extend_from_slice(&ss[..]);
             }
             ComponentSecret::Hqc192(key) => {
                 let ss = hqc::decapsulate(&key, ciphertext).map_err(|_| KemError::Invalid)?;
@@ -538,7 +565,7 @@ mod tests {
     use super::*;
     use crate::controlplane::kat::{NistDrbg, hex, sha256, unhex};
 
-    const SUITES: [Suite; 4] = Suite::ALL;
+    const SUITES: [Suite; 5] = Suite::ALL;
 
     #[test]
     fn ids() {
@@ -549,8 +576,9 @@ mod tests {
         assert_eq!(Suite::EFrodo976P384.id(), 2);
         assert_eq!(Suite::MlKem1024P384.id(), 3);
         assert_eq!(Suite::EFrodo976Hqc192P384.id(), 4);
+        assert_eq!(Suite::Sntrup1277Hqc192P384.id(), 5);
         assert_eq!(Suite::from_id(0), None);
-        assert_eq!(Suite::from_id(5), None);
+        assert_eq!(Suite::from_id(6), None);
     }
 
     #[test]
@@ -562,6 +590,7 @@ mod tests {
         assert_eq!(Suite::EFrodo976P384.name(), "efrodo976-p384");
         assert_eq!(Suite::MlKem1024P384.name(), "mlkem1024-p384");
         assert_eq!(Suite::EFrodo976Hqc192P384.name(), "efrodo976-hqc192-p384");
+        assert_eq!(Suite::Sntrup1277Hqc192P384.name(), "sntrup1277-hqc192-p384");
         assert_eq!(Suite::from_name("1"), None);
     }
 
@@ -604,6 +633,9 @@ mod tests {
         assert_eq!(Suite::EFrodo976Hqc192P384.hash(&[b"x"]).len(), 48);
         assert_eq!(Suite::EFrodo976Hqc192P384.public_key_len(), 20243);
         assert_eq!(Suite::EFrodo976Hqc192P384.ciphertext_len(), 24819);
+        assert_eq!(Suite::Sntrup1277Hqc192P384.hash(&[b"x"]).len(), 48);
+        assert_eq!(Suite::Sntrup1277Hqc192P384.public_key_len(), 6678);
+        assert_eq!(Suite::Sntrup1277Hqc192P384.ciphertext_len(), 10922);
     }
 
     #[test]
@@ -632,6 +664,7 @@ mod tests {
             (Suite::EFrodo976P384, 72),
             (Suite::MlKem1024P384, 80),
             (Suite::EFrodo976Hqc192P384, 104),
+            (Suite::Sntrup1277Hqc192P384, 112),
         ] {
             let (secret, public) = suite.generate();
             let (ciphertext, responder) = suite.encapsulate(&public).unwrap();
@@ -654,7 +687,7 @@ mod tests {
             &'static str,
             &'static str,
         );
-        let cases: [Case; 7] = [
+        let cases: [Case; 8] = [
             (
                 Suite::MlKem768X25519,
                 &[32, 32],
@@ -703,6 +736,13 @@ mod tests {
                 None,
                 "202b627cb75f66f50e8c3767bff14455aacc189afe76ef8c7bd5bd30784952b8",
                 "b7f1d6d072b17d595fdb20c7dda137b56bb67a05e62b2ad6c731dd5a5370760b",
+            ),
+            (
+                Suite::Sntrup1277Hqc192P384,
+                &[32, 32, 48],
+                None,
+                "3544d514e133e3a9d08e29f871ede4b7606de748bcdabce0976d7f7eeb8b64e9",
+                "88cff9315d5e885572f49bceefd887b34948d827ceaed78c09e9530774d6db06",
             ),
         ];
         for (suite, lengths, psk, i_to_r, r_to_i) in cases {
@@ -806,6 +846,7 @@ mod tests {
             Suite::EFrodo976P384,
             Suite::MlKem1024P384,
             Suite::EFrodo976Hqc192P384,
+            Suite::Sntrup1277Hqc192P384,
         ] {
             let (_, public) = suite.generate();
             let (ciphertext, _) = suite.encapsulate(&public).unwrap();

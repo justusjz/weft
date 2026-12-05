@@ -11,5 +11,6 @@ pub mod message;
 pub mod packet;
 pub mod psk;
 pub mod sign;
+pub mod sntrup;
 pub mod token;
 pub mod transport;

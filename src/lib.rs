@@ -6,7 +6,7 @@
 // Unsafe code is only allowed where it's encapsulated behind a safe API:
 // the reorder ring (util::reorder), the UDP system calls
 // (dataplane::udp_sys), seccomp's log mode (node::sandbox::notify) and the
-// vendored C code of HQC (controlplane::hqc).
+// vendored C code of HQC and sntrup (controlplane::hqc, controlplane::sntrup).
 #![deny(unsafe_code)]
 
 mod controlplane;

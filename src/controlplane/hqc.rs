@@ -47,7 +47,7 @@ extern "C" fn weft_hqc_randombytes(out: *mut u8, len: usize) -> c_int {
     // SAFETY: the C code passes a buffer of `len` writable bytes
     let buf = unsafe { std::slice::from_raw_parts_mut(out, len) };
     #[cfg(test)]
-    if tests::fill_from_test_rng(buf) {
+    if crate::controlplane::kat::fill_from_test_rng(buf) {
         return 0;
     }
     match aws_lc_rs::rand::fill(buf) {
@@ -187,25 +187,8 @@ pub fn decapsulate(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-
     use super::*;
-    use crate::controlplane::kat::{NistDrbg, hex, sha256, unhex};
-
-    thread_local! {
-        static TEST_RNG: RefCell<Option<NistDrbg>> = const { RefCell::new(None) };
-    }
-
-    /// Fill `buf` from this thread's test DRBG, if one is set.
-    pub(super) fn fill_from_test_rng(buf: &mut [u8]) -> bool {
-        TEST_RNG.with_borrow_mut(|rng| match rng {
-            Some(rng) => {
-                rng.randombytes(buf);
-                true
-            }
-            None => false,
-        })
-    }
+    use crate::controlplane::kat::{NistDrbg, hex, set_test_rng, sha256, unhex};
 
     type Kat = (&'static str, &'static str, &'static str, &'static str);
     const KAT_0: Kat = (
@@ -251,10 +234,10 @@ mod tests {
         for build in builds() {
             for (seed, (pk, sk, ct, ss)) in cases {
                 let seed: [u8; 48] = unhex(seed).try_into().unwrap();
-                TEST_RNG.set(Some(NistDrbg::new(&seed)));
+                set_test_rng(Some(NistDrbg::new(&seed)));
                 let (secret, public) = build.generate();
                 let (ciphertext, shared) = build.encapsulate(&public).unwrap();
-                TEST_RNG.set(None);
+                set_test_rng(None);
                 assert_eq!(sha256(&public), pk, "{build:?}");
                 assert_eq!(hex(&secret.0[..]), sk, "{build:?}");
                 assert_eq!(sha256(&ciphertext), ct, "{build:?}");

@@ -1,6 +1,6 @@
 //! Helpers for known-answer tests (only built for tests).
 
-use std::convert::Infallible;
+use std::{cell::RefCell, convert::Infallible};
 
 use aws_lc_rs::digest;
 
@@ -93,3 +93,24 @@ impl rand_core::TryRng for NistDrbg {
 }
 
 impl rand_core::TryCryptoRng for NistDrbg {}
+
+thread_local! {
+    static TEST_RNG: RefCell<Option<NistDrbg>> = const { RefCell::new(None) };
+}
+
+/// Make the vendored C code on this thread draw its randomness from `rng`
+/// (or from the system again, with `None`), for known-answer tests.
+pub fn set_test_rng(rng: Option<NistDrbg>) {
+    TEST_RNG.set(rng);
+}
+
+/// Fill `buf` from this thread's test DRBG, if one is set.
+pub fn fill_from_test_rng(buf: &mut [u8]) -> bool {
+    TEST_RNG.with_borrow_mut(|rng| match rng {
+        Some(rng) => {
+            rng.randombytes(buf);
+            true
+        }
+        None => false,
+    })
+}

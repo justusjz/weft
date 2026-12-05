@@ -20,8 +20,9 @@ authentication).
 - Post-quantum handshake (ML-KEM-768 + X25519, ML-DSA-44 + Ed25519), designed for crypto agility,
   with a reliable transport for its large messages
 - Optional larger and conservative algorithms (ML-KEM-1024 + P-384, ML-DSA-65 + P-384;
-  eFrodoKEM-976 + P-384, also with HQC; SLH-DSA + ECDSA-P-384) for networks that don't want to
-  rely on structured lattices, on lattices at all, or on 256-bit elliptic curves
+  eFrodoKEM-976 + P-384, also with HQC; sntrup1277 + HQC; SLH-DSA + ECDSA-P-384) for networks
+  that don't want to rely on cyclotomic lattices, on lattices at all, or on 256-bit elliptic
+  curves
 - Fast multithreaded data plane: even a single TCP connection is spread across cores, with
   GSO/GRO on both sides (about 20 Gbit/s for one connection on a single machine)
 - Lighthouses for finding peers, and hole punching through NATs; static peers by IP address or

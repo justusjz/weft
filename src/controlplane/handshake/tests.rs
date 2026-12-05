@@ -116,6 +116,11 @@ fn larger_lattices_and_p384() {
 }
 
 #[test]
+fn diversified() {
+    handshake_with(Suite::Sntrup1277Hqc192P384, sign::MLDSA65_P384);
+}
+
+#[test]
 fn ultra_conservative() {
     handshake_with(Suite::EFrodo976Hqc192P384, sign::SLHDSA128F_P384);
 }

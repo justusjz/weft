@@ -309,6 +309,7 @@ suite's order; all components have fixed lengths.
 | 2  | eFrodoKEM-976-SHAKE, P-384  | SHA-384 |
 | 3  | ML-KEM-1024, P-384          | SHA-384 |
 | 4  | eFrodoKEM-976-SHAKE, HQC-192, P-384 | SHA-384 |
+| 5  | sntrup1277, HQC-192, P-384  | SHA-384 |
 
 Suite 1 is the default. Suite 2 is the conservative choice: it relies on unstructured LWE and on
 an elliptic curve larger than 256 bits, at the cost of larger messages (public key 15,729 bytes,
@@ -328,6 +329,18 @@ either unstructured LWE or HQC's assumption (decoding random quasi-cyclic codes)
 problems without shared mathematics; P-384 is the classical hedge. That covers even a break of
 all lattice problems, at about 4.5 KB more in message 1 and 9 KB more in message 2 than suite 2
 (public key 20,243 bytes, ciphertext 24,819 bytes).
+
+Suite 5 diversifies at a moderate size (public key 6678 bytes, ciphertext 10,922 bytes): it
+holds as long as either HQC's assumption or the hardness of Streamlined NTRU Prime holds. NTRU
+Prime's ring `Z[x]/(x^p - x - 1)`, with `p` prime, was chosen to avoid the structure of
+cyclotomic rings (automorphisms, subfields), on which ML-KEM and the known structural attacks
+rely: the quasi-polynomial quantum algorithm mentioned above explicitly doesn't cover it. So
+suite 5 avoids cyclotomic number fields altogether. sntrup1277 is the largest parameter set,
+the one libntruprime recommends.
+
+sntrup1277 is Streamlined NTRU Prime as in the NTRU Prime round 3 submission and libntruprime
+(public key 2067 bytes, ciphertext 1847 bytes, shared secret 32 bytes). Every byte string of the
+right length decodes to some public key or ciphertext, so there is nothing to validate.
 
 HQC-192 is HQC-3 as specified in version 5.1 of the HQC specification (2026-10-26), which
 FIPS 207 is expected to standardize, possibly with changes; a version with a different encoding

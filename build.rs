@@ -1,11 +1,15 @@
 //! Builds the vendored C code (see `vendor/README.md`).
 
-use std::{env, path::Path};
+use std::{
+    env,
+    path::{Path, PathBuf},
+};
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=vendor");
     hqc();
+    ntruprime();
 }
 
 /// HQC-3: the portable build everywhere, the AVX2 build on x86-64 too.
@@ -84,4 +88,133 @@ fn hqc_build(variant: &str, include_dirs: &[&str], sources: &[&str], flags: &[&s
         build.file(dir.join(source));
     }
     build.compile(&format!("weft_hqc3_{variant}"));
+}
+
+/// sntrup1277 from libntruprime: each primitive in the implementation
+/// libntruprime would pick, once portable and once with AVX2 on x86-64.
+/// libntruprime's own build benchmarks and dispatches at runtime; Weft
+/// fixes the choice at build time and picks the variant at runtime.
+fn ntruprime() {
+    // (operation, primitive, portable implementation, AVX2 implementation)
+    const PRIMITIVES: [(&str, &str, &str, &str); 26] = [
+        ("kem", "sntrup1277", "factored", "factored"),
+        ("core", "invsntrup1277", "portable", "avx"),
+        ("core", "inv3sntrup1277", "bits64", "avx"),
+        ("core", "mult3sntrup1277", "compact", "avx"),
+        ("core", "multsntrup1277", "compact", "avx"),
+        ("core", "scale3sntrup1277", "ref", "avx"),
+        ("core", "weightsntrup1277", "ref", "avx"),
+        ("core", "wforcesntrup1277", "simpler", "avx"),
+        ("encode", "1277x7879", "portable", "avx"),
+        ("encode", "1277x2627", "portable", "avx"),
+        ("encode", "1277x2627round", "ref", "avx"),
+        ("encode", "1277x3", "ref", "avx"),
+        ("encode", "1277xfreeze3", "ref", "avx"),
+        ("encode", "1277xint16", "ref", "ref"),
+        ("encode", "int16", "ref", "ref"),
+        ("decode", "1277x7879", "int16", "avx"),
+        ("decode", "1277x2627", "int16", "avx"),
+        ("decode", "1277x3", "ref", "avx"),
+        ("decode", "1277xint16", "ref", "ref"),
+        ("decode", "1277xint32", "ref", "ref"),
+        ("decode", "int16", "ref", "ref"),
+        ("verify", "1847", "ref", "avx"),
+        ("sort", "int32", "portable4", "avx2"),
+        ("sort", "uint32", "useint32", "useint32"),
+        ("hash", "sha512", "ref", "ref"),
+        ("hashblocks", "sha512", "compact", "compact"),
+    ];
+    /// libntruprime's flags for amd64 with AVX2 (its compilers/ list)
+    const AVX2_FLAGS: [&str; 11] = [
+        "-mmmx", "-msse", "-msse2", "-msse3", "-mssse3", "-msse4.1", "-msse4.2", "-mpopcnt",
+        "-mavx", "-mbmi", "-mbmi2",
+    ];
+    let dir = Path::new("vendor/ntruprime");
+    let x86_64 = env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "x86_64";
+    let mut variants = vec![("portable", false)];
+    if x86_64 {
+        variants.push(("avx2", true));
+    }
+    let mut objects = Vec::new();
+    for (variant, avx2) in variants {
+        for (op, primitive, portable, avx) in PRIMITIVES {
+            let implementation = if avx2 { avx } else { portable };
+            let source_dir = dir.join(format!("crypto_{op}/{primitive}/{implementation}"));
+            let mut build = ntruprime_build(dir);
+            // a directory of its own: the same files are compiled for both
+            // variants, and their objects mustn't overwrite each other
+            let out = PathBuf::from(env::var("OUT_DIR").unwrap())
+                .join(format!("ntruprime/{variant}/{op}_{primitive}"));
+            std::fs::create_dir_all(&out).unwrap();
+            build
+                .out_dir(out)
+                .define(
+                    "CRYPTO_NAMESPACE(name)",
+                    format!("weft_ntru_{variant}_{op}_{primitive}_##name").as_str(),
+                )
+                .define(
+                    "WEFT_NTRU_NS(name)",
+                    format!("weft_ntru_{variant}_##name").as_str(),
+                )
+                .include(&source_dir)
+                .include(dir.join(format!("weft/ops/{op}_{primitive}")));
+            if avx2 {
+                for flag in AVX2_FLAGS.iter().chain(&["-mavx2", "-mfma"]) {
+                    build.flag(flag);
+                }
+            }
+            let mut sources: Vec<_> = std::fs::read_dir(&source_dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|e| e == "c"))
+                .collect();
+            sources.sort();
+            build.files(sources);
+            objects.extend(build.compile_intermediates());
+        }
+    }
+    // cryptoint's optimization blockers, shared by both variants
+    let mut build = ntruprime_build(dir);
+    for name in [
+        "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64",
+    ] {
+        build.file(dir.join(format!("cryptoint/{name}_optblocker.c")));
+    }
+    objects.extend(build.compile_intermediates());
+    cc::Build::new().objects(objects).compile("weft_ntruprime");
+}
+
+/// The settings every libntruprime file is compiled with (its
+/// scripts-build/compile and compilers/ lists).
+fn ntruprime_build(dir: &Path) -> cc::Build {
+    let mut build = cc::Build::new();
+    build
+        .opt_level(2)
+        .flag("-fwrapv")
+        .flag("-fvisibility=hidden")
+        // -Wall like libntruprime; not -Wextra, which only finds the unused
+        // parameters of its uniform primitive interfaces
+        .extra_warnings(false)
+        .define("CRYPTO_ALIGN(n)", "__attribute__((aligned(n)))")
+        .include(dir.join("weft"))
+        .include(dir.join("weft/include"))
+        .include(dir.join("include-build"))
+        .include(dir.join("cryptoint"));
+    // cryptoint names its globals ntruprime_*; give them Weft's prefix
+    for name in [
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8_signed",
+        "uint16_signed",
+        "uint32_signed",
+        "uint64_signed",
+    ] {
+        build.define(
+            &format!("ntruprime_{name}_optblocker"),
+            format!("weft_ntru_{name}_optblocker").as_str(),
+        );
+    }
+    build
 }
