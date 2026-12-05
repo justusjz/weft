@@ -14,7 +14,7 @@ use clap::{Parser, Subcommand};
 
 use crate::{
     controlplane::{
-        cert::{Certificate, MAX_NETWORKS, Tbs, TrustAnchor, valid_networks},
+        cert::{Certificate, MAX_ADDRESSES, Tbs, TrustAnchor, valid_addresses},
         sign::{self, Fingerprint, SigningKey},
     },
     node::{
@@ -42,9 +42,9 @@ enum Command {
     Ca {
         #[arg(long)]
         name: String,
-        /// Optional expiry of the CA, in days from now
-        #[arg(long)]
-        days: Option<u64>,
+        /// Optional expiry of the CA, as a duration from now, e.g. 3650d
+        #[arg(long, value_parser = parse_duration)]
+        valid_for: Option<u64>,
         /// Signature algorithm: mldsa44-ed25519, or slhdsa128s-p384 for the
         /// conservative one (small signatures, slow signing)
         #[arg(long, default_value = "mldsa44-ed25519", value_parser = parse_algorithm)]
@@ -99,13 +99,14 @@ enum Command {
         /// comma-separated, e.g. fd00::2/64,10.42.0.2/24. The first IPv6
         /// address (or without one, the first IPv4 address) identifies it
         #[arg(long, value_delimiter = ',', required = true)]
-        networks: Vec<Prefix>,
+        addresses: Vec<Prefix>,
         /// Comma-separated groups
         #[arg(long, value_delimiter = ',')]
         groups: Vec<String>,
-        /// Validity in days from now
-        #[arg(long, default_value_t = 365)]
-        days: u64,
+        /// Validity from now: a number with a unit (s, m, h or d), or
+        /// several, e.g. 15m, 12h, 1h30m or 365d
+        #[arg(long, default_value = "365d", value_parser = parse_duration)]
+        valid_for: u64,
         /// Output file name without extension (default: the name)
         #[arg(long)]
         out: Option<PathBuf>,
@@ -134,6 +135,36 @@ fn with_extension(base: &Path, extension: &str) -> PathBuf {
     path.push(".");
     path.push(extension);
     PathBuf::from(path)
+}
+
+/// Parse a duration like `15m`, `1h30m` or `365d` into seconds: one or
+/// more numbers, each with a unit (s, m, h, d). Zero isn't a validity.
+fn parse_duration(text: &str) -> Result<u64, String> {
+    let invalid = || format!("expected a duration like 900s, 15m, 1h30m or 365d, not {text:?}");
+    let mut total: u64 = 0;
+    let mut rest = text;
+    while !rest.is_empty() {
+        let digits = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .ok_or_else(invalid)?;
+        let number: u64 = rest[..digits].parse().map_err(|_| invalid())?;
+        let unit = match rest[digits..].chars().next() {
+            Some('s') => 1,
+            Some('m') => 60,
+            Some('h') => 3_600,
+            Some('d') => 86_400,
+            _ => return Err(invalid()),
+        };
+        total = number
+            .checked_mul(unit)
+            .and_then(|n| total.checked_add(n))
+            .ok_or("duration too long")?;
+        rest = &rest[digits + 1..];
+    }
+    if total == 0 {
+        return Err(invalid());
+    }
+    Ok(total)
 }
 
 fn parse_algorithm(name: &str) -> Result<u16, String> {
@@ -170,7 +201,7 @@ pub fn main() -> io::Result<()> {
     match Cli::parse().command {
         Command::Ca {
             name,
-            days,
+            valid_for,
             algorithm,
             out,
             passphrase_file,
@@ -186,7 +217,7 @@ pub fn main() -> io::Result<()> {
             let anchor = TrustAnchor {
                 public_key: key.public_key().clone(),
                 name: Some(name),
-                not_after: days.map(|d| now() + d * 86_400),
+                not_after: valid_for.map(|d| now().saturating_add(d)),
             };
             let key_path = with_extension(&out, "key");
             let crt_path = with_extension(&out, "crt");
@@ -230,16 +261,16 @@ pub fn main() -> io::Result<()> {
             passphrase_file,
             public_key,
             name,
-            networks,
+            addresses,
             groups,
-            days,
+            valid_for,
             out,
         } => {
-            if !valid_networks(&networks) {
+            if !valid_addresses(&addresses) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!(
-                        "a certificate has 1 to {MAX_NETWORKS} networks, each address only once"
+                        "a certificate has 1 to {MAX_ADDRESSES} addresses, each address only once"
                     ),
                 ));
             }
@@ -250,10 +281,10 @@ pub fn main() -> io::Result<()> {
             let certificate = Certificate::issue(
                 Tbs {
                     name: name.clone(),
-                    networks,
+                    addresses,
                     groups: groups.into_iter().filter(|g| !g.is_empty()).collect(),
-                    not_before: now,
-                    not_after: now + days * 86_400,
+                    issued_at: now,
+                    not_after: now.saturating_add(valid_for),
                     public_key: public_key.clone(),
                 },
                 &ca,
@@ -274,10 +305,10 @@ pub fn main() -> io::Result<()> {
                 let cert = files::decode_certificate(&text)?;
                 let tbs = cert.tbs();
                 println!("certificate {}", tbs.name);
-                let networks: Vec<String> = tbs.networks.iter().map(Prefix::to_string).collect();
-                println!("  networks:   {}", networks.join(", "));
+                let addresses: Vec<String> = tbs.addresses.iter().map(Prefix::to_string).collect();
+                println!("  addresses:   {}", addresses.join(", "));
                 println!("  groups:     {}", tbs.groups.join(", "));
-                println!("  not before: {}", files::format_time(tbs.not_before));
+                println!("  issued at:  {}", files::format_time(tbs.issued_at));
                 println!("  not after:  {}", files::format_time(tbs.not_after));
                 println!(
                     "  algorithm:  {}",
@@ -346,5 +377,34 @@ pub fn main() -> io::Result<()> {
         Command::Run { config } => crate::node::run(&config),
         #[cfg(feature = "insecure-test-mode")]
         Command::TestMode(args) => crate::test_mode::run(args),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_duration;
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("1s"), Ok(1));
+        assert_eq!(parse_duration("15m"), Ok(900));
+        assert_eq!(parse_duration("1h30m"), Ok(5_400));
+        assert_eq!(parse_duration("365d"), Ok(365 * 86_400));
+        assert_eq!(parse_duration("1d2h3m4s"), Ok(93_784));
+        for bad in [
+            "",
+            "15",
+            "m",
+            "15x",
+            "1.5h",
+            "-1m",
+            "0s",
+            "0d0m",
+            " 15m",
+            "15m ",
+            "99999999999999999999d",
+        ] {
+            assert!(parse_duration(bad).is_err(), "{bad:?}");
+        }
     }
 }

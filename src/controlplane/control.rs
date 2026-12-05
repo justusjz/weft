@@ -183,7 +183,7 @@ struct Record {
 const MAX_UNREACHABLE: usize = 4096;
 
 /// Aliases remembered at most (see `Control::aliases`). Each peer adds at
-/// most `MAX_NETWORKS - 1`; this only bounds memory over a long time with
+/// most `MAX_ADDRESSES - 1`; this only bounds memory over a long time with
 /// many peers coming and going.
 const MAX_ALIASES: usize = 65_536;
 
@@ -525,7 +525,7 @@ impl Control {
         let peer = tbs.address();
         self.aliases
             .retain(|&alias, &mut p| p != peer || tbs.has_address(alias));
-        for addr in tbs.addresses() {
+        for addr in tbs.ips() {
             self.add_alias(to_mapped(addr), peer);
         }
     }
@@ -690,7 +690,7 @@ impl Control {
                 }
                 info.valid_until = certificate.valid_until(&self.identity.anchors);
                 let tbs = certificate.tbs();
-                let addresses: Vec<IpAddr> = tbs.addresses().collect();
+                let addresses: Vec<IpAddr> = tbs.ips().collect();
                 info.tunnel
                     .set_rules(self.rules.for_addresses(&addresses, &tbs.groups));
             }
@@ -1472,7 +1472,7 @@ impl Control {
     ) {
         let tbs = established.peer.tbs();
         let peer = tbs.address();
-        let addresses: Vec<IpAddr> = tbs.addresses().collect();
+        let addresses: Vec<IpAddr> = tbs.ips().collect();
         self.learn_aliases(tbs);
         debug_assert_eq!(established.local_tunnel_id, tunnel_id.raw());
         let rekey = self

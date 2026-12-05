@@ -136,11 +136,11 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     }
     let identity = load_identity(&config)?;
     let our_overlay = identity.certificate.tbs().address();
-    let networks = identity.certificate.tbs().networks.clone();
+    let addresses = identity.certificate.tbs().addresses.clone();
 
     let devices = create_device(
         config.tun_name.as_deref(),
-        &networks,
+        &addresses,
         config.mtu,
         config.tun_queues,
     )?;
@@ -148,7 +148,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     let tbs = identity.certificate.tbs();
     log::info!(
         name = tbs.name.as_str(),
-        networks = networks.iter().map(Prefix::to_string).collect::<Vec<_>>().join(",").as_str(),
+        addresses = addresses.iter().map(Prefix::to_string).collect::<Vec<_>>().join(",").as_str(),
         groups = tbs.groups.join(",").as_str(),
         port = sockets[0].local_addr()?.port(),
         tun = devices[0].name()?.as_str();
@@ -186,7 +186,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
         control: control_tx,
         handshakes: handshakes_tx,
         our_overlay,
-        local: PrefixSet::new(networks.iter().map(|n| Prefix::host(n.addr()))),
+        local: PrefixSet::new(addresses.iter().map(|n| Prefix::host(n.addr()))),
         mtu: usize::from(config.mtu),
         tun_uso: devices[0].udp_gso(),
         epoch: Instant::now(),
@@ -290,7 +290,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
             shut_down(&commands_tx);
             break;
         }
-        match reload(config_path, &config, &config_dir, &networks, dns_running) {
+        match reload(config_path, &config, &config_dir, &addresses, dns_running) {
             Ok(reload) => {
                 if commands_tx.send(Command::Reload(Box::new(reload))).is_err() {
                     break;
@@ -359,7 +359,7 @@ fn settings(config: &Config) -> Settings {
 }
 
 /// Read the configuration and identity again (on SIGHUP). `running` is
-/// the configuration the node was started with, with `networks` from its
+/// the configuration the node was started with, with `addresses` from its
 /// certificate: settings that only take effect on a restart are reported, and
 /// keep their old values. Host names need the DNS client, which only starts
 /// with them.
@@ -367,7 +367,7 @@ fn reload(
     path: &Path,
     running: &Config,
     config_dir: &Path,
-    networks: &[Prefix],
+    addresses: &[Prefix],
     dns_running: bool,
 ) -> io::Result<Reload> {
     let config = Config::load(path).map_err(invalid)?;
@@ -381,9 +381,9 @@ fn reload(
         sandbox::check_files(&config, config_dir)?;
     }
     let identity = load_identity(&config)?;
-    if identity.certificate.tbs().networks != networks {
+    if identity.certificate.tbs().addresses != addresses {
         return Err(invalid(
-            "the new certificate has other networks; changing them needs a restart",
+            "the new certificate has other addresses; changing them needs a restart",
         ));
     }
     let restart = [

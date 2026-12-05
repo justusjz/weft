@@ -67,8 +67,8 @@ weft ca --name "Example CA"
 weft keygen --out web1
 
 # on the CA, with web1.pub copied over: asks for the passphrase, writes web1.crt, to copy back
-# to the node
-weft sign --ca-key ca.key --public-key web1.pub --name web1 --networks fd00::2/64 --groups servers
+# to the node. Valid for a year unless --valid-for says otherwise (e.g. 15m, 12h, 1h30m, 90d)
+weft sign --ca-key ca.key --public-key web1.pub --name web1 --addresses fd00::2/64 --groups servers
 
 # check files (e.g. that the key fingerprints match on both sides)
 weft print web1.pub

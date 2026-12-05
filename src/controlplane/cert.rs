@@ -53,9 +53,9 @@ struct RawPublicKey {
 struct RawTbs {
     version: u64,
     name: String,
-    networks: Vec<serde_bytes::ByteBuf>,
+    addresses: Vec<serde_bytes::ByteBuf>,
     groups: Vec<String>,
-    not_before: u64,
+    issued_at: u64,
     not_after: u64,
     public_key: RawPublicKey,
     #[serde(with = "serde_bytes")]
@@ -66,7 +66,6 @@ struct RawTbs {
 pub enum CertError {
     Malformed,
     UnknownVersion,
-    NotYetValid,
     Expired,
     /// No configured CA with this fingerprint, or it expired.
     UnknownIssuer,
@@ -75,8 +74,8 @@ pub enum CertError {
     Blocked,
 }
 
-/// A certificate has at least one and at most this many networks.
-pub const MAX_NETWORKS: usize = 8;
+/// A certificate has at least one and at most this many addresses.
+pub const MAX_ADDRESSES: usize = 8;
 
 /// The contents of a certificate.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,10 +83,13 @@ pub struct Tbs {
     pub name: String,
     /// The node's own addresses, each with the prefix length of its
     /// network. See `address` for the one that identifies the node.
-    pub networks: Vec<Prefix>,
+    pub addresses: Vec<Prefix>,
     pub groups: Vec<String>,
+    /// Unix seconds. When the certificate was issued: only informational
+    /// (for debugging), never checked, so that a peer whose clock is a bit
+    /// behind the CA's accepts new certificates.
+    pub issued_at: u64,
     /// Unix seconds.
-    pub not_before: u64,
     pub not_after: u64,
     pub public_key: PublicKey,
 }
@@ -96,7 +98,7 @@ impl Tbs {
     /// The address that identifies the node: its first IPv6 address, or if
     /// it has none, its first IPv4 address (IPv4-mapped).
     pub fn address(&self) -> Ipv6Addr {
-        let first = |v4: bool| self.networks.iter().find(|n| n.is_ipv4() == v4);
+        let first = |v4: bool| self.addresses.iter().find(|n| n.is_ipv4() == v4);
         let network = first(false)
             .or_else(|| first(true))
             .expect("at least one network");
@@ -104,25 +106,25 @@ impl Tbs {
     }
 
     /// All of the node's own addresses.
-    pub fn addresses(&self) -> impl Iterator<Item = IpAddr> + '_ {
-        self.networks.iter().map(Prefix::addr)
+    pub fn ips(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        self.addresses.iter().map(Prefix::addr)
     }
 
     /// Whether `addr` (in the 16-byte form, IPv4 as IPv4-mapped) is one of
     /// the node's own addresses.
     pub fn has_address(&self, addr: Ipv6Addr) -> bool {
-        self.addresses().any(|a| to_mapped(a) == addr)
+        self.ips().any(|a| to_mapped(a) == addr)
     }
 }
 
-/// Whether `networks` are valid for a certificate: at least one, at most
-/// `MAX_NETWORKS`, and no address twice.
-pub fn valid_networks(networks: &[Prefix]) -> bool {
-    let distinct = networks
+/// Whether `addresses` are valid for a certificate: at least one, at most
+/// `MAX_ADDRESSES`, and no address twice.
+pub fn valid_addresses(addresses: &[Prefix]) -> bool {
+    let distinct = addresses
         .iter()
         .enumerate()
-        .all(|(i, n)| networks[..i].iter().all(|m| m.addr() != n.addr()));
-    !networks.is_empty() && networks.len() <= MAX_NETWORKS && distinct
+        .all(|(i, n)| addresses[..i].iter().all(|m| m.addr() != n.addr()));
+    !addresses.is_empty() && addresses.len() <= MAX_ADDRESSES && distinct
 }
 
 fn encode<T: Serialize>(value: &T) -> Vec<u8> {
@@ -144,20 +146,20 @@ pub struct Certificate {
 }
 
 impl Certificate {
-    /// Issue a certificate signed by `ca`. Its networks must be valid
-    /// (`valid_networks`).
+    /// Issue a certificate signed by `ca`. Its addresses must be valid
+    /// (`valid_addresses`).
     pub fn issue(tbs: Tbs, ca: &SigningKey) -> Certificate {
-        assert!(valid_networks(&tbs.networks));
+        assert!(valid_addresses(&tbs.addresses));
         let raw = RawTbs {
             version: VERSION,
             name: tbs.name.clone(),
-            networks: tbs
-                .networks
+            addresses: tbs
+                .addresses
                 .iter()
                 .map(|n| serde_bytes::ByteBuf::from(n.to_wire().to_vec()))
                 .collect(),
             groups: tbs.groups.clone(),
-            not_before: tbs.not_before,
+            issued_at: tbs.issued_at,
             not_after: tbs.not_after,
             public_key: RawPublicKey {
                 algorithm: tbs.public_key.algorithm(),
@@ -189,12 +191,12 @@ impl Certificate {
             return Err(CertError::UnknownVersion);
         }
         let tbs: RawTbs = cbor::decode(&raw.tbs).ok_or(CertError::Malformed)?;
-        let networks = tbs
-            .networks
+        let addresses = tbs
+            .addresses
             .iter()
             .map(|n| Prefix::from_wire(n))
             .collect::<Option<Vec<Prefix>>>()
-            .filter(|n| valid_networks(n))
+            .filter(|n| valid_addresses(n))
             .ok_or(CertError::Malformed)?;
         let issuer: Fingerprint = tbs.issuer.try_into().map_err(|_| CertError::Malformed)?;
         let public_key = PublicKey::new(tbs.public_key.algorithm, tbs.public_key.key)
@@ -209,9 +211,9 @@ impl Certificate {
             signature: raw.signature,
             tbs: Tbs {
                 name: tbs.name,
-                networks,
+                addresses,
                 groups: tbs.groups,
-                not_before: tbs.not_before,
+                issued_at: tbs.issued_at,
                 not_after: tbs.not_after,
                 public_key,
             },
@@ -223,9 +225,6 @@ impl Certificate {
     /// Check the certificate against the configured CAs at time `now` (Unix
     /// seconds), and return its contents if it's valid.
     pub fn verify(&self, anchors: &TrustAnchors, now: u64) -> Result<&Tbs, CertError> {
-        if now < self.tbs.not_before {
-            return Err(CertError::NotYetValid);
-        }
         if now > self.tbs.not_after {
             return Err(CertError::Expired);
         }
@@ -357,12 +356,12 @@ mod tests {
     fn tbs(key: &SigningKey) -> Tbs {
         Tbs {
             name: "node-a".into(),
-            networks: vec![
+            addresses: vec![
                 crate::util::prefix::Prefix::new("fd00::1".parse::<Ipv6Addr>().unwrap().into(), 64)
                     .unwrap(),
             ],
             groups: vec!["servers".into(), "ssh".into()],
-            not_before: NOW - 100,
+            issued_at: NOW - 100,
             not_after: NOW + 100,
             public_key: key.public_key().clone(),
         }
@@ -408,8 +407,8 @@ mod tests {
         assert!(field(&outer, "signature").is_bytes());
         let tbs: Value =
             ciborium::from_reader(field(&outer, "tbs").as_bytes().unwrap().as_slice()).unwrap();
-        let networks = field(&tbs, "networks");
-        assert!(networks.as_array().unwrap().iter().all(Value::is_bytes));
+        let addresses = field(&tbs, "addresses");
+        assert!(addresses.as_array().unwrap().iter().all(Value::is_bytes));
         assert!(field(&tbs, "issuer").is_bytes());
         assert!(field(&field(&tbs, "public_key"), "key").is_bytes());
         // the encoding adds little beyond the raw binary data; as arrays of
@@ -424,10 +423,9 @@ mod tests {
         let ca = SigningKey::generate();
         let cert = Certificate::issue(tbs(&SigningKey::generate()), &ca);
         let anchors = TrustAnchors::new([anchor(&ca)]);
-        assert_eq!(
-            cert.verify(&anchors, NOW - 101),
-            Err(CertError::NotYetValid)
-        );
+        // the issue time isn't checked: a peer whose clock is behind the
+        // CA's accepts a new certificate
+        assert!(cert.verify(&anchors, NOW - 1000).is_ok());
         assert!(cert.verify(&anchors, NOW - 100).is_ok());
         assert!(cert.verify(&anchors, NOW + 100).is_ok());
         assert_eq!(cert.verify(&anchors, NOW + 101), Err(CertError::Expired));
@@ -467,11 +465,11 @@ mod tests {
         let raw = |version: u64| RawTbs {
             version,
             name: "x".into(),
-            networks: vec![serde_bytes::ByteBuf::from(
+            addresses: vec![serde_bytes::ByteBuf::from(
                 "fd00::1/64".parse::<Prefix>().unwrap().to_wire().to_vec(),
             )],
             groups: vec![],
-            not_before: 0,
+            issued_at: 0,
             not_after: 1,
             public_key: RawPublicKey {
                 algorithm: node.public_key().algorithm(),
@@ -499,7 +497,7 @@ mod tests {
             Certificate::decode(&wrap(encode(&value))),
             Err(CertError::Malformed)
         );
-        // invalid networks: none, a wrong length, the same address twice,
+        // invalid addresses: none, a wrong length, the same address twice,
         // an IPv4-mapped address with too short a prefix, too many
         let network = |text: &str| {
             serde_bytes::ByteBuf::from(text.parse::<Prefix>().unwrap().to_wire().to_vec())
@@ -507,7 +505,7 @@ mod tests {
         let mut mapped_short = network("10.0.0.1/8");
         mapped_short[16] = 90;
         let too_many = (1..=9).map(|i| network(&format!("fd00::{i}/64"))).collect();
-        for networks in [
+        for addresses in [
             vec![],
             vec![serde_bytes::ByteBuf::from(vec![0; 16])],
             vec![network("fd00::1/64"), network("fd00::1/120")],
@@ -515,7 +513,7 @@ mod tests {
             too_many,
         ] {
             let mut bad = raw(1);
-            bad.networks = networks;
+            bad.addresses = addresses;
             assert_eq!(
                 Certificate::decode(&wrap(encode(&bad))),
                 Err(CertError::Malformed)
@@ -534,8 +532,8 @@ mod tests {
     #[test]
     fn identity_and_addresses() {
         let key = SigningKey::generate();
-        let with = |networks: &[&str]| Tbs {
-            networks: networks.iter().map(|n| n.parse().unwrap()).collect(),
+        let with = |addresses: &[&str]| Tbs {
+            addresses: addresses.iter().map(|n| n.parse().unwrap()).collect(),
             ..tbs(&key)
         };
         // the first IPv6 address, wherever it is
@@ -550,11 +548,11 @@ mod tests {
             v4.address(),
             "::ffff:10.42.0.2".parse::<Ipv6Addr>().unwrap()
         );
-        // the networks survive encoding
+        // the addresses survive encoding
         let ca = SigningKey::generate();
         let cert = Certificate::issue(both.clone(), &ca);
         let decoded = Certificate::decode(cert.as_bytes()).unwrap();
-        assert_eq!(decoded.tbs().networks, both.networks);
+        assert_eq!(decoded.tbs().addresses, both.addresses);
     }
 
     #[test]

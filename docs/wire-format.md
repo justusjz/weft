@@ -367,16 +367,16 @@ Certificate {
 TBS {
     version: 1,
     name: text,                 // human-readable
-    networks: [bstr(17)],       // the node's addresses, see below
+    addresses: [bstr(17)],       // the node's addresses, see below
     groups: [text],
-    not_before: uint,           // Unix seconds
+    issued_at: uint,            // Unix seconds, informational only
     not_after: uint,            // Unix seconds
     public_key: { algorithm: uint, key: bstr },
     issuer: bstr(32),           // fingerprint of the CA's key
 }
 ```
 
-Each entry of `networks` is one of the node's own addresses, 16 bytes, followed by the prefix
+Each entry of `addresses` is one of the node's own addresses, 16 bytes, followed by the prefix
 length of its network (one byte), counted over those 16 bytes. Addresses are encoded like this
 everywhere on the wire: an IPv4 address is IPv4-mapped (`::ffff:0:0/96`), and its prefix length
 includes the 96 bits of the mapping, so an IPv4 /24 is /120. An IPv4-mapped address with a prefix
@@ -385,6 +385,12 @@ twice. Since IPv4-mapped addresses always mean IPv4, the IPv6 addresses in `::ff
 be used (they must not appear on the wire anyway, RFC 4291). The node is identified by its first
 IPv6 address, or if it has none, by its first IPv4 address; wherever this document speaks of a
 node's overlay address, it means that one.
+
+`issued_at` is when the CA signed the certificate, for debugging (`weft print` shows it). Peers
+don't check it: a "not before" check would only reject new certificates on peers whose clock is a
+little behind the CA's, which happens all the time with short-lived certificates (e.g. 15
+minutes). It protects against nothing: whoever has the CA key can choose any times, and a stolen
+node key is limited by `not_after`.
 
 The CA signs `tbs` with the context `"weft certificate v1"` (see Algorithms). A peer only accepts a certificate with a
 version it knows; security-relevant changes to the format require a new version.
@@ -395,7 +401,7 @@ rotation. Several CAs can be trusted at the same time. A CA's fingerprint is
 `SHA-256(algorithm as 2 bytes little-endian || key)`. It only serves to find the right CA; the
 certificate's security rests on the signature check against that CA's key.
 
-A certificate is valid if its version is known, the current time is within its validity period,
+A certificate is valid if its version is known, the current time isn't after `not_after`,
 neither the certificate nor its key is blocked (see below), its issuer is a configured CA (whose
 optional expiry hasn't passed), and the signature verifies with that CA's key.
 

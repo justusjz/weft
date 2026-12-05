@@ -13,11 +13,11 @@ WORK=$(mktemp -d)
 cd "$WORK"
 "$BIN" ca --unencrypted --name "e2e CA" >/dev/null
 "$BIN" keygen --out l >/dev/null
-"$BIN" sign --ca-key ca.key --public-key l.pub --name l --networks fd00::1/64 --groups test >/dev/null
+"$BIN" sign --ca-key ca.key --public-key l.pub --name l --addresses fd00::1/64 --groups test >/dev/null
 "$BIN" keygen --out a >/dev/null
-"$BIN" sign --ca-key ca.key --public-key a.pub --name a --networks fd00::2/64,10.42.0.2/24 --groups test >/dev/null
+"$BIN" sign --ca-key ca.key --public-key a.pub --name a --addresses fd00::2/64,10.42.0.2/24 --groups test >/dev/null
 "$BIN" keygen --out b >/dev/null
-"$BIN" sign --ca-key ca.key --public-key b.pub --name b --networks 10.42.0.3/24 --groups test >/dev/null
+"$BIN" sign --ca-key ca.key --public-key b.pub --name b --addresses 10.42.0.3/24 --groups test >/dev/null
 for n in l a b; do
   cat > $n.toml <<CONF
 listen = "[::]:4242"

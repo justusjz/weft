@@ -38,12 +38,12 @@ const WORK_ITEM_BYTES: usize = 64 * 1024;
 const BACKOFF: Duration = Duration::from_micros(50);
 
 /// Create the TUN device with `queues` queues (each a separate descriptor,
-/// for a separate I/O thread), and the addresses of `networks` (from our
+/// for a separate I/O thread), and `addresses` (from our
 /// certificate). Fails if offloading isn't available, since the data plane
 /// relies on virtio-net headers.
 pub fn create_device(
     name: Option<&str>,
-    networks: &[Prefix],
+    addresses: &[Prefix],
     mtu: u16,
     queues: usize,
 ) -> io::Result<Vec<Arc<SyncDevice>>> {
@@ -52,7 +52,7 @@ pub fn create_device(
         .offload(true)
         .multi_queue(queues > 1);
     // the builder takes one IPv4 address; further ones are added below
-    let ipv4: Vec<(Ipv4Addr, u8)> = networks
+    let ipv4: Vec<(Ipv4Addr, u8)> = addresses
         .iter()
         .filter_map(|n| match n.addr() {
             IpAddr::V4(a) => Some((a, n.len())),
@@ -62,7 +62,7 @@ pub fn create_device(
     if let Some(&(addr, len)) = ipv4.first() {
         builder = builder.ipv4(addr, len, None);
     }
-    for network in networks {
+    for network in addresses {
         if let IpAddr::V6(addr) = network.addr() {
             builder = builder.ipv6(addr, network.len());
         }

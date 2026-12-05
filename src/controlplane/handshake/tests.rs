@@ -30,9 +30,9 @@ fn identity_with(ca: &SigningKey, address: &str, not_after: u64) -> Identity {
     let certificate = Certificate::issue(
         Tbs {
             name: address.into(),
-            networks: vec![crate::util::prefix::Prefix::new(ip(address).into(), 64).unwrap()],
+            addresses: vec![crate::util::prefix::Prefix::new(ip(address).into(), 64).unwrap()],
             groups: vec!["test".into()],
-            not_before: NOW - 1000,
+            issued_at: NOW - 1000,
             not_after,
             public_key: key.public_key().clone(),
         },
@@ -111,9 +111,9 @@ fn conservative_algorithms() {
         let certificate = Certificate::issue(
             Tbs {
                 name: address.into(),
-                networks: vec![crate::util::prefix::Prefix::new(ip(address).into(), 64).unwrap()],
+                addresses: vec![crate::util::prefix::Prefix::new(ip(address).into(), 64).unwrap()],
                 groups: vec!["test".into()],
-                not_before: NOW - 1000,
+                issued_at: NOW - 1000,
                 not_after: NOW + 1000,
                 public_key: key.public_key().clone(),
             },

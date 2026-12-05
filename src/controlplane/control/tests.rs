@@ -143,24 +143,24 @@ struct NodeSpec {
     accepted_suites: Vec<Suite>,
     /// The TUN MTU, which determines the AEAD's packet limit.
     mtu: usize,
-    /// The certificate's networks; empty: just `overlay`/64. Otherwise,
+    /// The certificate's addresses; empty: just `overlay`/64. Otherwise,
     /// `overlay` must be the address that identifies the node.
-    networks: Vec<&'static str>,
+    addresses: Vec<&'static str>,
 }
 
 impl NodeSpec {
-    fn networks(&self) -> Vec<Prefix> {
-        if self.networks.is_empty() {
+    fn addresses(&self) -> Vec<Prefix> {
+        if self.addresses.is_empty() {
             let overlay: Ipv6Addr = self.overlay.parse().unwrap();
             vec![Prefix::new(overlay.into(), 64).unwrap()]
         } else {
-            self.networks.iter().map(|n| n.parse().unwrap()).collect()
+            self.addresses.iter().map(|n| n.parse().unwrap()).collect()
         }
     }
 
     /// The node's first IPv4 address.
     fn ipv4(&self) -> Ipv4Addr {
-        self.networks()
+        self.addresses()
             .iter()
             .find_map(|n| match n.addr() {
                 IpAddr::V4(a) => Some(a),
@@ -206,7 +206,7 @@ fn spec(
         suite: Suite::MlKem768X25519,
         accepted_suites: vec![Suite::MlKem768X25519],
         mtu: MTU,
-        networks: vec![],
+        addresses: vec![],
     }
 }
 
@@ -217,9 +217,9 @@ fn make_identity(cas: &[SigningKey], spec: &NodeSpec) -> Identity {
     let certificate = Certificate::issue(
         Tbs {
             name: spec.overlay.into(),
-            networks: spec.networks(),
+            addresses: spec.addresses(),
             groups: spec.groups.iter().map(|g| g.to_string()).collect(),
-            not_before: real_now - 1000,
+            issued_at: real_now - 1000,
             not_after: real_now + 10 * 86_400,
             public_key: key.public_key().clone(),
         },
@@ -292,7 +292,7 @@ fn make_node(cas: &[SigningKey], spec: NodeSpec, start: Instant) -> Node {
         control: control_tx,
         handshakes: handshakes_tx,
         our_overlay: overlay,
-        local: PrefixSet::new(spec.networks().iter().map(|n| Prefix::host(n.addr()))),
+        local: PrefixSet::new(spec.addresses().iter().map(|n| Prefix::host(n.addr()))),
         mtu: MTU,
         tun_uso: true,
         epoch: start,
@@ -1108,7 +1108,7 @@ fn lighthouse_introduces_peers() {
 
 /// Nodes with IPv6 and IPv4 addresses: fd00::x and 10.42.0.x.
 fn dual_stack(i: usize, spec: &mut NodeSpec) {
-    spec.networks = [
+    spec.addresses = [
         vec!["fd00::1/64", "10.42.0.1/24"],
         vec!["fd00::2/64", "10.42.0.2/24"],
         vec!["fd00::3/64", "10.42.0.3/24"],
@@ -1144,7 +1144,7 @@ fn ipv4_only_nodes() {
     let mut sim = lighthouse_net(|i, spec| {
         if i > 0 {
             spec.overlay = ["", "::ffff:10.42.0.2", "::ffff:10.42.0.3"][i];
-            spec.networks = vec![["", "10.42.0.2/24", "10.42.0.3/24"][i]];
+            spec.addresses = vec![["", "10.42.0.2/24", "10.42.0.3/24"][i]];
         }
     });
     sim.advance(Duration::from_secs(1));

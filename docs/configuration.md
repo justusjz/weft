@@ -83,7 +83,7 @@ PMULL extensions on ARM64), so by default it is only offered and accepted on suc
 always be listed, so that any two nodes can talk to each other.
 
 The node's addresses come from its certificate, which lists them with the prefix lengths of their
-networks (`weft sign --networks fd00::2/64,10.42.0.2/24`): the TUN device gets all of them, and
+addresses (`weft sign --addresses fd00::2/64,10.42.0.2/24`): the TUN device gets all of them, and
 routes to their networks. A node can have IPv6 addresses, IPv4 addresses, or both; it only
 accepts traffic to its own addresses. Its first IPv6 address (or without one, its first IPv4
 address) identifies it, e.g. in logs. Other nodes reach it at any of its addresses, and the
@@ -246,7 +246,7 @@ error and keeps running with the old configuration. Otherwise:
 
 These need a restart, and keep their old values until then (Weft logs a warning): `listen`,
 `tun_name`, `mtu`, `threads`, `udp_sockets`, `tun_queues`, `lock_memory` and `sandbox`. A new
-certificate with other networks is rejected; changing them needs a restart, too.
+certificate with other addresses is rejected; changing them needs a restart, too.
 
 ## Logs
 
