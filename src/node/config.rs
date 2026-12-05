@@ -198,6 +198,10 @@ pub struct FirewallRule {
     pub port: Option<u16>,
     pub groups: Option<Vec<String>>,
     pub cidrs: Option<Vec<String>>,
+    /// Our side's address must be in one of these prefixes (inbound: the
+    /// destination, outbound: the source). Absent: one of our own
+    /// addresses; served networks need it.
+    pub local_cidrs: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -451,7 +455,7 @@ impl Config {
                     "a rule has either groups or cidrs; for both, write two rules: {rule:?}"
                 ));
             }
-            for cidr in rule.cidrs.iter().flatten() {
+            for cidr in rule.cidrs.iter().chain(&rule.local_cidrs).flatten() {
                 cidr.parse::<Prefix>()?;
             }
         }
@@ -527,6 +531,11 @@ impl Config {
                         ),
                         (None, None) => Peers::All,
                     },
+                    // validated when loading
+                    local: r
+                        .local_cidrs
+                        .as_ref()
+                        .map(|c| c.iter().map(|c| c.parse().unwrap()).collect()),
                 })
                 .collect()
         };
@@ -650,6 +659,7 @@ groups = ["databases"]
                 port: Some(22),
                 groups: Some(vec!["admins".into()]),
                 cidrs: None,
+                local_cidrs: None,
             }
         );
         let rules = c.rules().inbound;
@@ -669,6 +679,33 @@ groups = ["databases"]
             (Action::Reject, Action::Drop)
         );
         assert!(c.rules().reject_inbound && !c.rules().reject_outbound);
+    }
+
+    #[test]
+    fn local_cidrs() {
+        let c = Config::parse(
+            r#"
+listen = "0.0.0.0:4242"
+certificate = "a.crt"
+key = "a.key"
+ca = ["ca.crt"]
+
+[[inbound]]
+proto = "tcp"
+port = 443
+local_cidrs = ["192.168.1.0/24"]
+"#,
+        )
+        .unwrap();
+        let rules = c.rules().inbound;
+        assert_eq!(
+            rules[0].local,
+            Some(vec!["192.168.1.0/24".parse().unwrap()])
+        );
+        assert!(
+            Config::parse(&EXAMPLE.replace("cidrs = [\"fd00::/120\"]", "local_cidrs = [\"x\"]"))
+                .is_err()
+        );
     }
 
     #[test]

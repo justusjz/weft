@@ -1708,6 +1708,7 @@ mod tests {
                 protocol: crate::dataplane::firewall::Protocol::Tcp,
                 port: Some(443),
                 peers: crate::dataplane::firewall::Peers::All,
+                local: None,
             }],
             reject_outbound: true,
             ..crate::dataplane::firewall::Rules::default()

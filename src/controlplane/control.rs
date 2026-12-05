@@ -718,8 +718,11 @@ impl Control {
                 info.valid_until = certificate.valid_until(&self.identity.anchors);
                 let tbs = certificate.tbs();
                 let addresses: Vec<IpAddr> = tbs.ips().collect();
-                info.tunnel
-                    .set_rules(self.rules.for_addresses(&addresses, &tbs.groups));
+                info.tunnel.set_rules(self.rules.for_addresses(
+                    &addresses,
+                    &tbs.groups,
+                    &self.shared.local,
+                ));
             }
         }
 
@@ -1524,7 +1527,9 @@ impl Control {
             id: tunnel_id,
             remote_id: TunnelId::from_raw(established.remote_tunnel_id),
             peer_overlay: peer,
-            rules: self.rules.for_addresses(&addresses, &tbs.groups),
+            rules: self
+                .rules
+                .for_addresses(&addresses, &tbs.groups, &self.shared.local),
             addresses: addresses.clone(),
             endpoint,
             algorithm: established.aead,

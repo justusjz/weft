@@ -19,7 +19,7 @@ use std::{
     sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
-use crate::util::prefix::Prefix;
+use crate::util::prefix::{Prefix, PrefixSet};
 
 const NEXT_HOP_BY_HOP: u8 = 0;
 const NEXT_TCP: u8 = 6;
@@ -76,6 +76,11 @@ pub struct Rule {
     /// peer's for outbound rules. `None` for any.
     pub port: Option<u16>,
     pub peers: Peers,
+    /// Our side's address must be in one of these (inbound: the
+    /// destination, outbound: the source). `None`: one of our own
+    /// addresses, so that the networks behind us (see `serve`) are only
+    /// reachable through rules that name them.
+    pub local: Option<Vec<Prefix>>,
 }
 
 /// The configured rules.
@@ -91,16 +96,24 @@ pub struct Rules {
 }
 
 impl Rules {
-    /// The rules for a peer with only this address, and these groups.
+    /// The rules for a peer with only this address, and these groups, for
+    /// a node with any address.
     #[cfg(test)]
     pub fn for_peer(&self, overlay: Ipv6Addr, groups: &[String]) -> PeerRules {
-        self.for_addresses(&[overlay.into()], groups)
+        let any = PrefixSet::new(["::/0".parse().unwrap(), "0.0.0.0/0".parse().unwrap()]);
+        self.for_addresses(&[overlay.into()], groups, &any)
     }
 
     /// The rules for a peer with these addresses (its own, from its
     /// certificate) and groups. A rule's `cidrs` apply if any of the
-    /// addresses is in them.
-    pub fn for_addresses(&self, addresses: &[IpAddr], groups: &[String]) -> PeerRules {
+    /// addresses is in them. `own` are our own addresses, which rules
+    /// without `local` are for.
+    pub fn for_addresses(
+        &self,
+        addresses: &[IpAddr],
+        groups: &[String],
+        own: &PrefixSet,
+    ) -> PeerRules {
         let allow = |rules: &[Rule]| {
             let mut allow = Vec::new();
             for rule in rules {
@@ -109,8 +122,13 @@ impl Rules {
                     Peers::Groups(g) => g.iter().any(|g| groups.contains(g)),
                     Peers::Cidrs(c) => c.iter().any(|c| addresses.iter().any(|&a| c.contains(a))),
                 };
-                if applies && !allow.contains(&(rule.protocol, rule.port)) {
-                    allow.push((rule.protocol, rule.port));
+                let local = match &rule.local {
+                    Some(prefixes) => PrefixSet::new(prefixes.iter().copied()),
+                    None => own.clone(),
+                };
+                let entry = (rule.protocol, rule.port, local);
+                if applies && !allow.contains(&entry) {
+                    allow.push(entry);
                 }
             }
             AllowList(allow)
@@ -124,9 +142,10 @@ impl Rules {
     }
 }
 
-/// Protocol and port pairs a peer's packets may have in one direction.
+/// Protocol and port pairs a peer's packets may have in one direction, each
+/// with the addresses our side may have.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct AllowList(Vec<(Protocol, Option<u16>)>);
+struct AllowList(Vec<(Protocol, Option<u16>, PrefixSet)>);
 
 /// The rules for one peer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -143,35 +162,44 @@ impl PeerRules {
     #[cfg(any(test, feature = "insecure-test-mode"))]
     pub fn allow_all() -> PeerRules {
         PeerRules {
-            inbound: AllowList(vec![(Protocol::Any, None)]),
+            inbound: AllowList(vec![(
+                Protocol::Any,
+                None,
+                PrefixSet::new(["::/0".parse().unwrap(), "0.0.0.0/0".parse().unwrap()]),
+            )]),
             outbound: None,
             reject_inbound: false,
             reject_outbound: false,
         }
     }
 
-    /// Whether an inbound packet with this flow passes the rules.
-    pub fn allows_inbound(&self, flow: &Flow) -> bool {
-        self.inbound.allows(flow)
+    /// Whether an inbound packet with this flow, to our address `local`,
+    /// passes the rules.
+    pub fn allows_inbound(&self, flow: &Flow, local: IpAddr) -> bool {
+        self.inbound.allows(flow, local)
     }
 
     pub fn has_outbound_rules(&self) -> bool {
         self.outbound.is_some()
     }
 
-    /// Whether an outgoing packet with this flow passes the rules.
-    pub fn allows_outbound(&self, flow: &Flow) -> bool {
-        self.outbound.as_ref().is_none_or(|o| o.allows(flow))
+    /// Whether an outgoing packet with this flow, from our address
+    /// `local`, passes the rules.
+    pub fn allows_outbound(&self, flow: &Flow, local: IpAddr) -> bool {
+        self.outbound.as_ref().is_none_or(|o| o.allows(flow, local))
     }
 }
 
 impl AllowList {
-    /// Rules match the protocol and the flow's destination port.
-    fn allows(&self, flow: &Flow) -> bool {
+    /// Rules match the protocol, the flow's destination port, and our
+    /// side's address.
+    fn allows(&self, flow: &Flow, local: IpAddr) -> bool {
         let allow = &self.0;
         let matches = |protocol: Protocol, port: Option<u16>| {
-            allow.iter().any(|&(p, rule_port)| {
-                (p == Protocol::Any || p == protocol) && (rule_port.is_none() || rule_port == port)
+            allow.iter().any(|(p, rule_port, ours)| {
+                (*p == Protocol::Any || *p == protocol)
+                    && (rule_port.is_none() || *rule_port == port)
+                    && ours.contains(local)
             })
         };
         match *flow {
@@ -184,7 +212,9 @@ impl AllowList {
                 matches(protocol, Some(dst))
             }
             Flow::IcmpEcho { .. } | Flow::IcmpOther => matches(Protocol::Icmp, None),
-            Flow::Other { .. } => allow.contains(&(Protocol::Any, None)),
+            Flow::Other { .. } => allow.iter().any(|(p, port, ours)| {
+                *p == Protocol::Any && port.is_none() && ours.contains(local)
+            }),
             // errors are needed (e.g. Packet Too Big), but only about
             // packets between the same two nodes (see `Flow::IcmpError`);
             // fragments after the first can't be reassembled without it,
@@ -478,8 +508,11 @@ impl Conntrack {
     /// An outgoing packet to `peer`: whether it passes. Tracks its
     /// connection if the replies wouldn't pass the inbound rules.
     pub fn outgoing(&self, ends: Ends, flow: &Flow, rules: &PeerRules, tick: u64) -> bool {
-        if rules.allows_outbound(flow) {
-            if flow.reply().is_some_and(|r| !rules.allows_inbound(&r)) {
+        if rules.allows_outbound(flow, ends.local) {
+            if flow
+                .reply()
+                .is_some_and(|r| !rules.allows_inbound(&r, ends.local))
+            {
                 self.track(ends, flow, true, tick);
             }
             true
@@ -492,8 +525,11 @@ impl Conntrack {
     /// An inbound packet from `peer`: whether it passes. Tracks its
     /// connection if the replies wouldn't pass the outbound rules.
     pub fn inbound(&self, ends: Ends, flow: &Flow, rules: &PeerRules, tick: u64) -> bool {
-        if rules.allows_inbound(flow) {
-            if flow.reply().is_some_and(|r| !rules.allows_outbound(&r)) {
+        if rules.allows_inbound(flow, ends.local) {
+            if flow
+                .reply()
+                .is_some_and(|r| !rules.allows_outbound(&r, ends.local))
+            {
                 self.track(ends, flow, false, tick);
             }
             true
@@ -942,6 +978,7 @@ mod tests {
                 protocol: Protocol::Tcp,
                 port: Some(22),
                 peers: Peers::All,
+                local: None,
             }],
             ..Rules::default()
         }
@@ -998,16 +1035,19 @@ mod tests {
                     protocol: Protocol::Tcp,
                     port: Some(22),
                     peers: Peers::Groups(vec!["admins".into()]),
+                    local: None,
                 },
                 Rule {
                     protocol: Protocol::Icmp,
                     port: None,
                     peers: Peers::All,
+                    local: None,
                 },
                 Rule {
                     protocol: Protocol::Udp,
                     port: Some(53),
                     peers: Peers::Cidrs(vec!["fd00::/127".parse().unwrap()]),
+                    local: None,
                 },
             ],
             ..Rules::default()
@@ -1019,36 +1059,82 @@ mod tests {
         let admin = rules().for_peer(PEER, &["admins".into()]);
         let other = rules().for_peer(PEER, &["servers".into()]);
         let in_cidr = rules().for_peer("fd00::1".parse().unwrap(), &[]);
-        assert!(admin.allows_inbound(&tcp(1000, 22)));
-        assert!(!other.allows_inbound(&tcp(1000, 22)));
-        assert!(!admin.allows_inbound(&tcp(1000, 23)));
+        assert!(admin.allows_inbound(&tcp(1000, 22), US.into()));
+        assert!(!other.allows_inbound(&tcp(1000, 22), US.into()));
+        assert!(!admin.allows_inbound(&tcp(1000, 23), US.into()));
         let ping = Flow::IcmpEcho {
             request: true,
             id: 1,
         };
-        assert!(other.allows_inbound(&ping) && admin.allows_inbound(&ping));
+        assert!(other.allows_inbound(&ping, US.into()) && admin.allows_inbound(&ping, US.into()));
         let dns = Flow::Ports {
             proto: NEXT_UDP,
             src: 4000,
             dst: 53,
         };
-        assert!(in_cidr.allows_inbound(&dns) && !admin.allows_inbound(&dns));
+        assert!(in_cidr.allows_inbound(&dns, US.into()) && !admin.allows_inbound(&dns, US.into()));
         // TCP rules don't allow UDP
-        assert!(!admin.allows_inbound(&Flow::Ports {
-            proto: NEXT_UDP,
-            src: 1000,
-            dst: 22
-        }));
+        assert!(!admin.allows_inbound(
+            &Flow::Ports {
+                proto: NEXT_UDP,
+                src: 1000,
+                dst: 22
+            },
+            US.into()
+        ));
         // other protocols need an "any" rule without port
-        assert!(!admin.allows_inbound(&Flow::Other { proto: 59 }));
-        assert!(PeerRules::allow_all().allows_inbound(&Flow::Other { proto: 59 }));
+        assert!(!admin.allows_inbound(&Flow::Other { proto: 59 }, US.into()));
+        assert!(PeerRules::allow_all().allows_inbound(&Flow::Other { proto: 59 }, US.into()));
         // always
         let nothing = PeerRules::default();
-        assert!(nothing.allows_inbound(&Flow::IcmpError { reverse: true }));
-        assert!(nothing.allows_inbound(&Flow::Fragment));
+        assert!(nothing.allows_inbound(&Flow::IcmpError { reverse: true }, US.into()));
+        assert!(nothing.allows_inbound(&Flow::Fragment, US.into()));
         // but not errors about other packets
-        assert!(!PeerRules::allow_all().allows_inbound(&Flow::IcmpError { reverse: false }));
-        assert!(!nothing.allows_inbound(&ping));
+        assert!(
+            !PeerRules::allow_all().allows_inbound(&Flow::IcmpError { reverse: false }, US.into())
+        );
+        assert!(!nothing.allows_inbound(&ping, US.into()));
+    }
+
+    #[test]
+    fn rules_are_for_our_own_addresses_unless_they_name_others() {
+        let lan: Prefix = "192.168.1.0/24".parse().unwrap();
+        let rules = Rules {
+            inbound: vec![
+                Rule {
+                    protocol: Protocol::Tcp,
+                    port: Some(22),
+                    peers: Peers::All,
+                    local: None,
+                },
+                Rule {
+                    protocol: Protocol::Tcp,
+                    port: Some(443),
+                    peers: Peers::All,
+                    local: Some(vec![lan]),
+                },
+            ],
+            ..Rules::default()
+        };
+        let own = PrefixSet::new([Prefix::host(US), "10.42.0.1/32".parse().unwrap()]);
+        let r = rules.for_addresses(&[PEER.into()], &[], &own);
+        let host: IpAddr = "192.168.1.5".parse().unwrap();
+        // SSH to our own addresses only, not to the network behind us
+        assert!(r.allows_inbound(&tcp(1000, 22), US.into()));
+        assert!(r.allows_inbound(&tcp(1000, 22), "10.42.0.1".parse().unwrap()));
+        assert!(!r.allows_inbound(&tcp(1000, 22), host));
+        // HTTPS only to the network behind us
+        assert!(r.allows_inbound(&tcp(1000, 443), host));
+        assert!(!r.allows_inbound(&tcp(1000, 443), US.into()));
+        // and through conntrack: a connection to the host, replies from it
+        let ct = Conntrack::new(100, 100);
+        let to_host = Ends {
+            peer: PEER,
+            local: host,
+            remote: "10.42.0.2".parse().unwrap(),
+        };
+        assert!(ct.inbound(to_host, &tcp(1000, 443), &r, 0));
+        assert!(!ct.inbound(to_host, &tcp(1000, 22), &r, 0));
     }
 
     #[test]
@@ -1180,17 +1266,20 @@ mod tests {
                     protocol: Protocol::Tcp,
                     port: Some(22),
                     peers: Peers::All,
+                    local: None,
                 },
                 Rule {
                     protocol: Protocol::Icmp,
                     port: None,
                     peers: Peers::All,
+                    local: None,
                 },
             ],
             outbound: vec![Rule {
                 protocol: Protocol::Tcp,
                 port: Some(5432),
                 peers: Peers::Groups(vec!["databases".into()]),
+                local: None,
             }],
             ..Rules::default()
         }
@@ -1272,11 +1361,13 @@ mod tests {
                     protocol: Protocol::Tcp,
                     port: Some(22),
                     peers: Peers::All,
+                    local: None,
                 }],
                 outbound: vec![Rule {
                     protocol: Protocol::Tcp,
                     port: Some(443),
                     peers: Peers::All,
+                    local: None,
                 }],
                 reject_inbound: reject,
                 reject_outbound: reject,

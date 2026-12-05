@@ -176,6 +176,7 @@ fn allow_all() -> Rules {
             protocol: Protocol::Any,
             port: None,
             peers: Peers::All,
+            local: None,
         }],
         outbound: vec![],
         ..Rules::default()
@@ -1369,6 +1370,7 @@ fn tcp_rule(port: u16, peers: Peers) -> Rule {
         protocol: Protocol::Tcp,
         port: Some(port),
         peers,
+        local: None,
     }
 }
 

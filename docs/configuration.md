@@ -203,6 +203,7 @@ Each rule has these keys:
 | `port` | Destination port (TCP and UDP only): ours for inbound rules, the peer's for outbound rules. Absent: all ports |
 | `groups` | The rule applies to peers with any of these certificate groups |
 | `cidrs` | The rule applies to peers with any of their addresses in any of these prefixes (IPv4 or IPv6), e.g. `["fd00::/120"]` |
+| `local_cidrs` | Our side's address must be in one of these prefixes: the destination for inbound rules, the source for outbound rules, e.g. `["192.168.1.0/24"]`. Absent: one of this node's own addresses. So a rule without it never lets anything through to networks behind the node (see `serve`) |
 
 A rule has either `groups` or `cidrs`, or neither (then it applies to every peer). To allow both
 some groups and some prefixes, write two rules.
