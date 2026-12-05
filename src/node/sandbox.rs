@@ -161,6 +161,12 @@ fn masked(index: u8, mask: u64, value: u64) -> SeccompCondition {
     .expect("valid condition")
 }
 
+/// A condition on the 32-bit argument `index`: `arg == value`.
+fn int_eq(index: u8, value: u64) -> SeccompCondition {
+    SeccompCondition::new(index, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, value)
+        .expect("valid condition")
+}
+
 fn rule(conditions: Vec<SeccompCondition>) -> SeccompRule {
     SeccompRule::new(conditions).expect("valid rule")
 }
@@ -245,6 +251,21 @@ fn seccomp() -> io::Result<()> {
     // clone3 takes its flags in memory, out of the filter's reach: it fails
     // with ENOSYS (second filter), and the C library falls back to clone
     rules.insert(libc::SYS_clone3, Vec::new());
+    // papaya's memory reclamation (seize) queries and registers private
+    // expedited barriers when a map is created, and issues one whenever a
+    // batch of retired entries fills up, i.e. only under load. They only
+    // affect this process's threads.
+    rules.insert(
+        libc::SYS_membarrier,
+        [
+            libc::MEMBARRIER_CMD_QUERY,
+            libc::MEMBARRIER_CMD_PRIVATE_EXPEDITED,
+            libc::MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED,
+        ]
+        .into_iter()
+        .map(|cmd| rule(vec![int_eq(0, cmd as u64), int_eq(1, 0)]))
+        .collect(),
+    );
     // abort() signals its own process, nothing else
     let pid = std::process::id() as u64;
     rules.insert(libc::SYS_tgkill, vec![rule(vec![masked(0, u64::MAX, pid)])]);
@@ -308,6 +329,12 @@ mod tests {
         // reading in the directory works, elsewhere it doesn't
         assert_eq!(fs::read_to_string(dir.join("allowed")).unwrap(), "yes");
         assert!(fs::read_to_string("/etc/hostname").is_err());
+        // papaya's barriers: creating a map queries and registers them,
+        // retiring enough entries issues one
+        let map = papaya::HashMap::new();
+        for i in 0..10_000u32 {
+            map.pin().insert(i % 16, i);
+        }
         eprintln!("checks passed");
         // opening a file for writing is outside the allowlist: killed
         let _ = fs::write(dir.join("new"), "no");
