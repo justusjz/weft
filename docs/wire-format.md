@@ -59,10 +59,25 @@ Each message is split into fragments, which are sent as packets of kind `FRAGMEN
 | 30     | 2     | Fragment count                            |
 | 32     | ≤1200 | Fragment payload                          |
 
-All fragments of a message except the last one carry exactly 1200 bytes of payload, so that every
-fragment fits into 1232 bytes of UDP payload, the minimum guaranteed by IPv6. The fragment count
-must be the same in all fragments of a message. Implementations may limit the size of messages
-they accept (by default 1 MiB).
+All fragments of a message except the last one carry the same amount of payload, between 512 and
+1200 bytes; the last one carries at least one byte (unless it is the only one), and no more than
+the others. The fragment count must be the same in all fragments of a message. A message is
+fragmented the same way on all of a handshake's paths, since the receiver combines fragments from
+all of them (see Endpoints).
+
+Senders use 1200 bytes, so that every fragment fits into 1232 bytes of UDP payload, the minimum
+guaranteed by IPv6, except when a handshake includes a path through a relay: relayed handshake
+packets are 51 bytes larger plus padding (see Relays), which would exceed an IP packet of 1280
+bytes. So an initiator that sends message 1 through a relay (among other candidates or alone) uses
+1100 bytes for messages 1 and 3, which makes a relayed fragment an IPv6 packet of 1232 bytes. The
+responder uses the size of message 1's fragments for message 2 (if message 1 was a single
+fragment, 1100 bytes if one of its endpoints is a relay, 1200 otherwise).
+
+Receivers learn the size from the first fragment other than the last that arrives, and drop
+fragments that don't match it, as well as a first such fragment that is smaller than a last one
+that arrived before; as with fragments that differ in content, the first copy counts (see
+Injection). Implementations may limit the size of messages they accept (by default 1 MiB), and
+drop fragments whose count and size imply a larger message.
 
 ### Acknowledgements
 
@@ -399,7 +414,14 @@ version it knows; security-relevant changes to the format require a new version.
 
 CAs are not certificates: a CA is a trust anchor, configured locally on every peer, consisting of
 a signature algorithm, a public key, and optionally a name and an expiry time for planned
-rotation. Several CAs can be trusted at the same time. A CA's fingerprint is
+rotation. Several CAs can be trusted at the same time.
+
+There are no certificate chains (intermediate CAs), and there won't be: with post-quantum
+signatures, every certificate in a chain adds kilobytes to every handshake (an SLH-DSA-128s
+signature alone is 7952 bytes), and handshakes are frequent (every tunnel is rekeyed every 15
+minutes). A CA that signs certificates directly is a trust anchor itself. Rotating a CA, or
+replacing one whose key leaked, means configuring the new CA on every peer, then removing the
+old one (see Lifecycle). A CA's fingerprint is
 `SHA-256(algorithm as 2 bytes little-endian || key)`. It only serves to find the right CA; the
 certificate's security rests on the signature check against that CA's key.
 
@@ -475,7 +497,7 @@ a node whose renewal happened to lose until its old certificate expires.
 
 ### Messages
 
-All messages are CBOR maps with the field names given here.
+All messages are CBOR maps with the field names given here (text keys).
 
 ```
 Message 1 (I → R) {
@@ -521,6 +543,22 @@ bytes little-endian (so that the same bytes can't be split into parts in two way
 
 (Both as described in Algorithms, i.e. with the context's length and the algorithm ID.)
 
+#### Extensions
+
+Message 1 and `Body2` ignore fields they don't know, so that later versions can add optional
+fields without a new handshake version, which would need every node to accept it before any node
+may send it (see Rejections). This is safe because both signatures cover the exact bytes of both:
+nobody else can add or strip a field on the way, the transcripts just wouldn't match. Every key
+must still be a text string, and occur only once; otherwise the message is malformed.
+
+A feature that needs both sides is requested in message 1 and confirmed in `Body2`, and only
+used once confirmed, like the pre-shared key (see Pre-Shared Keys): an older responder ignores the
+request and confirms nothing. Fields in `Body2` that don't answer a request can only be
+informational: message 3 shows that the initiator received them, not that it understood them. The outer map of message 2 and
+message 3 don't ignore unknown fields: the responder's signature doesn't cover the former, and no
+signature covers the latter. Certificates don't either (see Certificates): an older peer that
+ignored a new restriction would accept more than the CA meant.
+
 ### Processing
 
 The responder, on message 1:
@@ -558,6 +596,9 @@ th      = H(msg1, msg2)
 key_I→R = HKDF-Expand(prk, "weft v1 initiator to responder" || th, 32)
 key_R→I = HKDF-Expand(prk, "weft v1 responder to initiator" || th, 32)
 ```
+
+The keys are 32 bytes long, the key size of both AEADs specified here; an AEAD with a different
+key size would use its own.
 
 The shared secrets go into Extract, the transcript into Expand. Since the transcript contains all
 public keys and ciphertexts, the keys are bound to them. If `psk` in message 2 is true, the
@@ -681,7 +722,8 @@ format of all data packets is this (all integers little-endian):
 | 16     | n    | Payload (encrypted)                   |
 | 16 + n | 16   | Authentication tag                    |
 
-That makes 32 bytes of overhead on top of UDP. The ciphertext starts at a 16-byte aligned offset.
+That makes 32 bytes of overhead on top of UDP, with the AEADs specified here. Key, nonce and tag
+sizes belong to the AEAD; a later one may define others. The ciphertext starts at a 16-byte aligned offset.
 
 Flags:
 
@@ -845,8 +887,8 @@ of unknown types are dropped.
 |-----|-----------|--------------------------------------------------------------------------|
 | 0   | `type`    | uint                                                                     |
 | 1   | `overlay` | bstr, an overlay address (16 bytes)                                      |
-| 2   | `addrs`   | array of bstr, underlay addresses: IPv6 address (IPv4 as IPv4-mapped) and port in big endian (18 bytes each), at most 8 |
-| 3   | `relays`  | array of bstr, overlay addresses (16 bytes each), at most 8; optional, absent means empty |
+| 2   | `addrs`   | array of bstr, underlay addresses: IPv6 address (IPv4 as IPv4-mapped) and port in big endian (18 bytes each), at most 8 used |
+| 3   | `relays`  | array of bstr, overlay addresses (16 bytes each), at most 8 used; optional, absent means empty |
 | 4   | `node`    | bstr, an overlay address (16 bytes); optional, absent means the same as `overlay` |
 
 | Type | Message  | Fields             | Direction           |
@@ -867,7 +909,8 @@ endpoint. Receiving a Probe never moves the endpoint either (see Roaming); the a
 prober's endpoint like any other packet. See Path Migration for how Probes are used.
 
 A message is malformed (and dropped) if a field its type needs is missing or has the wrong
-encoding.
+encoding. Senders put at most 8 entries into a list; receivers use the first 8, and ignore any
+further entries without looking at them, so that a later version can raise the limit.
 
 ### Closing Tunnels
 
@@ -919,7 +962,7 @@ answers (see Endpoints), and nodes the lighthouse asks to punch send PUNCH packe
 Hole Punching). Trying all addresses at once avoids a round trip per connection, which is why
 Weft accepts this, within limits:
 
-- Lists have at most 8 entries (addresses, and likewise relays), more than honest nodes need
+- Only 8 entries of a list are used (addresses, and likewise relays), more than honest nodes need
   (the address the lighthouse sees, port forwardings, LAN addresses). So a node that others want
   to reach can make each of them send at most about 8 times its message 1 (a few KB, about 25 KB
   with the conservative algorithms) per retransmission to addresses of its choice, and only
