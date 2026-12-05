@@ -368,6 +368,11 @@ struct Peer {
     relays: Vec<Ipv6Addr>,
     /// Looking for a direct path, while the tunnel is relayed.
     probing: Option<Probing>,
+    /// After a handshake as initiator failed: no new one before this, as if
+    /// it had run until it gave up. A rejection ends a handshake at once,
+    /// and whatever asked for the tunnel (e.g. lookups, every second)
+    /// would start the next one right away.
+    retry_at: Option<Instant>,
 }
 
 /// Looking for a direct path while the tunnel to a peer is relayed (see
@@ -1259,8 +1264,10 @@ impl Control {
             peer, candidates, ..
         } = session.role
         {
+            let retry_at = session.transport.started() + self.transport_config.give_up;
             if let Some(p) = self.peers.get_mut(&peer) {
                 p.initiating.retain(|h| h != id);
+                p.retry_at = Some(retry_at);
             }
             let remaining: Vec<Endpoint> = match bad {
                 Some(bad) => candidates
@@ -1305,6 +1312,16 @@ impl Control {
             .get(&peer)
             .is_some_and(|p| !p.initiating.is_empty())
         {
+            return;
+        }
+        if self
+            .peers
+            .get(&peer)
+            .and_then(|p| p.retry_at)
+            .is_some_and(|t| now < t)
+        {
+            // its queued packets are dropped: nothing would ask again
+            self.unreachable(peer, "handshake failed recently");
             return;
         }
         let mut addrs = self.host_addrs(peer);
@@ -1564,25 +1581,23 @@ impl Control {
         tunnel.touch_rx(tick, false);
         tunnel.touch_tx(tick, false);
         self.shared.table.insert(tunnel.clone());
-        self.peers
-            .entry(peer)
-            .or_default()
-            .tunnels
-            .push(TunnelInfo {
-                tunnel,
-                timestamp: established.timestamp,
-                transcript_hash: established.transcript_hash,
-                handshake_id,
-                initiator,
-                established: now,
-                rekeyed: false,
-                valid_until: established.peer.valid_until(&self.identity.anchors),
-                lifetime: self.timers.lifetime,
-                rekey_margin: self.timers.rekey_margin,
-                peer_certificate: established.peer.clone(),
-                unanswered_since: None,
-                confirmed: !(initiator && rekey),
-            });
+        let p = self.peers.entry(peer).or_default();
+        p.retry_at = None;
+        p.tunnels.push(TunnelInfo {
+            tunnel,
+            timestamp: established.timestamp,
+            transcript_hash: established.transcript_hash,
+            handshake_id,
+            initiator,
+            established: now,
+            rekeyed: false,
+            valid_until: established.peer.valid_until(&self.identity.anchors),
+            lifetime: self.timers.lifetime,
+            rekey_margin: self.timers.rekey_margin,
+            peer_certificate: established.peer.clone(),
+            unanswered_since: None,
+            confirmed: !(initiator && rekey),
+        });
         // a peer's first tunnel at info, rekeys and further tunnels at debug
         let level = if first {
             log::Level::Info

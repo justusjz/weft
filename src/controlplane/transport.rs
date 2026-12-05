@@ -515,6 +515,11 @@ impl HandshakeTransport {
         self.done
     }
 
+    /// When the handshake started.
+    pub fn started(&self) -> Instant {
+        self.started
+    }
+
     pub fn has_failed(&self) -> bool {
         self.failed
     }

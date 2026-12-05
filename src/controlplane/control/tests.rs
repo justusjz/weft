@@ -2793,3 +2793,35 @@ fn rejections_are_answered() {
     assert_eq!(sim.nodes[0].back.len(), 1);
     assert!(unreachable(&sim.nodes[0].back[0], &b));
 }
+
+/// Found by the `net` fuzz target: a node whose handshakes the lighthouse
+/// rejects (here: a suite it doesn't accept) started a new one every
+/// second, for as long as it has a relay to register with: the
+/// registration starts a lookup of the relay every few seconds, which
+/// queries the lighthouses every second, and every query without a tunnel
+/// to the lighthouse starts a handshake. Failures by timeout don't do
+/// that (the handshake runs for 30 s); rejections end it right away.
+#[test]
+fn rejected_handshakes_with_the_lighthouse_back_off() {
+    let mut sim = relayed_lighthouse_net(|i, s| {
+        if i == 2 {
+            s.suite = Suite::EFrodo976P384;
+            s.accepted_suites = Suite::ALL.to_vec();
+        }
+    });
+    let ids = Arc::new(Mutex::new(HashSet::new()));
+    let seen = ids.clone();
+    sim.drop = Some(Box::new(move |from, wire, _| {
+        if let Wire::Handshake(p) = wire
+            && from == 2
+            && let Some(packet) = Packet::parse(p)
+            && packet.header.message == 1
+        {
+            seen.lock().unwrap().insert(packet.header.handshake_id);
+        }
+        false
+    }));
+    sim.advance(Duration::from_secs(120));
+    let started = ids.lock().unwrap().len();
+    assert!(started <= 20, "{started} handshakes in 2 minutes");
+}
