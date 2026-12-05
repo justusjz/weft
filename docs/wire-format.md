@@ -76,8 +76,9 @@ fragment, 1100 bytes if one of its endpoints is a relay, 1200 otherwise).
 Receivers learn the size from the first fragment other than the last that arrives, and drop
 fragments that don't match it, as well as a first such fragment that is smaller than a last one
 that arrived before; as with fragments that differ in content, the first copy counts (see
-Injection). Implementations may limit the size of messages they accept (by default 1 MiB), and
-drop fragments whose count and size imply a larger message.
+Injection). Implementations may limit the size of messages they accept (by default 128 KiB; the
+largest messages today are about 50 KB, message 2 with the conservative algorithms), and drop
+fragments whose count and size imply a larger message.
 
 ### Acknowledgements
 
@@ -222,10 +223,11 @@ limits incomplete handshakes (recommended values in parentheses):
 
 - In total (4096), whoever sends. New handshakes beyond that are dropped until others complete
   or give up.
-- By the memory reserved for messages that are still being received, across all handshakes
-  (64 MiB). A message 1 whose first fragment would exceed that is dropped. Honest messages 1 are
-  a few KB (about 25 KB with the conservative algorithms), so this only bites messages that
-  announce many fragments.
+- By the memory of messages that are still being received, across all handshakes (64 MiB), for
+  messages 1 and 3 alike. What arrived of a message counts, not what its fragment count
+  announces, so filling this takes sending that much, again whenever handshakes give up (64 MiB
+  per 30 s, about 18 Mbit/s). Fragments that don't fit are dropped; a message 1 whose first
+  fragment doesn't fit starts nothing.
 - Under load, i.e. while it demands tokens (from 1024), per source (16): an IPv4 address, or an
   IPv6 /64, since that is what a single host typically gets. The token proves the address, so
   this limits real senders. Not without load, since many honest nodes behind one NAT may

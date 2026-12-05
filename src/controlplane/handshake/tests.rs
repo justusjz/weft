@@ -6,7 +6,7 @@ use crate::{
     controlplane::{
         cert::TrustAnchor,
         sign,
-        transport::{Config, HandshakeTransport},
+        transport::{Config, HandshakeTransport, ReassemblyBudget},
     },
     dataplane::endpoint::Endpoint,
 };
@@ -475,7 +475,12 @@ fn over_the_transport() {
             .into(),
     );
     let mut ti = HandshakeTransport::initiator([1; 8], m1, vec![to_r], Config::default(), start);
-    let mut tr = HandshakeTransport::responder([1; 8], Config::default(), start);
+    let mut tr = HandshakeTransport::responder(
+        [1; 8],
+        Config::default(),
+        ReassemblyBudget::new(usize::MAX),
+        start,
+    );
     tr.add_endpoint(to_i, [2; 16]);
     let mut initiator = Some(initiator);
     let mut responder = None;

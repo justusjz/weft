@@ -2299,34 +2299,34 @@ fn incomplete_handshakes_are_capped() {
     );
 }
 
-/// Messages that announce many fragments reserve memory for them, up to
-/// 64 MiB across all handshakes.
+/// Incomplete messages take what arrived of them from the reassembly
+/// budget, not what they announce. Once it's used up, new handshakes are
+/// dropped, and the memory comes back when they give up.
 #[test]
 fn reassembly_memory_is_capped() {
     let mut sim = Sim::pair_with(|s| s.timers.max_responders = usize::MAX);
     let first = first_fragment(&mut sim);
-    // the largest message the transport accepts (1 MiB)
-    let count = transport::Config::default()
-        .max_message
-        .div_ceil(crate::controlplane::packet::FRAGMENT_PAYLOAD) as u16;
-    for i in 0..100 {
+    let Body::Fragment { payload, .. } = Packet::parse(&first).unwrap().body else {
+        unreachable!()
+    };
+    let len = payload.len();
+    sim.nodes[1].control.budget = ReassemblyBudget::new(150 * len);
+    // the largest message the transport accepts, announced but not sent
+    let count = (transport::Config::default().max_message / len) as u16;
+    for i in 0..200 {
         let src = udp(&format!("198.51.100.{i}:4242"));
         open_at_b(&mut sim, &first, i, Some(count), src);
     }
-    let per_message = transport::reservation(count, transport::Config::default().max_message);
-    let sessions = &sim.nodes[1].control.sessions;
-    assert_eq!(sessions.len(), REASSEMBLY_BUDGET / per_message);
-    let reserved: usize = sessions
-        .values()
-        .map(|s| s.transport.reassembly_bytes())
-        .sum();
-    assert!(reserved <= REASSEMBLY_BUDGET);
-    // small messages still fit
-    open_at_b(&mut sim, &first, 1000, None, udp("198.51.100.200:4242"));
-    assert_eq!(
-        sim.nodes[1].control.sessions.len(),
-        REASSEMBLY_BUDGET / per_message + 1
-    );
+    assert_eq!(sim.nodes[1].control.sessions.len(), 150);
+    assert_eq!(sim.nodes[1].control.budget.used(), 150 * len);
+    // they give up, and an honest handshake gets in
+    sim.advance(transport::Config::default().give_up + Duration::from_secs(1));
+    assert_eq!(sim.nodes[1].control.budget.used(), 0);
+    sim.drop = None;
+    sim.send(0, 1, b"hello");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.tunnels(0, 1), 1);
+    assert_eq!(sim.nodes[1].control.budget.used(), 0);
 }
 
 /// Under load, each source (an IPv4 address, or an IPv6 /64) only gets 16

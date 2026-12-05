@@ -21,7 +21,7 @@ use crate::{
         message::Message,
         packet::{Body, FRAGMENT_PAYLOAD, HandshakeId, Header, NO_TOKEN, Packet, Token},
         sign::{MLDSA44_ED25519, SigningKey},
-        transport::{Config, HandshakeTransport, Received},
+        transport::{Config, HandshakeTransport, ReassemblyBudget, Received},
     },
     dataplane::{aead::AeadAlgorithm, endpoint::Endpoint, firewall::Flow},
     node::dns,
@@ -214,7 +214,12 @@ pub struct Transport {
 impl Default for Transport {
     fn default() -> Self {
         let now = Instant::now();
-        let mut inner = HandshakeTransport::responder(HANDSHAKE_ID, Config::default(), now);
+        let mut inner = HandshakeTransport::responder(
+            HANDSHAKE_ID,
+            Config::default(),
+            ReassemblyBudget::new(usize::MAX),
+            now,
+        );
         assert!(inner.add_endpoint(path_endpoint(false), TOKENS[0]));
         assert!(inner.add_endpoint(path_endpoint(true), TOKENS[1]));
         Transport {

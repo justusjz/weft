@@ -27,7 +27,7 @@ use crate::{
         packet::{Body, HandshakeId, Header, NO_TOKEN, Packet},
         sign::Fingerprint,
         token::TokenJar,
-        transport::{self, HandshakeTransport, MAX_ENDPOINTS},
+        transport::{self, HandshakeTransport, MAX_ENDPOINTS, ReassemblyBudget},
     },
     dataplane::{
         endpoint::{Endpoint, UdpEndpoint},
@@ -207,8 +207,8 @@ const MAX_RESPONDERS_PER_RELAY: usize = 64;
 /// docs/wire-format.md): in total, and per source while under load.
 const MAX_INCOMPLETE_RESPONDERS: usize = 4096;
 const MAX_RESPONDERS_PER_SOURCE: usize = 16;
-/// Memory reserved for incoming handshake messages that are still being
-/// received, across all sessions.
+/// Memory for incoming handshake messages that are still being received,
+/// across all responder sessions (what arrived, not what was announced).
 const REASSEMBLY_BUDGET: usize = 64 << 20;
 
 /// What counts as one source for the per-source limit: an IPv4 address, or
@@ -439,6 +439,8 @@ pub struct Control {
     rules: Rules,
     timers: Timers,
     transport_config: transport::Config,
+    /// Shared by all responder sessions.
+    budget: ReassemblyBudget,
     max_ciphertext_len: usize,
     sessions: HashMap<HandshakeId, Session>,
     peers: HashMap<Ipv6Addr, Peer>,
@@ -511,6 +513,7 @@ impl Control {
             next_report: now,
             timers,
             transport_config: transport::Config::default(),
+            budget: ReassemblyBudget::new(REASSEMBLY_BUDGET),
             max_ciphertext_len,
             sessions: HashMap::new(),
             peers: HashMap::new(),
@@ -950,15 +953,13 @@ impl Control {
         if !matches!(packet.body, Body::Fragment { .. }) || packet.header.message != 1 {
             return false;
         }
-        let Body::Fragment { count, .. } = packet.body else {
+        let Body::Fragment { payload, .. } = packet.body else {
             return false;
         };
         let id = packet.header.handshake_id;
         let source = src.remote().map(source_of);
         let (mut responding, mut via_relay, mut from_sender, mut from_source) = (0, 0, 0, 0);
-        let mut reserved = 0;
         for session in self.sessions.values() {
-            reserved += session.transport.reassembly_bytes();
             if !matches!(session.role, Role::Responding { .. }) || session.finished_at.is_some() {
                 continue;
             }
@@ -979,10 +980,7 @@ impl Control {
         }
         // hard limits, whoever sends: beyond these, new handshakes are
         // dropped until others complete or give up
-        if responding >= MAX_INCOMPLETE_RESPONDERS
-            || reserved + transport::reservation(count, self.transport_config.max_message)
-                > REASSEMBLY_BUDGET
-        {
+        if responding >= MAX_INCOMPLETE_RESPONDERS || !self.budget.fits(payload.len()) {
             return false;
         }
         // through a relay, the initiator's address is authenticated by the
@@ -1016,7 +1014,12 @@ impl Control {
         } else {
             self.tokens.make(now, &src, &id)
         };
-        let mut transport = HandshakeTransport::responder(id, self.transport_config.clone(), now);
+        let mut transport = HandshakeTransport::responder(
+            id,
+            self.transport_config.clone(),
+            self.budget.clone(),
+            now,
+        );
         transport.add_endpoint(src, token);
         self.sessions.insert(
             id,

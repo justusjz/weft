@@ -198,6 +198,7 @@ impl Sim {
                     let mut responder = HandshakeTransport::responder(
                         packet.header.handshake_id,
                         Config::default(),
+                        ReassemblyBudget::new(usize::MAX),
                         self.now,
                     );
                     assert!(responder.add_endpoint(i_addr(), self.token));
@@ -308,7 +309,9 @@ fn tiny_and_empty_messages() {
 
 #[test]
 fn large_messages() {
-    let mut sim = Sim::new([200_000, 500_000, 100_000]);
+    // up to the largest message accepted
+    let max = Config::default().max_message;
+    let mut sim = Sim::new([max - 1000, max, max / 2]);
     sim.run();
     sim.assert_complete();
 }
@@ -388,7 +391,12 @@ fn responder_waits_for_address_proof() {
 #[test]
 fn spoofed_acks_are_ignored() {
     let start = Instant::now();
-    let mut r = HandshakeTransport::responder([7; 8], Config::default(), start);
+    let mut r = HandshakeTransport::responder(
+        [7; 8],
+        Config::default(),
+        ReassemblyBudget::new(usize::MAX),
+        start,
+    );
     r.add_endpoint(i_addr(), [9; 16]);
     let msg1 = Packet {
         header: Header {
@@ -515,7 +523,12 @@ fn rejects_oversized_messages() {
         ..Config::default()
     };
     let responder = |id| {
-        let mut r = HandshakeTransport::responder([id; 8], config.clone(), start);
+        let mut r = HandshakeTransport::responder(
+            [id; 8],
+            config.clone(),
+            ReassemblyBudget::new(usize::MAX),
+            start,
+        );
         r.add_endpoint(i_addr(), [9; 16]);
         r
     };
@@ -554,13 +567,54 @@ fn rejects_oversized_messages() {
     );
 }
 
+/// A responder's messages draw from the shared budget, by what arrived:
+/// fragments beyond it are dropped, and dropping the handshake returns
+/// what it took.
+#[test]
+fn incoming_fragments_are_charged_to_the_budget() {
+    let start = Instant::now();
+    let budget = ReassemblyBudget::new(2500);
+    let mut r = HandshakeTransport::responder([1; 8], Config::default(), budget.clone(), start);
+    r.add_endpoint(i_addr(), [9; 16]);
+    // announced: 4 fragments of 1000 bytes, charged: what arrives
+    assert!(
+        r.handle_packet(i_addr(), &fragment_of(1, 0, 4, &[1; 1000]), start)
+            .is_none()
+    );
+    assert_eq!(budget.used(), 1000);
+    assert!(
+        r.handle_packet(i_addr(), &fragment_of(1, 1, 4, &[1; 1000]), start)
+            .is_none()
+    );
+    // no room for a third
+    assert!(
+        r.handle_packet(i_addr(), &fragment_of(1, 2, 4, &[1; 1000]), start)
+            .is_none()
+    );
+    assert_eq!(budget.used(), 2000);
+    assert_eq!(r.reassembly_bytes(), 2000);
+    // a complete message no longer counts
+    let mut small = HandshakeTransport::responder([2; 8], Config::default(), budget.clone(), start);
+    small.add_endpoint(i_addr(), [9; 16]);
+    let message = small.handle_packet(i_addr(), &fragment_of(2, 0, 1, &[2; 50]), start);
+    assert_eq!(message.unwrap().data, [2; 50]);
+    assert_eq!(budget.used(), 2000);
+    drop(r);
+    assert_eq!(budget.used(), 0);
+}
+
 /// Message 3 before message 2 was sent is dropped: completing it would end
 /// the timeout of a handshake that can't finish, and keep it forever.
 #[test]
 fn early_message_3_is_ignored() {
     let start = Instant::now();
     let token = [9; 16];
-    let mut r = HandshakeTransport::responder([1; 8], Config::default(), start);
+    let mut r = HandshakeTransport::responder(
+        [1; 8],
+        Config::default(),
+        ReassemblyBudget::new(usize::MAX),
+        start,
+    );
     r.add_endpoint(i_addr(), token);
     // the first fragment of a message 1 that never completes
     assert!(
@@ -596,7 +650,12 @@ fn reassembles_smaller_fragments() {
     let chunks: Vec<&[u8]> = message.chunks(700).collect();
     assert_eq!(chunks.len(), 3);
     for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
-        let mut r = HandshakeTransport::responder([4; 8], Config::default(), start);
+        let mut r = HandshakeTransport::responder(
+            [4; 8],
+            Config::default(),
+            ReassemblyBudget::new(usize::MAX),
+            start,
+        );
         r.add_endpoint(i_addr(), [9; 16]);
         let mut received = None;
         for i in order {
@@ -609,7 +668,12 @@ fn reassembles_smaller_fragments() {
     }
 
     // inconsistent sizes: the first fragment that arrives counts
-    let mut r = HandshakeTransport::responder([5; 8], Config::default(), start);
+    let mut r = HandshakeTransport::responder(
+        [5; 8],
+        Config::default(),
+        ReassemblyBudget::new(usize::MAX),
+        start,
+    );
     r.add_endpoint(i_addr(), [9; 16]);
     let send = |r: &mut HandshakeTransport, index, payload: &[u8]| {
         r.handle_packet(i_addr(), &fragment_of(5, index, 3, payload), start)
@@ -695,7 +759,12 @@ impl TwoPaths {
                 Config::default(),
                 now,
             ),
-            responder: HandshakeTransport::responder([7; 8], Config::default(), now),
+            responder: HandshakeTransport::responder(
+                [7; 8],
+                Config::default(),
+                ReassemblyBudget::new(usize::MAX),
+                now,
+            ),
             messages,
             received: Default::default(),
             sent: [[0; 2]; 2],
@@ -848,7 +917,12 @@ fn responder_answers_every_path_and_locks_to_the_first_proof() {
 #[test]
 fn responder_amplification_limit_is_per_path() {
     let start = Instant::now();
-    let mut r = HandshakeTransport::responder([7; 8], Config::default(), start);
+    let mut r = HandshakeTransport::responder(
+        [7; 8],
+        Config::default(),
+        ReassemblyBudget::new(usize::MAX),
+        start,
+    );
     r.add_endpoint(i_addr(), PATH_TOKENS[0]);
     let msg1 = |index, payload: &[u8]| {
         Packet {

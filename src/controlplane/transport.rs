@@ -21,6 +21,10 @@
 
 use std::{
     collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -49,7 +53,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            max_message: 1 << 20,
+            max_message: 128 << 10,
             initial_rto: Duration::from_millis(500),
             min_rto: Duration::from_millis(50),
             max_rto: Duration::from_secs(4),
@@ -125,11 +129,46 @@ fn max_fragments(max_message: usize) -> usize {
     max_message.div_ceil(MIN_FRAGMENT_PAYLOAD).max(1)
 }
 
-/// The memory reserved for receiving a message with `count` fragments: all
-/// but the last fragment at their largest size (but no more than
-/// `max_message` in total), and the last one.
-pub fn reservation(count: u16, max_message: usize) -> usize {
-    (usize::from(count).saturating_sub(1) * FRAGMENT_PAYLOAD).min(max_message) + FRAGMENT_PAYLOAD
+/// Memory for reassembling messages, shared by the handshakes that draw
+/// from it: the responder's, which anyone can start. Only what arrived of
+/// messages that are still incomplete counts, not what they announce, so
+/// filling it takes sending that much (see "Responder Limits" in
+/// docs/wire-format.md).
+#[derive(Clone, Debug)]
+pub struct ReassemblyBudget {
+    limit: usize,
+    used: Arc<AtomicUsize>,
+}
+
+impl ReassemblyBudget {
+    pub fn new(limit: usize) -> ReassemblyBudget {
+        ReassemblyBudget {
+            limit,
+            used: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn used(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    /// Whether `bytes` more would fit.
+    pub fn fits(&self, bytes: usize) -> bool {
+        self.used().saturating_add(bytes) <= self.limit
+    }
+
+    /// Take `bytes` from the budget, if they fit.
+    fn charge(&self, bytes: usize) -> bool {
+        self.used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(bytes).filter(|&u| u <= self.limit)
+            })
+            .is_ok()
+    }
+
+    fn release(&self, bytes: usize) {
+        self.used.fetch_sub(bytes, Ordering::Relaxed);
+    }
 }
 
 /// A message being received.
@@ -137,9 +176,11 @@ struct Incoming {
     count: u16,
     received: Vec<bool>,
     missing: usize,
-    /// The fragments but the last one at `index * size`, and the last one in
-    /// the final `FRAGMENT_PAYLOAD` bytes, until the message is complete.
-    data: Vec<u8>,
+    /// The fragments that arrived, by index, until the message is complete.
+    fragments: Vec<Option<Box<[u8]>>>,
+    /// The bytes in `fragments`, charged to `budget` if there is one.
+    stored: usize,
+    budget: Option<ReassemblyBudget>,
     /// The size of all fragments but the last one, from the first of them
     /// that arrived (0 until then).
     size: usize,
@@ -148,21 +189,19 @@ struct Incoming {
 }
 
 impl Incoming {
-    fn new(count: u16, max_message: usize) -> Incoming {
+    fn new(count: u16, budget: Option<ReassemblyBudget>) -> Incoming {
         let n = usize::from(count);
         Incoming {
             count,
             received: vec![false; n],
             missing: n,
-            data: vec![0; reservation(count, max_message)],
+            fragments: vec![None; n],
+            stored: 0,
+            budget,
             size: 0,
             last_len: 0,
             complete: false,
         }
-    }
-
-    fn last_slot(&self) -> usize {
-        self.data.len() - FRAGMENT_PAYLOAD
     }
 
     /// Whether fragment `index` of `len` bytes is consistent with those
@@ -182,6 +221,44 @@ impl Incoming {
         }
     }
 
+    /// Store fragment `index`; `false` if the budget has no room for it.
+    fn store(&mut self, index: u16, payload: &[u8]) -> bool {
+        if let Some(budget) = &self.budget
+            && !budget.charge(payload.len())
+        {
+            return false;
+        }
+        self.stored += payload.len();
+        let i = usize::from(index);
+        self.fragments[i] = Some(payload.into());
+        self.received[i] = true;
+        self.missing -= 1;
+        if i + 1 == usize::from(self.count) {
+            self.last_len = payload.len();
+        } else {
+            self.size = payload.len();
+        }
+        true
+    }
+
+    /// The complete message, in one buffer; the fragments are freed.
+    fn assemble(&mut self) -> Vec<u8> {
+        self.complete = true;
+        let mut data = Vec::with_capacity(self.stored);
+        for fragment in std::mem::take(&mut self.fragments).into_iter().flatten() {
+            data.extend_from_slice(&fragment);
+        }
+        self.release();
+        data
+    }
+
+    fn release(&mut self) {
+        if let Some(budget) = &self.budget {
+            budget.release(self.stored);
+        }
+        self.stored = 0;
+    }
+
     fn bitmap(&self) -> Vec<u8> {
         let mut bitmap = vec![0u8; bitmap_len(self.count)];
         for (i, &received) in self.received.iter().enumerate() {
@@ -190,6 +267,12 @@ impl Incoming {
             }
         }
         bitmap
+    }
+}
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -290,6 +373,8 @@ pub struct HandshakeTransport {
     failed: bool,
     /// The fragment size of the last message we sent.
     sent_size: usize,
+    /// Where incoming messages' memory comes from (the responder's).
+    budget: Option<ReassemblyBudget>,
 }
 
 impl HandshakeTransport {
@@ -312,6 +397,7 @@ impl HandshakeTransport {
             done: false,
             failed: false,
             sent_size: FRAGMENT_PAYLOAD,
+            budget: None,
         }
     }
 
@@ -344,9 +430,17 @@ impl HandshakeTransport {
 
     /// Accept a handshake as responder. Add the endpoint of the packet
     /// that started it with `add_endpoint`, then feed it the packet with
-    /// `handle_packet`.
-    pub fn responder(handshake_id: HandshakeId, config: Config, now: Instant) -> Self {
-        Self::new(Role::Responder, handshake_id, config, now)
+    /// `handle_packet`. Incoming messages draw from `budget`; fragments
+    /// it has no room for are dropped (and retransmitted by the initiator).
+    pub fn responder(
+        handshake_id: HandshakeId,
+        config: Config,
+        budget: ReassemblyBudget,
+        now: Instant,
+    ) -> Self {
+        let mut t = Self::new(Role::Responder, handshake_id, config, now);
+        t.budget = Some(budget);
+        t
     }
 
     #[cfg(test)]
@@ -425,10 +519,11 @@ impl HandshakeTransport {
         self.failed
     }
 
-    /// Bytes reserved for messages that are still being received (complete
+    /// Bytes stored of messages that are still being received (complete
     /// messages are handed out, and no longer count).
+    #[cfg(any(fuzzing, test))]
     pub fn reassembly_bytes(&self) -> usize {
-        self.incoming.iter().flatten().map(|m| m.data.len()).sum()
+        self.incoming.iter().flatten().map(|m| m.stored).sum()
     }
 
     /// The paths we send to: the locked one, or all.
@@ -634,39 +729,24 @@ impl HandshakeTransport {
         }
         let slot = &mut self.incoming[usize::from(message) - 1];
         let max_message = self.config.max_message;
-        let incoming = slot.get_or_insert_with(|| Incoming::new(count, max_message));
+        let budget = &self.budget;
+        let incoming = slot.get_or_insert_with(|| Incoming::new(count, budget.clone()));
         if incoming.count != count {
             return None;
         }
-        let i = usize::from(index);
-        if incoming.received[i] {
+        if incoming.received[usize::from(index)] {
             // a duplicate: the sender may have missed our acknowledgement
             self.ack_timer = Some((message, now + self.config.ack_delay));
             return None;
         }
-        if !incoming.fits(index, payload.len(), max_message) {
+        if !incoming.fits(index, payload.len(), max_message) || !incoming.store(index, payload) {
             return None;
         }
-        incoming.received[i] = true;
-        incoming.missing -= 1;
-        let start = if index + 1 == count {
-            incoming.last_len = payload.len();
-            incoming.last_slot()
-        } else {
-            incoming.size = payload.len();
-            i * payload.len()
-        };
-        incoming.data[start..start + payload.len()].copy_from_slice(payload);
         if incoming.missing > 0 {
             self.ack_timer = Some((message, now + self.config.ack_delay));
             return None;
         }
-        incoming.complete = true;
-        let last_start = (usize::from(count) - 1) * incoming.size;
-        let last_slot = incoming.last_slot();
-        let mut data = std::mem::take(&mut incoming.data);
-        data.copy_within(last_slot..last_slot + incoming.last_len, last_start);
-        data.truncate(last_start + incoming.last_len);
+        let data = incoming.assemble();
         self.ack_timer = None;
         if message == 3 {
             // nothing else acknowledges message 3
