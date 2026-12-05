@@ -9,9 +9,11 @@
 //! stops reading until buffers come back, leaving it to the kernel to buffer
 //! or drop packets.
 //!
-//! Pools live for the whole process, so buffers refer to them by `'static`
-//! reference instead of reference counting, which would make every buffer
-//! handover touch a shared counter.
+//! Buffers refer to their pool by plain reference instead of reference
+//! counting, which would make every buffer handover touch a shared counter.
+//! The node owns its pools and runs its threads scoped to them
+//! (`std::thread::scope`), so the borrow checker sees that no buffer
+//! outlives its pool.
 
 use std::ops::{Deref, DerefMut};
 
@@ -30,9 +32,8 @@ pub struct BufferPool {
 }
 
 impl BufferPool {
-    /// Allocate a pool of `count` buffers of `buf_size` bytes each. The pool
-    /// is leaked, since it lives for the rest of the process.
-    pub fn new(count: usize, buf_size: usize) -> &'static BufferPool {
+    /// Allocate a pool of `count` buffers of `buf_size` bytes each.
+    pub fn new(count: usize, buf_size: usize) -> BufferPool {
         let pool = BufferPool {
             free: ArrayQueue::new(count.max(1)),
             buf_size,
@@ -42,11 +43,17 @@ impl BufferPool {
             // mapped zero pages, so unused buffers cost little memory
             let _ = pool.free.push(vec![0u8; buf_size].into_boxed_slice());
         }
-        Box::leak(Box::new(pool))
+        pool
+    }
+
+    /// A pool that lives for the rest of the process, for tests.
+    #[cfg(any(test, fuzzing, feature = "insecure-test-mode"))]
+    pub fn leaked(count: usize, buf_size: usize) -> &'static BufferPool {
+        Box::leak(Box::new(BufferPool::new(count, buf_size)))
     }
 
     /// Take an empty buffer from the pool, or `None` if all are in use.
-    pub fn get(&'static self) -> Option<Buffer> {
+    pub fn get(&self) -> Option<Buffer<'_>> {
         let data = self.free.pop()?;
         Some(Buffer {
             data: Some(data),
@@ -70,14 +77,14 @@ impl BufferPool {
 /// A buffer from a `BufferPool`. Dereferences to its contents (`len`
 /// bytes); `spare_mut` exposes the whole capacity for receiving into.
 /// Returned to the pool on drop.
-pub struct Buffer {
+pub struct Buffer<'p> {
     /// Always `Some` until dropped.
     data: Option<Box<[u8]>>,
     len: usize,
-    pool: &'static BufferPool,
+    pool: &'p BufferPool,
 }
 
-impl Buffer {
+impl Buffer<'_> {
     fn data(&self) -> &[u8] {
         self.data.as_deref().unwrap()
     }
@@ -104,7 +111,7 @@ impl Buffer {
     }
 }
 
-impl Deref for Buffer {
+impl Deref for Buffer<'_> {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
@@ -112,14 +119,14 @@ impl Deref for Buffer {
     }
 }
 
-impl DerefMut for Buffer {
+impl DerefMut for Buffer<'_> {
     fn deref_mut(&mut self) -> &mut [u8] {
         let len = self.len;
         &mut self.data_mut()[..len]
     }
 }
 
-impl Drop for Buffer {
+impl Drop for Buffer<'_> {
     fn drop(&mut self) {
         if let Some(data) = self.data.take() {
             // can't fail: the queue has room for every buffer of the pool
@@ -134,7 +141,7 @@ mod tests {
 
     #[test]
     fn get_and_return() {
-        let pool = BufferPool::new(2, 128);
+        let pool = BufferPool::leaked(2, 128);
         let a = pool.get().unwrap();
         let b = pool.get().unwrap();
         assert!(pool.get().is_none(), "pool should be exhausted");
@@ -149,7 +156,7 @@ mod tests {
 
     #[test]
     fn length_handling() {
-        let pool = BufferPool::new(1, 64);
+        let pool = BufferPool::leaked(1, 64);
         let mut buf = pool.get().unwrap();
         assert!(buf.is_empty());
         buf.spare_mut()[..3].copy_from_slice(b"abc");
@@ -167,7 +174,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "exceeds capacity")]
     fn set_len_beyond_capacity_panics() {
-        let pool = BufferPool::new(1, 64);
+        let pool = BufferPool::leaked(1, 64);
         pool.get().unwrap().set_len(65);
     }
 
@@ -175,7 +182,7 @@ mod tests {
     #[test]
     fn concurrent_get_and_drop() {
         const COUNT: usize = 64;
-        let pool = BufferPool::new(COUNT, 256);
+        let pool = BufferPool::leaked(COUNT, 256);
         let (tx, rx) = std::sync::mpsc::sync_channel::<Buffer>(16);
         let rx = std::sync::Mutex::new(rx);
         std::thread::scope(|s| {

@@ -207,19 +207,16 @@ fn run_node(config_path: &Path) -> io::Result<()> {
         inputs * RING_CAPACITY + forward_outputs + config.threads + 1,
         OUTPUT_BUF_SIZE,
     );
-    let (work_tx, work_rx) = bounded(inputs * RING_CAPACITY);
+    let pending_pool = BufferPool::new(PENDING_BUFFERS, RECV_BUF_SIZE);
     let (control_tx, control_rx) = bounded(1024);
     let (handshakes_tx, handshakes_rx) = bounded(1024);
 
-    let shared: &'static Shared = Box::leak(Box::new(Shared {
+    let shared = Shared {
         table: TunnelTable::new(),
         relay: Default::default(),
         conntrack: Conntrack::new(CONNTRACK_MAX, CONNTRACK_PER_PEER),
-        pending: PendingTable::new(
-            BufferPool::new(PENDING_BUFFERS, RECV_BUF_SIZE),
-            PENDING_PER_PEER,
-        ),
-        output_pool,
+        pending: PendingTable::new(&pending_pool, PENDING_PER_PEER),
+        output_pool: &output_pool,
         control: control_tx,
         handshakes: handshakes_tx,
         our_overlay,
@@ -231,7 +228,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
         mtu: usize::from(config.mtu),
         tun_uso: devices[0].udp_gso(),
         epoch: Instant::now(),
-    }));
+    };
 
     // before the sandbox: this needs a socket pair and signal handlers
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
@@ -277,96 +274,127 @@ fn run_node(config_path: &Path) -> io::Result<()> {
 
     // UDP socket i writes received packets to TUN queue i % tun_queues,
     // TUN queue j sends through socket j % udp_sockets
+    let mut udp_pipelines = Vec::with_capacity(sockets.len());
     for (i, socket) in sockets.iter().enumerate() {
         let sink = TunSink::new(devices[i % devices.len()].clone());
         // forwarded datagrams leave through the socket they arrived on
         let forward = UdpSink::new(socket.try_clone()?);
-        let (pipeline, producer) =
-            Pipeline::with_side(RING_CAPACITY, Box::new(sink), Some(Box::new(forward)));
-        let input = UdpInput::new(
-            socket.try_clone()?,
-            recv_pool,
-            pipeline,
-            producer,
-            work_tx.clone(),
-        );
-        thread::Builder::new()
-            .name(format!("udp-{i}"))
-            .spawn(move || input.run().expect("UDP I/O thread failed"))?;
+        udp_pipelines.push(Pipeline::with_side(
+            RING_CAPACITY,
+            Box::new(sink),
+            Some(Box::new(forward)),
+        ));
     }
+    let mut tun_pipelines = Vec::with_capacity(devices.len());
     for (j, device) in devices.iter().enumerate() {
         let sink = UdpSink::new(sockets[j % sockets.len()].try_clone()?);
         // Packet Too Big goes back into the same queue
         let back = TunSink::new(device.clone());
-        let (pipeline, producer) =
-            Pipeline::with_side(RING_CAPACITY, Box::new(sink), Some(Box::new(back)));
-        let input = TunInput::new(
-            device.clone(),
-            recv_pool,
-            pipeline,
-            producer,
-            work_tx.clone(),
-        );
-        thread::Builder::new()
-            .name(format!("tun-{j}"))
-            .spawn(move || input.run().expect("TUN I/O thread failed"))?;
+        tun_pipelines.push(Pipeline::with_side(
+            RING_CAPACITY,
+            Box::new(sink),
+            Some(Box::new(back)),
+        ));
     }
-    drop(work_tx);
+    let (udp_pipelines, udp_producers): (Vec<_>, Vec<_>) = udp_pipelines.into_iter().unzip();
+    let (tun_pipelines, tun_producers): (Vec<_>, Vec<_>) = tun_pipelines.into_iter().unzip();
 
-    for id in 0..config.threads {
-        let work_rx = work_rx.clone();
-        thread::Builder::new()
-            .name(format!("worker-{id}"))
-            .spawn(move || worker::run(id, work_rx, shared, None))?;
-    }
+    // after the pipelines: work items borrow them
+    let (work_tx, work_rx) = bounded(inputs * RING_CAPACITY);
 
-    let lookups: Option<Box<dyn Lookups>> = match dns {
-        Some(client) => {
-            let runner = client.clone();
-            thread::Builder::new()
-                .name("dns".into())
-                .spawn(move || runner.run())?;
-            Some(Box::new(client))
-        }
-        None => None,
-    };
-    let io = NetIo::new(sockets[0].try_clone()?, TunSink::new(devices[0].clone()));
-    let control = Control::new(
-        identity,
-        shared,
-        Box::new(io),
-        settings(&config),
-        lookups,
-        Instant::now(),
-    );
-    let (commands_tx, commands_rx) = bounded(1);
-    thread::Builder::new()
-        .name("control".into())
-        .spawn(move || control.run(control_rx, handshakes_rx, commands_rx, resolved_rx))?;
+    // Every thread borrows the pools, pipelines and shared state above.
+    // The threads don't stop yet, so the process exits from in here.
+    thread::scope(|scope| {
+        let result: io::Result<()> = (|| {
+            for (i, ((socket, pipeline), producer)) in
+                sockets.iter().zip(&udp_pipelines).zip(udp_producers).enumerate()
+            {
+                let input = UdpInput::new(
+                    socket.try_clone()?,
+                    &recv_pool,
+                    pipeline,
+                    producer,
+                    work_tx.clone(),
+                );
+                thread::Builder::new()
+                    .name(format!("udp-{i}"))
+                    .spawn_scoped(scope, move || input.run().expect("UDP I/O thread failed"))?;
+            }
+            for (j, ((device, pipeline), producer)) in
+                devices.iter().zip(&tun_pipelines).zip(tun_producers).enumerate()
+            {
+                let input =
+                    TunInput::new(device.clone(), &recv_pool, pipeline, producer, work_tx.clone());
+                thread::Builder::new()
+                    .name(format!("tun-{j}"))
+                    .spawn_scoped(scope, move || input.run().expect("TUN I/O thread failed"))?;
+            }
+            drop(work_tx);
 
-    for signal in signals.forever() {
-        if signal != SIGHUP {
-            let name = match signal {
-                SIGINT => "SIGINT",
-                SIGTERM => "SIGTERM",
-                _ => "?",
+            for id in 0..config.threads {
+                let work_rx = work_rx.clone();
+                let shared = &shared;
+                thread::Builder::new()
+                    .name(format!("worker-{id}"))
+                    .spawn_scoped(scope, move || worker::run(id, work_rx, shared, None))?;
+            }
+
+            let lookups: Option<Box<dyn Lookups>> = match dns {
+                Some(client) => {
+                    let runner = client.clone();
+                    thread::Builder::new()
+                        .name("dns".into())
+                        .spawn_scoped(scope, move || runner.run())?;
+                    Some(Box::new(client))
+                }
+                None => None,
             };
-            log::info!(signal = name; "stopping");
-            shut_down(&commands_tx);
-            break;
-        }
-        match reload(config_path, &config, &config_dir, &addresses, dns_running) {
-            Ok(reload) => {
-                if commands_tx.send(Command::Reload(Box::new(reload))).is_err() {
+            let io = NetIo::new(sockets[0].try_clone()?, TunSink::new(devices[0].clone()));
+            let control = Control::new(
+                identity,
+                &shared,
+                Box::new(io),
+                settings(&config),
+                lookups,
+                Instant::now(),
+            );
+            let (commands_tx, commands_rx) = bounded(1);
+            thread::Builder::new()
+                .name("control".into())
+                .spawn_scoped(scope, move || {
+                    control.run(control_rx, handshakes_rx, commands_rx, resolved_rx)
+                })?;
+
+            for signal in signals.forever() {
+                if signal != SIGHUP {
+                    let name = match signal {
+                        SIGINT => "SIGINT",
+                        SIGTERM => "SIGTERM",
+                        _ => "?",
+                    };
+                    log::info!(signal = name; "stopping");
+                    shut_down(&commands_tx);
                     break;
                 }
+                match reload(config_path, &config, &config_dir, &addresses, dns_running) {
+                    Ok(reload) => {
+                        if commands_tx.send(Command::Reload(Box::new(reload))).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        log::error!(error:% = e; "reload failed, keeping the current configuration")
+                    }
+                }
             }
-            Err(e) => {
-                log::error!(error:% = e; "reload failed, keeping the current configuration")
-            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            log::error!("{e}");
+            std::process::exit(1);
         }
-    }
-    Ok(())
+        std::process::exit(0)
+    })
 }
 
 /// Let the control thread tell all peers that their tunnels are closed, but

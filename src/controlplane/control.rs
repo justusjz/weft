@@ -431,9 +431,9 @@ impl ControlIo for NetIo {
     }
 }
 
-pub struct Control {
+pub struct Control<'n, 'a> {
     identity: Identity,
-    shared: &'static Shared,
+    shared: &'n Shared<'a>,
     io: Box<dyn ControlIo>,
     /// An instant and the Unix time at that instant: all times are derived
     /// from the `now` passed in, so that tests can control them.
@@ -482,15 +482,15 @@ pub struct Control {
     claims: Claims,
 }
 
-impl Control {
+impl<'n, 'a> Control<'n, 'a> {
     pub fn new(
         identity: Identity,
-        shared: &'static Shared,
+        shared: &'n Shared<'a>,
         io: Box<dyn ControlIo>,
         settings: Settings,
         lookups: Option<Box<dyn Lookups>>,
         now: Instant,
-    ) -> Control {
+    ) -> Control<'n, 'a> {
         let Settings {
             hosts,
             lighthouse,

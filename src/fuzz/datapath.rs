@@ -41,8 +41,8 @@ fn pools() -> (&'static BufferPool, &'static BufferPool) {
     static POOLS: OnceLock<(&'static BufferPool, &'static BufferPool)> = OnceLock::new();
     *POOLS.get_or_init(|| {
         (
-            BufferPool::new(POOL, RECV_BUF_SIZE),
-            BufferPool::new(POOL, OUTPUT_BUF_SIZE),
+            BufferPool::leaked(POOL, RECV_BUF_SIZE),
+            BufferPool::leaked(POOL, OUTPUT_BUF_SIZE),
         )
     })
 }
@@ -53,7 +53,7 @@ struct Side {
     udp: UdpEndpoint,
     table: TunnelTable,
     conntrack: Conntrack,
-    pending: PendingTable,
+    pending: PendingTable<'static>,
     relay: RelayState,
     addressing: Addressing,
     tx: TxStats,

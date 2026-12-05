@@ -92,10 +92,10 @@ pub struct RxStats {
     pub relay_dropped: u64,
 }
 
-pub struct RxContext<'a> {
+pub struct RxContext<'a, 'p> {
     pub table: &'a TunnelTable,
     pub conntrack: &'a Conntrack,
-    pub output_pool: &'static BufferPool,
+    pub output_pool: &'p BufferPool,
     /// Never block the data plane: if the control thread falls behind, its
     /// events are dropped (and counted). Control messages go to `control`,
     /// handshake packets to `handshakes` (see `worker::Shared`).
@@ -108,7 +108,7 @@ pub struct RxContext<'a> {
     pub addressing: &'a Addressing,
     /// Datagrams sent back out (forwarded as a relay, firewall rejections),
     /// taken from the pool when the first one comes up.
-    pub forward: Option<Output>,
+    pub forward: Option<Output<'p>>,
     /// The current coarse timestamp, read once per work item.
     pub tick: u64,
     /// Whether the TUN device takes UDP superpackets (USO), so that UDP
@@ -118,7 +118,7 @@ pub struct RxContext<'a> {
 }
 
 /// Process a work item of UDP messages and complete it in its pipeline.
-pub fn handle_udp_work(work: Work, ctx: &mut RxContext) {
+pub fn handle_udp_work<'p>(work: Work<'_, 'p>, ctx: &mut RxContext<'_, 'p>) {
     let Work {
         pipeline,
         ticket,
@@ -530,8 +530,8 @@ mod tests {
         peer: DataTunnel,
         recv_pool: &'static BufferPool,
         output_pool: &'static BufferPool,
-        pipeline: &'static Pipeline,
-        producer: PipelineProducer,
+        pipeline: &'static Pipeline<'static>,
+        producer: PipelineProducer<'static>,
         captured: CaptureSink,
         /// Datagrams forwarded as a relay.
         forwarded: CaptureSink,
@@ -579,7 +579,7 @@ mod tests {
         let peer = DataTunnel::new(params(PEER_ID, OUR_ID, US, &k2, &k1));
         let captured = CaptureSink::default();
         let forwarded = CaptureSink::default();
-        let (pipeline, producer) = Pipeline::with_side(
+        let (pipeline, producer) = Pipeline::leaked(
             16,
             Box::new(captured.clone()),
             Some(Box::new(forwarded.clone())),
@@ -589,8 +589,8 @@ mod tests {
         Setup {
             table,
             peer,
-            recv_pool: BufferPool::new(8, RECV_BUF_SIZE),
-            output_pool: BufferPool::new(4, crate::dataplane::buffer::OUTPUT_BUF_SIZE),
+            recv_pool: BufferPool::leaked(8, RECV_BUF_SIZE),
+            output_pool: BufferPool::leaked(4, crate::dataplane::buffer::OUTPUT_BUF_SIZE),
             pipeline,
             producer,
             captured,

@@ -379,7 +379,7 @@ pub fn gro(data: &[u8]) {
         segment::{self, Transport},
     };
     static POOL: OnceLock<&'static BufferPool> = OnceLock::new();
-    let pool = *POOL.get_or_init(|| BufferPool::new(2, OUTPUT_BUF_SIZE));
+    let pool = *POOL.get_or_init(|| BufferPool::leaked(2, OUTPUT_BUF_SIZE));
     let pos = std::cell::Cell::new(0usize);
     let next = || {
         let b = data.get(pos.get()).copied().unwrap_or(0);

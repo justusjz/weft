@@ -63,8 +63,8 @@ const POOL_BUFFERS: usize = 64;
 pub(super) fn pools() -> (&'static BufferPool, &'static BufferPool) {
     POOLS.lock().unwrap().pop().unwrap_or_else(|| {
         (
-            BufferPool::new(POOL_BUFFERS, RECV_BUF_SIZE),
-            BufferPool::new(POOL_BUFFERS, OUTPUT_BUF_SIZE),
+            BufferPool::leaked(POOL_BUFFERS, RECV_BUF_SIZE),
+            BufferPool::leaked(POOL_BUFFERS, OUTPUT_BUF_SIZE),
         )
     })
 }

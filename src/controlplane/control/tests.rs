@@ -86,8 +86,8 @@ struct Node {
     restricted: bool,
     opened: HashSet<SocketAddr>,
     overlay: Ipv6Addr,
-    control: Control,
-    shared: &'static Shared,
+    control: Control<'static, 'static>,
+    shared: &'static Shared<'static>,
     events: crossbeam_channel::Receiver<ControlEvent>,
     handshakes: crossbeam_channel::Receiver<ControlEvent>,
     io: TestIo,
@@ -343,8 +343,8 @@ fn pools() -> (
 ) {
     use crate::dataplane::buffer::BufferPool;
     (
-        BufferPool::new(64, RECV_BUF_SIZE),
-        BufferPool::new(64, OUTPUT_BUF_SIZE),
+        BufferPool::leaked(64, RECV_BUF_SIZE),
+        BufferPool::leaked(64, OUTPUT_BUF_SIZE),
     )
 }
 

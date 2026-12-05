@@ -99,25 +99,25 @@ pub fn create_device(
 
 /// The I/O thread for one TUN queue: reads packets and dispatches them as
 /// work items to the work queue, in order through its pipeline.
-pub struct TunInput {
+pub struct TunInput<'n, 'a> {
     device: Arc<SyncDevice>,
-    pool: &'static BufferPool,
-    pipeline: &'static Pipeline,
-    producer: PipelineProducer,
-    work: Sender<Work>,
+    pool: &'a BufferPool,
+    pipeline: &'n Pipeline<'a>,
+    producer: PipelineProducer<'a>,
+    work: Sender<Work<'n, 'a>>,
     /// A packet that didn't fit into the previous work item anymore. The
     /// size of a TUN read is only known after reading it.
-    carry: Option<Message>,
+    carry: Option<Message<'a>>,
 }
 
-impl TunInput {
+impl<'n, 'a> TunInput<'n, 'a> {
     pub fn new(
         device: Arc<SyncDevice>,
-        pool: &'static BufferPool,
-        pipeline: &'static Pipeline,
-        producer: PipelineProducer,
-        work: Sender<Work>,
-    ) -> TunInput {
+        pool: &'a BufferPool,
+        pipeline: &'n Pipeline<'a>,
+        producer: PipelineProducer<'a>,
+        work: Sender<Work<'n, 'a>>,
+    ) -> TunInput<'n, 'a> {
         TunInput {
             device,
             pool,
@@ -188,7 +188,7 @@ impl TunInput {
     }
 
     /// Read one packet, or `None` if there is nothing to read right now.
-    fn read(&mut self) -> io::Result<Option<Message>> {
+    fn read(&mut self) -> io::Result<Option<Message<'a>>> {
         let mut buf = loop {
             match self.pool.get() {
                 Some(buf) => break buf,
@@ -242,7 +242,7 @@ impl TunSink {
 }
 
 impl Sink for TunSink {
-    fn write(&self, outputs: &mut dyn Iterator<Item = Output>) {
+    fn write(&self, outputs: &mut dyn Iterator<Item = Output<'_>>) {
         for output in outputs {
             for record in output.records() {
                 loop {

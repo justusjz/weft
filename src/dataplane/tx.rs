@@ -181,11 +181,11 @@ pub struct TxStats {
     pub rejected: u64,
 }
 
-pub struct TxContext<'a> {
+pub struct TxContext<'a, 'p> {
     pub table: &'a TunnelTable,
     pub conntrack: &'a Conntrack,
-    pub pending: &'a PendingTable,
-    pub output_pool: &'static BufferPool,
+    pub pending: &'a PendingTable<'p>,
+    pub output_pool: &'p BufferPool,
     pub control: &'a Sender<ControlEvent>,
     /// Our own addresses and served networks (packets from TUN must come
     /// from one of them), and routes.
@@ -194,13 +194,13 @@ pub struct TxContext<'a> {
     pub mtu: usize,
     /// Packets back to TUN (Packet Too Big), taken from the pool when the
     /// first one comes up.
-    pub side: Option<Output>,
+    pub side: Option<Output<'p>>,
     pub tick: u64,
     pub stats: &'a mut TxStats,
 }
 
 /// Process a work item of TUN messages and complete it in its pipeline.
-pub fn handle_tun_work(work: Work, ctx: &mut TxContext) {
+pub fn handle_tun_work<'p>(work: Work<'_, 'p>, ctx: &mut TxContext<'_, 'p>) {
     let Work {
         pipeline,
         ticket,
@@ -742,7 +742,7 @@ fn partial_checksum(hdr: &VirtioNetHdr, packet: &[u8]) -> Option<Transport> {
 
 /// Write a packet back into TUN (an ICMP error for a local application)
 /// through the side output, taking it from the pool if needed.
-fn push_to_tun(side: &mut Option<Output>, pool: &'static BufferPool, packet: &[u8]) -> bool {
+fn push_to_tun<'p>(side: &mut Option<Output<'p>>, pool: &'p BufferPool, packet: &[u8]) -> bool {
     if side.is_none() {
         *side = Output::new(pool);
     }
@@ -832,13 +832,13 @@ mod tests {
 
     struct Setup {
         table: TunnelTable,
-        pending: PendingTable,
+        pending: PendingTable<'static>,
         /// The peer's side, for decrypting what we send.
         peer: DataTunnel,
         recv_pool: &'static BufferPool,
         output_pool: &'static BufferPool,
-        pipeline: &'static Pipeline,
-        producer: PipelineProducer,
+        pipeline: &'static Pipeline<'static>,
+        producer: PipelineProducer<'static>,
         captured: CaptureSink,
         /// Packets written back to TUN (Packet Too Big).
         back: CaptureSink,
@@ -888,14 +888,14 @@ mod tests {
         let captured = CaptureSink::default();
         let back = CaptureSink::default();
         let (pipeline, producer) =
-            Pipeline::with_side(16, Box::new(captured.clone()), Some(Box::new(back.clone())));
+            Pipeline::leaked(16, Box::new(captured.clone()), Some(Box::new(back.clone())));
         let (control_tx, control_rx) = bounded(16);
         Setup {
             table,
-            pending: PendingTable::new(BufferPool::new(8, RECV_BUF_SIZE), 4),
+            pending: PendingTable::new(BufferPool::leaked(8, RECV_BUF_SIZE), 4),
             peer: DataTunnel::new(tunnel_params(PEER_ID, OUR_ID, US, 2, 1)),
-            recv_pool: BufferPool::new(8, RECV_BUF_SIZE),
-            output_pool: BufferPool::new(4, OUTPUT_BUF_SIZE),
+            recv_pool: BufferPool::leaked(8, RECV_BUF_SIZE),
+            output_pool: BufferPool::leaked(4, OUTPUT_BUF_SIZE),
             pipeline,
             producer,
             captured,

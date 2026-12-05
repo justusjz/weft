@@ -127,9 +127,9 @@ pub fn run(args: Args) -> io::Result<()> {
 
     let inputs = args.udp_sockets + args.tun_queues;
     // every I/O thread holds up to 32 receive buffers, plus work in flight
-    let recv_pool = BufferPool::new(512 + 64 * inputs, RECV_BUF_SIZE);
+    let recv_pool = BufferPool::leaked(512 + 64 * inputs, RECV_BUF_SIZE);
     // enough for every ring slot plus one per worker, so outputs never run out
-    let output_pool = BufferPool::new(inputs * RING_CAPACITY + args.threads, OUTPUT_BUF_SIZE);
+    let output_pool = BufferPool::leaked(inputs * RING_CAPACITY + args.threads, OUTPUT_BUF_SIZE);
     let (work_tx, work_rx) = bounded(inputs * RING_CAPACITY);
     let (control_tx, control_rx) = bounded(1024);
     let (handshakes_tx, handshakes_rx) = bounded(1024);
@@ -159,7 +159,7 @@ pub fn run(args: Args) -> io::Result<()> {
         relay: Default::default(),
         conntrack: Conntrack::new(0, 0),
         pending: PendingTable::new(
-            BufferPool::new(PENDING_BUFFERS, RECV_BUF_SIZE),
+            BufferPool::leaked(PENDING_BUFFERS, RECV_BUF_SIZE),
             PENDING_PER_PEER,
         ),
         output_pool,
@@ -176,7 +176,7 @@ pub fn run(args: Args) -> io::Result<()> {
     // TUN queue j sends through socket j % udp_sockets
     for (i, socket) in sockets.iter().enumerate() {
         let sink = TunSink::new(devices[i % devices.len()].clone());
-        let (pipeline, producer) = Pipeline::new(RING_CAPACITY, Box::new(sink));
+        let (pipeline, producer) = Pipeline::leaked(RING_CAPACITY, Box::new(sink), None);
         let input = UdpInput::new(
             socket.try_clone()?,
             recv_pool,
@@ -190,7 +190,7 @@ pub fn run(args: Args) -> io::Result<()> {
     }
     for (j, device) in devices.iter().enumerate() {
         let sink = UdpSink::new(sockets[j % sockets.len()].try_clone()?);
-        let (pipeline, producer) = Pipeline::new(RING_CAPACITY, Box::new(sink));
+        let (pipeline, producer) = Pipeline::leaked(RING_CAPACITY, Box::new(sink), None);
         let input = TunInput::new(
             device.clone(),
             recv_pool,

@@ -419,7 +419,7 @@ mod tests {
     }
 
     fn run_with(udp: bool, packets: &[Vec<u8>]) -> (Vec<Vec<u8>>, u64) {
-        let mut out = Output::new(BufferPool::new(1, OUTPUT_BUF_SIZE)).unwrap();
+        let mut out = Output::new(BufferPool::leaked(1, OUTPUT_BUF_SIZE)).unwrap();
         let mut c = Coalescer::new(udp);
         for p in packets {
             c.append(&mut out, p).unwrap();

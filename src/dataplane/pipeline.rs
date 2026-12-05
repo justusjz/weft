@@ -22,8 +22,8 @@ use crate::{
 pub const MAX_MESSAGES: usize = 32;
 
 /// One message read by an I/O thread, in its own receive buffer.
-pub struct Message {
-    pub buf: Buffer,
+pub struct Message<'a> {
+    pub buf: Buffer<'a>,
     pub meta: MessageMeta,
 }
 
@@ -43,10 +43,10 @@ pub enum MessageMeta {
 
 /// A unit of work: consecutive messages from one input queue, processed by
 /// one worker. The ticket reserves the work's place in the reorder ring.
-pub struct Work {
-    pub pipeline: &'static Pipeline,
+pub struct Work<'n, 'a> {
+    pub pipeline: &'n Pipeline<'a>,
     pub ticket: Ticket,
-    pub messages: ArrayVec<Message, MAX_MESSAGES>,
+    pub messages: ArrayVec<Message<'a>, MAX_MESSAGES>,
 }
 
 /// Messages for the control thread, produced by workers.
@@ -72,14 +72,14 @@ const RECORD_PREFIX: usize = 4;
 /// each of which is written to the sink as is (e.g. one TUN write each).
 /// Records are length-prefixed inside the buffer, so building an output
 /// never allocates.
-pub struct Output {
-    buf: Buffer,
+pub struct Output<'a> {
+    buf: Buffer<'a>,
     /// Offset of the last record's length prefix.
     last_record: usize,
 }
 
-impl Output {
-    pub fn new(pool: &'static BufferPool) -> Option<Output> {
+impl<'a> Output<'a> {
+    pub fn new(pool: &'a BufferPool) -> Option<Output<'a>> {
         Some(Output {
             buf: pool.get()?,
             last_record: 0,
@@ -215,22 +215,22 @@ impl<'a> Iterator for Records<'a> {
 /// Where a pipeline's results go. Called by the drainer of the reorder ring,
 /// never concurrently for the same pipeline, with outputs in input order.
 pub trait Sink: Send + Sync {
-    fn write(&self, outputs: &mut dyn Iterator<Item = Output>);
+    fn write(&self, outputs: &mut dyn Iterator<Item = Output<'_>>);
 }
 
 /// What a work item produced: output for the pipeline's sink, and output
 /// for its side sink (see `Pipeline::side`). Both leave through the same
 /// ring slot, so each stream stays in order.
-pub struct Completed {
-    main: Option<Output>,
-    side: Option<Output>,
+pub struct Completed<'a> {
+    main: Option<Output<'a>>,
+    side: Option<Output<'a>>,
 }
 
 /// The producer side of a pipeline, held by its input's I/O thread.
-pub type PipelineProducer = Producer<Completed>;
+pub type PipelineProducer<'a> = Producer<Completed<'a>>;
 
-pub struct Pipeline {
-    pub ring: Arc<ReorderRing<Completed>>,
+pub struct Pipeline<'a> {
+    pub ring: Arc<ReorderRing<Completed<'a>>>,
     pub sink: Box<dyn Sink>,
     /// A second sink, for the occasional output that goes the other way:
     /// datagrams a relay forwards (UDP inputs, back to UDP), and Packet Too
@@ -238,33 +238,44 @@ pub struct Pipeline {
     pub side: Option<Box<dyn Sink>>,
 }
 
-impl Pipeline {
-    /// Create a pipeline for one input queue. Like buffer pools, pipelines
-    /// live for the whole process, so work items refer to them by `'static`
-    /// reference. Returns the producer for the input queue's I/O thread.
-    #[cfg(any(test, feature = "insecure-test-mode"))]
-    pub fn new(capacity: usize, sink: Box<dyn Sink>) -> (&'static Pipeline, PipelineProducer) {
-        Pipeline::with_side(capacity, sink, None)
+impl<'a> Pipeline<'a> {
+    /// A pipeline that lives for the rest of the process, for tests.
+    #[cfg(any(test, fuzzing, feature = "insecure-test-mode"))]
+    pub fn leaked(
+        capacity: usize,
+        sink: Box<dyn Sink>,
+        side: Option<Box<dyn Sink>>,
+    ) -> (&'static Pipeline<'a>, PipelineProducer<'a>) {
+        let (pipeline, producer) = Pipeline::with_side(capacity, sink, side);
+        (Box::leak(Box::new(pipeline)), producer)
     }
 
-    /// A pipeline with a side sink.
+    /// Create a pipeline for one input queue, with an optional side sink.
+    /// Like buffers with their pools, work items refer to their pipeline by
+    /// plain reference. Returns the producer for the input queue's I/O
+    /// thread.
     pub fn with_side(
         capacity: usize,
         sink: Box<dyn Sink>,
         side: Option<Box<dyn Sink>>,
-    ) -> (&'static Pipeline, PipelineProducer) {
+    ) -> (Pipeline<'a>, PipelineProducer<'a>) {
         let (ring, producer) = ReorderRing::new(capacity);
-        (Box::leak(Box::new(Pipeline { ring, sink, side })), producer)
+        (Pipeline { ring, sink, side }, producer)
     }
 
     /// Complete a work item: hand its output (or `None` if nothing is left
     /// to write) to the ring, and write whatever became ready to the sink.
-    pub fn complete(&self, ticket: Ticket, output: Option<Output>) {
+    pub fn complete(&self, ticket: Ticket, output: Option<Output<'a>>) {
         self.complete_with_side(ticket, output, None);
     }
 
     /// Like `complete`, with output for the side sink.
-    pub fn complete_with_side(&self, ticket: Ticket, output: Option<Output>, side: Option<Output>) {
+    pub fn complete_with_side(
+        &self,
+        ticket: Ticket,
+        output: Option<Output<'a>>,
+        side: Option<Output<'a>>,
+    ) {
         let main = output.filter(|o| !o.is_empty());
         let side = side.filter(|o| !o.is_empty());
         let item = (main.is_some() || side.is_some()).then_some(Completed { main, side });
@@ -286,7 +297,7 @@ mod tests {
 
     #[test]
     fn records_roundtrip() {
-        let pool = BufferPool::new(1, 32);
+        let pool = BufferPool::leaked(1, 32);
         let mut out = Output::new(pool).unwrap();
         out.push(3).unwrap().copy_from_slice(b"abc");
         out.push(0).unwrap();
@@ -300,7 +311,7 @@ mod tests {
 
     #[test]
     fn push_many_shrink_and_truncate() {
-        let pool = BufferPool::new(1, 64);
+        let pool = BufferPool::leaked(1, 64);
         let mut out = Output::new(pool).unwrap();
         out.push(2).unwrap().copy_from_slice(b"ab");
         let mark = out.mark();
@@ -325,7 +336,7 @@ mod tests {
 
     #[test]
     fn extend_and_patch_last() {
-        let pool = BufferPool::new(1, 32);
+        let pool = BufferPool::leaked(1, 32);
         let mut out = Output::new(pool).unwrap();
         assert!(out.last_mut().is_none());
         assert!(out.extend_last(1).is_none());

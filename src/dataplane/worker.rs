@@ -23,12 +23,12 @@ use crate::dataplane::{
 pub const TICK: Duration = Duration::from_millis(100);
 
 /// State shared by all workers.
-pub struct Shared {
+pub struct Shared<'a> {
     pub table: TunnelTable,
     pub conntrack: Conntrack,
     pub relay: RelayState,
-    pub pending: PendingTable,
-    pub output_pool: &'static BufferPool,
+    pub pending: PendingTable<'a>,
+    pub output_pool: &'a BufferPool,
     /// Control messages (authenticated) and requests for tunnels: the
     /// control thread handles these before handshake packets.
     pub control: Sender<ControlEvent>,
@@ -46,7 +46,7 @@ pub struct Shared {
     pub epoch: Instant,
 }
 
-impl Shared {
+impl Shared<'_> {
     pub fn tick(&self) -> u64 {
         (self.epoch.elapsed().as_nanos() / TICK.as_nanos()) as u64
     }
@@ -54,7 +54,12 @@ impl Shared {
 
 /// Process work until the queue is closed. If `report` is set, the
 /// worker's counters are printed to stderr at that interval.
-pub fn run(id: usize, work: Receiver<Work>, shared: &Shared, report: Option<Duration>) {
+pub fn run<'a>(
+    id: usize,
+    work: Receiver<Work<'_, 'a>>,
+    shared: &Shared<'a>,
+    report: Option<Duration>,
+) {
     let mut rx = RxStats::default();
     let mut tx = TxStats::default();
     let mut last_report = Instant::now();

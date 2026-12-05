@@ -131,8 +131,8 @@ pub fn bind_sockets(addr: SocketAddr, count: usize) -> io::Result<Vec<UdpSocket>
 }
 
 /// A received message, before it's grouped into work.
-struct Received {
-    buf: Buffer,
+struct Received<'a> {
+    buf: Buffer<'a>,
     src: UdpEndpoint,
     segment_size: u16,
     ecn: u8,
@@ -140,26 +140,26 @@ struct Received {
 
 /// The I/O thread for one UDP socket: receives messages and dispatches them
 /// as work items to the work queue, in order through its pipeline.
-pub struct UdpInput {
+pub struct UdpInput<'n, 'a> {
     socket: UdpSocket,
-    pool: &'static BufferPool,
-    pipeline: &'static Pipeline,
-    producer: PipelineProducer,
-    work: Sender<Work>,
+    pool: &'a BufferPool,
+    pipeline: &'n Pipeline<'a>,
+    producer: PipelineProducer<'a>,
+    work: Sender<Work<'n, 'a>>,
     /// One buffer per message of the next `recvmmsg` call.
-    bufs: [Option<Buffer>; RECV_BATCH],
+    bufs: [Option<Buffer<'a>>; RECV_BATCH],
     /// Messages dropped because they were truncated or malformed.
     pub dropped: u64,
 }
 
-impl UdpInput {
+impl<'n, 'a> UdpInput<'n, 'a> {
     pub fn new(
         socket: UdpSocket,
-        pool: &'static BufferPool,
-        pipeline: &'static Pipeline,
-        producer: PipelineProducer,
-        work: Sender<Work>,
-    ) -> UdpInput {
+        pool: &'a BufferPool,
+        pipeline: &'n Pipeline<'a>,
+        producer: PipelineProducer<'a>,
+        work: Sender<Work<'n, 'a>>,
+    ) -> UdpInput<'n, 'a> {
         UdpInput {
             socket,
             pool,
@@ -198,7 +198,7 @@ impl UdpInput {
         }
     }
 
-    fn receive(&mut self) -> io::Result<ArrayVec<Received, RECV_BATCH>> {
+    fn receive(&mut self) -> io::Result<ArrayVec<Received<'a>, RECV_BATCH>> {
         self.refill();
         let metas = {
             let mut slices: ArrayVec<&mut [u8], RECV_BATCH> = self
@@ -232,8 +232,8 @@ impl UdpInput {
     }
 
     /// Group received messages into work items and queue them.
-    fn dispatch(&mut self, received: ArrayVec<Received, RECV_BATCH>) -> io::Result<bool> {
-        let mut messages = ArrayVec::<Message, MAX_MESSAGES>::new();
+    fn dispatch(&mut self, received: ArrayVec<Received<'a>, RECV_BATCH>) -> io::Result<bool> {
+        let mut messages = ArrayVec::<Message<'a>, MAX_MESSAGES>::new();
         let mut bytes = 0;
         for r in received {
             if !messages.is_empty() && bytes + r.buf.len() > WORK_ITEM_BYTES {
@@ -258,7 +258,7 @@ impl UdpInput {
         Ok(true)
     }
 
-    fn send_work(&mut self, messages: ArrayVec<Message, MAX_MESSAGES>) -> bool {
+    fn send_work(&mut self, messages: ArrayVec<Message<'a>, MAX_MESSAGES>) -> bool {
         let ticket = loop {
             match self.producer.reserve() {
                 Some(ticket) => break ticket,
@@ -335,7 +335,7 @@ impl UdpSink {
         self.gso.store(false, Ordering::Relaxed);
     }
 
-    fn send_output(&self, output: &Output) {
+    fn send_output(&self, output: &Output<'_>) {
         let mut batch = ArrayVec::<Outgoing, SEND_BATCH>::new();
         for record in output.records() {
             let group = SendGroup::parse(record);
@@ -441,7 +441,7 @@ impl UdpSink {
 }
 
 impl Sink for UdpSink {
-    fn write(&self, outputs: &mut dyn Iterator<Item = Output>) {
+    fn write(&self, outputs: &mut dyn Iterator<Item = Output<'_>>) {
         for output in outputs {
             self.send_output(&output);
         }
@@ -478,9 +478,9 @@ mod tests {
     }
 
     struct Loopback {
-        input: UdpInput,
+        input: UdpInput<'static, 'static>,
         sink: UdpSink,
-        work: Receiver<Work>,
+        work: Receiver<Work<'static, 'static>>,
         dst: SocketAddr,
         output_pool: &'static BufferPool,
     }
@@ -497,16 +497,16 @@ mod tests {
             .remove(0);
         struct Discard;
         impl Sink for Discard {
-            fn write(&self, outputs: &mut dyn Iterator<Item = Output>) {
+            fn write(&self, outputs: &mut dyn Iterator<Item = Output<'_>>) {
                 outputs.for_each(drop);
             }
         }
-        let (pipeline, producer) = Pipeline::new(16, Box::new(Discard));
+        let (pipeline, producer) = Pipeline::leaked(16, Box::new(Discard), None);
         let (tx, rx) = bounded(16);
         Loopback {
             input: UdpInput::new(
                 receiver,
-                BufferPool::new(64, RECV_BUF_SIZE),
+                BufferPool::leaked(64, RECV_BUF_SIZE),
                 pipeline,
                 producer,
                 tx,
@@ -514,13 +514,13 @@ mod tests {
             sink: UdpSink::new(sender),
             work: rx,
             dst: format!("{ip}:{port}").parse().unwrap(),
-            output_pool: BufferPool::new(4, OUTPUT_BUF_SIZE),
+            output_pool: BufferPool::leaked(4, OUTPUT_BUF_SIZE),
         }
     }
 
     /// Build an output with one send group of `datagrams`, which must all
     /// have the same length except possibly the last.
-    fn output(pool: &'static BufferPool, dst: UdpEndpoint, datagrams: &[Vec<u8>]) -> Output {
+    fn output(pool: &'static BufferPool, dst: UdpEndpoint, datagrams: &[Vec<u8>]) -> Output<'static> {
         let mut out = Output::new(pool).unwrap();
         let total: usize = datagrams.iter().map(Vec::len).sum();
         let record = out.push(SEND_HEADER_LEN + total).unwrap();

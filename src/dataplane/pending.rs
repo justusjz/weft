@@ -21,9 +21,9 @@ use crossbeam_queue::ArrayQueue;
 
 use crate::dataplane::buffer::{Buffer, BufferPool};
 
-pub struct PendingTable {
-    peers: papaya::HashMap<Ipv6Addr, Arc<ArrayQueue<Buffer>>>,
-    pool: &'static BufferPool,
+pub struct PendingTable<'p> {
+    peers: papaya::HashMap<Ipv6Addr, Arc<ArrayQueue<Buffer<'p>>>>,
+    pool: &'p BufferPool,
     per_peer: usize,
 }
 
@@ -38,10 +38,10 @@ pub struct Enqueued {
     pub evicted: bool,
 }
 
-impl PendingTable {
+impl<'p> PendingTable<'p> {
     /// Queue at most `per_peer` packets per peer (dropping the oldest when
     /// full), in buffers from `pool`.
-    pub fn new(pool: &'static BufferPool, per_peer: usize) -> PendingTable {
+    pub fn new(pool: &'p BufferPool, per_peer: usize) -> PendingTable<'p> {
         PendingTable {
             peers: papaya::HashMap::new(),
             pool,
@@ -78,7 +78,7 @@ impl PendingTable {
     /// Control thread only: remove the peer's entry and return its queued
     /// packets, oldest first. A packet a worker queues concurrently may be
     /// lost, which only affects packets sent while the tunnel comes up.
-    pub fn take(&self, peer: &Ipv6Addr) -> Vec<Buffer> {
+    pub fn take(&self, peer: &Ipv6Addr) -> Vec<Buffer<'p>> {
         let peers = self.peers.pin();
         let Some(queue) = peers.remove(peer) else {
             return Vec::new();
@@ -97,7 +97,7 @@ impl PendingTable {
     /// The pool its copies come from (for the fuzz harness, which reuses
     /// pools across runs).
     #[cfg(fuzzing)]
-    pub fn pool(&self) -> &'static BufferPool {
+    pub fn pool(&self) -> &'p BufferPool {
         self.pool
     }
 
@@ -117,7 +117,7 @@ mod tests {
 
     #[test]
     fn first_packet_creates_entry() {
-        let t = PendingTable::new(BufferPool::new(8, 64), 4);
+        let t = PendingTable::new(BufferPool::leaked(8, 64), 4);
         let r = t.enqueue(ip(1), b"a");
         assert_eq!(
             r,
@@ -138,7 +138,7 @@ mod tests {
 
     #[test]
     fn drops_oldest_when_full() {
-        let pool = BufferPool::new(8, 64);
+        let pool = BufferPool::leaked(8, 64);
         let t = PendingTable::new(pool, 2);
         t.enqueue(ip(1), b"1");
         t.enqueue(ip(1), b"2");
@@ -151,7 +151,7 @@ mod tests {
 
     #[test]
     fn exhausted_pool_drops_but_still_reports_new_peer() {
-        let t = PendingTable::new(BufferPool::new(1, 64), 4);
+        let t = PendingTable::new(BufferPool::leaked(1, 64), 4);
         assert!(t.enqueue(ip(1), b"a").queued);
         let r = t.enqueue(ip(2), b"b");
         assert_eq!(
