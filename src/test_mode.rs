@@ -31,7 +31,7 @@ use crate::dataplane::{
     table::TunnelTable,
     tun::{TunInput, TunSink, create_device},
     tunnel::{DataTunnel, DataTunnelParams, TunnelId},
-    udp::{UdpInput, UdpSink, bind_sockets},
+    udp::{UdpInput, UdpSink, bind_sockets, gso_supported},
     worker::{self, Shared},
 };
 use crate::util::{
@@ -195,7 +195,8 @@ pub fn run(args: Args) -> io::Result<()> {
             .spawn(move || input.run().expect("UDP I/O thread failed"))?;
     }
     for (j, device) in devices.iter().enumerate() {
-        let sink = UdpSink::new(sockets[j % sockets.len()].try_clone()?);
+        let socket = &sockets[j % sockets.len()];
+        let sink = UdpSink::new(socket.try_clone()?, gso_supported(socket));
         let (pipeline, producer) = Pipeline::leaked(RING_CAPACITY, Box::new(sink), None);
         let input = TunInput::new(
             device.clone(),

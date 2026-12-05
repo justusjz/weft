@@ -35,7 +35,7 @@ use crossbeam_channel::Sender;
 use nix::{
     errno::Errno,
     poll::{PollFd, PollFlags, PollTimeout, poll},
-    sys::socket::{setsockopt, sockopt},
+    sys::socket::{getsockopt, setsockopt, sockopt},
 };
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
@@ -110,7 +110,12 @@ fn bind_one(addr: SocketAddrV6) -> io::Result<UdpSocket> {
     socket.set_only_v6(false)?;
     socket.set_reuse_port(true)?;
     set_buffer_sizes(&socket)?;
-    setsockopt(&socket, sockopt::UdpGroSegment, &true)?;
+    // UDP GRO needs Linux 5.0 (older Android devices don't have it):
+    // without, every datagram arrives on its own
+    match setsockopt(&socket, sockopt::UdpGroSegment, &true) {
+        Ok(()) | Err(Errno::ENOPROTOOPT) => {}
+        Err(e) => return Err(e.into()),
+    }
     setsockopt(&socket, sockopt::Ipv6RecvPacketInfo, &true)?;
     // send as ECT(0) by default, and receive the ECN field, for IPv6 and
     // for IPv4 (as IPv4-mapped addresses on this socket)
@@ -120,6 +125,14 @@ fn bind_one(addr: SocketAddrV6) -> io::Result<UdpSocket> {
     setsockopt(&socket, sockopt::IpRecvTos, &true)?;
     socket.bind(&SockAddr::from(addr))?;
     Ok(socket.into())
+}
+
+/// Whether the kernel supports UDP GSO (`UDP_SEGMENT`, Linux 4.18). Must be
+/// checked up front: older kernels ignore the control message, and would
+/// send a batch as one large, fragmented datagram. Before the sandbox,
+/// which doesn't allow `getsockopt`.
+pub fn gso_supported(socket: &UdpSocket) -> bool {
+    getsockopt(socket, sockopt::UdpGsoSegment).is_ok()
 }
 
 /// Bind `count` dual-stack sockets to `addr` with `SO_REUSEPORT`. With port
@@ -338,8 +351,8 @@ pub struct UdpSinkStats {
 /// UDP GSO per group, batched with `sendmmsg`.
 pub struct UdpSink {
     socket: UdpSocket,
-    /// Cleared if the kernel rejects GSO; from then on, datagrams are sent
-    /// individually.
+    /// Whether to use GSO: if the kernel supports it (see `gso_supported`),
+    /// until it rejects it once. Without, datagrams are sent individually.
     gso: AtomicBool,
     pub stats: UdpSinkStats,
 }
@@ -355,10 +368,10 @@ struct Outgoing<'a> {
 }
 
 impl UdpSink {
-    pub fn new(socket: UdpSocket) -> UdpSink {
+    pub fn new(socket: UdpSocket, gso: bool) -> UdpSink {
         UdpSink {
             socket,
-            gso: AtomicBool::new(true),
+            gso: AtomicBool::new(gso),
             stats: UdpSinkStats::default(),
         }
     }
@@ -559,12 +572,19 @@ mod tests {
                 tx,
                 stop,
             ),
-            sink: UdpSink::new(sender),
+            sink: UdpSink::new(sender, true),
             work: rx,
             dst: format!("{ip}:{port}").parse().unwrap(),
             output_pool: BufferPool::leaked(4, OUTPUT_BUF_SIZE),
             stop,
         }
+    }
+
+    /// Any kernel this runs on in tests has it (Linux 4.18+).
+    #[test]
+    fn detects_gso() {
+        let socket = bind_sockets("[::1]:0".parse().unwrap(), 1).unwrap().remove(0);
+        assert!(gso_supported(&socket));
     }
 
     /// An idle input waits in `poll`, which stopping ends.

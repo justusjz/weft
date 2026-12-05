@@ -411,7 +411,8 @@ pub struct NetIo {
 impl NetIo {
     pub fn new(socket: UdpSocket, tun: TunSink) -> NetIo {
         NetIo {
-            sink: UdpSink::new(socket),
+            // single datagrams only
+            sink: UdpSink::new(socket, false),
             tun,
         }
     }

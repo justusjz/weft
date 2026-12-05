@@ -32,7 +32,7 @@ use crate::{
         pipeline::Pipeline,
         table::TunnelTable,
         tun::{TunDevice, TunInput, TunSink, create_device},
-        udp::{UdpInput, UdpSink, bind_sockets},
+        udp::{UdpInput, UdpSink, bind_sockets, gso_supported},
         worker::{self, Shared},
     },
     node::config::Config,
@@ -69,6 +69,8 @@ pub struct Prepared {
     identity: Identity,
     devices: Vec<Arc<TunDevice>>,
     sockets: Vec<UdpSocket>,
+    /// Whether the kernel supports UDP GSO.
+    gso: bool,
     dns: Option<Arc<dns::Client>>,
     resolved: Receiver<Resolved>,
     stop: Stop,
@@ -97,6 +99,10 @@ impl Prepared {
         };
         let sockets = bind_sockets(config.listen, config.udp_sockets)?;
         let port = sockets[0].local_addr()?.port();
+        let gso = gso_supported(&sockets[0]);
+        if !gso {
+            log::debug!("the kernel doesn't support UDP GSO: sending datagrams one by one");
+        }
         let tun_name = devices[0].name.clone().unwrap_or_else(|| "(given)".into());
         // only for host names, so that nodes without them have no DNS
         // sockets
@@ -111,6 +117,7 @@ impl Prepared {
             identity,
             devices,
             sockets,
+            gso,
             dns,
             resolved,
             stop: Stop::new()?,
@@ -174,6 +181,7 @@ impl Prepared {
             identity,
             devices,
             sockets,
+            gso,
             dns,
             resolved,
             stop,
@@ -224,7 +232,7 @@ impl Prepared {
         for (i, socket) in sockets.iter().enumerate() {
             let sink = TunSink::new(devices[i % devices.len()].clone());
             // forwarded datagrams leave through the socket they arrived on
-            let forward = UdpSink::new(socket.try_clone()?);
+            let forward = UdpSink::new(socket.try_clone()?, gso);
             udp_pipelines.push(Pipeline::with_side(
                 RING_CAPACITY,
                 Box::new(sink),
@@ -233,7 +241,7 @@ impl Prepared {
         }
         let mut tun_pipelines = Vec::with_capacity(devices.len());
         for (j, device) in devices.iter().enumerate() {
-            let sink = UdpSink::new(sockets[j % sockets.len()].try_clone()?);
+            let sink = UdpSink::new(sockets[j % sockets.len()].try_clone()?, gso);
             // Packet Too Big goes back into the same queue
             let back = TunSink::new(device.clone());
             tun_pipelines.push(Pipeline::with_side(
