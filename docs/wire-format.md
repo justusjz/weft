@@ -65,8 +65,8 @@ the others. The fragment count must be the same in all fragments of a message. A
 fragmented the same way on all of a handshake's paths, since the receiver combines fragments from
 all of them (see Endpoints).
 
-Senders use 1200 bytes, so that every fragment fits into 1232 bytes of UDP payload, the minimum
-guaranteed by IPv6, except when a handshake includes a path through a relay: relayed handshake
+Senders use 1200 bytes (less where a path needs it, see Path MTU), so that every fragment fits
+into 1232 bytes of UDP payload, the minimum guaranteed by IPv6, except when a handshake includes a path through a relay: relayed handshake
 packets are 51 bytes larger plus padding (see Relays), which would exceed an IP packet of 1280
 bytes. So an initiator that sends message 1 through a relay (among other candidates or alone) uses
 1100 bytes for messages 1 and 3, which makes a relayed fragment an IPv6 packet of 1232 bytes. The
@@ -945,9 +945,10 @@ anything but zeros, so that a later version can give those bytes a meaning. A pa
 only of zeros is a keepalive, like an empty one.
 
 Senders pad every payload with zeros to a multiple of 16 bytes, but never beyond the largest
-payload a packet of the tunnel may carry (the TUN MTU), and never so far that a relayed datagram
-grows beyond it: for a payload that travels inside a relayed datagram, the limit is lower by the
-relaying overhead (see Relays). Keepalives stay empty. The padding blurs packet sizes a little,
+payload a packet of the tunnel may carry on its path (the TUN MTU, or less, see Path MTU), and
+never so far that a relayed datagram grows beyond the relay tunnel's: for a payload that travels
+inside a relayed datagram, the limit is lower by the relaying overhead (see Relays). Probes are
+padded further, to the size they try. Keepalives stay empty. The padding blurs packet sizes a little,
 but mainly, it is there so that every receiver handles padding all the time: an option nobody
 uses tends to stop working without anyone noticing (as TLS found, see RFC 8701), and padding
 must keep working for later uses, such as padding more coarsely or probing the path MTU.
@@ -1225,13 +1226,98 @@ the tunnel's datagrams from then on. It still can't read or change them, and the
 already do this with messages 1 and 2 of a handshake (see Endpoints): it becomes a relay that
 nobody chose, i.e. on the path, as discussed under Roaming.
 
-### MTU
+## Path MTU
 
-Relayed datagrams are 51 bytes larger, so with a TUN MTU that fills the underlay's path MTU,
-relayed packets would exceed it. Instead of letting them be fragmented, a node answers IPv6
-packets that are too large for a relayed tunnel (each segment, for superpackets) with an ICMPv6
-Packet Too Big for the TUN MTU minus 51, written back into its TUN device, as if it came from the
-destination. The operating system then uses the smaller MTU towards relayed peers only; direct
-peers keep the full MTU. If the TUN MTU minus 51 is below IPv6's minimum of 1280 bytes, which no
-Packet Too Big can ask for, relayed datagrams are sent anyway, and fragmented by the sender's
-kernel.
+A tunnel's packets are larger than the IP packets they carry: 32 bytes of data packet overhead,
+and through a relay another 51 (plus padding). With the default TUN MTU of 1420 bytes, a direct
+tunnel fills a 1500-byte IPv6 path exactly (40 bytes IPv6, 8 UDP, 32 Weft). Many paths take less
+(mobile networks often 1440 bytes, PPPoE 1492, tunnels in the path less still), and a path that
+takes less either answers too large packets with ICMP Packet Too Big, to the sender of the
+*outer* packet, or drops them silently (a "black hole"). Neither reaches the application that
+sent the packet inside: its TCP connection keeps sending segments too large for the path, and
+hangs. Routers that clamp TCP's MSS, which hides the problem for plain TCP on many paths, can't
+see into a tunnel. So a node finds out itself what each tunnel's path takes, and tells the
+operating system, with Packet Too Big (IPv4: Fragmentation Needed) for packets that are too
+large, written back into its TUN device as if it came from the destination. The operating system
+keeps that limit for the destination for a while (Linux: 10 minutes), so it only applies towards
+peers whose paths need it.
+
+All limits below are in payload bytes: what a data packet on the path may carry, padding included
+(the largest IP packet that fits). The TUN MTU is the most any path is allowed; a path's limit
+only ever lowers it.
+
+### Sending
+
+Nodes don't let the operating system fragment their datagrams, and ignore its view of the path
+MTU (on Linux, `IP(V6)_PMTUDISC_PROBE`): a fragmented datagram is lost as a whole if one
+fragment is, fragments are often dropped (by firewalls, NATs, mobile networks), and the
+operating system's view only comes from Packet Too Big, which a black hole never sends.
+
+When an IP packet (or a segment of a superpacket) is larger than its tunnel's limit, the node
+answers it with Packet Too Big for the limit, or for IPv4 packets without Don't Fragment, splits
+it into IPv4 fragments that fit. Through a relay, the limit is also the relay tunnel's own limit
+minus 51. IPv6 can't be asked to use less than 1280 bytes: on a path that takes less, IPv6
+packets of up to 1280 bytes are sent anyway (and get through only if the path does take them).
+
+### Probing
+
+A node probes the path its tunnel currently uses, with Probes that have a sequence number (see
+Control Messages), padded to the size to try. The peer answers each with a small ProbeAck along
+the same path. A round sends a few Probes at once: one unpadded, which tells a path or a peer
+that's down from a path that drops large packets, and up to six of different sizes. After a
+round (three round trips of the unpadded Probe, at least 100 ms, at most a second), every size
+that was acknowledged works, and every size that wasn't is taken to be too large. If the
+unpadded Probe isn't acknowledged either, the round tells nothing, and the next one waits longer
+(doubling up to 10 minutes).
+
+- A new path (a new tunnel, or a tunnel that moved) starts at the TUN MTU: its first round, 200
+  ms after the tunnel is established (so that the peer has installed it), tries that alone. Most
+  paths take it, and that's all.
+- If not, rounds search between the largest size that worked and the smallest that didn't,
+  until they are at most 16 bytes apart, which takes a few rounds (usually well under a second
+  in all). Only then does the tunnel use the new limit, so that the operating system isn't told
+  one smaller size after another (it keeps each for minutes).
+- While a tunnel carries data, its path is checked again every 10 minutes: a round with the
+  current limit and the TUN MTU, followed by a search if needed. This finds paths that became
+  smaller without any Packet Too Big, and paths that became larger.
+
+Nodes keep what they found for the last few paths to each peer, and use it again when a tunnel
+returns to one.
+
+### Packet Too Big
+
+A node also reads the ICMP errors its datagrams cause (on Linux, from the socket's error queue,
+`IP(V6)_RECVERR`). A Packet Too Big (IPv4: Fragmentation Needed) lowers the limit of the path it
+is about right away, to the MTU it names minus the IP and UDP headers and the data packet
+overhead, and the next round confirms the new limit (searching below it if even that's too
+large). Errors for datagrams too large for the node's own network interface count the same way.
+
+Anyone who knows a node's address and port, and a peer's, could send it Packet Too Big. So an
+error from the network only counts if it quotes a data packet of one of the node's tunnels to
+that address: the tunnel's ID as the peer knows it (32 random-looking bits) and a counter the
+node has already sent. Someone off the path can't know the ID; someone on it could drop the
+packets anyway. Even then, the limit never drops below 512 bytes, and probing finds the actual
+limit again with the next check. Errors from the node's own interface are trusted as they are.
+
+### Older Peers
+
+Nodes from before sequence numbers answer Probes with keepalives. A node that gets no ProbeAck
+for three rounds in a row, while the peer sends other packets, stops probing it, and only Packet
+Too Big lowers the limit towards it, for 10 minutes each time (like the operating system's own
+cache). So nodes can be upgraded one at a time: an upgraded node sends correctly to an older one
+if the path sends Packet Too Big, and to an upgraded one in any case.
+
+### Handshakes
+
+Handshake packets don't depend on the TUN MTU: with 1200 bytes of fragment payload, they fit
+into 1280-byte IPv6 packets, which every IPv6 path takes (1100 bytes through relays, see
+Fragments). A handshake uses smaller fragments only if path MTU discovery found one of its paths
+to take less (e.g. on a rekey): at most as much as a data packet's payload on the path, since
+handshake and data packets have the same overhead.
+
+IPv4 guarantees much less, so when none of the full fragments of message 1 is acknowledged for
+three retransmissions (3.5 s with the recommended timers) and one of the handshake's paths is
+IPv4 (directly, or to a relay), the initiator starts over with a new handshake with smaller
+fragments: 1000 bytes, then 512, which fits IPv4's minimum of 576 bytes. A message's fragments
+can't change size, since the receiver learns it from the first one. Over IPv6 only, a handshake
+just keeps retrying: smaller fragments wouldn't help.

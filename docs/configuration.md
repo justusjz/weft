@@ -49,7 +49,7 @@ TOML.
 | `ca` | none | Trusted CAs |
 | `trusted` | none | IDs of certificates trusted without a CA (see "Without a CA") |
 | `tun_name` | chosen by the kernel | Name of the TUN device |
-| `mtu` | `1420` | MTU of the TUN device. 1420 fills a 1500-byte underlay MTU over IPv6 (40 bytes IPv6, 8 UDP, 32 Weft) |
+| `mtu` | `1420` | MTU of the TUN device: the largest packet sent through any tunnel. 1420 fills a 1500-byte underlay MTU over IPv6 (40 bytes IPv6, 8 UDP, 32 Weft). Paths that take less (e.g. mobile networks) are detected, and get smaller packets automatically (see "Path MTU" in [wire-format.md](wire-format.md)): there's no need to lower it for them |
 | `tunnel_lifetime` | `900` | Seconds a tunnel lives before it's replaced by a new handshake (at least 10) |
 | `suite` | `"mlkem1024-p384"` | KEM suite for handshakes this node starts: `"mlkem768-x25519"`, `"mlkem1024-p384"`, `"efrodo976-p384"`, `"efrodo976-hqc192-p384"` or `"sntrup1277-hqc192-p384"` |
 | `accepted_suites` | all suites | KEM suites accepted for handshakes other nodes start |
@@ -295,8 +295,8 @@ nodes that chose it, and can't read what it forwards. Servers that are reachable
 need relays.
 
 Relayed packets are 51 bytes larger. Weft tells the operating system to use a correspondingly
-smaller MTU towards relayed peers (ICMPv6 Packet Too Big), so nothing needs to be configured for
-that.
+smaller MTU towards relayed peers (ICMPv6 Packet Too Big), as it does for any path that takes
+less than the TUN MTU, so nothing needs to be configured for that.
 
 ### External Routes
 
