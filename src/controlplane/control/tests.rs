@@ -2478,7 +2478,10 @@ fn reassembly_memory_is_capped() {
     assert_eq!(sim.nodes[1].control.budget.used(), 0);
     sim.drop = None;
     sim.send(0, 1, b"hello");
-    sim.advance(Duration::from_secs(1));
+    // A's handshake went unanswered over IPv4, and started over with
+    // smaller fragments; the last one gets through with its next
+    // retransmission (at most 4 s apart)
+    sim.advance(Duration::from_secs(5));
     assert_eq!(sim.tunnels(0, 1), 1);
     assert_eq!(sim.nodes[1].control.budget.used(), 0);
 }
@@ -3258,4 +3261,57 @@ fn local_too_big_needs_no_quote() {
         now,
     );
     assert_eq!(path_limit(&sim, 0, 1), Some(1400 - 28 - 32));
+}
+
+#[test]
+fn handshakes_shrink_their_fragments_on_small_ipv4_paths() {
+    let mut sim = Sim::pair();
+    // an IPv4 path that takes no more than 1100 bytes of UDP payload
+    sim.drop = Some(Box::new(|_, wire, _| match wire {
+        Wire::Handshake(d) | Wire::Data(d) => d.len() > 1100,
+    }));
+    sim.send(0, 1, b"hello");
+    sim.advance(Duration::from_secs(10));
+    assert_eq!(sim.payloads(1), [b"hello".to_vec()]);
+    // with 1000 bytes per fragment, the first step
+    assert_eq!(sim.tunnels(0, 1), 1);
+    assert_eq!(
+        sim.nodes[0].control.peers[&sim.nodes[1].overlay].handshake_fragment, None,
+        "reset once the tunnel is up"
+    );
+    // path MTU discovery found the path, which the rekey uses
+    let limit = path_limit(&sim, 0, 1).expect("a limit");
+    assert!(limit <= 1100 - 32, "{limit}");
+}
+
+#[test]
+fn handshakes_over_ipv6_keep_their_fragments() {
+    // IPv6 guarantees 1280 bytes: no smaller fragments, however long the
+    // handshake goes unanswered
+    let mut sim = Sim::pair_with(|s| {
+        s.addr = if s.addr.ends_with("1:4242") {
+            "[2001:db8::1]:4242"
+        } else {
+            "[2001:db8::2]:4242"
+        };
+        let peer = if s.addr == "[2001:db8::1]:4242" {
+            "[2001:db8::2]:4242"
+        } else {
+            "[2001:db8::1]:4242"
+        };
+        s.hosts[0].1 = vec![peer];
+    });
+    let sizes = Arc::new(Mutex::new(HashSet::new()));
+    let seen = sizes.clone();
+    sim.drop = Some(Box::new(move |_, wire, _| {
+        if let Wire::Handshake(d) = wire {
+            seen.lock().unwrap().insert(d.len());
+        }
+        true
+    }));
+    sim.send(0, 1, b"hello");
+    sim.advance(Duration::from_secs(20));
+    assert_eq!(sim.tunnels(0, 1), 0);
+    assert!(sizes.lock().unwrap().contains(&1232));
+    assert!(!sizes.lock().unwrap().iter().any(|&l| l == 1000 + 32));
 }

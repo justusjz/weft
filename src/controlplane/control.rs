@@ -24,7 +24,7 @@ use crate::{
         },
         hosts::{Hosts, Lookups, Names, Resolved},
         message::{MAX_ADDRS, Message, is_usable},
-        packet::{Body, HandshakeId, Header, NO_TOKEN, Packet},
+        packet::{Body, HandshakeId, Header, MIN_FRAGMENT_PAYLOAD, NO_TOKEN, Packet},
         pmtu::{self, PathMtu, RoundResult},
         sign::Fingerprint,
         token::TokenJar,
@@ -383,6 +383,29 @@ struct Peer {
     retry_at: Option<Instant>,
     /// Path MTU discovery towards the peer.
     pmtu: PeerPmtu,
+    /// The fragment size (payload) for our next handshakes, after one
+    /// went unanswered over IPv4 (see `shrink_handshake`).
+    handshake_fragment: Option<usize>,
+}
+
+/// Initiator: after this many retransmissions of message 1 without any
+/// answer, a handshake over IPv4 starts over with smaller fragments (with
+/// the default timers, after 3.5 s).
+const UNANSWERED_BEFORE_SHRINKING: u32 = 3;
+
+/// The smaller fragment size to try after `size` went unanswered: first one
+/// that leaves room for tunnels in the path (a 1100-byte IPv4 path), then
+/// the smallest, which fits into IPv4's minimum of 576 bytes. `None` if
+/// `size` is the smallest already.
+fn smaller_fragment(size: usize) -> Option<usize> {
+    const STEP: usize = 1000;
+    if size > STEP {
+        Some(STEP)
+    } else if size > MIN_FRAGMENT_PAYLOAD {
+        Some(MIN_FRAGMENT_PAYLOAD)
+    } else {
+        None
+    }
 }
 
 /// Paths whose path MTU we remember per peer, the most recent ones.
@@ -1579,6 +1602,7 @@ impl<'n, 'a> Control<'n, 'a> {
             self.unix(now),
         );
         let id = random_id();
+        let max_fragment = self.handshake_fragment(peer, &unique);
         self.sessions.insert(
             id,
             Session {
@@ -1594,10 +1618,11 @@ impl<'n, 'a> Control<'n, 'a> {
                         })
                         .collect(),
                 },
-                transport: HandshakeTransport::initiator(
+                transport: HandshakeTransport::initiator_with(
                     id,
                     message_1,
                     unique,
+                    max_fragment,
                     self.transport_config.clone(),
                     now,
                 ),
@@ -1608,6 +1633,80 @@ impl<'n, 'a> Control<'n, 'a> {
         self.peers.entry(peer).or_default().initiating.push(id);
         self.update_accepted_relays();
         self.flush(&id, now);
+    }
+
+    /// The largest fragment payload for a handshake with `peer` over
+    /// `endpoints`: what the paths are known to take (a fragment is as
+    /// large as the payload of a data packet that fits, see `pmtu`), and
+    /// smaller after a handshake went unanswered over IPv4.
+    fn handshake_fragment(&self, peer: Ipv6Addr, endpoints: &[Endpoint]) -> usize {
+        let Some(p) = self.peers.get(&peer) else {
+            return usize::MAX;
+        };
+        let known = endpoints.iter().filter_map(|e| {
+            let key = path_key(*e);
+            let path = p.pmtu.paths.iter().find(|path| path.key == key)?;
+            path.mtu.limit()
+        });
+        known
+            .chain(p.handshake_fragment)
+            .min()
+            .unwrap_or(usize::MAX)
+    }
+
+    /// Whether a handshake over `endpoints` may use a path over IPv4,
+    /// directly or to a relay: only IPv4 paths may be too small for the
+    /// usual fragments, since IPv6 guarantees 1280 bytes.
+    fn has_ipv4_path(&self, endpoints: &[Endpoint]) -> bool {
+        endpoints.iter().any(|e| match e {
+            Endpoint::Udp(udp) => udp.remote.is_ipv4(),
+            Endpoint::Relay { relay, .. } => self
+                .shared
+                .table
+                .with_overlay(relay, |t| {
+                    t.endpoint().remote().is_some_and(|r| r.is_ipv4())
+                })
+                .unwrap_or(false),
+        })
+    }
+
+    /// An initiator's message 1 went unanswered for a while: if a path is
+    /// IPv4, its fragments may be too large for it. Start over with smaller
+    /// ones (a new handshake, since a message's fragments can't change
+    /// size), unless they are as small as they get.
+    fn shrink_handshake(&mut self, id: &HandshakeId, now: Instant) -> bool {
+        let Some(session) = self.sessions.get(id) else {
+            return false;
+        };
+        let Role::Initiating {
+            peer, candidates, ..
+        } = &session.role
+        else {
+            return false;
+        };
+        if session.transport.unanswered_timeouts() < UNANSWERED_BEFORE_SHRINKING
+            || !self.has_ipv4_path(candidates)
+        {
+            return false;
+        }
+        let Some(smaller) = smaller_fragment(session.transport.fragment_payload()) else {
+            return false;
+        };
+        let (peer, candidates) = (*peer, candidates.clone());
+        let session = self.sessions.remove(id).unwrap();
+        if let Some(tunnel_id) = session.tunnel_id {
+            self.allocator.release(tunnel_id);
+        }
+        let p = self.peers.entry(peer).or_default();
+        p.initiating.retain(|h| h != id);
+        p.handshake_fragment = Some(smaller);
+        log::debug!(
+            peer:% = peer.to_canonical(),
+            fragment = smaller;
+            "no answer to the handshake, trying smaller fragments"
+        );
+        self.start_handshake(peer, candidates, now);
+        true
     }
 
     // --- tunnels -------------------------------------------------------
@@ -1666,6 +1765,7 @@ impl<'n, 'a> Control<'n, 'a> {
         self.shared.table.insert(tunnel.clone());
         let p = self.peers.entry(peer).or_default();
         p.retry_at = None;
+        p.handshake_fragment = None;
         p.tunnels.push(TunnelInfo {
             tunnel,
             timestamp: established.timestamp,
@@ -2377,6 +2477,10 @@ impl<'n, 'a> Control<'n, 'a> {
         for id in ids {
             let session = self.sessions.get_mut(&id).unwrap();
             session.transport.handle_timeout(now);
+            if self.shrink_handshake(&id, now) {
+                continue;
+            }
+            let session = self.sessions.get_mut(&id).unwrap();
             let failed = session.transport.has_failed();
             let finished = match session.role {
                 Role::Initiating { .. } => session.transport.is_done(),

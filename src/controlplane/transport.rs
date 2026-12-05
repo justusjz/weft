@@ -99,6 +99,8 @@ struct Outgoing {
     /// No round trip sample is taken from retransmitted messages, since an
     /// acknowledgement can't be matched to a particular transmission.
     retransmitted: bool,
+    /// How often the retransmission timeout expired.
+    timeouts: u32,
 }
 
 impl Outgoing {
@@ -114,6 +116,7 @@ impl Outgoing {
             deadline: now + rto,
             sent_at: now,
             retransmitted: false,
+            timeouts: 0,
         }
     }
 
@@ -403,10 +406,32 @@ impl HandshakeTransport {
 
     /// Start a handshake as initiator, sending `message_1` to all of
     /// `endpoints` (at most `MAX_ENDPOINTS`, at least one).
+    #[cfg(any(test, fuzzing))]
     pub fn initiator(
         handshake_id: HandshakeId,
         message_1: Vec<u8>,
         endpoints: Vec<Endpoint>,
+        config: Config,
+        now: Instant,
+    ) -> Self {
+        Self::initiator_with(
+            handshake_id,
+            message_1,
+            endpoints,
+            FRAGMENT_PAYLOAD,
+            config,
+            now,
+        )
+    }
+
+    /// Like `initiator`, with fragments of at most `max_fragment` bytes of
+    /// payload (but at least the minimum), e.g. for a path known to take
+    /// less (see "Path MTU" in docs/wire-format.md).
+    pub fn initiator_with(
+        handshake_id: HandshakeId,
+        message_1: Vec<u8>,
+        endpoints: Vec<Endpoint>,
+        max_fragment: usize,
         config: Config,
         now: Instant,
     ) -> Self {
@@ -419,6 +444,7 @@ impl HandshakeTransport {
         } else {
             FRAGMENT_PAYLOAD
         };
+        let size = size.min(max_fragment).max(MIN_FRAGMENT_PAYLOAD);
         for endpoint in endpoints {
             if !t.has_endpoint(&endpoint) {
                 t.paths.push(Path::new(endpoint, NO_TOKEN));
@@ -513,6 +539,28 @@ impl HandshakeTransport {
     /// acknowledged, or the responder received message 3.
     pub fn is_done(&self) -> bool {
         self.done
+    }
+
+    /// Initiator: how often message 1 timed out without any of its full
+    /// fragments getting through (the last one is smaller, and may be
+    /// acknowledged alone): maybe they are too large for the path.
+    pub fn unanswered_timeouts(&self) -> u32 {
+        match &self.outgoing {
+            Some(o) if self.role == Role::Initiator && o.message == 1 => {
+                let full = usize::from(o.count).saturating_sub(1).max(1);
+                if o.acked[..full].iter().any(|&a| a) {
+                    0
+                } else {
+                    o.timeouts
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    /// The fragment size of the message we're sending.
+    pub fn fragment_payload(&self) -> usize {
+        self.sent_size
     }
 
     /// When the handshake started.
@@ -872,6 +920,7 @@ impl HandshakeTransport {
             && now >= outgoing.deadline
         {
             outgoing.retransmitted = true;
+            outgoing.timeouts += 1;
             self.rto = (self.rto * 2).min(max_rto);
             outgoing.deadline = now + self.rto;
             for i in self.sending() {
