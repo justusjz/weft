@@ -129,6 +129,21 @@ pub fn pseudo_header_sum(packet: &[u8], proto: u8, l4_len: usize) -> u16 {
     sum as u16
 }
 
+/// The Internet checksum of `data`, with `sum` added (e.g. a pseudo-header).
+pub fn checksum(data: &[u8], mut sum: u64) -> u16 {
+    let mut chunks = data.chunks_exact(2);
+    for pair in &mut chunks {
+        sum += u64::from(u16::from_be_bytes([pair[0], pair[1]]));
+    }
+    if let [last] = chunks.remainder() {
+        sum += u64::from(*last) << 8;
+    }
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
 /// Write the partial checksum into a packet with `transport`.
 pub fn set_partial_checksum(packet: &mut [u8], transport: Transport) {
     let l4_len = packet.len() - transport.ip_len;

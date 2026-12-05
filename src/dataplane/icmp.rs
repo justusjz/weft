@@ -17,6 +17,8 @@ const ICMPV4_DESTINATION_UNREACHABLE: u8 = 3;
 const ICMPV4_FRAGMENTATION_NEEDED: u8 = 4;
 const ICMPV4_ADMINISTRATIVELY_PROHIBITED: u8 = 13;
 
+use crate::dataplane::segment::checksum;
+
 const IPV6_HEADER_LEN: usize = 40;
 const IPV4_HEADER_LEN: usize = 20;
 const ICMP_HEADER_LEN: usize = 8;
@@ -63,20 +65,6 @@ pub fn too_big(original: &[u8], mtu: usize) -> Vec<u8> {
     }
 }
 
-/// The Internet checksum of `data`, with `sum` added (e.g. a pseudo-header).
-fn checksum(data: &[u8], mut sum: u64) -> u16 {
-    let mut chunks = data.chunks_exact(2);
-    for pair in &mut chunks {
-        sum += u64::from(u16::from_be_bytes([pair[0], pair[1]]));
-    }
-    if let [last] = chunks.remainder() {
-        sum += u64::from(*last) << 8;
-    }
-    while sum > 0xffff {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
 
 /// An ICMPv4 error about `original` (an IPv4 packet, at least its header):
 /// `field` is the 32 bits after the checksum. Quotes as much of the original

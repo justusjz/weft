@@ -211,6 +211,8 @@ const ALLOWED: &[libc::c_long] = &[
     // I/O on descriptors we have
     libc::SYS_read,
     libc::SYS_write,
+    // writing to a TUN device without virtio-net headers
+    libc::SYS_writev,
     libc::SYS_close,
     libc::SYS_lseek,
     libc::SYS_fcntl,

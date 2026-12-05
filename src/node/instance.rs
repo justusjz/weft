@@ -57,9 +57,9 @@ pub enum Tun {
     /// name, MTU and queues from the configuration (Linux).
     Create,
     /// A device someone else set up, with its addresses and routes, e.g.
-    /// Android's `VpnService`. Not supported yet: it has no virtio-net
-    /// headers.
-    #[allow(dead_code)]
+    /// Android's `VpnService`: one queue, plain packets without
+    /// virtio-net headers. Its MTU must be the configuration's.
+    #[allow(dead_code)] // until the Android bridge
     Fd(OwnedFd),
 }
 
@@ -95,12 +95,6 @@ impl Prepared {
             )?,
             Tun::Fd(fd) => vec![Arc::new(TunDevice::from_fd(fd)?)],
         };
-        if !devices[0].vnet_hdr {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "TUN devices without virtio-net headers are not supported yet",
-            ));
-        }
         let sockets = bind_sockets(config.listen, config.udp_sockets)?;
         let port = sockets[0].local_addr()?.port();
         let tun_name = devices[0].name.clone().unwrap_or_else(|| "(given)".into());
@@ -454,4 +448,120 @@ impl Drop for Node {
 /// way.
 fn shut_down(commands: &Sender<Command>) {
     let _ = commands.send(Command::Shutdown);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::controlplane::{
+        cert::{Certificate, Tbs, TrustAnchor},
+        sign::SigningKey,
+    };
+    use crate::dataplane::segment::{checksum, pseudo_header_sum};
+    use crate::node::{
+        cli,
+        files::{LABEL_PRIVATE_KEY, encode_ca, encode_certificate, encode_key},
+    };
+    use nix::{
+        poll::{PollFd, PollFlags, PollTimeout, poll},
+        sys::socket::{AddressFamily, MsgFlags, SockFlag, SockType, recv, send, socketpair},
+    };
+    use std::os::fd::{AsFd, AsRawFd};
+
+    /// A node's configuration, with its certificate and key inline.
+    fn config(ca_key: &SigningKey, ca: &str, n: u8, extra: &str) -> Config {
+        let key = SigningKey::generate();
+        let cert = Certificate::issue(
+            Tbs {
+                name: format!("node{n}"),
+                addresses: vec![format!("fd00::{n}/64").parse().unwrap()],
+                groups: vec![],
+                issued_at: 0,
+                not_after: cli::now() + 86_400,
+                public_key: key.public_key().clone(),
+            },
+            ca_key,
+        );
+        Config::parse(&format!(
+            "listen = \"[::1]:0\"\ncertificate = \"\"\"\n{}\"\"\"\nkey = \"\"\"\n{}\"\"\"\n\
+             ca = [\"\"\"\n{ca}\"\"\"]\nthreads = 1\n{extra}\n[[inbound]]\nproto = \"udp\"\n",
+            encode_certificate(&cert),
+            *encode_key(LABEL_PRIVATE_KEY, &key),
+        ))
+        .unwrap()
+    }
+
+    /// A TUN device without headers for a node, and its other end.
+    fn device() -> (OwnedFd, OwnedFd) {
+        socketpair(
+            AddressFamily::Unix,
+            SockType::SeqPacket,
+            None,
+            SockFlag::SOCK_CLOEXEC,
+        )
+        .unwrap()
+    }
+
+    /// An IPv6 UDP packet from fd00::2 to fd00::1 (checksum 0: the
+    /// receiving node doesn't check it, and completes the partial one).
+    fn packet() -> Vec<u8> {
+        let payload = b"through the tunnel";
+        let udp_len = 8 + payload.len();
+        let mut p = vec![0u8; 40 + udp_len];
+        p[0] = 0x60;
+        p[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+        p[6] = 17;
+        p[7] = 64;
+        p[8] = 0xfd;
+        p[23] = 2;
+        p[24] = 0xfd;
+        p[39] = 1;
+        p[40..42].copy_from_slice(&5000u16.to_be_bytes());
+        p[42..44].copy_from_slice(&6000u16.to_be_bytes());
+        p[44..46].copy_from_slice(&(udp_len as u16).to_be_bytes());
+        p[48..].copy_from_slice(payload);
+        p
+    }
+
+    /// Two nodes in one process, each with a TUN device handed to it (as
+    /// on Android): a packet written into one comes out of the other, and
+    /// both stop cleanly.
+    #[test]
+    fn two_nodes_with_given_devices() {
+        let ca_key = SigningKey::generate();
+        let ca = encode_ca(&TrustAnchor {
+            public_key: ca_key.public_key().clone(),
+            name: None,
+            not_after: None,
+        });
+        let (a_tun, a_other) = device();
+        let a = Prepared::new(config(&ca_key, &ca, 1, ""), Tun::Fd(a_tun)).unwrap();
+        let a_port = a.port;
+        let a = a.start().unwrap();
+        let (b_tun, b_other) = device();
+        let hosts = format!("[hosts]\n\"fd00::1\" = [\"[::1]:{a_port}\"]\n");
+        let b = Prepared::new(config(&ca_key, &ca, 2, &hosts), Tun::Fd(b_tun))
+            .unwrap()
+            .start()
+            .unwrap();
+
+        // the first packet asks for the tunnel, and is sent once it's up
+        let sent = packet();
+        send(b_other.as_raw_fd(), &sent, MsgFlags::empty()).unwrap();
+        let mut fds = [PollFd::new(a_other.as_fd(), PollFlags::POLLIN)];
+        assert_eq!(poll(&mut fds, PollTimeout::from(10_000u16)).unwrap(), 1);
+        let mut buf = vec![0; 2000];
+        let n = recv(a_other.as_raw_fd(), &mut buf, MsgFlags::empty()).unwrap();
+        let got = &buf[..n];
+        // the same packet, with a valid checksum, which the sink completed
+        assert_eq!(got[..46], sent[..46]);
+        assert_eq!(got[48..], sent[48..]);
+        let pseudo = pseudo_header_sum(got, 17, got.len() - 40);
+        assert_eq!(checksum(&got[40..], u64::from(pseudo)), 0);
+
+        b.stop();
+        b.wait().unwrap();
+        a.stop();
+        a.wait().unwrap();
+    }
 }
