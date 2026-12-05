@@ -3315,3 +3315,35 @@ fn handshakes_over_ipv6_keep_their_fragments() {
     assert!(sizes.lock().unwrap().contains(&1232));
     assert!(!sizes.lock().unwrap().iter().any(|&l| l == 1000 + 32));
 }
+
+#[test]
+fn path_mtu_discovery_stops_with_the_last_tunnel() {
+    let mut sim = Sim::pair();
+    sim.send(0, 1, b"hello");
+    // before the first round of Probes
+    sim.advance(Duration::from_millis(100));
+    assert_eq!(sim.tunnels(0, 1), 1);
+    // B goes silent: A's rounds go unanswered (each with a deadline), its
+    // tunnel dies, and A keeps trying new handshakes,
+    // so A keeps the peer (and must not keep a round of Probes due, which
+    // without a tunnel would never end: time would stand still)
+    sim.drop = Some(Box::new(|from, _, _| from == 1));
+    // a handshake already under way when the tunnel dies keeps the peer
+    let (b, b_addr, now) = (sim.nodes[1].overlay, sim.nodes[1].addr, sim.now);
+    sim.nodes[0]
+        .control
+        .start_handshake(b, vec![Endpoint::from(b_addr)], now);
+    for i in 0..20u8 {
+        sim.send(0, 1, &[i]);
+        sim.advance(Duration::from_secs(1));
+    }
+    assert_eq!(sim.tunnels(0, 1), 0);
+    assert!(sim.nodes[0].control.next_deadline() > sim.now);
+    // and it starts over once B is back
+    sim.drop = None;
+    sim.advance(Duration::from_secs(40));
+    sim.send(0, 1, b"back");
+    sim.advance(Duration::from_secs(5));
+    assert_eq!(sim.tunnels(0, 1), 1);
+    assert_eq!(probe_acks(&sim, 0, 1), ProbeAcks::Yes);
+}

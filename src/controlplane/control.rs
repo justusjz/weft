@@ -2233,6 +2233,12 @@ impl<'n, 'a> Control<'n, 'a> {
                 t.last_rx_data().max(t.last_tx_data()),
             )
         }) else {
+            // no tunnel (anymore): nothing to probe, and nothing may be
+            // due; the next tunnel starts over (its path may have changed
+            // anyway, since this one went away)
+            if let Some(p) = self.peers.get_mut(&peer) {
+                p.pmtu.paths.clear();
+            }
             return;
         };
         let key = path_key(endpoint);
