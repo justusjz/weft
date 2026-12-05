@@ -17,6 +17,7 @@ use crossbeam_channel::Receiver;
 use crate::{
     controlplane::{
         cert::{Certificate, Tbs},
+        claims::Claims,
         handshake::{
             Established, HandshakeError, Identity, Initiator, REJECT_CERTIFICATE, Responder,
             reject_reason_text, respond,
@@ -24,6 +25,7 @@ use crate::{
         hosts::{Hosts, Lookups, Names, Resolved},
         message::{MAX_ADDRS, Message, is_usable},
         packet::{Body, FRAGMENT_PAYLOAD, HandshakeId, Header, NO_TOKEN, Packet},
+        sign::Fingerprint,
         token::TokenJar,
         transport::{self, HandshakeTransport, MAX_ENDPOINTS},
     },
@@ -255,6 +257,28 @@ fn relay_allows(endpoint: &Endpoint, address: Ipv6Addr) -> bool {
     }
 }
 
+/// Whether a peer's certificate may be trusted beyond its signature: no
+/// newer certificate claims its addresses (see `Claims`), and it doesn't
+/// claim ours.
+fn trust_check(
+    claims: &Claims,
+    identity: &Identity,
+    certificate: &Certificate,
+) -> Result<(), HandshakeError> {
+    let ours = identity.certificate.tbs();
+    if certificate
+        .tbs()
+        .ips()
+        .any(|a| ours.has_address(to_mapped(a)))
+    {
+        return Err(HandshakeError::PeerNotAllowed);
+    }
+    if !claims.allows(certificate) {
+        return Err(HandshakeError::Superseded);
+    }
+    Ok(())
+}
+
 fn random_id() -> [u8; 8] {
     loop {
         let mut id = [0u8; 8];
@@ -444,6 +468,8 @@ pub struct Control {
     /// can be named by any of its addresses (in `[hosts]`, as a lighthouse
     /// or relay, or by sending to it), but is kept by its overlay address.
     aliases: HashMap<Ipv6Addr, Ipv6Addr>,
+    /// Which certificate each address belongs to, when several claim it.
+    claims: Claims,
 }
 
 impl Control {
@@ -495,6 +521,7 @@ impl Control {
             unreachable: HashSet::new(),
             not_relays: HashSet::new(),
             aliases: HashMap::new(),
+            claims: Claims::default(),
         };
         control.update_accepted_relays();
         control
@@ -1025,6 +1052,7 @@ impl Control {
             (Role::Responding { responder }, 1) => {
                 let endpoints: Vec<Endpoint> = session.transport.endpoints().collect();
                 let allocator = &mut self.allocator;
+                let (claims, identity) = (&self.claims, &self.identity);
                 let mut allocated = None;
                 let result = respond(
                     &self.identity,
@@ -1033,7 +1061,11 @@ impl Control {
                     // through a relay, the initiator must be the sender the
                     // relay names: answers go back to that name. Paths that
                     // don't fit are dropped below.
-                    |tbs| endpoints.iter().any(|e| relay_allows(e, tbs.address())),
+                    |cert| {
+                        let address = cert.tbs().address();
+                        endpoints.iter().any(|e| relay_allows(e, address))
+                            && trust_check(claims, identity, cert).is_ok()
+                    },
                     || {
                         let id = allocator.allocate()?;
                         allocated = Some(id);
@@ -1088,7 +1120,13 @@ impl Control {
                     return;
                 };
                 let peer = *peer;
-                match state.handle_message_2(&self.identity, data, unix) {
+                let result = state.handle_message_2(&self.identity, data, unix).and_then(
+                    |(message_3, established)| {
+                        trust_check(&self.claims, &self.identity, &established.peer)?;
+                        Ok((message_3, established))
+                    },
+                );
+                match result {
                     Ok((message_3, established)) => {
                         session.transport.send(message_3, now);
                         let tunnel_id = session.tunnel_id.take().unwrap();
@@ -1118,6 +1156,7 @@ impl Control {
                         .peer
                         .verify(&self.identity.anchors, unix)
                         .map_err(HandshakeError::Certificate)?;
+                    trust_check(&self.claims, &self.identity, &established.peer)?;
                     Ok(established)
                 });
                 match result {
@@ -1470,6 +1509,7 @@ impl Control {
         initiator: bool,
         now: Instant,
     ) {
+        let superseded = self.claims.claim(&established.peer);
         let tbs = established.peer.tbs();
         let peer = tbs.address();
         let addresses: Vec<IpAddr> = tbs.ips().collect();
@@ -1532,6 +1572,9 @@ impl Control {
         );
         self.unreachable.remove(&peer);
         self.update_route(peer);
+        if !superseded.is_empty() {
+            self.close_superseded(&superseded, now);
+        }
         self.update_accepted_relays();
         // through a relay: look for a direct path right away
         self.start_probing(peer, now, now);
@@ -1567,6 +1610,32 @@ impl Control {
             .or_else(|| p.tunnels.iter().max_by(|a, b| a.rank().cmp(&b.rank())));
         if let Some(best) = best {
             self.shared.table.route(best.tunnel.clone());
+        }
+    }
+
+    /// Close the tunnels whose peers' certificates a newer one superseded
+    /// (see `Claims`), telling the peers.
+    fn close_superseded(&mut self, superseded: &[Fingerprint], now: Instant) {
+        let doomed: Vec<(Ipv6Addr, TunnelId)> = self
+            .peers
+            .iter()
+            .flat_map(|(&peer, p)| {
+                p.tunnels
+                    .iter()
+                    .filter(|t| superseded.contains(t.peer_certificate.id()))
+                    .map(move |t| (peer, t.tunnel.id()))
+            })
+            .collect();
+        for (peer, id) in doomed {
+            let Some(index) = self
+                .peers
+                .get(&peer)
+                .and_then(|p| p.tunnels.iter().position(|t| t.tunnel.id() == id))
+            else {
+                continue;
+            };
+            self.send_close(id, now);
+            self.remove_tunnel(peer, index, "certificate superseded by a newer one");
         }
     }
 
@@ -2319,6 +2388,7 @@ impl Control {
     fn scan(&mut self, now: Instant) {
         self.update_accepted_relays();
         let unix = self.unix(now);
+        self.claims.expire(unix);
         let tick = self.tick(now);
         let keepalive = ticks(self.timers.keepalive);
         let dead = ticks(self.timers.dead);

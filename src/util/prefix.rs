@@ -38,10 +38,6 @@ impl Prefix {
         self.len
     }
 
-    pub fn is_ipv4(&self) -> bool {
-        self.addr.is_ipv4()
-    }
-
     /// The wire form: the address in 16 bytes (IPv4 as IPv4-mapped), then
     /// the prefix length counted over those 128 bits (an IPv4 /24 is /120).
     pub fn to_wire(self) -> [u8; 17] {

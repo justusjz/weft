@@ -210,6 +210,8 @@ fn spec(
     }
 }
 
+static ISSUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A new key and certificate for a node.
 fn make_identity(cas: &[SigningKey], spec: &NodeSpec) -> Identity {
     let key = SigningKey::generate();
@@ -219,7 +221,9 @@ fn make_identity(cas: &[SigningKey], spec: &NodeSpec) -> Identity {
             name: spec.overlay.into(),
             addresses: spec.addresses(),
             groups: spec.groups.iter().map(|g| g.to_string()).collect(),
-            issued_at: real_now - 1000,
+            // later for every certificate, as for a CA issuing them one
+            // after another (newer certificates win, see `Claims`)
+            issued_at: real_now - 1000 + ISSUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             not_after: real_now + 10 * 86_400,
             public_key: key.public_key().clone(),
         },
@@ -1687,6 +1691,62 @@ fn tunnels_close_when_the_ca_expires() {
     sim.advance(Duration::from_secs(50));
     assert_eq!(sim.tunnels(0, 1), 1);
     sim.advance(Duration::from_secs(60));
+    assert_eq!(sim.tunnels(0, 1), 0);
+}
+
+#[test]
+fn a_renewed_certificate_supersedes_the_old_one() {
+    let mut sim = Sim::pair();
+    sim.send(0, 1, b"first");
+    sim.advance(Duration::from_secs(1));
+    let old = sim.nodes[1].control.identity.certificate.clone();
+    // B gets a new certificate with a new key, as on every renewal
+    sim.reload(1, true, |_| {});
+    sim.advance(Duration::from_secs(1));
+    sim.send(0, 1, b"second");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(1), [b"first".to_vec(), b"second".to_vec()]);
+    // A closed the old tunnel right away, and won't trust the old
+    // certificate again
+    assert_eq!(sim.tunnels(0, 1), 1);
+    let a = &sim.nodes[0].control;
+    assert!(!a.claims.allows(&old));
+    assert!(
+        a.peers[&sim.nodes[1].overlay]
+            .tunnels
+            .iter()
+            .all(|t| t.peer_certificate.id() != old.id())
+    );
+}
+
+#[test]
+fn a_newer_certificate_takes_over_a_colliding_address() {
+    // C's certificate (issued after B's) also has B's address fd00::2
+    let mut c = spec("fd00::3", "10.0.0.3:4242", "fd00::1", "10.0.0.1:4242");
+    c.addresses = vec!["fd00::3/64", "fd00::2/64"];
+    let mut sim = Sim::new(vec![
+        spec("fd00::1", "10.0.0.1:4242", "fd00::2", "10.0.0.2:4242"),
+        spec("fd00::2", "10.0.0.2:4242", "fd00::1", "10.0.0.1:4242"),
+        c,
+    ]);
+    sim.send(0, 1, b"to B");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(1), [b"to B".to_vec()]);
+    // C contacts A: from then on, fd00::2 is C's, and B is cut off
+    sim.send(2, 0, b"from C");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(0), [b"from C".to_vec()]);
+    assert_eq!(sim.tunnels(0, 1), 0);
+    let to: Ipv6Addr = "fd00::2".parse().unwrap();
+    let c_id = sim.route(0, 2).unwrap().0;
+    assert_eq!(
+        sim.nodes[0].shared.table.with_overlay(&to, |t| t.id()),
+        Some(c_id)
+    );
+    // B can't get back in
+    sim.send(1, 0, b"from B");
+    sim.advance(Duration::from_secs(5));
+    assert_eq!(sim.payloads(0), [b"from C".to_vec()]);
     assert_eq!(sim.tunnels(0, 1), 0);
 }
 

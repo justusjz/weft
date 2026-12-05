@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 use super::*;
+use crate::controlplane::cert::Tbs;
 use crate::{
     controlplane::{
         cert::TrustAnchor,
@@ -65,7 +66,7 @@ fn pair() -> Pair {
     }
 }
 
-fn allow_all(_: &Tbs) -> bool {
+fn allow_all(_: &Certificate) -> bool {
     true
 }
 

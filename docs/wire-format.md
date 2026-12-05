@@ -369,7 +369,7 @@ TBS {
     name: text,                 // human-readable
     addresses: [bstr(17)],       // the node's addresses, see below
     groups: [text],
-    issued_at: uint,            // Unix seconds, informational only
+    issued_at: uint,            // Unix seconds, see below
     not_after: uint,            // Unix seconds
     public_key: { algorithm: uint, key: bstr },
     issuer: bstr(32),           // fingerprint of the CA's key
@@ -386,11 +386,11 @@ be used (they must not appear on the wire anyway, RFC 4291). The node is identif
 entry, IPv4 or IPv6; wherever this document speaks of a node's overlay address, it means that
 one.
 
-`issued_at` is when the CA signed the certificate, for debugging (`weft print` shows it). Peers
-don't check it: a "not before" check would only reject new certificates on peers whose clock is a
-little behind the CA's, which happens all the time with short-lived certificates (e.g. 15
-minutes). It protects against nothing: whoever has the CA key can choose any times, and a stolen
-node key is limited by `not_after`.
+`issued_at` is when the CA signed the certificate. Peers don't check it against their clock: a
+"not before" check would only reject new certificates on peers whose clock is a little behind the
+CA's, which happens all the time with short-lived certificates (e.g. 15 minutes). It protects
+against nothing: whoever has the CA key can choose any times, and a stolen node key is limited by
+`not_after`. It only orders certificates that claim the same address (see Address Collisions).
 
 The CA signs `tbs` with the context `"weft certificate v1"` (see Algorithms). A peer only accepts a certificate with a
 version it knows; security-relevant changes to the format require a new version.
@@ -442,11 +442,34 @@ is what the Tamarin model in `verification/` proves). There is nothing more to i
 protocol, but operators have to keep it true:
 
 - A key that leaked (or a device that was lost) stays usable until its certificate expires,
-  even if the node has a new one, unless every peer blocks it. Short certificate lifetimes limit
-  this, also for peers whose blocklist isn't up to date.
+  unless every peer blocks it. Once the node has a new certificate, peers that have seen it stop
+  trusting the old one (see Address Collisions), but the others don't. Short certificate
+  lifetimes limit this, also for peers whose blocklist isn't up to date.
 - A CA, or any of several trusted CAs, must never certify an address for anyone but its owner.
   Whoever holds a valid certificate for an address can act as that address, e.g. receive the
   traffic peers send to it.
+
+#### Address Collisions
+
+Two valid certificates can have an address in common: after a node got a new certificate (on
+renewal, usually with a new key), or when a CA gave an address to a new node while the old
+node's certificate is still valid. A peer then trusts the certificate issued later (by
+`issued_at`), and stops trusting the older one, for all of
+its addresses, until it expires: it closes the tunnels with it (sending Close) and rejects
+handshakes with it (reason 3). It only stops trusting a certificate once it established a tunnel
+with a newer one: a certificate in a handshake that didn't complete changes nothing. A peer also
+rejects certificates that have one of its own addresses.
+
+Each peer only knows the certificates it has seen since it started; nothing about them goes over
+the wire. So a node that never talks to the new certificate keeps using the old one until it
+expires, and a restarted node trusts an old certificate again until it sees the newer one.
+Short-lived certificates keep both windows short.
+
+So the order is up to the CA's clock: a certificate with an `issued_at` in the future would win
+every collision until it expires, and with several trusted CAs, a newer certificate of either takes
+an address from the other's nodes. Certificates issued in the same second don't supersede each
+other: both stay trusted. Picking one of them (e.g. by ID) would be arbitrary, and would lock out
+a node whose renewal happened to lose until its old certificate expires.
 
 ### Messages
 

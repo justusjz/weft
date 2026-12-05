@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     controlplane::{
-        cert::{CertError, Certificate, Tbs, TrustAnchors},
+        cert::{CertError, Certificate, TrustAnchors},
         kem::{EphemeralSecret, KemError, SharedSecrets, Suite},
         sign::SigningKey,
     },
@@ -89,6 +89,8 @@ pub enum HandshakeError {
     Certificate(CertError),
     /// The certificate is valid, but local policy rejects the peer.
     PeerNotAllowed,
+    /// A newer certificate claims some of the peer's addresses.
+    Superseded,
     /// Message 1 is meant for a different overlay address than ours.
     NotRequestedPeer,
     /// The initiator's clock is too far ahead of ours.
@@ -314,7 +316,7 @@ pub fn respond(
     identity: &Identity,
     message_1: &[u8],
     now: u64,
-    allow: impl FnOnce(&Tbs) -> bool,
+    allow: impl FnOnce(&Certificate) -> bool,
     allocate: impl FnOnce() -> Option<u32>,
 ) -> Result<(Responder, Vec<u8>), HandshakeError> {
     // check the version first, so that a newer format is reported as such
@@ -340,7 +342,7 @@ pub fn respond(
         return Err(HandshakeError::TimestampInFuture);
     }
     let peer = Certificate::decode(&m1.certificate).map_err(HandshakeError::Certificate)?;
-    if !allow(peer.tbs()) {
+    if !allow(&peer) {
         return Err(HandshakeError::PeerNotAllowed);
     }
     peer.verify(&identity.anchors, now)
