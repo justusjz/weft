@@ -49,7 +49,9 @@ pub fn config_dir(config_path: &Path) -> io::Result<PathBuf> {
 pub fn check_files(config: &Config, dir: &Path) -> io::Result<()> {
     let files = [&config.certificate, &config.key]
         .into_iter()
-        .chain(&config.ca);
+        .chain(&config.ca)
+        .chain(&config.psk)
+        .chain(&config.accepted_psks);
     for file in files {
         let resolved = file
             .canonicalize()

@@ -46,6 +46,7 @@ fn identity_with(ca: &SigningKey, address: &str, not_after: u64) -> Identity {
         suite: SUITE,
         accepted_suites: vec![SUITE],
         aeads: vec![AeadAlgorithm::ChaCha20Poly1305],
+        psk: Default::default(),
     }
 }
 
@@ -127,6 +128,7 @@ fn conservative_algorithms() {
             suite: Suite::EFrodo976P384,
             accepted_suites: vec![Suite::EFrodo976P384],
             aeads: vec![AeadAlgorithm::ChaCha20Poly1305],
+            psk: Default::default(),
         }
     };
     let (a, b) = (conservative("fd00::1"), conservative("fd00::2"));
@@ -372,6 +374,7 @@ fn messages_use_byte_strings() {
     };
     assert!(field("ephemeral_key").is_bytes());
     assert!(field("certificate").is_bytes());
+    assert!(field("psk_id").is_bytes());
     // unknown fields are rejected
     let mut with_extra = value.clone();
     if let ciborium::Value::Map(m) = &mut with_extra {
@@ -506,6 +509,7 @@ fn spliced_transcript_is_rejected() {
         tunnel_id: 99,
         ciphertext,
         certificate: p.b.certificate.as_bytes().to_vec(),
+        psk: false,
     });
     let spliced = [&m1[..], &x].concat();
     assert_eq!(reject(&p.b, &spliced, true), HandshakeError::Malformed);
@@ -548,4 +552,124 @@ fn transcript_hash_is_what_the_initiator_signs() {
     let m3: Message3 = decode(&m3).unwrap();
     let key = p.a.key.public_key();
     assert!(key.verify(INITIATOR_CONTEXT, &th, &m3.signature));
+}
+
+fn psks(send: Option<u8>, accepted: &[u8], require: bool) -> PskConfig {
+    let psk = |byte: u8| Psk::new(Zeroizing::new([byte; crate::controlplane::psk::PSK_LEN]));
+    PskConfig {
+        send: send.map(psk),
+        accepted: send.iter().chain(accepted).map(|&b| psk(b)).collect(),
+        require,
+    }
+}
+
+/// Run a handshake between A and B with these PSK configurations; returns
+/// whether it used a PSK.
+fn psk_handshake(a: PskConfig, b: PskConfig) -> Result<bool, HandshakeError> {
+    let mut p = pair();
+    (p.a.psk, p.b.psk) = (a, b);
+    let (initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
+    let (responder, m2) = respond(&p.b, &m1, NOW, allow_all, || Some(2))?;
+    let (m3, a) = initiator.handle_message_2(&p.a, &m2, NOW)?;
+    let b = responder.handle_message_3(&m3)?;
+    assert_eq!(a.psk, b.psk);
+    assert_eq!(a.send_key, b.recv_key);
+    assert_eq!(a.recv_key, b.send_key);
+    Ok(a.psk)
+}
+
+#[test]
+fn psk_negotiation() {
+    use HandshakeError::{PskNotUsed, PskRequired};
+    let none = || psks(None, &[], false);
+    // the same PSK
+    assert_eq!(
+        psk_handshake(psks(Some(1), &[], true), psks(Some(1), &[], true)),
+        Ok(true)
+    );
+    assert_eq!(
+        psk_handshake(psks(Some(1), &[], false), psks(Some(1), &[], false)),
+        Ok(true)
+    );
+    // the responder accepts the initiator's PSK without sending it itself
+    // (rotation)
+    assert_eq!(
+        psk_handshake(psks(Some(2), &[], true), psks(Some(1), &[2], true)),
+        Ok(true)
+    );
+    assert_eq!(
+        psk_handshake(psks(Some(2), &[], true), psks(None, &[2], false)),
+        Ok(true)
+    );
+    // without a common PSK, only if neither side requires one
+    assert_eq!(
+        psk_handshake(psks(Some(1), &[], false), psks(Some(2), &[], false)),
+        Ok(false)
+    );
+    assert_eq!(psk_handshake(none(), psks(Some(1), &[], false)), Ok(false));
+    assert_eq!(psk_handshake(psks(Some(1), &[], false), none()), Ok(false));
+    assert_eq!(psk_handshake(none(), none()), Ok(false));
+    // the responder requires one: it rejects message 1
+    let err = psk_handshake(none(), psks(Some(1), &[], true)).unwrap_err();
+    assert_eq!(err, PskRequired);
+    assert_eq!(err.reject_reason(), Some(REJECT_PSK));
+    assert_eq!(
+        psk_handshake(psks(Some(1), &[], false), psks(Some(2), &[], true)),
+        Err(PskRequired)
+    );
+    // the initiator requires one: it aborts on message 2
+    assert_eq!(
+        psk_handshake(psks(Some(1), &[], true), psks(Some(2), &[], false)),
+        Err(PskNotUsed)
+    );
+    assert_eq!(
+        psk_handshake(psks(Some(1), &[], true), none()),
+        Err(PskNotUsed)
+    );
+    assert_eq!(PskNotUsed.reject_reason(), None);
+}
+
+#[test]
+fn stripped_psk_is_detected() {
+    // an attacker removes the PSK ID from message 1, so that a responder
+    // that doesn't require one goes on without: the responder signs what it
+    // received, the initiator what it sent, even if it doesn't require a PSK
+    let mut p = pair();
+    (p.a.psk, p.b.psk) = (psks(Some(1), &[], false), psks(Some(1), &[], false));
+    let (initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
+    let stripped = modify_m1(&m1, |m| m.psk_id.clear());
+    let (_, m2) = respond(&p.b, &stripped, NOW, allow_all, || Some(2)).unwrap();
+    let body: Body2 = decode(&decode::<Message2>(&m2).unwrap().body).unwrap();
+    assert!(!body.psk);
+    assert_eq!(
+        initiator.handle_message_2(&p.a, &m2, NOW).err(),
+        Some(HandshakeError::BadSignature)
+    );
+}
+
+#[test]
+fn unexpected_psk_is_rejected() {
+    // the initiator sent no PSK ID, but message 2 claims a PSK was used
+    // (here: an attacker added the responder's PSK ID to message 1)
+    let mut p = pair();
+    p.b.psk = psks(Some(1), &[], false);
+    let (initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
+    let id = p.b.psk.send.as_ref().unwrap().id().to_vec();
+    let modified = modify_m1(&m1, |m| m.psk_id = id);
+    let (_, m2) = respond(&p.b, &modified, NOW, allow_all, || Some(2)).unwrap();
+    assert_eq!(
+        initiator.handle_message_2(&p.a, &m2, NOW).err(),
+        Some(HandshakeError::UnexpectedPsk)
+    );
+}
+
+#[test]
+fn psk_id_in_message_1() {
+    let mut p = pair();
+    let (_, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
+    assert!(decode::<Message1>(&m1).unwrap().psk_id.is_empty());
+    p.a.psk = psks(Some(1), &[], true);
+    let (_, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
+    let id = &p.a.psk.send.as_ref().unwrap().id()[..];
+    assert_eq!(decode::<Message1>(&m1).unwrap().psk_id, id);
 }

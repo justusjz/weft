@@ -52,6 +52,9 @@ TOML.
 | `suite` | `"mlkem768-x25519"` | KEM suite for handshakes this node starts: `"mlkem768-x25519"` or `"efrodo976-p384"` |
 | `accepted_suites` | all suites | KEM suites accepted for handshakes other nodes start |
 | `aeads` | `["aes-256-gcm", "chacha20-poly1305"]`, or only ChaCha without AES hardware | Ciphers for data packets, in order of preference (see below) |
+| `psk` | none | The network's pre-shared key file, from `weft psk` (see "Pre-Shared Keys") |
+| `accepted_psks` | none | Further pre-shared key files accepted from other nodes, e.g. while changing the PSK |
+| `require_psk` | `true` if `psk` is set | Never set up a tunnel without a pre-shared key |
 | `lock_memory` | `true` | Lock all memory, so that keys and decrypted packets never end up in swap (see below) |
 | `sandbox` | `true` | Drop capabilities and enter a sandbox after startup (see below); turn off only for debugging |
 | `log_level` | `"info"` | Least severe log messages to show: `"error"`, `"warn"`, `"info"` or `"debug"` (see "Logs") |
@@ -65,8 +68,8 @@ way, Weft's memory is kept out of core dumps.
 Once its TUN device and sockets exist, Weft drops all capabilities (except `CAP_IPC_LOCK`, while
 memory is locked) and sandboxes itself: with Landlock (Linux 5.13 or later), it can only read
 files in the configuration file's directory and its subdirectories, and with seccomp, it can only
-make the system calls it needs while running; any other kills it. So the certificate, key and CA
-files must lie in that directory (symlinks are resolved): Weft checks this at startup and on
+make the system calls it needs while running; any other kills it. So the certificate, key, CA
+and pre-shared key files must lie in that directory (symlinks are resolved): Weft checks this at startup and on
 reload. Weft refuses to start if it can't enter the sandbox.
 
 A tunnel uses the suite of the node that started its handshake, and both peers send through the
@@ -89,6 +92,42 @@ accepts traffic to its own addresses. The first address identifies it, e.g. in l
 other nodes name it to each other, so put the node's main address first. Other nodes reach it at any of its addresses, and the
 configuration (`[hosts]`, `lighthouses`, `relays`) may name it by any of them, IPv4 ones in the
 usual form (`"10.42.0.2" = ["198.51.100.7:4242"]`).
+
+### Pre-Shared Keys
+
+A network can have a pre-shared key (PSK) in addition to its CA: a hedge against broken
+public-key cryptography. As long as the PSK stays secret, tunnels set up with it stay
+confidential even if the KEMs are broken, including recorded traffic decrypted years later, and
+even an attacker who can forge signatures can't get in the middle (see `wire-format.md`,
+"Pre-Shared Keys"). It doesn't help against a compromised node: every node has the PSK.
+
+```sh
+weft psk               # writes network.psk (secret): copy it to every node, like a key
+weft print network.psk # shows its ID, which is safe to compare
+```
+
+```toml
+psk = "network.psk"
+```
+
+With a `psk`, a node sends it in every handshake, and by default requires it: it sets up no
+tunnel without it (`require_psk`). With `require_psk = false`, it sets up tunnels without a PSK
+with nodes that don't have it, and warns about each. That protects recorded traffic whenever both
+nodes have the PSK, but an attacker who can forge signatures can then force tunnels without it.
+So use it only while rolling a PSK out:
+
+1. On every node: `psk = "network.psk"` and `require_psk = false`.
+2. Once all nodes have it: remove `require_psk`, so it's required again.
+
+To change the PSK (e.g. after a node with it was compromised), first make every node accept the
+new one, then send it, then drop the old one:
+
+1. On every node: `accepted_psks = ["new.psk"]`.
+2. On every node: `psk = "new.psk"` and `accepted_psks = ["old.psk"]`.
+3. On every node: remove `accepted_psks`.
+
+Each step can be applied with a reload (see "Reloading"). Finish each step on every node before
+starting the next one: otherwise, some nodes can't set up tunnels with each other.
 
 ### Blocking Certificates and Keys
 
@@ -302,6 +341,8 @@ error and keeps running with the old configuration. Otherwise:
   New host names are looked up right away (if there were host names at startup, see "Host
   Names").
 - A changed tunnel lifetime applies to new tunnels.
+- Changed pre-shared keys apply to new handshakes; existing tunnels keep their keys until they
+  are replaced (within the tunnel lifetime).
 
 These need a restart, and keep their old values until then (Weft logs a warning): `listen`,
 `tun_name`, `mtu`, `threads`, `udp_sockets`, `tun_queues`, `lock_memory`, `sandbox` and

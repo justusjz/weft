@@ -1,5 +1,6 @@
 //! Key, CA and certificate files: PEM-style text (base64 of CBOR between
-//! `-----BEGIN <LABEL>-----` and `-----END <LABEL>-----`).
+//! `-----BEGIN <LABEL>-----` and `-----END <LABEL>-----`). Pre-shared key
+//! files hold the 32 bytes of the key itself.
 
 use std::{
     fs,
@@ -18,6 +19,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::controlplane::{
     cert::{Certificate, TrustAnchor},
+    psk::{PSK_LEN, Psk},
     sign::{PublicKey, SigningKey},
 };
 
@@ -27,6 +29,7 @@ pub const LABEL_ENCRYPTED_CA_PRIVATE_KEY: &str = "WEFT ENCRYPTED CA PRIVATE KEY"
 pub const LABEL_CA: &str = "WEFT CA";
 pub const LABEL_CERTIFICATE: &str = "WEFT CERTIFICATE";
 pub const LABEL_PUBLIC_KEY: &str = "WEFT PUBLIC KEY";
+pub const LABEL_PSK: &str = "WEFT PRE-SHARED KEY";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -362,6 +365,20 @@ pub fn decode_certificate(text: &str) -> io::Result<Certificate> {
         .map_err(|e| invalid(format!("invalid certificate: {e:?}")))
 }
 
+pub fn encode_psk(psk: &Psk) -> Zeroizing<String> {
+    encode_pem(LABEL_PSK, psk.key())
+}
+
+pub fn decode_psk(text: &str) -> io::Result<Psk> {
+    let bytes = decode_pem(LABEL_PSK, text)?;
+    let mut key = Zeroizing::new([0u8; PSK_LEN]);
+    if bytes.len() != PSK_LEN {
+        return Err(invalid(format!("a pre-shared key has {PSK_LEN} bytes")));
+    }
+    key.copy_from_slice(&bytes);
+    Ok(Psk::new(key))
+}
+
 pub fn read(path: &Path) -> io::Result<String> {
     fs::read_to_string(path)
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
@@ -499,6 +516,16 @@ mod tests {
         // surrounding text and whitespace are fine
         let noisy = format!("comment\n{}\n", pem.replace('\n', "\r\n"));
         assert_eq!(*decode_pem("WEFT TEST", &noisy).unwrap(), data);
+    }
+
+    #[test]
+    fn psk_files() {
+        let psk = Psk::generate();
+        let restored = decode_psk(&encode_psk(&psk)).unwrap();
+        assert_eq!(restored.key(), psk.key());
+        assert_eq!(restored.id(), psk.id());
+        assert!(decode_psk(&encode_pem(LABEL_PSK, &[0; 31])).is_err());
+        assert!(decode_psk(&encode_pem(LABEL_PRIVATE_KEY, &[0; 32])).is_err());
     }
 
     #[test]

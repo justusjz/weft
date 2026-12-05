@@ -15,6 +15,7 @@ use crate::{
     controlplane::{
         cert::{CertError, Certificate, TrustAnchors},
         kem::{EphemeralSecret, KemError, SharedSecrets, Suite},
+        psk::{Psk, PskConfig},
         sign::SigningKey,
     },
     dataplane::aead::AeadAlgorithm,
@@ -38,6 +39,9 @@ struct Message1 {
     /// The overlay address the initiator wants to reach (16 bytes).
     #[serde(with = "serde_bytes")]
     responder: Vec<u8>,
+    /// The ID of the initiator's PSK (8 bytes), or empty.
+    #[serde(with = "serde_bytes")]
+    psk_id: Vec<u8>,
     #[serde(with = "serde_bytes")]
     ephemeral_key: Vec<u8>,
     #[serde(with = "serde_bytes")]
@@ -62,6 +66,8 @@ struct Body2 {
     ciphertext: Vec<u8>,
     #[serde(with = "serde_bytes")]
     certificate: Vec<u8>,
+    /// Whether the responder used the initiator's PSK.
+    psk: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -99,6 +105,12 @@ pub enum HandshakeError {
     WrongPeer,
     /// The chosen AEAD wasn't offered, or none of the offered ones is usable.
     NoCommonAead,
+    /// We require a PSK, and message 1 has none we accept.
+    PskRequired,
+    /// We require a PSK, and the responder didn't use it.
+    PskNotUsed,
+    /// The responder claims to have used a PSK, but we sent none.
+    UnexpectedPsk,
     BadSignature,
     Kem(KemError),
     /// No local tunnel ID available.
@@ -111,6 +123,7 @@ pub const REJECT_SUITE: u8 = 2;
 pub const REJECT_CERTIFICATE: u8 = 3;
 pub const REJECT_NOT_REQUESTED_PEER: u8 = 4;
 pub const REJECT_TIMESTAMP: u8 = 5;
+pub const REJECT_PSK: u8 = 6;
 
 /// How far (in seconds) the timestamp in message 1 may be ahead of the
 /// responder's clock. The timestamp decides tunnel selection, so one far in
@@ -126,6 +139,7 @@ pub fn reject_reason_text(reason: u8) -> &'static str {
         REJECT_CERTIFICATE => "certificate rejected",
         REJECT_NOT_REQUESTED_PEER => "not the requested peer",
         REJECT_TIMESTAMP => "our clock is too far ahead of the responder's",
+        REJECT_PSK => "the responder requires a pre-shared key it accepts",
         _ => "unknown reason",
     }
 }
@@ -142,6 +156,7 @@ impl HandshakeError {
             }
             HandshakeError::NotRequestedPeer => Some(REJECT_NOT_REQUESTED_PEER),
             HandshakeError::TimestampInFuture => Some(REJECT_TIMESTAMP),
+            HandshakeError::PskRequired => Some(REJECT_PSK),
             _ => None,
         }
     }
@@ -159,6 +174,7 @@ pub struct Identity {
     /// AEADs offered as initiator, in order of preference, and accepted as
     /// responder.
     pub aeads: Vec<AeadAlgorithm>,
+    pub psk: PskConfig,
 }
 
 /// The parameters of an established tunnel.
@@ -175,6 +191,8 @@ pub struct Established {
     /// `H(msg1, msg2)`, the tiebreaker for tunnel selection:
     /// both peers compute the same value, and it is authenticated.
     pub transcript_hash: Vec<u8>,
+    /// Whether the keys depend on a PSK.
+    pub psk: bool,
 }
 
 fn verify_certificate(
@@ -199,6 +217,10 @@ pub struct Initiator {
     peer: Ipv6Addr,
     local_tunnel_id: u32,
     timestamp: u64,
+    /// The PSK sent in message 1, and whether we require it: as configured
+    /// when the handshake started.
+    psk: Option<Psk>,
+    require_psk: bool,
 }
 
 impl Initiator {
@@ -213,6 +235,7 @@ impl Initiator {
     ) -> (Initiator, Vec<u8>) {
         let (secret, ephemeral_key) = suite.generate();
         let offered: Vec<u16> = identity.aeads.iter().map(|a| a.id()).collect();
+        let psk = identity.psk.send.as_ref().map(Psk::duplicate);
         let message_1 = encode(&Message1 {
             version: VERSION,
             suite: suite.id(),
@@ -220,6 +243,7 @@ impl Initiator {
             timestamp,
             tunnel_id: local_tunnel_id,
             responder: peer.octets().to_vec(),
+            psk_id: psk.as_ref().map_or(Vec::new(), |p| p.id().to_vec()),
             ephemeral_key,
             certificate: identity.certificate.as_bytes().to_vec(),
         });
@@ -232,6 +256,8 @@ impl Initiator {
                 peer,
                 local_tunnel_id,
                 timestamp,
+                psk,
+                require_psk: identity.psk.require,
             },
             message_1,
         )
@@ -255,6 +281,12 @@ impl Initiator {
         let aead = AeadAlgorithm::from_id(body.aead)
             .filter(|_| self.offered.contains(&body.aead))
             .ok_or(HandshakeError::NoCommonAead)?;
+        let psk = match (body.psk, &self.psk) {
+            (true, None) => return Err(HandshakeError::UnexpectedPsk),
+            (true, Some(psk)) => Some(psk.key()),
+            (false, _) if self.require_psk => return Err(HandshakeError::PskNotUsed),
+            (false, _) => None,
+        };
         // verify before decapsulating: we never touch a ciphertext the
         // responder didn't sign
         let signed = self.suite.hash(&[&self.message_1, &outer.body]);
@@ -276,7 +308,7 @@ impl Initiator {
         let message_3 = encode(&Message3 {
             signature: identity.key.sign(INITIATOR_CONTEXT, &transcript_hash),
         });
-        let keys = secrets.derive(&transcript_hash);
+        let keys = secrets.derive(psk, &transcript_hash);
         Ok((
             message_3,
             Established {
@@ -288,6 +320,7 @@ impl Initiator {
                 recv_key: keys.responder_to_initiator,
                 timestamp: self.timestamp,
                 transcript_hash,
+                psk: psk.is_some(),
             },
         ))
     }
@@ -304,6 +337,8 @@ pub struct Responder {
     remote_tunnel_id: u32,
     aead: AeadAlgorithm,
     timestamp: u64,
+    /// The initiator's PSK, if we use it.
+    psk: Option<Psk>,
 }
 
 /// Process message 1 at time `now` (Unix seconds). `allow` is the local
@@ -341,6 +376,13 @@ pub fn respond(
     if m1.timestamp > now.saturating_add(MAX_CLOCK_AHEAD) {
         return Err(HandshakeError::TimestampInFuture);
     }
+    // the initiator's PSK if we accept it (an empty ID never matches);
+    // otherwise, we go on without one unless we require it
+    let psk = match identity.psk.find(&m1.psk_id) {
+        Some(psk) => Some(psk.duplicate()),
+        _ if identity.psk.require => return Err(HandshakeError::PskRequired),
+        _ => None,
+    };
     let peer = Certificate::decode(&m1.certificate).map_err(HandshakeError::Certificate)?;
     if !allow(&peer) {
         return Err(HandshakeError::PeerNotAllowed);
@@ -363,6 +405,7 @@ pub fn respond(
         tunnel_id: local_tunnel_id,
         ciphertext,
         certificate: identity.certificate.as_bytes().to_vec(),
+        psk: psk.is_some(),
     });
     let signed = suite.hash(&[message_1, &body]);
     let signature = identity.key.sign(RESPONDER_CONTEXT, &signed);
@@ -378,6 +421,7 @@ pub fn respond(
             remote_tunnel_id: m1.tunnel_id,
             aead,
             timestamp: m1.timestamp,
+            psk,
         },
         message_2,
     ))
@@ -402,7 +446,9 @@ impl Responder {
         {
             return Err(HandshakeError::BadSignature);
         }
-        let keys = self.secrets.derive(&transcript_hash);
+        let keys = self
+            .secrets
+            .derive(self.psk.as_ref().map(Psk::key), &transcript_hash);
         Ok(Established {
             peer: self.peer,
             local_tunnel_id: self.local_tunnel_id,
@@ -412,6 +458,7 @@ impl Responder {
             recv_key: keys.initiator_to_responder,
             timestamp: self.timestamp,
             transcript_hash,
+            psk: self.psk.is_some(),
         })
     }
 }

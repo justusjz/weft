@@ -7,6 +7,7 @@ use std::{collections::HashSet, net::Ipv4Addr, sync::Mutex};
 use crossbeam_channel::bounded;
 
 use super::*;
+use crate::controlplane::psk::{PSK_LEN, Psk, PskConfig};
 use crate::dataplane::addressing::Addressing;
 use crate::util::prefix::{Prefix, PrefixSet};
 use crate::{
@@ -26,6 +27,7 @@ use crate::{
         tx::SendGroup,
     },
 };
+use zeroize::Zeroizing;
 
 const MTU: usize = 1420;
 
@@ -142,6 +144,11 @@ struct NodeSpec {
     timers: Timers,
     suite: Suite,
     accepted_suites: Vec<Suite>,
+    /// The PSK the node sends (all bytes this value), further accepted
+    /// ones, and whether it requires one.
+    psk: Option<u8>,
+    accepted_psks: Vec<u8>,
+    require_psk: bool,
     /// The TUN MTU, which determines the AEAD's packet limit.
     mtu: usize,
     /// The certificate's addresses; empty: just `overlay`/64. Otherwise,
@@ -209,9 +216,26 @@ fn spec(
         timers: Timers::default(),
         suite: Suite::MlKem768X25519,
         accepted_suites: vec![Suite::MlKem768X25519],
+        psk: None,
+        accepted_psks: vec![],
+        require_psk: false,
         mtu: MTU,
         addresses: vec![],
         routes: vec![],
+    }
+}
+
+fn psk_config(spec: &NodeSpec) -> PskConfig {
+    let psk = |byte: u8| Psk::new(Zeroizing::new([byte; PSK_LEN]));
+    PskConfig {
+        send: spec.psk.map(psk),
+        accepted: spec
+            .psk
+            .iter()
+            .chain(&spec.accepted_psks)
+            .map(|&b| psk(b))
+            .collect(),
+        require: spec.require_psk,
     }
 }
 
@@ -246,6 +270,7 @@ fn make_identity(cas: &[SigningKey], spec: &NodeSpec) -> Identity {
         suite: spec.suite,
         accepted_suites: spec.accepted_suites.clone(),
         aeads: AeadAlgorithm::ALL.to_vec(),
+        psk: psk_config(spec),
     }
 }
 
@@ -430,6 +455,7 @@ impl Sim {
                 suite: spec.suite,
                 accepted_suites: spec.accepted_suites.clone(),
                 aeads: AeadAlgorithm::ALL.to_vec(),
+                psk: psk_config(&spec),
             }
         };
         let settings = make_settings(&spec);
@@ -995,6 +1021,77 @@ fn handshake_with_the_conservative_suite() {
     sim.send(1, 0, b"pong");
     sim.advance(Duration::from_secs(1));
     assert_eq!(sim.payloads(0), [b"pong".to_vec()]);
+}
+
+/// A and B with the given PSK settings: (sent, further accepted, required).
+fn psk_pair(a: (Option<u8>, &[u8], bool), b: (Option<u8>, &[u8], bool)) -> Sim {
+    let with = |(psk, accepted, require): (Option<u8>, &[u8], bool), spec: NodeSpec| NodeSpec {
+        psk,
+        accepted_psks: accepted.to_vec(),
+        require_psk: require,
+        ..spec
+    };
+    Sim::new(vec![
+        with(
+            a,
+            spec("fd00::1", "10.0.0.1:4242", "fd00::2", "10.0.0.2:4242"),
+        ),
+        with(
+            b,
+            spec("fd00::2", "10.0.0.2:4242", "fd00::1", "10.0.0.1:4242"),
+        ),
+    ])
+}
+
+/// Whether data gets through in both directions (each starting a
+/// handshake, if there's no tunnel yet).
+fn connects(sim: &mut Sim) -> bool {
+    sim.send(0, 1, b"ping");
+    sim.advance(Duration::from_secs(1));
+    let ping = sim.payloads(1) == [b"ping".to_vec()];
+    sim.send(1, 0, b"pong");
+    sim.advance(Duration::from_secs(1));
+    ping && sim.payloads(0) == [b"pong".to_vec()]
+}
+
+#[test]
+fn handshakes_with_psks() {
+    // the same PSK, required
+    assert!(connects(&mut psk_pair(
+        (Some(1), &[], true),
+        (Some(1), &[], true)
+    )));
+    // different PSKs, not required: tunnels without one
+    assert!(connects(&mut psk_pair(
+        (Some(1), &[], false),
+        (Some(2), &[], false)
+    )));
+    // a PSK on one side only, not required there
+    assert!(connects(&mut psk_pair(
+        (Some(1), &[], false),
+        (None, &[], false)
+    )));
+    // rotation: both accept the other's PSK
+    assert!(connects(&mut psk_pair(
+        (Some(2), &[1], true),
+        (Some(1), &[2], true)
+    )));
+}
+
+#[test]
+fn required_psk_blocks_tunnels() {
+    // different PSKs: each responder rejects message 1, and each initiator
+    // abandons its handshake right away
+    let mut sim = psk_pair((Some(1), &[], true), (Some(2), &[], true));
+    assert!(!connects(&mut sim));
+    assert_eq!(sim.tunnels(0, 1), 0);
+    assert!(sim.nodes[0].control.sessions.is_empty());
+    assert!(sim.nodes[1].control.sessions.is_empty());
+    // B requires one and A has none: B rejects A's message 1, and when B
+    // starts, A answers without the PSK, which B doesn't accept
+    let mut sim = psk_pair((None, &[], false), (Some(1), &[], true));
+    assert!(!connects(&mut sim));
+    assert_eq!(sim.tunnels(0, 1), 0);
 }
 
 #[test]

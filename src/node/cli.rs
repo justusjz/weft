@@ -15,12 +15,13 @@ use clap::{Parser, Subcommand};
 use crate::{
     controlplane::{
         cert::{Certificate, MAX_ADDRESSES, Tbs, TrustAnchor, valid_addresses},
-        sign::{self, Fingerprint, SigningKey},
+        psk::Psk,
+        sign::{self, SigningKey},
     },
     node::{
         files::{
             self, KdfParams, LABEL_CA, LABEL_CA_PRIVATE_KEY, LABEL_CERTIFICATE, LABEL_PRIVATE_KEY,
-            LABEL_PUBLIC_KEY,
+            LABEL_PSK, LABEL_PUBLIC_KEY,
         },
         memory, passphrase,
     },
@@ -111,7 +112,14 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Show a certificate, CA, public key or encrypted CA key file
+    /// Create a pre-shared key for the network: writes <OUT>.psk (secret,
+    /// for every node's `psk` setting)
+    Psk {
+        #[arg(long, default_value = "network")]
+        out: PathBuf,
+    },
+    /// Show a certificate, CA, public key, encrypted CA key or pre-shared
+    /// key file (only its ID)
     Print { file: PathBuf },
     /// Run a node
     Run {
@@ -193,7 +201,7 @@ fn load_ca_key(path: &Path, passphrase_file: Option<&Path>) -> io::Result<Signin
     files::decode_key(LABEL_CA_PRIVATE_KEY, &text)
 }
 
-fn hex(bytes: &Fingerprint) -> String {
+fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -299,9 +307,23 @@ pub fn main() -> io::Result<()> {
             );
             Ok(())
         }
+        Command::Psk { out } => {
+            memory::protect_cli()?;
+            let psk = Psk::generate();
+            let path = with_extension(&out, "psk");
+            files::write_new(&path, &files::encode_psk(&psk), true)?;
+            println!("wrote {}", path.display());
+            println!("id: {}", hex(psk.id()));
+            Ok(())
+        }
         Command::Print { file } => {
-            let text = files::read(&file)?;
-            if text.contains(&format!("BEGIN {LABEL_CERTIFICATE}-")) {
+            // may be a pre-shared key: read like a secret, so that it's wiped
+            let text = files::read_secret(&file)?;
+            if text.contains(&format!("BEGIN {LABEL_PSK}-")) {
+                let psk = files::decode_psk(&text)?;
+                println!("pre-shared key");
+                println!("  id: {}", hex(psk.id()));
+            } else if text.contains(&format!("BEGIN {LABEL_CERTIFICATE}-")) {
                 let cert = files::decode_certificate(&text)?;
                 let tbs = cert.tbs();
                 println!("certificate {}", tbs.name);
@@ -345,7 +367,7 @@ pub fn main() -> io::Result<()> {
             } else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "not a certificate, CA or public key file",
+                    "not a certificate, CA, public key or pre-shared key file",
                 ));
             }
             Ok(())

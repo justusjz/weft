@@ -32,6 +32,7 @@ use crate::{
         control::{Command, Control, Lighthouses, NetIo, Relays, Reload, Settings, Timers},
         handshake::Identity,
         hosts::{Lookups, Resolved},
+        psk::{Psk, PskConfig},
     },
     dataplane::{
         aead::TAG_LEN,
@@ -46,7 +47,10 @@ use crate::{
     },
     node::{
         config::Config,
-        files::{LABEL_PRIVATE_KEY, decode_ca, decode_certificate, decode_key, read, read_secret},
+        files::{
+            LABEL_PRIVATE_KEY, decode_ca, decode_certificate, decode_key, decode_psk, read,
+            read_secret,
+        },
     },
 };
 
@@ -89,6 +93,17 @@ fn load_identity(config: &Config) -> io::Result<Identity> {
     if certificate.tbs().public_key != *key.public_key() {
         return Err(invalid("the key doesn't belong to the certificate"));
     }
+    let load_psk = |path: &Path| {
+        decode_psk(&read_secret(path)?).map_err(|e| invalid(format!("{}: {e}", path.display())))
+    };
+    let send = config.psk.as_deref().map(load_psk).transpose()?;
+    let mut accepted: Vec<Psk> = send.iter().map(Psk::duplicate).collect();
+    for path in &config.accepted_psks {
+        let psk = load_psk(path)?;
+        if !accepted.iter().any(|p| p.id() == psk.id()) {
+            accepted.push(psk);
+        }
+    }
     Ok(Identity {
         certificate,
         key,
@@ -96,6 +111,11 @@ fn load_identity(config: &Config) -> io::Result<Identity> {
         suite: config.suite,
         accepted_suites: config.accepted_suites.clone(),
         aeads: config.aeads.clone(),
+        psk: PskConfig {
+            send,
+            accepted,
+            require: config.require_psk(),
+        },
     })
 }
 

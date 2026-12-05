@@ -14,6 +14,8 @@ use aws_lc_rs::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::controlplane::psk::PSK_LEN;
+
 const MLKEM768_PUBLIC_KEY_LEN: usize = 1184;
 const MLKEM768_CIPHERTEXT_LEN: usize = 1088;
 const X25519_LEN: usize = 32;
@@ -376,10 +378,20 @@ pub struct DataKeys {
 }
 
 impl SharedSecrets {
-    /// Derive the data keys, given the hash of the full transcript
-    /// (`H(msg1, msg2)`). Consumes the secrets.
-    pub fn derive(self, transcript_hash: &[u8]) -> DataKeys {
-        let prk = hkdf::Salt::new(self.suite.hkdf(), SALT).extract(&self.secrets);
+    /// Derive the data keys, given the PSK if the handshake used one and the
+    /// hash of the full transcript (`H(msg1, msg2)`). Consumes the secrets.
+    pub fn derive(self, psk: Option<&[u8; PSK_LEN]>, transcript_hash: &[u8]) -> DataKeys {
+        // salt = "weft v1" [|| psk], in a buffer that is wiped
+        let mut salt = Zeroizing::new([0u8; SALT.len() + PSK_LEN]);
+        salt[..SALT.len()].copy_from_slice(SALT);
+        let salt_len = match psk {
+            Some(psk) => {
+                salt[SALT.len()..].copy_from_slice(psk);
+                salt.len()
+            }
+            None => SALT.len(),
+        };
+        let prk = hkdf::Salt::new(self.suite.hkdf(), &salt[..salt_len]).extract(&self.secrets);
         let expand = |label: &[u8]| {
             let mut key = Zeroizing::new([0u8; 32]);
             prk.expand(&[label, transcript_hash], KeyLen32)
@@ -485,7 +497,7 @@ mod tests {
             let initiator = secret.decapsulate(&ciphertext).unwrap();
             assert_eq!(&initiator.secrets[..], &responder.secrets[..]);
             let th = suite.hash(&[b"transcript"]);
-            let (a, b) = (initiator.derive(&th), responder.derive(&th));
+            let (a, b) = (initiator.derive(None, &th), responder.derive(None, &th));
             assert_eq!(a.initiator_to_responder, b.initiator_to_responder);
             assert_eq!(a.responder_to_initiator, b.responder_to_initiator);
             // one key per direction
@@ -503,7 +515,8 @@ mod tests {
     }
 
     /// Known answers, computed independently with Python's hmac/hashlib:
-    /// guard the labels, salt, order and hash of the key schedule.
+    /// guard the labels, salt, order and hash of the key schedule, without
+    /// and with a PSK (32 bytes of 9).
     #[test]
     fn key_schedule_known_answer() {
         // (suite, length of each component's secret, keys)
@@ -511,17 +524,33 @@ mod tests {
             (
                 Suite::MlKem768X25519,
                 [32, 32],
+                None,
                 "0480c535fe71ff9e0ce3bcc2948fdfece7c7840773b1d48001faa3134ef3e418",
                 "bbf5be43297c5394e174e9c03aa8f10065ba33028024ad79c16fd86476841464",
             ),
             (
+                Suite::MlKem768X25519,
+                [32, 32],
+                Some([9u8; PSK_LEN]),
+                "e2ae0c69cd926dcbd9cdacd4a3bd9c7292cf19bab6f222038527edec0f3f34b7",
+                "fbf9878530b2979f37d1e2d8ee2cb4d271ac71d981201dc900bf1bf5b6549bbd",
+            ),
+            (
                 Suite::EFrodo976P384,
                 [24, 48],
+                None,
                 "1574cb3cea5970da452688024f65f4f8ac0725ba2520df2478d5bbec12bb18d5",
                 "fd27f48ddec41b7bcbc5028dedc208b78b37b2796e43c4ea94faeb940c1f75cb",
             ),
+            (
+                Suite::EFrodo976P384,
+                [24, 48],
+                Some([9u8; PSK_LEN]),
+                "14ac901e4a3ce7f852cf4c43edfdb0f591e367d94bd0fd58dcba2dac63e981a1",
+                "131ce330ed34f13ded837cd396cba73a858cb74a0fd6dd1220f043457c3ccb07",
+            ),
         ];
-        for (suite, [first, second], i_to_r, r_to_i) in cases {
+        for (suite, [first, second], psk, i_to_r, r_to_i) in cases {
             let mut secrets = vec![1u8; first];
             secrets.extend(std::iter::repeat_n(2u8, second));
             // a transcript hash of the suite's length
@@ -530,7 +559,7 @@ mod tests {
                 suite,
                 secrets: Zeroizing::new(secrets),
             }
-            .derive(&th);
+            .derive(psk.as_ref(), &th);
             assert_eq!(hex(&keys.initiator_to_responder[..]), i_to_r);
             assert_eq!(hex(&keys.responder_to_initiator[..]), r_to_i);
         }
@@ -542,8 +571,8 @@ mod tests {
             let (secret, public) = suite.generate();
             let (ciphertext, responder) = suite.encapsulate(&public).unwrap();
             let initiator = secret.decapsulate(&ciphertext).unwrap();
-            let a = initiator.derive(&suite.hash(&[b"one transcript"]));
-            let b = responder.derive(&suite.hash(&[b"another transcript"]));
+            let a = initiator.derive(None, &suite.hash(&[b"one transcript"]));
+            let b = responder.derive(None, &suite.hash(&[b"another transcript"]));
             assert_ne!(a.initiator_to_responder, b.initiator_to_responder);
         }
     }

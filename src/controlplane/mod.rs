@@ -6,6 +6,7 @@ pub mod hosts;
 pub mod kem;
 pub mod message;
 pub mod packet;
+pub mod psk;
 pub mod sign;
 pub mod token;
 pub mod transport;

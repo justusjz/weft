@@ -94,6 +94,9 @@ commands keep keys out of core dumps, and lock their memory if they can (as root
 (see [docs/wire-format.md](docs/wire-format.md), "Algorithms"). The KEM suite is chosen in the
 configuration file.
 
+Optionally, `weft psk` creates a pre-shared key for the whole network, as a hedge against broken
+public-key cryptography (see [docs/configuration.md](docs/configuration.md), "Pre-Shared Keys").
+
 The node needs `CAP_NET_ADMIN` for its TUN device, and `CAP_IPC_LOCK` to lock its memory, so that
 keys can't end up in swap (or root for both). Without `CAP_IPC_LOCK`, it refuses to start unless
 `lock_memory = false` is set. Once it's set up, it drops its capabilities and sandboxes itself

@@ -147,6 +147,7 @@ fn identities() -> &'static Identities {
                 suite: Suite::MlKem768X25519,
                 accepted_suites: Suite::ALL.to_vec(),
                 aeads: vec![AeadAlgorithm::ChaCha20Poly1305],
+                psk: Default::default(),
             }
         };
         Identities {

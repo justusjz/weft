@@ -88,6 +88,16 @@ pub struct Config {
     /// start.
     #[serde(default = "AeadAlgorithm::defaults", deserialize_with = "aeads")]
     pub aeads: Vec<AeadAlgorithm>,
+    /// The network's pre-shared key file, sent in handshakes we start (and
+    /// accepted in handshakes peers start).
+    pub psk: Option<PathBuf>,
+    /// Further pre-shared keys accepted in handshakes peers start, e.g.
+    /// while the network changes its PSK.
+    #[serde(default)]
+    pub accepted_psks: Vec<PathBuf>,
+    /// Never complete a handshake without a PSK; the default if `psk` is
+    /// set (see `require_psk()`).
+    require_psk: Option<bool>,
     /// DNS servers for host names in `[hosts]` (IP addresses, port 53 unless
     /// given); without any, those in /etc/resolv.conf at startup.
     #[serde(default, deserialize_with = "dns_servers")]
@@ -452,6 +462,9 @@ impl Config {
         if self.accepted_suites.is_empty() {
             return Err("accepted_suites must not be empty".into());
         }
+        if self.require_psk == Some(true) && self.psk.is_none() {
+            return Err("require_psk needs a psk to send".into());
+        }
         validate_aeads(&self.aeads, AeadAlgorithm::hardware_supported)?;
         if self.threads == 0 || self.udp_sockets == 0 || self.tun_queues == 0 {
             return Err("threads, udp_sockets and tun_queues must be at least 1".into());
@@ -500,6 +513,11 @@ impl Config {
     }
 
     /// The blocklist.
+    /// Whether handshakes need a PSK: by default, if we have one.
+    pub fn require_psk(&self) -> bool {
+        self.require_psk.unwrap_or(self.psk.is_some())
+    }
+
     pub fn blocklist(&self) -> Blocklist {
         let mut blocklist = Blocklist::default();
         for entry in &self.blocked {
@@ -824,6 +842,35 @@ ca = ["ca.crt"]
         assert!(parse("suite = 1").is_err());
         assert!(parse("accepted_suites = [\"mlkem768-x25519\", \"x\"]").is_err());
         assert!(parse("accepted_suites = []").is_err());
+    }
+
+    #[test]
+    fn psk_settings() {
+        let parse = |extra: &str| {
+            Config::parse(&format!(
+                "listen = \"0.0.0.0:4242\"\ncertificate = \"a.crt\"\nkey = \"a.key\"\n\
+                 ca = [\"ca.crt\"]\n{extra}"
+            ))
+        };
+        // without a PSK, nothing is required
+        let c = parse("").unwrap();
+        assert!(c.psk.is_none() && c.accepted_psks.is_empty() && !c.require_psk());
+        // accepting PSKs alone (e.g. while one is rolled out) requires nothing
+        assert!(
+            !parse("accepted_psks = [\"new.psk\"]")
+                .unwrap()
+                .require_psk()
+        );
+        // with a PSK, it's required unless turned off
+        assert!(parse("psk = \"n.psk\"").unwrap().require_psk());
+        assert!(
+            !parse("psk = \"n.psk\"\nrequire_psk = false")
+                .unwrap()
+                .require_psk()
+        );
+        // requiring a PSK without having one to send can't work
+        assert!(parse("require_psk = true").is_err());
+        assert!(!parse("require_psk = false").unwrap().require_psk());
     }
 
     #[test]
