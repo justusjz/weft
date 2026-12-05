@@ -47,6 +47,16 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 # plane is ported. Insecure: never enable this in a real build.
 insecure-test-mode = []
 
+# A panic is a bug: end the whole process rather than leave the other
+# threads running around state the panicking one may have left half
+# updated. Errors that can happen in normal operation (e.g. a TUN device
+# that went away) are returned instead, and stop the node cleanly. Tests
+# ignore this setting, and the fuzz targets have their own workspace.
+[profile.dev]
+panic = "abort"
+[profile.release]
+panic = "abort"
+
 # The pure-Rust post-quantum crates are very slow unoptimized (SLH-DSA
 # signing takes seconds), which would make tests crawl.
 [profile.dev.package.slh-dsa]

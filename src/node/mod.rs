@@ -13,7 +13,7 @@ pub mod sandbox;
 use std::{
     io,
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -307,6 +307,19 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     // after the pipelines: work items borrow them
     let (work_tx, work_rx) = bounded(inputs * RING_CAPACITY);
 
+    // The first error of an I/O thread, which stops the node: the thread
+    // ends the wait for signals below.
+    let failure: Mutex<Option<io::Error>> = Mutex::new(None);
+    let wake = signals.handle();
+    let fail = |what: String, e: io::Error| {
+        failure
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| io::Error::new(e.kind(), format!("{what}: {e}")));
+        wake.close();
+    };
+    let fail = &fail;
+
     // Every thread borrows the pools, pipelines and shared state above, so
     // they all end with the scope.
     thread::scope(|scope| {
@@ -324,7 +337,11 @@ fn run_node(config_path: &Path) -> io::Result<()> {
                 );
                 thread::Builder::new()
                     .name(format!("udp-{i}"))
-                    .spawn_scoped(scope, move || input.run().expect("UDP I/O thread failed"))?;
+                    .spawn_scoped(scope, move || {
+                        if let Err(e) = input.run() {
+                            fail(format!("UDP socket {i}"), e);
+                        }
+                    })?;
             }
             for (j, ((device, pipeline), producer)) in
                 devices.iter().zip(&tun_pipelines).zip(tun_producers).enumerate()
@@ -339,7 +356,11 @@ fn run_node(config_path: &Path) -> io::Result<()> {
                 );
                 thread::Builder::new()
                     .name(format!("tun-{j}"))
-                    .spawn_scoped(scope, move || input.run().expect("TUN I/O thread failed"))?;
+                    .spawn_scoped(scope, move || {
+                        if let Err(e) = input.run() {
+                            fail(format!("TUN queue {j}"), e);
+                        }
+                    })?;
             }
             // the workers end once the I/O threads have, and with them
             // every sender of work
@@ -380,6 +401,8 @@ fn run_node(config_path: &Path) -> io::Result<()> {
                     control.run(control_rx, handshakes_rx, commands_rx, resolved_rx)
                 })?;
 
+            // ends on a signal to stop, or when a thread failed
+            let mut shut = false;
             for signal in signals.forever() {
                 if signal != SIGHUP {
                     let name = match signal {
@@ -389,6 +412,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
                     };
                     log::info!(signal = name; "stopping");
                     shut_down(&commands_tx);
+                    shut = true;
                     break;
                 }
                 match reload(config_path, &config, &config_dir, &addresses, dns_running) {
@@ -401,6 +425,14 @@ fn run_node(config_path: &Path) -> io::Result<()> {
                         log::error!(error:% = e; "reload failed, keeping the current configuration")
                     }
                 }
+            }
+            let failed = failure.lock().unwrap().take();
+            if let Some(e) = failed {
+                if !shut {
+                    // still tell the peers: the other side may work
+                    shut_down(&commands_tx);
+                }
+                return Err(e);
             }
             Ok(())
         })();
