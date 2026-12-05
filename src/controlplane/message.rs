@@ -32,7 +32,9 @@ const ADDR_LEN: usize = 18;
 /// At most this many addresses (underlay addresses, or overlay addresses of
 /// relays) per list. Initiators try all of a peer's addresses and relays at
 /// once, so this also bounds how many destinations a node can make others
-/// send handshakes to (see "Lighthouses" in docs/wire-format.md).
+/// send handshakes to (see "Lighthouses" in docs/wire-format.md). Receivers
+/// ignore further entries rather than dropping the message, so that a later
+/// version can raise the limit.
 pub const MAX_ADDRS: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,10 +108,11 @@ fn encode_addrs(addrs: &[SocketAddr]) -> Value {
 
 fn decode_addrs(value: Option<&Value>) -> Option<Vec<SocketAddr>> {
     let array = value?.as_array()?;
-    if array.len() > MAX_ADDRS {
-        return None;
-    }
-    let mut addrs: Vec<SocketAddr> = array.iter().map(decode_addr).collect::<Option<_>>()?;
+    let mut addrs: Vec<SocketAddr> = array
+        .iter()
+        .take(MAX_ADDRS)
+        .map(decode_addr)
+        .collect::<Option<_>>()?;
     addrs.retain(is_usable);
     Some(addrs)
 }
@@ -142,10 +145,11 @@ fn decode_overlays(value: Option<&Value>) -> Option<Vec<Ipv6Addr>> {
         return Some(Vec::new());
     };
     let array = value.as_array()?;
-    if array.len() > MAX_ADDRS {
-        return None;
-    }
-    array.iter().map(|v| decode_overlay(Some(v))).collect()
+    array
+        .iter()
+        .take(MAX_ADDRS)
+        .map(|v| decode_overlay(Some(v)))
+        .collect()
 }
 
 fn decode_overlay(value: Option<&Value>) -> Option<Ipv6Addr> {
@@ -366,12 +370,22 @@ mod tests {
         ] {
             assert_eq!(Message::decode(&encode_map(fields)), None);
         }
-        // too many addresses
-        let many = Value::Array(vec![Value::Bytes(vec![0; ADDR_LEN]); MAX_ADDRS + 1]);
-        assert_eq!(
-            Message::decode(&encode_map(vec![(0.into(), 1.into()), (2.into(), many)])),
-            None
-        );
+        // entries past the limit are ignored, whatever they contain
+        let addr: SocketAddr = "203.0.113.5:4242".parse().unwrap();
+        let mut many = vec![encode_addr(&addr); MAX_ADDRS];
+        many.push(Value::Text("from a later version".into()));
+        let mut relays = vec![Value::Bytes(vec![1; 16]); MAX_ADDRS];
+        relays.push(Value::Integer(7.into()));
+        let m = encode_map(vec![
+            (0.into(), 1.into()),
+            (2.into(), Value::Array(many)),
+            (3.into(), Value::Array(relays)),
+        ]);
+        let Some(Message::Report { addrs, relays }) = Message::decode(&m) else {
+            panic!("not decoded");
+        };
+        assert_eq!(addrs, vec![addr; MAX_ADDRS]);
+        assert_eq!(relays.len(), MAX_ADDRS);
         assert_eq!(Message::decode(b"\xff"), None);
     }
 
