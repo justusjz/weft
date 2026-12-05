@@ -14,7 +14,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use crate::controlplane::message::is_probe;
+use crate::controlplane::message::{is_probe_ack, probe_seq};
 
 use crate::dataplane::addressing::Addressing;
 use crate::dataplane::segment::set_ipv4_header_checksum;
@@ -211,19 +211,21 @@ pub(crate) fn handle_datagram(
         // move the tunnel there: the path may only work in one direction
         // (see "Path Migration" in docs/wire-format.md). It isn't data
         // either, so probing doesn't keep an idle tunnel alive.
-        if is_probe(payload) {
+        if let Some(seq) = probe_seq(payload) {
             tunnel.touch_rx(tick, false);
             let event = ControlEvent::Probe {
                 tunnel: tunnel.id().raw(),
                 src,
+                seq,
             };
             if ctx.control.try_send(event).is_err() {
                 ctx.stats.control_dropped += 1;
             }
             return Ok(());
         }
-        // an empty or all-zero payload is a keepalive (see "Padding")
-        tunnel.touch_rx(tick, !is_zero(payload));
+        // an empty or all-zero payload is a keepalive (see "Padding"); the
+        // answer to a Probe isn't data either
+        tunnel.touch_rx(tick, !is_zero(payload) && !is_probe_ack(payload));
         // the peer roamed: answer to wherever its authenticated packets
         // come from now, like WireGuard does. Only fresh packets get here
         // (replays fail in `open`), so redirecting a tunnel takes an
@@ -1045,12 +1047,47 @@ mod tests {
             s.control_rx.try_recv().unwrap(),
             ControlEvent::Probe {
                 tunnel: OUR_ID.raw(),
-                src: elsewhere
+                src: elsewhere,
+                seq: None,
             }
         );
         // a Probe isn't data
         assert_eq!(s.table.with_id(OUR_ID, |t| t.last_rx_data()), Some(0));
         assert!(captured(&s).is_empty());
+    }
+
+    #[test]
+    fn padded_probes_carry_their_sequence_number() {
+        use crate::controlplane::message::Message;
+        let mut s = setup();
+        let mut probe = Message::Probe { seq: Some(42) }.encode();
+        probe.resize(1200, 0);
+        let d = [seal(&s, &probe)];
+        let src = s.table.with_id(OUR_ID, |t| t.endpoint()).unwrap();
+        run(&mut s, src, &d, None);
+        assert_eq!(
+            s.control_rx.try_recv().unwrap(),
+            ControlEvent::Probe {
+                tunnel: OUR_ID.raw(),
+                src,
+                seq: Some(42),
+            }
+        );
+    }
+
+    #[test]
+    fn probe_acks_go_to_the_control_thread_but_arent_data() {
+        use crate::controlplane::message::Message;
+        let mut s = setup();
+        let d = [seal(&s, &Message::ProbeAck { seq: 7 }.encode())];
+        let src = s.table.with_id(OUR_ID, |t| t.endpoint()).unwrap();
+        run(&mut s, src, &d, None);
+        assert!(matches!(
+            s.control_rx.try_recv().unwrap(),
+            ControlEvent::Message { .. }
+        ));
+        assert_eq!(s.table.with_id(OUR_ID, |t| t.last_rx_data()), Some(0));
+        assert!(s.table.with_id(OUR_ID, |t| t.last_rx()).unwrap() > 0);
     }
 
     #[test]

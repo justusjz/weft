@@ -986,6 +986,7 @@ of unknown types are dropped.
 | 2   | `addrs`   | array of bstr, underlay addresses: IPv6 address (IPv4 as IPv4-mapped) and port in big endian (18 bytes each), at most 8 used |
 | 3   | `relays`  | array of bstr, overlay addresses (16 bytes each), at most 8 used; optional, absent means empty |
 | 4   | `node`    | bstr, an overlay address (16 bytes); optional, absent means the same as `overlay` |
+| 5   | `seq`     | uint, at most 2^32 - 1                                                    |
 
 | Type | Message  | Fields             | Direction           |
 |------|----------|--------------------|---------------------|
@@ -996,13 +997,21 @@ of unknown types are dropped.
 | 5    | RelayRegister | (none)        | node → relay        |
 | 6    | NotARelay | (none)            | relay → node        |
 | 7    | Close    | (none)             | either              |
-| 8    | Probe    | (none)             | either              |
+| 8    | Probe    | `seq` (optional)   | either              |
+| 9    | ProbeAck | `seq`              | either              |
 
-A Probe asks the other peer to answer right away: it sends a keepalive back through the same
+A Probe asks the other peer to answer right away: it sends an answer back through the same
 tunnel, along the path the Probe arrived on (to its source address, or through the relay that
 delivered it), from the local address it arrived at, without making that path the tunnel's
-endpoint. Receiving a Probe never moves the endpoint either (see Roaming); the answer moves the
-prober's endpoint like any other packet. See Path Migration for how Probes are used.
+endpoint. The answer is a keepalive if the Probe has no `seq`, and a ProbeAck with the same `seq`
+otherwise. Either way it is small, however large the Probe was (Probes may be padded, see Path
+MTU), so Probes can't be used to make a node send more than it receives. Receiving a Probe never
+moves the endpoint either (see Roaming); the answer moves the prober's endpoint like any other
+packet. Neither Probes nor ProbeAcks count as data (see Lifecycle). See Path Migration and Path
+MTU for how Probes are used.
+
+Nodes from before `seq` existed ignore it (as any unknown key), and answer with a keepalive; the
+prober learns from that that the peer doesn't send ProbeAcks (see Path MTU).
 
 A message is malformed (and dropped) if a field its type needs is missing or has the wrong
 encoding. Senders put at most 8 entries into a list; receivers use the first 8, and ignore any

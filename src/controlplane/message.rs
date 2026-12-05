@@ -16,6 +16,7 @@ const KEY_OVERLAY: u64 = 1;
 const KEY_ADDRS: u64 = 2;
 const KEY_RELAYS: u64 = 3;
 const KEY_NODE: u64 = 4;
+const KEY_SEQ: u64 = 5;
 
 const TYPE_REPORT: u64 = 1;
 const TYPE_QUERY: u64 = 2;
@@ -25,6 +26,7 @@ const TYPE_RELAY_REGISTER: u64 = 5;
 const TYPE_NOT_A_RELAY: u64 = 6;
 const TYPE_CLOSE: u64 = 7;
 const TYPE_PROBE: u64 = 8;
+const TYPE_PROBE_ACK: u64 = 9;
 
 /// Encoded size of an underlay address: IPv6 (IPv4 as IPv4-mapped) and
 /// the port in big endian.
@@ -69,16 +71,40 @@ pub enum Message {
     /// Either way: I removed the tunnel this arrived on (shutting down, or
     /// you're not trusted anymore); remove it too.
     Close,
-    /// Either way: answer right away with a keepalive along the path this
-    /// arrived on, without moving the tunnel there (see "Path Migration" in
-    /// docs/wire-format.md).
-    Probe,
+    /// Either way: answer right away along the path this arrived on,
+    /// without moving the tunnel there (see "Path Migration" in
+    /// docs/wire-format.md): with a keepalive, or with a `ProbeAck` if it
+    /// has a sequence number (see "Path MTU").
+    Probe { seq: Option<u32> },
+    /// The answer to a Probe with a sequence number.
+    ProbeAck { seq: u32 },
 }
 
-/// Whether a decrypted payload (including the type byte) is a Probe, which
-/// must not move the tunnel's endpoint.
-pub fn is_probe(payload: &[u8]) -> bool {
-    payload.first() == Some(&PAYLOAD_TYPE) && Message::decode(&payload[1..]) == Some(Message::Probe)
+/// The sequence number of a decrypted payload (including the type byte)
+/// that is a Probe, which must not move the tunnel's endpoint: `Some(None)`
+/// for a Probe without one, `None` for anything else.
+pub fn probe_seq(payload: &[u8]) -> Option<Option<u32>> {
+    if payload.first() != Some(&PAYLOAD_TYPE) {
+        return None;
+    }
+    match Message::decode(&payload[1..])? {
+        Message::Probe { seq } => Some(seq),
+        _ => None,
+    }
+}
+
+/// Whether a decrypted payload (including the type byte) is a ProbeAck,
+/// which doesn't count as data.
+pub fn is_probe_ack(payload: &[u8]) -> bool {
+    payload.first() == Some(&PAYLOAD_TYPE)
+        && matches!(
+            Message::decode(&payload[1..]),
+            Some(Message::ProbeAck { .. })
+        )
+}
+
+fn decode_seq(value: Option<&Value>) -> Option<u32> {
+    u32::try_from(value?.as_integer()?).ok()
 }
 
 fn encode_addr(addr: &SocketAddr) -> Value {
@@ -198,7 +224,16 @@ impl Message {
             Message::RelayRegister => field(KEY_TYPE, TYPE_RELAY_REGISTER.into()),
             Message::NotARelay => field(KEY_TYPE, TYPE_NOT_A_RELAY.into()),
             Message::Close => field(KEY_TYPE, TYPE_CLOSE.into()),
-            Message::Probe => field(KEY_TYPE, TYPE_PROBE.into()),
+            Message::Probe { seq } => {
+                field(KEY_TYPE, TYPE_PROBE.into());
+                if let Some(seq) = seq {
+                    field(KEY_SEQ, (*seq).into());
+                }
+            }
+            Message::ProbeAck { seq } => {
+                field(KEY_TYPE, TYPE_PROBE_ACK.into());
+                field(KEY_SEQ, (*seq).into());
+            }
         }
         let mut out = vec![PAYLOAD_TYPE];
         ciborium::into_writer(&Value::Map(fields), &mut out)
@@ -246,7 +281,15 @@ impl Message {
             TYPE_RELAY_REGISTER => Message::RelayRegister,
             TYPE_NOT_A_RELAY => Message::NotARelay,
             TYPE_CLOSE => Message::Close,
-            TYPE_PROBE => Message::Probe,
+            TYPE_PROBE => Message::Probe {
+                seq: match get(KEY_SEQ) {
+                    Some(seq) => Some(decode_seq(Some(seq))?),
+                    None => None,
+                },
+            },
+            TYPE_PROBE_ACK => Message::ProbeAck {
+                seq: decode_seq(get(KEY_SEQ))?,
+            },
             _ => return None,
         })
     }
@@ -306,7 +349,12 @@ mod tests {
         roundtrip(Message::RelayRegister);
         roundtrip(Message::NotARelay);
         roundtrip(Message::Close);
-        roundtrip(Message::Probe);
+        roundtrip(Message::Probe { seq: None });
+        roundtrip(Message::Probe { seq: Some(0) });
+        roundtrip(Message::Probe {
+            seq: Some(u32::MAX),
+        });
+        roundtrip(Message::ProbeAck { seq: 7 });
     }
 
     #[test]
@@ -314,21 +362,52 @@ mod tests {
         let mut bytes = Message::Close.encode();
         bytes.extend([0; 12]);
         assert_eq!(Message::decode(&bytes[1..]), Some(Message::Close));
-        assert!(is_probe(&[&Message::Probe.encode()[..], &[0; 12]].concat()));
+        let probe = Message::Probe { seq: Some(3) }.encode();
+        assert_eq!(probe_seq(&[&probe[..], &[0; 1200]].concat()), Some(Some(3)));
         bytes.push(1);
         assert_eq!(Message::decode(&bytes[1..]), None);
     }
 
     #[test]
     fn probes_are_recognized() {
-        assert!(is_probe(&Message::Probe.encode()));
+        assert_eq!(
+            probe_seq(&Message::Probe { seq: None }.encode()),
+            Some(None)
+        );
+        assert_eq!(
+            probe_seq(&Message::Probe { seq: Some(5) }.encode()),
+            Some(Some(5))
+        );
         // however they are encoded
         let mut extra = vec![PAYLOAD_TYPE];
         extra.extend(encode_map(vec![(0.into(), 8.into()), (9.into(), 1.into())]));
-        assert!(is_probe(&extra));
-        assert!(!is_probe(&Message::Close.encode()));
-        assert!(!is_probe(&[]));
-        assert!(!is_probe(&[0x60, 0, 0, 0]));
+        assert_eq!(probe_seq(&extra), Some(None));
+        assert_eq!(probe_seq(&Message::Close.encode()), None);
+        assert_eq!(probe_seq(&Message::ProbeAck { seq: 5 }.encode()), None);
+        assert_eq!(probe_seq(&[]), None);
+        assert_eq!(probe_seq(&[0x60, 0, 0, 0]), None);
+        assert!(is_probe_ack(&Message::ProbeAck { seq: 5 }.encode()));
+        assert!(!is_probe_ack(&Message::Probe { seq: Some(5) }.encode()));
+        // a sequence number that doesn't fit makes the Probe malformed
+        let mut big = vec![PAYLOAD_TYPE];
+        big.extend(encode_map(vec![
+            (0.into(), 8.into()),
+            (5.into(), (1u64 << 32).into()),
+        ]));
+        assert_eq!(probe_seq(&big), None);
+    }
+
+    /// What a node from before sequence numbers did with a Probe: it only
+    /// looked at the type, so it still answers (with a keepalive).
+    #[test]
+    fn old_nodes_see_a_probe() {
+        let probe = Message::Probe { seq: Some(9) }.encode();
+        let value: Value = cbor::decode_padded(&probe[1..]).unwrap();
+        let map = value.as_map().unwrap();
+        assert!(
+            map.iter()
+                .any(|(k, v)| *k == Value::from(0) && *v == Value::from(8))
+        );
     }
 
     #[test]
@@ -360,7 +439,7 @@ mod tests {
         assert!(matches!(Message::decode(&m), Some(Message::Query { .. })));
         // unknown type, missing field, wrong lengths
         for fields in [
-            vec![(0.into(), 9.into()), (1.into(), overlay.clone())],
+            vec![(0.into(), 99.into()), (1.into(), overlay.clone())],
             vec![(0.into(), 2.into())],
             vec![(0.into(), 2.into()), (1.into(), Value::Bytes(vec![0; 4]))],
             vec![

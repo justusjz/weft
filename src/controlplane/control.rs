@@ -808,8 +808,8 @@ impl<'n, 'a> Control<'n, 'a> {
             ControlEvent::Message { tunnel, message } => {
                 self.handle_message_event(TunnelId::from_raw(tunnel), &message, now)
             }
-            ControlEvent::Probe { tunnel, src } => {
-                self.answer_probe(TunnelId::from_raw(tunnel), src, now)
+            ControlEvent::Probe { tunnel, src, seq } => {
+                self.answer_probe(TunnelId::from_raw(tunnel), src, seq, now)
             }
         }
     }
@@ -1950,7 +1950,7 @@ impl<'n, 'a> Control<'n, 'a> {
         probing.next_probe = now + interval;
         let addrs = probing.addrs.clone();
         let tick = self.tick(now);
-        let payload = Message::Probe.encode();
+        let payload = Message::Probe { seq: None }.encode();
         for addr in addrs {
             let Some(mut output) = Output::new(self.shared.output_pool) else {
                 return;
@@ -1973,15 +1973,29 @@ impl<'n, 'a> Control<'n, 'a> {
         }
     }
 
-    /// Answer a Probe that arrived through `tunnel` from `src`: a keepalive
-    /// back along that path, without moving the tunnel there.
-    fn answer_probe(&mut self, tunnel: TunnelId, src: Endpoint, now: Instant) {
+    /// Answer a Probe that arrived through `tunnel` from `src` back along
+    /// that path, without moving the tunnel there: with a keepalive, or a
+    /// ProbeAck if it has a sequence number. The answer is small whatever
+    /// the Probe's size, so Probes can't be used to amplify traffic.
+    fn answer_probe(&mut self, tunnel: TunnelId, src: Endpoint, seq: Option<u32>, now: Instant) {
         let tick = self.tick(now);
         let Some(mut output) = Output::new(self.shared.output_pool) else {
             return;
         };
+        let payload = match seq {
+            Some(seq) => Message::ProbeAck { seq }.encode(),
+            None => Vec::new(),
+        };
         let sealed = self.shared.table.with_id(tunnel, |t| {
-            seal_payload_to(&self.shared.table, t, src, &[], false, &mut output, tick)
+            seal_payload_to(
+                &self.shared.table,
+                t,
+                src,
+                &payload,
+                false,
+                &mut output,
+                tick,
+            )
         });
         if sealed == Some(true) {
             self.io.send_data(output);

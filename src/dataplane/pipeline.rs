@@ -58,8 +58,12 @@ pub enum ControlEvent {
     /// the CBOR payload, after the `0x10` type byte.
     Message { tunnel: u32, message: Vec<u8> },
     /// A Probe arrived through `tunnel` from `src`: answer it along that
-    /// path (see `Message::Probe`).
-    Probe { tunnel: u32, src: Endpoint },
+    /// path (see `Message::Probe`), with its sequence number if it has one.
+    Probe {
+        tunnel: u32,
+        src: Endpoint,
+        seq: Option<u32>,
+    },
     /// Packets for this overlay address are waiting in the pending table,
     /// but there is no tunnel yet. Sent once per new pending entry.
     NeedTunnel { overlay: Ipv6Addr },
