@@ -260,7 +260,7 @@ fn make_identity(cas: &[SigningKey], spec: &NodeSpec) -> Identity {
     );
     Identity {
         certificate,
-        key,
+        key: key.into(),
         anchors: TrustAnchors::new(spec.trusted.iter().map(|&(ca, not_after)| TrustAnchor {
             public_key: cas[ca].public_key().clone(),
             name: None,
@@ -446,11 +446,7 @@ impl Sim {
             let current = &node.control.identity;
             Identity {
                 certificate: current.certificate.clone(),
-                key: SigningKey::from_seeds(
-                    current.key.public_key().algorithm(),
-                    current.key.seeds(),
-                )
-                .unwrap(),
+                key: current.key.clone(),
                 anchors: make_identity(&self.cas, &spec).anchors,
                 suite: spec.suite,
                 accepted_suites: spec.accepted_suites.clone(),
@@ -2010,6 +2006,30 @@ fn reload_with_a_new_certificate_rekeys() {
     sim.send_tcp(1, 0, (40000, 22), b"now");
     sim.advance(Duration::from_secs(1));
     assert_eq!(tcp_payloads(&sim, 0), [b"now".to_vec()]);
+}
+
+/// Found by the `net` fuzz target: message 1 carries the certificate of
+/// when the handshake started, but message 3 was signed with the key of
+/// the identity at the time message 2 arrived. A reload with a new
+/// certificate in between made message 3 fail at the responder (bad
+/// signature), after the initiator had installed the tunnel, and the
+/// responder's acknowledgement of message 3 made it the sending tunnel:
+/// traffic went nowhere until the dead peer detection.
+#[test]
+fn reload_during_a_handshake_keeps_the_tunnel_working() {
+    let mut sim = Sim::pair();
+    sim.handshake_delay = Duration::from_millis(50);
+    sim.send(0, 1, b"first");
+    // A reloads with a new certificate while message 1 is on its way
+    sim.advance(Duration::from_millis(5));
+    sim.reload(0, true, |_| {});
+    sim.advance(Duration::from_secs(1));
+    sim.send(0, 1, b"second");
+    sim.advance(Duration::from_millis(100));
+    assert_eq!(
+        sim.payloads(1).last().map(Vec::as_slice),
+        Some(&b"second"[..])
+    );
 }
 
 #[test]

@@ -106,7 +106,7 @@ fn load_identity(config: &Config) -> io::Result<Identity> {
     }
     Ok(Identity {
         certificate,
-        key,
+        key: key.into(),
         anchors,
         suite: config.suite,
         accepted_suites: config.accepted_suites.clone(),

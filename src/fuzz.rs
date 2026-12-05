@@ -136,7 +136,7 @@ fn identities() -> &'static Identities {
             );
             Identity {
                 certificate,
-                key,
+                key: key.into(),
                 anchors: TrustAnchors::new([TrustAnchor {
                     public_key: ca.public_key().clone(),
                     name: None,

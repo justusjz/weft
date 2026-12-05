@@ -6,7 +6,7 @@
 //! (`transport`), allocating tunnel IDs and installing tunnels are up to the
 //! caller.
 
-use std::net::Ipv6Addr;
+use std::{net::Ipv6Addr, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -185,7 +185,9 @@ impl HandshakeError {
 /// Our own identity and trust configuration.
 pub struct Identity {
     pub certificate: Certificate,
-    pub key: SigningKey,
+    /// Shared with the handshakes started under this identity (see
+    /// `Initiator::key`).
+    pub key: Arc<SigningKey>,
     pub anchors: TrustAnchors,
     /// KEM suite used as initiator.
     pub suite: Suite,
@@ -241,6 +243,9 @@ pub struct Initiator {
     /// when the handshake started.
     psk: Option<Psk>,
     require_psk: bool,
+    /// The key of the certificate in message 1, which signs message 3: a
+    /// reload may replace the identity's while the handshake runs.
+    key: Arc<SigningKey>,
 }
 
 impl Initiator {
@@ -278,13 +283,16 @@ impl Initiator {
                 timestamp,
                 psk,
                 require_psk: identity.psk.require,
+                key: identity.key.clone(),
             },
             message_1,
         )
     }
 
-    /// Process message 2 at time `now` (Unix seconds). Returns message 3
-    /// and the tunnel; the initiator may send data once message 3 is out.
+    /// Process message 2 at time `now` (Unix seconds), checking the
+    /// responder's certificate against `identity`'s current trust anchors.
+    /// Returns message 3 and the tunnel; the initiator may send data once
+    /// message 3 is out.
     pub fn handle_message_2(
         self,
         identity: &Identity,
@@ -326,7 +334,7 @@ impl Initiator {
         // Schedule")
         let transcript_hash = self.suite.hash(&[&self.message_1, message_2]);
         let message_3 = encode(&Message3 {
-            signature: identity.key.sign(INITIATOR_CONTEXT, &transcript_hash),
+            signature: self.key.sign(INITIATOR_CONTEXT, &transcript_hash),
         });
         let keys = secrets.derive(psk, &transcript_hash);
         Ok((

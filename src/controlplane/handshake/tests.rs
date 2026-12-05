@@ -41,7 +41,7 @@ fn identity_with(ca: &SigningKey, address: &str, not_after: u64) -> Identity {
     );
     Identity {
         certificate,
-        key,
+        key: key.into(),
         anchors: TrustAnchors::new([anchor(ca)]),
         suite: SUITE,
         accepted_suites: vec![SUITE],
@@ -123,7 +123,7 @@ fn conservative_algorithms() {
         );
         Identity {
             certificate,
-            key,
+            key: key.into(),
             anchors: TrustAnchors::new([anchor(&ca)]),
             suite: Suite::EFrodo976P384,
             accepted_suites: vec![Suite::EFrodo976P384],
