@@ -24,7 +24,7 @@ use crate::{
         },
         hosts::{Hosts, Lookups, Names, Resolved},
         message::{MAX_ADDRS, Message, is_usable},
-        packet::{Body, FRAGMENT_PAYLOAD, HandshakeId, Header, NO_TOKEN, Packet},
+        packet::{Body, HandshakeId, Header, NO_TOKEN, Packet},
         sign::Fingerprint,
         token::TokenJar,
         transport::{self, HandshakeTransport, MAX_ENDPOINTS},
@@ -980,7 +980,8 @@ impl Control {
         // hard limits, whoever sends: beyond these, new handshakes are
         // dropped until others complete or give up
         if responding >= MAX_INCOMPLETE_RESPONDERS
-            || reserved + usize::from(count) * FRAGMENT_PAYLOAD > REASSEMBLY_BUDGET
+            || reserved + transport::reservation(count, self.transport_config.max_message)
+                > REASSEMBLY_BUDGET
         {
             return false;
         }

@@ -291,7 +291,7 @@ fn lossless() {
     // messages 1, 2 and 3 plus the final ACK: four one-way trips of 20 ms
     assert_eq!(took, Duration::from_millis(80));
     // nothing was retransmitted: every fragment once, plus one ACK
-    let fragments = |n: usize| fragment_count(n) as u64;
+    let fragments = |n: usize| fragment_count(n, FRAGMENT_PAYLOAD) as u64;
     assert_eq!(
         sim.sent[Dir::ToResponder as usize],
         fragments(32_000) + fragments(8_000)
@@ -442,7 +442,7 @@ fn cookie_round_trip() {
     // one extra round trip for the cookie
     assert_eq!(took, Duration::from_millis(120));
     // message 1 was sent exactly twice, despite one cookie per fragment
-    let fragments = |n: usize| fragment_count(n) as u64;
+    let fragments = |n: usize| fragment_count(n, FRAGMENT_PAYLOAD) as u64;
     assert_eq!(
         sim.sent[Dir::ToResponder as usize],
         2 * fragments(32_000) + fragments(8_000)
@@ -491,6 +491,22 @@ fn confirmation_replaces_lost_ack() {
     assert!(sim.initiator.poll_transmit().is_none());
 }
 
+fn fragment_of(id: u8, index: u16, count: u16, payload: &[u8]) -> Vec<u8> {
+    Packet {
+        header: Header {
+            message: 1,
+            handshake_id: [id; 8],
+            token: NO_TOKEN,
+        },
+        body: Body::Fragment {
+            index,
+            count,
+            payload,
+        },
+    }
+    .to_vec()
+}
+
 #[test]
 fn rejects_oversized_messages() {
     let start = Instant::now();
@@ -498,25 +514,89 @@ fn rejects_oversized_messages() {
         max_message: 2 * FRAGMENT_PAYLOAD,
         ..Config::default()
     };
-    let mut r = HandshakeTransport::responder([7; 8], config, start);
-    r.add_endpoint(i_addr(), [9; 16]);
-    let fragment = |count| {
-        Packet {
-            header: Header {
-                message: 1,
-                handshake_id: [7; 8],
-                token: NO_TOKEN,
-            },
-            body: Body::Fragment {
-                index: count - 1,
-                count,
-                payload: &[1; 10],
-            },
-        }
-        .to_vec()
+    let responder = |id| {
+        let mut r = HandshakeTransport::responder([id; 8], config.clone(), start);
+        r.add_endpoint(i_addr(), [9; 16]);
+        r
     };
-    assert!(r.handle_packet(i_addr(), &fragment(3), start).is_none());
-    assert!(r.handle_packet(i_addr(), &fragment(1), start).is_some());
+    // more fragments than the smallest fragments could fill
+    let mut r = responder(1);
+    assert!(
+        r.handle_packet(i_addr(), &fragment_of(1, 5, 6, &[1; 10]), start)
+            .is_none()
+    );
+    assert_eq!(r.reassembly_bytes(), 0);
+    // three fragments fit, but not with the largest size
+    let mut r = responder(2);
+    let full = [1; FRAGMENT_PAYLOAD];
+    assert!(
+        r.handle_packet(i_addr(), &fragment_of(2, 0, 3, &full), start)
+            .is_none()
+    );
+    assert!(
+        r.handle_packet(i_addr(), &fragment_of(2, 1, 3, &full), start)
+            .is_none()
+    );
+    assert!(
+        r.handle_packet(i_addr(), &fragment_of(2, 0, 3, &[1; 600]), start)
+            .is_none()
+    );
+    assert!(
+        r.handle_packet(i_addr(), &fragment_of(2, 1, 3, &[1; 600]), start)
+            .is_none()
+    );
+    let message = r.handle_packet(i_addr(), &fragment_of(2, 2, 3, &[1; 10]), start);
+    assert_eq!(message.unwrap().data.len(), 1210);
+    let mut r = responder(3);
+    assert!(
+        r.handle_packet(i_addr(), &fragment_of(3, 0, 1, &[1; 10]), start)
+            .is_some()
+    );
+}
+
+/// All fragments of a message but the last have the same size, which may
+/// be smaller than the largest; the last one is no larger. The first
+/// fragment that arrives decides, whatever order they come in.
+#[test]
+fn reassembles_smaller_fragments() {
+    let start = Instant::now();
+    let message: Vec<u8> = (0..2000u32).map(|i| i as u8).collect();
+    let chunks: Vec<&[u8]> = message.chunks(700).collect();
+    assert_eq!(chunks.len(), 3);
+    for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+        let mut r = HandshakeTransport::responder([4; 8], Config::default(), start);
+        r.add_endpoint(i_addr(), [9; 16]);
+        let mut received = None;
+        for i in order {
+            let packet = fragment_of(4, i, 3, chunks[usize::from(i)]);
+            if let Some(m) = r.handle_packet(i_addr(), &packet, start) {
+                received = Some(m.data);
+            }
+        }
+        assert_eq!(received.as_deref(), Some(&message[..]));
+    }
+
+    // inconsistent sizes: the first fragment that arrives counts
+    let mut r = HandshakeTransport::responder([5; 8], Config::default(), start);
+    r.add_endpoint(i_addr(), [9; 16]);
+    let send = |r: &mut HandshakeTransport, index, payload: &[u8]| {
+        r.handle_packet(i_addr(), &fragment_of(5, index, 3, payload), start)
+    };
+    assert!(send(&mut r, 2, &[1; 650]).is_none());
+    // smaller than the last fragment
+    assert!(send(&mut r, 0, &[1; 600]).is_none());
+    assert!(send(&mut r, 0, &[1; 700]).is_none());
+    // not the size of fragment 0
+    assert!(send(&mut r, 1, &[1; 800]).is_none());
+    let m = send(&mut r, 1, &[1; 700]).unwrap();
+    assert_eq!(m.data.len(), 2050);
+
+    // fragments but the last one can't be tiny, and the last one of
+    // several can't be empty
+    for (index, len) in [(0, MIN_FRAGMENT_PAYLOAD - 1), (2, 0)] {
+        let packet = fragment_of(6, index, 3, &vec![1; len]);
+        assert!(Packet::parse(&packet).is_none());
+    }
 }
 
 #[test]
@@ -658,9 +738,54 @@ fn message_1_goes_to_all_paths_and_the_first_answer_locks() {
     assert_eq!(t.initiator.endpoint(), Some(r_relay()));
     assert_eq!(t.responder.endpoint(), Some(i_relay()));
     // message 1 went both ways once; after the answer, only the relay
-    let fragments = fragment_count(5000) as u64;
+    let fragments = fragment_count(5000, FRAGMENT_PAYLOAD) as u64;
     assert_eq!(t.sent[1][0], fragments);
-    assert_eq!(t.sent[1][1], fragments + fragment_count(3000) as u64);
+    assert_eq!(
+        t.sent[1][1],
+        fragments + fragment_count(3000, FRAGMENT_PAYLOAD) as u64
+    );
+}
+
+/// With a relay among the paths, all three messages use the smaller
+/// fragments, on every path: the responder follows the initiator.
+#[test]
+fn relayed_handshakes_use_smaller_fragments() {
+    let mut t = TwoPaths::new();
+    let mut sizes = [[0usize; 2]; 3];
+    t.pump(|_, _, p| {
+        if let Body::Fragment {
+            index,
+            count,
+            payload,
+        } = p.body
+        {
+            let m = usize::from(p.header.message) - 1;
+            let last = usize::from(index + 1 == count);
+            sizes[m][last] = sizes[m][last].max(payload.len());
+        }
+        true
+    });
+    t.assert_complete();
+    for size in sizes {
+        assert_eq!(size[0], RELAYED_FRAGMENT_PAYLOAD);
+        assert!(size[1] <= RELAYED_FRAGMENT_PAYLOAD);
+    }
+
+    // direct paths only: the largest fragments
+    let mut sim = Sim::new([5000, 7000, 3000]);
+    sim.drop = Some(Box::new(|_, p, _| {
+        if let Body::Fragment {
+            index,
+            count,
+            payload,
+        } = p.body
+        {
+            assert!(index + 1 == count || payload.len() == FRAGMENT_PAYLOAD);
+        }
+        false
+    }));
+    sim.run();
+    sim.assert_complete();
 }
 
 #[test]

@@ -3,8 +3,19 @@
 
 pub const OUTER_PACKET_TYPE_HANDSHAKE: u8 = 1;
 pub const HEADER_LEN: usize = 28;
-/// Payload of every fragment except the last one of a message.
+/// The most payload a fragment may carry. Senders use it for every fragment
+/// except the last one of a message.
 pub const FRAGMENT_PAYLOAD: usize = 1200;
+/// The payload of fragments when one of a handshake's paths goes through a
+/// relay: a relayed handshake packet then carries 1100 + 32 bytes, its relayed
+/// datagram 1151 (1152 padded), the outer data packet 1184, which fits into
+/// an IPv6 packet of 1232 bytes, within the minimum MTU of 1280.
+pub const RELAYED_FRAGMENT_PAYLOAD: usize = 1100;
+/// The least payload of a fragment that isn't a message's last one.
+/// Receivers accept any size in between, the same for all of a message's
+/// fragments but the last, so that senders can use smaller fragments on
+/// paths that need them (see "Fragments" in docs/wire-format.md).
+pub const MIN_FRAGMENT_PAYLOAD: usize = 512;
 /// The largest handshake packet: a full fragment.
 pub const MAX_PACKET_LEN: usize = HEADER_LEN + 4 + FRAGMENT_PAYLOAD;
 const _: () = assert!(MAX_PACKET_LEN == 1232);
@@ -54,9 +65,10 @@ pub struct Packet<'a> {
     pub body: Body<'a>,
 }
 
-/// Number of fragments needed for a message of `len` bytes (at least one).
-pub fn fragment_count(len: usize) -> usize {
-    len.div_ceil(FRAGMENT_PAYLOAD).max(1)
+/// Number of fragments needed for a message of `len` bytes, with `size`
+/// bytes per fragment (at least one).
+pub fn fragment_count(len: usize, size: usize) -> usize {
+    len.div_ceil(size).max(1)
 }
 
 /// Length of the ACK bitmap for a message with `count` fragments.
@@ -88,10 +100,14 @@ impl<'a> Packet<'a> {
                 let index = u16::from_le_bytes([fields[0], fields[1]]);
                 let count = u16::from_le_bytes([fields[2], fields[3]]);
                 let last = count.checked_sub(1)?;
+                // whether all fragments but the last have the same size
+                // is up to the reassembly
                 let valid_len = if index < last {
-                    payload.len() == FRAGMENT_PAYLOAD
+                    (MIN_FRAGMENT_PAYLOAD..=FRAGMENT_PAYLOAD).contains(&payload.len())
                 } else {
-                    index == last && payload.len() <= FRAGMENT_PAYLOAD
+                    index == last
+                        && payload.len() <= FRAGMENT_PAYLOAD
+                        && (count == 1 || !payload.is_empty())
                 };
                 if !valid_len {
                     return None;
@@ -301,9 +317,9 @@ mod tests {
 
     #[test]
     fn counts() {
-        assert_eq!(fragment_count(0), 1);
-        assert_eq!(fragment_count(FRAGMENT_PAYLOAD), 1);
-        assert_eq!(fragment_count(FRAGMENT_PAYLOAD + 1), 2);
+        assert_eq!(fragment_count(0, FRAGMENT_PAYLOAD), 1);
+        assert_eq!(fragment_count(FRAGMENT_PAYLOAD, FRAGMENT_PAYLOAD), 1);
+        assert_eq!(fragment_count(FRAGMENT_PAYLOAD + 1, FRAGMENT_PAYLOAD), 2);
         assert_eq!(bitmap_len(1), 1);
         assert_eq!(bitmap_len(8), 1);
         assert_eq!(bitmap_len(9), 2);

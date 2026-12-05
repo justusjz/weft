@@ -2308,12 +2308,12 @@ fn reassembly_memory_is_capped() {
     // the largest message the transport accepts (1 MiB)
     let count = transport::Config::default()
         .max_message
-        .div_ceil(FRAGMENT_PAYLOAD) as u16;
+        .div_ceil(crate::controlplane::packet::FRAGMENT_PAYLOAD) as u16;
     for i in 0..100 {
         let src = udp(&format!("198.51.100.{i}:4242"));
         open_at_b(&mut sim, &first, i, Some(count), src);
     }
-    let per_message = usize::from(count) * FRAGMENT_PAYLOAD;
+    let per_message = transport::reservation(count, transport::Config::default().max_message);
     let sessions = &sim.nodes[1].control.sessions;
     assert_eq!(sessions.len(), REASSEMBLY_BUDGET / per_message);
     let reserved: usize = sessions

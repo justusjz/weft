@@ -19,9 +19,7 @@ use crate::{
         handshake::{Identity, Initiator, respond as respond_to},
         kem::Suite,
         message::Message,
-        packet::{
-            Body, FRAGMENT_PAYLOAD, HandshakeId, Header, NO_TOKEN, Packet, Token, fragment_count,
-        },
+        packet::{Body, FRAGMENT_PAYLOAD, HandshakeId, Header, NO_TOKEN, Packet, Token},
         sign::{MLDSA44_ED25519, SigningKey},
         transport::{Config, HandshakeTransport, Received},
     },
@@ -285,7 +283,7 @@ impl Transport {
                 stats.received
             );
         }
-        let max = 3 * fragment_count(Config::default().max_message) * FRAGMENT_PAYLOAD;
+        let max = 3 * (Config::default().max_message + FRAGMENT_PAYLOAD);
         assert!(self.inner.reassembly_bytes() <= max);
     }
 
@@ -433,7 +431,8 @@ mod tests {
             1,
             NOW,
         );
-        let count = fragment_count(message_1.len()) as u16;
+        let count =
+            crate::controlplane::packet::fragment_count(message_1.len(), FRAGMENT_PAYLOAD) as u16;
         let mut transport = Transport::default();
         for (i, chunk) in message_1.chunks(FRAGMENT_PAYLOAD).enumerate() {
             let path = i % 2 == 1;

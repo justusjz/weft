@@ -26,8 +26,8 @@ use std::{
 
 use crate::{
     controlplane::packet::{
-        Body, FRAGMENT_PAYLOAD, HandshakeId, Header, NO_TOKEN, Packet, Token, bitmap_len,
-        fragment_count,
+        Body, FRAGMENT_PAYLOAD, HandshakeId, Header, MIN_FRAGMENT_PAYLOAD, NO_TOKEN, Packet,
+        RELAYED_FRAGMENT_PAYLOAD, Token, bitmap_len, fragment_count,
     },
     dataplane::endpoint::Endpoint,
 };
@@ -83,6 +83,8 @@ pub struct Received {
 struct Outgoing {
     message: u8,
     data: Vec<u8>,
+    /// The payload of every fragment but the last.
+    size: usize,
     count: u16,
     acked: Vec<bool>,
     unacked: usize,
@@ -96,11 +98,12 @@ struct Outgoing {
 }
 
 impl Outgoing {
-    fn new(message: u8, data: Vec<u8>, now: Instant, rto: Duration) -> Outgoing {
-        let count = fragment_count(data.len());
+    fn new(message: u8, data: Vec<u8>, size: usize, now: Instant, rto: Duration) -> Outgoing {
+        let count = fragment_count(data.len(), size);
         Outgoing {
             message,
             data,
+            size,
             count: u16::try_from(count).expect("message too large"),
             acked: vec![false; count],
             unacked: count,
@@ -111,10 +114,22 @@ impl Outgoing {
     }
 
     fn fragment(&self, index: u16) -> &[u8] {
-        let start = usize::from(index) * FRAGMENT_PAYLOAD;
-        let end = (start + FRAGMENT_PAYLOAD).min(self.data.len());
+        let start = usize::from(index) * self.size;
+        let end = (start + self.size).min(self.data.len());
         &self.data[start..end]
     }
+}
+
+/// The most fragments a message of at most `max_message` bytes can have.
+fn max_fragments(max_message: usize) -> usize {
+    max_message.div_ceil(MIN_FRAGMENT_PAYLOAD).max(1)
+}
+
+/// The memory reserved for receiving a message with `count` fragments: all
+/// but the last fragment at their largest size (but no more than
+/// `max_message` in total), and the last one.
+pub fn reservation(count: u16, max_message: usize) -> usize {
+    (usize::from(count).saturating_sub(1) * FRAGMENT_PAYLOAD).min(max_message) + FRAGMENT_PAYLOAD
 }
 
 /// A message being received.
@@ -122,21 +137,48 @@ struct Incoming {
     count: u16,
     received: Vec<bool>,
     missing: usize,
+    /// The fragments but the last one at `index * size`, and the last one in
+    /// the final `FRAGMENT_PAYLOAD` bytes, until the message is complete.
     data: Vec<u8>,
+    /// The size of all fragments but the last one, from the first of them
+    /// that arrived (0 until then).
+    size: usize,
     last_len: usize,
     complete: bool,
 }
 
 impl Incoming {
-    fn new(count: u16) -> Incoming {
+    fn new(count: u16, max_message: usize) -> Incoming {
         let n = usize::from(count);
         Incoming {
             count,
             received: vec![false; n],
             missing: n,
-            data: vec![0; n * FRAGMENT_PAYLOAD],
+            data: vec![0; reservation(count, max_message)],
+            size: 0,
             last_len: 0,
             complete: false,
+        }
+    }
+
+    fn last_slot(&self) -> usize {
+        self.data.len() - FRAGMENT_PAYLOAD
+    }
+
+    /// Whether fragment `index` of `len` bytes is consistent with those
+    /// already received: all fragments but the last have the size of the
+    /// first of them that arrived, and the last one is no larger. A
+    /// fragment that isn't is dropped (the first copy counts, as for
+    /// fragments with different contents, see "Injection" in
+    /// docs/wire-format.md).
+    fn fits(&self, index: u16, len: usize, max_message: usize) -> bool {
+        let last = usize::from(self.count) - 1;
+        if usize::from(index) == last {
+            last == 0 || self.size == 0 || len <= self.size
+        } else if self.size == 0 {
+            last * len < max_message && (!self.received[last] || self.last_len <= len)
+        } else {
+            len == self.size
         }
     }
 
@@ -246,6 +288,8 @@ pub struct HandshakeTransport {
     started: Instant,
     done: bool,
     failed: bool,
+    /// The fragment size of the last message we sent.
+    sent_size: usize,
 }
 
 impl HandshakeTransport {
@@ -267,6 +311,7 @@ impl HandshakeTransport {
             started: now,
             done: false,
             failed: false,
+            sent_size: FRAGMENT_PAYLOAD,
         }
     }
 
@@ -281,12 +326,19 @@ impl HandshakeTransport {
     ) -> Self {
         assert!(!endpoints.is_empty() && endpoints.len() <= MAX_ENDPOINTS);
         let mut t = Self::new(Role::Initiator, handshake_id, config, now);
+        // smaller fragments if any path goes through a relay, since a
+        // message is fragmented the same way on all paths
+        let size = if endpoints.iter().any(Endpoint::is_relayed) {
+            RELAYED_FRAGMENT_PAYLOAD
+        } else {
+            FRAGMENT_PAYLOAD
+        };
         for endpoint in endpoints {
             if !t.has_endpoint(&endpoint) {
                 t.paths.push(Path::new(endpoint, NO_TOKEN));
             }
         }
-        t.start_sending(Outgoing::new(1, message_1, now, t.rto));
+        t.start_sending(Outgoing::new(1, message_1, size, now, t.rto));
         t
     }
 
@@ -393,6 +445,7 @@ impl HandshakeTransport {
             path.reset_queue(&outgoing, sending.contains(&i));
         }
         self.last_sent = outgoing.message;
+        self.sent_size = outgoing.size;
         self.outgoing = Some(outgoing);
     }
 
@@ -411,7 +464,24 @@ impl HandshakeTransport {
             self.outgoing.is_none() && !self.failed,
             "message {message} sent twice"
         );
-        self.start_sending(Outgoing::new(message, data, now, self.rto));
+        let size = self.fragment_size();
+        self.start_sending(Outgoing::new(message, data, size, now, self.rto));
+    }
+
+    /// The fragment size for messages 2 and 3: the initiator keeps the one
+    /// of message 1, and the responder uses the initiator's, which knows
+    /// whether it included a relay. If message 1 was a single fragment, the
+    /// responder decides by its own endpoints.
+    fn fragment_size(&self) -> usize {
+        let message_1 = self.incoming[0].as_ref().map_or(0, |m| m.size);
+        match self.role {
+            Role::Initiator => self.sent_size,
+            Role::Responder if message_1 != 0 => message_1,
+            Role::Responder if self.paths.iter().any(|p| p.endpoint.is_relayed()) => {
+                RELAYED_FRAGMENT_PAYLOAD
+            }
+            Role::Responder => FRAGMENT_PAYLOAD,
+        }
     }
 
     /// The initiator received an authenticated data packet from the
@@ -548,7 +618,7 @@ impl HandshakeTransport {
         payload: &[u8],
         now: Instant,
     ) -> Option<Received> {
-        if !self.expects(message) || usize::from(count) > fragment_count(self.config.max_message) {
+        if !self.expects(message) || usize::from(count) > max_fragments(self.config.max_message) {
             return None;
         }
         // any fragment of the reply acknowledges our previous message
@@ -560,7 +630,8 @@ impl HandshakeTransport {
             self.complete_outgoing(now);
         }
         let slot = &mut self.incoming[usize::from(message) - 1];
-        let incoming = slot.get_or_insert_with(|| Incoming::new(count));
+        let max_message = self.config.max_message;
+        let incoming = slot.get_or_insert_with(|| Incoming::new(count, max_message));
         if incoming.count != count {
             return None;
         }
@@ -570,21 +641,29 @@ impl HandshakeTransport {
             self.ack_timer = Some((message, now + self.config.ack_delay));
             return None;
         }
+        if !incoming.fits(index, payload.len(), max_message) {
+            return None;
+        }
         incoming.received[i] = true;
         incoming.missing -= 1;
-        let start = i * FRAGMENT_PAYLOAD;
-        incoming.data[start..start + payload.len()].copy_from_slice(payload);
-        if index + 1 == count {
+        let start = if index + 1 == count {
             incoming.last_len = payload.len();
-        }
+            incoming.last_slot()
+        } else {
+            incoming.size = payload.len();
+            i * payload.len()
+        };
+        incoming.data[start..start + payload.len()].copy_from_slice(payload);
         if incoming.missing > 0 {
             self.ack_timer = Some((message, now + self.config.ack_delay));
             return None;
         }
         incoming.complete = true;
-        let len = (usize::from(count) - 1) * FRAGMENT_PAYLOAD + incoming.last_len;
+        let last_start = (usize::from(count) - 1) * incoming.size;
+        let last_slot = incoming.last_slot();
         let mut data = std::mem::take(&mut incoming.data);
-        data.truncate(len);
+        data.copy_within(last_slot..last_slot + incoming.last_len, last_start);
+        data.truncate(last_start + incoming.last_len);
         self.ack_timer = None;
         if message == 3 {
             // nothing else acknowledges message 3
