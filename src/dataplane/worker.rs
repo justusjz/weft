@@ -7,6 +7,7 @@ use std::{
 
 use crossbeam_channel::{Receiver, Sender};
 
+use crate::dataplane::addressing::Addressing;
 use crate::dataplane::{
     buffer::BufferPool,
     firewall::Conntrack,
@@ -17,7 +18,6 @@ use crate::dataplane::{
     table::TunnelTable,
     tx::{TxContext, TxStats, handle_tun_work},
 };
-use crate::util::prefix::PrefixSet;
 
 /// Resolution of the coarse timestamps stored in tunnels.
 pub const TICK: Duration = Duration::from_millis(100);
@@ -36,8 +36,8 @@ pub struct Shared {
     /// flood of them can't crowd out the events above.
     pub handshakes: Sender<ControlEvent>,
     pub our_overlay: Ipv6Addr,
-    /// Our own addresses, see `RxContext::local` and `TxContext::local`.
-    pub local: PrefixSet,
+    /// Our own addresses, served networks and routes.
+    pub addressing: Addressing,
     /// The TUN device's MTU.
     pub mtu: usize,
     /// Whether the TUN device takes UDP superpackets (USO, Linux 6.2+).
@@ -70,7 +70,7 @@ pub fn run(id: usize, work: Receiver<Work>, shared: &Shared, report: Option<Dura
                     control: &shared.control,
                     handshakes: &shared.handshakes,
                     relay: &shared.relay,
-                    local: &shared.local,
+                    addressing: &shared.addressing,
                     forward: None,
                     tick,
                     tun_uso: shared.tun_uso,
@@ -85,7 +85,7 @@ pub fn run(id: usize, work: Receiver<Work>, shared: &Shared, report: Option<Dura
                     pending: &shared.pending,
                     output_pool: shared.output_pool,
                     control: &shared.control,
-                    local: &shared.local,
+                    addressing: &shared.addressing,
                     mtu: shared.mtu,
                     side: None,
                     tick,

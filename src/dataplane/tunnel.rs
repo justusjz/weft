@@ -157,6 +157,9 @@ pub struct DataTunnelParams {
     /// The peer's own addresses (from its certificate), including
     /// `peer_overlay`. It can be reached at, and send from, all of them.
     pub addresses: Vec<IpAddr>,
+    /// The networks we route through the peer, which it may send from,
+    /// too.
+    pub routed: Vec<Prefix>,
     pub endpoint: Endpoint,
     pub algorithm: AeadAlgorithm,
     pub send_key: Zeroizing<[u8; KEY_LEN]>,
@@ -234,7 +237,13 @@ impl DataTunnel {
             id: params.id,
             remote_id: params.remote_id,
             peer_overlay: params.peer_overlay,
-            sources: PrefixSet::new(params.addresses.iter().map(|&a| Prefix::host(a))),
+            sources: PrefixSet::new(
+                params
+                    .addresses
+                    .iter()
+                    .map(|&a| Prefix::host(a))
+                    .chain(params.routed.iter().copied()),
+            ),
             addresses: params.addresses.into(),
             endpoint: ArcSwap::from_pointee(params.endpoint),
             rules: ArcSwap::from_pointee(params.rules),
@@ -495,6 +504,7 @@ mod tests {
             remote_id,
             peer_overlay: Ipv6Addr::LOCALHOST,
             addresses: vec![Ipv6Addr::LOCALHOST.into()],
+            routed: vec![],
             endpoint: "[::1]:4242".parse::<std::net::SocketAddr>().unwrap().into(),
             algorithm: AeadAlgorithm::ChaCha20Poly1305,
             send_key: send.clone(),

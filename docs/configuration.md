@@ -178,6 +178,57 @@ Relayed packets are 51 bytes larger. Weft tells the operating system to use a co
 smaller MTU towards relayed peers (ICMPv6 Packet Too Big), so nothing needs to be configured for
 that.
 
+### External Routes
+
+Nodes can route networks that don't run Weft through other nodes: a node behind which a network
+lies (its gateway) serves it, and the nodes that want to reach it route it through the gateway.
+
+```toml
+# on the gateway (fd00::5), with the network 192.168.100.0/24 on another interface
+serve = ["192.168.100.0/24"]
+
+# what peers may reach there: rules for served networks need local_cidrs
+[[inbound]]
+proto = "tcp"
+port = 443
+groups = ["staff"]
+local_cidrs = ["192.168.100.0/24"]
+
+# on the nodes that reach it
+[[routes]]
+prefix = "192.168.100.0/24"
+via = "fd00::5"      # any of the gateway's addresses
+```
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `serve` | none | Networks behind this node that peers may send to through it, and that it sends from into tunnels. Changes need a restart |
+| `[[routes]]` | none | Networks behind other nodes: `prefix` (with no host bits set) and `via`, any address of the gateway. Weft adds a route for each to the TUN device when it starts. Changes need a restart |
+
+Trust in the gateway is configured only here, not in certificates: a node accepts packets from a
+routed network only through the tunnel to the gateway it routes that network through, and a
+gateway accepts packets to a network only if it serves it. On top of that, the gateway's firewall
+decides what reaches the network: rules without `local_cidrs` only apply to the gateway's own
+addresses, so nothing gets through to a served network until a rule names it.
+
+A packet goes to a peer whose own address it is for first, and only otherwise to a route's
+gateway; of several routes, the one with the longest prefix wins.
+
+The operating system does the rest:
+
+- The gateway must forward packets between the tunnel and the network
+  (`sysctl net.ipv4.ip_forward=1`, `net.ipv6.conf.all.forwarding=1`).
+- Hosts in the served network must send their answers back through the gateway: either the
+  gateway is their router anyway, or their router has a route to the other side's addresses
+  through it. Alternatively, the gateway can masquerade (e.g. with nftables) what comes out of
+  the tunnel, so that answers come back to it.
+- Packets of the gateway itself go into the tunnel from the address Linux picks, often one that
+  isn't in a served network (and that the peer then drops). To reach a routed network from a
+  gateway, give it an address of its own in the certificate, or send from its address in the
+  served network (e.g. `ping -I`).
+- Two sites can each serve their network and route the other's through each other: then no
+  address translation is needed at all.
+
 ### Firewall
 
 All rules allow traffic; there are no deny rules.
@@ -246,7 +297,8 @@ error and keeps running with the old configuration. Otherwise:
 - A changed tunnel lifetime applies to new tunnels.
 
 These need a restart, and keep their old values until then (Weft logs a warning): `listen`,
-`tun_name`, `mtu`, `threads`, `udp_sockets`, `tun_queues`, `lock_memory` and `sandbox`. A new
+`tun_name`, `mtu`, `threads`, `udp_sockets`, `tun_queues`, `lock_memory`, `sandbox`, `routes`
+and `serve`. A new
 certificate with other addresses is rejected; changing them needs a restart, too.
 
 ## Logs

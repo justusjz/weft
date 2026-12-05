@@ -779,11 +779,12 @@ fragments, and other protocols always carry complete checksums. The IPv4 header 
 complete.
 
 The receiver must check that the source address of an IP packet (IPv4 or IPv6) is allowed for
-the tunnel it arrived on (currently only the peer's own addresses), and drop it otherwise.
+the tunnel it arrived on: one of the peer's own addresses, or in a network the receiver routes
+through the peer (its configuration, not the peer, decides that), and drop it otherwise.
 Without this check, a peer could inject packets with arbitrary source addresses. Likewise, the
-destination address must be one of the receiver's own addresses: otherwise, a peer could reach the
-host's other addresses (e.g. loopback, or other interfaces' addresses), and anything beyond it if
-the host forwards packets. An IPv4 packet's total length must cover its header, and the packet
+destination address must be one of the receiver's own addresses, or in a network it serves:
+otherwise, a peer could reach the host's other addresses (e.g. loopback, or other interfaces'
+addresses), and anything beyond it if the host forwards packets. An IPv4 packet's total length must cover its header, and the packet
 must fit into the payload; the receiver doesn't check the IPv4 header checksum (the kernel does).
 
 ## Control Messages

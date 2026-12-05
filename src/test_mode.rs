@@ -21,6 +21,7 @@ use signal_hook::{
 };
 use zeroize::Zeroizing;
 
+use crate::dataplane::addressing::Addressing;
 use crate::dataplane::{
     aead::{AeadAlgorithm, KEY_LEN, TAG_LEN},
     buffer::{BufferPool, OUTPUT_BUF_SIZE, RECV_BUF_SIZE},
@@ -113,6 +114,7 @@ pub fn run(args: Args) -> io::Result<()> {
         args.tun_name.as_deref(),
         &[Prefix::new(args.overlay.into(), args.prefix)
             .ok_or_else(|| invalid("--prefix is too long"))?],
+        &[],
         args.mtu,
         args.tun_queues,
     )?;
@@ -139,6 +141,7 @@ pub fn run(args: Args) -> io::Result<()> {
         remote_id: id,
         peer_overlay: args.peer,
         addresses: vec![args.peer.into()],
+        routed: vec![],
         endpoint: args.peer_endpoint.into(),
         algorithm: AeadAlgorithm::ChaCha20Poly1305,
         send_key: derive_key(&args.insecure_static_key, args.overlay, args.peer),
@@ -163,7 +166,7 @@ pub fn run(args: Args) -> io::Result<()> {
         control: control_tx,
         handshakes: handshakes_tx,
         our_overlay: args.overlay,
-        local: PrefixSet::new([Prefix::host(args.overlay)]),
+        addressing: Addressing::own(PrefixSet::new([Prefix::host(args.overlay)])),
         mtu: usize::from(args.mtu),
         tun_uso: devices[0].udp_gso(),
         epoch: Instant::now(),

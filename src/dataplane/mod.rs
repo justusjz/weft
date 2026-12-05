@@ -1,3 +1,4 @@
+pub mod addressing;
 pub mod aead;
 pub mod buffer;
 pub mod endpoint;

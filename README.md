@@ -27,6 +27,8 @@ authentication).
   host name
 - Relays for nodes behind NATs that hole punching can't get through, with automatic fallback
   and return to direct connections
+- IPv6 and IPv4 in the overlay, and external routes: networks behind a node (e.g. a site's LAN)
+  reachable through it
 - A stateful firewall (inbound and outbound rules by certificate group or address prefix),
   dropping or rejecting what it doesn't allow
 - ECN without revealing the inner packets' ECN field, and ICMPv6 Packet Too Big for relayed peers
@@ -140,7 +142,7 @@ way; `e2e.sh` benchmarks the data plane alone (build with `--features insecure-t
 - [ ] Metrics and a status command
 - [x] Certificate blocklist
 - [x] Host names in `[hosts]`
-- [ ] External routes
+- [x] External routes
 - [x] IPv4 in the overlay
 - [ ] Other platforms
 - [ ] Hardening, fuzzing and security review

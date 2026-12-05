@@ -44,6 +44,7 @@ const BACKOFF: Duration = Duration::from_micros(50);
 pub fn create_device(
     name: Option<&str>,
     addresses: &[Prefix],
+    routes: &[Prefix],
     mtu: u16,
     queues: usize,
 ) -> io::Result<Vec<Arc<SyncDevice>>> {
@@ -73,6 +74,11 @@ pub fn create_device(
     let first = builder.build_sync()?;
     for &(addr, len) in ipv4.iter().skip(1) {
         netlink::add_ipv4_address(first.if_index()?, addr, len)?;
+    }
+    for &route in routes {
+        netlink::add_route(first.if_index()?, route).map_err(|e| {
+            io::Error::new(e.kind(), format!("can't add the route to {route}: {e}"))
+        })?;
     }
     if !first.tcp_gso() {
         return Err(io::Error::new(

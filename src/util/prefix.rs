@@ -38,6 +38,26 @@ impl Prefix {
         self.len
     }
 
+    /// The prefix with all host bits cleared: its network.
+    pub fn network(self) -> Prefix {
+        let addr = match self.addr {
+            IpAddr::V6(a) => {
+                let mask = u128::MAX
+                    .checked_shl(128 - u32::from(self.len))
+                    .unwrap_or(0);
+                IpAddr::V6(Ipv6Addr::from_bits(a.to_bits() & mask))
+            }
+            IpAddr::V4(a) => {
+                let mask = u32::MAX.checked_shl(32 - u32::from(self.len)).unwrap_or(0);
+                IpAddr::V4(Ipv4Addr::from_bits(a.to_bits() & mask))
+            }
+        };
+        Prefix {
+            addr,
+            len: self.len,
+        }
+    }
+
     /// The wire form: the address in 16 bytes (IPv4 as IPv4-mapped), then
     /// the prefix length counted over those 128 bits (an IPv4 /24 is /120).
     pub fn to_wire(self) -> [u8; 17] {
@@ -217,6 +237,16 @@ mod tests {
             to_mapped(ip("10.0.0.1")),
             "::ffff:10.0.0.1".parse::<Ipv6Addr>().unwrap()
         );
+    }
+
+    #[test]
+    fn networks() {
+        let n = |s: &str| s.parse::<Prefix>().unwrap().network().to_string();
+        assert_eq!(n("10.1.2.3/16"), "10.1.0.0/16");
+        assert_eq!(n("10.1.2.3/0"), "0.0.0.0/0");
+        assert_eq!(n("10.1.2.3/32"), "10.1.2.3/32");
+        assert_eq!(n("fd00::1:2/112"), "fd00::1:0/112");
+        assert_eq!(n("fd00::1/0"), "::/0");
     }
 
     #[test]

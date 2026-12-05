@@ -24,6 +24,7 @@ use signal_hook::{
     iterator::Signals,
 };
 
+use crate::dataplane::addressing::{Addressing, Routes};
 use crate::util::prefix::{Prefix, PrefixSet};
 use crate::{
     controlplane::{
@@ -141,6 +142,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     let devices = create_device(
         config.tun_name.as_deref(),
         &addresses,
+        &config.routes.iter().map(|r| r.prefix).collect::<Vec<_>>(),
         config.mtu,
         config.tun_queues,
     )?;
@@ -186,7 +188,11 @@ fn run_node(config_path: &Path) -> io::Result<()> {
         control: control_tx,
         handshakes: handshakes_tx,
         our_overlay,
-        local: PrefixSet::new(addresses.iter().map(|n| Prefix::host(n.addr()))),
+        addressing: Addressing {
+            own: PrefixSet::new(addresses.iter().map(|n| Prefix::host(n.addr()))),
+            served: PrefixSet::new(config.serve.iter().copied()),
+            routes: Routes::new(config.routes.iter().map(|r| (r.prefix, r.via))),
+        },
         mtu: usize::from(config.mtu),
         tun_uso: devices[0].udp_gso(),
         epoch: Instant::now(),
@@ -396,6 +402,8 @@ fn reload(
         ("lock_memory", config.lock_memory != running.lock_memory),
         ("sandbox", config.sandbox != running.sandbox),
         ("dns_servers", config.dns_servers != running.dns_servers),
+        ("routes", config.routes != running.routes),
+        ("serve", config.serve != running.serve),
     ];
     for (name, changed) in restart {
         if changed {

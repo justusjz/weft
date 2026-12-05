@@ -15,13 +15,14 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+use crate::dataplane::addressing::Addressing;
 use crate::dataplane::{
     endpoint::{Endpoint, UdpEndpoint},
     firewall::{Conntrack, Verdict, check_outbound},
     icmp::{self, IPV6_MIN_MTU},
     relay::{FORWARD, Hop, OVERHEAD as RELAY_OVERHEAD, seal_for_relay, with_hop},
 };
-use crate::util::prefix::{PrefixSet, to_mapped};
+use crate::util::prefix::to_mapped;
 
 use arrayvec::ArrayVec;
 use crossbeam_channel::Sender;
@@ -186,8 +187,9 @@ pub struct TxContext<'a> {
     pub pending: &'a PendingTable,
     pub output_pool: &'static BufferPool,
     pub control: &'a Sender<ControlEvent>,
-    /// Our own addresses: packets from TUN must come from one of them.
-    pub local: &'a PrefixSet,
+    /// Our own addresses and served networks (packets from TUN must come
+    /// from one of them), and routes.
+    pub addressing: &'a Addressing,
     /// The TUN device's MTU.
     pub mtu: usize,
     /// Packets back to TUN (Packet Too Big), taken from the pool when the
@@ -316,7 +318,7 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
             return;
         }
     };
-    if !ctx.local.contains(src) {
+    if !ctx.addressing.is_local(src) {
         ctx.stats.bad_source += 1;
         return;
     }
@@ -325,7 +327,8 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
     let side = &mut ctx.side;
     let stats = &mut *ctx.stats;
     let packet = &mut message[VIRTIO_NET_HDR_LEN..];
-    let routed = table.with_address(dst, |tunnel| {
+    let routes = &ctx.addressing.routes;
+    let mut send = |tunnel: &DataTunnel| {
         // a superpacket is a single flow, so its first header is enough
         let rules = tunnel.rules();
         let verdict = check_outbound(packet, tunnel.peer_overlay(), &rules, conntrack, tick);
@@ -370,10 +373,18 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
             Some(None) => {}
             None => stats.no_relay += 1,
         }
+    };
+    // to one of a peer's own addresses, or else to a network behind a
+    // gateway, through the gateway
+    let routed = table.with_address(dst, &mut send).or_else(|| {
+        routes
+            .via(dst)
+            .and_then(|via| table.with_overlay(&via, &mut send))
     });
     if routed.is_none() {
-        // the control thread finds the peer by any of its addresses
-        let dst = to_mapped(dst);
+        // the control thread finds the peer by any of its addresses; a
+        // routed packet waits for its gateway
+        let dst = routes.via(dst).unwrap_or_else(|| to_mapped(dst));
         let result = ctx.pending.enqueue(dst, message);
         if result.queued {
             ctx.stats.pending += 1;
@@ -768,7 +779,7 @@ mod tests {
         pipeline::{MAX_MESSAGES, Message, Pipeline, PipelineProducer, Sink},
         tunnel::{DataTunnelParams, TunnelId, decode_header},
     };
-    use crate::util::prefix::Prefix;
+    use crate::util::prefix::{Prefix, PrefixSet};
     use crossbeam_channel::{Receiver, bounded};
     use std::sync::{Arc, Mutex};
     use zeroize::Zeroizing;
@@ -837,6 +848,7 @@ mod tests {
             remote_id,
             peer_overlay: overlay,
             addresses: vec![overlay.into(), v4(overlay).into()],
+            routed: vec![],
             endpoint: endpoint(),
             algorithm: AeadAlgorithm::ChaCha20Poly1305,
             send_key: Zeroizing::new([send; KEY_LEN]),
@@ -1041,10 +1053,10 @@ mod tests {
             pending: &s.pending,
             output_pool: s.output_pool,
             control: &s.control_tx,
-            local: Box::leak(Box::new(PrefixSet::new([
+            addressing: Box::leak(Box::new(Addressing::own(PrefixSet::new([
                 Prefix::host(US),
                 Prefix::host(US_V4),
-            ]))),
+            ])))),
             mtu: 1420,
             side: None,
             tick: 3,

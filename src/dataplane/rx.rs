@@ -16,6 +16,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::controlplane::message::is_probe;
 
+use crate::dataplane::addressing::Addressing;
 use crate::dataplane::segment::set_ipv4_header_checksum;
 use crate::dataplane::{
     endpoint::Endpoint,
@@ -25,7 +26,6 @@ use crate::dataplane::{
     tx::seal_payload,
     udp::{ECN_CE, ECN_NOT_ECT},
 };
-use crate::util::prefix::PrefixSet;
 
 use crossbeam_channel::Sender;
 
@@ -102,9 +102,10 @@ pub struct RxContext<'a> {
     pub control: &'a Sender<ControlEvent>,
     pub handshakes: &'a Sender<ControlEvent>,
     pub relay: &'a RelayState,
-    /// Peers may only send to these addresses: anything else would reach
-    /// the host's other addresses, or be forwarded beyond it.
-    pub local: &'a PrefixSet,
+    /// Peers may only send to our own addresses and the networks we serve:
+    /// anything else would reach the host's other addresses, or be
+    /// forwarded beyond it.
+    pub addressing: &'a Addressing,
     /// Datagrams sent back out (forwarded as a relay, firewall rejections),
     /// taken from the pool when the first one comes up.
     pub forward: Option<Output>,
@@ -265,7 +266,7 @@ fn deliver(
     let first = payload[0];
     match first >> 4 {
         4 | 6 => {
-            let packet = match check_ip(payload, tunnel, ctx.local) {
+            let packet = match check_ip(payload, tunnel, ctx.addressing) {
                 Ok(packet) => packet,
                 Err(IpError::Malformed) => {
                     ctx.stats.malformed += 1;
@@ -359,7 +360,7 @@ fn set_ecn(packet: &mut [u8], ecn: u8) {
 fn check_ip<'a>(
     payload: &'a mut [u8],
     tunnel: &DataTunnel,
-    local: &PrefixSet,
+    addressing: &Addressing,
 ) -> Result<&'a mut [u8], IpError> {
     let (len, src, dst): (usize, IpAddr, IpAddr) = if payload[0] >> 4 == 4 {
         if payload.len() < IPV4_MIN_HEADER_LEN {
@@ -395,7 +396,7 @@ fn check_ip<'a>(
     if !tunnel.allows_source(src) {
         return Err(IpError::Spoofed);
     }
-    if !local.contains(dst) {
+    if !addressing.is_local(dst) {
         return Err(IpError::WrongDestination);
     }
     Ok(packet)
@@ -487,7 +488,7 @@ mod tests {
         tunnel::{DataTunnelParams, HEADER_LEN, OVERHEAD, TunnelId},
     };
     use crate::dataplane::{tx::SendGroup, udp::ECN_ECT0};
-    use crate::util::prefix::Prefix;
+    use crate::util::prefix::{Prefix, PrefixSet};
     use arrayvec::ArrayVec;
     use crossbeam_channel::{Receiver, bounded};
     use std::sync::{Arc, Mutex};
@@ -557,6 +558,7 @@ mod tests {
                 remote_id,
                 peer_overlay: overlay,
                 addresses: vec![overlay.into(), v4(overlay).into()],
+                routed: vec![],
                 endpoint: endpoint(),
                 algorithm: AeadAlgorithm::ChaCha20Poly1305,
                 send_key: send.clone(),
@@ -677,10 +679,10 @@ mod tests {
         let mut ctx = RxContext {
             table: &s.table,
             relay: s.relay,
-            local: Box::leak(Box::new(PrefixSet::new([
+            addressing: Box::leak(Box::new(Addressing::own(PrefixSet::new([
                 Prefix::host(US),
                 Prefix::host(US_V4),
-            ]))),
+            ])))),
             forward: None,
             conntrack: Box::leak(Box::new(Conntrack::new(1024, 1024))),
             output_pool: s.output_pool,
@@ -1114,6 +1116,7 @@ mod tests {
             remote_id: TunnelId::from_raw(23),
             peer_overlay: TARGET,
             addresses: vec![TARGET.into()],
+            routed: vec![],
             endpoint: endpoint(),
             algorithm: AeadAlgorithm::ChaCha20Poly1305,
             send_key: Zeroizing::new([5; KEY_LEN]),
@@ -1152,6 +1155,7 @@ mod tests {
             remote_id: TunnelId::from_raw(remote_id),
             peer_overlay,
             addresses: vec![peer_overlay.into()],
+            routed: vec![],
             endpoint: "[2001:db8::3]:4242"
                 .parse::<std::net::SocketAddr>()
                 .unwrap()

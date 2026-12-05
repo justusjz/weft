@@ -721,7 +721,7 @@ impl Control {
                 info.tunnel.set_rules(self.rules.for_addresses(
                     &addresses,
                     &tbs.groups,
-                    &self.shared.local,
+                    &self.shared.addressing.own,
                 ));
             }
         }
@@ -1529,8 +1529,13 @@ impl Control {
             peer_overlay: peer,
             rules: self
                 .rules
-                .for_addresses(&addresses, &tbs.groups, &self.shared.local),
+                .for_addresses(&addresses, &tbs.groups, &self.shared.addressing.own),
             addresses: addresses.clone(),
+            routed: self
+                .shared
+                .addressing
+                .routes
+                .through(|via| tbs.has_address(via)),
             endpoint,
             algorithm: established.aead,
             send_key: established.send_key,
@@ -1707,7 +1712,7 @@ impl Control {
             control: &self.shared.control,
             handshakes: &self.shared.handshakes,
             relay: &self.shared.relay,
-            local: &self.shared.local,
+            addressing: &self.shared.addressing,
             forward: None,
             tick: self.tick(now),
             tun_uso: self.shared.tun_uso,
@@ -1744,7 +1749,7 @@ impl Control {
                 pending: &self.shared.pending,
                 output_pool: self.shared.output_pool,
                 control: &self.shared.control,
-                local: &self.shared.local,
+                addressing: &self.shared.addressing,
                 mtu: self.shared.mtu,
                 side: None,
                 tick,

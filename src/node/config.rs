@@ -53,6 +53,13 @@ pub struct Config {
     /// one they see (e.g. port forwardings).
     #[serde(default)]
     pub advertise: Vec<SocketAddr>,
+    /// Networks behind other nodes, which we route through them.
+    #[serde(default)]
+    pub routes: Vec<Route>,
+    /// Networks behind us, which peers may send to through us (they need
+    /// firewall rules with `local_cidrs`, too).
+    #[serde(default, deserialize_with = "prefixes")]
+    pub serve: Vec<Prefix>,
     #[serde(default = "one")]
     pub threads: usize,
     #[serde(default = "one")]
@@ -260,6 +267,32 @@ fn dns_servers<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<SocketAddr>, D::Er
         .collect()
 }
 
+/// A network behind another node: packets for `prefix` go to `via` (any of
+/// the node's addresses), which forwards them.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+    #[serde(deserialize_with = "prefix")]
+    pub prefix: Prefix,
+    #[serde(deserialize_with = "address")]
+    pub via: Ipv6Addr,
+}
+
+fn prefix<'de, D: Deserializer<'de>>(d: D) -> Result<Prefix, D::Error> {
+    String::deserialize(d)?.parse().map_err(D::Error::custom)
+}
+
+fn prefixes<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Prefix>, D::Error> {
+    Vec::<String>::deserialize(d)?
+        .iter()
+        .map(|p| p.parse().map_err(D::Error::custom))
+        .collect()
+}
+
+fn address<'de, D: Deserializer<'de>>(d: D) -> Result<Ipv6Addr, D::Error> {
+    Ok(to_mapped(IpAddr::deserialize(d)?))
+}
+
 /// Peers' addresses, IPv4 or IPv6, in the 16-byte form used inside Weft.
 fn addresses<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Ipv6Addr>, D::Error> {
     Ok(Vec::<IpAddr>::deserialize(d)?
@@ -392,6 +425,25 @@ impl Config {
     fn validate(&self) -> Result<(), String> {
         if self.ca.is_empty() {
             return Err("at least one CA must be configured".into());
+        }
+        for (i, route) in self.routes.iter().enumerate() {
+            if self.routes[..i].iter().any(|r| r.prefix == route.prefix) {
+                return Err(format!("routes has {} twice", route.prefix));
+            }
+        }
+        // the kernel only takes routes to networks
+        let prefixes = self
+            .routes
+            .iter()
+            .map(|r| r.prefix)
+            .chain(self.serve.iter().copied());
+        for prefix in prefixes {
+            if prefix.network() != prefix {
+                return Err(format!(
+                    "{prefix} isn't a network (host bits are set): did you mean {}?",
+                    prefix.network()
+                ));
+            }
         }
         for entry in &self.blocked {
             match (&entry.certificate, &entry.key) {

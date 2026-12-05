@@ -1,43 +1,87 @@
-//! The one netlink request Weft needs: adding an IPv4 address to the TUN
-//! device. The ioctl that `tun_rs` uses sets an interface's only (primary)
-//! IPv4 address, so further ones go through rtnetlink, like `ip addr add`.
+//! The few netlink requests Weft needs to set up the TUN device:
+//! - adding an IPv4 address: the ioctl that `tun_rs` uses sets an
+//!   interface's only (primary) IPv4 address, so further ones go through
+//!   rtnetlink, like `ip addr add`;
+//! - adding a route to a network behind another node (see `routes`), like
+//!   `ip route add <prefix> dev <tun>`.
 
-use std::{io, net::Ipv4Addr};
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr},
+    os::fd::AsRawFd,
+};
 
 use nix::sys::socket::{
     AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType, recv, sendto, socket,
 };
 
+use crate::util::prefix::Prefix;
+
 const NLMSG_HEADER_LEN: usize = 16;
-const IFADDRMSG_LEN: usize = 8;
 const RTATTR_HEADER_LEN: usize = 4;
 
-/// The request for `RTM_NEWADDR`: add `addr`/`prefix_len` to the interface
-/// `if_index`, failing if it's there already.
-fn new_address_request(if_index: u32, addr: Ipv4Addr, prefix_len: u8, seq: u32) -> Vec<u8> {
-    let attr = |kind: u16| {
-        let mut a = Vec::with_capacity(RTATTR_HEADER_LEN + 4);
-        a.extend_from_slice(&((RTATTR_HEADER_LEN + 4) as u16).to_ne_bytes());
-        a.extend_from_slice(&kind.to_ne_bytes());
-        a.extend_from_slice(&addr.octets());
-        a
-    };
-    // on a point-to-point link, IFA_ADDRESS would be the peer's address;
-    // TUN isn't one here, so both are ours, as `ip addr add` sends them
-    let attrs = [attr(libc::IFA_LOCAL), attr(libc::IFA_ADDRESS)].concat();
-    let len = NLMSG_HEADER_LEN + IFADDRMSG_LEN + attrs.len();
+fn attr(kind: u16, data: &[u8]) -> Vec<u8> {
+    let mut a = Vec::with_capacity(RTATTR_HEADER_LEN + data.len());
+    a.extend_from_slice(&((RTATTR_HEADER_LEN + data.len()) as u16).to_ne_bytes());
+    a.extend_from_slice(&kind.to_ne_bytes());
+    a.extend_from_slice(data);
+    // attributes are padded to 4 bytes (ours all are already)
+    a.resize(a.len().next_multiple_of(4), 0);
+    a
+}
+
+/// A request that creates something, failing if it exists already: the
+/// netlink header for `kind`, then `body`.
+fn create_request(kind: u16, seq: u32, body: &[u8]) -> Vec<u8> {
+    let len = NLMSG_HEADER_LEN + body.len();
     let flags = libc::NLM_F_REQUEST | libc::NLM_F_ACK | libc::NLM_F_EXCL | libc::NLM_F_CREATE;
     let mut m = Vec::with_capacity(len);
     m.extend_from_slice(&(len as u32).to_ne_bytes());
-    m.extend_from_slice(&libc::RTM_NEWADDR.to_ne_bytes());
+    m.extend_from_slice(&kind.to_ne_bytes());
     m.extend_from_slice(&(flags as u16).to_ne_bytes());
     m.extend_from_slice(&seq.to_ne_bytes());
     m.extend_from_slice(&0u32.to_ne_bytes()); // to the kernel
-    // ifaddrmsg: family, prefix length, flags, scope (universe), index
-    m.extend_from_slice(&[libc::AF_INET as u8, prefix_len, 0, libc::RT_SCOPE_UNIVERSE]);
-    m.extend_from_slice(&if_index.to_ne_bytes());
-    m.extend_from_slice(&attrs);
+    m.extend_from_slice(body);
     m
+}
+
+/// The request for `RTM_NEWADDR`: add `addr`/`prefix_len` to the interface
+/// `if_index`.
+fn new_address_request(if_index: u32, addr: Ipv4Addr, prefix_len: u8, seq: u32) -> Vec<u8> {
+    // ifaddrmsg: family, prefix length, flags, scope (universe), index
+    let mut body = vec![libc::AF_INET as u8, prefix_len, 0, libc::RT_SCOPE_UNIVERSE];
+    body.extend_from_slice(&if_index.to_ne_bytes());
+    // on a point-to-point link, IFA_ADDRESS would be the peer's address;
+    // TUN isn't one here, so both are ours, as `ip addr add` sends them
+    body.extend(attr(libc::IFA_LOCAL, &addr.octets()));
+    body.extend(attr(libc::IFA_ADDRESS, &addr.octets()));
+    create_request(libc::RTM_NEWADDR, seq, &body)
+}
+
+/// The request for `RTM_NEWROUTE`: a route to `prefix` through the
+/// interface `if_index`, in the main table.
+fn new_route_request(if_index: u32, prefix: Prefix, seq: u32) -> Vec<u8> {
+    let (family, dst) = match prefix.addr() {
+        IpAddr::V4(a) => (libc::AF_INET, a.octets().to_vec()),
+        IpAddr::V6(a) => (libc::AF_INET6, a.octets().to_vec()),
+    };
+    // rtmsg: family, destination and source prefix lengths, TOS, table,
+    // protocol (as `ip route add`), scope (the link: no gateway), type,
+    // flags
+    let mut body = vec![
+        family as u8,
+        prefix.len(),
+        0,
+        0,
+        libc::RT_TABLE_MAIN,
+        libc::RTPROT_BOOT,
+        libc::RT_SCOPE_LINK,
+        libc::RTN_UNICAST,
+    ];
+    body.extend_from_slice(&0u32.to_ne_bytes());
+    body.extend(attr(libc::RTA_DST, &dst));
+    body.extend(attr(libc::RTA_OIF, &if_index.to_ne_bytes()));
+    create_request(libc::RTM_NEWROUTE, seq, &body)
 }
 
 /// The result in the kernel's answer to request `seq`: its acknowledgement
@@ -56,29 +100,34 @@ fn parse_ack(answer: &[u8], seq: u32) -> io::Result<()> {
     }
 }
 
-/// Add an IPv4 address to the interface with index `if_index`.
-pub fn add_ipv4_address(if_index: u32, addr: Ipv4Addr, prefix_len: u8) -> io::Result<()> {
+/// Send one request to the kernel and wait for its answer.
+fn request(message: &[u8], seq: u32) -> io::Result<()> {
     let fd = socket(
         AddressFamily::Netlink,
         SockType::Raw,
         SockFlag::SOCK_CLOEXEC,
         SockProtocol::NetlinkRoute,
     )?;
-    let seq = 1;
-    let request = new_address_request(if_index, addr, prefix_len, seq);
     sendto(
-        std::os::fd::AsRawFd::as_raw_fd(&fd),
-        &request,
+        fd.as_raw_fd(),
+        message,
         &NetlinkAddr::new(0, 0),
         MsgFlags::empty(),
     )?;
     let mut answer = [0u8; 1024];
-    let n = recv(
-        std::os::fd::AsRawFd::as_raw_fd(&fd),
-        &mut answer,
-        MsgFlags::empty(),
-    )?;
+    let n = recv(fd.as_raw_fd(), &mut answer, MsgFlags::empty())?;
     parse_ack(&answer[..n], seq)
+}
+
+/// Add an IPv4 address to the interface with index `if_index`.
+pub fn add_ipv4_address(if_index: u32, addr: Ipv4Addr, prefix_len: u8) -> io::Result<()> {
+    request(&new_address_request(if_index, addr, prefix_len, 1), 1)
+}
+
+/// Route `prefix` (with no host bits set) to the interface with index
+/// `if_index`.
+pub fn add_route(if_index: u32, prefix: Prefix) -> io::Result<()> {
+    request(&new_route_request(if_index, prefix, 1), 1)
 }
 
 #[cfg(test)]
@@ -86,7 +135,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn request_layout() {
+    fn address_request_layout() {
         let m = new_address_request(7, Ipv4Addr::new(10, 42, 0, 2), 24, 5);
         assert_eq!(m.len(), 40);
         assert_eq!(u32::from_ne_bytes(m[0..4].try_into().unwrap()), 40);
@@ -100,6 +149,35 @@ mod tests {
             assert_eq!(u16::from_ne_bytes([m[at + 2], m[at + 3]]), kind);
             assert_eq!(&m[at + 4..at + 8], &[10, 42, 0, 2]);
         }
+    }
+
+    #[test]
+    fn route_request_layout() {
+        let m = new_route_request(7, "192.168.100.0/24".parse().unwrap(), 3);
+        // header, rtmsg, RTA_DST (4 + 4), RTA_OIF (4 + 4)
+        assert_eq!(m.len(), 16 + 12 + 8 + 8);
+        assert_eq!(u16::from_ne_bytes([m[4], m[5]]), libc::RTM_NEWROUTE);
+        assert_eq!(
+            &m[16..24],
+            &[
+                libc::AF_INET as u8,
+                24,
+                0,
+                0,
+                libc::RT_TABLE_MAIN,
+                libc::RTPROT_BOOT,
+                libc::RT_SCOPE_LINK,
+                libc::RTN_UNICAST
+            ]
+        );
+        assert_eq!(u16::from_ne_bytes([m[30], m[31]]), libc::RTA_DST);
+        assert_eq!(&m[32..36], &[192, 168, 100, 0]);
+        assert_eq!(u16::from_ne_bytes([m[38], m[39]]), libc::RTA_OIF);
+        assert_eq!(u32::from_ne_bytes(m[40..44].try_into().unwrap()), 7);
+        // IPv6: a 16-byte destination
+        let m = new_route_request(7, "2001:db8::/32".parse().unwrap(), 3);
+        assert_eq!(m.len(), 16 + 12 + 20 + 8);
+        assert_eq!((m[16], m[17]), (libc::AF_INET6 as u8, 32));
     }
 
     #[test]

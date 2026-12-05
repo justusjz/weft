@@ -7,6 +7,7 @@ use std::{collections::HashSet, net::Ipv4Addr, sync::Mutex};
 use crossbeam_channel::bounded;
 
 use super::*;
+use crate::dataplane::addressing::Addressing;
 use crate::util::prefix::{Prefix, PrefixSet};
 use crate::{
     controlplane::{
@@ -146,6 +147,10 @@ struct NodeSpec {
     /// The certificate's addresses; empty: just `overlay`/64. Otherwise,
     /// `overlay` must be the address that identifies the node.
     addresses: Vec<&'static str>,
+    /// Routes: (prefix, gateway).
+    routes: Vec<(&'static str, &'static str)>,
+    /// Networks we serve.
+    serve: Vec<&'static str>,
 }
 
 impl NodeSpec {
@@ -208,6 +213,8 @@ fn spec(
         accepted_suites: vec![Suite::MlKem768X25519],
         mtu: MTU,
         addresses: vec![],
+        routes: vec![],
+        serve: vec![],
     }
 }
 
@@ -297,7 +304,15 @@ fn make_node(cas: &[SigningKey], spec: NodeSpec, start: Instant) -> Node {
         control: control_tx,
         handshakes: handshakes_tx,
         our_overlay: overlay,
-        local: PrefixSet::new(spec.addresses().iter().map(|n| Prefix::host(n.addr()))),
+        addressing: Addressing {
+            own: PrefixSet::new(spec.addresses().iter().map(|n| Prefix::host(n.addr()))),
+            served: PrefixSet::new(spec.serve.iter().map(|p| p.parse().unwrap())),
+            routes: crate::dataplane::addressing::Routes::new(
+                spec.routes
+                    .iter()
+                    .map(|(p, via)| (p.parse().unwrap(), to_mapped(via.parse().unwrap()))),
+            ),
+        },
         mtu: MTU,
         tun_uso: true,
         epoch: start,
@@ -566,7 +581,7 @@ impl Sim {
             pending: &node.shared.pending,
             output_pool: node.shared.output_pool,
             control: &node.shared.control,
-            local: &node.shared.local,
+            addressing: &node.shared.addressing,
             mtu: MTU,
             side: None,
             tick,
@@ -606,7 +621,7 @@ impl Sim {
                     control: &node.shared.control,
                     handshakes: &node.shared.handshakes,
                     relay: &node.shared.relay,
-                    local: &node.shared.local,
+                    addressing: &node.shared.addressing,
                     forward: None,
                     tick,
                     tun_uso: true,
@@ -1361,6 +1376,115 @@ fn replies_leave_from_the_address_they_arrived_at() {
         endpoint.and_then(|e| e.remote()),
         Some(addr("10.0.0.22:4242"))
     );
+}
+
+// --- external routes -----------------------------------------------------
+
+/// Gateways A (fd00::1, serving 10.1.0.0/16) and B (fd00::2, serving
+/// 10.2.0.0/16), each routing the other's network through the other, and
+/// allowing everything to their own network.
+fn site_to_site() -> Sim {
+    Sim::pair_with(|s| {
+        let a = s.overlay == "fd00::1";
+        let (ours, theirs, via) = if a {
+            ("10.1.0.0/16", "10.2.0.0/16", "fd00::2")
+        } else {
+            ("10.2.0.0/16", "10.1.0.0/16", "fd00::1")
+        };
+        s.serve = vec![ours];
+        s.routes = vec![(theirs, via)];
+        s.rules = Rules {
+            inbound: vec![Rule {
+                protocol: Protocol::Any,
+                port: None,
+                peers: Peers::All,
+                local: Some(vec![ours.parse().unwrap()]),
+            }],
+            ..Rules::default()
+        };
+    })
+}
+
+fn v4(s: &str) -> Ipv4Addr {
+    s.parse().unwrap()
+}
+
+#[test]
+fn site_to_site_routes() {
+    let mut sim = site_to_site();
+    // a host in A's network to one in B's: through A's tunnel to B
+    sim.send_packet(0, ipv4(v4("10.1.0.5"), v4("10.2.0.7"), b"hello"));
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(1), [b"hello".to_vec()]);
+    sim.send_packet(1, ipv4(v4("10.2.0.7"), v4("10.1.0.5"), b"back"));
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(0), [b"back".to_vec()]);
+    assert_eq!(sim.tunnels(0, 1), 1);
+}
+
+#[test]
+fn routed_packets_are_checked() {
+    let mut sim = site_to_site();
+    sim.send_packet(0, ipv4(v4("10.1.0.5"), v4("10.2.0.7"), b"first"));
+    sim.advance(Duration::from_secs(1));
+    // B only sends from its own addresses and network: A's network isn't
+    sim.send_packet(1, ipv4(v4("10.1.0.9"), v4("10.1.0.5"), b"spoofed"));
+    assert_eq!(sim.nodes[1].tx.bad_source, 1);
+    // A doesn't accept packets from networks it doesn't route through B,
+    // nor to addresses it doesn't serve
+    let tunnel = sim.route(1, 0).unwrap().0;
+    let inject = |sim: &mut Sim, packet: Vec<u8>| {
+        // sealed by B as if it had sent them, bypassing B's own checks
+        let node = &sim.nodes[1];
+        let mut output = Output::new(node.shared.output_pool).unwrap();
+        node.shared.table.with_id(tunnel, |t| {
+            seal_payload(&node.shared.table, t, &packet, &mut output, 0)
+        });
+        let records = output.records().map(<[u8]>::to_vec).collect();
+        sim.send_groups(1, records);
+        sim.advance(Duration::from_millis(100));
+    };
+    inject(&mut sim, ipv4(v4("10.3.0.1"), v4("10.1.0.5"), b"spoofed"));
+    inject(&mut sim, ipv4(v4("10.2.0.7"), v4("10.4.0.1"), b"not ours"));
+    // nor, without a rule for it, to A itself
+    let no_rule = ipv6(sim.nodes[1].overlay, sim.nodes[0].overlay, b"no rule");
+    inject(&mut sim, no_rule);
+    assert_eq!(sim.nodes[0].rx.spoofed, 1);
+    assert_eq!(sim.nodes[0].rx.wrong_destination, 1);
+    assert_eq!(sim.nodes[0].rx.firewall, 1);
+    assert!(sim.payloads(0).is_empty());
+}
+
+#[test]
+fn a_node_reaches_a_network_behind_a_gateway() {
+    // A (fd00::1, 10.42.0.1) routes 192.168.1.0/24 through B, which serves
+    // it; B's rules allow everything to it
+    let mut sim = Sim::pair_with(|s| {
+        if s.overlay == "fd00::1" {
+            s.addresses = vec!["fd00::1/64", "10.42.0.1/24"];
+            s.routes = vec![("192.168.1.0/24", "fd00::2")];
+        } else {
+            s.serve = vec!["192.168.1.0/24"];
+            s.rules = Rules {
+                inbound: vec![Rule {
+                    protocol: Protocol::Any,
+                    port: None,
+                    peers: Peers::All,
+                    local: Some(vec!["192.168.1.0/24".parse().unwrap()]),
+                }],
+                ..Rules::default()
+            };
+        }
+    });
+    // the first packet waits for the tunnel to the gateway
+    sim.send_v4(0, v4("192.168.1.20"), b"to the LAN");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(1), [b"to the LAN".to_vec()]);
+    assert_eq!(sim.tunnels(0, 1), 1);
+    // the answer from the host comes back the same way
+    sim.send_packet(1, ipv4(v4("192.168.1.20"), v4("10.42.0.1"), b"answer"));
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(0), [b"answer".to_vec()]);
 }
 
 // --- firewall ------------------------------------------------------------
