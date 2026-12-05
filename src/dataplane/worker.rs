@@ -92,7 +92,6 @@ pub fn run<'a>(
                     output_pool: shared.output_pool,
                     control: &shared.control,
                     addressing: &shared.addressing,
-                    mtu: shared.mtu,
                     side: None,
                     tick,
                     stats: &mut tx,

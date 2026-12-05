@@ -20,7 +20,7 @@ use crate::dataplane::{
     endpoint::{Endpoint, UdpEndpoint},
     firewall::{Conntrack, Sides, Verdict, check_outbound},
     icmp::{self, IPV6_MIN_MTU},
-    relay::{FORWARD, Hop, OVERHEAD as RELAY_OVERHEAD, seal_for_relay, with_hop},
+    relay::{FORWARD, Hop, seal_for_relay, with_hop},
 };
 use crate::util::prefix::to_mapped;
 
@@ -34,16 +34,15 @@ use crate::dataplane::{
     pending::PendingTable,
     pipeline::{ControlEvent, MessageMeta, Output, Work},
     rx::VIRTIO_NET_HDR_LEN,
+    segment::{self, IPPROTO_TCP, IPPROTO_UDP, Transport},
+    table::TunnelTable,
+    tunnel::{DataTunnel, HEADER_LEN, OVERHEAD, padded_len},
     vnet::{
         VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_ECN, VIRTIO_NET_HDR_GSO_NONE,
         VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_GSO_TCPV6, VIRTIO_NET_HDR_GSO_UDP_L4,
         VirtioNetHdr,
     },
-    segment::{self, IPPROTO_TCP, IPPROTO_UDP, Transport},
-    table::TunnelTable,
-    tunnel::{DataTunnel, HEADER_LEN, OVERHEAD},
 };
-
 
 const IPV6_HEADER_LEN: usize = 40;
 const IPV4_MIN_HEADER_LEN: usize = 20;
@@ -171,12 +170,16 @@ pub struct TxStats {
     pub firewall: u64,
     /// Relayed tunnel, but no tunnel to its relay.
     pub no_relay: u64,
-    /// Too large for a relayed tunnel: answered with Packet Too Big
-    /// (ICMPv4: Fragmentation Needed), or dropped if it's an IPv4
-    /// superpacket that may be fragmented.
+    /// Too large for the tunnel's path (see `Hop::payload_cap`): answered
+    /// with Packet Too Big (ICMPv4: Fragmentation Needed), or dropped if
+    /// it's an IPv4 superpacket that may be fragmented.
     pub too_big: u64,
-    /// IPv4 packets fragmented for a relayed tunnel.
+    /// IPv4 packets fragmented for the tunnel's path.
     pub fragmented: u64,
+    /// IPv6 packets too large for the tunnel's path, but sent anyway since
+    /// the path takes less than IPv6's minimum MTU, which no Packet Too
+    /// Big can ask for.
+    pub oversized: u64,
     /// Rejections answered (also counted as `firewall`).
     pub rejected: u64,
 }
@@ -190,8 +193,6 @@ pub struct TxContext<'a, 'p> {
     /// Our own addresses and served networks (packets from TUN must come
     /// from one of them), and routes.
     pub addressing: &'a Addressing,
-    /// The TUN device's MTU.
-    pub mtu: usize,
     /// Packets back to TUN (Packet Too Big), taken from the pool when the
     /// first one comes up.
     pub side: Option<Output<'p>>,
@@ -272,9 +273,9 @@ fn may_fragment(packet: &[u8]) -> bool {
 fn send_fragments(
     tunnel: &DataTunnel,
     hop: &Hop,
+    limit: usize,
     hdr: &VirtioNetHdr,
     packet: &mut [u8],
-    limit: usize,
     output: &mut Output,
     stats: &mut TxStats,
 ) -> Option<usize> {
@@ -298,7 +299,7 @@ fn send_fragments(
     };
     let mut sent = 0;
     let valid = segment::fragment_ipv4(packet, limit, |fragment| {
-        sent += send_via(tunnel, hop, &plain, fragment, output, stats).unwrap_or(0);
+        sent += send_via(tunnel, hop, limit, &plain, fragment, output, stats).unwrap_or(0);
     });
     if !valid {
         stats.malformed += 1;
@@ -333,7 +334,7 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
         return;
     }
     let (table, conntrack, tick) = (ctx.table, ctx.conntrack, ctx.tick);
-    let (mtu, pool) = (ctx.mtu, ctx.output_pool);
+    let pool = ctx.output_pool;
     let side = &mut ctx.side;
     let stats = &mut *ctx.stats;
     let packet = &mut message[VIRTIO_NET_HDR_LEN..];
@@ -366,21 +367,30 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
             return;
         }
         let sent = with_hop(table, tunnel.endpoint(), |hop| {
-            let too_big = relayed_mtu(&hop, mtu).filter(|&l| largest_packet(&hdr, packet) > l);
+            // the largest packet the path takes: smaller than the TUN MTU
+            // through a relay, or when path MTU discovery found it smaller
+            let cap = hop.payload_cap(tunnel);
+            let too_big = largest_packet(&hdr, packet) > cap;
             let segments = match too_big {
                 // IPv4 that may be fragmented must be
-                Some(limit) if may_fragment(packet) => {
-                    send_fragments(tunnel, &hop, &hdr, packet, limit, output, stats)?
+                true if may_fragment(packet) => {
+                    send_fragments(tunnel, &hop, cap, &hdr, packet, output, stats)?
                 }
-                Some(limit) => {
+                // IPv6 can't be asked to go below its minimum: send it
+                // anyway, the path may still take it
+                true if packet[0] >> 4 == 6 && cap < IPV6_MIN_MTU => {
+                    stats.oversized += 1;
+                    send_via(tunnel, &hop, cap, &hdr, packet, output, stats)?
+                }
+                true => {
                     // tell the kernel the smaller MTU towards this peer,
                     // which makes TCP send smaller segments
                     stats.too_big += 1;
-                    let answer = icmp::too_big(packet, limit);
+                    let answer = icmp::too_big(packet, cap);
                     push_to_tun(side, pool, &answer);
                     return None;
                 }
-                None => send_via(tunnel, &hop, &hdr, packet, output, stats)?,
+                false => send_via(tunnel, &hop, cap, &hdr, packet, output, stats)?,
             };
             if let Hop::Relay { relay, .. } = hop {
                 relay.touch_tx(tick, true);
@@ -431,11 +441,13 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
     }
 }
 
-/// Segment and encrypt `packet` for `tunnel`. Returns the number of
-/// datagrams produced, or `None` if the packet was dropped (and counted).
+/// Segment and encrypt `packet` for `tunnel`, padding each payload to at
+/// most `cap` (see `Hop::payload_cap`). Returns the number of datagrams
+/// produced, or `None` if the packet was dropped (and counted).
 fn send_via(
     tunnel: &DataTunnel,
     hop: &Hop,
+    cap: usize,
     hdr: &VirtioNetHdr,
     packet: &mut [u8],
     output: &mut Output,
@@ -443,9 +455,8 @@ fn send_via(
 ) -> Option<usize> {
     let gso_type = hdr.gso_type & !VIRTIO_NET_HDR_GSO_ECN;
     let dst = hop.dst();
-    // relayed: each datagram sits at `prefix` inside a larger one, and
-    // its padding must leave room for the relay's overhead
-    let (prefix, extra) = (hop.prefix(), hop.overhead());
+    // relayed: each datagram sits at `prefix` inside a larger one
+    let prefix = hop.prefix();
     let relay = match *hop {
         Hop::Direct(_) => None,
         Hop::Relay { relay, peer, .. } => Some((relay, peer)),
@@ -460,7 +471,7 @@ fn send_via(
             stats.malformed += 1;
             return None;
         }
-        let padded = tunnel.padded_len(packet.len(), extra);
+        let padded = padded_len(packet.len(), cap);
         let inner_len = OVERHEAD + padded;
         let datagram_len = hop.datagram_len(inner_len);
         if datagram_len > MAX_GSO_BYTES {
@@ -513,7 +524,7 @@ fn send_via(
     // what is sent: each segment padded, and wrapped for a relay; the full
     // segments all have the same size, as GSO requires
     let padded_datagram = |datagram: usize| {
-        let padded = tunnel.padded_len(datagram - OVERHEAD, extra);
+        let padded = padded_len(datagram - OVERHEAD, cap);
         hop.datagram_len(OVERHEAD + padded)
     };
     let full_slot = padded_datagram(full_datagram);
@@ -606,7 +617,7 @@ fn send_via(
     }
     for (i, slot) in slots.iter_mut().enumerate() {
         let size = sizes[i];
-        let padded = tunnel.padded_len(size, extra);
+        let padded = padded_len(size, cap);
         let start = prefix + HEADER_LEN;
         slot[start + size..start + padded].fill(0);
         let len = OVERHEAD + padded;
@@ -662,7 +673,7 @@ pub fn seal_payload_to(
     tick: u64,
 ) -> bool {
     with_hop(table, endpoint, |hop| {
-        let padded = tunnel.padded_len(payload.len(), hop.overhead());
+        let padded = padded_len(payload.len(), hop.payload_cap(tunnel));
         let inner_len = OVERHEAD + padded;
         let datagram_len = hop.datagram_len(inner_len);
         if datagram_len > MAX_GSO_BYTES {
@@ -697,19 +708,6 @@ pub fn seal_payload_to(
         true
     })
     .unwrap_or(false)
-}
-
-/// The largest IP packet a relayed tunnel can carry, if `hop` is a relay:
-/// relayed datagrams are larger, and would exceed the path MTU otherwise.
-/// `None` if that's below IPv6's minimum MTU (then the kernel fragments
-/// the relayed datagrams instead).
-fn relayed_mtu(hop: &Hop, mtu: usize) -> Option<usize> {
-    match hop {
-        Hop::Direct(_) => None,
-        Hop::Relay { .. } => {
-            Some(mtu.saturating_sub(RELAY_OVERHEAD)).filter(|&m| m >= IPV6_MIN_MTU)
-        }
-    }
 }
 
 /// The largest IP packet that leaves for a TUN read: the packet itself, or
@@ -1084,7 +1082,6 @@ mod tests {
                 Prefix::host(US),
                 Prefix::host(US_V4),
             ])))),
-            mtu: 1420,
             side: None,
             tick: 3,
             stats: &mut s.stats,
@@ -1325,6 +1322,8 @@ mod tests {
         let mut params = tunnel_params(to_relay, from_us, RELAY, 3, 4);
         params.endpoint = relay_dst.into();
         let relay = Arc::new(DataTunnel::new(params));
+        // as if path MTU discovery found 1420 to the relay
+        relay.set_path_limit(&relay_dst.into(), Some(1420));
         s.table.insert(relay.clone());
         s.table.route(relay);
         let relay_end = DataTunnel::new(tunnel_params(from_us, to_relay, US, 4, 3));
@@ -1342,7 +1341,7 @@ mod tests {
     fn relayed_superpacket() {
         let mut s = setup();
         let (relay_end, relay_dst) = relay_peer(&s);
-        // segments that fit the relayed MTU (1420 - 51)
+        // segments that fit the relayed path (1420 - 51)
         let payload = vec![0x5au8; 20_000];
         let (hdr, packet) = tcp_superpacket(&payload, 1300);
         run(&mut s, &[(hdr, packet)]);
@@ -1356,14 +1355,15 @@ mod tests {
                 let mut outer = chunk.to_vec();
                 let payload = relay_end.open(&mut outer).expect("R can decrypt");
                 assert_eq!(payload[0], crate::dataplane::relay::FORWARD);
-                // the outer payload is padded, too
-                assert_eq!(payload.len() % PADDING, 0);
+                // the outer payload is padded, too, up to the path limit
+                assert!(payload.len() % PADDING == 0 || payload.len() == 1420);
                 let (peer, inner) = crate::dataplane::relay::parse_payload(payload).unwrap();
                 assert_eq!(peer, PEER);
                 let mut inner = inner.to_vec();
                 let counter = decode_header(&inner).unwrap().counter;
                 let segment = s.peer.open(&mut inner).expect("the peer can decrypt");
-                let max = MAX_PAYLOAD - crate::dataplane::relay::OVERHEAD;
+                // within the tunnel to the relay (path limit 1420)
+                let max = 1420 - crate::dataplane::relay::OVERHEAD;
                 segments.push((counter, unpad(segment, max)));
             }
         }
@@ -1372,6 +1372,54 @@ mod tests {
         let counters: Vec<u64> = segments.iter().map(|(c, _)| *c).collect();
         assert_eq!(counters, (0..segments.len() as u64).collect::<Vec<_>>());
         assert!(segments.iter().all(|(_, seg)| checksum_partial(seg)));
+    }
+
+    #[test]
+    fn too_big_for_a_direct_path() {
+        let mut s = setup();
+        let endpoint = s.table.with_overlay(&PEER, |t| t.endpoint()).unwrap();
+        s.table
+            .with_overlay(&PEER, |t| t.set_path_limit(&endpoint, Some(1300)));
+        let big = ipv6(US, PEER, 59, &[1u8; 1300]);
+        let fits = ipv6(US, PEER, 59, &[3u8; 1300 - 40]);
+        let df = ipv4(US_V4, PEER_V4, 59, &[4u8; 1300], true);
+        run(
+            &mut s,
+            &[
+                (no_offload(), big.clone()),
+                (no_offload(), fits),
+                (no_offload(), df),
+            ],
+        );
+        assert_eq!(s.stats.too_big, 2);
+        let back = s.back.0.lock().unwrap();
+        assert_eq!(back.len(), 2);
+        let ptb = &back[0][VIRTIO_NET_HDR_LEN..];
+        assert_eq!(u32::from_be_bytes(ptb[44..48].try_into().unwrap()), 1300);
+        // ICMPv4 Fragmentation Needed, with the next-hop MTU
+        let needed = &back[1][VIRTIO_NET_HDR_LEN..];
+        assert_eq!((needed[20], needed[21]), (3, 4));
+        assert_eq!(u16::from_be_bytes([needed[26], needed[27]]), 1300);
+        // the packet that fits went out, and its padding stays within the
+        // limit: 1300 bytes, not the next multiple of 16 (1312)
+        let captured = s.captured.0.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        let group = SendGroup::parse(&captured[0]);
+        assert_eq!(group.datagrams.len(), OVERHEAD + 1300);
+    }
+
+    #[test]
+    fn ipv6_goes_out_anyway_below_its_minimum_mtu() {
+        let mut s = setup();
+        let endpoint = s.table.with_overlay(&PEER, |t| t.endpoint()).unwrap();
+        s.table
+            .with_overlay(&PEER, |t| t.set_path_limit(&endpoint, Some(1200)));
+        // no Packet Too Big can ask for less than 1280
+        let packet = ipv6(US, PEER, 59, &[1u8; 1240]);
+        run(&mut s, &[(no_offload(), packet)]);
+        assert_eq!((s.stats.too_big, s.stats.oversized), (0, 1));
+        assert_eq!(s.captured.0.lock().unwrap().len(), 1);
+        assert!(s.back.0.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1565,7 +1613,8 @@ mod tests {
                 let (_, inner) = crate::dataplane::relay::parse_payload(payload).unwrap();
                 let mut inner = inner.to_vec();
                 let packet = s.peer.open(&mut inner).expect("the peer can decrypt");
-                let max = MAX_PAYLOAD - crate::dataplane::relay::OVERHEAD;
+                // within the tunnel to the relay (path limit 1420)
+                let max = 1420 - crate::dataplane::relay::OVERHEAD;
                 packets.push(unpad(packet, max));
             }
         }

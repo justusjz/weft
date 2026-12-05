@@ -1828,7 +1828,6 @@ impl<'n, 'a> Control<'n, 'a> {
                 output_pool: self.shared.output_pool,
                 control: &self.shared.control,
                 addressing: &self.shared.addressing,
-                mtu: self.shared.mtu,
                 side: None,
                 tick,
                 stats: &mut self.tx_stats,

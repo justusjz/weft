@@ -14,7 +14,7 @@ use crate::dataplane::{
 const MAX_ANSWERS_PER_SECOND: u64 = 100;
 use std::{
     net::{IpAddr, Ipv6Addr},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
 use arc_swap::ArcSwap;
@@ -196,6 +196,10 @@ pub struct DataTunnel {
     sources: PrefixSet,
     /// The peer's underlay address. Changes when the peer roams.
     endpoint: ArcSwap<Endpoint>,
+    /// The largest payload a packet may carry on the endpoint's path, as
+    /// path MTU discovery found it (0: unknown). Reset when the endpoint
+    /// moves to another path.
+    path_limit: AtomicU32,
     /// The firewall rules for the peer. Changes when the rules are
     /// reloaded.
     rules: ArcSwap<PeerRules>,
@@ -246,6 +250,7 @@ impl DataTunnel {
             ),
             addresses: params.addresses.into(),
             endpoint: ArcSwap::from_pointee(params.endpoint),
+            path_limit: AtomicU32::new(0),
             rules: ArcSwap::from_pointee(params.rules),
             send: CachePadded::new(SendState {
                 key: algorithm.key(&params.send_key),
@@ -266,10 +271,43 @@ impl DataTunnel {
         }
     }
 
-    /// The padded length of a payload of `len` bytes sent through this
-    /// tunnel, when `overhead` bytes are added on the way (a relay's).
-    pub fn padded_len(&self, len: usize, overhead: usize) -> usize {
-        padded_len(len, self.max_payload.saturating_sub(overhead))
+    /// The largest payload a packet may carry on the current path, padding
+    /// included: the largest our peers accept (the TUN MTU), or less if
+    /// path MTU discovery found the path to take less. For a path through
+    /// a relay, the relay's own path counts as well (see `Hop::payload_cap`).
+    pub fn payload_cap(&self) -> usize {
+        match self.path_limit.load(Ordering::Relaxed) {
+            0 => self.max_payload,
+            limit => self.max_payload.min(limit as usize),
+        }
+    }
+
+    /// The largest payload we send at all: the TUN MTU.
+    pub fn max_payload(&self) -> usize {
+        self.max_payload
+    }
+
+    /// The padded length of a payload of `len` bytes sent directly through
+    /// this tunnel (e.g. relayed datagrams wrapped for a relay).
+    pub fn padded_len(&self, len: usize) -> usize {
+        padded_len(len, self.payload_cap())
+    }
+
+    /// Set the largest payload for the path to `endpoint` (`None`: unknown),
+    /// if the tunnel's endpoint is still on that path.
+    pub fn set_path_limit(&self, endpoint: &Endpoint, limit: Option<usize>) {
+        if self.endpoint().same_path(endpoint) {
+            let limit = limit.map_or(0, |l| u32::try_from(l.max(1)).unwrap_or(u32::MAX));
+            self.path_limit.store(limit, Ordering::Relaxed);
+        }
+    }
+
+    /// The path limit set for the current path, if any.
+    pub fn path_limit(&self) -> Option<usize> {
+        match self.path_limit.load(Ordering::Relaxed) {
+            0 => None,
+            limit => Some(limit as usize),
+        }
     }
 
     pub fn id(&self) -> TunnelId {
@@ -313,8 +351,13 @@ impl DataTunnel {
         self.rules.store(rules.into());
     }
 
+    /// Move the tunnel to `endpoint`. On another path, what path MTU
+    /// discovery found about the old one doesn't count anymore.
     pub fn set_endpoint(&self, endpoint: Endpoint) {
-        self.endpoint.store(endpoint.into());
+        let old = self.endpoint.swap(endpoint.into());
+        if !old.same_path(&endpoint) {
+            self.path_limit.store(0, Ordering::Relaxed);
+        }
     }
 
     /// Reserve `n` consecutive counters for sending, e.g. one per segment
@@ -494,6 +537,7 @@ fn touch(timestamp: &AtomicU64, tick: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dataplane::endpoint::UdpEndpoint;
 
     const A: TunnelId = TunnelId(0x0010_0001); // generation 1, index 1
     const B: TunnelId = TunnelId(0x0020_0002); // generation 2, index 2
@@ -774,5 +818,40 @@ mod tests {
         assert_eq!(answered as u64, MAX_ANSWERS_PER_SECOND);
         // a new second, a new budget
         assert!(a.may_answer(tick + TICKS_PER_SECOND));
+    }
+
+    #[test]
+    fn path_limits_belong_to_their_path() {
+        let (a, _) = pair();
+        assert_eq!(a.payload_cap(), 1400 - TAG_LEN);
+        let here = a.endpoint();
+        let there: Endpoint = "[2001:db8::9]:4242"
+            .parse::<std::net::SocketAddr>()
+            .unwrap()
+            .into();
+        // only for the current path
+        a.set_path_limit(&there, Some(1000));
+        assert_eq!(a.path_limit(), None);
+        a.set_path_limit(&here, Some(1200));
+        assert_eq!((a.path_limit(), a.payload_cap()), (Some(1200), 1200));
+        // never above what we send at all
+        a.set_path_limit(&here, Some(9000));
+        assert_eq!(a.payload_cap(), 1400 - TAG_LEN);
+        a.set_path_limit(&here, Some(1200));
+        assert_eq!(a.padded_len(1190), 1200);
+        // the same path from another local address keeps it, another
+        // path doesn't
+        let Endpoint::Udp(udp) = here else {
+            unreachable!()
+        };
+        a.set_endpoint(Endpoint::Udp(UdpEndpoint::new(
+            udp.remote,
+            Some("::1".parse().unwrap()),
+        )));
+        assert_eq!(a.path_limit(), Some(1200));
+        a.set_endpoint(there);
+        assert_eq!(a.path_limit(), None);
+        a.set_path_limit(&there, None);
+        assert_eq!(a.payload_cap(), 1400 - TAG_LEN);
     }
 }

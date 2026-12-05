@@ -357,7 +357,6 @@ impl Datapath {
             output_pool: pool_out,
             control: &control,
             addressing: &s.addressing,
-            mtu: self.mtu,
             side: None,
             tick: self.tick,
             stats: &mut s.tx,

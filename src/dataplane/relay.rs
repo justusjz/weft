@@ -55,7 +55,7 @@ pub fn parse_payload(payload: &mut [u8]) -> Option<(Ipv6Addr, &mut [u8])> {
 /// `inner_len` bytes through `relay`: with the relay header and the outer
 /// padding.
 pub fn wrapped_len(relay: &DataTunnel, inner_len: usize) -> usize {
-    HEADER_LEN + relay.padded_len(RELAY_HEADER_LEN + inner_len, 0) + TAG_LEN
+    HEADER_LEN + relay.padded_len(RELAY_HEADER_LEN + inner_len) + TAG_LEN
 }
 
 /// Relay connections expire after this long without a datagram.
@@ -174,12 +174,16 @@ impl Hop<'_> {
         }
     }
 
-    /// Bytes added to every datagram, not counting the outer padding:
-    /// what a payload must leave room for.
-    pub fn overhead(&self) -> usize {
+    /// The largest payload `tunnel`'s packets may carry on this hop,
+    /// padding included (see `DataTunnel::payload_cap`). Through a relay,
+    /// the datagrams must also fit into the tunnel to the relay, with the
+    /// relaying overhead.
+    pub fn payload_cap(&self, tunnel: &DataTunnel) -> usize {
         match self {
-            Hop::Direct(_) => 0,
-            Hop::Relay { .. } => OVERHEAD,
+            Hop::Direct(_) => tunnel.payload_cap(),
+            Hop::Relay { relay, .. } => tunnel
+                .payload_cap()
+                .min(relay.payload_cap().saturating_sub(OVERHEAD)),
         }
     }
 

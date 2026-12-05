@@ -650,7 +650,6 @@ impl Sim {
             output_pool: node.shared.output_pool,
             control: &node.shared.control,
             addressing: &node.shared.addressing,
-            mtu: MTU,
             side: None,
             tick,
             stats: &mut node.tx,
