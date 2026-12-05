@@ -58,6 +58,14 @@ cargo build --release --target x86_64-unknown-linux-musl
 
 The Docker image (see below) is built from the `Dockerfile` the same way.
 
+Each release also has the static binary from that image (x86-64) as
+`weft-1.2.3-x86_64-linux-musl.tar.gz`, with its SHA-256 checksum and a signed build provenance:
+
+```
+sha256sum -c weft-1.2.3-x86_64-linux-musl.tar.gz.sha256
+gh attestation verify weft-1.2.3-x86_64-linux-musl.tar.gz --owner justusjz
+```
+
 ## Setting Up
 
 Keys are generated where they are used and never leave that machine: the CA's key stays on the

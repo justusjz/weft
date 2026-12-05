@@ -11,6 +11,14 @@
 #
 # The image also carries BuildKit's own (unsigned) provenance and an SBOM,
 # which scanners read.
+#
+# The same static binary is also attached to the GitHub release for the tag
+# (created here unless it already exists, e.g. made in the web interface) as
+# weft-1.2.3-x86_64-linux-musl.tar.gz, with a .sha256 file next to it. It
+# gets the same kind of provenance:
+#
+#   sha256sum -c weft-<version>-x86_64-linux-musl.tar.gz.sha256
+#   gh attestation verify weft-<version>-x86_64-linux-musl.tar.gz --owner <owner>
 name: Release
 
 on:
@@ -92,3 +100,69 @@ jobs:
           push-to-registry: true
           # storage records only exist for organization-owned repositories
           create-storage-record: false
+
+  # The binary from the image, as a tarball on the GitHub release. It is
+  # exported from the same Dockerfile; after the image job, every layer comes
+  # from its cache, so this is the very binary in the image (and was tested
+  # by the same jobs). A separate job, so that only it can write releases.
+  binary:
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      # for creating the release and uploading to it
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # the final (scratch) stage, written to out/ instead of an image: just
+      # out/weft; no attestations, which would be written there as files
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          outputs: type=local,dest=out
+          cache-from: type=gha
+          provenance: false
+          sbom: false
+      # Reproducible, given the binary: fixed order, owner and times (the
+      # commit's), and no name or time in the gzip header. LICENSE goes along,
+      # as the Apache license asks for.
+      - id: package
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          version="${TAG#v}"
+          name="weft-$version-x86_64-linux-musl"
+          mkdir "dist" "$name"
+          cp out/weft LICENSE README.md "$name/"
+          chmod 755 "$name/weft"
+          chmod 644 "$name/LICENSE" "$name/README.md"
+          tar --sort=name --owner=0 --group=0 --numeric-owner \
+            --mtime="@$(git log -1 --format=%ct)" -cf - "$name" \
+            | gzip -9n > "dist/$name.tar.gz"
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          cat "dist/$name.tar.gz.sha256"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/${{ steps.package.outputs.name }}.tar.gz
+      # Pre-releases as for the image: a version with a suffix (v1.3.0-rc1).
+      # An existing release (e.g. created in the web interface, which pushed
+      # the tag) keeps its text and gets the files; --clobber, so that a
+      # re-run replaces them.
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            prerelease=""
+            case "$TAG" in *-*) prerelease="--prerelease" ;; esac
+            gh release create "$TAG" --verify-tag --generate-notes $prerelease
+          fi
+          gh release upload "$TAG" --clobber dist/*
