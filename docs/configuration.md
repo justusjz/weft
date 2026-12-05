@@ -7,7 +7,7 @@ the wire, see [wire-format.md](wire-format.md).
 ## Example
 
 ```toml
-# The node's identity, from `weft keygen` and `weft sign`
+# The node's identity, from `weft keygen` and `weft sign` (or `weft cert`, see "Without a CA")
 certificate = "/etc/weft/web1.crt"
 key = "/etc/weft/web1.key"
 # Trusted CAs (several, e.g. while rotating CAs)
@@ -34,7 +34,8 @@ proto = "icmp"
 
 ## Settings
 
-All keys except `listen`, `certificate`, `key` and `ca` are optional. Top-level keys must come
+All keys except `listen`, `certificate` and `key` are optional, but something must be trusted:
+`ca`, `trusted`, or both. Top-level keys must come
 before the first table (`[hosts]`, `[[blocked]]`, `[[inbound]]`, `[[outbound]]`), as usual in
 TOML.
 
@@ -45,7 +46,8 @@ TOML.
 | `listen` | (required) | UDP address and port to listen on, e.g. `"[::]:4242"` (IPv6 and IPv4) |
 | `certificate` | (required) | The node's certificate |
 | `key` | (required) | The node's private key |
-| `ca` | (required) | Trusted CAs, at least one |
+| `ca` | none | Trusted CAs |
+| `trusted` | none | IDs of certificates trusted without a CA (see "Without a CA") |
 | `tun_name` | chosen by the kernel | Name of the TUN device |
 | `mtu` | `1420` | MTU of the TUN device. 1420 fills a 1500-byte underlay MTU over IPv6 (40 bytes IPv6, 8 UDP, 32 Weft) |
 | `tunnel_lifetime` | `900` | Seconds a tunnel lives before it's replaced by a new handshake (at least 10) |
@@ -165,6 +167,48 @@ mistake later. Blocked peers are treated like peers with an invalid certificate:
 handshakes are rejected, and after a reload, existing tunnels to them are closed right away.
 
 Weft doesn't start with its own certificate blocked.
+
+### Without a CA
+
+Small networks, like a home VPN, can do without a CA, like WireGuard: each node creates its own
+certificate, unsigned, and every node lists the IDs of its peers' certificates in `trusted`.
+
+```
+# on each node: writes laptop.key (secret) and laptop.pub, then laptop.crt
+weft keygen --out laptop
+weft cert --public-key laptop.pub --name laptop --addresses fd00::2/64 --groups admins --valid-for 3650d
+```
+
+`weft cert` prints the certificate's ID (`weft print laptop.crt` shows it again, with the
+certificate's contents). On every peer that should trust the laptop:
+
+```toml
+certificate = "/etc/weft/server.crt"
+key = "/etc/weft/server.key"
+# laptop, phone
+trusted = [
+    "9a3b...07",
+    "41de...c2",
+]
+```
+
+A pin trusts exactly that certificate: its key, addresses, groups and expiry. So check them with
+`weft print` before pinning; whoever's certificate is pinned can use all of its addresses, and is
+in all of its groups as far as firewall rules go. The certificate can't change without every peer
+pinning the new one: renewing it (pick a long `--valid-for` for that reason, `weft cert` defaults
+to a year like `weft sign`), changing its addresses or groups, or a new key. To stop trusting a
+peer, remove its ID; after a reload, tunnels with it are closed right away. If its key leaked,
+block the key as well (see "Blocking Certificates and Keys"), in case some peer still pins it.
+
+Pins and CAs can be mixed: a pinned certificate may also be CA-signed (it's then trusted whatever
+the CA, e.g. after the CA expired or was removed), and nodes with unsigned certificates can talk
+to nodes with CA-signed ones, as long as each trusts the other. A pinned certificate keeps its
+addresses: a certificate that isn't pinned can't take them over, even a newer one (see
+`wire-format.md`, "Address Collisions").
+
+An unsigned certificate is only valid where it's pinned, so a node with one doesn't need to trust
+itself. A CA-signed certificate of the node itself must still be valid with its own `ca` or
+`trusted` settings, to catch mistakes at startup.
 
 ### Finding Peers
 
@@ -339,9 +383,10 @@ error and keeps running with the old configuration. Otherwise:
 
 - New firewall rules apply to existing tunnels right away. Established connections keep working,
   like with Linux's connection tracking.
-- Every peer's certificate is checked against the (new) CAs and blocklist; tunnels to peers that
-  aren't trusted anymore are closed immediately, and so are handshakes with them that are in
-  progress.
+- Every peer's certificate is checked against the (new) CAs, pins (`trusted`) and blocklist;
+  tunnels to peers that aren't trusted anymore are closed immediately, and so are handshakes
+  with them that are in progress. Peers whose handshakes failed recently are tried again right
+  away on the next packet to them, without waiting, since they may be trusted now.
 - A new certificate or key of this node is used for new handshakes, and all tunnels are rekeyed
   right away, so that peers see it (e.g. new groups).
 - Changed hosts, lighthouses, relays and advertised addresses take effect for new connections.

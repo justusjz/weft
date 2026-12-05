@@ -7,6 +7,11 @@
 //! plus an optional name and expiry. Certificates name their CA by the
 //! fingerprint of its key. Certificates and keys can be blocked locally, by
 //! their IDs (see `Blocklist`).
+//!
+//! A certificate can also be pinned: trusted by its ID, whoever signed it.
+//! Then a signature adds nothing (the ID fixes the TBS, and the handshake
+//! proves possession of the key), so a certificate may be unsigned: no
+//! issuer, no signature, and only valid where it's pinned.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -69,6 +74,8 @@ pub enum CertError {
     Expired,
     /// No configured CA with this fingerprint, or it expired.
     UnknownIssuer,
+    /// An unsigned certificate whose ID isn't pinned.
+    NotPinned,
     BadSignature,
     /// The certificate or its key is on the blocklist.
     Blocked,
@@ -137,7 +144,8 @@ pub struct Certificate {
     tbs_bytes: Vec<u8>,
     signature: Vec<u8>,
     tbs: Tbs,
-    issuer: Fingerprint,
+    /// None for an unsigned certificate (and then the signature is empty).
+    issuer: Option<Fingerprint>,
     id: Fingerprint,
 }
 
@@ -145,6 +153,16 @@ impl Certificate {
     /// Issue a certificate signed by `ca`. Its addresses must be valid
     /// (`valid_addresses`).
     pub fn issue(tbs: Tbs, ca: &SigningKey) -> Certificate {
+        Certificate::build(tbs, Some(ca))
+    }
+
+    /// An unsigned certificate, only valid where its ID is pinned. Its
+    /// addresses must be valid (`valid_addresses`).
+    pub fn unsigned(tbs: Tbs) -> Certificate {
+        Certificate::build(tbs, None)
+    }
+
+    fn build(tbs: Tbs, ca: Option<&SigningKey>) -> Certificate {
         assert!(valid_addresses(&tbs.addresses));
         let raw = RawTbs {
             version: VERSION,
@@ -161,10 +179,10 @@ impl Certificate {
                 algorithm: tbs.public_key.algorithm(),
                 key: tbs.public_key.key().to_vec(),
             },
-            issuer: ca.public_key().fingerprint().to_vec(),
+            issuer: ca.map_or_else(Vec::new, |ca| ca.public_key().fingerprint().to_vec()),
         };
         let tbs_bytes = encode(&raw);
-        let signature = ca.sign(CERTIFICATE_CONTEXT, &tbs_bytes);
+        let signature = ca.map_or_else(Vec::new, |ca| ca.sign(CERTIFICATE_CONTEXT, &tbs_bytes));
         let bytes = encode(&RawCertificate {
             tbs: tbs_bytes,
             signature,
@@ -194,7 +212,12 @@ impl Certificate {
             .collect::<Option<Vec<Prefix>>>()
             .filter(|n| valid_addresses(n))
             .ok_or(CertError::Malformed)?;
-        let issuer: Fingerprint = tbs.issuer.try_into().map_err(|_| CertError::Malformed)?;
+        // unsigned: neither an issuer nor a signature; signed: both
+        let issuer = match (tbs.issuer.len(), raw.signature.is_empty()) {
+            (0, true) => None,
+            (32, false) => Some(tbs.issuer.try_into().unwrap()),
+            _ => return Err(CertError::Malformed),
+        };
         let public_key = PublicKey::new(tbs.public_key.algorithm, tbs.public_key.key)
             .map_err(|_| CertError::Malformed)?;
         let id = digest::digest(&digest::SHA256, &raw.tbs)
@@ -218,8 +241,8 @@ impl Certificate {
         })
     }
 
-    /// Check the certificate against the configured CAs at time `now` (Unix
-    /// seconds), and return its contents if it's valid.
+    /// Check the certificate against the configured CAs and pins at time
+    /// `now` (Unix seconds), and return its contents if it's valid.
     pub fn verify(&self, anchors: &TrustAnchors, now: u64) -> Result<&Tbs, CertError> {
         if now > self.tbs.not_after {
             return Err(CertError::Expired);
@@ -227,7 +250,14 @@ impl Certificate {
         if anchors.blocked.blocks(self) {
             return Err(CertError::Blocked);
         }
-        let candidates = anchors.find(&self.issuer, now);
+        // the ID fixes the whole TBS: no signature needed, also no CA's
+        if anchors.is_pinned(&self.id) {
+            return Ok(&self.tbs);
+        }
+        let Some(issuer) = &self.issuer else {
+            return Err(CertError::NotPinned);
+        };
+        let candidates = anchors.find(issuer, now);
         if candidates.is_empty() {
             return Err(CertError::UnknownIssuer);
         }
@@ -249,12 +279,16 @@ impl Certificate {
     }
 
     /// Until when (Unix seconds) the certificate stays valid with these
-    /// CAs: its own expiry or its CA's, whichever comes first. Assumes it
-    /// was verified with them.
+    /// CAs and pins: its own expiry or its CA's, whichever comes first (a
+    /// pinned one doesn't depend on a CA). Assumes it was verified with
+    /// them.
     pub fn valid_until(&self, anchors: &TrustAnchors) -> u64 {
-        let ca = anchors
-            .by_fingerprint
-            .get(&self.issuer)
+        if anchors.is_pinned(&self.id) {
+            return self.tbs.not_after;
+        }
+        let ca = self
+            .issuer
+            .and_then(|issuer| anchors.by_fingerprint.get(&issuer))
             .into_iter()
             .flatten()
             .map(|ca| ca.not_after.unwrap_or(u64::MAX))
@@ -270,8 +304,9 @@ impl Certificate {
         &self.id
     }
 
-    pub fn issuer(&self) -> &Fingerprint {
-        &self.issuer
+    /// The CA's fingerprint; None if the certificate is unsigned.
+    pub fn issuer(&self) -> Option<&Fingerprint> {
+        self.issuer.as_ref()
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -306,11 +341,13 @@ impl Blocklist {
     }
 }
 
-/// The set of configured CAs, and the blocklist: everything `verify` checks
-/// a certificate against.
+/// The set of configured CAs, the pinned certificates, and the blocklist:
+/// everything `verify` checks a certificate against.
 #[derive(Default)]
 pub struct TrustAnchors {
     by_fingerprint: HashMap<Fingerprint, Vec<TrustAnchor>>,
+    /// IDs (`Certificate::id`) of certificates trusted without a CA.
+    pinned: HashSet<Fingerprint>,
     blocked: Blocklist,
 }
 
@@ -325,12 +362,27 @@ impl TrustAnchors {
         }
         TrustAnchors {
             by_fingerprint,
+            pinned: HashSet::new(),
             blocked: Blocklist::default(),
         }
     }
 
     pub fn with_blocklist(self, blocked: Blocklist) -> TrustAnchors {
         TrustAnchors { blocked, ..self }
+    }
+
+    /// Trust these certificates (by ID) too, whether a CA signed them or
+    /// not. The blocklist still applies.
+    pub fn with_pinned(self, pinned: impl IntoIterator<Item = Fingerprint>) -> TrustAnchors {
+        TrustAnchors {
+            pinned: pinned.into_iter().collect(),
+            ..self
+        }
+    }
+
+    /// Whether the certificate with this ID is pinned.
+    pub fn is_pinned(&self, id: &Fingerprint) -> bool {
+        self.pinned.contains(id)
     }
 
     fn find(&self, fingerprint: &Fingerprint, now: u64) -> Vec<&TrustAnchor> {
@@ -380,7 +432,7 @@ mod tests {
         assert_eq!(decoded, cert);
         let anchors = TrustAnchors::new([anchor(&ca)]);
         assert_eq!(decoded.verify(&anchors, NOW), Ok(&tbs(&node)));
-        assert_eq!(decoded.issuer(), &ca.public_key().fingerprint());
+        assert_eq!(decoded.issuer(), Some(&ca.public_key().fingerprint()));
     }
 
     #[test]
@@ -607,5 +659,83 @@ mod tests {
         // other certificates are unaffected
         let other = Certificate::issue(tbs(&SigningKey::generate()), &ca);
         assert!(other.verify(&anchors(by_key), NOW).is_ok());
+    }
+
+    #[test]
+    fn unsigned_certificates_are_only_valid_where_pinned() {
+        let node = SigningKey::generate();
+        let cert = Certificate::unsigned(tbs(&node));
+        let decoded = Certificate::decode(cert.as_bytes()).unwrap();
+        assert_eq!(decoded, cert);
+        assert_eq!(decoded.issuer(), None);
+        // only the TBS and an empty signature: no CA signature to carry
+        let raw: RawCertificate = ciborium::from_reader(cert.as_bytes()).unwrap();
+        assert!(raw.signature.is_empty());
+        let ca = SigningKey::generate();
+        let with_ca = TrustAnchors::new([anchor(&ca)]);
+        assert_eq!(cert.verify(&with_ca, NOW), Err(CertError::NotPinned));
+        let pinned = TrustAnchors::new([]).with_pinned([*cert.id()]);
+        assert_eq!(cert.verify(&pinned, NOW), Ok(&tbs(&node)));
+        assert_eq!(cert.valid_until(&pinned), NOW + 100);
+        // still subject to expiry and the blocklist
+        assert_eq!(cert.verify(&pinned, NOW + 101), Err(CertError::Expired));
+        let blocked = TrustAnchors::new([])
+            .with_pinned([*cert.id()])
+            .with_blocklist(Blocklist {
+                keys: HashSet::from([node.public_key().fingerprint()]),
+                ..Blocklist::default()
+            });
+        assert_eq!(cert.verify(&blocked, NOW), Err(CertError::Blocked));
+        // the pin covers exactly this TBS
+        let other = Certificate::unsigned(Tbs {
+            not_after: NOW + 200,
+            ..tbs(&node)
+        });
+        assert_eq!(other.verify(&pinned, NOW), Err(CertError::NotPinned));
+    }
+
+    #[test]
+    fn pinned_signed_certificates_need_no_ca() {
+        let ca = SigningKey::generate();
+        let cert = Certificate::issue(tbs(&SigningKey::generate()), &ca);
+        let pinned = TrustAnchors::new([]).with_pinned([*cert.id()]);
+        assert!(cert.verify(&pinned, NOW).is_ok());
+        assert_eq!(cert.valid_until(&pinned), NOW + 100);
+        // the CA's expiry doesn't matter for a pinned certificate
+        let expired_ca = TrustAnchors::new([TrustAnchor {
+            not_after: Some(NOW - 1),
+            ..anchor(&ca)
+        }]);
+        assert_eq!(cert.verify(&expired_ca, NOW), Err(CertError::UnknownIssuer));
+        assert!(
+            cert.verify(&expired_ca.with_pinned([*cert.id()]), NOW)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn issuer_and_signature_come_together() {
+        let ca = SigningKey::generate();
+        let node = SigningKey::generate();
+        let signed = Certificate::issue(tbs(&node), &ca);
+        let unsigned = Certificate::unsigned(tbs(&node));
+        let parts =
+            |c: &Certificate| -> RawCertificate { ciborium::from_reader(c.as_bytes()).unwrap() };
+        // a signed TBS without its signature
+        let mut raw = parts(&signed);
+        raw.signature = vec![];
+        assert_eq!(
+            Certificate::decode(&encode(&raw)),
+            Err(CertError::Malformed)
+        );
+        // an unsigned TBS with a signature
+        let mut raw = parts(&unsigned);
+        raw.signature = ca.sign(CERTIFICATE_CONTEXT, &raw.tbs);
+        assert_eq!(
+            Certificate::decode(&encode(&raw)),
+            Err(CertError::Malformed)
+        );
+        // the issuer is part of the TBS, so the two have different IDs
+        assert_ne!(signed.id(), unsigned.id());
     }
 }

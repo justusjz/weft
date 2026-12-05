@@ -94,6 +94,11 @@ commands keep keys out of core dumps, and lock their memory if they can (as root
 (see [docs/wire-format.md](docs/wire-format.md), "Algorithms"). The KEM suite is chosen in the
 configuration file.
 
+Small networks, like a home VPN, can do without a CA, like WireGuard: each node creates an
+unsigned certificate for itself with `weft cert` (same options as `weft sign`, without
+`--ca-key`), and its peers trust it by its ID (see [docs/configuration.md](docs/configuration.md),
+"Without a CA").
+
 Optionally, `weft psk` creates a pre-shared key for the whole network, as a hedge against broken
 public-key cryptography (see [docs/configuration.md](docs/configuration.md), "Pre-Shared Keys").
 

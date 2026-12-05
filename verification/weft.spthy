@@ -78,6 +78,13 @@ begin
  *   every key that a CA it trusts certified for the peer's address is an
  *   honest one that hasn't leaked (see "Security" below). CAs the node
  *   doesn't trust may certify anything.
+ * - Pinned certificates (trusted by their ID, signed or not) aren't modeled
+ *   separately: a node pinning a certificate for (addrs, key) is a node
+ *   trusting a CA of its own whose key never leaks and that certified
+ *   exactly that, with Node_Certify for an honest node's key, or Insider
+ *   for the attacker's. The CA's signature stands for the ID matching,
+ *   which assumes SHA-256 to be collision-resistant (the pinned node writes
+ *   its own TBS). An unsigned certificate only differs in its bytes.
  * - The responder's AEAD choice is a deterministic function of the offer,
  *   pick(offer): the first AEAD in the initiator's order that the responder
  *   accepts. What it accepts is its own configuration, which the model

@@ -28,7 +28,7 @@ use crate::dataplane::addressing::{Addressing, Routes};
 use crate::util::prefix::{Prefix, PrefixSet};
 use crate::{
     controlplane::{
-        cert::TrustAnchors,
+        cert::{CertError, TrustAnchors},
         control::{Command, Control, Lighthouses, NetIo, Relays, Reload, Settings, Timers},
         handshake::Identity,
         hosts::{Lookups, Resolved},
@@ -70,7 +70,7 @@ fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
 }
 
-/// Load our identity: certificate, key, CAs and blocklist. Checks that they fit
+/// Load our identity: certificate, key, CAs, pins and blocklist. Checks that they fit
 /// together, so that misconfigurations show up at startup.
 fn load_identity(config: &Config) -> io::Result<Identity> {
     let certificate = decode_certificate(&read(&config.certificate)?)?;
@@ -80,16 +80,20 @@ fn load_identity(config: &Config) -> io::Result<Identity> {
         .iter()
         .map(|path| decode_ca(&read(path)?))
         .collect::<io::Result<Vec<_>>>()?;
-    let anchors = TrustAnchors::new(anchors).with_blocklist(config.blocklist());
+    let anchors = TrustAnchors::new(anchors)
+        .with_pinned(config.trusted.iter().copied())
+        .with_blocklist(config.blocklist());
     for entry in config.expired_blocks(cli::now()) {
         log::warn!(
             entry = entry.describe();
             "a blocked certificate or key has expired, and could be removed from the configuration"
         );
     }
-    certificate
-        .verify(&anchors, cli::now())
-        .map_err(|e| invalid(format!("our own certificate is not valid: {e:?}")))?;
+    // an unsigned certificate is for our peers to pin, not us
+    match certificate.verify(&anchors, cli::now()) {
+        Ok(_) | Err(CertError::NotPinned) => {}
+        Err(e) => return Err(invalid(format!("our own certificate is not valid: {e:?}"))),
+    }
     if certificate.tbs().public_key != *key.public_key() {
         return Err(invalid("the key doesn't belong to the certificate"));
     }

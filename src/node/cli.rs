@@ -2,7 +2,8 @@
 //!
 //! Keys are generated where they're used and never travel: a node runs
 //! `keygen`, takes its public key to the CA, which runs `sign`, and gets
-//! the certificate back.
+//! the certificate back. Without a CA, the node runs `cert` itself, and its
+//! peers pin the certificate's ID.
 
 use std::{
     io,
@@ -91,26 +92,15 @@ enum Command {
         /// of the terminal
         #[arg(long)]
         passphrase_file: Option<PathBuf>,
-        /// The node's public key file, from `keygen`
-        #[arg(long)]
-        public_key: PathBuf,
-        #[arg(long)]
-        name: String,
-        /// The node's addresses with the prefix lengths of their networks,
-        /// comma-separated, e.g. fd00::2/64,10.42.0.2/24. The first one
-        /// identifies it
-        #[arg(long, value_delimiter = ',', required = true)]
-        addresses: Vec<Prefix>,
-        /// Comma-separated groups
-        #[arg(long, value_delimiter = ',')]
-        groups: Vec<String>,
-        /// Validity from now: a number with a unit (s, m, h or d), or
-        /// several, e.g. 15m, 12h, 1h30m or 365d
-        #[arg(long, default_value = "365d", value_parser = parse_duration)]
-        valid_for: u64,
-        /// Output file name without extension (default: the name)
-        #[arg(long)]
-        out: Option<PathBuf>,
+        #[command(flatten)]
+        certificate: CertificateArgs,
+    },
+    /// Create an unsigned certificate for a node's public key, without a
+    /// CA: writes <OUT>.crt. Only valid on peers that pin its ID (their
+    /// `trusted` setting)
+    Cert {
+        #[command(flatten)]
+        certificate: CertificateArgs,
     },
     /// Create a pre-shared key for the network: writes <OUT>.psk (secret,
     /// for every node's `psk` setting)
@@ -129,6 +119,69 @@ enum Command {
     /// INSECURE static-key test mode for benchmarking the data plane
     #[cfg(feature = "insecure-test-mode")]
     TestMode(crate::test_mode::Args),
+}
+
+/// The contents of a certificate, for `sign` and `cert`.
+#[derive(clap::Args)]
+struct CertificateArgs {
+    /// The node's public key file, from `keygen`
+    #[arg(long)]
+    public_key: PathBuf,
+    #[arg(long)]
+    name: String,
+    /// The node's addresses with the prefix lengths of their networks,
+    /// comma-separated, e.g. fd00::2/64,10.42.0.2/24. The first one
+    /// identifies it
+    #[arg(long, value_delimiter = ',', required = true)]
+    addresses: Vec<Prefix>,
+    /// Comma-separated groups
+    #[arg(long, value_delimiter = ',')]
+    groups: Vec<String>,
+    /// Validity from now: a number with a unit (s, m, h or d), or
+    /// several, e.g. 15m, 12h, 1h30m or 365d
+    #[arg(long, default_value = "365d", value_parser = parse_duration)]
+    valid_for: u64,
+    /// Output file name without extension (default: the name)
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
+impl CertificateArgs {
+    /// Check the addresses, and read the public key.
+    fn tbs(&self) -> io::Result<Tbs> {
+        if !valid_addresses(&self.addresses) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("a certificate has 1 to {MAX_ADDRESSES} addresses, each address only once"),
+            ));
+        }
+        let public_key = files::decode_public_key(&files::read(&self.public_key)?)?;
+        let now = now();
+        Ok(Tbs {
+            name: self.name.clone(),
+            addresses: self.addresses.clone(),
+            groups: self
+                .groups
+                .iter()
+                .filter(|g| !g.is_empty())
+                .cloned()
+                .collect(),
+            issued_at: now,
+            not_after: now.saturating_add(self.valid_for),
+            public_key,
+        })
+    }
+
+    /// Write the certificate to <OUT>.crt.
+    fn write(&self, certificate: &Certificate) -> io::Result<PathBuf> {
+        let base = self
+            .out
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(&self.name));
+        let crt_path = with_extension(&base, "crt");
+        files::write_new(&crt_path, &files::encode_certificate(certificate), false)?;
+        Ok(crt_path)
+    }
 }
 
 pub fn now() -> u64 {
@@ -267,43 +320,27 @@ pub fn main() -> io::Result<()> {
         Command::Sign {
             ca_key,
             passphrase_file,
-            public_key,
-            name,
-            addresses,
-            groups,
-            valid_for,
-            out,
+            certificate: args,
         } => {
-            if !valid_addresses(&addresses) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "a certificate has 1 to {MAX_ADDRESSES} addresses, each address only once"
-                    ),
-                ));
-            }
+            let tbs = args.tbs()?;
             memory::protect_cli()?;
             let ca = load_ca_key(&ca_key, passphrase_file.as_deref())?;
-            let public_key = files::decode_public_key(&files::read(&public_key)?)?;
-            let now = now();
-            let certificate = Certificate::issue(
-                Tbs {
-                    name: name.clone(),
-                    addresses,
-                    groups: groups.into_iter().filter(|g| !g.is_empty()).collect(),
-                    issued_at: now,
-                    not_after: now.saturating_add(valid_for),
-                    public_key: public_key.clone(),
-                },
-                &ca,
-            );
-            let base = out.unwrap_or_else(|| PathBuf::from(&name));
-            let crt_path = with_extension(&base, "crt");
-            files::write_new(&crt_path, &files::encode_certificate(&certificate), false)?;
+            let key = hex(&tbs.public_key.fingerprint());
+            let crt_path = args.write(&Certificate::issue(tbs, &ca))?;
+            println!("wrote {} for key {key}", crt_path.display());
+            Ok(())
+        }
+        Command::Cert { certificate: args } => {
+            let certificate = Certificate::unsigned(args.tbs()?);
+            let crt_path = args.write(&certificate)?;
             println!(
                 "wrote {} for key {}",
                 crt_path.display(),
-                hex(&public_key.fingerprint())
+                hex(&certificate.tbs().public_key.fingerprint())
+            );
+            println!(
+                "id: {} (for the peers' `trusted` setting)",
+                hex(certificate.id())
             );
             Ok(())
         }
@@ -337,7 +374,12 @@ pub fn main() -> io::Result<()> {
                     algorithm_name(tbs.public_key.algorithm())
                 );
                 println!("  key:        {}", hex(&tbs.public_key.fingerprint()));
-                println!("  issuer:     {}", hex(cert.issuer()));
+                match cert.issuer() {
+                    Some(issuer) => println!("  issuer:     {}", hex(issuer)),
+                    None => {
+                        println!("  issuer:     none (unsigned: valid where its id is trusted)")
+                    }
+                }
                 println!("  id:         {}", hex(cert.id()));
             } else if text.contains(&format!("BEGIN {LABEL_CA}-")) {
                 let ca = files::decode_ca(&text)?;

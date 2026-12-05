@@ -375,13 +375,13 @@ out of it can't pass as a signature of a different algorithm that uses the same 
 ### Certificates
 
 A certificate binds a public key to a node's addresses and a set of groups, and is signed by a
-certificate authority (CA). It is CBOR-encoded; all binary values are byte strings (major type
-2), never arrays.
+certificate authority (CA), or unsigned (see Pinned Certificates). It is CBOR-encoded; all binary
+values are byte strings (major type 2), never arrays.
 
 ```
 Certificate {
     tbs: bstr,                  // the CBOR-encoded TBS, exactly as signed
-    signature: bstr,            // the CA's signature
+    signature: bstr,            // the CA's signature; empty if unsigned
 }
 TBS {
     version: 1,
@@ -391,7 +391,7 @@ TBS {
     issued_at: uint,            // Unix seconds, see below
     not_after: uint,            // Unix seconds
     public_key: { algorithm: uint, key: bstr },
-    issuer: bstr(32),           // fingerprint of the CA's key
+    issuer: bstr(32) / bstr(0), // fingerprint of the CA's key; empty if unsigned
 }
 ```
 
@@ -428,8 +428,39 @@ old one (see Lifecycle). A CA's fingerprint is
 certificate's security rests on the signature check against that CA's key.
 
 A certificate is valid if its version is known, the current time isn't after `not_after`,
-neither the certificate nor its key is blocked (see below), its issuer is a configured CA (whose
-optional expiry hasn't passed), and the signature verifies with that CA's key.
+neither the certificate nor its key is blocked (see below), and either its ID is pinned (see
+Pinned Certificates), or its issuer is a configured CA (whose optional expiry hasn't passed) and
+the signature verifies with that CA's key.
+
+#### Pinned Certificates
+
+Instead of (or besides) trusting CAs, a peer can trust individual certificates directly, by their
+IDs (`SHA-256(tbs)`, see Blocklist), like WireGuard peers trust each other's keys. This is
+configured locally and nothing about it goes over the wire. A pinned certificate is valid without
+any signature check: the ID fixes every byte of the TBS, the handshake proves that the peer holds
+the key, and whoever pins it has seen and approved its contents (addresses, groups, expiry). It
+is still subject to `not_after` and the blocklist. Pinning a CA-signed certificate makes it
+independent of its CA (e.g. of the CA's expiry, or of whether the CA is configured at all).
+
+Since a signature on a pinned certificate means nothing, it can be left out, which saves its size
+in every handshake (several kilobytes with post-quantum signatures): an unsigned certificate has
+an empty `issuer` and an empty `signature`. Either both are empty or neither is (and then the
+issuer has 32 bytes); anything else is malformed. An unsigned certificate is only valid where it
+is pinned, and never checked against a CA. Since the issuer is part of the TBS, an unsigned
+certificate never has the same ID as a signed one. Older implementations reject an empty issuer
+as malformed, so they never accept an unsigned certificate.
+
+Pinning trusts the certificate, never just its key: a pinned key could certify itself for any
+addresses and groups. So a pinned certificate can't be renewed or changed without every peer
+pinning the new one.
+
+Unlike on the blocklist, a certificate ID is what a pin's security rests on: whoever can make
+another TBS with a pinned ID is trusted with that TBS's contents. A second preimage of SHA-256
+takes 2^256 work (2^128 with Grover's algorithm). More relevant is a collision: the node whose
+certificate is pinned writes its own TBS, so it could prepare two colliding ones, have the
+harmless one pinned, and then present the other, e.g. with someone else's addresses. That takes
+about 2^128 work for SHA-256 (quantum algorithms don't do meaningfully better in practice), on
+par with the other algorithms (see Algorithms).
 
 #### Blocklist
 
@@ -481,7 +512,7 @@ Two valid certificates can have an address in common: after a node got a new cer
 renewal, usually with a new key), or when a CA gave an address to a new node while the old
 node's certificate is still valid. A peer then trusts the certificate issued later (by
 `issued_at`), and stops trusting the older one, for all of
-its addresses, until it expires: it closes the tunnels with it (sending Close) and rejects
+its addresses, until it expires (pinned certificates come first, though, see below): it closes the tunnels with it (sending Close) and rejects
 handshakes with it (reason 3). It only stops trusting a certificate once it established a tunnel
 with a newer one: a certificate in a handshake that didn't complete changes nothing. A peer also
 rejects certificates that have one of its own addresses.
@@ -493,7 +524,16 @@ Short-lived certificates keep both windows short.
 
 So the order is up to the CA's clock: a certificate with an `issued_at` in the future would win
 every collision until it expires, and with several trusted CAs, a newer certificate of either takes
-an address from the other's nodes. Certificates issued in the same second don't supersede each
+an address from the other's nodes.
+
+Pinned certificates win every collision with ones that aren't pinned, whatever their `issued_at`:
+a pin is an explicit local decision, and an unsigned certificate's `issued_at` is whatever its
+holder chose. So certificates are ranked by (pinned, `issued_at`), and the higher rank wins;
+among pinned certificates, as among the others, the one issued later. Whether a certificate is
+pinned is decided by the current configuration, so pins added or removed later take effect on the
+certificates seen before: e.g. pinning a certificate that a newer one superseded makes it win
+again. Like everything else here, this only covers certificates the peer has seen: a certificate
+that isn't pinned can take a pinned peer's address until the pinned peer sets up a tunnel. Certificates issued in the same second don't supersede each
 other: both stay trusted. Picking one of them (e.g. by ID) would be arbitrary, and would lock out
 a node whose renewal happened to lose until its old certificate expires.
 
@@ -702,9 +742,10 @@ Recommended values are given in parentheses.
   tunnel, or start a new handshake if there is none. A direct tunnel to a peer with relays falls
   back to a relay at this point instead (see Path Migration), and is only considered dead after
   another 15 seconds without receiving anything.
-- A tunnel must not be used after the peer's certificate expired, or the CA that issued it, and
-  must be closed as soon as the peer's certificate isn't trusted anymore (e.g. because its CA
-  was removed from the configuration, or the certificate or its key was blocked).
+- A tunnel must not be used after the peer's certificate expired, or the CA that issued it
+  (unless the certificate is pinned), and must be closed as soon as the peer's certificate isn't
+  trusted anymore (e.g. because its CA was removed from the configuration, its pin was removed,
+  or the certificate or its key was blocked).
 - A peer that removes a tunnel on purpose (shutting down, or no longer trusting the other peer)
   tells the other peer with a Close message (see Closing Tunnels).
 

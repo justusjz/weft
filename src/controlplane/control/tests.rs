@@ -149,6 +149,10 @@ struct NodeSpec {
     issuer: usize,
     /// The CAs the node trusts, with their expiry.
     trusted: Vec<(usize, Option<u64>)>,
+    /// Whether the node's certificate is unsigned (`issuer` is ignored).
+    unsigned: bool,
+    /// IDs of the certificates the node pins.
+    pinned: Vec<[u8; 32]>,
     blocked: Blocklist,
     rules: Rules,
     timers: Timers,
@@ -221,6 +225,8 @@ fn spec(
         groups: vec!["test"],
         issuer: 0,
         trusted: vec![(0, None), (1, None)],
+        unsigned: false,
+        pinned: vec![],
         blocked: Blocklist::default(),
         rules: allow_all(),
         timers: Timers::default(),
@@ -255,19 +261,21 @@ static ISSUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 fn make_identity(cas: &[SigningKey], spec: &NodeSpec) -> Identity {
     let key = SigningKey::generate();
     let real_now = unix_now();
-    let certificate = Certificate::issue(
-        Tbs {
-            name: spec.overlay.into(),
-            addresses: spec.addresses(),
-            groups: spec.groups.iter().map(|g| g.to_string()).collect(),
-            // later for every certificate, as for a CA issuing them one
-            // after another (newer certificates win, see `Claims`)
-            issued_at: real_now - 1000 + ISSUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            not_after: real_now + 10 * 86_400,
-            public_key: key.public_key().clone(),
-        },
-        &cas[spec.issuer],
-    );
+    let tbs = Tbs {
+        name: spec.overlay.into(),
+        addresses: spec.addresses(),
+        groups: spec.groups.iter().map(|g| g.to_string()).collect(),
+        // later for every certificate, as for a CA issuing them one
+        // after another (newer certificates win, see `Claims`)
+        issued_at: real_now - 1000 + ISSUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        not_after: real_now + 10 * 86_400,
+        public_key: key.public_key().clone(),
+    };
+    let certificate = if spec.unsigned {
+        Certificate::unsigned(tbs)
+    } else {
+        Certificate::issue(tbs, &cas[spec.issuer])
+    };
     Identity {
         certificate,
         key: key.into(),
@@ -276,6 +284,7 @@ fn make_identity(cas: &[SigningKey], spec: &NodeSpec) -> Identity {
             name: None,
             not_after,
         }))
+        .with_pinned(spec.pinned.iter().copied())
         .with_blocklist(spec.blocked.clone()),
         suite: spec.suite,
         accepted_suites: spec.accepted_suites.clone(),
@@ -1991,7 +2000,7 @@ fn a_renewed_certificate_supersedes_the_old_one() {
     // certificate again
     assert_eq!(sim.tunnels(0, 1), 1);
     let a = &sim.nodes[0].control;
-    assert!(!a.claims.allows(&old));
+    assert!(!a.claims.allows(&old, &a.identity.anchors));
     assert!(
         a.peers[&sim.nodes[1].overlay]
             .tunnels
@@ -2029,6 +2038,82 @@ fn a_newer_certificate_takes_over_a_colliding_address() {
     sim.advance(Duration::from_secs(5));
     assert_eq!(sim.payloads(0), [b"from C".to_vec()]);
     assert_eq!(sim.tunnels(0, 1), 0);
+}
+
+/// The ID of node `i`'s certificate.
+fn certificate_id(sim: &Sim, i: usize) -> [u8; 32] {
+    *sim.nodes[i].control.identity.certificate.id()
+}
+
+#[test]
+fn unsigned_certificates_work_where_pinned() {
+    // no CAs at all, as in a WireGuard-like setup
+    let mut sim = Sim::pair_with(|s| {
+        s.unsigned = true;
+        s.trusted = vec![];
+    });
+    sim.send(0, 1, b"not pinned yet");
+    sim.advance(Duration::from_secs(5));
+    assert!(sim.payloads(1).is_empty());
+    assert_eq!(sim.tunnels(0, 1), 0);
+    let (a, b) = (certificate_id(&sim, 0), certificate_id(&sim, 1));
+    sim.reload(0, false, |s| s.pinned = vec![b]);
+    sim.reload(1, false, |s| s.pinned = vec![a]);
+    sim.send(0, 1, b"pinned");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(1), [b"pinned".to_vec()]);
+    assert_eq!(sim.tunnels(0, 1), 1);
+    // removing the pin closes the tunnel, and B can't get back in
+    sim.reload(0, false, |s| s.pinned = vec![]);
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.tunnels(0, 1), 0);
+    sim.send(1, 0, b"from B");
+    sim.advance(Duration::from_secs(5));
+    assert!(sim.payloads(0).is_empty());
+    assert_eq!(sim.tunnels(0, 1), 0);
+}
+
+#[test]
+fn pinned_and_ca_signed_certificates_mix() {
+    // A trusts the CAs and pins C's unsigned certificate; C only pins A's
+    // CA-signed one
+    let mut sim = Sim::new(vec![
+        spec("fd00::1", "10.0.0.1:4242", "fd00::3", "10.0.0.3:4242"),
+        NodeSpec {
+            unsigned: true,
+            trusted: vec![],
+            ..spec("fd00::3", "10.0.0.3:4242", "fd00::1", "10.0.0.1:4242")
+        },
+    ]);
+    let (a, c) = (certificate_id(&sim, 0), certificate_id(&sim, 1));
+    sim.reload(0, false, |s| s.pinned = vec![c]);
+    sim.reload(1, false, |s| s.pinned = vec![a]);
+    sim.send(1, 0, b"from C");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(0), [b"from C".to_vec()]);
+}
+
+#[test]
+fn a_pinned_certificate_keeps_its_address() {
+    // like `a_newer_certificate_takes_over_a_colliding_address`, but A pins
+    // B's certificate: C's newer one doesn't take fd00::2 from it
+    let mut c = spec("fd00::3", "10.0.0.3:4242", "fd00::1", "10.0.0.1:4242");
+    c.addresses = vec!["fd00::3/64", "fd00::2/64"];
+    let mut sim = Sim::new(vec![
+        spec("fd00::1", "10.0.0.1:4242", "fd00::2", "10.0.0.2:4242"),
+        spec("fd00::2", "10.0.0.2:4242", "fd00::1", "10.0.0.1:4242"),
+        c,
+    ]);
+    let b = certificate_id(&sim, 1);
+    sim.reload(0, false, |s| s.pinned = vec![b]);
+    sim.send(0, 1, b"to B");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(1), [b"to B".to_vec()]);
+    sim.send(2, 0, b"from C");
+    sim.advance(Duration::from_secs(5));
+    assert!(sim.payloads(0).is_empty());
+    assert_eq!(sim.tunnels(0, 2), 0);
+    assert_eq!(sim.tunnels(0, 1), 1);
 }
 
 #[test]

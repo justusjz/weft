@@ -29,7 +29,11 @@ pub struct Config {
     pub certificate: PathBuf,
     pub key: PathBuf,
     /// Trusted CAs.
+    #[serde(default)]
     pub ca: Vec<PathBuf>,
+    /// IDs of certificates trusted without a CA (pinned), signed or not.
+    #[serde(default, deserialize_with = "hashes")]
+    pub trusted: Vec<[u8; 32]>,
     /// Certificates and keys that are not trusted, even if a CA signed them.
     #[serde(default)]
     pub blocked: Vec<Blocked>,
@@ -142,6 +146,13 @@ impl Blocked {
             (None, None) => "(empty)".into(),
         }
     }
+}
+
+fn hashes<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<[u8; 32]>, D::Error> {
+    Vec::<String>::deserialize(d)?
+        .iter()
+        .map(|hex| parse_hash(hex).map_err(D::Error::custom))
+        .collect()
 }
 
 fn parse_hash(hex: &str) -> Result<[u8; 32], String> {
@@ -459,8 +470,10 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), String> {
-        if self.ca.is_empty() {
-            return Err("at least one CA must be configured".into());
+        if self.ca.is_empty() && self.trusted.is_empty() {
+            return Err(
+                "nothing is trusted: configure a CA (ca) or certificate IDs (trusted)".into(),
+            );
         }
         for (i, route) in self.routes.iter().enumerate() {
             if self.routes[..i].iter().any(|r| r.prefix == route.prefix) {
@@ -1070,5 +1083,27 @@ not_after = 2027-06-01T12:00:00+02:00
             .map(|i| format!(r#""10.0.0.{i}:4242""#))
             .collect();
         assert!(advertise(&format!("advertise = [{}]", many.join(", "))).is_err());
+    }
+
+    #[test]
+    fn trusted_certificates() {
+        let id = "9c".repeat(32);
+        let with = |trust: &str| {
+            Config::parse(&format!(
+                "listen = \"0.0.0.0:4242\"\ncertificate = \"a.crt\"\nkey = \"a.key\"\n{trust}"
+            ))
+        };
+        // pins without any CA
+        let c = with(&format!("trusted = [\"{id}\"]")).unwrap();
+        assert!(c.ca.is_empty());
+        assert_eq!(c.trusted, [[0x9c; 32]]);
+        // CAs and pins together
+        let c = with(&format!("ca = [\"ca.crt\"]\ntrusted = [\"{id}\"]")).unwrap();
+        assert_eq!(c.ca.len(), 1);
+        // nothing trusted at all, or not a certificate ID
+        assert!(with("").is_err());
+        assert!(with("trusted = []").is_err());
+        assert!(with(&format!("trusted = [\"{}\"]", &id[2..])).is_err());
+        assert!(with("trusted = [\"not hex\"]").is_err());
     }
 }

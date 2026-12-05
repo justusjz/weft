@@ -11,6 +11,13 @@
 //! picking one (e.g. by ID) would lock out a node whose renewal happened to
 //! lose, until its old certificate expires.
 //!
+//! Pinned certificates come before all others, whatever their issue times:
+//! a pin is a local, explicit decision, and the issue time of an unsigned
+//! certificate is whatever its holder chose. So certificates are ranked by
+//! (pinned, issued_at), and the higher rank wins. Whether a certificate is
+//! pinned is looked up in the current trust anchors each time, so that a
+//! reload that adds or removes pins takes effect on the claims, too.
+//!
 //! Only certificates of established tunnels claim addresses; others are only
 //! checked against the claims. What a node knows is what it has seen since
 //! it started.
@@ -18,7 +25,10 @@
 use std::{collections::HashMap, net::Ipv6Addr};
 
 use crate::{
-    controlplane::{cert::Certificate, sign::Fingerprint},
+    controlplane::{
+        cert::{Certificate, TrustAnchors},
+        sign::Fingerprint,
+    },
     util::prefix::to_mapped,
 };
 
@@ -29,51 +39,84 @@ struct Claim {
     not_after: u64,
 }
 
+impl Claim {
+    fn rank(&self, anchors: &TrustAnchors) -> (bool, u64) {
+        (anchors.is_pinned(&self.id), self.issued_at)
+    }
+}
+
+/// A certificate a higher-ranked one superseded.
+struct Superseded {
+    /// Unix seconds: when the superseded certificate expires.
+    not_after: u64,
+    /// The one that superseded it; it only counts while it still ranks
+    /// higher (pins may have changed since).
+    by: Claim,
+}
+
+fn rank(certificate: &Certificate, anchors: &TrustAnchors) -> (bool, u64) {
+    (
+        anchors.is_pinned(certificate.id()),
+        certificate.tbs().issued_at,
+    )
+}
+
 #[derive(Default)]
 pub struct Claims {
-    /// The newest certificate seen for each address (in the 16-byte form).
+    /// The highest-ranked certificate seen for each address (in the 16-byte
+    /// form).
     by_address: HashMap<Ipv6Addr, Claim>,
-    /// Certificates a newer one superseded, with their expiry.
-    superseded: HashMap<Fingerprint, u64>,
+    superseded: HashMap<Fingerprint, Superseded>,
 }
 
 impl Claims {
     /// Whether `certificate` may be trusted as far as the claims go: it
-    /// wasn't superseded, and no newer certificate claims any of its
-    /// addresses.
-    pub fn allows(&self, certificate: &Certificate) -> bool {
-        if self.superseded.contains_key(certificate.id()) {
+    /// wasn't superseded by one that still ranks higher, and no
+    /// higher-ranked certificate claims any of its addresses.
+    pub fn allows(&self, certificate: &Certificate, anchors: &TrustAnchors) -> bool {
+        let ours = rank(certificate, anchors);
+        if let Some(superseded) = self.superseded.get(certificate.id())
+            && superseded.by.rank(anchors) > ours
+        {
             return false;
         }
-        let ours = certificate.tbs().issued_at;
         certificate.tbs().ips().all(|addr| {
             self.by_address
                 .get(&to_mapped(addr))
-                .is_none_or(|claim| claim.issued_at <= ours)
+                .is_none_or(|claim| claim.rank(anchors) <= ours)
         })
     }
 
     /// Record the addresses of `certificate`, which `allows` accepted, for
     /// an established tunnel. Returns the IDs of the certificates it
     /// supersedes.
-    pub fn claim(&mut self, certificate: &Certificate) -> Vec<Fingerprint> {
-        debug_assert!(self.allows(certificate));
+    pub fn claim(&mut self, certificate: &Certificate, anchors: &TrustAnchors) -> Vec<Fingerprint> {
+        debug_assert!(self.allows(certificate, anchors));
         let tbs = certificate.tbs();
+        let ours = rank(certificate, anchors);
+        let claim = || Claim {
+            id: *certificate.id(),
+            issued_at: tbs.issued_at,
+            not_after: tbs.not_after,
+        };
+        // superseded before, but it ranks higher now (it was pinned)
+        self.superseded.remove(certificate.id());
         let mut superseded = Vec::new();
         for addr in tbs.ips() {
-            let claim = Claim {
-                id: *certificate.id(),
-                issued_at: tbs.issued_at,
-                not_after: tbs.not_after,
-            };
-            let Some(previous) = self.by_address.insert(to_mapped(addr), claim) else {
+            let Some(previous) = self.by_address.insert(to_mapped(addr), claim()) else {
                 continue;
             };
-            if previous.issued_at < tbs.issued_at {
+            if previous.rank(anchors) < ours {
                 if !superseded.contains(&previous.id) {
                     superseded.push(previous.id);
                 }
-                self.superseded.insert(previous.id, previous.not_after);
+                self.superseded.insert(
+                    previous.id,
+                    Superseded {
+                        not_after: previous.not_after,
+                        by: claim(),
+                    },
+                );
             }
         }
         // the superseded certificates lose their other addresses, too
@@ -85,7 +128,7 @@ impl Claims {
     /// Forget what expired by `now` (Unix seconds).
     pub fn expire(&mut self, now: u64) {
         self.by_address.retain(|_, claim| now <= claim.not_after);
-        self.superseded.retain(|_, &mut not_after| now <= not_after);
+        self.superseded.retain(|_, s| now <= s.not_after);
     }
 
     #[cfg(test)]
@@ -98,6 +141,10 @@ impl Claims {
 mod tests {
     use super::*;
     use crate::controlplane::{cert::Tbs, sign::SigningKey};
+
+    fn pins(certificates: &[&Certificate]) -> TrustAnchors {
+        TrustAnchors::default().with_pinned(certificates.iter().map(|c| *c.id()))
+    }
 
     fn cert(ca: &SigningKey, addresses: &[&str], issued_at: u64) -> Certificate {
         let key = SigningKey::generate();
@@ -118,68 +165,128 @@ mod tests {
     fn newer_certificates_win() {
         let ca = SigningKey::generate();
         let mut claims = Claims::default();
+        let none = TrustAnchors::default();
         let old = cert(&ca, &["fd00::1/64", "10.42.0.1/24"], 100);
-        assert!(claims.allows(&old));
-        assert!(claims.claim(&old).is_empty());
+        assert!(claims.allows(&old, &none));
+        assert!(claims.claim(&old, &none).is_empty());
         // unrelated certificates don't interfere
         let other = cert(&ca, &["fd00::2/64"], 50);
-        assert!(claims.allows(&other));
-        assert!(claims.claim(&other).is_empty());
+        assert!(claims.allows(&other, &none));
+        assert!(claims.claim(&other, &none).is_empty());
         // a renewal with the same addresses (and a new key) supersedes it
         let renewed = cert(&ca, &["fd00::1/64", "10.42.0.1/24"], 200);
-        assert!(claims.allows(&renewed));
-        assert_eq!(claims.claim(&renewed), [*old.id()]);
-        assert!(!claims.allows(&old));
+        assert!(claims.allows(&renewed, &none));
+        assert_eq!(claims.claim(&renewed, &none), [*old.id()]);
+        assert!(!claims.allows(&old, &none));
         // the old one isn't trusted for anything anymore
         assert_eq!(claims.len(), (3, 1));
         // an older certificate for any of the addresses loses, too
         let stale = cert(&ca, &["10.42.0.1/24"], 150);
-        assert!(!claims.allows(&stale));
+        assert!(!claims.allows(&stale, &none));
         // the same certificate again is fine
-        assert!(claims.allows(&renewed));
-        assert!(claims.claim(&renewed).is_empty());
+        assert!(claims.allows(&renewed, &none));
+        assert!(claims.claim(&renewed, &none).is_empty());
     }
 
     #[test]
     fn overlap_in_any_address_supersedes_the_whole_certificate() {
         let ca = SigningKey::generate();
         let mut claims = Claims::default();
+        let none = TrustAnchors::default();
         let a = cert(&ca, &["fd00::1/64", "10.42.0.1/24"], 100);
-        claims.claim(&a);
+        claims.claim(&a, &none);
         // a newer certificate that only shares the IPv4 address
         let b = cert(&ca, &["fd00::9/64", "10.42.0.1/24"], 200);
-        assert_eq!(claims.claim(&b), [*a.id()]);
+        assert_eq!(claims.claim(&b, &none), [*a.id()]);
         // a's other address is free again, but a itself stays distrusted
-        assert!(claims.allows(&cert(&ca, &["fd00::1/64"], 10)));
-        assert!(!claims.allows(&a));
+        assert!(claims.allows(&cert(&ca, &["fd00::1/64"], 10), &none));
+        assert!(!claims.allows(&a, &none));
     }
 
     #[test]
     fn certificates_of_the_same_second_dont_supersede_each_other() {
         let ca = SigningKey::generate();
         let mut claims = Claims::default();
+        let none = TrustAnchors::default();
         let x = cert(&ca, &["fd00::1/64"], 100);
         let y = cert(&ca, &["fd00::1/64"], 100);
-        claims.claim(&x);
-        assert!(claims.allows(&y));
-        assert!(claims.claim(&y).is_empty());
-        assert!(claims.allows(&x) && claims.allows(&y));
+        claims.claim(&x, &none);
+        assert!(claims.allows(&y, &none));
+        assert!(claims.claim(&y, &none).is_empty());
+        assert!(claims.allows(&x, &none) && claims.allows(&y, &none));
         // a later one supersedes the one holding the claim
         let z = cert(&ca, &["fd00::1/64"], 101);
-        assert_eq!(claims.claim(&z), [*y.id()]);
+        assert_eq!(claims.claim(&z, &none), [*y.id()]);
     }
 
     #[test]
     fn claims_expire_with_their_certificates() {
         let ca = SigningKey::generate();
         let mut claims = Claims::default();
+        let none = TrustAnchors::default();
         let old = cert(&ca, &["fd00::1/64"], 100);
-        claims.claim(&old);
-        claims.claim(&cert(&ca, &["fd00::1/64"], 200));
+        claims.claim(&old, &none);
+        claims.claim(&cert(&ca, &["fd00::1/64"], 200), &none);
         assert_eq!(claims.len(), (1, 1));
         claims.expire(1101);
         assert_eq!(claims.len(), (1, 0));
         claims.expire(1201);
         assert_eq!(claims.len(), (0, 0));
+    }
+
+    #[test]
+    fn pinned_certificates_win_whatever_their_issue_times() {
+        let ca = SigningKey::generate();
+        let mut claims = Claims::default();
+        let pinned = cert(&ca, &["fd00::1/64"], 100);
+        let newer = cert(&ca, &["fd00::1/64", "fd00::5/64"], 200);
+        let anchors = pins(&[&pinned]);
+        claims.claim(&pinned, &anchors);
+        // a newer unpinned certificate can't take the address
+        assert!(!claims.allows(&newer, &anchors));
+        // without the pin, newest wins as usual
+        let none = TrustAnchors::default();
+        assert!(claims.allows(&newer, &none));
+        // and the other way round: a pinned one supersedes a newer unpinned
+        // one that claimed the address first
+        let mut claims = Claims::default();
+        claims.claim(&newer, &anchors);
+        assert!(claims.allows(&pinned, &anchors));
+        assert_eq!(claims.claim(&pinned, &anchors), [*newer.id()]);
+        assert!(!claims.allows(&newer, &anchors));
+        // the superseded one loses its other address, too
+        assert!(claims.allows(&cert(&ca, &["fd00::5/64"], 10), &anchors));
+    }
+
+    #[test]
+    fn among_pinned_certificates_the_newest_wins() {
+        let ca = SigningKey::generate();
+        let mut claims = Claims::default();
+        let old = cert(&ca, &["fd00::1/64"], 100);
+        let renewed = cert(&ca, &["fd00::1/64"], 200);
+        let anchors = pins(&[&old, &renewed]);
+        claims.claim(&old, &anchors);
+        assert_eq!(claims.claim(&renewed, &anchors), [*old.id()]);
+        assert!(!claims.allows(&old, &anchors));
+    }
+
+    #[test]
+    fn pins_changed_by_a_reload_take_effect() {
+        let ca = SigningKey::generate();
+        let mut claims = Claims::default();
+        let none = TrustAnchors::default();
+        let old = cert(&ca, &["fd00::1/64"], 100);
+        let new = cert(&ca, &["fd00::1/64"], 200);
+        claims.claim(&old, &none);
+        assert_eq!(claims.claim(&new, &none), [*old.id()]);
+        // pinning the superseded certificate brings it back, and it wins
+        let anchors = pins(&[&old]);
+        assert!(claims.allows(&old, &anchors));
+        assert_eq!(claims.claim(&old, &anchors), [*new.id()]);
+        assert!(!claims.allows(&new, &anchors));
+        // removing the pin again: newest wins again
+        assert!(claims.allows(&new, &none));
+        assert_eq!(claims.claim(&new, &none), [*old.id()]);
+        assert!(!claims.allows(&old, &none));
     }
 }

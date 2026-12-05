@@ -276,7 +276,7 @@ fn trust_check(
     {
         return Err(HandshakeError::PeerNotAllowed);
     }
-    if !claims.allows(certificate) {
+    if !claims.allows(certificate, &identity.anchors) {
         return Err(HandshakeError::Superseded);
     }
     Ok(())
@@ -714,6 +714,12 @@ impl Control {
         self.relay = relay;
         self.not_relays.clear();
         self.update_accepted_relays();
+
+        // handshakes that failed may work now (e.g. with new pins, CAs or
+        // PSKs): don't wait for the retry time
+        for p in self.peers.values_mut() {
+            p.retry_at = None;
+        }
 
         // check every peer again: its certificate may not be valid with
         // the new CAs anymore, and its rules may have changed
@@ -1541,7 +1547,7 @@ impl Control {
         initiator: bool,
         now: Instant,
     ) {
-        let superseded = self.claims.claim(&established.peer);
+        let superseded = self.claims.claim(&established.peer, &self.identity.anchors);
         let tbs = established.peer.tbs();
         let peer = tbs.address();
         if !established.psk && self.identity.psk.send.is_some() {
