@@ -30,17 +30,28 @@ MUTANTS = {
     "original": ([], set()),
     "R_no_cert_check": (
         [(
-            "  let certA = <<A, pk(skA)>, sign(certificateSigned(A, pk(skA)), ~caKey)>",
-            "  let certA = <<A, pk(skA)>, caSigA>",
+            "  let certA = <<addrsA, pk(skA)>, sign(certificateSigned(addrsA, pk(skA)), ~caA)>",
+            "  let certA = <<addrsA, pk(skA)>, caSigA>",
         )],
-        {"secrecy_responder", "agreement_responder"},
+        # agreement_initiator too: the responder then records a CA it trusts
+        # as the issuer, not the one that signed the certificate.
+        {"secrecy_responder", "agreement_responder", "agreement_initiator"},
     ),
     "I_no_address_check": (
         [(
-            "  let certB = <<$B, pk(skB)>, sign(certificateSigned($B, pk(skB)), ~caKey)>",
-            "  let certB = <<X, pk(skB)>, sign(certificateSigned(X, pk(skB)), ~caKey)>",
+            "  let addrsB = $B + othersB",
+            "  let addrsB = othersB",
         )],
         {"secrecy_initiator", "agreement_initiator", "aead_downgrade"},
+    ),
+    # Certificates from any CA, not just the trusted ones.
+    "I_no_trust_check": (
+        [("  , !Trusts(~signingKey, ~caB)", "  , !CA(~caB)")],
+        {"secrecy_initiator", "agreement_initiator", "aead_downgrade"},
+    ),
+    "R_no_trust_check": (
+        [("  , !Trusts(~signingKey, ~caA)", "  , !CA(~caA)")],
+        {"secrecy_responder", "agreement_responder"},
     ),
     "I_no_sig_check": (
         [(
@@ -48,6 +59,23 @@ MUTANTS = {
             "      m2 = <body, sigB>",
         )],
         {"secrecy_initiator", "agreement_initiator", "aead_downgrade"},
+    ),
+    # The responder's certificate outside what it signs: an attacker can swap
+    # it for another certificate of the same key (e.g. from another CA, or
+    # with other addresses).
+    "R_cert_unsigned": (
+        [
+            ("      body = <aead, $tunnelR, ct, certificate(addrsB, ~signingKey, ~issuer), $used>",
+             "      body = <aead, $tunnelR, ct, $used>"),
+            ("      m2 = <body, sign(responderSigned(m1, body), ~signingKey)>",
+             "      m2 = <body, certificate(addrsB, ~signingKey, ~issuer),"
+             " sign(responderSigned(m1, body), ~signingKey)>"),
+            ("      body = <aead, tunnelR, ct, certB, used>",
+             "      body = <aead, tunnelR, ct, used>"),
+            ("      m2 = <body, sign(responderSigned(m1, body), skB)>",
+             "      m2 = <body, certB, sign(responderSigned(m1, body), skB)>"),
+        ],
+        {"agreement_initiator"},
     ),
     "R_signs_body_only": (
         [(
