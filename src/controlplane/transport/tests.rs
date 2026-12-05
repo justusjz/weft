@@ -554,6 +554,38 @@ fn rejects_oversized_messages() {
     );
 }
 
+/// Message 3 before message 2 was sent is dropped: completing it would end
+/// the timeout of a handshake that can't finish, and keep it forever.
+#[test]
+fn early_message_3_is_ignored() {
+    let start = Instant::now();
+    let token = [9; 16];
+    let mut r = HandshakeTransport::responder([1; 8], Config::default(), start);
+    r.add_endpoint(i_addr(), token);
+    // the first fragment of a message 1 that never completes
+    assert!(
+        r.handle_packet(i_addr(), &fragment_of(1, 0, 2, &[1; 10]), start)
+            .is_none()
+    );
+    let message_3 = Packet {
+        header: Header {
+            message: 3,
+            handshake_id: [1; 8],
+            token,
+        },
+        body: Body::Fragment {
+            index: 0,
+            count: 1,
+            payload: &[3; 10],
+        },
+    }
+    .to_vec();
+    assert!(r.handle_packet(i_addr(), &message_3, start).is_none());
+    assert!(!r.is_done());
+    r.handle_timeout(start + Config::default().give_up);
+    assert!(r.has_failed());
+}
+
 /// All fragments of a message but the last have the same size, which may
 /// be smaller than the largest; the last one is no larger. The first
 /// fragment that arrives decides, whatever order they come in.

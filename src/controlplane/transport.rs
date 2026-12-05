@@ -599,7 +599,10 @@ impl HandshakeTransport {
     fn expects(&self, message: u8) -> bool {
         match self.role {
             Role::Initiator => message == 2,
-            Role::Responder => message == 1 || message == 3,
+            // message 3 only once message 2 was sent: completing it ends
+            // the handshake's timeout, so an early one (which no honest
+            // initiator sends) would keep the handshake forever
+            Role::Responder => message == 1 || (message == 3 && self.last_sent == 2),
         }
     }
 
