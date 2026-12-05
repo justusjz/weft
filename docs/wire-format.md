@@ -502,7 +502,8 @@ The responder, on message 1:
 
 The initiator, on message 2:
 
-1. Checks the responder's certificate, and that its overlay address is the one it wanted to reach.
+1. Checks the responder's certificate, and that it has the address the initiator wanted to reach
+   (`responder` in message 1), as one of its own.
 2. Checks that the chosen AEAD was in its offer.
 3. Verifies the responder's signature. Only then does it decapsulate, so that it never processes
    a ciphertext the responder didn't sign.
@@ -823,7 +824,13 @@ overlay address (`node`), the endpoint of its tunnel to the peer first (the addr
 shows), then the reported addresses, then any it has configured, and the peer's relays, by their
 overlay addresses; empty lists mean it doesn't know the peer. The node then handles the peer by
 its overlay address: it starts the handshake for that address, and finds the peer by the other
-one from then on. The node takes the
+one from then on.
+
+A lighthouse that names the wrong node in `node` can't redirect traffic: a node only sends a
+packet through a tunnel whose peer's certificate has the packet's destination address (the CA
+binds addresses to keys), and only accepts packets from addresses the peer's certificate has. A
+wrong answer just means a tunnel to the wrong node that carries nothing for the queried address,
+like a wrong underlay address in an Answer. The node takes the
 first non-empty Answer and connects (see Relays, Connecting), and gives up once all lighthouses
 answered with empty lists. Nodes only accept Answers from lighthouses, and only lighthouses
 accept Reports and Queries.
