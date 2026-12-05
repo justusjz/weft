@@ -382,9 +382,9 @@ everywhere on the wire: an IPv4 address is IPv4-mapped (`::ffff:0:0/96`), and it
 includes the 96 bits of the mapping, so an IPv4 /24 is /120. An IPv4-mapped address with a prefix
 length below 96 is invalid, as is a certificate with no entries, more than 8, or the same address
 twice. Since IPv4-mapped addresses always mean IPv4, the IPv6 addresses in `::ffff:0:0/96` can't
-be used (they must not appear on the wire anyway, RFC 4291). The node is identified by its first
-IPv6 address, or if it has none, by its first IPv4 address; wherever this document speaks of a
-node's overlay address, it means that one.
+be used (they must not appear on the wire anyway, RFC 4291). The node is identified by the first
+entry, IPv4 or IPv6; wherever this document speaks of a node's overlay address, it means that
+one.
 
 `issued_at` is when the CA signed the certificate, for debugging (`weft print` shows it). Peers
 don't check it: a "not before" check would only reject new certificates on peers whose clock is a

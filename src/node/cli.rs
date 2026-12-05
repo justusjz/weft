@@ -96,8 +96,8 @@ enum Command {
         #[arg(long)]
         name: String,
         /// The node's addresses with the prefix lengths of their networks,
-        /// comma-separated, e.g. fd00::2/64,10.42.0.2/24. The first IPv6
-        /// address (or without one, the first IPv4 address) identifies it
+        /// comma-separated, e.g. fd00::2/64,10.42.0.2/24. The first one
+        /// identifies it
         #[arg(long, value_delimiter = ',', required = true)]
         addresses: Vec<Prefix>,
         /// Comma-separated groups

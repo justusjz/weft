@@ -95,14 +95,10 @@ pub struct Tbs {
 }
 
 impl Tbs {
-    /// The address that identifies the node: its first IPv6 address, or if
-    /// it has none, its first IPv4 address (IPv4-mapped).
+    /// The address that identifies the node: the certificate's first one,
+    /// IPv4 or IPv6 (in the 16-byte form, IPv4 as IPv4-mapped).
     pub fn address(&self) -> Ipv6Addr {
-        let first = |v4: bool| self.addresses.iter().find(|n| n.is_ipv4() == v4);
-        let network = first(false)
-            .or_else(|| first(true))
-            .expect("at least one network");
-        to_mapped(network.addr())
+        to_mapped(self.addresses[0].addr())
     }
 
     /// All of the node's own addresses.
@@ -536,18 +532,17 @@ mod tests {
             addresses: addresses.iter().map(|n| n.parse().unwrap()).collect(),
             ..tbs(&key)
         };
-        // the first IPv6 address, wherever it is
+        // the first address, whichever family it is
         let both = with(&["10.42.0.2/24", "fd00::2/64", "fd00::3/64"]);
-        assert_eq!(both.address(), "fd00::2".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(
+            both.address(),
+            "::ffff:10.42.0.2".parse::<Ipv6Addr>().unwrap()
+        );
+        let v6_first = with(&["fd00::2/64", "10.42.0.2/24"]);
+        assert_eq!(v6_first.address(), "fd00::2".parse::<Ipv6Addr>().unwrap());
         assert!(both.has_address("::ffff:10.42.0.2".parse().unwrap()));
         assert!(both.has_address("fd00::3".parse().unwrap()));
         assert!(!both.has_address("fd00::4".parse().unwrap()));
-        // without IPv6: the first IPv4 address, IPv4-mapped
-        let v4 = with(&["10.42.0.2/24", "10.43.0.2/24"]);
-        assert_eq!(
-            v4.address(),
-            "::ffff:10.42.0.2".parse::<Ipv6Addr>().unwrap()
-        );
         // the addresses survive encoding
         let ca = SigningKey::generate();
         let cert = Certificate::issue(both.clone(), &ca);

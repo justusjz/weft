@@ -85,8 +85,8 @@ always be listed, so that any two nodes can talk to each other.
 The node's addresses come from its certificate, which lists them with the prefix lengths of their
 addresses (`weft sign --addresses fd00::2/64,10.42.0.2/24`): the TUN device gets all of them, and
 routes to their networks. A node can have IPv6 addresses, IPv4 addresses, or both; it only
-accepts traffic to its own addresses. Its first IPv6 address (or without one, its first IPv4
-address) identifies it, e.g. in logs. Other nodes reach it at any of its addresses, and the
+accepts traffic to its own addresses. The first address identifies it, e.g. in logs and when
+other nodes name it to each other, so put the node's main address first. Other nodes reach it at any of its addresses, and the
 configuration (`[hosts]`, `lighthouses`, `relays`) may name it by any of them, IPv4 ones in the
 usual form (`"10.42.0.2" = ["198.51.100.7:4242"]`).
 
