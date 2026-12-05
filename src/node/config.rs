@@ -69,8 +69,8 @@ pub struct Config {
     pub lock_memory: bool,
     /// Drop capabilities and enter a Landlock and seccomp sandbox after
     /// startup. Only for debugging may this be turned off.
-    #[serde(default = "yes")]
-    pub sandbox: bool,
+    #[serde(default, deserialize_with = "sandbox")]
+    pub sandbox: Sandbox,
     /// Least severe log messages to show: error, warn, info or debug.
     #[serde(default = "default_log_level", deserialize_with = "log_level")]
     pub log_level: log::LevelFilter,
@@ -318,6 +318,42 @@ fn hosts<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<Ipv6Addr, Vec<HostA
 
 fn default_log_level() -> log::LevelFilter {
     log::LevelFilter::Info
+}
+
+/// The `sandbox` setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sandbox {
+    /// `false`: no sandbox at all.
+    Off,
+    /// `true`: system calls outside the allowlist kill the process.
+    #[default]
+    On,
+    /// `"log"`: like `On`, but system calls outside the allowlist are
+    /// logged and then carried out, to try the allowlist in production.
+    Log,
+}
+
+impl Sandbox {
+    pub fn enabled(self) -> bool {
+        self != Sandbox::Off
+    }
+}
+
+fn sandbox<'de, D: Deserializer<'de>>(d: D) -> Result<Sandbox, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Bool(bool),
+        Str(String),
+    }
+    match Raw::deserialize(d) {
+        Ok(Raw::Bool(true)) => Ok(Sandbox::On),
+        Ok(Raw::Bool(false)) => Ok(Sandbox::Off),
+        Ok(Raw::Str(s)) if s == "log" => Ok(Sandbox::Log),
+        _ => Err(D::Error::custom(
+            "invalid sandbox, expected true, false or \"log\"",
+        )),
+    }
 }
 
 fn log_level<'de, D: Deserializer<'de>>(d: D) -> Result<log::LevelFilter, D::Error> {
@@ -805,7 +841,25 @@ ca = ["ca.crt"]
         assert_eq!(c.suite, Suite::MlKem768X25519);
         assert_eq!(c.accepted_suites, Suite::ALL);
         // memory is locked and the sandbox entered unless explicitly turned off
-        assert!(c.lock_memory && c.sandbox);
+        assert!(c.lock_memory && c.sandbox == Sandbox::On);
+    }
+
+    #[test]
+    fn sandbox_values() {
+        let parse = |value: &str| {
+            Config::parse(&format!(
+                "listen = \"0.0.0.0:4242\"\ncertificate = \"a.crt\"\nkey = \"a.key\"\n\
+                 ca = [\"ca.crt\"]\nsandbox = {value}\n"
+            ))
+            .map(|c| c.sandbox)
+        };
+        assert_eq!(parse("true").unwrap(), Sandbox::On);
+        assert_eq!(parse("false").unwrap(), Sandbox::Off);
+        assert_eq!(parse("\"log\"").unwrap(), Sandbox::Log);
+        for bad in ["\"kill\"", "1"] {
+            let e = parse(bad).unwrap_err();
+            assert!(e.contains("true, false or \"log\""), "{e}");
+        }
     }
 
     #[test]

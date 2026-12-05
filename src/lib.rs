@@ -4,8 +4,8 @@
 //! in a library, everything public counts as used.
 
 // Unsafe code is only allowed where it's encapsulated behind a safe API:
-// the reorder ring (util::reorder) and the UDP system calls
-// (dataplane::udp_sys).
+// the reorder ring (util::reorder), the UDP system calls
+// (dataplane::udp_sys) and seccomp's log mode (node::sandbox::notify).
 #![deny(unsafe_code)]
 
 mod controlplane;

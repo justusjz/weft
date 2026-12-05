@@ -46,7 +46,7 @@ use crate::{
         worker::{self, Shared},
     },
     node::{
-        config::Config,
+        config::{Config, Sandbox},
         files::{
             LABEL_PRIVATE_KEY, decode_ca, decode_certificate, decode_key, decode_psk, read,
             read_secret,
@@ -152,7 +152,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     logging::set_level(config.log_level);
     protect_memory(config.lock_memory)?;
     let config_dir = sandbox::config_dir(config_path)?;
-    if config.sandbox {
+    if config.sandbox.enabled() {
         sandbox::check_files(&config, &config_dir)?;
     }
     let identity = load_identity(&config)?;
@@ -235,10 +235,16 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     };
     let dns_running = dns.is_some();
     // before any thread starts, so that they all inherit it
-    if config.sandbox {
-        sandbox::enter(&config_dir, config.lock_memory)?;
-    } else {
-        log::warn!("no sandbox (sandbox = false): only for debugging");
+    match config.sandbox {
+        Sandbox::On => sandbox::enter(&config_dir, config.lock_memory, false)?,
+        Sandbox::Log => {
+            sandbox::enter(&config_dir, config.lock_memory, true)?;
+            log::warn!(
+                "seccomp only logs system calls outside the allowlist (sandbox = \"log\"), \
+                 instead of ending Weft"
+            );
+        }
+        Sandbox::Off => log::warn!("no sandbox (sandbox = false): only for debugging"),
     }
 
     // UDP socket i writes received packets to TUN queue i % tun_queues,
@@ -408,7 +414,7 @@ fn reload(
              needs a restart",
         ));
     }
-    if running.sandbox {
+    if running.sandbox.enabled() {
         sandbox::check_files(&config, config_dir)?;
     }
     let identity = load_identity(&config)?;

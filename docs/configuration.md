@@ -56,7 +56,7 @@ TOML.
 | `accepted_psks` | none | Further pre-shared key files accepted from other nodes, e.g. while changing the PSK |
 | `require_psk` | `true` if `psk` is set | Never set up a tunnel without a pre-shared key |
 | `lock_memory` | `true` | Lock all memory, so that keys and decrypted packets never end up in swap (see below) |
-| `sandbox` | `true` | Drop capabilities and enter a sandbox after startup (see below); turn off only for debugging |
+| `sandbox` | `true` | Drop capabilities and enter a sandbox after startup (see below); `"log"` only logs forbidden system calls; turn off only for debugging |
 | `log_level` | `"info"` | Least severe log messages to show: `"error"`, `"warn"`, `"info"` or `"debug"` (see "Logs") |
 
 Weft locks all its memory at startup (about 100 MB, mostly packet buffers), before it reads its
@@ -71,6 +71,13 @@ files in the configuration file's directory and its subdirectories, and with sec
 make the system calls it needs while running; any other kills it. So the certificate, key, CA
 and pre-shared key files must lie in that directory (symlinks are resolved): Weft checks this at startup and on
 reload. Weft refuses to start if it can't enter the sandbox.
+
+With `sandbox = "log"`, everything stays the same, except that seccomp doesn't kill Weft on a
+system call outside its allowlist: Weft logs it as a warning (`system call outside the seccomp
+allowlist`, with the system call's number and arguments, e.g. `syscall=257`; `ausyscall 257`
+names it) and then carries it out. Each system call is logged only the first time. This is for
+trying the sandbox on a new system or version, before turning it on; please report what it logs.
+It needs Linux 5.5 or later (which Landlock's 5.13 already covers).
 
 A tunnel uses the suite of the node that started its handshake, and both peers send through the
 same tunnel, whichever started it. So a node that only wants to use `efrodo976-p384` (see

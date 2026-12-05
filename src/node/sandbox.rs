@@ -7,7 +7,9 @@
 //! permissions and signals don't protect against root without capabilities:
 //! Landlock limits file access to reading the configuration's directory,
 //! and seccomp limits the system calls to those Weft makes while running,
-//! killing the process on any other.
+//! killing the process on any other. With `sandbox = "log"`, seccomp logs
+//! such calls and carries them out instead (see `notify`), to try the
+//! allowlist in production.
 //!
 //! The allowlist comes from tracing all e2e scenarios with `strace -f`, for
 //! glibc and musl builds (they differ, e.g. `clone` vs `clone3`, `open` vs
@@ -30,6 +32,8 @@ use seccompiler::{
 };
 
 use crate::node::config::Config;
+
+mod notify;
 
 fn error(what: &str, e: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!(
@@ -74,11 +78,13 @@ pub fn check_files(config: &Config, dir: &Path) -> io::Result<()> {
 /// Enter the sandbox. With `keep_ipc_lock`, CAP_IPC_LOCK stays: memory is
 /// locked with MCL_FUTURE, so every later allocation is locked, which
 /// without the capability counts against the memlock limit (seccomp
-/// blocks all explicit locking, so it grants nothing else).
-pub fn enter(config_dir: &Path, keep_ipc_lock: bool) -> io::Result<()> {
+/// blocks all explicit locking, so it grants nothing else). With
+/// `log_only`, seccomp logs system calls outside its allowlist instead of
+/// killing the process.
+pub fn enter(config_dir: &Path, keep_ipc_lock: bool, log_only: bool) -> io::Result<()> {
     landlock(config_dir)?;
     drop_capabilities(keep_ipc_lock)?;
-    seccomp()
+    seccomp(log_only)
 }
 
 fn landlock(dir: &Path) -> io::Result<()> {
@@ -230,7 +236,7 @@ const ALLOWED: &[libc::c_long] = &[
     libc::SYS_readlink,
 ];
 
-fn seccomp() -> io::Result<()> {
+fn seccomp(log_only: bool) -> io::Result<()> {
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> =
         ALLOWED.iter().map(|&nr| (nr, Vec::new())).collect();
     let prot_exec = libc::PROT_EXEC as u64;
@@ -278,14 +284,20 @@ fn seccomp() -> io::Result<()> {
     let arch = std::env::consts::ARCH
         .try_into()
         .map_err(|e| error("seccomp", e))?;
-    let allowlist: BpfProgram = SeccompFilter::new(
-        rules,
-        SeccompAction::KillProcess,
-        SeccompAction::Allow,
-        arch,
-    )
-    .and_then(|f| f.try_into())
-    .map_err(|e| error("seccomp", e))?;
+    // seccompiler has no action for notifications: in log mode, build the
+    // filter with Trap (used nowhere else) and replace it afterwards. A
+    // foreign architecture's system call still kills.
+    let mismatch = if log_only {
+        SeccompAction::Trap
+    } else {
+        SeccompAction::KillProcess
+    };
+    let mut allowlist: BpfProgram = SeccompFilter::new(rules, mismatch, SeccompAction::Allow, arch)
+        .and_then(|f| f.try_into())
+        .map_err(|e| error("seccomp", e))?;
+    if log_only {
+        notify_instead_of_trap(&mut allowlist);
+    }
     let no_clone3: BpfProgram = SeccompFilter::new(
         [(libc::SYS_clone3, Vec::new())].into(),
         SeccompAction::Allow,
@@ -298,8 +310,25 @@ fn seccomp() -> io::Result<()> {
     // goes last: installing a filter calls prctl(PR_SET_NO_NEW_PRIVS) and
     // seccomp(), which it doesn't allow.
     seccompiler::apply_filter(&no_clone3).map_err(|e| error("seccomp", e))?;
-    seccompiler::apply_filter(&allowlist).map_err(|e| error("seccomp", e))?;
+    if log_only {
+        notify::install_and_watch(&allowlist).map_err(|e| error("seccomp", e))?;
+    } else {
+        seccompiler::apply_filter(&allowlist).map_err(|e| error("seccomp", e))?;
+    }
     Ok(())
+}
+
+/// Turn every "return Trap" of `program` into "return notification".
+fn notify_instead_of_trap(program: &mut BpfProgram) {
+    const BPF_RET_K: u16 = (libc::BPF_RET | libc::BPF_K) as u16;
+    let mut replaced = 0;
+    for instruction in program.iter_mut() {
+        if instruction.code == BPF_RET_K && instruction.k == libc::SECCOMP_RET_TRAP {
+            instruction.k = libc::SECCOMP_RET_USER_NOTIF;
+            replaced += 1;
+        }
+    }
+    assert!(replaced > 0, "no mismatch action in the seccomp filter");
 }
 
 #[cfg(test)]
@@ -325,7 +354,7 @@ mod tests {
         drop_capabilities(false).unwrap();
         assert!(caps::read(None, CapSet::Effective).unwrap().is_empty());
         assert!(caps::read(None, CapSet::Permitted).unwrap().is_empty());
-        seccomp().unwrap();
+        seccomp(false).unwrap();
         // reading in the directory works, elsewhere it doesn't
         assert_eq!(fs::read_to_string(dir.join("allowed")).unwrap(), "yes");
         assert!(fs::read_to_string("/etc/hostname").is_err());
@@ -342,24 +371,68 @@ mod tests {
         std::process::exit(0);
     }
 
+    /// Like `sandbox_child`, in log mode: a forbidden system call is
+    /// logged (once per system call) and carried out.
     #[test]
-    fn sandbox_restricts_files_and_kills_on_forbidden_calls() {
-        let dir = std::env::temp_dir().join(format!("weft-sandbox-{}", std::process::id()));
+    fn sandbox_log_child() {
+        let Some(dir) = std::env::var_os(CHILD) else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        crate::node::logging::init();
+        enter(&dir, false, true).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("allowed")).unwrap(), "yes");
+        // outside the allowlist, so logged and carried out, and then
+        // Landlock refuses it
+        for _ in 0..3 {
+            let e = fs::write(dir.join("new"), "no").unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        }
+        eprintln!("survived");
+        std::process::exit(0);
+    }
+
+    /// Run test `name` in a child process, with a directory containing a
+    /// file "allowed".
+    fn run_child(name: &str) -> (std::process::ExitStatus, String) {
+        let dir = std::env::temp_dir().join(format!("weft-{name}-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("allowed"), "yes").unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "node::sandbox::tests::sandbox_child",
+                &format!("node::sandbox::tests::{name}"),
                 "--nocapture",
             ])
             .env(CHILD, dir.canonicalize().unwrap())
             .output()
             .unwrap();
         fs::remove_dir_all(&dir).unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        (
+            output.status,
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+
+    #[test]
+    fn sandbox_restricts_files_and_kills_on_forbidden_calls() {
+        let (status, stderr) = run_child("sandbox_child");
         // the checks passed, then seccomp killed it (SIGSYS) when writing
         assert!(stderr.contains("checks passed"), "{stderr}");
-        assert_eq!(output.status.signal(), Some(libc::SIGSYS), "{stderr}");
+        assert_eq!(status.signal(), Some(libc::SIGSYS), "{stderr}");
+    }
+
+    #[test]
+    fn sandbox_log_mode_logs_forbidden_calls_once() {
+        let (status, stderr) = run_child("sandbox_log_child");
+        assert!(status.success(), "{status:?}: {stderr}");
+        assert!(stderr.contains("survived"), "{stderr}");
+        let logged: Vec<&str> = stderr
+            .lines()
+            .filter(|l| l.contains("outside the seccomp allowlist"))
+            .collect();
+        assert_eq!(logged.len(), 1, "{stderr}");
+        let syscall = format!("syscall={}", libc::SYS_openat);
+        assert!(logged[0].contains(&syscall), "{stderr}");
     }
 }

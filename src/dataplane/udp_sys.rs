@@ -3,7 +3,8 @@
 //! control messages per message in a batch (`nix`'s `sendmmsg` shares one
 //! set among all messages).
 //!
-//! This module and the reorder ring are the only places with `unsafe` code.
+//! This module, the reorder ring and seccomp's log mode are the only places
+//! with `unsafe` code.
 //! Its API is safe: every buffer the kernel gets is a live Rust buffer of
 //! the stated size, control buffers are checked for room before writing
 //! and every control message for its length before reading, and anything
