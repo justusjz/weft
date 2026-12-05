@@ -696,7 +696,9 @@ Recommended values are given in parentheses.
 - If a peer received data through a tunnel but hasn't sent anything for a while (10 seconds),
   it sends a keepalive, which is a data packet with an empty payload.
 - If a peer sent data through a tunnel but hasn't received anything through it for a while
-  (15 seconds), the tunnel is considered dead and removed. Further packets use the next best
+  (15 seconds), the tunnel is considered dead and removed, and so are the peer's other tunnels
+  that haven't received anything for as long (they carry nothing we send, so they wouldn't go
+  dead by themselves until each was the one we send through). Further packets use the next best
   tunnel, or start a new handshake if there is none. A direct tunnel to a peer with relays falls
   back to a relay at this point instead (see Path Migration), and is only considered dead after
   another 15 seconds without receiving anything.

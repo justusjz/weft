@@ -1640,6 +1640,21 @@ impl Control {
         }
     }
 
+    /// The tunnel we sent through to `peer` went dead: remove its other
+    /// tunnels that haven't received anything since `since` (in ticks)
+    /// either. They carry no data we send, so they'd never go dead
+    /// themselves, only one after another as each becomes the one we send
+    /// through. Those that still receive something stay.
+    fn remove_silent(&mut self, peer: Ipv6Addr, since: u64) {
+        while let Some(index) = self
+            .peers
+            .get(&peer)
+            .and_then(|p| p.tunnels.iter().position(|t| t.tunnel.last_rx() <= since))
+        {
+            self.remove_tunnel(peer, index, "peer not responding");
+        }
+    }
+
     /// Remove `peer`'s lowest-ranked tunnels beyond `MAX_TUNNELS_PER_PEER`,
     /// telling the peer. A peer has two or three at most (the current one,
     /// one being replaced, rarely one from simultaneous handshakes), but a
@@ -2513,7 +2528,10 @@ impl Control {
                                     continue;
                                 }
                                 self.remove_tunnel(peer, index, "peer not responding");
-                                continue;
+                                // the indices changed: the rest is checked
+                                // in the next scan
+                                self.remove_silent(peer, tick.saturating_sub(dead));
+                                break;
                             }
                         }
                         // first unanswered data, or the peer sent something

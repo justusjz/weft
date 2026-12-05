@@ -2924,3 +2924,78 @@ fn tunnels_per_peer_are_capped() {
     assert_eq!(sim.payloads(1).last().unwrap(), b"still");
     assert_eq!(sim.payloads(0).last().unwrap(), b"there");
 }
+
+/// When the tunnel we send through goes dead, the peer's other tunnels
+/// that haven't received anything for as long go with it: otherwise each
+/// would have to go dead in turn, as the one we send through, before a new
+/// handshake starts (found by the `net` fuzz target, with many tunnels to
+/// a peer that restarted).
+#[test]
+fn silent_tunnels_go_with_a_dead_one() {
+    let mut sim = rekeyed_pair();
+    // B is gone, without a word
+    sim.off.push(1);
+    sim.advance(Duration::from_secs(20));
+    for _ in 0..20 {
+        sim.send(0, 1, b"anyone?");
+        sim.advance(Duration::from_secs(1));
+    }
+    // both tunnels went at once, and a new handshake runs
+    assert_eq!(sim.tunnels(0, 1), 0);
+    let b = sim.nodes[1].overlay;
+    assert!(
+        sim.nodes[0]
+            .control
+            .peers
+            .get(&b)
+            .is_some_and(|p| !p.initiating.is_empty())
+    );
+}
+
+/// ... but a tunnel that still receives something stays.
+#[test]
+fn tunnels_that_receive_stay_when_another_goes_dead() {
+    let mut sim = rekeyed_pair();
+    let (a, b) = (sim.nodes[0].overlay, sim.nodes[1].overlay);
+    // B's tunnel it doesn't send through (the old one)
+    let routed = sim.route(1, 0).unwrap().0;
+    let old = sim.nodes[1].control.peers[&a]
+        .tunnels
+        .iter()
+        .map(|t| t.tunnel.clone())
+        .find(|t| t.id() != routed)
+        .unwrap();
+    // everything B sends is lost, except keepalives through the old tunnel
+    let allow = Arc::new(Mutex::new(false));
+    let allowed = allow.clone();
+    sim.drop = Some(Box::new(move |from, wire, _| {
+        from == 1 && matches!(wire, Wire::Data(_)) && !*allowed.lock().unwrap()
+    }));
+    for _ in 0..40 {
+        sim.send(0, 1, b"anyone?");
+        let tick = sim.tick();
+        let node = &sim.nodes[1];
+        let mut output = Output::new(node.shared.output_pool).unwrap();
+        assert!(seal_payload(
+            &node.shared.table,
+            &old,
+            &[],
+            &mut output,
+            tick
+        ));
+        let records = output.records().map(<[u8]>::to_vec).collect();
+        *allow.lock().unwrap() = true;
+        sim.send_groups(1, records);
+        *allow.lock().unwrap() = false;
+        sim.advance(Duration::from_millis(500));
+    }
+    // the tunnel A sent through went dead, the one B's keepalives came
+    // through stayed
+    let tunnels: Vec<TunnelId> = sim.nodes[0].control.peers[&b]
+        .tunnels
+        .iter()
+        .map(|t| t.tunnel.remote_id())
+        .collect();
+    assert!(tunnels.contains(&old.id()), "{tunnels:?}");
+    assert!(!tunnels.contains(&routed), "{tunnels:?}");
+}
