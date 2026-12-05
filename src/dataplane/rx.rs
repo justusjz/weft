@@ -20,7 +20,7 @@ use crate::dataplane::addressing::Addressing;
 use crate::dataplane::segment::set_ipv4_header_checksum;
 use crate::dataplane::{
     endpoint::Endpoint,
-    firewall::{Conntrack, Verdict, check_inbound},
+    firewall::{Conntrack, Sides, Verdict, check_inbound},
     icmp,
     relay::{DELIVER, FORWARD, RelayState, parse_payload, push_wrapped},
     tx::seal_payload,
@@ -292,9 +292,14 @@ fn deliver(
                 set_ecn(packet, ECN_CE);
                 ctx.stats.ce_marked += 1;
             }
+            let sides = Sides {
+                ours: ctx.addressing,
+                theirs: tunnel.sources(),
+            };
             let verdict = check_inbound(
                 packet,
                 tunnel.peer_overlay(),
+                &sides,
                 &tunnel.rules(),
                 ctx.conntrack,
                 ctx.tick,

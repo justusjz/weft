@@ -19,6 +19,7 @@ use std::{
     sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
+use crate::dataplane::addressing::Addressing;
 use crate::util::prefix::{Prefix, PrefixSet};
 
 const NEXT_HOP_BY_HOP: u8 = 0;
@@ -219,7 +220,7 @@ impl AllowList {
             // packets between the same two nodes (see `Flow::IcmpError`);
             // fragments after the first can't be reassembled without it,
             // which was checked
-            Flow::IcmpError { reverse } => reverse,
+            Flow::IcmpError { reverse, .. } => reverse,
             Flow::Fragment => true,
         }
     }
@@ -240,15 +241,17 @@ pub enum Flow {
     },
     /// ICMP error messages (ICMPv6 types below 128; ICMPv4 Destination
     /// Unreachable, Source Quench, Time Exceeded and Parameter Problem).
-    /// `reverse`: the packet it
-    /// quotes was sent the other way between the same two addresses (from
-    /// this error's destination to its source). The overlay is a single
-    /// hop, so a peer's errors can only be about packets we sent it; any
-    /// other error would let it affect our traffic with other peers (the
-    /// kernel acts on the quoted addresses). Also false if the quoted
-    /// header is incomplete.
+    /// `reverse`: the packet it quotes went between our side and the
+    /// peer's side of the tunnel, the other way than the error. Errors may
+    /// only be about traffic through the same tunnel: any other error would
+    /// let a peer affect our traffic with other peers (the kernel acts on
+    /// the quoted addresses). `Flow::parse` only knows the two addresses of
+    /// the error itself, `check_inbound` and `check_outbound` also the
+    /// networks on either side (see `Sides`). False if the quoted header is
+    /// incomplete. `quoted`: the quoted packet's source and destination.
     IcmpError {
         reverse: bool,
+        quoted: Option<(IpAddr, IpAddr)>,
     },
     /// Other ICMP messages.
     IcmpOther,
@@ -260,23 +263,71 @@ pub enum Flow {
     Fragment,
 }
 
-/// Whether the ICMPv6 error `icmp` (in `packet`) quotes a packet sent from
-/// `packet`'s destination to its source.
-fn quotes_reverse_v6(packet: &[u8], icmp: &[u8]) -> bool {
+/// The ICMPv6 error `icmp` (in `packet`): the addresses of the packet it
+/// quotes, and whether it was sent from `packet`'s destination to its
+/// source.
+fn quoted_v6(packet: &[u8], icmp: &[u8]) -> Flow {
     // the quoted packet starts after the 8-byte ICMPv6 header
     let Some(quoted) = icmp.get(8..8 + IPV6_HEADER_LEN) else {
-        return false;
+        return Flow::IcmpError {
+            reverse: false,
+            quoted: None,
+        };
     };
-    quoted[8..24] == packet[24..40] && quoted[24..40] == packet[8..24]
+    let src: [u8; 16] = quoted[8..24].try_into().unwrap();
+    let dst: [u8; 16] = quoted[24..40].try_into().unwrap();
+    Flow::IcmpError {
+        reverse: quoted[8..24] == packet[24..40] && quoted[24..40] == packet[8..24],
+        quoted: Some((Ipv6Addr::from(src).into(), Ipv6Addr::from(dst).into())),
+    }
 }
 
 /// The same for an ICMPv4 error. The quoted header's options don't matter,
 /// the addresses come before them.
-fn quotes_reverse_v4(packet: &[u8], icmp: &[u8]) -> bool {
-    let Some(quoted) = icmp.get(8..8 + IPV4_MIN_HEADER_LEN) else {
-        return false;
+fn quoted_v4(packet: &[u8], icmp: &[u8]) -> Flow {
+    let Some(quoted) = icmp
+        .get(8..8 + IPV4_MIN_HEADER_LEN)
+        .filter(|q| q[0] >> 4 == 4)
+    else {
+        return Flow::IcmpError {
+            reverse: false,
+            quoted: None,
+        };
     };
-    quoted[0] >> 4 == 4 && quoted[12..16] == packet[16..20] && quoted[16..20] == packet[12..16]
+    let src: [u8; 4] = quoted[12..16].try_into().unwrap();
+    let dst: [u8; 4] = quoted[16..20].try_into().unwrap();
+    Flow::IcmpError {
+        reverse: quoted[12..16] == packet[16..20] && quoted[16..20] == packet[12..16],
+        quoted: Some((Ipv4Addr::from(src).into(), Ipv4Addr::from(dst).into())),
+    }
+}
+
+/// The two sides of a tunnel: our addresses and the networks we serve,
+/// and what the peer may send from (its addresses and the networks we
+/// route through it).
+pub struct Sides<'a> {
+    pub ours: &'a Addressing,
+    pub theirs: &'a PrefixSet,
+}
+
+impl Sides<'_> {
+    /// Fill in `reverse` of an ICMP error with what we know about the
+    /// networks on either side: whether the quoted packet went from our
+    /// side to the peer's (`inbound`: the error came from the peer) or the
+    /// other way.
+    fn judge(&self, flow: Flow, inbound: bool) -> Flow {
+        let Flow::IcmpError { quoted, .. } = flow else {
+            return flow;
+        };
+        let reverse = quoted.is_some_and(|(src, dst)| {
+            if inbound {
+                self.ours.is_local(src) && self.theirs.contains(dst)
+            } else {
+                self.theirs.contains(src) && self.ours.is_local(dst)
+            }
+        });
+        Flow::IcmpError { reverse, quoted }
+    }
 }
 
 /// The source and destination address of a packet `Flow::parse` accepted.
@@ -336,9 +387,7 @@ impl Flow {
                 ICMPV4_DESTINATION_UNREACHABLE
                 | ICMPV4_SOURCE_QUENCH
                 | ICMPV4_TIME_EXCEEDED
-                | ICMPV4_PARAMETER_PROBLEM => Flow::IcmpError {
-                    reverse: quotes_reverse_v4(packet, rest),
-                },
+                | ICMPV4_PARAMETER_PROBLEM => quoted_v4(packet, rest),
                 // includes redirects, which only the rules can allow, as
                 // with ICMPv6
                 _ => Flow::IcmpOther,
@@ -374,9 +423,7 @@ impl Flow {
                                 id: u16::from_be_bytes([id[0], id[1]]),
                             }
                         }
-                        0..128 => Flow::IcmpError {
-                            reverse: quotes_reverse_v6(packet, rest),
-                        },
+                        0..128 => quoted_v6(packet, rest),
                         _ => Flow::IcmpOther,
                     });
                 }
@@ -640,15 +687,16 @@ impl Verdict {
     }
 }
 
-/// Check an inbound IP packet from `peer`.
+/// Check an inbound IP packet from `peer`, whose tunnel connects `sides`.
 pub fn check_inbound(
     packet: &[u8],
     peer: Ipv6Addr,
+    sides: &Sides,
     rules: &PeerRules,
     conntrack: &Conntrack,
     tick: u64,
 ) -> Verdict {
-    let flow = Flow::parse(packet);
+    let flow = Flow::parse(packet).map(|f| sides.judge(f, true));
     let ends = || {
         let (src, dst) = addresses(packet);
         Ends {
@@ -663,15 +711,16 @@ pub fn check_inbound(
     }
 }
 
-/// Check an outgoing IP packet to `peer`.
+/// Check an outgoing IP packet to `peer`, whose tunnel connects `sides`.
 pub fn check_outbound(
     packet: &[u8],
     peer: Ipv6Addr,
+    sides: &Sides,
     rules: &PeerRules,
     conntrack: &Conntrack,
     tick: u64,
 ) -> Verdict {
-    let flow = Flow::parse(packet);
+    let flow = Flow::parse(packet).map(|f| sides.judge(f, false));
     let ends = || {
         let (src, dst) = addresses(packet);
         Ends {
@@ -694,6 +743,21 @@ mod tests {
 
     const PEER: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
     const US: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+
+    /// The two sides of the tunnel to PEER: our addresses, the peer's.
+    fn sides() -> Sides<'static> {
+        let host = |s: &str| Prefix::host(s.parse::<IpAddr>().unwrap());
+        Sides {
+            ours: Box::leak(Box::new(Addressing::own(PrefixSet::new([
+                Prefix::host(US),
+                host("10.42.0.1"),
+            ])))),
+            theirs: Box::leak(Box::new(PrefixSet::new([
+                Prefix::host(PEER),
+                host("10.42.0.2"),
+            ]))),
+        }
+    }
 
     /// Packets exchanged directly with `peer`'s overlay address.
     fn at(peer: Ipv6Addr) -> Ends {
@@ -741,7 +805,7 @@ mod tests {
     fn icmp_errors_must_quote_packets_between_the_two_nodes() {
         const OTHER: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 3);
         let reverse = |p: Vec<u8>| match Flow::parse(&p) {
-            Some(Flow::IcmpError { reverse }) => reverse,
+            Some(Flow::IcmpError { reverse, .. }) => reverse,
             flow => panic!("{flow:?}"),
         };
         // the peer's error about a packet we sent it
@@ -803,7 +867,10 @@ mod tests {
         assert_eq!(
             Flow::parse(&packet(58, &[2, 0, 0, 0, 0, 0, 5, 0])),
             // without a quoted packet
-            Some(Flow::IcmpError { reverse: false })
+            Some(Flow::IcmpError {
+                reverse: false,
+                quoted: None
+            })
         );
         assert_eq!(
             Flow::parse(&packet(58, &[135, 0, 0, 0])),
@@ -897,7 +964,7 @@ mod tests {
             let mut icmp = vec![3, 4, 0, 0, 0, 0, 5, 0];
             icmp.extend_from_slice(&quoted[..quoted_len]);
             match Flow::parse(&packet_v4(1, src, dst, 0, &icmp)) {
-                Some(Flow::IcmpError { reverse }) => reverse,
+                Some(Flow::IcmpError { reverse, .. }) => reverse,
                 flow => panic!("{flow:?}"),
             }
         };
@@ -907,6 +974,74 @@ mod tests {
         assert!(!error(V4_PEER, V4_US, OTHER, V4_PEER, 28));
         assert!(!error(V4_PEER, V4_US, V4_PEER, V4_US, 28));
         assert!(!error(V4_PEER, V4_US, V4_US, V4_PEER, 19));
+    }
+
+    #[test]
+    fn icmp_errors_from_networks_behind_the_peer() {
+        // we (10.42.0.1) route 192.168.1.0/24 through the peer, and serve
+        // 10.1.0.0/16
+        let sides = Sides {
+            ours: Box::leak(Box::new(Addressing {
+                own: PrefixSet::new([Prefix::host(IpAddr::from(V4_US))]),
+                served: PrefixSet::new(["10.1.0.0/16".parse().unwrap()]),
+                ..Addressing::default()
+            })),
+            theirs: Box::leak(Box::new(PrefixSet::new([
+                Prefix::host(IpAddr::from(V4_PEER)),
+                "192.168.1.0/24".parse().unwrap(),
+            ]))),
+        };
+        let error = |src, dst, quoted_src, quoted_dst| {
+            let quoted = packet_v4(17, quoted_src, quoted_dst, 0, &ports(4000, 53));
+            let mut icmp = vec![3, 4, 0, 0, 0, 0, 5, 0];
+            icmp.extend_from_slice(&quoted);
+            packet_v4(1, src, dst, 0, &icmp)
+        };
+        let ct = Conntrack::new(100, 100);
+        let rules = PeerRules::default();
+        let inbound = |p: &[u8]| check_inbound(p, PEER, &sides, &rules, &ct, 0);
+        let outbound = |p: &[u8]| check_outbound(p, PEER, &sides, &rules, &ct, 0);
+        let router = [192, 168, 1, 1];
+        let host = [192, 168, 1, 20];
+        let ours = [10, 1, 0, 5];
+        // a router behind the peer, about our packets to a host there, from
+        // our own address or our network
+        assert_eq!(inbound(&error(router, V4_US, V4_US, host)), Verdict::Allow);
+        assert_eq!(inbound(&error(router, ours, ours, host)), Verdict::Allow);
+        // not about packets to elsewhere, or from elsewhere
+        assert_eq!(
+            inbound(&error(router, V4_US, V4_US, [10, 9, 9, 9])),
+            Verdict::Drop
+        );
+        assert_eq!(
+            inbound(&error(router, V4_US, [10, 2, 0, 1], host)),
+            Verdict::Drop
+        );
+        // and ours, about the peer's side's packets, the other way
+        let outbound_rules = Rules {
+            outbound: vec![Rule {
+                protocol: Protocol::Tcp,
+                port: Some(1),
+                peers: Peers::All,
+                local: None,
+            }],
+            ..Rules::default()
+        }
+        .for_peer(PEER, &[]);
+        let outbound_ruled = |p: &[u8]| check_outbound(p, PEER, &sides, &outbound_rules, &ct, 0);
+        assert_eq!(
+            outbound_ruled(&error(ours, host, host, ours)),
+            Verdict::Allow
+        );
+        assert_eq!(
+            outbound_ruled(&error(ours, host, host, [10, 9, 9, 9])),
+            Verdict::Drop
+        );
+        // without outbound rules, everything goes out anyway
+        assert_eq!(
+            outbound(&error(ours, host, [10, 9, 9, 9], ours)),
+            Verdict::Allow
+        );
     }
 
     #[test]
@@ -984,12 +1119,15 @@ mod tests {
         }
         .for_peer(PEER, &[]);
         let tcp_v4 = |src, dst, sport, dport| packet_v4(6, src, dst, 0, &ports(sport, dport));
-        let inbound = |p: &[u8]| check_inbound(p, PEER, &rules, &ct, 0);
+        let inbound = |p: &[u8]| check_inbound(p, PEER, &sides(), &rules, &ct, 0);
         assert_eq!(inbound(&tcp_v4(V4_PEER, V4_US, 1000, 22)), Verdict::Allow);
         assert_eq!(inbound(&tcp_v4(V4_PEER, V4_US, 1000, 23)), Verdict::Drop);
         // our connection out, and its replies
         let out = tcp_v4(V4_US, V4_PEER, 40000, 80);
-        assert_eq!(check_outbound(&out, PEER, &rules, &ct, 0), Verdict::Allow);
+        assert_eq!(
+            check_outbound(&out, PEER, &sides(), &rules, &ct, 0),
+            Verdict::Allow
+        );
         assert_eq!(inbound(&tcp_v4(V4_PEER, V4_US, 80, 40000)), Verdict::Allow);
         // the same ports over IPv6 aren't part of it
         let mut v6 = packet(6, &ports(80, 40000));
@@ -1087,12 +1225,22 @@ mod tests {
         assert!(PeerRules::allow_all().allows_inbound(&Flow::Other { proto: 59 }, US.into()));
         // always
         let nothing = PeerRules::default();
-        assert!(nothing.allows_inbound(&Flow::IcmpError { reverse: true }, US.into()));
+        assert!(nothing.allows_inbound(
+            &Flow::IcmpError {
+                reverse: true,
+                quoted: None
+            },
+            US.into()
+        ));
         assert!(nothing.allows_inbound(&Flow::Fragment, US.into()));
         // but not errors about other packets
-        assert!(
-            !PeerRules::allow_all().allows_inbound(&Flow::IcmpError { reverse: false }, US.into())
-        );
+        assert!(!PeerRules::allow_all().allows_inbound(
+            &Flow::IcmpError {
+                reverse: false,
+                quoted: None
+            },
+            US.into()
+        ));
         assert!(!nothing.allows_inbound(&ping, US.into()));
     }
 
@@ -1305,8 +1453,24 @@ mod tests {
         assert!(!ct.outgoing(at(other), &tcp(40000, 5432), &web, 0));
         assert!(!ct.outgoing(at(PEER), &Flow::Other { proto: 59 }, &db, 0));
         // errors and later fragments still go out
-        assert!(ct.outgoing(at(other), &Flow::IcmpError { reverse: true }, &web, 0));
-        assert!(!ct.outgoing(at(other), &Flow::IcmpError { reverse: false }, &web, 0));
+        assert!(ct.outgoing(
+            at(other),
+            &Flow::IcmpError {
+                reverse: true,
+                quoted: None
+            },
+            &web,
+            0
+        ));
+        assert!(!ct.outgoing(
+            at(other),
+            &Flow::IcmpError {
+                reverse: false,
+                quoted: None
+            },
+            &web,
+            0
+        ));
         assert!(ct.outgoing(at(other), &Flow::Fragment, &web, 0));
         // the database's replies come back in
         assert!(ct.inbound(at(PEER), &tcp(5432, 40000), &db, 0));
@@ -1378,19 +1542,19 @@ mod tests {
         for (reject, denied) in [(false, Verdict::Drop), (true, Verdict::Reject)] {
             let r = rules(reject);
             assert_eq!(
-                check_inbound(&tcp_packet(1000, 22), PEER, &r, &ct, 0),
+                check_inbound(&tcp_packet(1000, 22), PEER, &sides(), &r, &ct, 0),
                 Verdict::Allow
             );
             assert_eq!(
-                check_inbound(&tcp_packet(1000, 23), PEER, &r, &ct, 0),
+                check_inbound(&tcp_packet(1000, 23), PEER, &sides(), &r, &ct, 0),
                 denied
             );
             assert_eq!(
-                check_outbound(&tcp_packet(1000, 443), PEER, &r, &ct, 0),
+                check_outbound(&tcp_packet(1000, 443), PEER, &sides(), &r, &ct, 0),
                 Verdict::Allow
             );
             assert_eq!(
-                check_outbound(&tcp_packet(1000, 80), PEER, &r, &ct, 0),
+                check_outbound(&tcp_packet(1000, 80), PEER, &sides(), &r, &ct, 0),
                 denied
             );
         }
@@ -1401,15 +1565,33 @@ mod tests {
         let truncated = packet(6, &[0, 1]);
         // (errors and fragments pass inbound anyway; outbound, the rules
         // don't allow them here)
-        assert_eq!(check_outbound(&truncated, PEER, &r, &ct, 0), Verdict::Drop);
-        assert_eq!(check_inbound(&truncated, PEER, &r, &ct, 0), Verdict::Drop);
+        assert_eq!(
+            check_outbound(&truncated, PEER, &sides(), &r, &ct, 0),
+            Verdict::Drop
+        );
+        assert_eq!(
+            check_inbound(&truncated, PEER, &sides(), &r, &ct, 0),
+            Verdict::Drop
+        );
         // an error without a quoted packet is dropped, not answered
-        assert_eq!(check_inbound(&error, PEER, &r, &ct, 0), Verdict::Drop);
+        assert_eq!(
+            check_inbound(&error, PEER, &sides(), &r, &ct, 0),
+            Verdict::Drop
+        );
         let us: Ipv6Addr = "fd00::1".parse().unwrap();
         let valid = packet_too_big(PEER, us, us, PEER, 60);
-        assert_eq!(check_inbound(&valid, PEER, &r, &ct, 0), Verdict::Allow);
-        assert_eq!(check_inbound(&fragment, PEER, &r, &ct, 0), Verdict::Allow);
-        let error = Flow::IcmpError { reverse: false };
+        assert_eq!(
+            check_inbound(&valid, PEER, &sides(), &r, &ct, 0),
+            Verdict::Allow
+        );
+        assert_eq!(
+            check_inbound(&fragment, PEER, &sides(), &r, &ct, 0),
+            Verdict::Allow
+        );
+        let error = Flow::IcmpError {
+            reverse: false,
+            quoted: None,
+        };
         assert_eq!(Verdict::denied(true, Some(&error)), Verdict::Drop);
         assert_eq!(Verdict::denied(true, Some(&Flow::Fragment)), Verdict::Drop);
     }

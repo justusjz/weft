@@ -18,7 +18,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use crate::dataplane::addressing::Addressing;
 use crate::dataplane::{
     endpoint::{Endpoint, UdpEndpoint},
-    firewall::{Conntrack, Verdict, check_outbound},
+    firewall::{Conntrack, Sides, Verdict, check_outbound},
     icmp::{self, IPV6_MIN_MTU},
     relay::{FORWARD, Hop, OVERHEAD as RELAY_OVERHEAD, seal_for_relay, with_hop},
 };
@@ -327,11 +327,23 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
     let side = &mut ctx.side;
     let stats = &mut *ctx.stats;
     let packet = &mut message[VIRTIO_NET_HDR_LEN..];
-    let routes = &ctx.addressing.routes;
+    let addressing = ctx.addressing;
+    let routes = &addressing.routes;
     let mut send = |tunnel: &DataTunnel| {
         // a superpacket is a single flow, so its first header is enough
         let rules = tunnel.rules();
-        let verdict = check_outbound(packet, tunnel.peer_overlay(), &rules, conntrack, tick);
+        let sides = Sides {
+            ours: addressing,
+            theirs: tunnel.sources(),
+        };
+        let verdict = check_outbound(
+            packet,
+            tunnel.peer_overlay(),
+            &sides,
+            &rules,
+            conntrack,
+            tick,
+        );
         if verdict != Verdict::Allow {
             stats.firewall += 1;
             // tell the application right away, as if from the destination

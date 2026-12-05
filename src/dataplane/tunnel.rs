@@ -290,6 +290,12 @@ impl DataTunnel {
         &self.addresses
     }
 
+    /// What the peer may send packets from: its addresses and the networks
+    /// we route through it.
+    pub fn sources(&self) -> &PrefixSet {
+        &self.sources
+    }
+
     /// Whether the peer may send packets from `src`.
     pub fn allows_source(&self, src: IpAddr) -> bool {
         self.sources.contains(src)
