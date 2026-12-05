@@ -1,7 +1,7 @@
 #!/bin/sh
 # End-to-end test with real handshakes: a CA, two nodes with certificates
-# and TOML configs, each in its own network namespace, connected by a veth
-# pair. Needs no root, only user namespaces:
+# (IPv6 and IPv4 addresses) and TOML configs, each in its own network
+# namespace, connected by a veth pair. Needs no root, only user namespaces:
 #
 #   cargo build --release
 #   unshare -Urn scripts/e2e/nodes.sh target/release/weft [THREADS] [SECONDS] [LIFETIME]
@@ -14,9 +14,9 @@ WORK=$(mktemp -d)
 cd "$WORK"
 "$BIN" ca --unencrypted --name "e2e CA" >/dev/null
 "$BIN" keygen --out a >/dev/null
-"$BIN" sign --ca-key ca.key --public-key a.pub --name a --networks fd00::1/64 --groups test >/dev/null
+"$BIN" sign --ca-key ca.key --public-key a.pub --name a --networks fd00::1/64,10.42.0.1/24 --groups test >/dev/null
 "$BIN" keygen --out b >/dev/null
-"$BIN" sign --ca-key ca.key --public-key b.pub --name b --networks fd00::2/64 --groups test >/dev/null
+"$BIN" sign --ca-key ca.key --public-key b.pub --name b --networks fd00::2/64,10.42.0.2/24 --groups test >/dev/null
 for n in a b; do
   if [ $n = a ]; then peer=fd00::2; peer_ip=10.9.0.2; else peer=fd00::1; peer_ip=10.9.0.1; fi
   cat > $n.toml <<CONF
@@ -65,6 +65,9 @@ inb python3 -I "$DIR/tput.py" server 5001 &
 S=$!
 sleep 0.5
 python3 -I "$DIR/tput.py" client fd00::2 5001 "$SECS"
+# and over IPv4, through the same tunnel
+ping -4 -c 3 -i 0.2 10.42.0.2 | tail -2
+python3 -I "$DIR/tput.py" client 10.42.0.2 5001 "$SECS"
 sleep 0.5
 # the bracket keeps these patterns from matching the shell running them
 kill $S $A $B 2>/dev/null || true
