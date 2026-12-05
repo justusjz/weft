@@ -1,0 +1,20 @@
+<resources>
+    <string name="app_name">Weft</string>
+    <string name="channel_vpn">VPN</string>
+    <string name="connected_to">Weft: %1$s</string>
+    <string name="connect">Connect</string>
+    <string name="disconnect">Disconnect</string>
+    <string name="import_profile">Import profile</string>
+    <string name="import_failed">This profile can\'t be used: %1$s</string>
+    <string name="no_profiles">No profiles yet. Import a Weft configuration with its certificate, key and CA inline.</string>
+    <string name="no_profile">No profile selected</string>
+    <string name="delete">Delete</string>
+    <string name="delete_title">Delete %1$s?</string>
+    <string name="delete_text">Its key is deleted with it.</string>
+    <string name="cancel">Cancel</string>
+    <string name="ok">OK</string>
+    <string name="state_stopped">Not connected</string>
+    <string name="state_connecting">Connecting to %1$s…</string>
+    <string name="state_running">Connected: %1$s</string>
+    <string name="state_failed">Disconnected: %1$s</string>
+</resources>
