@@ -1,0 +1,7 @@
+# the JNI bridge's build, and the libraries it puts into the app
+/native/target
+/app/src/main/jniLibs
+# Gradle
+.gradle/
+build/
+local.properties

@@ -1,0 +1,40 @@
+# The JNI bridge between the Android app (Kotlin, dev.nefario.weft.Weft)
+# and Weft: a library the app loads (libweft_android.so). A crate of its
+# own, outside the main project, so that the JNI dependency and the
+# unsafe glue never end up in Weft.
+[package]
+name = "weft-android"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+jni = "0.22.4"
+log = "0.4.34"
+weft = { path = "../..", version = "0.1.0" }
+
+# not part of a workspace with the main project
+[workspace]
+
+# as in Weft: a panic is a bug, and ends the process (the VPN service's
+# own, see the app's manifest)
+[profile.dev]
+panic = "abort"
+[profile.release]
+panic = "abort"
+
+# see Weft's Cargo.toml
+[profile.dev.package.slh-dsa]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.frodo-kem]
+opt-level = 3
+[profile.dev.package.sha3]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3
