@@ -230,13 +230,23 @@ enum IpError {
 fn ip_addresses(packet: &[u8]) -> Result<(IpAddr, IpAddr), IpError> {
     match packet.first().map(|b| b >> 4) {
         Some(6) if packet.len() >= IPV6_HEADER_LEN => {
+            // a packet shorter than its header says would arrive extended
+            // by the padding's zeros (0: a jumbogram's length is elsewhere)
+            let payload_len = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+            if IPV6_HEADER_LEN + payload_len > packet.len() {
+                return Err(IpError::Malformed);
+            }
             let src = Ipv6Addr::from_octets(packet[8..24].try_into().unwrap());
             let dst = Ipv6Addr::from_octets(packet[24..40].try_into().unwrap());
             Ok((src.into(), dst.into()))
         }
         Some(4) if packet.len() >= IPV4_MIN_HEADER_LEN => {
             let header_len = usize::from(packet[0] & 0x0f) * 4;
-            if header_len < IPV4_MIN_HEADER_LEN || header_len > packet.len() {
+            let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+            if header_len < IPV4_MIN_HEADER_LEN
+                || header_len > packet.len()
+                || total_len > packet.len()
+            {
                 return Err(IpError::Malformed);
             }
             let src: [u8; 4] = packet[12..16].try_into().unwrap();
@@ -1124,6 +1134,20 @@ mod tests {
             }
         }
         out
+    }
+
+    /// Found by the `datapath` fuzz target: a packet shorter than its IP
+    /// length arrived at the peer extended by the padding's zeros.
+    #[test]
+    fn packets_shorter_than_their_length_are_dropped() {
+        let mut s = setup();
+        let mut v6 = ipv6(US, PEER, 59, &[1; 10]);
+        v6[4..6].copy_from_slice(&20u16.to_be_bytes());
+        let mut v4 = ipv4(v4(US), v4(PEER), 253, &[1; 10], true);
+        v4[2..4].copy_from_slice(&40u16.to_be_bytes());
+        run(&mut s, &[(no_offload(), v6), (no_offload(), v4)]);
+        assert!(received(&s).is_empty());
+        assert_eq!(s.stats.malformed, 2);
     }
 
     #[test]
