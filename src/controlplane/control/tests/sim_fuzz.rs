@@ -282,7 +282,6 @@ impl Harness {
             output_pool: node.shared.output_pool,
             control: &node.shared.control,
             addressing: &node.shared.addressing,
-            mtu: MTU,
             side: None,
             tick,
             stats: &mut node.tx,
@@ -341,7 +340,7 @@ impl Harness {
     fn op(&mut self, r: &mut Reader) {
         let now = self.sim.now;
         let before = r.0;
-        let code = r.u8() % 22;
+        let code = r.u8() % 23;
         if trace() {
             eprintln!(
                 "{:>8.3}s op {code} {:02x?} in flight {}",
@@ -569,6 +568,51 @@ impl Harness {
                 let message = self.message(r);
                 let peer = self.sim.nodes[j].overlay;
                 self.sim.nodes[i].control.send_message(peer, &message, now);
+                self.sim.collect(i);
+            }
+            22 => {
+                // a Packet Too Big from the socket's error queue: for a
+                // datagram node i sent to j, quoting one of i's packets to j
+                // or anything, from the network or the interface
+                let (i, j) = (self.node(r.u8()), self.node(r.u8()));
+                if self.down[i] {
+                    return;
+                }
+                let node = &self.sim.nodes[j];
+                let dst = if r.u8() & 1 == 0 {
+                    node.addr
+                } else {
+                    node.public.unwrap_or(node.addr)
+                };
+                let mtu = usize::from(r.u16() % 2000);
+                let quote = match r.u8() % 3 {
+                    0 => {
+                        let overlay = self.sim.nodes[j].overlay;
+                        let counter = u64::from(r.u16());
+                        self.sim.nodes[i]
+                            .shared
+                            .table
+                            .with_overlay(&overlay, |t| {
+                                crate::dataplane::tunnel::encode_header(
+                                    t.remote_id(),
+                                    counter,
+                                    false,
+                                )
+                                .to_vec()
+                            })
+                            .unwrap_or_default()
+                    }
+                    1 => r.bytes(32),
+                    _ => Vec::new(),
+                };
+                let local = r.u8() & 1 == 1;
+                let event = ControlEvent::TooBig {
+                    dst,
+                    mtu,
+                    quote,
+                    local,
+                };
+                self.sim.nodes[i].control.handle_event(event, now);
                 self.sim.collect(i);
             }
             20 => {

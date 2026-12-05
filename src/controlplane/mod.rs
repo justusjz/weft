@@ -9,6 +9,7 @@ pub mod kat;
 pub mod kem;
 pub mod message;
 pub mod packet;
+pub mod pmtu;
 pub mod psk;
 pub mod sign;
 pub mod sntrup;

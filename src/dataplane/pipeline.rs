@@ -9,7 +9,10 @@
 //! UDP input go to TUN and vice versa.
 
 use crate::dataplane::endpoint::{Endpoint, UdpEndpoint};
-use std::{net::Ipv6Addr, sync::Arc};
+use std::{
+    net::{Ipv6Addr, SocketAddr},
+    sync::Arc,
+};
 
 use arrayvec::ArrayVec;
 
@@ -63,6 +66,16 @@ pub enum ControlEvent {
         tunnel: u32,
         src: Endpoint,
         seq: Option<u32>,
+    },
+    /// A datagram we sent to `dst` was too big: the path (or our own
+    /// interface, if `local`) takes IP packets of at most `mtu` bytes.
+    /// `quote` is the start of the datagram, as the ICMP error quoted it
+    /// (empty for local errors). From the socket's error queue.
+    TooBig {
+        dst: SocketAddr,
+        mtu: usize,
+        quote: Vec<u8>,
+        local: bool,
     },
     /// Packets for this overlay address are waiting in the pending table,
     /// but there is no tunnel yet. Sent once per new pending entry.

@@ -169,7 +169,6 @@ impl Reader<'_> {
 
 struct Datapath {
     sides: [Side; 2],
-    mtu: usize,
     tun_offload: TunOffload,
     tick: u64,
     /// Datagrams sent, for replays and corruption: (to side, bytes).
@@ -240,7 +239,6 @@ pub fn run(data: &[u8]) {
             Side::new(1, 2, mtu, algorithm),
             Side::new(2, 1, mtu, algorithm),
         ],
-        mtu,
         tun_offload: if flags & 16 != 0 {
             TunOffload::None
         } else if flags & 8 != 0 {

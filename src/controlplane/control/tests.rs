@@ -378,7 +378,6 @@ fn make_node_at(cas: &[SigningKey], spec: NodeSpec, start: Instant, now: Instant
                     .map(|(p, via)| (p.parse().unwrap(), to_mapped(via.parse().unwrap()))),
             ),
         ),
-        mtu: MTU,
         tun_offload: TunOffload::TcpUdp,
         epoch: start,
     }));
@@ -3083,4 +3082,180 @@ fn tunnels_that_receive_stay_when_another_goes_dead() {
         .collect();
     assert!(tunnels.contains(&old.id()), "{tunnels:?}");
     assert!(!tunnels.contains(&routed), "{tunnels:?}");
+}
+
+// --- path MTU ------------------------------------------------------------
+
+/// The payload limit node `i` uses towards node `j`, if any.
+fn path_limit(sim: &Sim, i: usize, j: usize) -> Option<usize> {
+    sim.nodes[i]
+        .shared
+        .table
+        .with_overlay(&sim.nodes[j].overlay, |t| t.path_limit())
+        .flatten()
+}
+
+fn probe_acks(sim: &Sim, i: usize, j: usize) -> ProbeAcks {
+    sim.nodes[i].control.peers[&sim.nodes[j].overlay].pmtu.acks
+}
+
+#[test]
+fn path_mtu_discovery_finds_a_black_hole() {
+    let mut sim = Sim::pair();
+    // the path silently drops datagrams over 1400 bytes, in both
+    // directions, and sends no Packet Too Big
+    sim.drop = Some(Box::new(
+        |_, wire, _| matches!(wire, Wire::Data(d) if d.len() > 1400),
+    ));
+    sim.send(0, 1, b"hello");
+    sim.advance(Duration::from_secs(10));
+    for (i, j) in [(0, 1), (1, 0)] {
+        let limit = path_limit(&sim, i, j).expect("a limit");
+        assert!((1400 - 32 - 16..=1400 - 32).contains(&limit), "{limit}");
+        assert_eq!(probe_acks(&sim, i, j), ProbeAcks::Yes);
+    }
+    // large packets get Packet Too Big now, small ones go through
+    let limit = path_limit(&sim, 0, 1).unwrap();
+    sim.send(0, 1, &[7; 1400]);
+    sim.send(0, 1, &[8; 1000]);
+    sim.advance(Duration::from_millis(100));
+    assert_eq!(sim.nodes[0].back.len(), 1);
+    let ptb = &sim.nodes[0].back[0];
+    assert_eq!(ptb[40], 2);
+    assert_eq!(
+        u32::from_be_bytes(ptb[44..48].try_into().unwrap()) as usize,
+        limit
+    );
+    assert_eq!(sim.payloads(1).last().unwrap(), &vec![8; 1000]);
+}
+
+#[test]
+fn a_path_without_limits_stays_at_the_mtu() {
+    let mut sim = Sim::pair();
+    sim.send(0, 1, b"hello");
+    sim.advance(Duration::from_secs(10));
+    assert_eq!(path_limit(&sim, 0, 1), None);
+    assert_eq!(probe_acks(&sim, 0, 1), ProbeAcks::Yes);
+    // a packet of the full MTU goes through
+    sim.send(0, 1, &vec![9; MTU - 40]);
+    sim.advance(Duration::from_millis(100));
+    assert!(sim.nodes[0].back.is_empty());
+    assert_eq!(sim.payloads(1).last().unwrap(), &vec![9; MTU - 40]);
+}
+
+#[test]
+fn peers_from_before_probe_acks_are_left_alone() {
+    let mut sim = Sim::pair();
+    // B is an old node: it answers Probes with keepalives
+    sim.tamper = Some(Box::new(|i, event| {
+        if let ControlEvent::Probe { seq, .. } = event
+            && i == 1
+        {
+            *seq = None;
+        }
+    }));
+    // and the path drops large datagrams: the unanswered probes must not
+    // be taken for a black hole
+    sim.drop = Some(Box::new(
+        |_, wire, _| matches!(wire, Wire::Data(d) if d.len() > 1200),
+    ));
+    sim.send(0, 1, b"hello");
+    for _ in 0..30 {
+        sim.send(0, 1, b"data");
+        sim.advance(Duration::from_secs(1));
+    }
+    assert_eq!(probe_acks(&sim, 0, 1), ProbeAcks::No);
+    assert_eq!(path_limit(&sim, 0, 1), None);
+    // B itself still probes A, which answers
+    assert_eq!(probe_acks(&sim, 1, 0), ProbeAcks::Yes);
+    // no more Probes from A
+    let probes = Arc::new(Mutex::new(0));
+    let counted = probes.clone();
+    let before = sim.nodes[1].control.peers[&sim.nodes[0].overlay]
+        .tunnels
+        .len();
+    sim.tamper = Some(Box::new(move |i, event| {
+        if let ControlEvent::Probe { .. } = event
+            && i == 1
+        {
+            *counted.lock().unwrap() += 1;
+        }
+    }));
+    sim.advance(Duration::from_secs(60));
+    assert_eq!(*probes.lock().unwrap(), 0);
+    assert!(before > 0);
+}
+
+#[test]
+fn ipv6_below_its_minimum_goes_out_anyway() {
+    let mut sim = Sim::pair();
+    sim.drop = Some(Box::new(
+        |_, wire, _| matches!(wire, Wire::Data(d) if d.len() > 1200),
+    ));
+    sim.send(0, 1, b"hello");
+    sim.advance(Duration::from_secs(10));
+    let limit = path_limit(&sim, 0, 1).expect("a limit");
+    assert!(limit < 1280);
+    // no Packet Too Big can ask for less than 1280
+    sim.send(0, 1, &[7; 1200]);
+    sim.advance(Duration::from_millis(100));
+    assert!(sim.nodes[0].back.is_empty());
+    assert_eq!(sim.nodes[0].tx.oversized, 1);
+}
+
+/// A Packet Too Big for node 0's datagrams to node 1, as the socket's
+/// error queue reports it, quoting a data packet of tunnel `remote_id`.
+fn too_big_event(sim: &Sim, remote_id: TunnelId, counter: u64, mtu: usize) -> ControlEvent {
+    let quote = crate::dataplane::tunnel::encode_header(remote_id, counter, false).to_vec();
+    ControlEvent::TooBig {
+        dst: sim.nodes[1].addr,
+        mtu,
+        quote,
+        local: false,
+    }
+}
+
+#[test]
+fn packet_too_big_counts_if_it_quotes_our_packet() {
+    let mut sim = Sim::pair();
+    sim.send(0, 1, b"hello");
+    sim.advance(Duration::from_secs(10));
+    assert_eq!(path_limit(&sim, 0, 1), None);
+    let (_, remote) = sim.route(0, 1).unwrap();
+    let now = sim.now;
+    // a forged one: the wrong tunnel ID, or a counter we didn't send yet
+    for event in [
+        too_big_event(&sim, TunnelId::from_raw(remote.raw() ^ 1), 0, 1300),
+        too_big_event(&sim, remote, 1 << 40, 1300),
+    ] {
+        sim.nodes[0].control.handle_event(event, now);
+        assert_eq!(path_limit(&sim, 0, 1), None);
+    }
+    // ours: an IPv4 path of 1300 bytes leaves 1300 - 28 - 32
+    let event = too_big_event(&sim, remote, 0, 1300);
+    sim.nodes[0].control.handle_event(event, now);
+    assert_eq!(path_limit(&sim, 0, 1), Some(1300 - 28 - 32));
+    // and the path really takes that much, which the next round confirms
+    sim.advance(Duration::from_secs(5));
+    assert_eq!(path_limit(&sim, 0, 1), Some(1300 - 28 - 32));
+}
+
+#[test]
+fn local_too_big_needs_no_quote() {
+    let mut sim = Sim::pair();
+    sim.send(0, 1, b"hello");
+    sim.advance(Duration::from_secs(10));
+    let now = sim.now;
+    // our own interface takes less (an IPv4 error has no port)
+    let dst = SocketAddr::new(sim.nodes[1].addr.ip(), 0);
+    sim.nodes[0].control.handle_event(
+        ControlEvent::TooBig {
+            dst,
+            mtu: 1400,
+            quote: vec![],
+            local: true,
+        },
+        now,
+    );
+    assert_eq!(path_limit(&sim, 0, 1), Some(1400 - 28 - 32));
 }

@@ -39,8 +39,6 @@ pub struct Shared<'a> {
     pub our_overlay: Ipv6Addr,
     /// Our own addresses, served networks and routes.
     pub addressing: Addressing,
-    /// The TUN device's MTU.
-    pub mtu: usize,
     /// Which superpackets the TUN device takes.
     pub tun_offload: TunOffload,
     /// Ticks are counted from here.

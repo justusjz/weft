@@ -254,7 +254,6 @@ impl Prepared {
                 config.rules().served(),
                 Routes::new(config.routes.iter().map(|r| (r.prefix, r.via))),
             ),
-            mtu: usize::from(config.mtu),
             tun_offload: devices[0].offload,
             epoch: Instant::now(),
         };
@@ -310,6 +309,7 @@ impl Prepared {
                         pipeline,
                         producer,
                         work_tx.clone(),
+                        shared.control.clone(),
                         &stop,
                     );
                     thread::Builder::new()

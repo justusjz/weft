@@ -1,7 +1,9 @@
 //! `recvmmsg` and `sendmmsg` with per-message control messages: the only
 //! socket system calls Weft makes itself, since no safe wrapper offers
 //! control messages per message in a batch (`nix`'s `sendmmsg` shares one
-//! set among all messages).
+//! set among all messages). Also reading the socket's error queue (with
+//! `recvmmsg`), and the socket options for path MTU discovery, which
+//! `nix` doesn't offer.
 //!
 //! This module, the reorder ring and seccomp's log mode are the only places
 //! with `unsafe` code.
@@ -49,6 +51,48 @@ pub fn recvmmsg(
     socket: &UdpSocket,
     bufs: &mut [&mut [u8]],
 ) -> io::Result<ArrayVec<Option<RecvMeta>, MAX_BATCH>> {
+    recv_with(socket, bufs, 0, received)
+}
+
+/// An error the kernel queued for a datagram we sent (`IPV6_RECVERR`), e.g.
+/// an ICMP Packet Too Big that came back for it, or a send that exceeded
+/// the interface's MTU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SocketError {
+    /// Where the datagram went (IPv4 as IPv4-mapped; for errors that
+    /// arose locally with IPv4, the port may be 0).
+    pub dst: SocketAddrV6,
+    pub errno: i32,
+    /// `SO_EE_ORIGIN_*`: where the error came from.
+    pub origin: u8,
+    /// The ICMP type and code, for errors from ICMP.
+    pub icmp_type: u8,
+    pub icmp_code: u8,
+    /// For `EMSGSIZE`: the MTU (the largest IP packet).
+    pub info: u32,
+    /// Bytes of the datagram the error quotes (at the start of its buffer).
+    pub quoted: usize,
+}
+
+/// Read errors from the socket's error queue, up to one per buffer, without
+/// blocking (`WouldBlock` if there are none). Each buffer receives what
+/// the error quotes of the datagram. Reading them also clears the error
+/// the socket reports otherwise (with the next send or receive).
+pub fn recv_errors(
+    socket: &UdpSocket,
+    bufs: &mut [&mut [u8]],
+) -> io::Result<ArrayVec<Option<SocketError>, MAX_BATCH>> {
+    recv_with(socket, bufs, libc::MSG_ERRQUEUE, queued_error)
+}
+
+/// `recvmmsg` into `bufs` with `flags` (and `MSG_DONTWAIT`), each message
+/// parsed with `parse`.
+fn recv_with<T>(
+    socket: &UdpSocket,
+    bufs: &mut [&mut [u8]],
+    flags: libc::c_int,
+    parse: fn(&libc::mmsghdr, &libc::sockaddr_in6) -> Option<T>,
+) -> io::Result<ArrayVec<Option<T>, MAX_BATCH>> {
     assert!(bufs.len() <= MAX_BATCH, "too many buffers");
     let count = bufs.len();
     // SAFETY: these are plain C structs of integers and pointers, for which
@@ -79,7 +123,7 @@ pub fn recvmmsg(
                 socket.as_raw_fd(),
                 msgs.as_mut_ptr(),
                 count as libc::c_uint,
-                (libc::MSG_WAITFORONE | libc::MSG_DONTWAIT) as _,
+                (libc::MSG_WAITFORONE | libc::MSG_DONTWAIT | flags) as _,
                 std::ptr::null_mut(),
             )
         };
@@ -95,8 +139,81 @@ pub fn recvmmsg(
     Ok(msgs[..n]
         .iter()
         .zip(&names)
-        .map(|(msg, name)| received(msg, name))
+        .map(|(msg, name)| parse(msg, name))
         .collect())
+}
+
+fn queued_error(msg: &libc::mmsghdr, name: &libc::sockaddr_in6) -> Option<SocketError> {
+    let hdr = &msg.msg_hdr;
+    // the quoted datagram may well be cut off; the error isn't
+    if hdr.msg_flags & libc::MSG_CTRUNC != 0
+        || hdr.msg_namelen as usize != mem::size_of::<libc::sockaddr_in6>()
+        || name.sin6_family != libc::AF_INET6 as libc::sa_family_t
+    {
+        return None;
+    }
+    let data = control_messages(hdr).find_map(|(level, kind, data)| {
+        let error = (level, kind) == (libc::IPPROTO_IPV6, libc::IPV6_RECVERR)
+            || (level, kind) == (libc::IPPROTO_IP, libc::IP_RECVERR);
+        error.then_some(data)
+    })?;
+    // struct sock_extended_err: errno (u32), origin, type, code, pad (u8
+    // each), info (u32), data (u32); the offender's address follows
+    let err = data.get(..16)?;
+    let u32_at = |i: usize| u32::from_ne_bytes(err[i..i + 4].try_into().unwrap());
+    Some(SocketError {
+        dst: SocketAddrV6::new(
+            Ipv6Addr::from_octets(name.sin6_addr.s6_addr),
+            u16::from_be(name.sin6_port),
+            0,
+            name.sin6_scope_id,
+        ),
+        errno: i32::try_from(u32_at(0)).ok()?,
+        origin: err[4],
+        icmp_type: err[5],
+        icmp_code: err[6],
+        info: u32_at(8),
+        quoted: msg.msg_len as usize,
+    })
+}
+
+/// Set the socket options for path MTU discovery (see `udp::bind_one`):
+/// never fragment, send with Don't Fragment, ignore the kernel's path MTU
+/// cache (`IP(V6)_PMTUDISC_PROBE`), and queue errors for us to read
+/// (`IP(V6)_RECVERR`), for IPv6 and for IPv4 (as IPv4-mapped addresses on
+/// this socket).
+pub fn set_path_mtu_options(socket: &impl AsRawFd) -> io::Result<()> {
+    let options = [
+        (
+            libc::IPPROTO_IPV6,
+            libc::IPV6_MTU_DISCOVER,
+            libc::IPV6_PMTUDISC_PROBE,
+        ),
+        (
+            libc::IPPROTO_IP,
+            libc::IP_MTU_DISCOVER,
+            libc::IP_PMTUDISC_PROBE,
+        ),
+        (libc::IPPROTO_IPV6, libc::IPV6_RECVERR, 1),
+        (libc::IPPROTO_IP, libc::IP_RECVERR, 1),
+    ];
+    for (level, name, value) in options {
+        let value: libc::c_int = value;
+        // SAFETY: `value` is a live c_int, and its size is passed along
+        let result = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                level,
+                name,
+                (&raw const value).cast(),
+                mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 fn received(msg: &libc::mmsghdr, name: &libc::sockaddr_in6) -> Option<RecvMeta> {

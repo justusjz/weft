@@ -25,20 +25,25 @@ use crate::{
         hosts::{Hosts, Lookups, Names, Resolved},
         message::{MAX_ADDRS, Message, is_usable},
         packet::{Body, HandshakeId, Header, NO_TOKEN, Packet},
+        pmtu::{self, PathMtu, RoundResult},
         sign::Fingerprint,
         token::TokenJar,
         transport::{self, HandshakeTransport, MAX_ENDPOINTS, ReassemblyBudget},
     },
     dataplane::{
+        aead::TAG_LEN,
         endpoint::{Endpoint, UdpEndpoint},
         firewall::Rules,
         gro::Coalescer,
         pipeline::{ControlEvent, Output, Sink},
-        relay::{FORWARD, push_wrapped},
+        relay::{FORWARD, OVERHEAD as RELAY_OVERHEAD, push_wrapped},
         rx::{RxContext, RxStats, handle_datagram},
         table::IdAllocator,
         tun::TunSink,
-        tunnel::{DataTunnel, DataTunnelParams, OUTER_PACKET_TYPE_PUNCH, TunnelId},
+        tunnel::{
+            DataTunnel, DataTunnelParams, OUTER_PACKET_TYPE_DATA, OUTER_PACKET_TYPE_PUNCH,
+            OVERHEAD as DATA_OVERHEAD, TunnelId,
+        },
         tx::{TxContext, TxStats, process_tun_message, seal_payload, seal_payload_to},
         udp::UdpSink,
         worker::{Shared, TICK},
@@ -376,6 +381,59 @@ struct Peer {
     /// and whatever asked for the tunnel (e.g. lookups, every second)
     /// would start the next one right away.
     retry_at: Option<Instant>,
+    /// Path MTU discovery towards the peer.
+    pmtu: PeerPmtu,
+}
+
+/// Paths whose path MTU we remember per peer, the most recent ones.
+const MAX_PMTU_PATHS: usize = 4;
+/// Rounds of Probes in a row that a peer leaves unanswered while it sends
+/// other packets, after which it is taken to be one that doesn't answer
+/// with ProbeAcks (from before they existed).
+const MAX_UNANSWERED_ROUNDS: u32 = 3;
+
+/// Whether a peer answers Probes with sequence numbers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ProbeAcks {
+    #[default]
+    Unknown,
+    Yes,
+    /// A node from before ProbeAcks: path MTU discovery only from Packet
+    /// Too Big.
+    No,
+}
+
+/// Path MTU discovery towards one peer (see `pmtu`).
+#[derive(Default)]
+struct PeerPmtu {
+    acks: ProbeAcks,
+    /// Rounds in a row without an answer, though the peer sent something.
+    unanswered: u32,
+    /// By path (see `path_key`), the most recently used last.
+    paths: Vec<PmtuPath>,
+}
+
+struct PmtuPath {
+    key: Endpoint,
+    mtu: PathMtu,
+    /// When the current round started: what the tunnel had received by
+    /// then (`DataTunnel::last_rx`).
+    rx_mark: u64,
+}
+
+impl PeerPmtu {
+    fn path(&mut self, key: &Endpoint) -> Option<&mut PmtuPath> {
+        self.paths.iter_mut().find(|p| p.key == *key)
+    }
+}
+
+/// What identifies a path for path MTU discovery: the peer's address (our
+/// own local address doesn't matter), or the relay.
+fn path_key(endpoint: Endpoint) -> Endpoint {
+    match endpoint {
+        Endpoint::Udp(udp) => Endpoint::from(udp.remote),
+        relayed => relayed,
+    }
 }
 
 /// Looking for a direct path while the tunnel to a peer is relayed (see
@@ -448,6 +506,9 @@ pub struct Control<'n, 'a> {
     rules: Rules,
     timers: Timers,
     transport_config: transport::Config,
+    pmtu_config: pmtu::Config,
+    /// The sequence number of the next Probe for path MTU discovery.
+    next_probe_seq: u32,
     /// Shared by all responder sessions.
     budget: ReassemblyBudget,
     max_ciphertext_len: usize,
@@ -522,6 +583,8 @@ impl<'n, 'a> Control<'n, 'a> {
             next_report: now,
             timers,
             transport_config: transport::Config::default(),
+            pmtu_config: pmtu::Config::default(),
+            next_probe_seq: 0,
             budget: ReassemblyBudget::new(REASSEMBLY_BUDGET),
             max_ciphertext_len,
             sessions: HashMap::new(),
@@ -789,6 +852,10 @@ impl<'n, 'a> Control<'n, 'a> {
                 let probe = (probing.left > 0).then_some(probing.next_probe);
                 Some(probe.map_or(probing.next_round, |t| t.min(probing.next_round)))
             }))
+            .chain(self.peers.values().filter_map(|p| {
+                // only the current path is probed (the last one used)
+                p.pmtu.paths.last().and_then(|path| path.mtu.deadline())
+            }))
             .chain((!self.relay.relays.is_empty()).then_some(self.next_registration))
             .chain(self.names.next_deadline())
             .fold(self.next_scan.min(self.next_expiry), Instant::min)
@@ -808,6 +875,12 @@ impl<'n, 'a> Control<'n, 'a> {
             ControlEvent::Message { tunnel, message } => {
                 self.handle_message_event(TunnelId::from_raw(tunnel), &message, now)
             }
+            ControlEvent::TooBig {
+                dst,
+                mtu,
+                quote,
+                local,
+            } => self.too_big(dst, mtu, &quote, local, now),
             ControlEvent::Probe { tunnel, src, seq } => {
                 self.answer_probe(TunnelId::from_raw(tunnel), src, seq, now)
             }
@@ -1631,6 +1704,7 @@ impl<'n, 'a> Control<'n, 'a> {
         self.update_accepted_relays();
         // through a relay: look for a direct path right away
         self.start_probing(peer, now, now);
+        self.update_pmtu(peer, now);
         // packets may wait under any of the peer's addresses
         for addr in addresses {
             self.flush_pending(to_mapped(addr), now);
@@ -2028,6 +2102,273 @@ impl<'n, 'a> Control<'n, 'a> {
         true
     }
 
+    // --- path MTU --------------------------------------------------------
+
+    /// The largest payload worth trying on the path to `endpoint`: what we
+    /// send at all, and through a relay, what fits into the tunnel to the
+    /// relay with the relaying overhead.
+    fn path_max(&self, endpoint: &Endpoint) -> usize {
+        let max = self.max_ciphertext_len.saturating_sub(TAG_LEN);
+        match endpoint {
+            Endpoint::Udp(_) => max,
+            Endpoint::Relay { relay, .. } => {
+                let relay_cap = self
+                    .shared
+                    .table
+                    .with_overlay(relay, |t| t.payload_cap())
+                    .unwrap_or(max);
+                max.min(relay_cap).saturating_sub(RELAY_OVERHEAD)
+            }
+        }
+    }
+
+    /// Path MTU discovery for `peer`: follow the tunnel to its current
+    /// path, finish a round that's done, start one that's due, and give the
+    /// data plane the limits.
+    fn update_pmtu(&mut self, peer: Ipv6Addr, now: Instant) {
+        let Some((endpoint, last_rx, used)) = self.shared.table.with_overlay(&peer, |t| {
+            (
+                t.endpoint(),
+                t.last_rx(),
+                t.last_rx_data().max(t.last_tx_data()),
+            )
+        }) else {
+            return;
+        };
+        let key = path_key(endpoint);
+        let max = self.path_max(&endpoint);
+        let (config, tick) = (self.pmtu_config.clone(), self.tick(now));
+        let active = used > 0 && used + ticks(config.recheck) >= tick;
+        let Some(p) = self.peers.get_mut(&peer) else {
+            return;
+        };
+        let pmtu = &mut p.pmtu;
+        // the current path is the last one
+        match pmtu.paths.iter().position(|path| path.key == key) {
+            Some(i) => {
+                let path = pmtu.paths.remove(i);
+                pmtu.paths.push(path);
+            }
+            None => {
+                if pmtu.paths.len() >= MAX_PMTU_PATHS {
+                    pmtu.paths.remove(0);
+                }
+                pmtu.paths.push(PmtuPath {
+                    key,
+                    mtu: PathMtu::new(config, max, now),
+                    rx_mark: last_rx,
+                });
+            }
+        }
+        let path = pmtu.paths.last_mut().unwrap();
+        path.mtu.set_max(max);
+        let mut changed = false;
+        if path.mtu.round_done(now) {
+            match path.mtu.finish_round(now) {
+                Some((RoundResult::Answered, limit_changed)) => {
+                    pmtu.acks = ProbeAcks::Yes;
+                    pmtu.unanswered = 0;
+                    changed = limit_changed;
+                }
+                Some((RoundResult::Unanswered, _)) => {
+                    // the peer sent something meanwhile (the answer of a
+                    // node from before ProbeAcks is a keepalive), but no
+                    // ProbeAck: count it, unless it ever sent one
+                    if last_rx > path.rx_mark && pmtu.acks == ProbeAcks::Unknown {
+                        pmtu.unanswered += 1;
+                        if pmtu.unanswered >= MAX_UNANSWERED_ROUNDS {
+                            pmtu.acks = ProbeAcks::No;
+                            log::debug!(
+                                peer:% = peer.to_canonical();
+                                "peer doesn't answer path MTU probes (an older version)"
+                            );
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        let probing = pmtu.acks != ProbeAcks::No;
+        let before = path.mtu.limit();
+        let probes = path
+            .mtu
+            .poll(now, probing, active, &mut self.next_probe_seq);
+        changed |= path.mtu.limit() != before;
+        if !probes.is_empty() {
+            path.rx_mark = last_rx;
+        }
+        if changed {
+            log::debug!(
+                peer:% = peer.to_canonical(),
+                addr:% = endpoint,
+                limit:? = path.mtu.limit();
+                "path MTU changed"
+            );
+        }
+        self.apply_pmtu(peer);
+        if !probes.is_empty() {
+            self.send_pmtu_probes(peer, endpoint, &probes, now);
+        }
+    }
+
+    /// Give each of `peer`'s tunnels the limit of its path.
+    fn apply_pmtu(&self, peer: Ipv6Addr) {
+        let Some(p) = self.peers.get(&peer) else {
+            return;
+        };
+        for info in &p.tunnels {
+            let endpoint = info.tunnel.endpoint();
+            let key = path_key(endpoint);
+            let limit = p
+                .pmtu
+                .paths
+                .iter()
+                .find(|path| path.key == key)
+                .and_then(|path| path.mtu.limit());
+            info.tunnel.set_path_limit(&endpoint, limit);
+        }
+    }
+
+    /// Send a round of Probes through the tunnel to `peer`, at `endpoint`,
+    /// each padded to its size.
+    fn send_pmtu_probes(
+        &mut self,
+        peer: Ipv6Addr,
+        endpoint: Endpoint,
+        probes: &[pmtu::Probe],
+        now: Instant,
+    ) {
+        let tick = self.tick(now);
+        let Some(mut output) = Output::new(self.shared.output_pool) else {
+            return;
+        };
+        self.shared.table.with_overlay(&peer, |t| {
+            for probe in probes {
+                let mut payload = Message::Probe {
+                    seq: Some(probe.seq),
+                }
+                .encode();
+                if probe.size > payload.len() {
+                    payload.resize(probe.size, 0);
+                }
+                seal_payload_to(
+                    &self.shared.table,
+                    t,
+                    endpoint,
+                    &payload,
+                    false,
+                    &mut output,
+                    tick,
+                );
+            }
+        });
+        self.io.send_data(output);
+    }
+
+    /// `peer` acknowledged the Probe `seq`.
+    fn probe_acked(&mut self, peer: Ipv6Addr, seq: u32, now: Instant) {
+        let Some(p) = self.peers.get_mut(&peer) else {
+            return;
+        };
+        let done = p
+            .pmtu
+            .paths
+            .last_mut()
+            .is_some_and(|path| path.mtu.ack(seq, now) && path.mtu.round_done(now));
+        if done {
+            // on to the next round right away
+            self.update_pmtu(peer, now);
+        }
+    }
+
+    /// Rounds of path MTU discovery that are due.
+    fn pmtu_timeouts(&mut self, now: Instant) {
+        let due: Vec<Ipv6Addr> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| {
+                p.pmtu
+                    .paths
+                    .last()
+                    .and_then(|path| path.mtu.deadline())
+                    .is_some_and(|t| now >= t)
+            })
+            .map(|(&peer, _)| peer)
+            .collect();
+        for peer in due {
+            self.update_pmtu(peer, now);
+        }
+    }
+
+    /// A datagram we sent to `dst` was too big for a path that takes IP
+    /// packets of at most `mtu` bytes (see `ControlEvent::TooBig`). From the
+    /// network, it only counts if it quotes a recent packet of one of our
+    /// tunnels to `dst`, which an attacker off the path can't know (one on
+    /// it could drop packets anyway); errors from our own interface always
+    /// count.
+    fn too_big(&mut self, dst: SocketAddr, mtu: usize, quote: &[u8], local: bool, now: Instant) {
+        let quoted = (quote.len() >= 16 && quote[0] == OUTER_PACKET_TYPE_DATA).then(|| {
+            (
+                u32::from_le_bytes(quote[4..8].try_into().unwrap()),
+                u64::from_le_bytes(quote[8..16].try_into().unwrap()),
+            )
+        });
+        // IPv4 errors that arose locally have no port
+        let to_dst = |remote: SocketAddr| {
+            remote == dst || (local && dst.port() == 0 && remote.ip() == dst.ip())
+        };
+        let headers = if dst.is_ipv4() { 20 + 8 } else { 40 + 8 };
+        let limit = mtu.saturating_sub(headers + DATA_OVERHEAD);
+        let mut hit: Vec<(Ipv6Addr, Endpoint)> = Vec::new();
+        for (&peer, p) in &self.peers {
+            for info in &p.tunnels {
+                let t = &info.tunnel;
+                let endpoint = t.endpoint();
+                let Some(remote) = endpoint.remote() else {
+                    continue;
+                };
+                let ours = local
+                    || quoted.is_some_and(|(id, counter)| {
+                        id == t.remote_id().raw() && counter < t.next_counter()
+                    });
+                if to_dst(remote) && ours && !hit.iter().any(|(q, _)| *q == peer) {
+                    hit.push((peer, endpoint));
+                }
+            }
+        }
+        for (peer, endpoint) in hit {
+            let key = path_key(endpoint);
+            let max = self.path_max(&endpoint);
+            let config = self.pmtu_config.clone();
+            let p = self.peers.get_mut(&peer).unwrap();
+            if p.pmtu.path(&key).is_none() {
+                if p.pmtu.paths.len() >= MAX_PMTU_PATHS {
+                    p.pmtu.paths.remove(0);
+                }
+                // not the current path: the next update moves it last
+                p.pmtu.paths.insert(
+                    0,
+                    PmtuPath {
+                        key,
+                        mtu: PathMtu::new(config, max, now),
+                        rx_mark: 0,
+                    },
+                );
+            }
+            let path = p.pmtu.path(&key).unwrap();
+            if path.mtu.hint(limit, now) {
+                log::debug!(
+                    peer:% = peer.to_canonical(),
+                    addr:% = endpoint,
+                    limit = limit;
+                    "packet too big"
+                );
+                self.apply_pmtu(peer);
+                self.update_pmtu(peer, now);
+            }
+        }
+    }
+
     // --- timers --------------------------------------------------------
 
     pub fn handle_timeouts(&mut self, now: Instant) {
@@ -2053,6 +2394,7 @@ impl<'n, 'a> Control<'n, 'a> {
         self.lighthouse_timeouts(now);
         self.relay_timeouts(now);
         self.probe_timeouts(now);
+        self.pmtu_timeouts(now);
         if now >= self.next_expiry {
             self.shared.conntrack.expire(self.tick(now));
             self.shared.relay.expire(self.tick(now));
@@ -2156,6 +2498,7 @@ impl<'n, 'a> Control<'n, 'a> {
                 }
             }
             Message::Close => self.handle_close(from, tunnel),
+            Message::ProbeAck { seq } => self.probe_acked(from, seq, now),
             Message::Punch { overlay, addrs } if self.is_lighthouse(from) => {
                 // with a tunnel, only a relayed one: the requester looks for
                 // a direct path, and authenticated Probes open our NAT as
@@ -2497,6 +2840,8 @@ impl<'n, 'a> Control<'n, 'a> {
         for &peer in &peers {
             // e.g. the peer fell back to a relay, and we followed
             self.start_probing(peer, now, now);
+            // e.g. the tunnel moved to another path
+            self.update_pmtu(peer, now);
         }
         for peer in peers {
             let mut index = self.peers.get(&peer).map_or(0, |p| p.tunnels.len());

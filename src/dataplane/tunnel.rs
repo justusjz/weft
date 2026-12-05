@@ -282,11 +282,6 @@ impl DataTunnel {
         }
     }
 
-    /// The largest payload we send at all: the TUN MTU.
-    pub fn max_payload(&self) -> usize {
-        self.max_payload
-    }
-
     /// The padded length of a payload of `len` bytes sent directly through
     /// this tunnel (e.g. relayed datagrams wrapped for a relay).
     pub fn padded_len(&self, len: usize) -> usize {
@@ -303,6 +298,7 @@ impl DataTunnel {
     }
 
     /// The path limit set for the current path, if any.
+    #[cfg(any(test, fuzzing))]
     pub fn path_limit(&self) -> Option<usize> {
         match self.path_limit.load(Ordering::Relaxed) {
             0 => None,
@@ -314,9 +310,15 @@ impl DataTunnel {
         self.id
     }
 
-    #[cfg(any(test, fuzzing))]
+    /// The peer's ID for the tunnel, which our packets carry.
     pub fn remote_id(&self) -> TunnelId {
         self.remote_id
+    }
+
+    /// The next counter to send with: every packet we sent so far has a
+    /// lower one.
+    pub fn next_counter(&self) -> u64 {
+        self.send.counter.load(Ordering::Relaxed)
     }
 
     pub fn peer_overlay(&self) -> Ipv6Addr {

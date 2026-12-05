@@ -170,7 +170,6 @@ pub fn run(args: Args) -> io::Result<()> {
         handshakes: handshakes_tx,
         our_overlay: args.overlay,
         addressing: Addressing::own(PrefixSet::new([Prefix::host(args.overlay)])),
-        mtu: usize::from(args.mtu),
         tun_offload: devices[0].offload,
         epoch: Instant::now(),
     }));
@@ -188,6 +187,7 @@ pub fn run(args: Args) -> io::Result<()> {
             pipeline,
             producer,
             work_tx.clone(),
+            shared.control.clone(),
             stop,
         );
         thread::Builder::new()
