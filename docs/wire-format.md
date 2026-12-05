@@ -254,6 +254,7 @@ single reason byte:
 - 3: certificate rejected (expired, unknown CA, or not allowed by policy)
 - 4: not the requested peer (`responder` in message 1 isn't one of the responder's addresses)
 - 5: timestamp too far in the future (the initiator's clock is ahead of the responder's)
+- 6: pre-shared key required (message 1 has no PSK ID, or one the responder doesn't accept)
 
 Rejections are not authenticated. The initiator only uses them to abort early and to log the
 reason; it must never react to one by retrying with a different suite or other parameters, since
@@ -483,6 +484,7 @@ Message 1 (I → R) {
     timestamp: uint,            // Unix seconds, see Tunnel Selection
     tunnel_id: uint,            // the initiator's local tunnel ID (32 bits)
     responder: bstr,            // an address of the node the initiator wants to reach (16 bytes)
+    psk_id: bstr,               // ID of the initiator's pre-shared key (8 bytes), or empty
     ephemeral_key: bstr,        // the suite's ephemeral public key
     certificate: bstr,          // the initiator's certificate
 }
@@ -496,6 +498,7 @@ Body2 {
     tunnel_id: uint,            // the responder's local tunnel ID (32 bits)
     ciphertext: bstr,           // the suite's ciphertext
     certificate: bstr,          // the responder's certificate
+    psk: bool,                  // whether the responder used the initiator's pre-shared key
 }
 
 Message 3 (I → R) {
@@ -525,15 +528,18 @@ The responder, on message 1:
 2. Rejects message 1 if `responder` isn't one of its own addresses (reason 4), e.g. because the
    initiator reached it through a stale address of another node (see Endpoints), or if the
    timestamp is more than 5 minutes ahead of its own clock (reason 5, see Tunnel Selection).
-3. Checks the initiator's certificate, including its own policy (reason 3). This happens before
+3. Looks up `psk_id` among its accepted pre-shared keys. If it requires a pre-shared key and
+   finds none, it rejects message 1 (reason 6); otherwise it continues without one.
+4. Checks the initiator's certificate, including its own policy (reason 3). This happens before
    any expensive work.
-4. Chooses the AEAD, allocates a tunnel ID, encapsulates to the ephemeral key, and signs.
+5. Chooses the AEAD, allocates a tunnel ID, encapsulates to the ephemeral key, and signs.
 
 The initiator, on message 2:
 
 1. Checks the responder's certificate, and that it has the address the initiator wanted to reach
    (`responder` in message 1), as one of its own.
-2. Checks that the chosen AEAD was in its offer.
+2. Checks that the chosen AEAD was in its offer, that `psk` is false if it sent no PSK ID, and
+   that `psk` is true if it requires a pre-shared key.
 3. Verifies the responder's signature. Only then does it decapsulate, so that it never processes
    a ciphertext the responder didn't sign.
 4. Derives the keys, signs message 3, and creates the tunnel.
@@ -546,15 +552,16 @@ creates the tunnel. Any failed check aborts the handshake.
 With `ss_1 .. ss_n` the components' shared secrets in the suite's order:
 
 ```
-prk     = HKDF-Extract(salt = "weft v1", ikm = ss_1 || ... || ss_n)
+prk     = HKDF-Extract(salt = "weft v1" [|| psk], ikm = ss_1 || ... || ss_n)
 th      = H(msg1, msg2)
 key_I→R = HKDF-Expand(prk, "weft v1 initiator to responder" || th, 32)
 key_R→I = HKDF-Expand(prk, "weft v1 responder to initiator" || th, 32)
 ```
 
 The shared secrets go into Extract, the transcript into Expand. Since the transcript contains all
-public keys and ciphertexts, the keys are bound to them. The salt is reserved for an optional
-pre-shared key in the future. After deriving the keys, the shared secrets and `prk` are deleted.
+public keys and ciphertexts, the keys are bound to them. If `psk` in message 2 is true, the
+pre-shared key is appended to the salt (see Pre-Shared Keys). After deriving the keys, the shared
+secrets and `prk` are deleted.
 
 The transcript hash is what the initiator signs in message 3; message 3 itself isn't part of it.
 It only adds the initiator's signature, which authenticates the initiator (the responder only
@@ -565,6 +572,46 @@ let an attacker change without invalidating it.
 Generally, signatures may be malleable: a different encoding of a valid signature can be valid
 too. So nothing in Weft may identify a certificate or message by a hash over bytes that include a
 signature; certificates are identified by their public key or their TBS.
+
+### Pre-Shared Keys
+
+A network may additionally use a pre-shared key (PSK): 32 random bytes known to all its nodes.
+It is a hedge against broken public-key cryptography: as long as the PSK stays secret, recorded
+traffic stays confidential even if all KEMs of the suite are broken (harvest now, decrypt later),
+and an attacker who can forge signatures still can't man-in-the-middle a tunnel, since it can't
+compute either side's keys. It doesn't protect against insiders: every node knows the PSK. PSKs
+must be random, never derived from passphrases, since the PSK ID would allow testing guesses
+offline.
+
+The PSK goes into the HMAC key of HKDF-Extract (the salt), the shared secrets into its message.
+The keys stay secret if either the PSK or the KEMs hold, assuming HMAC is a dual PRF (as
+TLS 1.3 does for its key schedule).
+
+The PSK ID is the first 8 bytes of SHA-256(`"weft psk id"` || psk). It only identifies the PSK,
+so it is not bound to the suite's hash. An initiator that has a PSK always sends its ID;
+a responder may accept several PSKs, so that a network can rotate its PSK in three steps: every
+node accepts the new PSK, then every node sends it, then every node drops the old one.
+
+Whether the PSK was used is negotiated like the AEAD: the initiator offers it in message 1, the
+responder answers with `psk` in message 2. Both are covered by the transcript signatures, so while
+signatures hold, an attacker can't strip the PSK. Each side has a policy:
+
+- With `require_psk` (the default when a PSK is configured), a side never completes a handshake
+  without the PSK: the responder rejects message 1 (reason 6), the initiator aborts on a message 2
+  with `psk` false.
+- Without it, a side continues without the PSK, e.g. while a network rolls out a PSK. A node that
+  has a PSK configured logs a warning when a handshake completes without one, since it usually
+  means a misconfiguration.
+
+The initiator never retries without its PSK in reaction to a rejection (see Rejections).
+
+**Downgrades:** if a side doesn't require the PSK and an attacker can forge signatures, the
+attacker can make that side complete handshakes without the PSK. This can't be prevented: once
+signatures fail, nothing but the PSK itself attests whether one should be used, and the side's
+policy allows going without. Recorded traffic is protected either way, as long as both sides
+used the PSK. Networks should therefore set `require_psk` once all nodes have the PSK: it keeps
+the hedge if signatures break, and it turns misconfigurations into failed handshakes instead of
+warnings.
 
 ### Tunnel Selection
 
