@@ -1,8 +1,9 @@
 //! The inbound firewall and connection tracking.
 //!
 //! All rules allow. Inbound, everything else is denied. Outbound, everything
-//! is allowed while there are no outbound rules; with at least one, the
-//! rest is denied.
+//! from our own addresses is allowed while there are no outbound rules for
+//! them (without `local`); with at least one, the rest is denied. Networks
+//! behind us (named in `local`) are closed but for what rules allow.
 //!
 //! A packet a rule doesn't allow still passes if it belongs to a connection
 //! the other side's rules allowed (conntrack): replies to our connections
@@ -79,8 +80,9 @@ pub struct Rule {
     pub peers: Peers,
     /// Our side's address must be in one of these (inbound: the
     /// destination, outbound: the source). `None`: one of our own
-    /// addresses, so that the networks behind us (see `serve`) are only
-    /// reachable through rules that name them.
+    /// addresses. Other prefixes are networks behind us, which we serve
+    /// because a rule names them (see `Rules::served`), and only as far as
+    /// the rules allow.
     pub local: Option<Vec<Prefix>>,
 }
 
@@ -134,12 +136,23 @@ impl Rules {
             }
             AllowList(allow)
         };
+        // only rules for our own addresses close them outbound
+        let closed = self.outbound.iter().any(|r| r.local.is_none());
         PeerRules {
             inbound: allow(&self.inbound),
-            outbound: (!self.outbound.is_empty()).then(|| allow(&self.outbound)),
+            outbound: allow(&self.outbound),
+            open_outbound: (!closed).then(|| own.clone()),
             reject_inbound: self.reject_inbound,
             reject_outbound: self.reject_outbound,
         }
+    }
+
+    /// The networks the rules name in `local_cidrs`: those behind us,
+    /// which peers may send to and we may send from through tunnels (as
+    /// far as the rules allow).
+    pub fn served(&self) -> PrefixSet {
+        let rules = self.inbound.iter().chain(&self.outbound);
+        PrefixSet::new(rules.flat_map(|r| r.local.iter().flatten().copied()))
     }
 }
 
@@ -149,13 +162,24 @@ impl Rules {
 struct AllowList(Vec<(Protocol, Option<u16>, PrefixSet)>);
 
 /// The rules for one peer.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerRules {
     inbound: AllowList,
-    /// `None` if there are no outbound rules (everything is allowed).
-    outbound: Option<AllowList>,
+    outbound: AllowList,
+    /// Our own addresses, if no outbound rule is for them: then everything
+    /// from them may go out. Served networks (named in `local_cidrs`) are
+    /// always closed but for what the rules allow.
+    open_outbound: Option<PrefixSet>,
     pub reject_inbound: bool,
     pub reject_outbound: bool,
+}
+
+/// No rules, on a node with any address.
+#[cfg(test)]
+impl Default for PeerRules {
+    fn default() -> PeerRules {
+        Rules::default().for_peer(Ipv6Addr::UNSPECIFIED, &[])
+    }
 }
 
 impl PeerRules {
@@ -168,7 +192,11 @@ impl PeerRules {
                 None,
                 PrefixSet::new(["::/0".parse().unwrap(), "0.0.0.0/0".parse().unwrap()]),
             )]),
-            outbound: None,
+            outbound: AllowList::default(),
+            open_outbound: Some(PrefixSet::new([
+                "::/0".parse().unwrap(),
+                "0.0.0.0/0".parse().unwrap(),
+            ])),
             reject_inbound: false,
             reject_outbound: false,
         }
@@ -180,14 +208,19 @@ impl PeerRules {
         self.inbound.allows(flow, local)
     }
 
-    pub fn has_outbound_rules(&self) -> bool {
-        self.outbound.is_some()
+    /// Whether everything may go out from our own addresses (there are no
+    /// outbound rules for them).
+    pub fn open_outbound(&self) -> bool {
+        self.open_outbound.is_some()
     }
 
     /// Whether an outgoing packet with this flow, from our address
     /// `local`, passes the rules.
     pub fn allows_outbound(&self, flow: &Flow, local: IpAddr) -> bool {
-        self.outbound.as_ref().is_none_or(|o| o.allows(flow, local))
+        self.open_outbound
+            .as_ref()
+            .is_some_and(|own| own.contains(local))
+            || self.outbound.allows(flow, local)
     }
 }
 
@@ -732,7 +765,7 @@ pub fn check_outbound(
     match &flow {
         Some(f) if conntrack.outgoing(ends(), f, rules, tick) => Verdict::Allow,
         // only without outbound rules: the kernel's packet, our problem
-        None if !rules.has_outbound_rules() => Verdict::Allow,
+        None if rules.open_outbound() => Verdict::Allow,
         _ => Verdict::denied(rules.reject_outbound, flow.as_ref()),
     }
 }
@@ -981,11 +1014,11 @@ mod tests {
         // we (10.42.0.1) route 192.168.1.0/24 through the peer, and serve
         // 10.1.0.0/16
         let sides = Sides {
-            ours: Box::leak(Box::new(Addressing {
-                own: PrefixSet::new([Prefix::host(IpAddr::from(V4_US))]),
-                served: PrefixSet::new(["10.1.0.0/16".parse().unwrap()]),
-                ..Addressing::default()
-            })),
+            ours: Box::leak(Box::new(Addressing::new(
+                PrefixSet::new([Prefix::host(IpAddr::from(V4_US))]),
+                PrefixSet::new(["10.1.0.0/16".parse().unwrap()]),
+                Default::default(),
+            ))),
             theirs: Box::leak(Box::new(PrefixSet::new([
                 Prefix::host(IpAddr::from(V4_PEER)),
                 "192.168.1.0/24".parse().unwrap(),
@@ -1286,6 +1319,45 @@ mod tests {
     }
 
     #[test]
+    fn outbound_rules_for_served_networks_keep_our_own_open() {
+        let lan: Prefix = "192.168.1.0/24".parse().unwrap();
+        let rules = Rules {
+            outbound: vec![Rule {
+                protocol: Protocol::Tcp,
+                port: Some(443),
+                peers: Peers::All,
+                local: Some(vec![lan]),
+            }],
+            ..Rules::default()
+        };
+        assert_eq!(rules.served(), PrefixSet::new([lan]));
+        let own = PrefixSet::new([Prefix::host(US)]);
+        let r = rules.for_addresses(&[PEER.into()], &[], &own);
+        let host: IpAddr = "192.168.1.5".parse().unwrap();
+        // everything still goes out from our own address
+        assert!(r.open_outbound());
+        assert!(r.allows_outbound(&tcp(40000, 22), US.into()));
+        // from the network behind us, only what the rule allows
+        assert!(r.allows_outbound(&tcp(40000, 443), host));
+        assert!(!r.allows_outbound(&tcp(40000, 22), host));
+        // and without any rule for it, nothing
+        let none = Rules::default().for_addresses(&[PEER.into()], &[], &own);
+        assert!(!none.allows_outbound(&tcp(40000, 443), host));
+        // a rule for our own addresses closes them
+        let closing = Rules {
+            outbound: vec![Rule {
+                local: None,
+                ..rules.outbound[0].clone()
+            }],
+            ..Rules::default()
+        };
+        let r = closing.for_addresses(&[PEER.into()], &[], &own);
+        assert!(!r.open_outbound());
+        assert!(!r.allows_outbound(&tcp(40000, 22), US.into()));
+        assert!(closing.served().is_empty());
+    }
+
+    #[test]
     fn replies_to_tracked_connections_pass() {
         let ct = Conntrack::new(100, 100);
         let rules = PeerRules::default();
@@ -1437,7 +1509,7 @@ mod tests {
     fn without_outbound_rules_everything_goes_out() {
         let ct = Conntrack::new(100, 100);
         let rules = rules().for_peer(PEER, &[]);
-        assert!(!rules.has_outbound_rules());
+        assert!(rules.open_outbound());
         assert!(ct.outgoing(at(PEER), &tcp(40000, 9999), &rules, 0));
         assert!(ct.outgoing(at(PEER), &Flow::Other { proto: 59 }, &rules, 0));
     }

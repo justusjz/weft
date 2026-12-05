@@ -149,8 +149,6 @@ struct NodeSpec {
     addresses: Vec<&'static str>,
     /// Routes: (prefix, gateway).
     routes: Vec<(&'static str, &'static str)>,
-    /// Networks we serve.
-    serve: Vec<&'static str>,
 }
 
 impl NodeSpec {
@@ -214,7 +212,6 @@ fn spec(
         mtu: MTU,
         addresses: vec![],
         routes: vec![],
-        serve: vec![],
     }
 }
 
@@ -304,15 +301,15 @@ fn make_node(cas: &[SigningKey], spec: NodeSpec, start: Instant) -> Node {
         control: control_tx,
         handshakes: handshakes_tx,
         our_overlay: overlay,
-        addressing: Addressing {
-            own: PrefixSet::new(spec.addresses().iter().map(|n| Prefix::host(n.addr()))),
-            served: PrefixSet::new(spec.serve.iter().map(|p| p.parse().unwrap())),
-            routes: crate::dataplane::addressing::Routes::new(
+        addressing: Addressing::new(
+            PrefixSet::new(spec.addresses().iter().map(|n| Prefix::host(n.addr()))),
+            spec.rules.served(),
+            crate::dataplane::addressing::Routes::new(
                 spec.routes
                     .iter()
                     .map(|(p, via)| (p.parse().unwrap(), to_mapped(via.parse().unwrap()))),
             ),
-        },
+        ),
         mtu: MTU,
         tun_uso: true,
         epoch: start,
@@ -1382,7 +1379,8 @@ fn replies_leave_from_the_address_they_arrived_at() {
 
 /// Gateways A (fd00::1, serving 10.1.0.0/16) and B (fd00::2, serving
 /// 10.2.0.0/16), each routing the other's network through the other, and
-/// allowing everything to their own network.
+/// allowing everything to and from their own network (which makes them
+/// serve it).
 fn site_to_site() -> Sim {
     Sim::pair_with(|s| {
         let a = s.overlay == "fd00::1";
@@ -1391,15 +1389,16 @@ fn site_to_site() -> Sim {
         } else {
             ("10.2.0.0/16", "10.1.0.0/16", "fd00::1")
         };
-        s.serve = vec![ours];
         s.routes = vec![(theirs, via)];
+        let all = Rule {
+            protocol: Protocol::Any,
+            port: None,
+            peers: Peers::All,
+            local: Some(vec![ours.parse().unwrap()]),
+        };
         s.rules = Rules {
-            inbound: vec![Rule {
-                protocol: Protocol::Any,
-                port: None,
-                peers: Peers::All,
-                local: Some(vec![ours.parse().unwrap()]),
-            }],
+            inbound: vec![all.clone()],
+            outbound: vec![all],
             ..Rules::default()
         };
     })
@@ -1456,6 +1455,20 @@ fn routed_packets_are_checked() {
 }
 
 #[test]
+fn served_networks_follow_the_rules_on_reload() {
+    let mut sim = site_to_site();
+    sim.send_packet(0, ipv4(v4("10.1.0.5"), v4("10.2.0.7"), b"before"));
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(1), [b"before".to_vec()]);
+    // B drops the rules for its network: it doesn't serve it anymore
+    sim.reload(1, false, |s| s.rules = Rules::default());
+    sim.send_packet(0, ipv4(v4("10.1.0.5"), v4("10.2.0.7"), b"after"));
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(1), [b"before".to_vec()]);
+    assert_eq!(sim.nodes[1].rx.wrong_destination, 1);
+}
+
+#[test]
 fn a_node_reaches_a_network_behind_a_gateway() {
     // A (fd00::1, 10.42.0.1) routes 192.168.1.0/24 through B, which serves
     // it; B's rules allow everything to it
@@ -1464,7 +1477,6 @@ fn a_node_reaches_a_network_behind_a_gateway() {
             s.addresses = vec!["fd00::1/64", "10.42.0.1/24"];
             s.routes = vec![("192.168.1.0/24", "fd00::2")];
         } else {
-            s.serve = vec!["192.168.1.0/24"];
             s.rules = Rules {
                 inbound: vec![Rule {
                     protocol: Protocol::Any,

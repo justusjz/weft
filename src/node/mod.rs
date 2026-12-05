@@ -156,6 +156,11 @@ fn run_node(config_path: &Path) -> io::Result<()> {
         tun = devices[0].name()?.as_str();
         "started"
     );
+    let served = config.rules().served();
+    if !served.is_empty() {
+        // a rule with a broad local_cidrs makes us forward far: say so
+        log::info!(networks:% = served; "serving networks behind this node");
+    }
 
     let inputs = config.udp_sockets + config.tun_queues;
     // every I/O thread holds up to 32 receive buffers, plus work in flight
@@ -188,11 +193,11 @@ fn run_node(config_path: &Path) -> io::Result<()> {
         control: control_tx,
         handshakes: handshakes_tx,
         our_overlay,
-        addressing: Addressing {
-            own: PrefixSet::new(addresses.iter().map(|n| Prefix::host(n.addr()))),
-            served: PrefixSet::new(config.serve.iter().copied()),
-            routes: Routes::new(config.routes.iter().map(|r| (r.prefix, r.via))),
-        },
+        addressing: Addressing::new(
+            PrefixSet::new(addresses.iter().map(|n| Prefix::host(n.addr()))),
+            config.rules().served(),
+            Routes::new(config.routes.iter().map(|r| (r.prefix, r.via))),
+        ),
         mtu: usize::from(config.mtu),
         tun_uso: devices[0].udp_gso(),
         epoch: Instant::now(),
@@ -403,7 +408,6 @@ fn reload(
         ("sandbox", config.sandbox != running.sandbox),
         ("dns_servers", config.dns_servers != running.dns_servers),
         ("routes", config.routes != running.routes),
-        ("serve", config.serve != running.serve),
     ];
     for (name, changed) in restart {
         if changed {

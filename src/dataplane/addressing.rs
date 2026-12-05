@@ -3,6 +3,8 @@
 
 use std::net::{IpAddr, Ipv6Addr};
 
+use arc_swap::ArcSwap;
+
 use crate::util::prefix::{Prefix, PrefixSet};
 
 /// Networks behind other nodes, by gateway, for the packets that aren't
@@ -42,30 +44,46 @@ impl Routes {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Addressing {
     /// Our own addresses.
     pub own: PrefixSet,
     /// The networks behind us that peers may send to through us, and that
-    /// we forward packets from.
-    pub served: PrefixSet,
+    /// we forward packets from: those the firewall rules name in
+    /// `local_cidrs`. Changes when the rules are reloaded.
+    served: ArcSwap<PrefixSet>,
     pub routes: Routes,
 }
 
 impl Addressing {
-    /// Only our own addresses: no routes, nothing served.
-    pub fn own(own: PrefixSet) -> Addressing {
+    pub fn new(own: PrefixSet, served: PrefixSet, routes: Routes) -> Addressing {
         Addressing {
             own,
-            ..Addressing::default()
+            served: ArcSwap::from_pointee(served),
+            routes,
         }
+    }
+
+    /// Only our own addresses: no routes, nothing served.
+    pub fn own(own: PrefixSet) -> Addressing {
+        Addressing::new(own, PrefixSet::default(), Routes::default())
     }
 
     /// Whether packets to `addr` are for us (or a network we serve) when
     /// they arrive through a tunnel, and may come from us when we send
     /// them into one.
     pub fn is_local(&self, addr: IpAddr) -> bool {
-        self.own.contains(addr) || self.served.contains(addr)
+        // our own addresses, the common case, without touching `served`
+        self.own.contains(addr) || self.served.load().contains(addr)
+    }
+
+    pub fn served(&self) -> arc_swap::Guard<std::sync::Arc<PrefixSet>> {
+        self.served.load()
+    }
+
+    /// Control thread only: the networks we serve from now on.
+    pub fn set_served(&self, served: PrefixSet) {
+        self.served.store(served.into());
     }
 }
 
@@ -106,11 +124,11 @@ mod tests {
 
     #[test]
     fn local_addresses() {
-        let a = Addressing {
-            own: PrefixSet::new([Prefix::host(ip("fd00::1"))]),
-            served: PrefixSet::new(["192.168.1.0/24".parse().unwrap()]),
-            routes: Routes::default(),
-        };
+        let a = Addressing::new(
+            PrefixSet::new([Prefix::host(ip("fd00::1"))]),
+            PrefixSet::new(["192.168.1.0/24".parse().unwrap()]),
+            Routes::default(),
+        );
         assert!(a.is_local(ip("fd00::1")));
         assert!(a.is_local(ip("192.168.1.9")));
         assert!(!a.is_local(ip("192.168.2.9")));

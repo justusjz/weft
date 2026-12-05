@@ -184,10 +184,8 @@ Nodes can route networks that don't run Weft through other nodes: a node behind 
 lies (its gateway) serves it, and the nodes that want to reach it route it through the gateway.
 
 ```toml
-# on the gateway (fd00::5), with the network 192.168.100.0/24 on another interface
-serve = ["192.168.100.0/24"]
-
-# what peers may reach there: rules for served networks need local_cidrs
+# on the gateway (fd00::5), with the network 192.168.100.0/24 on another interface: staff may
+# reach HTTPS servers there, which makes the gateway serve the network
 [[inbound]]
 proto = "tcp"
 port = 443
@@ -202,14 +200,18 @@ via = "fd00::5"      # any of the gateway's addresses
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `serve` | none | Networks behind this node that peers may send to through it, and that it sends from into tunnels. Changes need a restart |
 | `[[routes]]` | none | Networks behind other nodes: `prefix` (with no host bits set) and `via`, any address of the gateway. Weft adds a route for each to the TUN device when it starts. Changes need a restart |
+
+A gateway serves the networks its firewall rules name in `local_cidrs` (see Firewall): peers may
+send to them through it, and it sends from them into tunnels, as far as the rules allow. Nothing
+else is needed, and nothing more is reachable: what a node serves and who may reach it are one
+setting. Weft logs the networks a node serves when it starts and when a reload changes them, so
+that a broad `local_cidrs` (e.g. `["0.0.0.0/0"]`, which makes the node forward to everything it
+can reach) doesn't go unnoticed.
 
 Trust in the gateway is configured only here, not in certificates: a node accepts packets from a
 routed network only through the tunnel to the gateway it routes that network through, and a
-gateway accepts packets to a network only if it serves it. On top of that, the gateway's firewall
-decides what reaches the network: rules without `local_cidrs` only apply to the gateway's own
-addresses, so nothing gets through to a served network until a rule names it.
+gateway accepts packets to a network only if it serves it.
 
 A packet goes to a peer whose own address it is for first, and only otherwise to a route's
 gateway; of several routes, the one with the longest prefix wins.
@@ -234,8 +236,12 @@ The operating system does the rest:
 All rules allow traffic; there are no deny rules.
 
 - Inbound, everything that no `[[inbound]]` rule allows is denied.
-- Outbound, everything is allowed as long as there is no `[[outbound]]` rule. With at least one,
-  everything else is denied.
+- Outbound, everything from this node's own addresses is allowed as long as there is no
+  `[[outbound]]` rule without `local_cidrs`. With at least one, everything else from them is
+  denied.
+- Networks behind the node (those named in `local_cidrs`) are closed in both directions but for
+  what rules allow: a gateway whose hosts only open connections to peers needs an outbound rule
+  for them, one whose hosts are only reached needs an inbound rule.
 - Replies to allowed connections are always allowed, in both directions (connection tracking).
 - ICMP errors (e.g. Packet Too Big, Fragmentation Needed) and fragments after the first one
   always pass, but only errors about packets that went through the same tunnel: between this
@@ -255,7 +261,7 @@ Each rule has these keys:
 | `port` | Destination port (TCP and UDP only): ours for inbound rules, the peer's for outbound rules. Absent: all ports |
 | `groups` | The rule applies to peers with any of these certificate groups |
 | `cidrs` | The rule applies to peers with any of their addresses in any of these prefixes (IPv4 or IPv6), e.g. `["fd00::/120"]` |
-| `local_cidrs` | Our side's address must be in one of these prefixes: the destination for inbound rules, the source for outbound rules, e.g. `["192.168.1.0/24"]`. Absent: one of this node's own addresses. So a rule without it never lets anything through to networks behind the node (see `serve`) |
+| `local_cidrs` | Our side's address must be in one of these prefixes: the destination for inbound rules, the source for outbound rules, e.g. `["192.168.1.0/24"]`. Absent: one of this node's own addresses. Prefixes that aren't the node's own are networks behind it, which it then serves (see External Routes) |
 
 A rule has either `groups` or `cidrs`, or neither (then it applies to every peer). To allow both
 some groups and some prefixes, write two rules.
@@ -298,8 +304,8 @@ error and keeps running with the old configuration. Otherwise:
 - A changed tunnel lifetime applies to new tunnels.
 
 These need a restart, and keep their old values until then (Weft logs a warning): `listen`,
-`tun_name`, `mtu`, `threads`, `udp_sockets`, `tun_queues`, `lock_memory`, `sandbox`, `routes`
-and `serve`. A new
+`tun_name`, `mtu`, `threads`, `udp_sockets`, `tun_queues`, `lock_memory`, `sandbox` and
+`routes`. A new
 certificate with other addresses is rejected; changing them needs a restart, too.
 
 ## Logs

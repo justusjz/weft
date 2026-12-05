@@ -56,10 +56,6 @@ pub struct Config {
     /// Networks behind other nodes, which we route through them.
     #[serde(default)]
     pub routes: Vec<Route>,
-    /// Networks behind us, which peers may send to through us (they need
-    /// firewall rules with `local_cidrs`, too).
-    #[serde(default, deserialize_with = "prefixes")]
-    pub serve: Vec<Prefix>,
     #[serde(default = "one")]
     pub threads: usize,
     #[serde(default = "one")]
@@ -207,7 +203,8 @@ pub struct FirewallRule {
     pub cidrs: Option<Vec<String>>,
     /// Our side's address must be in one of these prefixes (inbound: the
     /// destination, outbound: the source). Absent: one of our own
-    /// addresses; served networks need it.
+    /// addresses. Other prefixes are networks behind us, which we serve:
+    /// peers may send to them through us, and we from them.
     pub local_cidrs: Option<Vec<String>>,
 }
 
@@ -280,13 +277,6 @@ pub struct Route {
 
 fn prefix<'de, D: Deserializer<'de>>(d: D) -> Result<Prefix, D::Error> {
     String::deserialize(d)?.parse().map_err(D::Error::custom)
-}
-
-fn prefixes<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Prefix>, D::Error> {
-    Vec::<String>::deserialize(d)?
-        .iter()
-        .map(|p| p.parse().map_err(D::Error::custom))
-        .collect()
 }
 
 fn address<'de, D: Deserializer<'de>>(d: D) -> Result<Ipv6Addr, D::Error> {
@@ -432,12 +422,7 @@ impl Config {
             }
         }
         // the kernel only takes routes to networks
-        let prefixes = self
-            .routes
-            .iter()
-            .map(|r| r.prefix)
-            .chain(self.serve.iter().copied());
-        for prefix in prefixes {
+        for prefix in self.routes.iter().map(|r| r.prefix) {
             if prefix.network() != prefix {
                 return Err(format!(
                     "{prefix} isn't a network (host bits are set): did you mean {}?",

@@ -163,6 +163,23 @@ impl PrefixSet {
     pub fn contains(&self, addr: IpAddr) -> bool {
         self.0.iter().any(|p| p.contains(addr))
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Comma-separated, e.g. for logs.
+impl fmt::Display for PrefixSet {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        for (i, prefix) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(",")?;
+            }
+            write!(f, "{prefix}")?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -3,7 +3,8 @@
 # (A, B) and a host behind it (HA in 10.1.0.0/16 behind A, HB in
 # 10.2.0.0/16 behind B). The hosts don't run Weft: they reach each other
 # through the gateways, which route the other site's network through their
-# tunnel and serve their own. Needs no root, only user namespaces:
+# tunnel and serve their own (named in their firewall rules). Needs no
+# root, only user namespaces:
 #
 #   cargo build --release
 #   unshare -Urn scripts/e2e/routes.sh target/release/weft [THREADS] [SECONDS]
@@ -33,7 +34,6 @@ ca = ["$WORK/ca.crt"]
 threads = $THREADS
 # no CAP_IPC_LOCK in the user namespace, and too little memlock limit
 lock_memory = false
-serve = ["$ours"]
 
 [hosts]
 "$peer" = ["$peer_ip:4242"]
@@ -42,8 +42,13 @@ serve = ["$ours"]
 prefix = "$theirs"
 via = "$peer"
 
-# the other site may reach everything in ours
+# the other site may reach everything in ours, and ours everything there:
+# naming our network in local_cidrs makes us serve it
 [[inbound]]
+proto = "any"
+local_cidrs = ["$ours"]
+
+[[outbound]]
 proto = "any"
 local_cidrs = ["$ours"]
 CONF

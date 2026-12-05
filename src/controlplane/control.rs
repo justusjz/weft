@@ -676,6 +676,11 @@ impl Control {
         self.identity = identity;
         self.hosts = hosts.addrs;
         self.names.set(hosts.names, now);
+        let served = rules.served();
+        if **self.shared.addressing.served() != served {
+            log::info!(networks:% = served; "serving other networks now");
+            self.shared.addressing.set_served(served);
+        }
         self.rules = rules;
         // existing tunnels keep their lifetime
         self.timers = timers;
