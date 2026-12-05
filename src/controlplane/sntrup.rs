@@ -45,11 +45,34 @@ extern "C" fn weft_ntru_randombytes(out: *mut u8, len: c_longlong) {
     // SAFETY: the C code passes a buffer of `len` writable bytes
     let buf = unsafe { std::slice::from_raw_parts_mut(out, len) };
     #[cfg(test)]
-    if crate::controlplane::kat::fill_from_test_rng(buf) {
-        return;
-    }
-    if aws_lc_rs::rand::fill(buf).is_err() {
+    let filled = crate::controlplane::kat::fill_from_test_rng(buf);
+    #[cfg(not(test))]
+    let filled = false;
+    if !filled && aws_lc_rs::rand::fill(buf).is_err() {
         std::process::abort();
+    }
+    #[cfg(weft_valgrind)]
+    valgrind::secret(buf);
+}
+
+/// The constant-time check (`WEFT_VALGRIND=1`, see `vendor/README.md`): all
+/// randomness is secret, and memcheck reports every branch and memory
+/// access that depends on it, unless libntruprime declassified it.
+#[cfg(weft_valgrind)]
+mod valgrind {
+    unsafe extern "C" {
+        fn weft_ct_secret(p: *mut u8, len: usize);
+        fn weft_ct_public(p: *mut u8, len: usize);
+    }
+
+    pub fn secret(buf: &mut [u8]) {
+        // SAFETY: a client request about `buf`'s own bytes
+        unsafe { weft_ct_secret(buf.as_mut_ptr(), buf.len()) }
+    }
+
+    pub fn public(buf: &mut [u8]) {
+        // SAFETY: as above
+        unsafe { weft_ct_public(buf.as_mut_ptr(), buf.len()) }
     }
 }
 
@@ -244,6 +267,31 @@ mod tests {
                 })
                 .collect();
             assert!(results.iter().all(|r| *r == results[0]));
+        }
+    }
+
+    /// Run under valgrind: `scripts/sntrup-constant-time.sh`. Key
+    /// generation, encapsulation and decapsulation with secret randomness
+    /// and a secret key; only their outputs that are public anyway are
+    /// declassified before they're used.
+    #[cfg(weft_valgrind)]
+    #[test]
+    fn constant_time() {
+        use super::valgrind::public;
+        for build in builds() {
+            let (secret, mut public_key) = build.generate();
+            public(&mut public_key);
+            let (mut ciphertext, mut shared) = build.encapsulate(&public_key).unwrap();
+            public(&mut ciphertext);
+            let mut decapsulated = build.decapsulate(&secret, &ciphertext).unwrap();
+            // also a ciphertext that decapsulation rejects
+            ciphertext[0] ^= 1;
+            let mut rejected = build.decapsulate(&secret, &ciphertext).unwrap();
+            public(&mut shared[..]);
+            public(&mut decapsulated[..]);
+            public(&mut rejected[..]);
+            assert_eq!(decapsulated, shared);
+            assert_ne!(rejected, shared);
         }
     }
 

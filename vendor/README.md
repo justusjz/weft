@@ -80,9 +80,18 @@ Weft's own: `weft/randombytes.h` (randomness from Weft,
 
 Both variants reproduce PQClean's published known-answer checksum for
 sntrup1277 and give the same 100 NIST vectors as PQClean's independent
-implementation (SUPERCOP 20210604); they also agree on random inputs. What
-Weft doesn't run is libntruprime's own test suite, in particular its
-valgrind checks for secret-dependent branches and memory accesses.
+implementation (SUPERCOP 20210604); they also agree on random inputs.
+
+Weft doesn't run libntruprime's own test suite, but does its constant-time
+check the same way: `scripts/sntrup-constant-time.sh` builds with
+`WEFT_VALGRIND=1`, where libntruprime declassifies values that are public
+through valgrind (`include-build-valgrind/crypto_declassify.h`, copied
+unchanged) and Weft marks all randomness secret (`weft/valgrind/ct.c`), and
+runs key generation, encapsulation and decapsulation, in both variants,
+under memcheck, which fails on any branch or memory access that depends on
+secret data. CI runs it when the sntrup code or `build.rs` changes
+(`.github/workflows/sntrup-constant-time.yml`). Without the declassify
+hook it fails at once, so the check does see the C code's secrets.
 
 To update: unpack a newer release, rerun its `configure` (no `make` needed)
 to get the generated headers, copy the same implementations (or the ones

@@ -8,6 +8,8 @@ use std::{
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=vendor");
+    println!("cargo::rerun-if-env-changed=WEFT_VALGRIND");
+    println!("cargo::rustc-check-cfg=cfg(weft_valgrind)");
     hqc();
     ntruprime();
 }
@@ -136,11 +138,20 @@ fn ntruprime() {
         variants.push(("avx2", true));
     }
     let mut objects = Vec::new();
+    // the constant-time check (vendor/README.md): libntruprime declassifies
+    // through valgrind, and Rust marks randomness secret
+    let valgrind = env::var_os("WEFT_VALGRIND").is_some();
+    if valgrind {
+        println!("cargo::rustc-cfg=weft_valgrind");
+        let mut build = cc::Build::new();
+        build.file(dir.join("weft/valgrind/ct.c"));
+        objects.extend(build.compile_intermediates());
+    }
     for (variant, avx2) in variants {
         for (op, primitive, portable, avx) in PRIMITIVES {
             let implementation = if avx2 { avx } else { portable };
             let source_dir = dir.join(format!("crypto_{op}/{primitive}/{implementation}"));
-            let mut build = ntruprime_build(dir);
+            let mut build = ntruprime_build(dir, valgrind);
             // a directory of its own: the same files are compiled for both
             // variants, and their objects mustn't overwrite each other
             let out = PathBuf::from(env::var("OUT_DIR").unwrap())
@@ -174,7 +185,7 @@ fn ntruprime() {
         }
     }
     // cryptoint's optimization blockers, shared by both variants
-    let mut build = ntruprime_build(dir);
+    let mut build = ntruprime_build(dir, false);
     for name in [
         "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64",
     ] {
@@ -186,8 +197,12 @@ fn ntruprime() {
 
 /// The settings every libntruprime file is compiled with (its
 /// scripts-build/compile and compilers/ lists).
-fn ntruprime_build(dir: &Path) -> cc::Build {
+fn ntruprime_build(dir: &Path, valgrind: bool) -> cc::Build {
     let mut build = cc::Build::new();
+    if valgrind {
+        // ahead of include-build, so that its crypto_declassify.h wins
+        build.include(dir.join("include-build-valgrind"));
+    }
     build
         .opt_level(2)
         .flag("-fwrapv")
