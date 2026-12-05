@@ -27,9 +27,15 @@ const RESPONDER_CONTEXT: &[u8] = b"weft handshake v1 responder";
 const INITIATOR_CONTEXT: &[u8] = b"weft handshake v1 initiator";
 
 // Wire representations; all binary fields are CBOR byte strings.
+//
+// Message 1 and the body of message 2 ignore unknown fields, so that later
+// versions can add optional ones (see "Extensions" in
+// docs/wire-format.md): both signatures cover their exact bytes, so nobody
+// can add or strip fields on the way. The outer map of message 2 and
+// message 3 aren't covered by a signature by themselves, so they stay
+// strict.
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Message1 {
     version: u64,
     suite: u16,
@@ -58,7 +64,6 @@ struct Message2 {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Body2 {
     aead: u16,
     tunnel_id: u32,
@@ -85,6 +90,21 @@ fn encode<T: Serialize>(value: &T) -> Vec<u8> {
 
 fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, HandshakeError> {
     cbor::decode(bytes).ok_or(HandshakeError::Malformed)
+}
+
+/// Decode a message that ignores unknown fields (message 1, or the body of
+/// message 2) from its decoded CBOR value. It must be a map with distinct
+/// text keys: serde would take an integer key for the index of a field,
+/// which would give the same message a second encoding.
+fn from_map<T: serde::de::DeserializeOwned>(value: &ciborium::Value) -> Result<T, HandshakeError> {
+    let map = value.as_map().ok_or(HandshakeError::Malformed)?;
+    let mut keys = std::collections::HashSet::new();
+    for (key, _) in map {
+        if !key.as_text().is_some_and(|k| keys.insert(k)) {
+            return Err(HandshakeError::Malformed);
+        }
+    }
+    value.deserialized().map_err(|_| HandshakeError::Malformed)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -272,7 +292,7 @@ impl Initiator {
         now: u64,
     ) -> Result<(Vec<u8>, Established), HandshakeError> {
         let outer: Message2 = decode(message_2)?;
-        let body: Body2 = decode(&outer.body)?;
+        let body: Body2 = from_map(&decode(&outer.body)?)?;
         let peer = verify_certificate(&body.certificate, identity, now)?;
         // we may know the peer by any of its addresses
         if !peer.tbs().has_address(self.peer) {
@@ -363,7 +383,7 @@ pub fn respond(
     if version.is_none_or(|v| u64::try_from(v) != Ok(VERSION)) {
         return Err(HandshakeError::UnknownVersion);
     }
-    let m1: Message1 = decode(message_1)?;
+    let m1: Message1 = from_map(&value)?;
     let suite = Suite::from_id(m1.suite)
         .filter(|s| identity.accepted_suites.contains(s))
         .ok_or(HandshakeError::SuiteNotAccepted)?;

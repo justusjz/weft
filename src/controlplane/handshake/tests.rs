@@ -375,14 +375,86 @@ fn messages_use_byte_strings() {
     assert!(field("ephemeral_key").is_bytes());
     assert!(field("certificate").is_bytes());
     assert!(field("psk_id").is_bytes());
-    // unknown fields are rejected
-    let mut with_extra = value.clone();
-    if let ciborium::Value::Map(m) = &mut with_extra {
-        m.push(("extra".into(), 1.into()));
+}
+
+/// `value` (a map) with `(key, 1)` added.
+fn with_field(value: &ciborium::Value, key: ciborium::Value) -> Vec<u8> {
+    let mut value = value.clone();
+    if let ciborium::Value::Map(m) = &mut value {
+        m.push((key, 1.into()));
     }
+    encode(&value)
+}
+
+/// Message 1 and the body of message 2 ignore unknown text keys, which later
+/// versions may add. Both are signed, so nobody else can add them.
+#[test]
+fn unknown_fields_in_signed_messages_are_ignored() {
+    let p = pair();
+    let (initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
+    let value: ciborium::Value = decode(&m1).unwrap();
+    let extended = with_field(&value, "extension".into());
+    let (_, m2) = respond(&p.b, &extended, NOW, allow_all, || Some(2)).unwrap();
+    // added on the way: the responder signed a different message 1
     assert_eq!(
-        reject(&p.b, &encode(&with_extra), true),
-        HandshakeError::Malformed
+        initiator.handle_message_2(&p.a, &m2, NOW).err(),
+        Some(HandshakeError::BadSignature)
+    );
+    // integer keys (serde would read them as field indices), and duplicate
+    // keys, are malformed
+    let extended: ciborium::Value = decode(&extended).unwrap();
+    for key in [
+        ciborium::Value::from(10),
+        "version".into(),
+        "extension".into(),
+    ] {
+        assert_eq!(
+            reject(&p.b, &with_field(&extended, key), true),
+            HandshakeError::Malformed
+        );
+    }
+
+    // the same for the body of message 2, signed by the responder
+    let extend_body = |m1: &[u8], m2: &[u8], sign: bool| {
+        let outer: Message2 = decode(m2).unwrap();
+        let body = with_field(&decode(&outer.body).unwrap(), "extension".into());
+        let signature = if sign {
+            p.b.key.sign(RESPONDER_CONTEXT, &SUITE.hash(&[m1, &body]))
+        } else {
+            outer.signature
+        };
+        encode(&Message2 { body, signature })
+    };
+    let (initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
+    let (_, m2) = respond(&p.b, &m1, NOW, allow_all, || Some(2)).unwrap();
+    let signed = extend_body(&m1, &m2, true);
+    assert!(initiator.handle_message_2(&p.a, &signed, NOW).is_ok());
+    let (initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
+    let (_, m2) = respond(&p.b, &m1, NOW, allow_all, || Some(2)).unwrap();
+    let added_on_the_way = extend_body(&m1, &m2, false);
+    assert_eq!(
+        initiator
+            .handle_message_2(&p.a, &added_on_the_way, NOW)
+            .err(),
+        Some(HandshakeError::BadSignature)
+    );
+
+    // the outer map of message 2, and message 3, aren't signed by
+    // themselves, so they stay strict
+    let (initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
+    let (_, m2) = respond(&p.b, &m1, NOW, allow_all, || Some(2)).unwrap();
+    let extended = with_field(&decode(&m2).unwrap(), "extension".into());
+    assert_eq!(
+        initiator.handle_message_2(&p.a, &extended, NOW).err(),
+        Some(HandshakeError::Malformed)
+    );
+    let (initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
+    let (responder, m2) = respond(&p.b, &m1, NOW, allow_all, || Some(2)).unwrap();
+    let (m3, _) = initiator.handle_message_2(&p.a, &m2, NOW).unwrap();
+    let extended = with_field(&decode(&m3).unwrap(), "extension".into());
+    assert_eq!(
+        responder.handle_message_3(&extended).err(),
+        Some(HandshakeError::Malformed)
     );
 }
 
