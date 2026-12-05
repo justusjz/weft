@@ -810,11 +810,11 @@ impl Control {
     // --- handshakes ---------------------------------------------------
 
     /// Send a handshake packet, directly or through a relay.
-    fn send_packet(&self, packet: &[u8], endpoint: Endpoint) {
+    fn send_packet(&self, packet: &[u8], endpoint: Endpoint, now: Instant) {
         match endpoint {
             Endpoint::Udp(dst) => self.io.send_udp(packet, dst),
             Endpoint::Relay { relay, peer } => {
-                let tick = self.tick(Instant::now());
+                let tick = self.tick(now);
                 let sent = self.shared.table.with_overlay(&relay, |tunnel| {
                     let Endpoint::Udp(dst) = tunnel.endpoint() else {
                         return None;
@@ -830,7 +830,7 @@ impl Control {
         }
     }
 
-    fn flush(&mut self, id: &HandshakeId) {
+    fn flush(&mut self, id: &HandshakeId, now: Instant) {
         let Some(session) = self.sessions.get_mut(id) else {
             return;
         };
@@ -839,7 +839,7 @@ impl Control {
             packets.push(packet);
         }
         for (endpoint, packet) in packets {
-            self.send_packet(&packet, endpoint);
+            self.send_packet(&packet, endpoint, now);
         }
     }
 
@@ -896,7 +896,7 @@ impl Control {
         if let Some(received) = received {
             self.handle_message(&id, received.message, &received.data, now);
         }
-        self.flush(&id);
+        self.flush(&id, now);
     }
 
     /// A fragment of message 1 arrives on a new path for a handshake we're
@@ -919,7 +919,7 @@ impl Control {
         if let Some(responder) = responder
             && !relay_allows(&src, responder.peer().tbs().address())
         {
-            self.send_reject(id, REJECT_CERTIFICATE, src);
+            self.send_reject(id, REJECT_CERTIFICATE, src, now);
             return false;
         }
         session.transport.add_endpoint(src, token)
@@ -952,7 +952,7 @@ impl Control {
             },
             body: Body::Cookie,
         };
-        self.send_packet(&reply.to_vec(), src);
+        self.send_packet(&reply.to_vec(), src, now);
     }
 
     /// Decide whether an unknown handshake ID starts a new responder
@@ -1041,7 +1041,7 @@ impl Control {
         true
     }
 
-    fn send_reject(&self, id: HandshakeId, reason: u8, endpoint: Endpoint) {
+    fn send_reject(&self, id: HandshakeId, reason: u8, endpoint: Endpoint, now: Instant) {
         let packet = Packet {
             header: Header {
                 message: 1,
@@ -1050,7 +1050,7 @@ impl Control {
             },
             body: Body::Reject { reason },
         };
-        self.send_packet(&packet.to_vec(), endpoint);
+        self.send_packet(&packet.to_vec(), endpoint, now);
     }
 
     fn handle_message(&mut self, id: &HandshakeId, message: u8, data: &[u8], now: Instant) {
@@ -1109,9 +1109,9 @@ impl Control {
                         }
                         session.transport.send(message_2, now);
                         for e in wrong {
-                            self.send_reject(*id, REJECT_CERTIFICATE, e);
+                            self.send_reject(*id, REJECT_CERTIFICATE, e, now);
                         }
-                        self.flush(id);
+                        self.flush(id, now);
                     }
                     Err(e) => {
                         // anyone can send message 1
@@ -1123,7 +1123,7 @@ impl Control {
                         );
                         if let Some(reason) = e.reject_reason() {
                             for endpoint in endpoints {
-                                self.send_reject(*id, reason, endpoint);
+                                self.send_reject(*id, reason, endpoint, now);
                             }
                         }
                         self.sessions.remove(id);
@@ -1150,7 +1150,7 @@ impl Control {
                     Ok((message_3, established)) => {
                         session.transport.send(message_3, now);
                         let tunnel_id = session.tunnel_id.take().unwrap();
-                        self.flush(id);
+                        self.flush(id, now);
                         self.install(established, tunnel_id, endpoint, *id, true, now);
                     }
                     Err(e) => {
@@ -1183,7 +1183,7 @@ impl Control {
                     Ok(established) => {
                         let tunnel_id = session.tunnel_id.take().unwrap();
                         session.finished_at = Some(now);
-                        self.flush(id);
+                        self.flush(id, now);
                         self.install(established, tunnel_id, endpoint, *id, false, now);
                         self.deliver_early(tunnel_id, now);
                     }
@@ -1527,7 +1527,7 @@ impl Control {
         );
         self.peers.entry(peer).or_default().initiating.push(id);
         self.update_accepted_relays();
-        self.flush(&id);
+        self.flush(&id, now);
     }
 
     // --- tunnels -------------------------------------------------------
@@ -2023,7 +2023,7 @@ impl Control {
                     .finished_at
                     .is_some_and(|t| now >= t + self.timers.linger),
             };
-            self.flush(&id);
+            self.flush(&id, now);
             if failed {
                 self.fail(&id, None, now);
             } else if finished {
