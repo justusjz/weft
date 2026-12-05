@@ -184,7 +184,7 @@ impl Default for PeerRules {
 
 impl PeerRules {
     /// Everything (for tests and test mode).
-    #[cfg(any(test, feature = "insecure-test-mode"))]
+    #[cfg(any(test, fuzzing, feature = "insecure-test-mode"))]
     pub fn allow_all() -> PeerRules {
         PeerRules {
             inbound: AllowList(vec![(

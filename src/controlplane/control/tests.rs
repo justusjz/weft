@@ -1,6 +1,14 @@
 //! Tests that run two complete nodes (control thread, tunnel table, send
 //! and receive path) against each other on a simulated link, with a clock
 //! the test controls. Only TUN and sockets are replaced.
+//!
+//! With `cfg(fuzzing)`, the simulation also drives the stateful network
+//! fuzz target (`sim_fuzz`).
+
+#![cfg_attr(not(test), allow(dead_code))]
+
+#[cfg(fuzzing)]
+pub(crate) mod sim_fuzz;
 
 use std::{collections::HashSet, net::Ipv4Addr, sync::Mutex};
 
@@ -19,7 +27,7 @@ use crate::{
     },
     dataplane::{
         aead::{AeadAlgorithm, TAG_LEN},
-        buffer::{BufferPool, OUTPUT_BUF_SIZE, RECV_BUF_SIZE},
+        buffer::{OUTPUT_BUF_SIZE, RECV_BUF_SIZE},
         firewall::{Conntrack, Peers, Protocol, Rule},
         pending::PendingTable,
         rx::VIRTIO_NET_HDR_LEN,
@@ -120,6 +128,8 @@ struct Sim {
     /// Pairs of nodes whose direct path is broken: UDP between them is
     /// lost both ways (relayed datagrams pass, through the relay's path).
     cut: Vec<(usize, usize)>,
+    /// Nodes that are switched off: they neither run nor receive.
+    off: Vec<usize>,
 }
 
 #[derive(Clone)]
@@ -312,6 +322,29 @@ fn make_settings(spec: &NodeSpec) -> Settings {
 }
 
 fn make_node(cas: &[SigningKey], spec: NodeSpec, start: Instant) -> Node {
+    make_node_at(cas, spec, start, start)
+}
+
+/// The buffer pools of a new node: receive buffers (for the pending
+/// table) and output buffers.
+#[cfg(not(fuzzing))]
+fn pools() -> (
+    &'static crate::dataplane::buffer::BufferPool,
+    &'static crate::dataplane::buffer::BufferPool,
+) {
+    use crate::dataplane::buffer::BufferPool;
+    (
+        BufferPool::new(64, RECV_BUF_SIZE),
+        BufferPool::new(64, OUTPUT_BUF_SIZE),
+    )
+}
+
+#[cfg(fuzzing)]
+use sim_fuzz::pools;
+
+/// A node of a simulation that started at `start`, (re)started at `now`.
+fn make_node_at(cas: &[SigningKey], spec: NodeSpec, start: Instant, now: Instant) -> Node {
+    let (recv_pool, output_pool) = pools();
     let overlay: Ipv6Addr = spec.overlay.parse().unwrap();
     let identity = make_identity(cas, &spec);
     assert_eq!(identity.certificate.tbs().address(), overlay);
@@ -321,8 +354,8 @@ fn make_node(cas: &[SigningKey], spec: NodeSpec, start: Instant) -> Node {
         table: TunnelTable::new(),
         conntrack: Conntrack::new(1024, 1024),
         relay: Default::default(),
-        pending: PendingTable::new(BufferPool::new(64, RECV_BUF_SIZE), 16),
-        output_pool: BufferPool::new(64, OUTPUT_BUF_SIZE),
+        pending: PendingTable::new(recv_pool, 16),
+        output_pool,
         control: control_tx,
         handshakes: handshakes_tx,
         our_overlay: overlay,
@@ -354,7 +387,7 @@ fn make_node(cas: &[SigningKey], spec: NodeSpec, start: Instant) -> Node {
             Box::new(io.clone()),
             make_settings(&spec),
             Some(Box::new(RecordLookups(lookups.clone()))),
-            start,
+            now,
         ),
         lookups,
         spec,
@@ -417,6 +450,7 @@ impl Sim {
             drop: None,
             tamper: None,
             cut: Vec::new(),
+            off: Vec::new(),
         }
     }
 
@@ -545,6 +579,11 @@ impl Sim {
 
     /// Let node `i`'s control thread handle its events and timers.
     fn pump(&mut self, i: usize) {
+        #[cfg(fuzzing)]
+        sim_fuzz::context(i, self.elapsed());
+        if self.off.contains(&i) {
+            return;
+        }
         let now = self.now;
         let node = &mut self.nodes[i];
         let events = std::iter::from_fn(|| node.events.try_recv().ok());
@@ -617,6 +656,11 @@ impl Sim {
     }
 
     fn deliver(&mut self, to: usize, src: Endpoint, wire: Wire) {
+        #[cfg(fuzzing)]
+        sim_fuzz::context(to, self.elapsed());
+        if self.off.contains(&to) {
+            return;
+        }
         let node = &self.nodes[to];
         if node.restricted && !node.opened.contains(&src.remote().unwrap()) {
             return;
@@ -670,7 +714,10 @@ impl Sim {
                 self.pump(i);
             }
             let next_packet = self.in_flight.iter().map(|(t, ..)| *t).min();
-            let next_timer = self.nodes.iter().map(|n| n.control.next_deadline()).min();
+            let next_timer = (self.nodes.iter().enumerate())
+                .filter(|(i, _)| !self.off.contains(i))
+                .map(|(_, n)| n.control.next_deadline())
+                .min();
             let Some(next) = [next_packet, next_timer].into_iter().flatten().min() else {
                 break;
             };

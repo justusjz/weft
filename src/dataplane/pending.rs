@@ -94,6 +94,13 @@ impl PendingTable {
         drop(self.take(peer));
     }
 
+    /// The pool its copies come from (for the fuzz harness, which reuses
+    /// pools across runs).
+    #[cfg(fuzzing)]
+    pub fn pool(&self) -> &'static BufferPool {
+        self.pool
+    }
+
     #[cfg(test)]
     pub fn contains(&self, peer: &Ipv6Addr) -> bool {
         self.peers.pin().contains_key(peer)

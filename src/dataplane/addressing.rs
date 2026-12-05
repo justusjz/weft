@@ -65,6 +65,7 @@ impl Addressing {
     }
 
     /// Only our own addresses: no routes, nothing served.
+    #[cfg_attr(fuzzing, allow(dead_code))]
     pub fn own(own: PrefixSet) -> Addressing {
         Addressing::new(own, PrefixSet::default(), Routes::default())
     }

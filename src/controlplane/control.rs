@@ -2551,5 +2551,6 @@ impl Control {
     }
 }
 
-#[cfg(test)]
-mod tests;
+// also for the stateful network fuzz target (tests/sim_fuzz.rs)
+#[cfg(any(test, fuzzing))]
+pub(crate) mod tests;

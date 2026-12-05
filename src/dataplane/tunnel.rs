@@ -276,7 +276,7 @@ impl DataTunnel {
         self.id
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, fuzzing))]
     pub fn remote_id(&self) -> TunnelId {
         self.remote_id
     }

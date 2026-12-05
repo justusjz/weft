@@ -46,7 +46,7 @@ pub enum Endpoint {
 }
 
 impl Endpoint {
-    #[cfg(test)]
+    #[cfg(any(test, fuzzing))]
     pub fn new(remote: SocketAddr, local: Option<IpAddr>) -> Endpoint {
         Endpoint::Udp(UdpEndpoint::new(remote, local))
     }

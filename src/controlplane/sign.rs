@@ -216,7 +216,7 @@ enum Inner {
 
 impl SigningKey {
     /// Generate a new key for the default algorithm.
-    #[cfg(test)]
+    #[cfg(any(test, fuzzing))]
     pub fn generate() -> SigningKey {
         Self::generate_for(MLDSA44_ED25519).expect("the default algorithm is known")
     }

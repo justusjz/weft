@@ -61,3 +61,52 @@ path = "fuzz_targets/dns.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "net"
+path = "fuzz_targets/net.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "datapath"
+path = "fuzz_targets/datapath.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "replay"
+path = "fuzz_targets/replay.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "handshake"
+path = "fuzz_targets/handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "files"
+path = "fuzz_targets/files.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gro"
+path = "fuzz_targets/gro.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "initiator"
+path = "fuzz_targets/initiator.rs"
+test = false
+doc = false
+bench = false
