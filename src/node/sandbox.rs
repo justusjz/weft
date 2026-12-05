@@ -47,7 +47,7 @@ pub fn config_dir(config_path: &Path) -> io::Result<PathBuf> {
     Ok(path.parent().unwrap_or(Path::new("/")).to_path_buf())
 }
 
-/// Check that all files the configuration refers to lie beneath `dir`
+/// Check that all files the configuration refers to (not inline values) lie beneath `dir`
 /// (after resolving symlinks): the sandbox can't read anything else, so a
 /// reload would fail later.
 pub fn check_files(config: &Config, dir: &Path) -> io::Result<()> {
@@ -55,7 +55,8 @@ pub fn check_files(config: &Config, dir: &Path) -> io::Result<()> {
         .into_iter()
         .chain(&config.ca)
         .chain(&config.psk)
-        .chain(&config.accepted_psks);
+        .chain(&config.accepted_psks)
+        .filter_map(|source| source.path());
     for file in files {
         let resolved = file
             .canonicalize()

@@ -2,11 +2,13 @@
 
 use std::{
     collections::BTreeMap,
+    fmt, io,
     net::{IpAddr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Deserializer, de::Error};
+use zeroize::Zeroizing;
 
 use crate::{
     controlplane::{
@@ -17,7 +19,7 @@ use crate::{
     },
     dataplane::aead::AeadAlgorithm,
     dataplane::firewall::{self, Peers, Rule, Rules},
-    node::dns,
+    node::{dns, files},
     util::prefix::{Prefix, to_mapped},
 };
 
@@ -26,11 +28,11 @@ use crate::{
 pub struct Config {
     /// Underlay address to listen on.
     pub listen: SocketAddr,
-    pub certificate: PathBuf,
-    pub key: PathBuf,
+    pub certificate: Source,
+    pub key: Source,
     /// Trusted CAs.
     #[serde(default)]
-    pub ca: Vec<PathBuf>,
+    pub ca: Vec<Source>,
     /// IDs of certificates trusted without a CA (pinned), signed or not.
     #[serde(default, deserialize_with = "hashes")]
     pub trusted: Vec<[u8; 32]>,
@@ -94,11 +96,11 @@ pub struct Config {
     pub aeads: Vec<AeadAlgorithm>,
     /// The network's pre-shared key file, sent in handshakes we start (and
     /// accepted in handshakes peers start).
-    pub psk: Option<PathBuf>,
+    pub psk: Option<Source>,
     /// Further pre-shared keys accepted in handshakes peers start, e.g.
     /// while the network changes its PSK.
     #[serde(default)]
-    pub accepted_psks: Vec<PathBuf>,
+    pub accepted_psks: Vec<Source>,
     /// Never complete a handshake without a PSK; the default if `psk` is
     /// set (see `require_psk()`).
     require_psk: Option<bool>,
@@ -123,6 +125,69 @@ pub struct Config {
     /// What happens to packets the outbound rules don't allow.
     #[serde(default)]
     pub outbound_action: Action,
+}
+
+/// Where a certificate, key, CA or PSK comes from: a file, or PEM text
+/// right in the configuration (a value starting with `-----BEGIN`, which
+/// no sensible path does).
+#[derive(PartialEq, Eq)]
+pub enum Source {
+    File(PathBuf),
+    Inline(Zeroizing<String>),
+}
+
+impl Source {
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Source::File(path) => Some(path),
+            Source::Inline(_) => None,
+        }
+    }
+
+    /// For messages: the path, or `inline <what>`.
+    pub fn describe(&self, what: &str) -> String {
+        match self {
+            Source::File(path) => path.display().to_string(),
+            Source::Inline(_) => format!("inline {what}"),
+        }
+    }
+
+    /// The text, from the file or the configuration.
+    pub fn read(&self) -> io::Result<String> {
+        match self {
+            Source::File(path) => files::read(path),
+            Source::Inline(text) => Ok(text.to_string()),
+        }
+    }
+
+    /// The text of a secret, wiped when dropped.
+    pub fn read_secret(&self) -> io::Result<Zeroizing<String>> {
+        match self {
+            Source::File(path) => files::read_secret(path),
+            Source::Inline(text) => Ok(text.clone()),
+        }
+    }
+}
+
+// inline secrets must not end up in debug output
+impl fmt::Debug for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Source::File(path) => path.fmt(f),
+            Source::Inline(_) => f.write_str("<inline>"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Source {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = Zeroizing::new(String::deserialize(d)?);
+        if text.trim_start().starts_with("-----BEGIN") {
+            Ok(Source::Inline(text))
+        } else {
+            Ok(Source::File(PathBuf::from(text.as_str())))
+        }
+    }
 }
 
 /// A blocklist entry: a certificate ID or a key fingerprint (both as shown
@@ -465,7 +530,10 @@ impl Config {
     }
 
     pub fn load(path: &Path) -> Result<Config, String> {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        // may hold inline secrets
+        let text = Zeroizing::new(
+            std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?,
+        );
         Config::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
@@ -561,12 +629,20 @@ impl Config {
         Ok(())
     }
 
-    /// The blocklist.
+    /// Whether the configuration itself holds a secret: an inline key or PSK.
+    pub fn has_inline_secrets(&self) -> bool {
+        std::iter::once(&self.key)
+            .chain(&self.psk)
+            .chain(&self.accepted_psks)
+            .any(|s| s.path().is_none())
+    }
+
     /// Whether handshakes need a PSK: by default, if we have one.
     pub fn require_psk(&self) -> bool {
         self.require_psk.unwrap_or(self.psk.is_some())
     }
 
+    /// The blocklist.
     pub fn blocklist(&self) -> Blocklist {
         let mut blocklist = Blocklist::default();
         for entry in &self.blocked {
@@ -735,7 +811,7 @@ groups = ["databases"]
     fn parses_the_documented_example() {
         let c = Config::parse(EXAMPLE).unwrap();
         assert_eq!(c.listen, "[::]:4242".parse().unwrap());
-        assert_eq!(c.ca, [PathBuf::from("/etc/weft/ca.crt")]);
+        assert_eq!(c.ca, [Source::File(PathBuf::from("/etc/weft/ca.crt"))]);
         assert_eq!(c.threads, 4);
         assert_eq!(c.log_level, log::LevelFilter::Debug);
         assert_eq!(
@@ -1105,5 +1181,29 @@ not_after = 2027-06-01T12:00:00+02:00
         assert!(with("trusted = []").is_err());
         assert!(with(&format!("trusted = [\"{}\"]", &id[2..])).is_err());
         assert!(with("trusted = [\"not hex\"]").is_err());
+    }
+
+    #[test]
+    fn inline_values_or_paths() {
+        let pem = "-----BEGIN WEFT CERTIFICATE-----\nAAAA\n-----END WEFT CERTIFICATE-----\n";
+        let c = Config::parse(&format!(
+            "listen = \"[::]:4242\"\ncertificate = \"\"\"\n{pem}\"\"\"\nkey = \"a.key\"\n\
+             ca = [\"ca.crt\", \"\"\"\n  {pem}\"\"\"]\naccepted_psks = [\"old.psk\"]\n"
+        ))
+        .unwrap();
+        assert_eq!(c.certificate.read().unwrap(), pem);
+        assert_eq!(c.key, Source::File("a.key".into()));
+        assert_eq!(c.ca[0], Source::File("ca.crt".into()));
+        assert!(c.ca[1].path().is_none());
+        assert_eq!(c.ca[1].describe("CA"), "inline CA");
+        // an inline certificate or CA isn't a secret
+        assert!(!c.has_inline_secrets());
+        let c = Config::parse(&format!(
+            "listen = \"[::]:4242\"\ncertificate = \"a.crt\"\nkey = \"a.key\"\nca = [\"ca.crt\"]\n\
+             accepted_psks = [\"old.psk\", \"{}\"]\n",
+            pem.replace('\n', "\\n")
+        ))
+        .unwrap();
+        assert!(c.has_inline_secrets());
     }
 }

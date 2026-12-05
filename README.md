@@ -116,7 +116,7 @@ The node needs `CAP_NET_ADMIN` for its TUN device, and `CAP_IPC_LOCK` to lock it
 keys can't end up in swap (or root for both). Without `CAP_IPC_LOCK`, it refuses to start unless
 `lock_memory = false` is set. Once it's set up, it drops its capabilities and sandboxes itself
 (Landlock and seccomp), so its certificate, key and CA files must be in the configuration file's
-directory. See [docs/configuration.md](docs/configuration.md) for the configuration file.
+directory, or inline in the configuration file itself. See [docs/configuration.md](docs/configuration.md) for the configuration file.
 
 ## Docker
 

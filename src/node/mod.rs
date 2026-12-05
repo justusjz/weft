@@ -46,11 +46,8 @@ use crate::{
         worker::{self, Shared},
     },
     node::{
-        config::{Config, Sandbox},
-        files::{
-            LABEL_PRIVATE_KEY, decode_ca, decode_certificate, decode_key, decode_psk, read,
-            read_secret,
-        },
+        config::{Config, Sandbox, Source},
+        files::{LABEL_PRIVATE_KEY, decode_ca, decode_certificate, decode_key, decode_psk},
     },
 };
 
@@ -73,12 +70,12 @@ fn invalid(msg: impl Into<String>) -> io::Error {
 /// Load our identity: certificate, key, CAs, pins and blocklist. Checks that they fit
 /// together, so that misconfigurations show up at startup.
 fn load_identity(config: &Config) -> io::Result<Identity> {
-    let certificate = decode_certificate(&read(&config.certificate)?)?;
-    let key = decode_key(LABEL_PRIVATE_KEY, &read_secret(&config.key)?)?;
+    let certificate = decode_certificate(&config.certificate.read()?)?;
+    let key = decode_key(LABEL_PRIVATE_KEY, &config.key.read_secret()?)?;
     let anchors = config
         .ca
         .iter()
-        .map(|path| decode_ca(&read(path)?))
+        .map(|source| decode_ca(&source.read()?))
         .collect::<io::Result<Vec<_>>>()?;
     let anchors = TrustAnchors::new(anchors)
         .with_pinned(config.trusted.iter().copied())
@@ -97,13 +94,14 @@ fn load_identity(config: &Config) -> io::Result<Identity> {
     if certificate.tbs().public_key != *key.public_key() {
         return Err(invalid("the key doesn't belong to the certificate"));
     }
-    let load_psk = |path: &Path| {
-        decode_psk(&read_secret(path)?).map_err(|e| invalid(format!("{}: {e}", path.display())))
+    let load_psk = |source: &Source| {
+        decode_psk(&source.read_secret()?)
+            .map_err(|e| invalid(format!("{}: {e}", source.describe("PSK"))))
     };
-    let send = config.psk.as_deref().map(load_psk).transpose()?;
+    let send = config.psk.as_ref().map(load_psk).transpose()?;
     let mut accepted: Vec<Psk> = send.iter().map(Psk::duplicate).collect();
-    for path in &config.accepted_psks {
-        let psk = load_psk(path)?;
+    for source in &config.accepted_psks {
+        let psk = load_psk(source)?;
         if !accepted.iter().any(|p| p.id() == psk.id()) {
             accepted.push(psk);
         }
@@ -121,6 +119,24 @@ fn load_identity(config: &Config) -> io::Result<Identity> {
             require: config.require_psk(),
         },
     })
+}
+
+/// Warn if the configuration holds a secret but others may read it. Only
+/// a warning, since Weft never checked this before.
+fn warn_if_readable(path: &Path, config: &Config) {
+    use std::os::unix::fs::PermissionsExt;
+    if !config.has_inline_secrets() {
+        return;
+    }
+    if let Ok(meta) = std::fs::metadata(path)
+        && meta.permissions().mode() & 0o077 != 0
+    {
+        log::warn!(
+            file:% = path.display(),
+            mode = format!("{:o}", meta.permissions().mode() & 0o777).as_str();
+            "the configuration holds an inline key or PSK, but others can read it: chmod 600 it"
+        );
+    }
 }
 
 /// Keep secrets out of swap and core dumps. Runs before any secret is loaded.
@@ -154,6 +170,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
 fn run_node(config_path: &Path) -> io::Result<()> {
     let config = Config::load(config_path).map_err(invalid)?;
     logging::set_level(config.log_level);
+    warn_if_readable(config_path, &config);
     protect_memory(config.lock_memory)?;
     let config_dir = sandbox::config_dir(config_path)?;
     if config.sandbox.enabled() {
@@ -412,6 +429,7 @@ fn reload(
     dns_running: bool,
 ) -> io::Result<Reload> {
     let config = Config::load(path).map_err(invalid)?;
+    warn_if_readable(path, &config);
     if config.has_host_names() && !dns_running {
         return Err(invalid(
             "[hosts] has host names now: the DNS client for them only starts with Weft, so this \
@@ -449,4 +467,70 @@ fn reload(
         identity,
         settings: settings(&config),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::controlplane::{
+        cert::{Certificate, Tbs, TrustAnchor},
+        sign::SigningKey,
+    };
+    use crate::node::files::{encode_ca, encode_certificate, encode_key, encode_psk};
+
+    /// A whole identity inline in the configuration, or mixed with files.
+    #[test]
+    fn inline_and_mixed_identities() {
+        let ca_key = SigningKey::generate();
+        let ca = encode_ca(&TrustAnchor {
+            public_key: ca_key.public_key().clone(),
+            name: None,
+            not_after: None,
+        });
+        let key = SigningKey::generate();
+        let cert = Certificate::issue(
+            Tbs {
+                name: "web1".into(),
+                addresses: vec!["fd00::2/64".parse().unwrap()],
+                groups: vec![],
+                issued_at: 0,
+                not_after: cli::now() + 86_400,
+                public_key: key.public_key().clone(),
+            },
+            &ca_key,
+        );
+        let psk = Psk::generate();
+        let key_text = encode_key(LABEL_PRIVATE_KEY, &key);
+        let config = |ca: &str| {
+            Config::parse(&format!(
+                "listen = \"[::]:4242\"\ncertificate = \"\"\"\n{}\"\"\"\nkey = \"\"\"\n{}\"\"\"\n\
+                 ca = [{ca}]\npsk = \"\"\"\n{}\"\"\"\n",
+                encode_certificate(&cert),
+                *key_text,
+                *encode_psk(&psk),
+            ))
+            .unwrap()
+        };
+
+        let inline = config(&format!("\"\"\"\n{ca}\"\"\""));
+        assert!(inline.has_inline_secrets());
+        // nothing for the sandbox to check
+        sandbox::check_files(&inline, Path::new("/nonexistent")).unwrap();
+        let identity = load_identity(&inline).unwrap();
+        assert_eq!(identity.certificate, cert);
+        assert_eq!(identity.psk.send.unwrap().id(), psk.id());
+        // inline secrets stay out of debug output
+        assert!(!format!("{inline:?}").contains("PRIVATE KEY"));
+
+        let dir = std::env::temp_dir().join(format!("weft-inline-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca_path = dir.join("ca.crt");
+        std::fs::write(&ca_path, &ca).unwrap();
+        let mixed = config(&format!("{:?}", ca_path.display().to_string()));
+        assert_eq!(mixed.ca[0].path(), Some(ca_path.as_path()));
+        load_identity(&mixed).unwrap();
+        sandbox::check_files(&mixed, &dir.canonicalize().unwrap()).unwrap();
+        assert!(sandbox::check_files(&mixed, Path::new("/nonexistent")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -61,8 +61,31 @@ TOML.
 | `sandbox` | `true` | Drop capabilities and enter a sandbox after startup (see below); `"log"` only logs forbidden system calls; turn off only for debugging |
 | `log_level` | `"info"` | Least severe log messages to show: `"error"`, `"warn"`, `"info"` or `"debug"` (see "Logs") |
 
-Weft locks all its memory at startup (about 100 MB, mostly packet buffers), before it reads its
-key, and refuses to start if it can't: that needs `CAP_IPC_LOCK` or root (Docker: `--cap-add
+`certificate`, `key`, `ca`, `psk` and `accepted_psks` each take either a file name or the
+file's contents (anything starting with `-----BEGIN`), so the whole node can fit into a single
+file. File names and inline values can be mixed freely, e.g. an inline certificate and CA with
+the key in its own file. TOML's multi-line strings hold them as they are:
+
+```toml
+key = """
+-----BEGIN WEFT PRIVATE KEY-----
+...
+-----END WEFT PRIVATE KEY-----
+"""
+ca = ["""
+-----BEGIN WEFT CA-----
+...
+-----END WEFT CA-----
+""", "old-ca.crt"]
+```
+
+With an inline key or pre-shared key, the configuration file is itself a secret: Weft warns at
+startup and on reload if others can read it (`chmod 600` it). Inline values are reloaded with
+the rest of the configuration. An inline key is read along with the configuration, just before
+Weft locks its memory, and the copy read from the file is wiped right after parsing.
+
+Weft locks all its memory at startup (about 100 MB, mostly packet buffers), before it reads its key
+files, and refuses to start if it can't: that needs `CAP_IPC_LOCK` or root (Docker: `--cap-add
 IPC_LOCK`), or a high enough memlock limit. Only on machines where swapping is acceptable (no
 swap, or encrypted swap) should `lock_memory = false` be set; Weft then warns at startup. Either
 way, Weft's memory is kept out of core dumps.
@@ -71,7 +94,7 @@ Once its TUN device and sockets exist, Weft drops all capabilities (except `CAP_
 memory is locked) and sandboxes itself: with Landlock (Linux 5.13 or later), it can only read
 files in the configuration file's directory and its subdirectories, and with seccomp, it can only
 make the system calls it needs while running; any other kills it. So the certificate, key, CA
-and pre-shared key files must lie in that directory (symlinks are resolved): Weft checks this at startup and on
+and pre-shared key files (unless they're inline) must lie in that directory (symlinks are resolved): Weft checks this at startup and on
 reload. Weft refuses to start if it can't enter the sandbox.
 
 With `sandbox = "log"`, everything stays the same, except that seccomp doesn't kill Weft on a
