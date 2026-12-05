@@ -5,16 +5,21 @@ begin
  * Symbolic model of the Weft handshake (docs/wire-format.md, "Handshake").
  *
  *   1. I -> R: offered AEADs, timestamp, tunnel ID, responder address,
- *              ephemeral public key, I's certificate
- *   2. R -> I: body = (AEAD, tunnel ID, ciphertext, R's certificate),
- *              R's signature over H(msg1, body)
+ *              PSK ID, ephemeral public key, I's certificate
+ *   2. R -> I: body = (AEAD, tunnel ID, ciphertext, R's certificate,
+ *              whether R used the PSK), R's signature over H(msg1, body)
  *   3. I -> R: I's signature over H(msg1, msg2)
  *
  * The rules are named after the functions in src/controlplane/handshake.rs.
  *
  * Run with:
  *
- *   tamarin-prover interactive verification/
+ *   tamarin-prover interactive --stop-on-trace=SEQDFS verification/
+ *
+ * SEQDFS searches exists-trace lemmas strictly depth-first, in the order
+ * Tamarin proposes goals and cases. The default (DFS) searches differently
+ * and is much slower here: executable_twice takes about 5 s with SEQDFS
+ * and over a minute with DFS. All lemmas take about 20 s.
  *
  * verification/mutants.py checks that the lemmas can fail: it weakens the
  * protocol in several ways and expects specific lemmas to be falsified.
@@ -77,6 +82,26 @@ begin
  * - Not modeled: that the initiator verifies R's signature before
  *   decapsulating (it only matters computationally, against malicious
  *   ciphertexts).
+ * - Pre-shared keys: each network may have any number of PSKs (several
+ *   during a rotation); responders accept all of them. Which PSK a node
+ *   sends and whether it requires one (its policy) is chosen per handshake
+ *   rather than per node, which only gives the attacker more freedom; any
+ *   policy other than 'optional' means "required". Likewise, an optional
+ *   responder may go without the PSK even if it knows the initiator's.
+ *   Every PSK value comes from PSK_Setup. A handshake without a PSK uses a
+ *   PSK the attacker knows (revealed before, see the psk_*_nopsk
+ *   restrictions): its salt and PSK ID stand for the plain "weft v1" salt
+ *   and the empty PSK ID, which changes nothing symbolically. Likewise, a
+ *   node without a PSK is one whose PSK was revealed. That way, every
+ *   handshake rule exists only once (two variants each would double the
+ *   cases of every proof), and there is only one source of PSK values;
+ *   restrictions encode which choices are allowed, as implications without
+ *   disjunctions, so that they don't split cases either. Insiders aren't
+ *   given the PSK automatically: the PSK lemmas condition on it not being
+ *   revealed, which covers them too. That
+ *   HMAC is a dual PRF (the keys stay secret if either the PSK or the KEM
+ *   holds) is a computational assumption outside this model, like the KEM
+ *   combiner.
  */
 
 builtins: hashing, signing
@@ -105,12 +130,15 @@ macros:
   responderSigned(m1, body) = <'weft handshake v1 responder', h(<m1, body>)>,
   initiatorSigned(m1, m2) = <'weft handshake v1 initiator', h(<m1, m2>)>,
 
+  pskId(psk) = h(<'weft psk id', psk>),
+
   // the key schedule, with th = h(<m1, m2>): what the initiator signs
-  // (message 3 adds nothing the keys need, see docs/wire-format.md)
-  keyIR(sharedSecret, th) =
-    expand(extract('weft v1', sharedSecret), <'weft v1 initiator to responder', th>),
-  keyRI(sharedSecret, th) =
-    expand(extract('weft v1', sharedSecret), <'weft v1 responder to initiator', th>)
+  // (message 3 adds nothing the keys need, see docs/wire-format.md), and
+  // a revealed psk without a PSK
+  keyIR(psk, sharedSecret, th) =
+    expand(extract(<'weft v1', psk>, sharedSecret), <'weft v1 initiator to responder', th>),
+  keyRI(psk, sharedSecret, th) =
+    expand(extract(<'weft v1', psk>, sharedSecret), <'weft v1 responder to initiator', th>)
 
 /* ---------------------------------------------------------------- Setup */
 
@@ -140,6 +168,39 @@ rule Insider_Setup:
   --[ Certified(pk(~caKey), $E, publicKey), Insider(pk(~caKey), $E) ]->
   [ Out(sign(certificateSigned($E, publicKey), ~caKey)) ]
 
+// A pre-shared key of a network; Reveal_PSK leaks it.
+rule PSK_Setup:
+  [ Fr(~psk), !CA(~caKey) ]
+  --[ PSKSetup(pk(~caKey), ~psk) ]->
+  [ !PSK(pk(~caKey), ~psk) ]
+
+// The responder uses the initiator's PSK if it accepts it.
+restriction psk_respond_psk:
+  "All id psk policy #i. PskRespond(id, psk, 'psk', policy) @ #i ==> id = h(<'weft psk id', psk>)"
+
+// Without a PSK, the responder continues only if it doesn't require one,
+// with a PSK the attacker knows (see the header).
+restriction psk_respond_nopsk:
+  "All id psk used policy #i. PskRespond(id, psk, used, policy) @ #i & not (used = 'psk')
+   ==> used = 'nopsk' & policy = 'optional' & (Ex #r. RevealPSK(psk) @ #r & #r < #i)"
+
+// Without a PSK, all handshakes in a network use the same (revealed) PSK,
+// which stands for the constant "weft v1" salt: otherwise, two sides of a
+// handshake could derive different keys from the same transcript.
+restriction nopsk_unique:
+  "All net p1 p2 #i #j. PskUse(net, p1, 'nopsk') @ #i & PskUse(net, p2, 'nopsk') @ #j
+   ==> p1 = p2"
+
+// The initiator uses its own PSK if the responder did.
+restriction psk_accept_psk:
+  "All own psk policy #i. PskAccept(own, psk, 'psk', policy) @ #i ==> psk = own"
+
+// Without a PSK, the initiator continues only if it doesn't require one,
+// with a PSK the attacker knows.
+restriction psk_accept_nopsk:
+  "All own psk used policy #i. PskAccept(own, psk, used, policy) @ #i & not (used = 'psk')
+   ==> used = 'nopsk' & policy = 'optional' & (Ex #r. RevealPSK(psk) @ #r & #r < #i)"
+
 /* ------------------------------------------------------------ Handshake */
 
 /*
@@ -147,7 +208,8 @@ rule Insider_Setup:
  * their keys, the AEAD offer and
  * choice, the ephemeral public key ek, the ciphertext ct, and (once known)
  * the transcript hash th and the keys. ek and ct identify a handshake for
- * the reveal rules.
+ * the reveal rules. The PSK choices are in separate actions (RChoice, IPsk,
+ * RPsk), so that the lemmas without PSKs stay as they are.
  *
  * The rules that check signatures trigger Tamarin's "Message Derivation
  * Checks" warning for skA/skB. That's expected: they pattern-match the
@@ -155,31 +217,35 @@ rule Insider_Setup:
  */
 
 rule I_Start:
-  let m1 = < $offer, $timestamp, $tunnelI, $B
+  let m1 = < $offer, $timestamp, $tunnelI, $B, pskId(psk)
            , kemPk(~ephemeralKey)
            , certificate($A, ~signingKey, ~caKey) >
   in
-  [ !Node($A, ~signingKey, ~caKey), Fr(~ephemeralKey) ]
+  [ !Node($A, ~signingKey, ~caKey), !PSK(pk(~caKey), psk), Fr(~ephemeralKey) ]
   --[ IStart($A, $B, m1) ]->
-  [ St_I_AwaitMessage2($A, $B, $offer, ~signingKey, ~caKey, ~ephemeralKey, m1)
+  [ St_I_AwaitMessage2($A, $B, $offer, ~signingKey, ~caKey, ~ephemeralKey, psk, $policy, m1)
   , !Ephemeral(~ephemeralKey)
   , Out(m1) ]
 
 // A's certificate must be signed by B's own CA.
 rule R_Respond:
   let certA = <<A, pk(skA)>, sign(certificateSigned(A, pk(skA)), ~caKey)>
-      m1 = <offer, timestamp, tunnelI, $B, ek, certA>
+      m1 = <offer, timestamp, tunnelI, $B, receivedPskId, ek, certA>
       aead = pick(offer)
       ct = encaps(~sharedSecret, ek)
-      body = <aead, $tunnelR, ct, certificate($B, ~signingKey, ~caKey)>
+      body = <aead, $tunnelR, ct, certificate($B, ~signingKey, ~caKey), $used>
       m2 = <body, sign(responderSigned(m1, body), ~signingKey)>
   in
   [ !Node($B, ~signingKey, ~caKey)
+  , !PSK(pk(~caKey), psk)
   , In(m1)
   , Fr(~sharedSecret) ]
-  --[ RRunning(pk(~caKey), $B, pk(~signingKey), A, pk(skA), offer, aead, ek, ct) ]->
+  --[ RRunning(pk(~caKey), $B, pk(~signingKey), A, pk(skA), offer, aead, ek, ct)
+    , RChoice(ek, ct, receivedPskId, $used)
+    , PskRespond(receivedPskId, psk, $used, $policy)
+    , PskUse(pk(~caKey), psk, $used) ]->
   [ St_R_AwaitMessage3(pk(~caKey), $B, pk(~signingKey), A, pk(skA), offer, aead, ek,
-                       ~sharedSecret, m1, m2)
+                       ~sharedSecret, psk, $policy, $used, m1, m2)
   , !SharedSecret(ct, ~sharedSecret)
   , Out(m2) ]
 
@@ -187,19 +253,23 @@ rule R_Respond:
 // transcript.
 rule I_HandleMessage2:
   let certB = <<$B, pk(skB)>, sign(certificateSigned($B, pk(skB)), ~caKey)>
-      body = <aead, tunnelR, ct, certB>
+      body = <aead, tunnelR, ct, certB, used>
       m2 = <body, sign(responderSigned(m1, body), skB)>
       sharedSecret = decaps(~ephemeralKey, ct)
       m3 = sign(initiatorSigned(m1, m2), ~signingKey)
       th = h(<m1, m2>)
   in
-  [ St_I_AwaitMessage2($A, $B, $offer, ~signingKey, ~caKey, ~ephemeralKey, m1)
+  [ St_I_AwaitMessage2($A, $B, $offer, ~signingKey, ~caKey, ~ephemeralKey, own, policy, m1)
+  , !PSK(pk(~caKey), psk)
   , In(m2) ]
   --[ IAccept(pk(~caKey), $A, pk(~signingKey), $B, pk(skB), $offer, aead,
               kemPk(~ephemeralKey), ct, th,
-              keyIR(sharedSecret, th), keyRI(sharedSecret, th))
+              keyIR(psk, sharedSecret, th), keyRI(psk, sharedSecret, th))
+    , IPsk(kemPk(~ephemeralKey), ct, th, own, policy, used)
+    , PskAccept(own, psk, used, policy)
+    , PskUse(pk(~caKey), psk, used)
     ]->
-  [ Out(m3), !Session(th, sharedSecret) ]
+  [ Out(m3), !Session(th, psk, sharedSecret) ]
 
 // A must have signed the transcript.
 rule R_HandleMessage3:
@@ -207,12 +277,14 @@ rule R_HandleMessage3:
       m3 = sign(initiatorSigned(m1, m2), skA)
       th = h(<m1, m2>)
   in
-  [ St_R_AwaitMessage3(net, $B, pkB, A, pk(skA), offer, aead, ek, ~sharedSecret, m1, m2)
+  [ St_R_AwaitMessage3(net, $B, pkB, A, pk(skA), offer, aead, ek, ~sharedSecret,
+                       psk, policy, used, m1, m2)
   , In(m3) ]
   --[ RAccept(net, $B, pkB, A, pk(skA), offer, aead, ek, ct, th,
-              keyIR(~sharedSecret, th), keyRI(~sharedSecret, th))
+              keyIR(psk, ~sharedSecret, th), keyRI(psk, ~sharedSecret, th))
+    , RPsk(th, psk, policy, used)
     ]->
-  [ !Session(th, ~sharedSecret) ]
+  [ !Session(th, psk, ~sharedSecret) ]
 
 /* ------------------------------------------------------------- Attacker */
 
@@ -242,9 +314,15 @@ rule Reveal_SharedSecret:
 
 // A session's keys, identified by the transcript hash.
 rule Reveal_Session:
-  [ !Session(th, sharedSecret) ]
+  [ !Session(th, psk, sharedSecret) ]
   --[ RevealSession(th) ]->
-  [ Out(<keyIR(sharedSecret, th), keyRI(sharedSecret, th)>) ]
+  [ Out(<keyIR(psk, sharedSecret, th), keyRI(psk, sharedSecret, th)>) ]
+
+// A network's PSK, e.g. through an insider.
+rule Reveal_PSK:
+  [ !PSK(net, ~psk) ]
+  --[ RevealPSK(~psk) ]->
+  [ Out(~psk) ]
 
 /* -------------------------------------------------------- Helper lemmas */
 
@@ -268,12 +346,16 @@ predicates:
     & not (Ex X #r. RevealSession(X) @ #r)
     & not (Ex N X #r. Insider(N, X) @ #r)
 
-// An honest handshake completes, with both peers agreeing on everything.
+// An honest handshake without a PSK completes, with both peers agreeing on
+// everything. (NoCompromise allows PSK reveals: without a PSK, handshakes
+// use a revealed one.)
 lemma executable:
   exists-trace
-  "Ex net A pkA B pkB offer aead ek ct th kIR kRI #i #j.
+  "Ex net A pkA B pkB offer aead ek ct th kIR kRI own ipolicy psk rpolicy #i #j.
        IAccept(net, A, pkA, B, pkB, offer, aead, ek, ct, th, kIR, kRI) @ #i
+     & IPsk(ek, ct, th, own, ipolicy, 'nopsk') @ #i
      & RAccept(net, B, pkB, A, pkA, offer, aead, ek, ct, th, kIR, kRI) @ #j
+     & RPsk(th, psk, rpolicy, 'nopsk') @ #j
      & #i < #j
      & not (A = B)
      & NoCompromise()"
@@ -300,6 +382,18 @@ lemma executable_two_keys:
      & NodeKey(net, B, otherKey) @ #h
      & not (otherKey = pkB)
      & not (A = B)
+     & NoCompromise()"
+
+// An honest handshake with the PSK completes.
+lemma executable_psk:
+  exists-trace
+  "Ex net A pkA B pkB offer aead ek ct th kIR kRI psk ipolicy rpolicy #i #j.
+       IAccept(net, A, pkA, B, pkB, offer, aead, ek, ct, th, kIR, kRI) @ #i
+     & IPsk(ek, ct, th, psk, ipolicy, 'psk') @ #i
+     & RAccept(net, B, pkB, A, pkA, offer, aead, ek, ct, th, kIR, kRI) @ #j
+     & RPsk(th, psk, rpolicy, 'psk') @ #j
+     & not (A = B)
+     & not (Ex #r. RevealPSK(psk) @ #r)
      & NoCompromise()"
 
 /* ------------------------------------------------------------- Security */
@@ -389,5 +483,80 @@ lemma no_key_confirmation_initiator:
      & not (Ex net2 B2 pkB2 A2 pkA2 offer2 aead2 ek2 ct2 kIR2 kRI2 #j.
               RAccept(net2, B2, pkB2, A2, pkA2, offer2, aead2, ek2, ct2, th, kIR2, kRI2) @ #j)
      & NoCompromise()"
+
+/* ----------------------------------------------------- Pre-shared keys */
+
+/*
+ * docs/wire-format.md, "Pre-Shared Keys": while signatures hold, an attacker
+ * can't change whether the PSK is used; once the PSK is used, the keys stay
+ * secret even if everything else is broken; a node that requires the PSK
+ * never goes without it; and a node that doesn't can be downgraded by an
+ * attacker who can forge signatures.
+ */
+
+// The initiator's PSK choice is the honest responder's: it received the
+// initiator's PSK ID unchanged, and chose whether to use the PSK itself.
+lemma psk_agreement_initiator:
+  "All net A pkA B pkB offer aead ek ct th kIR kRI psk policy used #i.
+       IAccept(net, A, pkA, B, pkB, offer, aead, ek, ct, th, kIR, kRI) @ #i
+     & IPsk(ek, ct, th, psk, policy, used) @ #i
+     & not (Ex #r. Insider(net, B) @ #r & #r < #i)
+     & not (Ex key #r. RevealSigningKey(net, B, key) @ #r & #r < #i)
+   ==> (Ex #j. RChoice(ek, ct, h(<'weft psk id', psk>), used) @ #j & #j < #i)"
+
+// Likewise for the responder: the honest initiator accepted the same choice,
+// with the same PSK.
+lemma psk_agreement_responder:
+  "All net B pkB A pkA offer aead ek ct th kIR kRI psk policy used #i.
+       RAccept(net, B, pkB, A, pkA, offer, aead, ek, ct, th, kIR, kRI) @ #i
+     & RPsk(th, psk, policy, used) @ #i
+     & not (Ex #r. Insider(net, A) @ #r & #r < #i)
+     & not (Ex key #r. RevealSigningKey(net, A, key) @ #r & #r < #i)
+   ==> (Ex ownPsk ipolicy #j. IPsk(ek, ct, th, ownPsk, ipolicy, used) @ #j & #j < #i
+          & (used = 'nopsk' | ownPsk = psk))"
+
+// With the PSK, the initiator's keys are secret unless the PSK or the
+// session keys were revealed: no assumptions about signatures, insiders or
+// the KEM.
+lemma secrecy_psk_initiator:
+  "All net A pkA B pkB offer aead ek ct th kIR kRI psk policy #i.
+       IAccept(net, A, pkA, B, pkB, offer, aead, ek, ct, th, kIR, kRI) @ #i
+     & IPsk(ek, ct, th, psk, policy, 'psk') @ #i
+     & not (Ex #r. RevealPSK(psk) @ #r)
+     & not (Ex #r. RevealSession(th) @ #r)
+   ==> not (Ex #k. K(kIR) @ #k) & not (Ex #k. K(kRI) @ #k)"
+
+// Likewise for the responder.
+lemma secrecy_psk_responder:
+  "All net B pkB A pkA offer aead ek ct th kIR kRI psk policy #i.
+       RAccept(net, B, pkB, A, pkA, offer, aead, ek, ct, th, kIR, kRI) @ #i
+     & RPsk(th, psk, policy, 'psk') @ #i
+     & not (Ex #r. RevealPSK(psk) @ #r)
+     & not (Ex #r. RevealSession(th) @ #r)
+   ==> not (Ex #k. K(kIR) @ #k) & not (Ex #k. K(kRI) @ #k)"
+
+// A node that requires the PSK only accepts handshakes with it (so the
+// lemmas above apply).
+lemma psk_required_initiator:
+  "All ek ct th psk policy used #i.
+       IPsk(ek, ct, th, psk, policy, used) @ #i & not (policy = 'optional')
+   ==> used = 'psk'"
+
+lemma psk_required_responder:
+  "All th psk policy used #i.
+       RPsk(th, psk, policy, used) @ #i & not (policy = 'optional')
+   ==> used = 'psk'"
+
+// Expected: an initiator that has a PSK but doesn't require it can be
+// downgraded by an attacker who can forge the responder's signatures (here:
+// knows its key), and then loses the keys, although the PSK stays secret.
+lemma psk_downgrade_without_signatures:
+  exists-trace
+  "Ex net A pkA B pkB offer aead ek ct th kIR kRI psk #i #k.
+       IAccept(net, A, pkA, B, pkB, offer, aead, ek, ct, th, kIR, kRI) @ #i
+     & IPsk(ek, ct, th, psk, 'optional', 'nopsk') @ #i
+     & K(kIR) @ #k
+     & not (Ex #r. RevealPSK(psk) @ #r)
+     & not (Ex N X #r. Insider(N, X) @ #r)"
 
 end
