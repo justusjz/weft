@@ -748,14 +748,20 @@ const PATH_TOKENS: [Token; 2] = [[9; 16], [10; 16]];
 
 impl TwoPaths {
     fn new() -> TwoPaths {
+        Self::with_preferred(&[r_addr(), r_relay()])
+    }
+
+    fn with_preferred(preferred: &[Endpoint]) -> TwoPaths {
         let now = Instant::now();
         let messages = [message(5000, 1), message(7000, 2), message(3000, 3)];
         TwoPaths {
             now,
-            initiator: HandshakeTransport::initiator(
+            initiator: HandshakeTransport::initiator_with(
                 [7; 8],
                 messages[0].clone(),
                 vec![r_addr(), r_relay()],
+                preferred,
+                FRAGMENT_PAYLOAD,
                 Config::default(),
                 now,
             ),
@@ -1039,4 +1045,103 @@ fn tokens_are_fixed_once_message_2_arrives() {
             bitmap: &[0b011]
         }
     );
+}
+
+/// Only the preferred path gets all of a large message 1, the other one
+/// its first fragment; an answer there locks and gets the rest.
+#[test]
+fn large_message_1_goes_in_full_only_to_preferred_paths() {
+    let mut t = TwoPaths::with_preferred(&[r_addr()]);
+    let mut first_round = [Vec::new(), Vec::new()];
+    let mut answered = false;
+    // the preferred direct path doesn't work
+    t.pump(|to_responder, path, p| {
+        if to_responder
+            && !answered
+            && let Body::Fragment { index, .. } = p.body
+        {
+            first_round[path].push(index);
+        }
+        answered |= !to_responder && path == 1;
+        path == 1
+    });
+    t.assert_complete();
+    assert_eq!(t.initiator.endpoint(), Some(r_relay()));
+    let fragments = fragment_count(5000, RELAYED_FRAGMENT_PAYLOAD) as u16;
+    assert!(fragments > FULL_FRAGMENTS as u16);
+    assert_eq!(first_round[0], (0..fragments).collect::<Vec<_>>());
+    assert_eq!(first_round[1], vec![0]);
+    // message 1 went to the relay once in total, then message 3
+    assert_eq!(t.sent[1][0], u64::from(fragments));
+    assert_eq!(
+        t.sent[1][1],
+        u64::from(fragments) + fragment_count(3000, RELAYED_FRAGMENT_PAYLOAD) as u64
+    );
+}
+
+/// Without any answer, retransmissions repeat only fragment 0 on paths
+/// that aren't preferred; a cookie there asks for fragment 0 again.
+#[test]
+fn unpreferred_paths_only_ever_get_fragment_0_before_an_answer() {
+    let start = Instant::now();
+    let mut i = HandshakeTransport::initiator_with(
+        [7; 8],
+        vec![1; 5000],
+        vec![r_addr(), r_relay()],
+        &[r_relay()],
+        FRAGMENT_PAYLOAD,
+        Config::default(),
+        start,
+    );
+    let fragments = fragment_count(5000, RELAYED_FRAGMENT_PAYLOAD);
+    let drain = |i: &mut HandshakeTransport| {
+        let mut sent = [Vec::new(), Vec::new()];
+        while let Some((to, bytes)) = i.poll_transmit() {
+            let Body::Fragment { index, .. } = Packet::parse(&bytes).unwrap().body else {
+                panic!("not a fragment");
+            };
+            sent[usize::from(to == r_relay())].push(index);
+        }
+        sent
+    };
+    let all: Vec<u16> = (0..fragments as u16).collect();
+    assert_eq!(drain(&mut i), [vec![0], all.clone()]);
+    let mut now = start;
+    for _ in 0..3 {
+        now = i.next_deadline().unwrap();
+        i.handle_timeout(now);
+        assert_eq!(drain(&mut i), [vec![0], all.clone()]);
+    }
+    let cookie = Packet {
+        header: Header {
+            message: 1,
+            handshake_id: [7; 8],
+            token: [5; 16],
+        },
+        body: Body::Cookie,
+    }
+    .to_vec();
+    i.handle_packet(r_addr(), &cookie, now);
+    assert!(!i.is_locked());
+    assert_eq!(drain(&mut i), [vec![0], vec![]]);
+}
+
+/// A message 1 of at most two fragments goes to every path in full.
+#[test]
+fn small_message_1_goes_to_all_paths_in_full() {
+    let start = Instant::now();
+    let mut i = HandshakeTransport::initiator_with(
+        [7; 8],
+        vec![1; 2000],
+        vec![r_addr(), r_relay()],
+        &[],
+        FRAGMENT_PAYLOAD,
+        Config::default(),
+        start,
+    );
+    let mut sent = [0; 2];
+    while let Some((to, _)) = i.poll_transmit() {
+        sent[usize::from(to == r_relay())] += 1;
+    }
+    assert_eq!(sent, [2, 2]);
 }

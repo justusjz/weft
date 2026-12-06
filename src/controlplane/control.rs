@@ -204,6 +204,10 @@ const MAX_UNREACHABLE: usize = 4096;
 /// many peers coming and going.
 const MAX_ALIASES: usize = 65_536;
 
+/// Peers whose last direct endpoint we remember at most (see
+/// `Control::last_direct`).
+const MAX_LAST_DIRECT: usize = 4096;
+
 /// At most this many addresses are being punched at once.
 const MAX_PUNCHES: usize = 1024;
 
@@ -567,6 +571,9 @@ pub struct Control<'n, 'a> {
     early_reassembly: Box<Reassembly>,
     /// Peers we said are unreachable (see `unreachable`).
     unreachable: HashSet<Ipv6Addr>,
+    /// The direct address a removed tunnel to each peer last used: where a
+    /// large message 1 goes in full next time (see `preferred`).
+    last_direct: HashMap<Ipv6Addr, SocketAddr>,
     /// Relays we warned about not being relays.
     not_relays: HashSet<Ipv6Addr>,
     /// Peers' other addresses (in the 16-byte form, IPv4 as IPv4-mapped),
@@ -631,6 +638,7 @@ impl<'n, 'a> Control<'n, 'a> {
             tx_scratch: vec![0; FRAGMENT_SCRATCH],
             early_reassembly: Reassembly::new(),
             unreachable: HashSet::new(),
+            last_direct: HashMap::new(),
             not_relays: HashSet::new(),
             aliases: HashMap::new(),
             claims: Claims::default(),
@@ -1618,6 +1626,7 @@ impl<'n, 'a> Control<'n, 'a> {
         );
         let id = random_id();
         let max_fragment = self.handshake_fragment(peer, &unique);
+        let preferred = self.preferred(peer, &unique);
         self.sessions.insert(
             id,
             Session {
@@ -1637,6 +1646,7 @@ impl<'n, 'a> Control<'n, 'a> {
                     id,
                     message_1,
                     unique,
+                    &preferred,
                     max_fragment,
                     self.transport_config.clone(),
                     now,
@@ -1648,6 +1658,37 @@ impl<'n, 'a> Control<'n, 'a> {
         self.peers.entry(peer).or_default().initiating.push(id);
         self.update_accepted_relays();
         self.flush(&id, now);
+    }
+
+    /// The candidates among `endpoints` that get all of a large message 1
+    /// (the others only its first fragment): one direct and one relayed,
+    /// the current tunnel's endpoint where it is one of them, otherwise
+    /// the direct address the last tunnel used and a relay we have a tunnel
+    /// to, otherwise the first of each (see "Endpoints" in
+    /// docs/wire-format.md).
+    fn preferred(&self, peer: Ipv6Addr, endpoints: &[Endpoint]) -> Vec<Endpoint> {
+        let current = self.shared.table.with_overlay(&peer, |t| t.endpoint());
+        let find = |want: &Endpoint| endpoints.iter().find(|e| e.same_path(want)).copied();
+        let current = current.and_then(|c| find(&c));
+        let direct = current
+            .filter(|c| !c.is_relayed())
+            .or_else(|| {
+                let last = Endpoint::from(*self.last_direct.get(&peer)?);
+                find(&last)
+            })
+            .or_else(|| endpoints.iter().find(|e| !e.is_relayed()).copied());
+        let relayed = current
+            .filter(Endpoint::is_relayed)
+            .or_else(|| {
+                endpoints.iter().copied().find(|e| match e {
+                    Endpoint::Relay { relay, .. } => {
+                        self.shared.table.with_overlay(relay, |_| ()).is_some()
+                    }
+                    Endpoint::Udp(_) => false,
+                })
+            })
+            .or_else(|| endpoints.iter().find(|e| e.is_relayed()).copied());
+        direct.into_iter().chain(relayed).collect()
     }
 
     /// The largest fragment payload for a handshake with `peer` over
@@ -1921,6 +1962,13 @@ impl<'n, 'a> Control<'n, 'a> {
             return;
         };
         let info = p.tunnels.swap_remove(index);
+        if let Some(remote) = info.tunnel.endpoint().remote() {
+            if self.last_direct.len() >= MAX_LAST_DIRECT && !self.last_direct.contains_key(&peer) {
+                // rarely reached; forgetting only costs a round trip
+                self.last_direct.clear();
+            }
+            self.last_direct.insert(peer, remote);
+        }
         let id = info.tunnel.id();
         self.shared.table.remove(id);
         self.allocator.release(id);

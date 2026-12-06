@@ -105,6 +105,12 @@ When it receives an acknowledgement with missing fragments, it retransmits those
 If a message isn't fully acknowledged within the retransmission timeout, all fragments that
 weren't acknowledged yet are retransmitted, and the timeout is doubled.
 
+Before the first answer, a large message 1 goes in full only to the preferred candidates, and
+retransmissions to the other candidates repeat only fragment 0 (see Endpoints). Once the
+initiator locks to an endpoint, all fragments still missing go there. A `COOKIE` doesn't lock
+(see Tokens); the initiator repeats there what it had sent to that candidate, with the new token:
+all fragments to a preferred candidate, fragment 0 to the others.
+
 The receiver sends an acknowledgement once a message is incomplete and no new fragment of it has
 arrived for a short time (recommended: 10 ms). When it receives fragments of a message it has
 already completed, it acknowledges that message in full again.
@@ -123,6 +129,29 @@ endpoint it came from (see below). So connecting to a peer costs one key generat
 decapsulation, one signature and one verification on the initiator's side, however many paths
 there are. If the first answer comes through a relay, the tunnel starts out relayed and moves to a
 direct path later (see Path Migration).
+
+A large message 1 (more than two fragments, as with the conservative suites) doesn't go to every
+candidate in full: with 17 candidates and 20 KB, that would be over 300 KB at once, most of it to
+addresses that never answer, and enough to congest a slow uplink, so that the copy on the path
+that works is lost behind the others. Instead, the initiator sends all fragments to at most two
+preferred candidates, one direct and one relayed, and only fragment 0 to the others:
+
+- The preferred direct candidate is the tunnel's current endpoint on a rekey, if it is direct;
+  otherwise the direct endpoint the last tunnel to the peer used, if it is among the candidates;
+  otherwise the first direct candidate (configured addresses come before those a lighthouse
+  reported).
+- The preferred relayed candidate is the tunnel's current endpoint on a rekey, if it is relayed;
+  otherwise the first of the peer's relays that the initiator has a tunnel to; otherwise the first
+  of the peer's relays.
+
+Fragment 0 still races the paths: an acknowledgement of it is an answer like any other, so the
+initiator locks to whichever path answers first, and sends the remaining fragments there (see
+Sending and Retransmission). Fragments that already reached the responder over a preferred
+candidate count for that, since the responder reassembles message 1 from all paths. So a faster
+path (e.g. a LAN address, while the preferred candidate is a public one) still carries the
+handshake, and only if no preferred candidate works does connecting take one more round trip.
+Messages of one or two fragments go to every candidate in full: limiting them would save little,
+and cost that round trip.
 
 The same message 1 can therefore reach a responder on several paths, e.g. at a LAN and a public
 address, or directly and through a relay. These copies are identical (a message contains nothing

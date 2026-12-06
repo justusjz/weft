@@ -8,8 +8,9 @@
 //! input, and calls `handle_timeout` at `next_deadline`.
 //!
 //! A handshake can run over several paths (endpoints) at once: the
-//! initiator sends message 1 to all candidates, and the same message 1 can
-//! reach the responder on several paths. Each path has its own token and
+//! initiator sends message 1 to all candidates (a large one in full only
+//! to the preferred ones, fragment 0 to the others), and the same message 1
+//! can reach the responder on several paths. Each path has its own token and
 //! amplification limit; messages are reassembled from fragments of all
 //! paths. Each side sends to all of its paths until it locks to one: the
 //! initiator to the first that answers, the responder to the first that
@@ -66,6 +67,11 @@ impl Default for Config {
 /// The most endpoints a handshake has: 8 direct addresses and 8 relays,
 /// plus a tunnel's current endpoint on a rekey.
 pub const MAX_ENDPOINTS: usize = 17;
+
+/// Initiator: a message 1 of at most this many fragments goes to all
+/// endpoints in full, a larger one only to the preferred ones (see
+/// `initiator_with`).
+pub const FULL_FRAGMENTS: usize = 2;
 
 /// The amplification factor allowed before the initiator proved its address.
 const AMPLIFICATION_FACTOR: u64 = 3;
@@ -290,6 +296,10 @@ struct Path {
     queued: Vec<bool>,
     /// Acknowledgements to send here, by message number.
     acks: VecDeque<u8>,
+    /// Initiator: only fragment 0 of a large message 1 goes here until the
+    /// handshake locks to this path (see "Endpoints" in
+    /// docs/wire-format.md).
+    first_only: bool,
     // amplification limit (responder only)
     received_bytes: u64,
     sent_bytes: u64,
@@ -304,6 +314,7 @@ impl Path {
             queue: VecDeque::new(),
             queued: Vec::new(),
             acks: VecDeque::new(),
+            first_only: false,
             received_bytes: 0,
             sent_bytes: 0,
             validated: false,
@@ -326,7 +337,8 @@ impl Path {
             self.queued = vec![false; usize::from(outgoing.count)];
             self.queue.clear();
         }
-        for index in 0..outgoing.count {
+        let end = if self.first_only { 1 } else { outgoing.count };
+        for index in 0..end {
             let i = usize::from(index);
             if !outgoing.acked[i] && !self.queued[i] {
                 self.queued[i] = true;
@@ -405,7 +417,8 @@ impl HandshakeTransport {
     }
 
     /// Start a handshake as initiator, sending `message_1` to all of
-    /// `endpoints` (at most `MAX_ENDPOINTS`, at least one).
+    /// `endpoints` (at most `MAX_ENDPOINTS`, at least one), all of them
+    /// preferred.
     #[cfg(any(test, fuzzing))]
     pub fn initiator(
         handshake_id: HandshakeId,
@@ -414,10 +427,12 @@ impl HandshakeTransport {
         config: Config,
         now: Instant,
     ) -> Self {
+        let preferred = endpoints.clone();
         Self::initiator_with(
             handshake_id,
             message_1,
             endpoints,
+            &preferred,
             FRAGMENT_PAYLOAD,
             config,
             now,
@@ -426,11 +441,15 @@ impl HandshakeTransport {
 
     /// Like `initiator`, with fragments of at most `max_fragment` bytes of
     /// payload (but at least the minimum), e.g. for a path known to take
-    /// less (see "Path MTU" in docs/wire-format.md).
+    /// less (see "Path MTU" in docs/wire-format.md). If message 1 has more
+    /// than `FULL_FRAGMENTS` fragments, endpoints other than `preferred`
+    /// get only its first fragment until the handshake locks to one of
+    /// them (see "Endpoints" in docs/wire-format.md).
     pub fn initiator_with(
         handshake_id: HandshakeId,
         message_1: Vec<u8>,
         endpoints: Vec<Endpoint>,
+        preferred: &[Endpoint],
         max_fragment: usize,
         config: Config,
         now: Instant,
@@ -445,9 +464,12 @@ impl HandshakeTransport {
             FRAGMENT_PAYLOAD
         };
         let size = size.min(max_fragment).max(MIN_FRAGMENT_PAYLOAD);
+        let large = fragment_count(message_1.len(), size) > FULL_FRAGMENTS;
         for endpoint in endpoints {
             if !t.has_endpoint(&endpoint) {
-                t.paths.push(Path::new(endpoint, NO_TOKEN));
+                let mut path = Path::new(endpoint, NO_TOKEN);
+                path.first_only = large && !preferred.iter().any(|p| p.same_path(&endpoint));
+                t.paths.push(path);
             }
         }
         t.start_sending(Outgoing::new(1, message_1, size, now, t.rto));
@@ -641,9 +663,16 @@ impl HandshakeTransport {
         }
     }
 
-    /// From now on, send only to path `p`.
+    /// From now on, send only to path `p`, all that's missing.
     fn lock(&mut self, p: usize) {
         self.locked = Some(p);
+        let path = &mut self.paths[p];
+        if path.first_only {
+            path.first_only = false;
+            if let Some(outgoing) = &self.outgoing {
+                path.requeue_unacked(outgoing);
+            }
+        }
         for (i, path) in self.paths.iter_mut().enumerate() {
             if i != p {
                 path.queue.clear();

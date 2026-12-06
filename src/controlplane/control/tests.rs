@@ -1199,6 +1199,91 @@ fn tries_all_endpoints_at_once() {
     assert!(sim.route(0, 1).is_some());
 }
 
+/// Handshake packets A sends to connect to B with the conservative suite,
+/// with `hosts` as B's addresses.
+fn large_handshake_packets(hosts: Vec<&'static str>) -> usize {
+    let mut sim = Sim::new(vec![
+        NodeSpec {
+            suite: Suite::EFrodo976P384,
+            hosts: vec![("fd00::2", hosts)],
+            ..spec("fd00::1", "10.0.0.1:4242", "fd00::2", "10.0.0.2:4242")
+        },
+        NodeSpec {
+            accepted_suites: vec![Suite::EFrodo976P384],
+            ..spec("fd00::2", "10.0.0.2:4242", "fd00::1", "10.0.0.1:4242")
+        },
+    ]);
+    let sent = Arc::new(Mutex::new(0));
+    let count = sent.clone();
+    sim.drop = Some(Box::new(move |from, wire, _| {
+        if from == 0 && is_handshake(wire) {
+            *count.lock().unwrap() += 1;
+        }
+        false
+    }));
+    sim.send(0, 1, b"large");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(1), [b"large".to_vec()]);
+    *sent.lock().unwrap()
+}
+
+#[test]
+fn large_message_1_goes_in_full_to_one_address() {
+    let alone = large_handshake_packets(vec!["10.0.0.2:4242"]);
+    // the dead second address only gets fragment 0
+    let second = large_handshake_packets(vec!["10.0.0.2:4242", "10.0.0.99:4242"]);
+    assert_eq!(second, alone + 1);
+    // a dead first address gets all of message 1; B gets fragment 0, and
+    // the rest once it acknowledged that
+    let first = large_handshake_packets(vec!["10.0.0.99:4242", "10.0.0.2:4242"]);
+    assert!(first > second && first < 2 * alone, "{first} {alone}");
+}
+
+#[test]
+fn large_message_1_goes_in_full_where_the_last_tunnel_went() {
+    let mut sim = Sim::new(vec![
+        NodeSpec {
+            suite: Suite::EFrodo976P384,
+            hosts: vec![("fd00::2", vec!["10.0.0.99:4242", "10.0.0.2:4242"])],
+            ..spec("fd00::1", "10.0.0.1:4242", "fd00::2", "10.0.0.2:4242")
+        },
+        NodeSpec {
+            accepted_suites: vec![Suite::EFrodo976P384],
+            ..spec("fd00::2", "10.0.0.2:4242", "fd00::1", "10.0.0.1:4242")
+        },
+    ]);
+    sim.send(0, 1, b"first");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.tunnels(0, 1), 1);
+    let b = sim.nodes[1].overlay;
+    sim.nodes[0].control.remove_tunnel(b, 0, "test");
+    assert_eq!(sim.tunnels(0, 1), 0);
+    // the next handshake sends only fragment 0 to the dead first address
+    let fragments = Arc::new(Mutex::new(Vec::new()));
+    let seen = fragments.clone();
+    sim.drop = Some(Box::new(move |from, wire, _| {
+        if let Wire::Handshake(d) = wire
+            && from == 0
+            && let Some(p) = Packet::parse(d)
+            && let Body::Fragment { index, .. } = p.body
+            && p.header.message == 1
+        {
+            seen.lock().unwrap().push(index);
+        }
+        false
+    }));
+    sim.send(0, 1, b"again");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.tunnels(0, 1), 1);
+    // fragment 0 to both addresses, every other one once, to B
+    let mut fragments = fragments.lock().unwrap().clone();
+    fragments.sort_unstable();
+    let count = fragments.len() - 1;
+    assert!(count > transport::FULL_FRAGMENTS);
+    let expected: Vec<u16> = std::iter::once(0).chain(0..count as u16).collect();
+    assert_eq!(fragments, expected);
+}
+
 #[test]
 fn wrong_node_behind_an_endpoint_is_skipped() {
     // a stale address of B now belongs to C, which rejects message 1
