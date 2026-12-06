@@ -53,4 +53,13 @@ without one:
 
 Updates must be signed with the same key as the installed app.
 
+Releases on GitHub carry an unsigned release APK (built by
+`.github/workflows/release.yml`), for publishing under one's own key:
+
+    apksigner sign --ks release.p12 --out weft.apk weft-1.2.3-android-unsigned.apk
+
+Before tagging a release, set `versionName` in `app/build.gradle.kts` to
+the tag's version (`1.2.3` for `v1.2.3`) and increase `versionCode`; the
+release workflow fails otherwise.
+
 `native/jvm-test/run.sh` tests the bridge on a host JVM.
