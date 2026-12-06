@@ -10,8 +10,101 @@ fn main() {
     println!("cargo::rerun-if-changed=vendor");
     println!("cargo::rerun-if-env-changed=WEFT_VALGRIND");
     println!("cargo::rustc-check-cfg=cfg(weft_valgrind)");
+    frodo();
     hqc();
     ntruprime();
+}
+
+/// eFrodoKEM-976-SHAKE from liboqs, with liboqs's SHA-3 (XKCP), built like
+/// liboqs builds it: on x86-64 like its default "dist" build, with the
+/// portable, AVX2 and AVX-512 code, chosen at runtime (`OQS_CPU_has_extension`
+/// in `weft/glue.c`); elsewhere portable. All symbols get Weft's prefix
+/// (`weft/namespace.h`).
+fn frodo() {
+    let dir = Path::new("vendor/frodokem");
+    let x86_64 = env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "x86_64";
+    let keccak = "src/common/sha3/xkcp_low/KeccakP-1600";
+    let keccak4 = "src/common/sha3/xkcp_low/KeccakP-1600times4";
+    let avx512 = "src/common/sha3/avx512vl_low";
+    // (sources, extra include directory, XKCP, AVX2)
+    let mut groups = vec![
+        (
+            vec![
+                "src/kem/frodokem/external/efrodo/efrodo976shake.c".to_string(),
+                "src/common/sha3/sha3.c".to_string(),
+                "src/common/sha3/sha3x4.c".to_string(),
+                "src/common/sha3/xkcp_sha3.c".to_string(),
+                "src/common/sha3/xkcp_sha3x4.c".to_string(),
+                "weft/glue.c".to_string(),
+            ],
+            None,
+            false,
+            false,
+        ),
+        (
+            vec![
+                format!("{keccak}/plain-64bits/KeccakP-1600-opt64.c"),
+                format!("{keccak4}/serial/KeccakP-1600-times4-on1.c"),
+            ],
+            Some(format!("{keccak}/plain-64bits")),
+            true,
+            false,
+        ),
+    ];
+    if x86_64 {
+        groups[0].0.extend([
+            "src/common/sha3/avx512vl_sha3.c".to_string(),
+            "src/common/sha3/avx512vl_sha3x4.c".to_string(),
+            format!("{avx512}/KeccakP-1600-AVX512VL.S"),
+            format!("{avx512}/KeccakP-1600-times4-AVX512VL.S"),
+            format!("{avx512}/SHA3-AVX512VL.S"),
+            format!("{avx512}/SHA3-times4-AVX512VL.S"),
+        ]);
+        groups.push((
+            vec!["src/kem/frodokem/external/efrodo/efrodo976shake_avx2.c".to_string()],
+            None,
+            false,
+            true,
+        ));
+        groups.push((
+            vec![
+                format!("{keccak}/avx2/KeccakP-1600-AVX2.S"),
+                format!("{keccak4}/avx2/KeccakP-1600-times4-SIMD256.c"),
+            ],
+            Some(format!("{keccak}/avx2")),
+            true,
+            true,
+        ));
+    }
+    let mut objects = Vec::new();
+    for (sources, include, xkcp, avx2) in groups {
+        let mut build = cc::Build::new();
+        build
+            .std("c11")
+            // like liboqs; also keeps debug builds' tests fast
+            .opt_level(3)
+            // like liboqs: the assembly doesn't mark its stack non-executable
+            .flag("-Wa,--noexecstack")
+            .flag("-include")
+            .flag(dir.join("weft/namespace.h").to_str().unwrap())
+            .include(dir.join("weft/include"));
+        if let Some(include) = include {
+            build.include(dir.join(include));
+        }
+        if xkcp {
+            // XKCP's permutations with the suffixes of liboqs's dist builds
+            // (`_plain64`, `_serial`, `_avx2`), which `weft/namespace.h` can
+            // prefix; their plain names come from XKCP's own macros
+            build.define("ADD_SYMBOL_SUFFIX", None);
+        }
+        if avx2 {
+            // only the AVX2 files, like liboqs
+            build.flag("-mavx2");
+        }
+        build.files(sources.iter().map(|s| dir.join(s)));
+        objects.extend(build.compile_intermediates());
+    }
+    cc::Build::new().objects(objects).compile("weft_frodo");
 }
 
 /// HQC-3: the portable build everywhere, the AVX2 build on x86-64 too.

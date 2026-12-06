@@ -4,6 +4,60 @@ Weft builds these with `build.rs` (the `cc` crate; no CMake, no bindgen) and
 calls them through small safe wrappers. Each build gets its own symbol
 prefix, so that no symbol clashes with another library's.
 
+## eFrodoKEM (`frodokem/`)
+
+eFrodoKEM-976-SHAKE from liboqs (github.com/open-quantum-safe/liboqs, tag
+`0.17.0-rc1`, commit `7a3ace82`), which integrates the FrodoKEM team's code
+(github.com/microsoft/PQCrypto-LWEKE, commit `a2f9dec8`), with liboqs's
+SHA-3: XKCP's Keccak permutations (portable, AVX2, and 4-way for both) and
+Intel's AVX-512VL code. Weft builds it like liboqs's default build: on
+x86-64 as a "dist" build, which contains the portable, AVX2 and AVX-512
+code and picks one at runtime, elsewhere the portable code alone. Unlike
+the RustCrypto `frodo-kem` crate Weft used before, its decapsulation
+doesn't hand out the decrypted message (an oracle that crate still has);
+it is also about 4 times as fast with AVX-512 and twice as fast with AVX2.
+
+Copied unchanged from liboqs, at their paths in liboqs:
+
+- `src/kem/frodokem/external/`: the files eFrodoKEM-976-SHAKE uses (MIT;
+  `LICENSE-PQCrypto-LWEKE` is PQCrypto-LWEKE's `LICENSE`)
+- `src/kem/frodokem/kem_frodokem.h`, `src/common/common.h`,
+  `src/common/rand/rand.h`: liboqs's headers they include (MIT, see
+  `LICENSE.txt`)
+- `src/common/sha3/`: liboqs's SHA-3 (MIT), `xkcp_low/` with XKCP's
+  permutations (CC0; `brg_endian.h` BSD-3-Clause, `KeccakP-1600-AVX2.S`
+  under the CRYPTOGAMS license, see the files), `avx512vl_low/` (MIT,
+  Intel)
+
+Weft's own (`weft/`):
+
+- `include/oqs/`: what liboqs's build installs as `<oqs/...>`: forwarding
+  headers to the files above, a reduced `oqs.h`, an empty `aes.h`, and
+  `oqsconfig.h` with the settings of liboqs's default build
+- `glue.c`: the parts of liboqs's `common.c` and `rand.c` that the code
+  uses: wiping and aligned memory, randomness from Weft
+  (`weft_frodo_randombytes` in `src/controlplane/frodo.rs`), and
+  `OQS_CPU_has_extension`, answered by Weft (`weft_frodo_cpu_level`),
+  which detects AVX2 and AVX-512 like liboqs (also requiring AVX-512VL)
+- `namespace.h`: Weft's prefix (`weft_frodo_`) for every global symbol,
+  generated from `nm -g --defined-only` of the x86-64 build; the test
+  `symbols_are_prefixed` in `src/controlplane/frodo.rs` checks all of
+  Weft's C libraries for symbols without the prefix. XKCP's permutations
+  are always compiled with liboqs's `ADD_SYMBOL_SUFFIX` (as in its dist
+  builds), since only the suffixed names can be prefixed; outside x86-64,
+  `namespace.h` maps the plain names liboqs's SHA-3 calls to them.
+
+The portable, AVX2 and AVX-512 code all pass the 100 official known-answer
+tests (`eFrodoKEM/KAT/PQCkemKAT_31296_shake.rsp` of PQCrypto-LWEKE); the
+tests in `src/controlplane/frodo.rs` check the first two with each of them
+(`WEFT_FRODO_CPU` lowers what Weft reports to the C code).
+
+To update: copy the same files from a newer liboqs (and any new ones its
+`CMakeLists.txt` files add for eFrodoKEM-976-SHAKE or SHA-3), check `git
+diff` against this copy, regenerate `weft/namespace.h` if symbols changed
+(the test says so), and run the tests in `src/controlplane/frodo.rs` and
+`scripts/constant-time.sh`.
+
 ## HQC (`hqc/`)
 
 HQC-3 (HQC-192) as specified in version 5.1 of the HQC specification
@@ -83,15 +137,19 @@ sntrup1277 and give the same 100 NIST vectors as PQClean's independent
 implementation (SUPERCOP 20210604); they also agree on random inputs.
 
 Weft doesn't run libntruprime's own test suite, but does its constant-time
-check the same way: `scripts/sntrup-constant-time.sh` builds with
+check the same way: `scripts/constant-time.sh` builds with
 `WEFT_VALGRIND=1`, where libntruprime declassifies values that are public
 through valgrind (`include-build-valgrind/crypto_declassify.h`, copied
-unchanged) and Weft marks all randomness secret (`weft/valgrind/ct.c`), and
-runs key generation, encapsulation and decapsulation, in both variants,
-under memcheck, which fails on any branch or memory access that depends on
-secret data. CI runs it when the sntrup code or `build.rs` changes
-(`.github/workflows/sntrup-constant-time.yml`). Without the declassify
-hook it fails at once, so the check does see the C code's secrets.
+unchanged) and Weft marks all randomness secret
+(`ntruprime/weft/valgrind/ct.c`, `src/controlplane/valgrind.rs`), and runs
+key generation, encapsulation and decapsulation, in both variants, under
+memcheck, which fails on any branch or memory access that depends on
+secret data. Without the declassify hook it fails at once, so the check
+does see the C code's secrets. The same script checks eFrodoKEM, with its
+portable and its AVX2 code (valgrind doesn't support AVX-512), which needs
+no declassification at all; a deliberate branch on its shared secret is
+caught. CI runs the script when the code of either, or `build.rs`, changes
+(`.github/workflows/constant-time.yml`).
 
 To update: unpack a newer release, rerun its `configure` (no `make` needed)
 to get the generated headers, copy the same implementations (or the ones

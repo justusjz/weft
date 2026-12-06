@@ -52,28 +52,7 @@ extern "C" fn weft_ntru_randombytes(out: *mut u8, len: c_longlong) {
         std::process::abort();
     }
     #[cfg(weft_valgrind)]
-    valgrind::secret(buf);
-}
-
-/// The constant-time check (`WEFT_VALGRIND=1`, see `vendor/README.md`): all
-/// randomness is secret, and memcheck reports every branch and memory
-/// access that depends on it, unless libntruprime declassified it.
-#[cfg(weft_valgrind)]
-mod valgrind {
-    unsafe extern "C" {
-        fn weft_ct_secret(p: *mut u8, len: usize);
-        fn weft_ct_public(p: *mut u8, len: usize);
-    }
-
-    pub fn secret(buf: &mut [u8]) {
-        // SAFETY: a client request about `buf`'s own bytes
-        unsafe { weft_ct_secret(buf.as_mut_ptr(), buf.len()) }
-    }
-
-    pub fn public(buf: &mut [u8]) {
-        // SAFETY: as above
-        unsafe { weft_ct_public(buf.as_mut_ptr(), buf.len()) }
-    }
+    crate::controlplane::valgrind::secret(buf);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,14 +249,14 @@ mod tests {
         }
     }
 
-    /// Run under valgrind: `scripts/sntrup-constant-time.sh`. Key
+    /// Run under valgrind: `scripts/constant-time.sh`. Key
     /// generation, encapsulation and decapsulation with secret randomness
     /// and a secret key; only their outputs that are public anyway are
     /// declassified before they're used.
     #[cfg(weft_valgrind)]
     #[test]
     fn constant_time() {
-        use super::valgrind::public;
+        use crate::controlplane::valgrind::public;
         for build in builds() {
             let (secret, mut public_key) = build.generate();
             public(&mut public_key);

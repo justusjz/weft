@@ -1,0 +1,46 @@
+# The constant-time check of the vendored sntrup1277 and eFrodoKEM code (see
+# vendor/README.md and scripts/constant-time.sh): memcheck fails on any
+# branch or memory access that depends on secret data. It takes a few
+# minutes, so it only runs when that code or its build changes (an update
+# of libntruprime or liboqs), or by hand. Actions are pinned like in ci.yml.
+name: constant time
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - "vendor/ntruprime/**"
+      - "vendor/frodokem/**"
+      - "src/controlplane/sntrup.rs"
+      - "src/controlplane/frodo.rs"
+      - "src/controlplane/valgrind.rs"
+      - "build.rs"
+      - "scripts/constant-time.sh"
+      - ".github/workflows/constant-time.yml"
+  pull_request:
+    paths:
+      - "vendor/ntruprime/**"
+      - "vendor/frodokem/**"
+      - "src/controlplane/sntrup.rs"
+      - "src/controlplane/frodo.rs"
+      - "src/controlplane/valgrind.rs"
+      - "build.rs"
+      - "scripts/constant-time.sh"
+      - ".github/workflows/constant-time.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  memcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends valgrind
+      - run: scripts/constant-time.sh

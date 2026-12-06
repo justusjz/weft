@@ -30,9 +30,10 @@ build() {
   cd "$pkgname-$pkgver"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
-  # The vendored C crypto (HQC, sntrup) is built with its own flags from
-  # build.rs, the same as in CI, where its constant-time behavior is checked
-  # (scripts/sntrup-constant-time.sh). makepkg's flags would change that code.
+  # The vendored C crypto (eFrodoKEM, HQC, sntrup) is built with its own
+  # flags from build.rs, the same as in CI, where its constant-time behavior
+  # is checked (scripts/constant-time.sh). makepkg's flags would change that
+  # code.
   unset CFLAGS CXXFLAGS
   # Never --all-features: insecure-test-mode is a feature, and must not be in
   # a real build.

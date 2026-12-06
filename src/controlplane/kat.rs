@@ -1,6 +1,6 @@
 //! Helpers for known-answer tests (only built for tests).
 
-use std::{cell::RefCell, convert::Infallible};
+use std::cell::RefCell;
 
 use aws_lc_rs::digest;
 
@@ -74,25 +74,6 @@ impl NistDrbg {
         self.v.copy_from_slice(&temp[32..]);
     }
 }
-
-impl rand_core::TryRng for NistDrbg {
-    type Error = Infallible;
-
-    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
-        unimplemented!("KEMs only use fill_bytes")
-    }
-
-    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
-        unimplemented!("KEMs only use fill_bytes")
-    }
-
-    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Infallible> {
-        self.randombytes(dst);
-        Ok(())
-    }
-}
-
-impl rand_core::TryCryptoRng for NistDrbg {}
 
 thread_local! {
     static TEST_RNG: RefCell<Option<NistDrbg>> = const { RefCell::new(None) };

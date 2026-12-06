@@ -1,6 +1,7 @@
 pub mod cert;
 pub mod claims;
 pub mod control;
+pub mod frodo;
 pub mod handshake;
 pub mod hosts;
 pub mod hqc;
@@ -15,3 +16,5 @@ pub mod sign;
 pub mod sntrup;
 pub mod token;
 pub mod transport;
+#[cfg(weft_valgrind)]
+mod valgrind;

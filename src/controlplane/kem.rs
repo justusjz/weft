@@ -6,27 +6,21 @@
 //! likewise. The same generic construction is used for every suite: the
 //! shared secrets go into HKDF-Extract, the transcript into HKDF-Expand.
 
-use std::convert::Infallible;
-
 use aws_lc_rs::{
     agreement, digest, hkdf,
     kem::{AlgorithmId, Ciphertext, DecapsulationKey, EncapsulationKey, ML_KEM_768, ML_KEM_1024},
 };
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
-use crate::controlplane::{hqc, psk::PSK_LEN, sntrup};
+use crate::controlplane::{frodo, hqc, psk::PSK_LEN, sntrup};
 
 const MLKEM768_PUBLIC_KEY_LEN: usize = 1184;
 const MLKEM768_CIPHERTEXT_LEN: usize = 1088;
 const MLKEM1024_PUBLIC_KEY_LEN: usize = 1568;
 const MLKEM1024_CIPHERTEXT_LEN: usize = 1568;
 const X25519_LEN: usize = 32;
-const EFRODO976_PUBLIC_KEY_LEN: usize = 15632;
-const EFRODO976_CIPHERTEXT_LEN: usize = 15744;
 /// Uncompressed point: `0x04 || x || y`.
 const P384_LEN: usize = 97;
-
-const EFRODO976: frodo_kem::Algorithm = frodo_kem::Algorithm::EphemeralFrodoKem976Shake;
 
 const SALT: &[u8] = b"weft v1";
 const LABEL_I_TO_R: &[u8] = b"weft v1 initiator to responder";
@@ -217,7 +211,7 @@ impl Component {
         match self {
             Component::MlKem768 => MLKEM768_PUBLIC_KEY_LEN,
             Component::MlKem1024 => MLKEM1024_PUBLIC_KEY_LEN,
-            Component::EFrodo976 => EFRODO976_PUBLIC_KEY_LEN,
+            Component::EFrodo976 => frodo::PUBLIC_KEY_LEN,
             Component::Sntrup1277 => sntrup::PUBLIC_KEY_LEN,
             Component::Hqc192 => hqc::PUBLIC_KEY_LEN,
             Component::X25519 => X25519_LEN,
@@ -229,7 +223,7 @@ impl Component {
         match self {
             Component::MlKem768 => MLKEM768_CIPHERTEXT_LEN,
             Component::MlKem1024 => MLKEM1024_CIPHERTEXT_LEN,
-            Component::EFrodo976 => EFRODO976_CIPHERTEXT_LEN,
+            Component::EFrodo976 => frodo::CIPHERTEXT_LEN,
             Component::Sntrup1277 => sntrup::CIPHERTEXT_LEN,
             Component::Hqc192 => hqc::CIPHERTEXT_LEN,
             Component::X25519 => X25519_LEN,
@@ -277,9 +271,9 @@ impl Component {
                 ComponentSecret::MlKem(key)
             }
             Component::EFrodo976 => {
-                let (frodo_public, frodo) = EFRODO976.generate_keypair(&mut SystemRng);
-                public.extend_from_slice(frodo_public.value());
-                ComponentSecret::EFrodo976(FrodoSecret(frodo))
+                let (secret, frodo_public) = frodo::generate();
+                public.extend_from_slice(&frodo_public);
+                ComponentSecret::EFrodo976(secret)
             }
             Component::Sntrup1277 => {
                 let (secret, sntrup_public) = sntrup::generate();
@@ -318,15 +312,9 @@ impl Component {
                 secrets.extend_from_slice(ss.as_ref());
             }
             Component::EFrodo976 => {
-                let key = EFRODO976
-                    .encryption_key_from_bytes(public_key)
-                    .map_err(|_| KemError::Invalid)?;
-                let (ct, ss) = EFRODO976
-                    .encapsulate_with_rng(&key, &mut SystemRng)
-                    .map_err(|_| KemError::Invalid)?;
-                let ss = Zeroizing::new(ss);
-                ciphertext.extend_from_slice(ct.value());
-                secrets.extend_from_slice(ss.value());
+                let (ct, ss) = frodo::encapsulate(public_key).map_err(|_| KemError::Invalid)?;
+                ciphertext.extend_from_slice(&ct);
+                secrets.extend_from_slice(&ss[..]);
             }
             Component::Sntrup1277 => {
                 let (ct, ss) = sntrup::encapsulate(public_key).map_err(|_| KemError::Invalid)?;
@@ -396,42 +384,6 @@ fn p384(ours: &agreement::PrivateKey, theirs: &[u8]) -> Result<Zeroizing<[u8; 48
     })
 }
 
-/// Randomness for `frodo-kem`, from aws-lc's system RNG.
-struct SystemRng;
-
-impl rand_core::TryRng for SystemRng {
-    type Error = Infallible;
-
-    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
-        let mut bytes = [0; 4];
-        self.try_fill_bytes(&mut bytes)?;
-        Ok(u32::from_le_bytes(bytes))
-    }
-
-    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
-        let mut bytes = [0; 8];
-        self.try_fill_bytes(&mut bytes)?;
-        Ok(u64::from_le_bytes(bytes))
-    }
-
-    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Infallible> {
-        aws_lc_rs::rand::fill(dst).expect("system RNG");
-        Ok(())
-    }
-}
-
-impl rand_core::TryCryptoRng for SystemRng {}
-
-/// An eFrodoKEM secret key. `frodo-kem` only marks its keys as
-/// `ZeroizeOnDrop` without implementing `Drop`, so we zeroize them ourselves.
-struct FrodoSecret(frodo_kem::DecryptionKey);
-
-impl Drop for FrodoSecret {
-    fn drop(&mut self) {
-        self.0.zeroize();
-    }
-}
-
 /// The initiator's ephemeral secret. Used for exactly one decapsulation:
 /// eFrodoKEM is only secure if a key pair never sees a second ciphertext.
 pub struct EphemeralSecret {
@@ -442,7 +394,7 @@ pub struct EphemeralSecret {
 
 enum ComponentSecret {
     MlKem(DecapsulationKey<AlgorithmId>),
-    EFrodo976(FrodoSecret),
+    EFrodo976(frodo::SecretKey),
     Sntrup1277(sntrup::SecretKey),
     Hqc192(hqc::SecretKey),
     Ecdh(Component, agreement::PrivateKey),
@@ -464,16 +416,8 @@ impl ComponentSecret {
                 secrets.extend_from_slice(ss.as_ref());
             }
             ComponentSecret::EFrodo976(key) => {
-                let ct = EFRODO976
-                    .ciphertext_from_bytes(ciphertext)
-                    .map_err(|_| KemError::Invalid)?;
-                let (ss, message) = EFRODO976
-                    .decapsulate(&key.0, &ct)
-                    .map_err(|_| KemError::Invalid)?;
-                // the decrypted message is as secret as the shared secret
-                drop(Zeroizing::new(message));
-                let ss = Zeroizing::new(ss);
-                secrets.extend_from_slice(ss.value());
+                let ss = frodo::decapsulate(key, ciphertext).map_err(|_| KemError::Invalid)?;
+                secrets.extend_from_slice(&ss[..]);
             }
             ComponentSecret::Sntrup1277(key) => {
                 let ss = sntrup::decapsulate(&key, ciphertext).map_err(|_| KemError::Invalid)?;
@@ -563,7 +507,7 @@ impl hkdf::KeyType for KeyLen32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::controlplane::kat::{NistDrbg, hex, sha256, unhex};
+    use crate::controlplane::kat::hex;
 
     const SUITES: [Suite; 5] = Suite::ALL;
 
@@ -791,7 +735,7 @@ mod tests {
         let suite = Suite::EFrodo976Hqc192P384;
         let (secret, public) = suite.generate();
         let (mut ciphertext, responder) = suite.encapsulate(&public).unwrap();
-        ciphertext[EFRODO976_CIPHERTEXT_LEN + 100] ^= 1;
+        ciphertext[frodo::CIPHERTEXT_LEN + 100] ^= 1;
         let initiator = secret.decapsulate(&ciphertext).unwrap();
         // eFrodoKEM's secret is unchanged, HQC's differs
         assert_eq!(initiator.secrets[..24], responder.secrets[..24]);
@@ -870,42 +814,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// Entry `count = 0` of the official eFrodoKEM-976-SHAKE vectors from the
-    /// FrodoKEM team, `eFrodoKEM/KAT/PQCkemKAT_31296_shake.rsp` in
-    /// github.com/microsoft/PQCrypto-LWEKE. The large values are compared by
-    /// their SHA-256.
-    #[test]
-    fn efrodo976_known_answer() {
-        let seed: [u8; 48] = unhex(
-            "061550234D158C5EC95595FE04EF7A25767F2E24CC2BC479D09D86DC9ABCFDE7\
-             056A8C266F9EF97ED08541DBD2E1FFA1",
-        )
-        .try_into()
-        .unwrap();
-        let mut rng = NistDrbg::new(&seed);
-        let (pk, sk) = EFRODO976.generate_keypair(&mut rng);
-        let (ct, ss) = EFRODO976.encapsulate_with_rng(&pk, &mut rng).unwrap();
-        assert_eq!(
-            sha256(pk.value()),
-            "949ce76aae38decd41e232062362adb89246bacefe221f80325d454902631ce4"
-        );
-        assert_eq!(
-            sha256(sk.value()),
-            "3d5a3a150feed64a861f7e87d4ee83b135c8b1be439e1421c419bf86ac15dc50"
-        );
-        assert_eq!(
-            sha256(ct.value()),
-            "df8422bfdae4e313552254d4c291eb17f0c60d5c46013a26792145a4c46f4b0e"
-        );
-        assert_eq!(
-            hex(ss.value()),
-            "a98165539a4aad979023d67b435d316f007c86eeafdb63c7"
-        );
-        let (decapsulated, _) = EFRODO976.decapsulate(&sk, &ct).unwrap();
-        assert_eq!(decapsulated.value(), ss.value());
-        assert_eq!(pk.value().len(), EFRODO976_PUBLIC_KEY_LEN);
-        assert_eq!(ct.value().len(), EFRODO976_CIPHERTEXT_LEN);
     }
 }

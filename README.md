@@ -49,7 +49,8 @@ and protocol in [docs/wire-format.md](docs/wire-format.md).
 
 ## Building
 
-Weft needs a current stable Rust and a C compiler (for aws-lc). For a static binary, build for
+Weft needs a current stable Rust and a C compiler (for aws-lc and the vendored post-quantum code
+in `vendor/`). For a static binary, build for
 musl (with rustup: `rustup target add x86_64-unknown-linux-musl`):
 
 ```

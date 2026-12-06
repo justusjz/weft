@@ -7,7 +7,9 @@
 // Unsafe code is only allowed where it's encapsulated behind a safe API:
 // the reorder ring (util::reorder), the UDP system calls
 // (dataplane::udp_sys), seccomp's log mode (node::sandbox::notify) and the
-// vendored C code of HQC and sntrup (controlplane::hqc, controlplane::sntrup).
+// vendored C code of eFrodoKEM, HQC and sntrup (controlplane::frodo,
+// controlplane::hqc, controlplane::sntrup, and controlplane::valgrind for
+// their constant-time check).
 #![deny(unsafe_code)]
 // Without the command line (Android), what only it uses (generating keys,
 // issuing certificates, ...) is unused: Linux builds still catch dead code.
