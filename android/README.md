@@ -53,10 +53,18 @@ without one:
 
 Updates must be signed with the same key as the installed app.
 
-Releases on GitHub carry an unsigned release APK (built by
-`.github/workflows/release.yml`), for publishing under one's own key:
+Releases on GitHub carry a release APK signed with the project's key, built
+by `.github/workflows/release.yml`. The key is a PKCS12 keystore in the
+secrets of the repository's `release` environment (give it a deployment
+rule that only allows `v*` tags):
 
-    apksigner sign --ks release.p12 --out weft.apk weft-1.2.3-android-unsigned.apk
+    WEFT_SIGNING_KEYSTORE        base64 -w0 release.p12
+    WEFT_SIGNING_STOREPASSWORD
+    WEFT_SIGNING_KEYALIAS
+    WEFT_SIGNING_KEYPASSWORD
+
+A release fails without them. Keep a backup of the keystore: without it,
+installed apps can't be updated.
 
 Before tagging a release, set `versionName` in `app/build.gradle.kts` to
 the tag's version (`1.2.3` for `v1.2.3`) and increase `versionCode`; the
