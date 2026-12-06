@@ -143,19 +143,19 @@ jobs:
           set -eu
           version="${TAG#v}"
           name="weft-$version-x86_64-linux-musl"
-          mkdir "dist" "$name"
+          mkdir "assets" "$name"
           cp out/weft LICENSE README.md "$name/"
           chmod 755 "$name/weft"
           chmod 644 "$name/LICENSE" "$name/README.md"
           tar --sort=name --owner=0 --group=0 --numeric-owner \
             --mtime="@$(git log -1 --format=%ct)" -cf - "$name" \
-            | gzip -9n > "dist/$name.tar.gz"
-          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
-          cat "dist/$name.tar.gz.sha256"
+            | gzip -9n > "assets/$name.tar.gz"
+          (cd assets && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          cat "assets/$name.tar.gz.sha256"
           echo "name=$name" >> "$GITHUB_OUTPUT"
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: dist/${{ steps.package.outputs.name }}.tar.gz
+          subject-path: assets/${{ steps.package.outputs.name }}.tar.gz
       # Pre-releases as for the image: a version with a suffix (v1.3.0-rc1).
       # An existing release (e.g. created in the web interface, which pushed
       # the tag) keeps its text and gets the files; --clobber, so that a
@@ -171,7 +171,7 @@ jobs:
             case "$TAG" in *-*) prerelease="--prerelease" ;; esac
             gh release create "$TAG" --verify-tag --generate-notes $prerelease
           fi
-          gh release upload "$TAG" --clobber dist/*
+          gh release upload "$TAG" --clobber assets/*
 
   # The Android app, unsigned: the signing key stays with whoever publishes
   # it. After the binary job, which creates the release.
@@ -229,16 +229,16 @@ jobs:
         run: |
           set -eu
           name="weft-${TAG#v}-android-unsigned.apk"
-          mkdir dist
-          cp android/app/build/outputs/apk/release/app-release-unsigned.apk "dist/$name"
-          (cd dist && sha256sum "$name" > "$name.sha256")
-          cat "dist/$name.sha256"
+          mkdir assets
+          cp android/app/build/outputs/apk/release/app-release-unsigned.apk "assets/$name"
+          (cd assets && sha256sum "$name" > "$name.sha256")
+          cat "assets/$name.sha256"
           echo "name=$name" >> "$GITHUB_OUTPUT"
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: dist/${{ steps.package.outputs.name }}
+          subject-path: assets/${{ steps.package.outputs.name }}
       - env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
-        run: gh release upload "$TAG" --clobber dist/*
+        run: gh release upload "$TAG" --clobber assets/*
