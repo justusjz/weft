@@ -32,7 +32,7 @@ pub enum Suite {
     MlKem768X25519,
     /// eFrodoKEM-976-SHAKE and P-384, with SHA-384.
     EFrodo976P384,
-    /// ML-KEM-1024 and P-384, with SHA-384. The default.
+    /// ML-KEM-1024 and P-384, with SHA-384.
     MlKem1024P384,
     /// eFrodoKEM-976-SHAKE, HQC-192 and P-384, with SHA-384.
     EFrodo976Hqc192P384,

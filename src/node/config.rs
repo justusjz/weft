@@ -462,7 +462,7 @@ fn yes() -> bool {
 }
 
 fn default_suite() -> Suite {
-    Suite::MlKem1024P384
+    Suite::MlKem768X25519
 }
 
 fn default_accepted_suites() -> Vec<Suite> {
@@ -927,7 +927,7 @@ ca = ["ca.crt"]
         );
         assert!(c.hosts.is_empty() && c.inbound.is_empty() && !c.am_lighthouse);
         assert_eq!(c.log_level, log::LevelFilter::Info);
-        assert_eq!(c.suite, Suite::MlKem1024P384);
+        assert_eq!(c.suite, Suite::MlKem768X25519);
         assert_eq!(c.accepted_suites, Suite::ALL);
         // memory is locked and the sandbox entered unless explicitly turned off
         assert!(c.lock_memory && c.sandbox == Sandbox::On);

@@ -46,10 +46,9 @@ enum Command {
         /// Optional expiry of the CA, as a duration from now, e.g. 3650d
         #[arg(long, value_parser = parse_duration)]
         valid_for: Option<u64>,
-        /// Signature algorithm: mldsa65-p384, mldsa44-ed25519 (smaller), or
-        /// slhdsa128s-p384 for the conservative one (small signatures, slow
-        /// signing)
-        #[arg(long, default_value = "mldsa65-p384", value_parser = parse_algorithm)]
+        /// Signature algorithm: mldsa44-ed25519, or slhdsa128s-p384 for the
+        /// conservative one (small signatures, slow signing)
+        #[arg(long, default_value = "mldsa44-ed25519", value_parser = parse_algorithm)]
         algorithm: u16,
         #[arg(long, default_value = "ca")]
         out: PathBuf,
@@ -77,10 +76,9 @@ enum Command {
     /// Create a node's key pair, on the node: writes <OUT>.key (secret, stays
     /// here) and <OUT>.pub (to take to the CA)
     Keygen {
-        /// Signature algorithm: mldsa65-p384, mldsa44-ed25519 (smaller), or
-        /// slhdsa128f-p384 for the conservative one (large signatures,
-        /// slower handshakes)
-        #[arg(long, default_value = "mldsa65-p384", value_parser = parse_algorithm)]
+        /// Signature algorithm: mldsa44-ed25519, or slhdsa128f-p384 for the
+        /// conservative one (large signatures, slower handshakes)
+        #[arg(long, default_value = "mldsa44-ed25519", value_parser = parse_algorithm)]
         algorithm: u16,
         #[arg(long, default_value = "host")]
         out: PathBuf,

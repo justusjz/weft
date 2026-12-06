@@ -20,15 +20,15 @@ use aws_lc_rs::{
 use slh_dsa::{ParameterSet, Sha2_128f, Sha2_128s, signature::Keypair};
 use zeroize::Zeroizing;
 
-/// ML-DSA-44 and Ed25519: the smallest, and the default until December 2026.
+/// ML-DSA-44 and Ed25519. The default.
 pub const MLDSA44_ED25519: u16 = 1;
 /// SLH-DSA-SHA2-128f and ECDSA-P-384-SHA-384: conservative, for nodes.
 pub const SLHDSA128F_P384: u16 = 2;
 /// SLH-DSA-SHA2-128s and ECDSA-P-384-SHA-384: conservative, for CAs (small
 /// signatures, slow signing).
 pub const SLHDSA128S_P384: u16 = 3;
-/// ML-DSA-65 and ECDSA-P-384-SHA-384: the default, a larger lattice and curve
-/// than algorithm 1, still small and fast.
+/// ML-DSA-65 and ECDSA-P-384-SHA-384: a larger lattice and curve than the
+/// default, still small and fast.
 pub const MLDSA65_P384: u16 = 4;
 
 /// All algorithms with their names (for the command line and printing).
@@ -246,10 +246,10 @@ enum Inner {
 }
 
 impl SigningKey {
-    /// Generate a new key for algorithm 1 (small and fast, for tests).
+    /// Generate a new key for the default algorithm.
     #[cfg(any(test, fuzzing))]
     pub fn generate() -> SigningKey {
-        Self::generate_for(MLDSA44_ED25519).expect("algorithm 1 is known")
+        Self::generate_for(MLDSA44_ED25519).expect("the default algorithm is known")
     }
 
     /// Generate a new key for the given algorithm.
