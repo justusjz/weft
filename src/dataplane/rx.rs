@@ -14,14 +14,14 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use crate::controlplane::message::{Message, is_probe_ack, probe_seq};
+use crate::controlplane::message::{is_probe_ack, probe_seq, relay_too_big};
 
 use crate::dataplane::addressing::Addressing;
 use crate::dataplane::segment::set_ipv4_header_checksum;
 use crate::dataplane::{
     endpoint::Endpoint,
     firewall::{Conntrack, Sides, Verdict, check_inbound},
-    fragment::{self, Outcome},
+    fragment::{self, Outcome, Reassembly},
     icmp,
     relay::{DELIVER, FORWARD, RELAY_HEADER_LEN, RelayState, parse_payload, push_wrapped},
     tx::seal_payload,
@@ -33,11 +33,11 @@ use crossbeam_channel::Sender;
 use crate::dataplane::{
     buffer::BufferPool,
     gro::{Coalescer, TunOffload},
-    pipeline::{ControlEvent, MessageMeta, Output, Work},
+    pipeline::{ControlEvent, Drainer, MessageMeta, Output, Work},
     table::TunnelTable,
     tunnel::{
-        DataTunnel, OUTER_PACKET_TYPE_DATA, OUTER_PACKET_TYPE_PUNCH, RecvError, decode_header,
-        is_zero,
+        DataTunnel, OUTER_PACKET_TYPE_DATA, OUTER_PACKET_TYPE_PUNCH, RecvError, TunnelId,
+        decode_header, is_zero,
     },
 };
 
@@ -153,7 +153,8 @@ pub fn handle_udp_work<'p>(work: Work<'_, 'p>, ctx: &mut RxContext<'_, 'p>) {
     ctx.stats.coalesced += gro.coalesced;
     // return the receive buffers to their pool before waiting in the ring
     drop(messages);
-    pipeline.complete_with_side(ticket, Some(output), ctx.forward.take());
+    let forward = ctx.forward.take();
+    pipeline.complete_drained(ticket, Some(output), forward, &mut RxDrainer::new(ctx));
 }
 
 /// Handle one received datagram; `ce` if it arrived marked as congestion
@@ -272,7 +273,7 @@ fn deliver(
     match first >> 4 {
         4 | 6 => deliver_ip(tunnel, payload, ce, output, gro, ctx),
         2 => relay(tunnel, first, payload, ce, output, gro, ctx),
-        3 => reassemble(tunnel, payload, ce, output, gro, ctx),
+        3 => pass_on_fragment(tunnel, payload, ce, output, gro, ctx),
         1 if first == 0x10 => {
             let event = ControlEvent::Message {
                 tunnel: tunnel.id().raw(),
@@ -287,9 +288,13 @@ fn deliver(
     }
 }
 
-/// A fragment of an IPv6 packet: add it to its packet, and deliver that
-/// once it's complete, like a packet that arrived in one piece.
-fn reassemble(
+/// The tunnel ID and congestion mark in front of a fragment record.
+const FRAGMENT_RECORD_HEADER: usize = 4 + 1;
+
+/// A fragment of an IPv6 packet: passed on as a fragment record of the
+/// output, for the pipeline's drainer, which reassembles fragments in order
+/// (see `RxDrainer`).
+fn pass_on_fragment(
     tunnel: &DataTunnel,
     payload: &[u8],
     ce: bool,
@@ -301,23 +306,101 @@ fn reassemble(
         ctx.stats.malformed += 1;
         return;
     };
-    let mut packet = [0; fragment::MAX_PACKET];
-    match tunnel.reassemble(&fragment, ce, ctx.tick, &mut packet) {
-        Outcome::Stored => {}
-        Outcome::Dropped => ctx.stats.malformed += 1,
-        Outcome::Complete { len, ce } => {
-            // only IPv6 packets are sent in fragments, and nothing else
-            let packet = &mut packet[..len];
-            let complete = packet[0] >> 4 == 6
-                && len >= IPV6_HEADER_LEN
-                && IPV6_HEADER_LEN + usize::from(u16::from_be_bytes([packet[4], packet[5]])) == len;
-            if !complete {
-                ctx.stats.malformed += 1;
-                return;
-            }
+    let len = fragment::HEADER_LEN + fragment.data.len();
+    // a superpacket before it can't grow anymore
+    gro.end_superpacket();
+    let Some(record) = output.push_fragment(FRAGMENT_RECORD_HEADER + len) else {
+        ctx.stats.no_space += 1;
+        return;
+    };
+    record[..4].copy_from_slice(&tunnel.id().raw().to_le_bytes());
+    record[4] = u8::from(ce);
+    record[FRAGMENT_RECORD_HEADER..].copy_from_slice(&payload[..len]);
+}
+
+/// Reassembles the fragments in the outputs a receive pipeline's drainer
+/// drains (see `pipeline::Drainer`), and checks the packets that come of
+/// them like any other: the tunnel must still be there, and the packet
+/// must come from the peer, be for us, and pass the firewall.
+pub struct RxDrainer<'c, 'a, 'p> {
+    ctx: &'c mut RxContext<'a, 'p>,
+    gro: Coalescer,
+}
+
+impl<'c, 'a, 'p> RxDrainer<'c, 'a, 'p> {
+    pub fn new(ctx: &'c mut RxContext<'a, 'p>) -> RxDrainer<'c, 'a, 'p> {
+        let gro = Coalescer::new(ctx.tun_offload);
+        RxDrainer { ctx, gro }
+    }
+
+    /// Deliver a reassembled packet of the tunnel with local ID `id` into
+    /// `output`.
+    fn deliver(&mut self, id: u32, packet: &mut [u8], ce: bool, output: &mut Output) {
+        // only IPv6 packets are sent in fragments, and nothing else
+        let len = packet.len();
+        let complete = packet[0] >> 4 == 6
+            && len >= IPV6_HEADER_LEN
+            && IPV6_HEADER_LEN + usize::from(u16::from_be_bytes([packet[4], packet[5]])) == len;
+        if !complete {
+            self.ctx.stats.malformed += 1;
+            return;
+        }
+        let (table, gro, ctx) = (self.ctx.table, &mut self.gro, &mut *self.ctx);
+        let delivered = table.with_id(TunnelId::from_raw(id), |tunnel| {
             ctx.stats.reassembled += 1;
             deliver_ip(tunnel, packet, ce, output, gro, ctx);
+        });
+        if delivered.is_none() {
+            // gone since (closed, or replaced)
+            self.ctx.stats.unknown_tunnel += 1;
         }
+    }
+}
+
+impl<'p> Drainer<'p> for RxDrainer<'_, '_, 'p> {
+    fn reassemble(
+        &mut self,
+        reassembly: &mut Reassembly,
+        output: Output<'p>,
+    ) -> Option<Output<'p>> {
+        let Some(mut rebuilt) = Output::new(self.ctx.output_pool) else {
+            // the fragments are lost, the rest goes on
+            self.ctx.stats.no_space += 1;
+            return Some(output);
+        };
+        // it fits: a packet takes less room than its fragment records did
+        for (fragment, record) in output.all_records() {
+            if !fragment {
+                // as it is; nothing may be merged into it
+                self.gro.end_superpacket();
+                if let Some(copy) = rebuilt.push(record.len()) {
+                    copy.copy_from_slice(record);
+                }
+                continue;
+            }
+            let (header, payload) = record.split_at(FRAGMENT_RECORD_HEADER);
+            let id = u32::from_le_bytes(header[..4].try_into().unwrap());
+            let ce = header[4] != 0;
+            // the worker checked it
+            let Some(fragment) = fragment::parse(payload) else {
+                continue;
+            };
+            let mut packet = [0; fragment::MAX_PACKET];
+            match reassembly.add(id, &fragment, ce, self.ctx.tick, &mut packet) {
+                Outcome::Stored => {}
+                Outcome::Dropped => self.ctx.stats.malformed += 1,
+                Outcome::Complete { len, ce } => {
+                    self.deliver(id, &mut packet[..len], ce, &mut rebuilt);
+                }
+            }
+        }
+        // the output goes: nothing may be merged into its last record now
+        self.gro.end_superpacket();
+        (!rebuilt.is_empty()).then_some(rebuilt)
+    }
+
+    fn side(&mut self) -> Option<Output<'p>> {
+        self.ctx.forward.take()
     }
 }
 
@@ -475,15 +558,12 @@ fn reject(tunnel: &DataTunnel, packet: &[u8], ctx: &mut RxContext) {
 /// As a relay: tell the sender at the other end of `tunnel` that our tunnel
 /// to `target` takes inner datagrams of at most `size` bytes.
 fn report_too_big(tunnel: &DataTunnel, target: Ipv6Addr, size: usize, ctx: &mut RxContext) {
-    let message = Message::RelayTooBig {
-        overlay: target,
-        size: u16::try_from(size).unwrap_or(u16::MAX),
-    };
+    let message = relay_too_big(target, u16::try_from(size).unwrap_or(u16::MAX));
     if ctx.forward.is_none() {
         ctx.forward = Output::new(ctx.output_pool);
     }
     if let Some(output) = ctx.forward.as_mut()
-        && seal_payload(ctx.table, tunnel, &message.encode(), output, ctx.tick)
+        && seal_payload(ctx.table, tunnel, &message, output, ctx.tick)
     {
         ctx.stats.relay_too_big += 1;
     }
@@ -571,10 +651,11 @@ mod tests {
         aead::{AeadAlgorithm, KEY_LEN, TAG_LEN},
         buffer::RECV_BUF_SIZE,
         pipeline::{MAX_MESSAGES, Message, Pipeline, PipelineProducer, Sink},
-        tunnel::{DataTunnelParams, HEADER_LEN, OVERHEAD, TunnelId},
+        tunnel::{DataTunnelParams, HEADER_LEN, OVERHEAD},
     };
     use crate::dataplane::{tx::SendGroup, udp::ECN_ECT0};
     use crate::util::prefix::{Prefix, PrefixSet};
+    use crate::util::reorder::Ticket;
     use arrayvec::ArrayVec;
     use crossbeam_channel::{Receiver, bounded};
     use std::sync::{Arc, Mutex};
@@ -757,9 +838,15 @@ mod tests {
             Some(seg) => push(&datagrams.concat(), seg),
             None => datagrams.iter().for_each(|d| push(d, d.len())),
         }
+        let ticket = s.producer.reserve().unwrap();
+        handle(s, ticket, messages);
+    }
+
+    /// Handle the work item `ticket` of `messages`, as a worker would.
+    fn handle(s: &mut Setup, ticket: Ticket, messages: ArrayVec<Message<'static>, MAX_MESSAGES>) {
         let work = Work {
             pipeline: s.pipeline,
-            ticket: s.producer.reserve().unwrap(),
+            ticket,
             messages,
         };
         let mut ctx = RxContext {
@@ -803,6 +890,78 @@ mod tests {
         // buffers went back to their pools
         assert_eq!(s.recv_pool.available(), 8);
         assert_eq!(s.output_pool.available(), 4);
+    }
+
+    /// Received datagrams, one message each, for `handle`.
+    fn messages(s: &Setup, datagrams: &[Vec<u8>]) -> ArrayVec<Message<'static>, MAX_MESSAGES> {
+        datagrams
+            .iter()
+            .map(|d| {
+                let mut buf = s.recv_pool.get().unwrap();
+                buf.spare_mut()[..d.len()].copy_from_slice(d);
+                buf.set_len(d.len());
+                let Endpoint::Udp(src) = endpoint() else {
+                    unreachable!()
+                };
+                Message {
+                    buf,
+                    meta: MessageMeta::Udp {
+                        src,
+                        segment_size: d.len() as u16,
+                        ecn: ECN_ECT0,
+                    },
+                }
+            })
+            .collect()
+    }
+
+    /// A packet's fragments in two work items, which finish in the wrong
+    /// order: the drainer reassembles the packet once both are drained, and
+    /// it goes to the sink where its last fragment was, between the packets
+    /// around it. The sink only gets packets.
+    #[test]
+    fn fragments_are_reassembled_when_drained() {
+        let mut s = setup();
+        let packet = ipv6_packet(PEER, &[5; 1000]);
+        let mut fragments = Vec::new();
+        let mut buf = [0; 600];
+        fragment::split(&packet, 3, 600, &mut buf, |f| fragments.push(f.to_vec()));
+        assert_eq!(fragments.len(), 2);
+        let before = ipv6_packet(PEER, b"before");
+        let after = ipv6_packet(PEER, b"after");
+        let first = [seal(&s, &before), seal(&s, &fragments[0])];
+        let second = [seal(&s, &fragments[1]), seal(&s, &after)];
+        let (t0, t1) = (s.producer.reserve().unwrap(), s.producer.reserve().unwrap());
+        let m1 = messages(&s, &second);
+        handle(&mut s, t1, m1);
+        assert!(captured(&s).is_empty());
+        let m0 = messages(&s, &first);
+        handle(&mut s, t0, m0);
+        assert_eq!(
+            captured(&s),
+            [
+                with_vnet_header(&before),
+                with_vnet_header(&packet),
+                with_vnet_header(&after)
+            ]
+        );
+        assert_eq!((s.stats.reassembled, s.stats.delivered), (1, 3));
+        // buffers went back to their pools
+        assert_eq!(s.output_pool.available(), 4);
+    }
+
+    /// A reassembled packet gets the same checks as any other.
+    #[test]
+    fn reassembled_packets_are_checked() {
+        let mut s = setup();
+        // from an address the peer may not use
+        let spoofed = ipv6_packet(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 9), &[5; 1000]);
+        let mut fragments = Vec::new();
+        let mut buf = [0; 600];
+        fragment::split(&spoofed, 4, 600, &mut buf, |f| fragments.push(seal(&s, f)));
+        run(&mut s, endpoint(), &fragments, None);
+        assert!(captured(&s).is_empty());
+        assert_eq!(s.stats.spoofed, 1);
     }
 
     #[test]

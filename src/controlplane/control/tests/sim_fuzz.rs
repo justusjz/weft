@@ -282,6 +282,7 @@ impl Harness {
             output_pool: node.shared.output_pool,
             control: &node.shared.control,
             addressing: &node.shared.addressing,
+            scratch: &mut vec![0; crate::dataplane::tx::FRAGMENT_SCRATCH],
             side: None,
             tick,
             stats: &mut node.tx,

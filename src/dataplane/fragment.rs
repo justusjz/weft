@@ -13,6 +13,15 @@
 //!
 //! all little-endian. The receiver reassembles them per tunnel, after
 //! decrypting them, so only the peer can fill its buffers.
+//!
+//! Reassembly needs the fragments in the order they arrived, and only
+//! happens where the order was restored: when a receive pipeline's reorder
+//! ring is drained (see `pipeline::Drainer`). Workers decrypt fragments in
+//! parallel, and pass them on as records of their output; whoever drains
+//! the ring reassembles them, one at a time. So the state needs no
+//! synchronization, and a few slots per tunnel are plenty: a packet's
+//! fragments arrive one after another. It's allocated once per ring, with a
+//! fixed size, like the data plane's buffers.
 
 use crate::dataplane::firewall::TICKS_PER_SECOND;
 
@@ -30,6 +39,10 @@ const ID_MASK: u32 = 0x00ff_ffff;
 
 /// Packets being reassembled per tunnel at a time.
 const SLOTS: usize = 4;
+/// Tunnels whose fragments a ring reassembles at once (about 6 KB each):
+/// beyond it, the one that received a fragment least recently loses its
+/// packets in progress.
+const TUNNELS: usize = 64;
 /// How long a packet may take to arrive in full.
 const TIMEOUT_TICKS: u64 = TICKS_PER_SECOND;
 
@@ -90,8 +103,23 @@ pub fn parse(payload: &[u8]) -> Option<Fragment<'_>> {
     })
 }
 
+/// What became of a fragment.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Stored; the packet isn't complete yet.
+    Stored,
+    /// The packet is complete: `len` bytes, copied to the caller's buffer;
+    /// `ce` if any of its fragments was marked.
+    Complete { len: usize, ce: bool },
+    /// The fragment didn't fit the packet (beyond 1280 bytes, overlapping
+    /// another fragment, past where the packet ends, or empty): the whole
+    /// packet is dropped.
+    Dropped,
+}
+
 /// A packet being reassembled.
 struct Slot {
+    open: bool,
     id: u32,
     /// When its first fragment arrived.
     started: u64,
@@ -108,88 +136,153 @@ struct Slot {
     ce: bool,
 }
 
-/// What became of a fragment.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Outcome {
-    /// Stored; the packet isn't complete yet.
-    Stored,
-    /// The packet is complete: `len` bytes, copied to the caller's buffer;
-    /// `ce` if any of its fragments was marked.
-    Complete { len: usize, ce: bool },
-    /// The fragment didn't fit the packet (beyond 1280 bytes, overlapping
-    /// another fragment, past where the packet ends, or empty): the whole
-    /// packet is dropped.
-    Dropped,
-}
+impl Slot {
+    const EMPTY: Slot = Slot {
+        open: false,
+        id: 0,
+        started: 0,
+        buf: [0; MAX_PACKET],
+        have: [0; MAX_PACKET / 64],
+        received: 0,
+        end: None,
+        reach: 0,
+        ce: false,
+    };
 
-/// Reassembly for one tunnel.
-#[derive(Default)]
-pub struct Reassembly {
-    slots: Vec<Slot>,
-}
+    fn start(&mut self, id: u32, tick: u64) {
+        self.open = true;
+        self.id = id;
+        self.started = tick;
+        self.have = [0; MAX_PACKET / 64];
+        self.received = 0;
+        self.end = None;
+        self.reach = 0;
+        self.ce = false;
+    }
 
-impl Reassembly {
-    /// Add a fragment that arrived at `tick`, marked `ce` or not. A complete
-    /// packet is copied into `out`, which must hold `MAX_PACKET` bytes.
-    pub fn add(&mut self, fragment: &Fragment, ce: bool, tick: u64, out: &mut [u8]) -> Outcome {
-        let expired = |slot: &Slot| tick.saturating_sub(slot.started) > TIMEOUT_TICKS;
-        self.slots.retain(|slot| !expired(slot));
-        let index = match self.slots.iter().position(|s| s.id == fragment.id) {
-            Some(index) => index,
-            None => {
-                if self.slots.len() >= SLOTS {
-                    // a further one replaces the oldest
-                    let oldest = (0..self.slots.len())
-                        .min_by_key(|&i| self.slots[i].started)
-                        .unwrap();
-                    self.slots.swap_remove(oldest);
-                }
-                self.slots.push(Slot {
-                    id: fragment.id,
-                    started: tick,
-                    buf: [0; MAX_PACKET],
-                    have: [0; MAX_PACKET / 64],
-                    received: 0,
-                    end: None,
-                    reach: 0,
-                    ce: false,
-                });
-                self.slots.len() - 1
-            }
-        };
-        let slot = &mut self.slots[index];
+    fn add(&mut self, fragment: &Fragment, ce: bool, out: &mut [u8]) -> Outcome {
         let start = fragment.offset;
         let end = start + fragment.data.len();
         let fits = !fragment.data.is_empty()
             && end <= MAX_PACKET
-            && slot
+            && self
                 .end
                 .is_none_or(|e| end <= e && (!fragment.last || end == e))
-            && (!fragment.last || end >= slot.reach)
-            && (start..end).all(|i| slot.have[i / 64] & (1 << (i % 64)) == 0);
+            && (!fragment.last || (self.end.is_none() && end >= self.reach))
+            && (start..end).all(|i| self.have[i / 64] & (1 << (i % 64)) == 0);
         if !fits {
-            self.slots.swap_remove(index);
+            self.open = false;
             return Outcome::Dropped;
         }
         for i in start..end {
-            slot.have[i / 64] |= 1 << (i % 64);
+            self.have[i / 64] |= 1 << (i % 64);
         }
-        slot.buf[start..end].copy_from_slice(fragment.data);
-        slot.received += fragment.data.len();
-        slot.reach = slot.reach.max(end);
-        slot.ce |= ce;
+        self.buf[start..end].copy_from_slice(fragment.data);
+        self.received += fragment.data.len();
+        self.reach = self.reach.max(end);
+        self.ce |= ce;
         if fragment.last {
-            slot.end = Some(end);
+            self.end = Some(end);
         }
-        match slot.end {
-            Some(len) if slot.received == len => {
-                out[..len].copy_from_slice(&slot.buf[..len]);
-                let ce = slot.ce;
-                self.slots.swap_remove(index);
-                Outcome::Complete { len, ce }
+        match self.end {
+            Some(len) if self.received == len => {
+                out[..len].copy_from_slice(&self.buf[..len]);
+                self.open = false;
+                Outcome::Complete { len, ce: self.ce }
             }
             _ => Outcome::Stored,
         }
+    }
+}
+
+/// The packets in progress of one tunnel.
+struct Entry {
+    /// The tunnel's local ID, if the entry is in use.
+    tunnel: Option<u32>,
+    /// When it last got a fragment.
+    used: u64,
+    slots: [Slot; SLOTS],
+}
+
+/// Reassembly for one receive pipeline (see the module documentation).
+pub struct Reassembly {
+    entries: Box<[Entry]>,
+}
+
+impl Reassembly {
+    /// Allocate it, once per pipeline.
+    pub fn new() -> Box<Reassembly> {
+        let entries = (0..TUNNELS)
+            .map(|_| Entry {
+                tunnel: None,
+                used: 0,
+                slots: [Slot::EMPTY; SLOTS],
+            })
+            .collect();
+        Box::new(Reassembly { entries })
+    }
+
+    /// Add a fragment that arrived at `tick` through the tunnel with local
+    /// ID `tunnel`, marked `ce` or not. A complete packet is copied into
+    /// `out`, which must hold `MAX_PACKET` bytes.
+    pub fn add(
+        &mut self,
+        tunnel: u32,
+        fragment: &Fragment,
+        ce: bool,
+        tick: u64,
+        out: &mut [u8],
+    ) -> Outcome {
+        let entry = self.entry(tunnel, tick);
+        // packets that took too long are given up
+        for slot in &mut entry.slots {
+            if slot.open && tick.saturating_sub(slot.started) > TIMEOUT_TICKS {
+                slot.open = false;
+            }
+        }
+        let id = fragment.id & ID_MASK;
+        let index = match entry.slots.iter().position(|s| s.open && s.id == id) {
+            Some(index) => index,
+            None => {
+                // a free slot, or else the oldest packet's
+                let index =
+                    entry.slots.iter().position(|s| !s.open).unwrap_or_else(|| {
+                        (0..SLOTS).min_by_key(|&i| entry.slots[i].started).unwrap()
+                    });
+                entry.slots[index].start(id, tick);
+                index
+            }
+        };
+        entry.slots[index].add(fragment, ce, out)
+    }
+
+    /// The entry of `tunnel`: its own, or a free one, or else the one used
+    /// least recently.
+    fn entry(&mut self, tunnel: u32, tick: u64) -> &mut Entry {
+        let index = self
+            .entries
+            .iter()
+            .position(|e| e.tunnel == Some(tunnel))
+            .unwrap_or_else(|| {
+                let index = self
+                    .entries
+                    .iter()
+                    .position(|e| e.tunnel.is_none())
+                    .unwrap_or_else(|| {
+                        (0..self.entries.len())
+                            .min_by_key(|&i| self.entries[i].used)
+                            .unwrap()
+                    });
+                let entry = &mut self.entries[index];
+                entry.tunnel = Some(tunnel);
+                for slot in &mut entry.slots {
+                    slot.open = false;
+                }
+                index
+            });
+        let entry = &mut self.entries[index];
+        entry.used = tick;
+        entry
     }
 }
 
@@ -256,7 +349,7 @@ mod tests {
     fn add_all(r: &mut Reassembly, frags: &[Vec<u8>], tick: u64, out: &mut [u8]) -> Vec<Outcome> {
         frags
             .iter()
-            .map(|f| r.add(&parse(f).unwrap(), false, tick, out))
+            .map(|f| r.add(7, &parse(f).unwrap(), false, tick, out))
             .collect()
     }
 
@@ -265,7 +358,7 @@ mod tests {
         let p = packet(1280);
         let mut f = fragments(&p, 9, 461);
         f.reverse();
-        let mut r = Reassembly::default();
+        let mut r = Reassembly::new();
         let mut out = [0; MAX_PACKET];
         let outcomes = add_all(&mut r, &f, 0, &mut out);
         assert_eq!(
@@ -280,22 +373,30 @@ mod tests {
             ]
         );
         assert_eq!(&out[..], &p[..]);
-        assert!(r.slots.is_empty());
     }
 
     #[test]
     fn a_congestion_mark_on_any_fragment_marks_the_packet() {
         let p = packet(900);
         let f = fragments(&p, 1, 500);
-        let mut r = Reassembly::default();
+        let mut r = Reassembly::new();
         let mut out = [0; MAX_PACKET];
         assert_eq!(
-            r.add(&parse(&f[0]).unwrap(), true, 0, &mut out),
+            r.add(7, &parse(&f[0]).unwrap(), true, 0, &mut out),
             Outcome::Stored
         );
         assert_eq!(
-            r.add(&parse(&f[1]).unwrap(), false, 0, &mut out),
+            r.add(7, &parse(&f[1]).unwrap(), false, 0, &mut out),
             Outcome::Complete { len: 900, ce: true }
+        );
+        // and the mark doesn't stay for the slot's next packet
+        let f = fragments(&p, 2, 500);
+        assert_eq!(
+            add_all(&mut r, &f, 0, &mut out)[1],
+            Outcome::Complete {
+                len: 900,
+                ce: false
+            }
         );
     }
 
@@ -324,41 +425,43 @@ mod tests {
             vec![frag(0, 0, false)],
         ];
         for case in cases {
-            let mut r = Reassembly::default();
+            let mut r = Reassembly::new();
             let outcomes = add_all(&mut r, &case, 0, &mut out);
             assert_eq!(outcomes.last(), Some(&Outcome::Dropped), "{outcomes:?}");
-            assert!(r.slots.is_empty());
+            // the packet is gone: a valid fragment starts it over
+            assert_eq!(
+                add_all(&mut r, &[frag(0, 100, false)], 0, &mut out),
+                [Outcome::Stored]
+            );
         }
         // a duplicate drops the packet, too (the replay window keeps the
         // peer's own duplicates out)
-        let mut r = Reassembly::default();
+        let mut r = Reassembly::new();
         let f = fragments(&packet(1000), 3, 600);
         let dup = [f[0].clone(), f[0].clone()];
         assert_eq!(add_all(&mut r, &dup, 0, &mut out)[1], Outcome::Dropped);
     }
 
     #[test]
-    fn at_most_four_packets_for_at_most_a_second() {
+    fn at_most_four_packets_per_tunnel_for_at_most_a_second() {
         let mut out = [0; MAX_PACKET];
-        let mut r = Reassembly::default();
+        let mut r = Reassembly::new();
         let firsts: Vec<_> = (0..5).map(|id| fragments(&packet(1000), id, 600)).collect();
         for (id, f) in firsts.iter().enumerate() {
             let tick = id as u64;
             assert_eq!(
-                r.add(&parse(&f[0]).unwrap(), false, tick, &mut out),
+                r.add(7, &parse(&f[0]).unwrap(), false, tick, &mut out),
                 Outcome::Stored
             );
         }
-        // the fifth replaced the oldest, the first
-        assert_eq!(r.slots.len(), SLOTS);
-        assert!(r.slots.iter().all(|s| s.id != 0));
+        // the fifth replaced the oldest, the first: its rest starts over
         assert_eq!(
-            r.add(&parse(&firsts[0][1]).unwrap(), false, 5, &mut out),
+            r.add(7, &parse(&firsts[0][1]).unwrap(), false, 5, &mut out),
             Outcome::Stored
         );
-        // the second completes
+        // the third completes
         assert_eq!(
-            r.add(&parse(&firsts[2][1]).unwrap(), false, 5, &mut out),
+            r.add(7, &parse(&firsts[2][1]).unwrap(), false, 5, &mut out),
             Outcome::Complete {
                 len: 1000,
                 ce: false
@@ -367,9 +470,31 @@ mod tests {
         // after a second, the rest is forgotten
         let later = 5 + TIMEOUT_TICKS + 1;
         assert_eq!(
-            r.add(&parse(&firsts[3][1]).unwrap(), false, later, &mut out),
+            r.add(7, &parse(&firsts[3][1]).unwrap(), false, later, &mut out),
             Outcome::Stored
         );
-        assert_eq!(r.slots.len(), 1);
+        assert_eq!(r.entries[0].slots.iter().filter(|s| s.open).count(), 1);
+    }
+
+    #[test]
+    fn tunnels_reassemble_apart_and_the_least_recent_one_goes() {
+        let mut out = [0; MAX_PACKET];
+        let mut r = Reassembly::new();
+        let f = fragments(&packet(1000), 1, 600);
+        let first = parse(&f[0]).unwrap();
+        let rest = parse(&f[1]).unwrap();
+        // the same packet ID from two tunnels: two packets
+        assert_eq!(r.add(1, &first, false, 0, &mut out), Outcome::Stored);
+        assert_eq!(r.add(2, &first, false, 0, &mut out), Outcome::Stored);
+        assert!(matches!(
+            r.add(1, &rest, false, 1, &mut out),
+            Outcome::Complete { .. }
+        ));
+        // more tunnels than entries: tunnel 2's is used least recently
+        for tunnel in 3..3 + TUNNELS as u32 - 1 {
+            assert_eq!(r.add(tunnel, &first, false, 2, &mut out), Outcome::Stored);
+        }
+        assert_eq!(r.add(100, &first, false, 3, &mut out), Outcome::Stored);
+        assert_eq!(r.add(2, &rest, false, 3, &mut out), Outcome::Stored);
     }
 }

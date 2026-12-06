@@ -98,6 +98,8 @@ struct Node {
     back: Vec<Vec<u8>>,
     rx: RxStats,
     tx: TxStats,
+    /// Its UDP input's reassembly (see `RxDrainer`).
+    reassembly: Box<Reassembly>,
     /// Host name lookups the node sent.
     lookups: SentLookups,
 }
@@ -407,6 +409,7 @@ fn make_node_at(cas: &[SigningKey], spec: NodeSpec, start: Instant, now: Instant
         delivered: Vec::new(),
         back: Vec::new(),
         rx: RxStats::default(),
+        reassembly: Reassembly::new(),
         tx: TxStats::default(),
     }
 }
@@ -649,6 +652,7 @@ impl Sim {
             output_pool: node.shared.output_pool,
             control: &node.shared.control,
             addressing: &node.shared.addressing,
+            scratch: &mut vec![0; crate::dataplane::tx::FRAGMENT_SCRATCH],
             side: None,
             tick,
             stats: &mut node.tx,
@@ -699,8 +703,11 @@ impl Sim {
                     stats: &mut node.rx,
                 };
                 handle_datagram(src, false, &mut datagram, &mut output, &mut gro, &mut ctx);
-                let forward = ctx.forward.take();
-                for record in output.records() {
+                // as the pipeline's drainer would
+                let mut drainer = RxDrainer::new(&mut ctx);
+                let output = drainer.reassemble(&mut node.reassembly, output);
+                let forward = drainer.side();
+                for record in output.iter().flat_map(Output::records) {
                     node.delivered.push(record[VIRTIO_NET_HDR_LEN..].to_vec());
                 }
                 // a relay's forwarded datagrams

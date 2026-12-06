@@ -4,6 +4,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
+use arrayvec::ArrayVec;
 use ciborium::Value;
 
 use crate::util::cbor;
@@ -83,6 +84,28 @@ pub enum Message {
     /// Relay → node: my tunnel to `overlay` takes at most `size` bytes of
     /// inner datagram (see "Through Relays" in docs/wire-format.md).
     RelayTooBig { overlay: Ipv6Addr, size: u16 },
+}
+
+/// The longest encoding of a RelayTooBig (see `relay_too_big`).
+pub const RELAY_TOO_BIG_LEN: usize = 1 + 1 + 2 + 2 + 16 + 1 + 3;
+
+/// A RelayTooBig, encoded like `Message::encode` does, without allocating:
+/// relays send it from the data plane.
+pub fn relay_too_big(overlay: Ipv6Addr, size: u16) -> ArrayVec<u8, RELAY_TOO_BIG_LEN> {
+    let mut out = ArrayVec::new();
+    // the type byte, a map of 3: type 10, overlay (bytes of 16), size
+    out.extend([PAYLOAD_TYPE, 0xa3]);
+    out.extend([KEY_TYPE as u8, TYPE_RELAY_TOO_BIG as u8]);
+    out.extend([KEY_OVERLAY as u8, 0x50]);
+    out.extend(overlay.octets());
+    out.push(KEY_SIZE as u8);
+    // an unsigned integer in its shortest form
+    match size {
+        0..24 => out.push(size as u8),
+        24..256 => out.extend([0x18, size as u8]),
+        _ => out.extend([0x19, (size >> 8) as u8, size as u8]),
+    }
+    out
 }
 
 /// The sequence number of a decrypted payload (including the type byte)
@@ -377,6 +400,19 @@ mod tests {
             overlay: "fd00::9".parse().unwrap(),
             size: u16::MAX,
         });
+    }
+
+    #[test]
+    fn relay_too_big_is_encoded_without_allocating() {
+        let overlay: Ipv6Addr = "fd00::9".parse().unwrap();
+        for size in [0, 23, 24, 255, 256, 1300, u16::MAX] {
+            let message = Message::RelayTooBig { overlay, size };
+            assert_eq!(
+                relay_too_big(overlay, size).as_slice(),
+                message.encode(),
+                "{size}"
+            );
+        }
     }
 
     #[test]

@@ -194,9 +194,17 @@ pub struct TxContext<'a, 'p> {
     /// Packets back to TUN (Packet Too Big), taken from the pool when the
     /// first one comes up.
     pub side: Option<Output<'p>>,
+    /// Where superpackets are cut into segments before they are sent in
+    /// fragments (see `send_ipv6_fragments`): `FRAGMENT_SCRATCH` bytes,
+    /// allocated once per worker.
+    pub scratch: &'a mut [u8],
     pub tick: u64,
     pub stats: &'a mut TxStats,
 }
+
+/// Size of `TxContext::scratch`: a superpacket of 64 KiB, plus the headers
+/// repeated for each segment (larger ones are dropped).
+pub const FRAGMENT_SCRATCH: usize = 128 * 1024;
 
 /// Process a work item of TUN messages and complete it in its pipeline.
 pub fn handle_tun_work<'p>(work: Work<'_, 'p>, ctx: &mut TxContext<'_, 'p>) {
@@ -323,11 +331,12 @@ fn send_ipv6_fragments(
     tunnel: &DataTunnel,
     hop: &Hop,
     limit: usize,
-    hdr: &VirtioNetHdr,
+    segments: Segments,
     packet: &mut [u8],
     output: &mut Output,
     stats: &mut TxStats,
 ) -> Option<usize> {
+    let Segments { hdr, scratch } = segments;
     let mut sent = 0;
     let mut fragment_packet = |packet: &[u8], output: &mut Output, stats: &mut TxStats| {
         let mut buf = [0; fragment::HEADER_LEN + fragment::MAX_PACKET];
@@ -362,7 +371,10 @@ fn send_ipv6_fragments(
             return None;
         }
         let slot = hdr_len + gso_size;
-        let mut scratch = vec![0; segments * slot];
+        let Some(scratch) = scratch.get_mut(..segments * slot) else {
+            stats.malformed += 1;
+            return None;
+        };
         let mut slots: ArrayVec<&mut [u8], MAX_SEGMENTS> = scratch.chunks_mut(slot).collect();
         let mut sizes = [0usize; MAX_SEGMENTS];
         if split_superpacket(packet, hdr, partial, gso_size, &mut slots, &mut sizes, 0)
@@ -376,6 +388,13 @@ fn send_ipv6_fragments(
         }
     }
     (sent > 0).then_some(sent)
+}
+
+/// A packet's virtio-net header, and where to cut it into segments if it's
+/// a superpacket (see `TxContext::scratch`).
+struct Segments<'a> {
+    hdr: &'a VirtioNetHdr,
+    scratch: &'a mut [u8],
 }
 
 /// Cut a superpacket into segments of `gso_size` bytes of payload each,
@@ -441,6 +460,7 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
     let pool = ctx.output_pool;
     let side = &mut ctx.side;
     let stats = &mut *ctx.stats;
+    let scratch = &mut *ctx.scratch;
     let packet = &mut message[VIRTIO_NET_HDR_LEN..];
     let addressing = ctx.addressing;
     let routes = &addressing.routes;
@@ -492,7 +512,8 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
                         push_to_tun(side, pool, &answer);
                         return None;
                     }
-                    send_ipv6_fragments(tunnel, &hop, cap, &hdr, packet, output, stats)?
+                    let segments = Segments { hdr: &hdr, scratch };
+                    send_ipv6_fragments(tunnel, &hop, cap, segments, packet, output, stats)?
                 }
                 true => {
                     // tell the kernel the smaller MTU towards this peer,
@@ -1179,6 +1200,7 @@ mod tests {
                 Prefix::host(US),
                 Prefix::host(US_V4),
             ])))),
+            scratch: &mut vec![0; crate::dataplane::tx::FRAGMENT_SCRATCH],
             side: None,
             tick: 3,
             stats: &mut s.stats,
@@ -1510,16 +1532,16 @@ mod tests {
 
     /// Reassemble what the peer received, in fragments of the tunnel.
     fn reassembled(sent: &[(u64, Vec<u8>)]) -> Vec<Vec<u8>> {
-        let mut reassembly = crate::dataplane::fragment::Reassembly::default();
+        let mut reassembly = crate::dataplane::fragment::Reassembly::new();
         let mut out = Vec::new();
         for (_, payload) in sent {
             assert_eq!(payload[0] >> 4, 3, "not a fragment");
             let f = fragment::parse(payload).unwrap();
             let mut packet = [0; fragment::MAX_PACKET];
-            match reassembly.add(&f, false, 0, &mut packet) {
+            match reassembly.add(0, &f, false, 0, &mut packet) {
                 fragment::Outcome::Complete { len, .. } => out.push(packet[..len].to_vec()),
                 fragment::Outcome::Stored => {}
-                fragment::Outcome::Dropped => panic!("dropped"),
+                other => panic!("{other:?}"),
             }
         }
         out

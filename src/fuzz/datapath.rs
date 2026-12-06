@@ -355,6 +355,7 @@ impl Datapath {
             output_pool: pool_out,
             control: &control,
             addressing: &s.addressing,
+            scratch: &mut vec![0; crate::dataplane::tx::FRAGMENT_SCRATCH],
             side: None,
             tick: self.tick,
             stats: &mut s.tx,

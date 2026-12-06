@@ -34,17 +34,22 @@ use crate::{
         aead::TAG_LEN,
         endpoint::{Endpoint, UdpEndpoint},
         firewall::Rules,
+        fragment::Reassembly,
         gro::Coalescer,
+        pipeline::Drainer,
         pipeline::{ControlEvent, Output, Sink},
         relay::{FORWARD, OVERHEAD as RELAY_OVERHEAD, RELAY_HEADER_LEN, push_wrapped},
-        rx::{RxContext, RxStats, handle_datagram},
+        rx::{RxContext, RxDrainer, RxStats, handle_datagram},
         table::IdAllocator,
         tun::TunSink,
         tunnel::{
             DataTunnel, DataTunnelParams, OUTER_PACKET_TYPE_DATA, OUTER_PACKET_TYPE_PUNCH,
             OVERHEAD as DATA_OVERHEAD, TunnelId,
         },
-        tx::{TxContext, TxStats, process_tun_message, seal_payload, seal_payload_to},
+        tx::{
+            FRAGMENT_SCRATCH, TxContext, TxStats, process_tun_message, seal_payload,
+            seal_payload_to,
+        },
         udp::UdpSink,
         worker::{Shared, TICK},
     },
@@ -555,6 +560,11 @@ pub struct Control<'n, 'a> {
     next_registration: Instant,
     tx_stats: TxStats,
     rx_stats: RxStats,
+    /// See `TxContext::scratch`.
+    tx_scratch: Vec<u8>,
+    /// Reassembly of fragments among data that arrived before its tunnel
+    /// was installed (see `RxDrainer`).
+    early_reassembly: Box<Reassembly>,
     /// Peers we said are unreachable (see `unreachable`).
     unreachable: HashSet<Ipv6Addr>,
     /// Relays we warned about not being relays.
@@ -618,6 +628,8 @@ impl<'n, 'a> Control<'n, 'a> {
             tokens: TokenJar::new(now),
             tx_stats: TxStats::default(),
             rx_stats: RxStats::default(),
+            tx_scratch: vec![0; FRAGMENT_SCRATCH],
+            early_reassembly: Reassembly::new(),
             unreachable: HashSet::new(),
             not_relays: HashSet::new(),
             aliases: HashMap::new(),
@@ -1984,8 +1996,18 @@ impl<'n, 'a> Control<'n, 'a> {
                 &mut ctx,
             );
         }
-        let forward = ctx.forward.take();
-        self.io.deliver(output);
+        // fragments among them: like a pipeline's drainer, with our own
+        // reassembly
+        let mut drainer = RxDrainer::new(&mut ctx);
+        let output = if output.has_fragments() {
+            drainer.reassemble(&mut self.early_reassembly, output)
+        } else {
+            Some(output)
+        };
+        let forward = drainer.side();
+        if let Some(output) = output {
+            self.io.deliver(output);
+        }
         if let Some(forward) = forward {
             self.io.send_data(forward);
         }
@@ -2006,6 +2028,7 @@ impl<'n, 'a> Control<'n, 'a> {
                 control: &self.shared.control,
                 addressing: &self.shared.addressing,
                 side: None,
+                scratch: &mut self.tx_scratch,
                 tick,
                 stats: &mut self.tx_stats,
             };

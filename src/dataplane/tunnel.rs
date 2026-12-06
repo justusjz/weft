@@ -8,17 +8,13 @@
 use crate::dataplane::{
     endpoint::Endpoint,
     firewall::{PeerRules, TICKS_PER_SECOND},
-    fragment::{Fragment, Outcome, Reassembly},
 };
 
 /// See `DataTunnel::may_answer`.
 const MAX_ANSWERS_PER_SECOND: u64 = 100;
 use std::{
     net::{IpAddr, Ipv6Addr},
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
 use arc_swap::ArcSwap;
@@ -223,9 +219,6 @@ pub struct DataTunnel {
     max_payload: usize,
     /// The ID of the next packet we send in fragments (see `fragment`).
     next_fragment_id: AtomicU32,
-    /// Fragments of the peer's packets, allocated with the first one: only
-    /// tunnels on small paths need it.
-    reassembly: Mutex<Option<Box<Reassembly>>>,
 }
 
 /// The initiator rekeys once 3/4 of a limit is used up.
@@ -277,7 +270,6 @@ impl DataTunnel {
             closed: AtomicBool::new(false),
             answered: AtomicU64::new(0),
             next_fragment_id: AtomicU32::new(0),
-            reassembly: Mutex::new(None),
             max_payload: params.max_ciphertext_len.saturating_sub(TAG_LEN),
         }
     }
@@ -520,15 +512,6 @@ impl DataTunnel {
     /// The ID for the next packet sent in fragments.
     pub fn next_fragment_id(&self) -> u32 {
         self.next_fragment_id.fetch_add(1, Ordering::Relaxed)
-    }
-
-    /// Add a fragment of the peer's that arrived at `tick` (marked `ce` or
-    /// not) to its packet; see `Reassembly::add`.
-    pub fn reassemble(&self, fragment: &Fragment, ce: bool, tick: u64, out: &mut [u8]) -> Outcome {
-        let mut reassembly = self.reassembly.lock().unwrap_or_else(|e| e.into_inner());
-        reassembly
-            .get_or_insert_default()
-            .add(fragment, ce, tick, out)
     }
 
     pub fn close(&self) {

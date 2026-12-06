@@ -244,6 +244,11 @@ impl Coalescer {
         }
     }
 
+    /// Stop merging into the last record: something else follows it.
+    pub fn end_superpacket(&mut self) {
+        self.open = None;
+    }
+
     /// Append a validated IP packet to `output`, merging it into the last
     /// record if it continues a superpacket there.
     pub fn append(&mut self, output: &mut Output, packet: &[u8]) -> Result<(), NoSpace> {

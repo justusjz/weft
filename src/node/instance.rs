@@ -226,14 +226,17 @@ impl Prepared {
         let recv_pool = BufferPool::new(512 + 64 * inputs, RECV_BUF_SIZE);
         // enough for every ring slot plus one per worker and the control
         // thread, so outputs never run out; a relay's UDP inputs may need a
-        // second one per slot for forwarded datagrams
+        // second one per slot for forwarded datagrams. Whoever drains a UDP
+        // input's ring may need two more: one to rebuild an output with the
+        // packets it reassembled from fragments, and one for its firewall's
+        // answers to them.
         let forward_outputs = if config.am_relay {
             config.udp_sockets * RING_CAPACITY
         } else {
             0
         };
         let output_pool = BufferPool::new(
-            inputs * RING_CAPACITY + forward_outputs + config.threads + 1,
+            inputs * RING_CAPACITY + forward_outputs + 2 * config.udp_sockets + config.threads + 1,
             OUTPUT_BUF_SIZE,
         );
         let pending_pool = BufferPool::new(PENDING_BUFFERS, RECV_BUF_SIZE);
@@ -265,7 +268,7 @@ impl Prepared {
             let sink = TunSink::new(devices[i % devices.len()].clone());
             // forwarded datagrams leave through the socket they arrived on
             let forward = UdpSink::new(socket.try_clone()?, gso);
-            udp_pipelines.push(Pipeline::with_side(
+            udp_pipelines.push(Pipeline::receiving(
                 RING_CAPACITY,
                 Box::new(sink),
                 Some(Box::new(forward)),

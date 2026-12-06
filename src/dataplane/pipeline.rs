@@ -17,7 +17,10 @@ use std::{
 use arrayvec::ArrayVec;
 
 use crate::{
-    dataplane::buffer::{Buffer, BufferPool},
+    dataplane::{
+        buffer::{Buffer, BufferPool},
+        fragment::Reassembly,
+    },
     util::reorder::{Producer, ReorderRing, Ticket},
 };
 
@@ -84,6 +87,18 @@ pub enum ControlEvent {
 
 /// Length prefix of each record in an `Output` (internal, never sent).
 const RECORD_PREFIX: usize = 4;
+/// Set in a length prefix: the record is a fragment, for the drainer to
+/// reassemble (see `Output::push_fragment`), not for the sink.
+const FRAGMENT_RECORD: u32 = 1 << 31;
+
+/// A record's length and whether it's a fragment, from its prefix.
+fn record_len(prefix: &[u8]) -> (usize, bool) {
+    let raw = u32::from_le_bytes(prefix.try_into().unwrap());
+    (
+        (raw & !FRAGMENT_RECORD) as usize,
+        raw & FRAGMENT_RECORD != 0,
+    )
+}
 
 /// The result of one work item: a sequence of records in an output buffer,
 /// each of which is written to the sink as is (e.g. one TUN write each).
@@ -93,6 +108,8 @@ pub struct Output<'a> {
     buf: Buffer<'a>,
     /// Offset of the last record's length prefix.
     last_record: usize,
+    /// Whether any fragment records were pushed.
+    fragments: bool,
 }
 
 impl<'a> Output<'a> {
@@ -100,6 +117,7 @@ impl<'a> Output<'a> {
         Some(Output {
             buf: pool.get()?,
             last_record: 0,
+            fragments: false,
         })
     }
 
@@ -118,7 +136,7 @@ impl<'a> Output<'a> {
         let start = self.buf.len();
         let mut end = start;
         for &len in lens {
-            if len > u32::MAX as usize {
+            if len >= FRAGMENT_RECORD as usize {
                 return None;
             }
             end = end.checked_add(RECORD_PREFIX + len)?;
@@ -141,12 +159,34 @@ impl<'a> Output<'a> {
         Some(records)
     }
 
+    /// Append a fragment record of `len` bytes and return it for writing,
+    /// or `None` if it doesn't fit. Sinks don't see it (`records` skips
+    /// it): it's for the drainer of a receive pipeline, which reassembles
+    /// fragments in order (see `Drainer`). Nothing may be appended to it
+    /// afterwards (`extend_last`), e.g. by GRO.
+    pub fn push_fragment(&mut self, len: usize) -> Option<&mut [u8]> {
+        let at = self.buf.len();
+        self.push(len)?;
+        let tagged = (len as u32 | FRAGMENT_RECORD).to_le_bytes();
+        self.buf[at..at + RECORD_PREFIX].copy_from_slice(&tagged);
+        self.fragments = true;
+        Some(&mut self.buf[at + RECORD_PREFIX..at + RECORD_PREFIX + len])
+    }
+
+    /// Rewrite the last record's length, keeping whether it's a fragment.
+    fn set_last_len(&mut self, len: usize) {
+        let at = self.last_record;
+        let (_, fragment) = record_len(&self.buf[at..at + RECORD_PREFIX]);
+        let raw = len as u32 | if fragment { FRAGMENT_RECORD } else { 0 };
+        self.buf[at..at + RECORD_PREFIX].copy_from_slice(&raw.to_le_bytes());
+    }
+
     /// Shorten the last record by `by` bytes.
     pub fn shrink_last(&mut self, by: usize) {
         let at = self.last_record;
-        let len = u32::from_le_bytes(self.buf[at..at + RECORD_PREFIX].try_into().unwrap()) as usize;
+        let (len, _) = record_len(&self.buf[at..at + RECORD_PREFIX]);
         assert!(by <= len, "shrinking record beyond its length");
-        self.buf[at..at + RECORD_PREFIX].copy_from_slice(&((len - by) as u32).to_le_bytes());
+        self.set_last_len(len - by);
         let new_len = self.buf.len() - by;
         self.buf.set_len(new_len);
     }
@@ -157,7 +197,7 @@ impl<'a> Output<'a> {
             return None;
         }
         let at = self.last_record;
-        let len = u32::from_le_bytes(self.buf[at..at + RECORD_PREFIX].try_into().unwrap()) as usize;
+        let (len, _) = record_len(&self.buf[at..at + RECORD_PREFIX]);
         Some(&mut self.buf[at + RECORD_PREFIX..at + RECORD_PREFIX + len])
     }
 
@@ -170,13 +210,13 @@ impl<'a> Output<'a> {
         let start = self.buf.len();
         let end = start.checked_add(additional)?;
         let at = self.last_record;
-        let len = u32::from_le_bytes(self.buf[at..at + RECORD_PREFIX].try_into().unwrap()) as usize;
-        let new_len = u32::try_from(len + additional).ok()?;
-        if end > self.buf.capacity() {
+        let (len, _) = record_len(&self.buf[at..at + RECORD_PREFIX]);
+        let new_len = len + additional;
+        if new_len >= FRAGMENT_RECORD as usize || end > self.buf.capacity() {
             return None;
         }
         self.buf.set_len(end);
-        self.buf[at..at + RECORD_PREFIX].copy_from_slice(&new_len.to_le_bytes());
+        self.set_last_len(new_len);
         Some(&mut self.buf[start..end])
     }
 
@@ -198,9 +238,36 @@ impl<'a> Output<'a> {
         self.buf.is_empty()
     }
 
-    /// Iterate over all records in order.
+    /// Whether fragment records were pushed (see `push_fragment`).
+    pub fn has_fragments(&self) -> bool {
+        self.fragments
+    }
+
+    /// Iterate over the records for the sink, in order (not fragments).
     pub fn records(&self) -> Records<'_> {
-        Records { rest: &self.buf }
+        Records {
+            rest: &self.buf,
+            which: Some(false),
+        }
+    }
+
+    /// Iterate over the fragment records, in order.
+    #[cfg(test)]
+    pub fn fragment_records(&self) -> Records<'_> {
+        Records {
+            rest: &self.buf,
+            which: Some(true),
+        }
+    }
+
+    /// Iterate over all records in order, each with whether it's a
+    /// fragment.
+    pub fn all_records(&self) -> impl Iterator<Item = (bool, &[u8])> {
+        let mut records = Records {
+            rest: &self.buf,
+            which: None,
+        };
+        std::iter::from_fn(move || records.next_with_kind())
     }
 }
 
@@ -212,20 +279,32 @@ pub struct OutputMark {
 
 pub struct Records<'a> {
     rest: &'a [u8],
+    /// Which records: fragments, the others, or all.
+    which: Option<bool>,
+}
+
+impl<'a> Records<'a> {
+    fn next_with_kind(&mut self) -> Option<(bool, &'a [u8])> {
+        loop {
+            if self.rest.is_empty() {
+                return None;
+            }
+            let (prefix, rest) = self.rest.split_at(RECORD_PREFIX);
+            let (len, fragment) = record_len(prefix);
+            let (record, rest) = rest.split_at(len);
+            self.rest = rest;
+            if self.which.is_none_or(|which| which == fragment) {
+                return Some((fragment, record));
+            }
+        }
+    }
 }
 
 impl<'a> Iterator for Records<'a> {
     type Item = &'a [u8];
 
     fn next(&mut self) -> Option<&'a [u8]> {
-        if self.rest.is_empty() {
-            return None;
-        }
-        let (prefix, rest) = self.rest.split_at(RECORD_PREFIX);
-        let len = u32::from_le_bytes(prefix.try_into().unwrap()) as usize;
-        let (record, rest) = rest.split_at(len);
-        self.rest = rest;
-        Some(record)
+        self.next_with_kind().map(|(_, record)| record)
     }
 }
 
@@ -234,6 +313,37 @@ impl<'a> Iterator for Records<'a> {
 pub trait Sink: Send + Sync {
     fn write(&self, outputs: &mut dyn Iterator<Item = Output<'_>>);
 }
+
+/// What the drainer of a receive pipeline does with the fragment records in
+/// the outputs it drains (see `Output::push_fragment`), in order, with the
+/// pipeline's reassembly state. Never called concurrently for the same
+/// pipeline.
+pub trait Drainer<'a> {
+    /// Reassemble the fragments in `output`, and return what goes to the
+    /// sink in its place: its other records, with each packet that became
+    /// complete where its last fragment was, so that the order stays.
+    fn reassemble(&mut self, reassembly: &mut Reassembly, output: Output<'a>)
+    -> Option<Output<'a>>;
+    /// Output for the side sink that came of it (e.g. firewall
+    /// rejections), once a batch is drained.
+    fn side(&mut self) -> Option<Output<'a>>;
+}
+
+/// For pipelines whose outputs have no fragments.
+struct NoFragments;
+
+impl<'a> Drainer<'a> for NoFragments {
+    fn reassemble(&mut self, _: &mut Reassembly, output: Output<'a>) -> Option<Output<'a>> {
+        Some(output)
+    }
+
+    fn side(&mut self) -> Option<Output<'a>> {
+        None
+    }
+}
+
+/// The drainer's state of a pipeline: reassembly, for receive pipelines.
+type DrainState = Option<Box<Reassembly>>;
 
 /// What a work item produced: output for the pipeline's sink, and output
 /// for its side sink (see `Pipeline::side`). Both leave through the same
@@ -244,10 +354,10 @@ pub struct Completed<'a> {
 }
 
 /// The producer side of a pipeline, held by its input's I/O thread.
-pub type PipelineProducer<'a> = Producer<Completed<'a>>;
+pub type PipelineProducer<'a> = Producer<Completed<'a>, DrainState>;
 
 pub struct Pipeline<'a> {
-    pub ring: Arc<ReorderRing<Completed<'a>>>,
+    pub ring: Arc<ReorderRing<Completed<'a>, DrainState>>,
     pub sink: Box<dyn Sink>,
     /// A second sink, for the occasional output that goes the other way:
     /// datagrams a relay forwards (UDP inputs, back to UDP), and Packet Too
@@ -256,15 +366,27 @@ pub struct Pipeline<'a> {
 }
 
 impl<'a> Pipeline<'a> {
-    /// A pipeline that lives for the rest of the process, for tests.
+    /// A pipeline that lives for the rest of the process, for tests; it
+    /// reassembles fragments, like a receive pipeline.
     #[cfg(any(test, fuzzing, feature = "insecure-test-mode"))]
     pub fn leaked(
         capacity: usize,
         sink: Box<dyn Sink>,
         side: Option<Box<dyn Sink>>,
     ) -> (&'static Pipeline<'a>, PipelineProducer<'a>) {
-        let (pipeline, producer) = Pipeline::with_side(capacity, sink, side);
+        let (pipeline, producer) = Pipeline::receiving(capacity, sink, side);
         (Box::leak(Box::new(pipeline)), producer)
+    }
+
+    /// Like `with_side`, for a receive pipeline (from a UDP socket): its
+    /// drainer reassembles fragments (see `complete_drained`).
+    pub fn receiving(
+        capacity: usize,
+        sink: Box<dyn Sink>,
+        side: Option<Box<dyn Sink>>,
+    ) -> (Pipeline<'a>, PipelineProducer<'a>) {
+        let (ring, producer) = ReorderRing::with_state(capacity, Some(Reassembly::new()));
+        (Pipeline { ring, sink, side }, producer)
     }
 
     /// Create a pipeline for one input queue, with an optional side sink.
@@ -276,7 +398,7 @@ impl<'a> Pipeline<'a> {
         sink: Box<dyn Sink>,
         side: Option<Box<dyn Sink>>,
     ) -> (Pipeline<'a>, PipelineProducer<'a>) {
-        let (ring, producer) = ReorderRing::new(capacity);
+        let (ring, producer) = ReorderRing::with_state(capacity, None);
         (Pipeline { ring, sink, side }, producer)
     }
 
@@ -293,17 +415,40 @@ impl<'a> Pipeline<'a> {
         output: Option<Output<'a>>,
         side: Option<Output<'a>>,
     ) {
+        self.complete_drained(ticket, output, side, &mut NoFragments);
+    }
+
+    /// Like `complete_with_side`. If this makes the caller the drainer, and
+    /// the pipeline is a receive pipeline, `drainer` reassembles the
+    /// fragments in the drained outputs (only those that have any).
+    pub fn complete_drained(
+        &self,
+        ticket: Ticket,
+        output: Option<Output<'a>>,
+        side: Option<Output<'a>>,
+        drainer: &mut dyn Drainer<'a>,
+    ) {
         let main = output.filter(|o| !o.is_empty());
         let side = side.filter(|o| !o.is_empty());
         let item = (main.is_some() || side.is_some()).then_some(Completed { main, side });
-        self.ring.complete(ticket, item, |batch| {
+        self.ring.complete(ticket, item, |batch, reassembly| {
+            let mut reassembly = reassembly.as_deref_mut();
             let mut mains = batch.filter_map(|completed| {
                 if let (Some(side), Some(sink)) = (completed.side, &self.side) {
                     sink.write(&mut std::iter::once(side));
                 }
-                completed.main
+                let main = completed.main?;
+                match &mut reassembly {
+                    Some(reassembly) if main.has_fragments() => {
+                        drainer.reassemble(reassembly, main)
+                    }
+                    _ => Some(main),
+                }
             });
-            self.sink.write(&mut mains)
+            self.sink.write(&mut mains);
+            if let (Some(side), Some(sink)) = (drainer.side(), &self.side) {
+                sink.write(&mut std::iter::once(side));
+            }
         });
     }
 }
@@ -311,6 +456,23 @@ impl<'a> Pipeline<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fragment_records_are_kept_apart() {
+        let pool = BufferPool::leaked(1, 64);
+        let mut out = Output::new(pool).unwrap();
+        out.push(3).unwrap().copy_from_slice(b"abc");
+        out.push_fragment(4).unwrap().copy_from_slice(b"frag");
+        out.push(2).unwrap().copy_from_slice(b"de");
+        // growing and shrinking the last record keeps what it is
+        out.push_fragment(1).unwrap().copy_from_slice(b"x");
+        out.extend_last(2).unwrap().copy_from_slice(b"yz");
+        out.shrink_last(1);
+        let records: Vec<&[u8]> = out.records().collect();
+        assert_eq!(records, [&b"abc"[..], b"de"]);
+        let fragments: Vec<&[u8]> = out.fragment_records().collect();
+        assert_eq!(fragments, [&b"frag"[..], b"xy"]);
+    }
 
     #[test]
     fn records_roundtrip() {

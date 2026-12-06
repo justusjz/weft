@@ -15,6 +15,12 @@
 //! Every reserved ticket must eventually be completed (with `None` if the
 //! work was dropped), otherwise the ring stalls at that ticket.
 //!
+//! A ring can also hold state for its drainer (e.g. reassembly of IPv6
+//! fragments, which needs them in order): it's handed to `emit` along with
+//! the results. Only one thread drains at a time, so that state needs no
+//! synchronization of its own: the handover of `draining` orders one
+//! drainer's accesses before the next one's.
+//!
 //! Soundness: the `unsafe` code relies on a slot being EMPTY when its ticket
 //! is completed. That follows from the API, so no safe use can break it:
 //! tickets can't be copied or forged (only `Producer::reserve` creates
@@ -22,6 +28,12 @@
 //! ticket `t - capacity` (the slot's previous occupant) was drained, and
 //! `complete` panics on a ticket of another ring. These checks are plain
 //! comparisons, so the ring stays lock-free without extra atomics.
+//!
+//! The drainer's state is only ever reached through the `&mut` that
+//! `complete` creates while it holds `draining`, and hands to `emit` for
+//! the duration of one call: `emit` can't keep it (its lifetime ends with
+//! the call), and can't make a second one either (a `complete` on the same
+//! ring from within `emit` doesn't get `draining`, so it never drains).
 
 #![allow(unsafe_code)]
 
@@ -43,7 +55,7 @@ struct Slot<T> {
     value: UnsafeCell<MaybeUninit<Option<T>>>,
 }
 
-pub struct ReorderRing<T> {
+pub struct ReorderRing<T, S = ()> {
     /// Unique among all rings, so that tickets of other rings are caught.
     id: u64,
     slots: Box<[Slot<T>]>,
@@ -52,13 +64,16 @@ pub struct ReorderRing<T> {
     head: AtomicU64,
     /// Whether some thread is currently draining.
     draining: AtomicBool,
+    /// State for the drainer alone (see the module documentation).
+    drain_state: UnsafeCell<S>,
 }
 
 // SAFETY: a slot's value is written only by the unique holder of its ticket
 // while the slot is EMPTY, and read only by the single drainer (guarded by
-// `draining`) after observing READY. Values move between threads, so T: Send.
-unsafe impl<T: Send> Send for ReorderRing<T> {}
-unsafe impl<T: Send> Sync for ReorderRing<T> {}
+// `draining`) after observing READY. The drain state is only accessed by the
+// drainer, too. Values and the state move between threads, so T, S: Send.
+unsafe impl<T: Send, S: Send> Send for ReorderRing<T, S> {}
+unsafe impl<T: Send, S: Send> Sync for ReorderRing<T, S> {}
 
 /// A reserved position in a ring. Must be passed to `complete` exactly once.
 /// Deliberately not `Clone`, so a ticket can't be completed twice.
@@ -74,16 +89,26 @@ static NEXT_RING_ID: AtomicU64 = AtomicU64::new(0);
 
 /// The producer side of a ring. There is exactly one per ring, owned by the
 /// I/O thread of the corresponding input queue.
-pub struct Producer<T> {
-    ring: Arc<ReorderRing<T>>,
+pub struct Producer<T, S = ()> {
+    ring: Arc<ReorderRing<T, S>>,
     /// The next ticket to hand out.
     tail: u64,
 }
 
+#[cfg(test)]
 impl<T> ReorderRing<T> {
     /// Create a ring with `capacity` slots (rounded up to a power of two).
     /// Returns the shared ring (for completers) and its single producer.
     pub fn new(capacity: usize) -> (Arc<ReorderRing<T>>, Producer<T>) {
+        ReorderRing::with_state(capacity, ())
+    }
+}
+
+impl<T, S> ReorderRing<T, S> {
+    /// Create a ring with `capacity` slots (rounded up to a power of two),
+    /// and `state` for its drainer. Returns the shared ring (for completers)
+    /// and its single producer.
+    pub fn with_state(capacity: usize, state: S) -> (Arc<ReorderRing<T, S>>, Producer<T, S>) {
         let capacity = capacity.max(1).next_power_of_two();
         let slots = (0..capacity)
             .map(|_| Slot {
@@ -97,6 +122,7 @@ impl<T> ReorderRing<T> {
             mask: capacity as u64 - 1,
             head: AtomicU64::new(0),
             draining: AtomicBool::new(false),
+            drain_state: UnsafeCell::new(state),
         });
         let producer = Producer {
             ring: ring.clone(),
@@ -113,13 +139,14 @@ impl<T> ReorderRing<T> {
     /// this makes the head of the ring ready and nobody else is draining,
     /// the caller becomes the drainer: `emit` is called with an iterator over
     /// consecutive ready results in ticket order (dropped ones are skipped),
-    /// possibly several times, until the head is no longer ready.
+    /// and the drainer's state, possibly several times, until the head is no
+    /// longer ready.
     ///
     /// `emit` is never called concurrently for the same ring. Items the
     /// iterator doesn't consume are handed to the next `emit` call.
     pub fn complete<F>(&self, ticket: Ticket, item: Option<T>, mut emit: F)
     where
-        F: FnMut(&mut Drain<'_, T>),
+        F: FnMut(&mut Drain<'_, T, S>, &mut S),
     {
         // both checks are plain comparisons (a Relaxed load is an ordinary
         // load); see the module documentation for why they suffice
@@ -145,7 +172,15 @@ impl<T> ReorderRing<T> {
             }
             while self.head_ready() {
                 let mut drain = Drain { ring: self };
-                emit(&mut drain);
+                // SAFETY: we hold `draining`, so no other thread is in
+                // here, and the previous drainer's accesses happened before
+                // its release of `draining`, which our CAS acquired. This
+                // is the only place that makes a reference to the state,
+                // and it lives only as long as this call of `emit`: `emit`
+                // can't keep it, and a `complete` from within `emit` can't
+                // get `draining` to make another one.
+                let state = unsafe { &mut *self.drain_state.get() };
+                emit(&mut drain, state);
             }
             self.draining.store(false, Ordering::SeqCst);
             // a completer may have made the head ready after our last check
@@ -162,7 +197,7 @@ impl<T> ReorderRing<T> {
     }
 }
 
-impl<T> Drop for ReorderRing<T> {
+impl<T, S> Drop for ReorderRing<T, S> {
     fn drop(&mut self) {
         for slot in self.slots.iter_mut() {
             if *slot.state.get_mut() == READY {
@@ -174,11 +209,11 @@ impl<T> Drop for ReorderRing<T> {
 }
 
 /// Iterator over consecutive ready results, handed to the drainer's `emit`.
-pub struct Drain<'a, T> {
-    ring: &'a ReorderRing<T>,
+pub struct Drain<'a, T, S = ()> {
+    ring: &'a ReorderRing<T, S>,
 }
 
-impl<T> Iterator for Drain<'_, T> {
+impl<T, S> Iterator for Drain<'_, T, S> {
     type Item = T;
 
     fn next(&mut self) -> Option<T> {
@@ -203,7 +238,7 @@ impl<T> Iterator for Drain<'_, T> {
     }
 }
 
-impl<T> Producer<T> {
+impl<T, S> Producer<T, S> {
     /// Reserve the next ticket in input order. Returns `None` if the ring is
     /// full; the I/O thread should then stop reading until space frees up,
     /// leaving it to the kernel to buffer or drop.
@@ -226,8 +261,8 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    fn collect(out: &mut Vec<u64>) -> impl FnMut(&mut Drain<'_, u64>) + '_ {
-        move |d| out.extend(d)
+    fn collect(out: &mut Vec<u64>) -> impl FnMut(&mut Drain<'_, u64>, &mut ()) + '_ {
+        move |d, _| out.extend(d)
     }
 
     #[test]
@@ -235,7 +270,7 @@ mod tests {
     fn tickets_of_other_rings_are_rejected() {
         let (ring, _) = ReorderRing::<u64>::new(4);
         let (_, mut other) = ReorderRing::<u64>::new(4);
-        ring.complete(other.reserve().unwrap(), Some(1), |_| {});
+        ring.complete(other.reserve().unwrap(), Some(1), |_, _| {});
     }
 
     #[test]
@@ -315,11 +350,11 @@ mod tests {
         let rest: Vec<_> = (1..5).map(|i| (i, p.reserve().unwrap())).collect();
         let mut out = Vec::new();
         for (i, t) in rest {
-            ring.complete(t, Some(i), |d| out.extend(d));
+            ring.complete(t, Some(i), |d, _| out.extend(d));
         }
         let mut calls = 0;
         // take only one item per emit call
-        ring.complete(t0, Some(0), |d| {
+        ring.complete(t0, Some(0), |d, _| {
             calls += 1;
             out.extend(d.next());
         });
@@ -334,7 +369,7 @@ mod tests {
             let (ring, mut p) = ReorderRing::new(4);
             let _t0 = p.reserve().unwrap();
             let t1 = p.reserve().unwrap();
-            ring.complete(t1, Some(marker.clone()), |_| panic!("head not ready"));
+            ring.complete(t1, Some(marker.clone()), |_, _| panic!("head not ready"));
             assert_eq!(Arc::strong_count(&marker), 2);
             // t0 is never completed; dropping the ring must still drop t1's item
             let _ = _t0;
@@ -349,14 +384,39 @@ mod tests {
         *state
     }
 
+    /// A `complete` from within `emit` doesn't drain (it can't, and so can't
+    /// get a second reference to the state): the outer drainer emits its item.
+    #[test]
+    fn completing_from_within_emit_leaves_the_draining_to_the_drainer() {
+        let (ring, mut p) = ReorderRing::with_state(4, Vec::new());
+        let (t0, t1) = (p.reserve().unwrap(), p.reserve().unwrap());
+        let mut t1 = Some(t1);
+        let mut calls = 0;
+        ring.complete(t0, Some(0), |d, seen: &mut Vec<u64>| {
+            calls += 1;
+            seen.extend(d);
+            if let Some(t1) = t1.take() {
+                ring.complete(t1, Some(1), |_, _| panic!("a second drainer"));
+            }
+        });
+        assert_eq!(calls, 2);
+        // the state outlives the drainers: the next one sees both
+        let t2 = p.reserve().unwrap();
+        ring.complete(t2, Some(2), |d, seen| {
+            seen.extend(d);
+            assert_eq!(*seen, [0, 1, 2]);
+        });
+    }
+
     /// One producer, many workers completing in scrambled order. The output
     /// must be exactly the non-dropped tickets in order, and `emit` must never
-    /// run concurrently.
+    /// run concurrently. The drain state, a plain number, sees every
+    /// drainer's updates, whichever thread made them.
     #[test]
     fn concurrent_completion_preserves_order() {
         const ITEMS: u64 = 200_000;
         const WORKERS: usize = 8;
-        let (ring, mut producer) = ReorderRing::<u64>::new(256);
+        let (ring, mut producer) = ReorderRing::<u64, u64>::with_state(256, 0);
         let (tx, rx) = std::sync::mpsc::sync_channel::<(Ticket, u64)>(64);
         let rx = Mutex::new(rx);
         let out = Mutex::new(Vec::with_capacity(ITEMS as usize));
@@ -392,9 +452,18 @@ mod tests {
                         while let Some((ticket, value)) = held.pop() {
                             // drop every 7th item to exercise skipping
                             let item = (value % 7 != 3).then_some(value);
-                            ring.complete(ticket, item, |d| {
+                            ring.complete(ticket, item, |d, next| {
                                 assert!(!in_emit.swap(true, Ordering::SeqCst));
-                                out.lock().unwrap().extend(d);
+                                let mut out = out.lock().unwrap();
+                                for item in d {
+                                    while *next % 7 == 3 {
+                                        *next += 1;
+                                    }
+                                    assert_eq!(item, *next);
+                                    *next += 1;
+                                    out.push(item);
+                                }
+                                drop(out);
                                 in_emit.store(false, Ordering::SeqCst);
                             });
                         }

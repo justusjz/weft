@@ -17,7 +17,7 @@ use crate::dataplane::{
     relay::RelayState,
     rx::{RxContext, RxStats, handle_udp_work},
     table::TunnelTable,
-    tx::{TxContext, TxStats, handle_tun_work},
+    tx::{FRAGMENT_SCRATCH, TxContext, TxStats, handle_tun_work},
 };
 
 /// Resolution of the coarse timestamps stored in tunnels.
@@ -61,6 +61,8 @@ pub fn run<'a>(
 ) {
     let mut rx = RxStats::default();
     let mut tx = TxStats::default();
+    // for cutting superpackets into segments before fragmenting them
+    let mut scratch = vec![0; FRAGMENT_SCRATCH];
     let mut last_report = Instant::now();
     for item in work.iter() {
         let tick = shared.tick();
@@ -91,6 +93,7 @@ pub fn run<'a>(
                     control: &shared.control,
                     addressing: &shared.addressing,
                     side: None,
+                    scratch: &mut scratch,
                     tick,
                     stats: &mut tx,
                 },
