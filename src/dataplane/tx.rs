@@ -19,6 +19,7 @@ use crate::dataplane::addressing::Addressing;
 use crate::dataplane::{
     endpoint::{Endpoint, UdpEndpoint},
     firewall::{Conntrack, Sides, Verdict, check_outbound},
+    fragment,
     icmp::{self, IPV6_MIN_MTU},
     relay::{FORWARD, Hop, seal_for_relay, with_hop},
 };
@@ -174,12 +175,9 @@ pub struct TxStats {
     /// with Packet Too Big (ICMPv4: Fragmentation Needed), or dropped if
     /// it's an IPv4 superpacket that may be fragmented.
     pub too_big: u64,
-    /// IPv4 packets fragmented for the tunnel's path.
+    /// Packets fragmented for the tunnel's path: IPv4 packets into IPv4
+    /// fragments, IPv6 packets (or segments) into fragments of the tunnel.
     pub fragmented: u64,
-    /// IPv6 packets too large for the tunnel's path, but sent anyway since
-    /// the path takes less than IPv6's minimum MTU, which no Packet Too
-    /// Big can ask for.
-    pub oversized: u64,
     /// Rejections answered (also counted as `firewall`).
     pub rejected: u64,
 }
@@ -289,17 +287,9 @@ fn send_fragments(
         stats.malformed += 1;
         return None;
     }
-    let plain = VirtioNetHdr {
-        flags: 0,
-        gso_type: VIRTIO_NET_HDR_GSO_NONE,
-        hdr_len: 0,
-        gso_size: 0,
-        csum_start: 0,
-        csum_offset: 0,
-    };
     let mut sent = 0;
     let valid = segment::fragment_ipv4(packet, limit, |fragment| {
-        sent += send_via(tunnel, hop, limit, &plain, fragment, output, stats).unwrap_or(0);
+        sent += send_via(tunnel, hop, limit, &PLAIN, fragment, output, stats).unwrap_or(0);
     });
     if !valid {
         stats.malformed += 1;
@@ -307,6 +297,120 @@ fn send_fragments(
     }
     stats.fragmented += 1;
     (sent > 0).then_some(sent)
+}
+
+/// A virtio-net header for a single packet with complete checksums.
+const PLAIN: VirtioNetHdr = VirtioNetHdr {
+    flags: 0,
+    gso_type: VIRTIO_NET_HDR_GSO_NONE,
+    hdr_len: 0,
+    gso_size: 0,
+    csum_start: 0,
+    csum_offset: 0,
+};
+
+/// Fragments carry at least this much data: a smaller limit is a broken
+/// path rather than a small one (path MTU discovery never goes below 461
+/// bytes through a relay).
+const MIN_FRAGMENT_DATA: usize = 256;
+
+/// Send an IPv6 packet of at most 1280 bytes that's too big for `hop` in
+/// fragments of at most `limit` bytes; a superpacket is cut into segments
+/// first, which are sent in fragments each. Checksums the kernel left
+/// partial stay partial: the receiver reassembles the packet before it
+/// looks at it (see "Payload" in docs/wire-format.md).
+fn send_ipv6_fragments(
+    tunnel: &DataTunnel,
+    hop: &Hop,
+    limit: usize,
+    hdr: &VirtioNetHdr,
+    packet: &mut [u8],
+    output: &mut Output,
+    stats: &mut TxStats,
+) -> Option<usize> {
+    let mut sent = 0;
+    let mut fragment_packet = |packet: &[u8], output: &mut Output, stats: &mut TxStats| {
+        let mut buf = [0; fragment::HEADER_LEN + fragment::MAX_PACKET];
+        let limit = limit.min(buf.len());
+        let id = tunnel.next_fragment_id();
+        fragment::split(packet, id, limit, &mut buf, |f| {
+            sent += send_via(tunnel, hop, limit, &PLAIN, f, output, stats).unwrap_or(0);
+        });
+        stats.fragmented += 1;
+    };
+    let partial = partial_checksum(hdr, packet);
+    if hdr.gso_type & !VIRTIO_NET_HDR_GSO_ECN == VIRTIO_NET_HDR_GSO_NONE {
+        if hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0
+            && partial.is_none()
+            && !finish_checksum(packet, hdr.csum_start.into(), hdr.csum_offset.into())
+        {
+            stats.malformed += 1;
+            return None;
+        }
+        fragment_packet(packet, output, stats);
+    } else {
+        // a superpacket: cut into segments of at most 1280 bytes first
+        let hdr_len = partial.map_or(usize::from(hdr.hdr_len), Transport::headers_len);
+        let gso_size = usize::from(hdr.gso_size);
+        if gso_size == 0 || hdr_len >= packet.len() {
+            stats.malformed += 1;
+            return None;
+        }
+        let segments = (packet.len() - hdr_len).div_ceil(gso_size);
+        if segments > MAX_SEGMENTS {
+            stats.malformed += 1;
+            return None;
+        }
+        let slot = hdr_len + gso_size;
+        let mut scratch = vec![0; segments * slot];
+        let mut slots: ArrayVec<&mut [u8], MAX_SEGMENTS> = scratch.chunks_mut(slot).collect();
+        let mut sizes = [0usize; MAX_SEGMENTS];
+        if split_superpacket(packet, hdr, partial, gso_size, &mut slots, &mut sizes, 0)
+            != Some(segments)
+        {
+            stats.malformed += 1;
+            return None;
+        }
+        for (segment, &size) in slots.iter().zip(&sizes) {
+            fragment_packet(&segment[..size], output, stats);
+        }
+    }
+    (sent > 0).then_some(sent)
+}
+
+/// Cut a superpacket into segments of `gso_size` bytes of payload each,
+/// with headers, at `offset` into each of `slots`, recording their sizes
+/// in `sizes`. Returns the number of segments, or `None` if the
+/// superpacket is malformed.
+fn split_superpacket(
+    packet: &mut [u8],
+    hdr: &VirtioNetHdr,
+    partial: Option<Transport>,
+    gso_size: usize,
+    slots: &mut [&mut [u8]],
+    sizes: &mut [usize],
+    offset: usize,
+) -> Option<usize> {
+    match partial {
+        Some(transport) => segment::split(packet, transport, gso_size, slots, sizes, offset),
+        #[cfg(target_os = "linux")]
+        None => gso_split(
+            packet,
+            (*hdr).into(),
+            slots,
+            sizes,
+            offset,
+            packet[0] >> 4 == 6,
+        )
+        .ok(),
+        // only devices with headers make superpackets, and only Linux has
+        // those
+        #[cfg(not(target_os = "linux"))]
+        None => {
+            let _ = (hdr, offset);
+            None
+        }
+    }
 }
 
 /// Encrypt one TUN read (virtio-net header plus packet) into send groups
@@ -376,11 +480,19 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
                 true if may_fragment(packet) => {
                     send_fragments(tunnel, &hop, cap, &hdr, packet, output, stats)?
                 }
-                // IPv6 can't be asked to go below its minimum: send it
-                // anyway, the path may still take it
+                // IPv6 can't be asked to go below its minimum: up to that,
+                // the tunnel sends it in fragments (see "Fragmented
+                // Packets" in docs/wire-format.md)
                 true if packet[0] >> 4 == 6 && cap < IPV6_MIN_MTU => {
-                    stats.oversized += 1;
-                    send_via(tunnel, &hop, cap, &hdr, packet, output, stats)?
+                    if largest_packet(&hdr, packet) > IPV6_MIN_MTU
+                        || cap <= fragment::HEADER_LEN + MIN_FRAGMENT_DATA
+                    {
+                        stats.too_big += 1;
+                        let answer = icmp::too_big(packet, IPV6_MIN_MTU);
+                        push_to_tun(side, pool, &answer);
+                        return None;
+                    }
+                    send_ipv6_fragments(tunnel, &hop, cap, &hdr, packet, output, stats)?
                 }
                 true => {
                     // tell the kernel the smaller MTU towards this peer,
@@ -570,30 +682,15 @@ fn send_via(
         slots.extend(datagrams.chunks_mut(full_slot));
     }
     let mut sizes = [0usize; MAX_SEGMENTS];
-    let split = match partial {
-        Some(transport) => segment::split(
-            packet,
-            transport,
-            gso_size,
-            &mut slots[..],
-            &mut sizes[..],
-            prefix + HEADER_LEN,
-        ),
-        #[cfg(target_os = "linux")]
-        None => gso_split(
-            packet,
-            (*hdr).into(),
-            &mut slots[..],
-            &mut sizes[..],
-            prefix + HEADER_LEN,
-            packet[0] >> 4 == 6,
-        )
-        .ok(),
-        // only devices with headers make superpackets, and only Linux has
-        // those
-        #[cfg(not(target_os = "linux"))]
-        None => None,
-    };
+    let split = split_superpacket(
+        packet,
+        hdr,
+        partial,
+        gso_size,
+        &mut slots[..],
+        &mut sizes[..],
+        prefix + HEADER_LEN,
+    );
     let valid = match split {
         Some(n) => {
             n == segments
@@ -1101,6 +1198,9 @@ mod tests {
                 40 + usize::from(u16::from_be_bytes([payload[4], payload[5]]))
             }
             Some(b) if b >> 4 == 4 => usize::from(u16::from_be_bytes([payload[2], payload[3]])),
+            Some(b) if b >> 4 == 3 => {
+                fragment::HEADER_LEN + usize::from(u16::from_le_bytes([payload[6], payload[7]]))
+            }
             Some(0x10) => {
                 let mut rest = &payload[1..];
                 let _: ciborium::Value = ciborium::from_reader(&mut rest).unwrap();
@@ -1408,18 +1508,82 @@ mod tests {
         assert_eq!(group.datagrams.len(), OVERHEAD + 1300);
     }
 
+    /// Reassemble what the peer received, in fragments of the tunnel.
+    fn reassembled(sent: &[(u64, Vec<u8>)]) -> Vec<Vec<u8>> {
+        let mut reassembly = crate::dataplane::fragment::Reassembly::default();
+        let mut out = Vec::new();
+        for (_, payload) in sent {
+            assert_eq!(payload[0] >> 4, 3, "not a fragment");
+            let f = fragment::parse(payload).unwrap();
+            let mut packet = [0; fragment::MAX_PACKET];
+            match reassembly.add(&f, false, 0, &mut packet) {
+                fragment::Outcome::Complete { len, .. } => out.push(packet[..len].to_vec()),
+                fragment::Outcome::Stored => {}
+                fragment::Outcome::Dropped => panic!("dropped"),
+            }
+        }
+        out
+    }
+
     #[test]
-    fn ipv6_goes_out_anyway_below_its_minimum_mtu() {
+    fn ipv6_goes_in_fragments_below_its_minimum_mtu() {
         let mut s = setup();
         let endpoint = s.table.with_overlay(&PEER, |t| t.endpoint()).unwrap();
         s.table
-            .with_overlay(&PEER, |t| t.set_path_limit(&endpoint, Some(1200)));
-        // no Packet Too Big can ask for less than 1280
+            .with_overlay(&PEER, |t| t.set_path_limit(&endpoint, Some(700)));
+        // no Packet Too Big can ask for less than 1280: up to that, the
+        // tunnel fragments
         let packet = ipv6(US, PEER, 59, &[1u8; 1240]);
-        run(&mut s, &[(no_offload(), packet)]);
-        assert_eq!((s.stats.too_big, s.stats.oversized), (0, 1));
-        assert_eq!(s.captured.0.lock().unwrap().len(), 1);
-        assert!(s.back.0.lock().unwrap().is_empty());
+        let small = ipv6(US, PEER, 59, &[2u8; 600]);
+        // above, Packet Too Big for 1280
+        let big = ipv6(US, PEER, 59, &[3u8; 1300]);
+        run(
+            &mut s,
+            &[
+                (no_offload(), packet.clone()),
+                (no_offload(), small.clone()),
+                (no_offload(), big),
+            ],
+        );
+        assert_eq!((s.stats.too_big, s.stats.fragmented), (1, 1));
+        let back = s.back.0.lock().unwrap();
+        assert_eq!(back.len(), 1);
+        let ptb = &back[0][VIRTIO_NET_HDR_LEN..];
+        assert_eq!(u32::from_be_bytes(ptb[44..48].try_into().unwrap()), 1280);
+        drop(back);
+        let sent = received(&s);
+        // two fragments of 640 bytes, and the small packet as it is
+        assert_eq!(sent.len(), 3);
+        assert!(sent.iter().all(|(_, p)| p.len() <= 700));
+        assert_eq!(sent[2].1, small);
+        assert_eq!(reassembled(&sent[..2]), [packet]);
+    }
+
+    #[test]
+    fn ipv6_superpackets_go_in_fragments_segment_by_segment() {
+        let mut s = setup();
+        let endpoint = s.table.with_overlay(&PEER, |t| t.endpoint()).unwrap();
+        s.table
+            .with_overlay(&PEER, |t| t.set_path_limit(&endpoint, Some(1000)));
+        // three segments of 1220 bytes of TCP payload: 1280-byte packets
+        let payload: Vec<u8> = (0..3000).map(|i| i as u8).collect();
+        let (hdr, superpacket) = tcp_superpacket(&payload, 1220);
+        run(&mut s, &[(hdr, superpacket)]);
+        assert_eq!(s.stats.fragmented, 3);
+        let packets = reassembled(&received(&s));
+        assert_eq!(packets.len(), 3);
+        let mut data = Vec::new();
+        for (i, p) in packets.iter().enumerate() {
+            assert!(p.len() <= 1280);
+            // the checksum stays partial, as for a packet in one piece
+            assert!(checksum_partial(p), "segment {i}");
+            data.extend_from_slice(&p[60..]);
+        }
+        assert_eq!(data, payload);
+        // a superpacket of larger segments gets Packet Too Big for 1280
+        let (hdr, superpacket) = tcp_superpacket(&payload, 1300);
+        run(&mut s, &[(hdr, superpacket)]);
+        assert_eq!(s.stats.too_big, 1);
     }
 
     #[test]

@@ -3,6 +3,7 @@ pub mod aead;
 pub mod buffer;
 pub mod endpoint;
 pub mod firewall;
+pub mod fragment;
 pub mod gro;
 pub mod icmp;
 #[cfg(target_os = "linux")]

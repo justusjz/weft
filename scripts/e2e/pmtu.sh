@@ -1,14 +1,19 @@
 #!/bin/sh
 # End-to-end test of path MTU discovery: A and B, connected over IPv6
-# through a router R whose link to B only carries 1400-byte packets, less
-# than the default TUN MTU of 1420 needs (1500). Run twice: once with R
-# answering with Packet Too Big, once as a black hole that drops large
-# packets silently. TCP must get through both ways either time. B's own
-# interface has the small MTU, too, so B learns it from its socket (and A
-# from R, or from probing). Needs no root, only user namespaces:
+# through a router R whose link to B only carries 1400-byte packets (by
+# default), less than the default TUN MTU of 1420 needs (1500). Run
+# twice: once with R answering with Packet Too Big, once as a black hole
+# that drops large packets silently. TCP must get through both ways
+# either time. B's own interface has the small MTU, too, so B learns it
+# from its socket (and A from R, or from probing). Needs no root, only
+# user namespaces:
 #
 #   cargo build --release
 #   unshare -Urn scripts/e2e/pmtu.sh target/release/weft [SECONDS] [B'S BINARY]
+#
+# With LINK_MTU=1280 (IPv6's minimum) in the environment, the link takes
+# less than a tunnel needs to carry 1280-byte IPv6 packets (1360): they
+# must get through in fragments of the tunnel.
 #
 # With another binary for B, an older version (a rolling upgrade), A's
 # traffic to B must get through with Packet Too Big: A takes it from R even
@@ -17,6 +22,7 @@
 # This shell's network namespace is A; R and B are child namespaces.
 set -e
 BIN=$(realpath "$1"); SECS=${2:-3}; BIN_B=$(realpath "${3:-$1}")
+LINK_MTU=${LINK_MTU:-1400}
 DIR=$(dirname "$(realpath "$0")")
 WORK=$(mktemp -d)
 cd "$WORK"
@@ -62,9 +68,9 @@ ip addr add 2001:db8:1::1/64 dev va nodad; ip link set va up
 ip route add 2001:db8:2::/64 via 2001:db8:1::2
 inns $R sh -c 'echo 1 > /proc/sys/net/ipv6/conf/all/forwarding'
 inns $R ip addr add 2001:db8:1::2/64 dev ra nodad; inns $R ip link set ra up
-inns $R ip link set rb mtu 1400
+inns $R ip link set rb mtu $LINK_MTU
 inns $R ip addr add 2001:db8:2::2/64 dev rb nodad; inns $R ip link set rb up
-inns $B ip link set vb mtu 1400
+inns $B ip link set vb mtu $LINK_MTU
 inns $B ip addr add 2001:db8:2::1/64 dev vb nodad; inns $B ip link set vb up
 inns $B ip route add 2001:db8:1::/64 via 2001:db8:2::2
 # some latency, so that probes and data overlap realistically

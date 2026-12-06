@@ -3218,7 +3218,7 @@ fn peers_from_before_probe_acks_are_left_alone() {
 }
 
 #[test]
-fn ipv6_below_its_minimum_goes_out_anyway() {
+fn ipv6_below_its_minimum_goes_in_fragments() {
     let mut sim = Sim::pair();
     sim.drop = Some(Box::new(
         |_, wire, _| matches!(wire, Wire::Data(d) if d.len() > 1200),
@@ -3227,11 +3227,43 @@ fn ipv6_below_its_minimum_goes_out_anyway() {
     sim.advance(Duration::from_secs(10));
     let limit = path_limit(&sim, 0, 1).expect("a limit");
     assert!(limit < 1280);
-    // no Packet Too Big can ask for less than 1280
-    sim.send(0, 1, &[7; 1200]);
+    // no Packet Too Big can ask for less than 1280: the tunnel fragments,
+    // and the peer reassembles
+    let data: Vec<u8> = (0..1240).map(|i| i as u8).collect();
+    sim.send(0, 1, &data);
     sim.advance(Duration::from_millis(100));
     assert!(sim.nodes[0].back.is_empty());
-    assert_eq!(sim.nodes[0].tx.oversized, 1);
+    assert_eq!(sim.nodes[0].tx.fragmented, 1);
+    assert_eq!(sim.nodes[1].rx.reassembled, 1);
+    assert_eq!(sim.payloads(1).last().unwrap(), &data);
+    // larger packets get Packet Too Big for 1280
+    sim.send(0, 1, &[7; 1300]);
+    sim.advance(Duration::from_millis(100));
+    let ptb = &sim.nodes[0].back[0];
+    assert_eq!(u32::from_be_bytes(ptb[44..48].try_into().unwrap()), 1280);
+}
+
+#[test]
+fn relayed_ipv6_below_its_minimum_goes_in_fragments() {
+    let mut sim = relay_net(|_, _| {});
+    sim.advance(Duration::from_secs(1));
+    // R's path takes 1200-byte IPv4 packets (the drop can't tell to whom)
+    sim.drop = Some(Box::new(
+        |from, wire, _| matches!(wire, Wire::Data(d) if from == 0 && d.len() > 1172),
+    ));
+    too_big_at(&mut sim, 0, 2, 1200);
+    sim.handshake_via(1, 2, 0);
+    // the handshake's full fragments don't fit either: it starts over
+    // with smaller ones after 3.5 s
+    sim.advance(Duration::from_secs(6));
+    assert_eq!(sim.tunnels(1, 2), 1);
+    let limit = path_limit(&sim, 1, 2).expect("a limit");
+    assert!(limit < 1280);
+    let data: Vec<u8> = (0..1240).map(|i| (i * 3) as u8).collect();
+    sim.send(1, 2, &data);
+    sim.advance(Duration::from_millis(100));
+    assert!(sim.nodes[1].back.is_empty());
+    assert_eq!(sim.payloads(2).last().unwrap(), &data);
 }
 
 /// A Packet Too Big for node 0's datagrams to node 1, as the socket's

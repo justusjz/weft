@@ -21,6 +21,7 @@ use crate::dataplane::segment::set_ipv4_header_checksum;
 use crate::dataplane::{
     endpoint::Endpoint,
     firewall::{Conntrack, Sides, Verdict, check_inbound},
+    fragment::{self, Outcome},
     icmp,
     relay::{DELIVER, FORWARD, RELAY_HEADER_LEN, RelayState, parse_payload, push_wrapped},
     tx::seal_payload,
@@ -91,6 +92,8 @@ pub struct RxStats {
     /// As a relay: senders told that a datagram was too big for our tunnel
     /// to its target (forwarded anyway).
     pub relay_too_big: u64,
+    /// IPv6 packets reassembled from fragments.
+    pub reassembled: u64,
 }
 
 pub struct RxContext<'a, 'p> {
@@ -267,58 +270,9 @@ fn deliver(
     }
     let first = payload[0];
     match first >> 4 {
-        4 | 6 => {
-            let packet = match check_ip(payload, tunnel, ctx.addressing) {
-                Ok(packet) => packet,
-                Err(IpError::Malformed) => {
-                    ctx.stats.malformed += 1;
-                    return;
-                }
-                Err(IpError::Spoofed) => {
-                    ctx.stats.spoofed += 1;
-                    return;
-                }
-                Err(IpError::WrongDestination) => {
-                    ctx.stats.wrong_destination += 1;
-                    return;
-                }
-            };
-            // the outer datagram saw congestion: pass the mark on to the
-            // packet inside if it's ECN-capable, else drop it like the
-            // congested router would have (RFC 6040)
-            if ce {
-                if ecn(packet) == ECN_NOT_ECT {
-                    ctx.stats.ce_dropped += 1;
-                    return;
-                }
-                set_ecn(packet, ECN_CE);
-                ctx.stats.ce_marked += 1;
-            }
-            let sides = Sides {
-                ours: ctx.addressing,
-                theirs: tunnel.sources(),
-            };
-            let verdict = check_inbound(
-                packet,
-                tunnel.peer_overlay(),
-                &sides,
-                &tunnel.rules(),
-                ctx.conntrack,
-                ctx.tick,
-            );
-            if verdict != Verdict::Allow {
-                ctx.stats.firewall += 1;
-                if verdict == Verdict::Reject && tunnel.may_answer(ctx.tick) {
-                    reject(tunnel, packet, ctx);
-                }
-                return;
-            }
-            match gro.append(output, packet) {
-                Ok(()) => ctx.stats.delivered += 1,
-                Err(_) => ctx.stats.no_space += 1,
-            }
-        }
+        4 | 6 => deliver_ip(tunnel, payload, ce, output, gro, ctx),
         2 => relay(tunnel, first, payload, ce, output, gro, ctx),
+        3 => reassemble(tunnel, payload, ce, output, gro, ctx),
         1 if first == 0x10 => {
             let event = ControlEvent::Message {
                 tunnel: tunnel.id().raw(),
@@ -328,8 +282,103 @@ fn deliver(
                 ctx.stats.control_dropped += 1;
             }
         }
-        // compressed IPv6 and type 3 are reserved
+        // compressed IPv6 is reserved
         _ => ctx.stats.unsupported += 1,
+    }
+}
+
+/// A fragment of an IPv6 packet: add it to its packet, and deliver that
+/// once it's complete, like a packet that arrived in one piece.
+fn reassemble(
+    tunnel: &DataTunnel,
+    payload: &[u8],
+    ce: bool,
+    output: &mut Output,
+    gro: &mut Coalescer,
+    ctx: &mut RxContext,
+) {
+    let Some(fragment) = fragment::parse(payload) else {
+        ctx.stats.malformed += 1;
+        return;
+    };
+    let mut packet = [0; fragment::MAX_PACKET];
+    match tunnel.reassemble(&fragment, ce, ctx.tick, &mut packet) {
+        Outcome::Stored => {}
+        Outcome::Dropped => ctx.stats.malformed += 1,
+        Outcome::Complete { len, ce } => {
+            // only IPv6 packets are sent in fragments, and nothing else
+            let packet = &mut packet[..len];
+            let complete = packet[0] >> 4 == 6
+                && len >= IPV6_HEADER_LEN
+                && IPV6_HEADER_LEN + usize::from(u16::from_be_bytes([packet[4], packet[5]])) == len;
+            if !complete {
+                ctx.stats.malformed += 1;
+                return;
+            }
+            ctx.stats.reassembled += 1;
+            deliver_ip(tunnel, packet, ce, output, gro, ctx);
+        }
+    }
+}
+
+/// Deliver an IPv4 or IPv6 packet (possibly followed by padding) to TUN, if
+/// the tunnel and the firewall allow it.
+fn deliver_ip(
+    tunnel: &DataTunnel,
+    payload: &mut [u8],
+    ce: bool,
+    output: &mut Output,
+    gro: &mut Coalescer,
+    ctx: &mut RxContext,
+) {
+    let packet = match check_ip(payload, tunnel, ctx.addressing) {
+        Ok(packet) => packet,
+        Err(IpError::Malformed) => {
+            ctx.stats.malformed += 1;
+            return;
+        }
+        Err(IpError::Spoofed) => {
+            ctx.stats.spoofed += 1;
+            return;
+        }
+        Err(IpError::WrongDestination) => {
+            ctx.stats.wrong_destination += 1;
+            return;
+        }
+    };
+    // the outer datagram saw congestion: pass the mark on to the
+    // packet inside if it's ECN-capable, else drop it like the
+    // congested router would have (RFC 6040)
+    if ce {
+        if ecn(packet) == ECN_NOT_ECT {
+            ctx.stats.ce_dropped += 1;
+            return;
+        }
+        set_ecn(packet, ECN_CE);
+        ctx.stats.ce_marked += 1;
+    }
+    let sides = Sides {
+        ours: ctx.addressing,
+        theirs: tunnel.sources(),
+    };
+    let verdict = check_inbound(
+        packet,
+        tunnel.peer_overlay(),
+        &sides,
+        &tunnel.rules(),
+        ctx.conntrack,
+        ctx.tick,
+    );
+    if verdict != Verdict::Allow {
+        ctx.stats.firewall += 1;
+        if verdict == Verdict::Reject && tunnel.may_answer(ctx.tick) {
+            reject(tunnel, packet, ctx);
+        }
+        return;
+    }
+    match gro.append(output, packet) {
+        Ok(()) => ctx.stats.delivered += 1,
+        Err(_) => ctx.stats.no_space += 1,
     }
 }
 
@@ -942,15 +991,19 @@ mod tests {
         let mut s = setup();
         let d = [
             seal(&s, &[0x01; 48]),
-            seal(&s, &[0x30; 48]),
             seal(&s, &[0xf0; 48]),
             // a relay payload, but we relay for nobody
             seal(&s, &relay_payload(0x20, PEER, &[0x20; 10])),
+            // fragments of an unknown type, or with a length beyond the
+            // payload
+            seal(&s, &[0x32, 0, 0, 0, 0, 0, 1, 0, 0]),
+            seal(&s, &[0x30; 48]),
         ];
         run(&mut s, endpoint(), &d, None);
         assert!(captured(&s).is_empty());
-        assert_eq!(s.stats.unsupported, 3);
+        assert_eq!(s.stats.unsupported, 2);
         assert_eq!(s.stats.relay_dropped, 1);
+        assert_eq!(s.stats.malformed, 2);
     }
 
     #[test]
