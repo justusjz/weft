@@ -504,6 +504,16 @@ are part of the TBS, so they are signed by the CA and part of the certificate's 
 certificate approves them too (`weft print` shows them). The outer map (`tbs` and `signature`)
 and `public_key` don't take further fields.
 
+Certificates are public. Handshake packets aren't encrypted, so everyone on the path sees both
+peers' certificates (name, addresses, groups, expiry), and anyone with a valid certificate can
+get a node's certificate by starting a handshake with it, since the responder sends its own
+before the initiator has proven anything. Encrypting only message 2 wouldn't change that, and in a
+network where every node starts handshakes (at least with its lighthouses), message 1 shows
+nearly every certificate anyway. So certificates must not contain anything confidential.
+Encrypting all handshake packets with a key derived from the network's pre-shared key would hide
+them from everyone outside the network (and keep outsiders from injecting into handshakes or
+loading responders); that remains an option for a later version.
+
 CAs are not certificates: a CA is a trust anchor, configured locally on every peer, consisting of
 a signature algorithm, a public key, and optionally a name and an expiry time for planned
 rotation. Several CAs can be trusted at the same time.
