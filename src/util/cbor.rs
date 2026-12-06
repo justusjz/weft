@@ -18,6 +18,25 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
     rest.is_empty().then_some(value)
 }
 
+/// Deserialize a map that ignores unknown fields (message 1, the body of
+/// message 2, a certificate's TBS) from its decoded CBOR value. It must be a
+/// map with distinct text keys: serde would take an integer key for the
+/// index of a field, which would give the same contents a second encoding,
+/// and a duplicate unknown key would be skipped without notice.
+pub fn from_map<T: DeserializeOwned>(value: &ciborium::Value) -> Option<T> {
+    text_keys(value).then(|| value.deserialized().ok())?
+}
+
+/// Whether `value` is a map whose keys are distinct text strings.
+pub fn text_keys(value: &ciborium::Value) -> bool {
+    let Some(map) = value.as_map() else {
+        return false;
+    };
+    let mut keys = std::collections::HashSet::new();
+    map.iter()
+        .all(|(key, _)| key.as_text().is_some_and(|k| keys.insert(k)))
+}
+
 /// Decode exactly one CBOR item followed by nothing but zero bytes: a
 /// padded payload, decrypted (see "Padding" in docs/wire-format.md). Only
 /// for data inside a tunnel: the padding is authenticated there, while

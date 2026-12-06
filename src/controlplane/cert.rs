@@ -33,6 +33,18 @@ use crate::{
 pub const CERTIFICATE_CONTEXT: &[u8] = b"weft certificate v1";
 const VERSION: u64 = 1;
 
+/// The TBS fields this version knows; others are ignored (see `RawTbs`).
+const KNOWN_FIELDS: [&str; 8] = [
+    "version",
+    "name",
+    "addresses",
+    "groups",
+    "issued_at",
+    "not_after",
+    "public_key",
+    "issuer",
+];
+
 // The wire representation. All binary fields are byte strings (CBOR major
 // type 2), never arrays of integers, which would almost double their size.
 
@@ -53,8 +65,12 @@ struct RawPublicKey {
     key: Vec<u8>,
 }
 
+// Unknown fields are ignored, so that later versions can add optional
+// information without every peer understanding it first. Anything older
+// peers must not ignore (a restriction) needs a new `version`, which they
+// reject. Known fields are still checked strictly, and all keys must be
+// distinct text strings (`cbor::from_map`).
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawTbs {
     version: u64,
     name: String,
@@ -200,8 +216,8 @@ impl Certificate {
         let raw: RawCertificate = cbor::decode(bytes).ok_or(CertError::Malformed)?;
         // the version is checked first, so that a newer format is reported
         // as such rather than as malformed
-        let version: ciborium::Value = cbor::decode(&raw.tbs).ok_or(CertError::Malformed)?;
-        let version_matches = version
+        let value: ciborium::Value = cbor::decode(&raw.tbs).ok_or(CertError::Malformed)?;
+        let version_matches = value
             .as_map()
             .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some("version")))
             .and_then(|(_, v)| v.as_integer())
@@ -209,7 +225,15 @@ impl Certificate {
         if !version_matches {
             return Err(CertError::UnknownVersion);
         }
-        let tbs: RawTbs = cbor::decode(&raw.tbs).ok_or(CertError::Malformed)?;
+        // the public key's map is strict, but needs text keys as well
+        let key_map_ok = value
+            .as_map()
+            .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some("public_key")))
+            .is_none_or(|(_, v)| cbor::text_keys(v));
+        if !key_map_ok {
+            return Err(CertError::Malformed);
+        }
+        let tbs: RawTbs = cbor::from_map(&value).ok_or(CertError::Malformed)?;
         let addresses = tbs
             .addresses
             .iter()
@@ -276,6 +300,19 @@ impl Certificate {
         } else {
             Err(CertError::BadSignature)
         }
+    }
+
+    /// The TBS fields this version doesn't know, in their encoded order, so
+    /// that whoever pins the certificate can see everything it approves.
+    pub fn unknown_fields(&self) -> Vec<(String, ciborium::Value)> {
+        let value: ciborium::Value = cbor::decode(&self.tbs_bytes).expect("decoded before");
+        value
+            .into_map()
+            .expect("decoded before")
+            .into_iter()
+            .filter_map(|(k, v)| Some((k.into_text().ok()?, v)))
+            .filter(|(k, _)| !KNOWN_FIELDS.contains(&k.as_str()))
+            .collect()
     }
 
     /// The contents, unchecked.
@@ -512,7 +549,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_versions_and_fields() {
+    fn rejects_unknown_versions() {
         let ca = SigningKey::generate();
         let node = SigningKey::generate();
         let raw = |version: u64| RawTbs {
@@ -540,15 +577,6 @@ mod tests {
         assert_eq!(
             Certificate::decode(&wrap(encode(&raw(2)))),
             Err(CertError::UnknownVersion)
-        );
-        // an extra field, e.g. a restriction an old node wouldn't know
-        let mut value: ciborium::Value = ciborium::from_reader(encode(&raw(1)).as_slice()).unwrap();
-        if let ciborium::Value::Map(m) = &mut value {
-            m.push(("routes".into(), ciborium::Value::Array(vec![])));
-        }
-        assert_eq!(
-            Certificate::decode(&wrap(encode(&value))),
-            Err(CertError::Malformed)
         );
         // invalid addresses: none, a wrong length, the same address twice,
         // an IPv4-mapped address with too short a prefix, too many
@@ -580,6 +608,108 @@ mod tests {
         let mut tbs = encode(&raw(1));
         tbs.push(0);
         assert_eq!(Certificate::decode(&wrap(tbs)), Err(CertError::Malformed));
+    }
+
+    /// The TBS as a CBOR map, with `edit` applied, signed by `ca`.
+    fn edited(
+        ca: &SigningKey,
+        node: &SigningKey,
+        edit: impl FnOnce(&mut Vec<(ciborium::Value, ciborium::Value)>),
+    ) -> Vec<u8> {
+        let cert = Certificate::issue(tbs(node), ca);
+        let mut value: ciborium::Value = ciborium::from_reader(cert.tbs_bytes.as_slice()).unwrap();
+        edit(value.as_map_mut().unwrap());
+        let tbs = encode(&value);
+        encode(&RawCertificate {
+            signature: ca.sign(CERTIFICATE_CONTEXT, &tbs),
+            tbs,
+        })
+    }
+
+    #[test]
+    fn ignores_unknown_fields() {
+        use ciborium::Value;
+        let ca = SigningKey::generate();
+        let node = SigningKey::generate();
+        let anchors = TrustAnchors::new([anchor(&ca)]);
+        // optional information a later version adds
+        let bytes = edited(&ca, &node, |m| {
+            m.push((
+                "routes".into(),
+                Value::Array(vec![Value::Bytes(vec![1; 17])]),
+            ));
+            m.push(("comment".into(), "hello".into()));
+        });
+        let cert = Certificate::decode(&bytes).unwrap();
+        assert_eq!(cert.verify(&anchors, NOW), Ok(&tbs(&node)));
+        assert_eq!(
+            cert.unknown_fields(),
+            vec![
+                (
+                    "routes".into(),
+                    Value::Array(vec![Value::Bytes(vec![1; 17])])
+                ),
+                ("comment".into(), "hello".into()),
+            ]
+        );
+        // they are part of the TBS: signed, and part of the ID
+        assert_ne!(cert.id(), Certificate::issue(tbs(&node), &ca).id());
+        assert!(
+            Certificate::issue(tbs(&node), &ca)
+                .unknown_fields()
+                .is_empty()
+        );
+        // but keys are still distinct text strings, also in the public key
+        for edit in [
+            (|m: &mut Vec<(Value, Value)>| m.push((Value::Integer(9.into()), Value::Null)))
+                as fn(&mut Vec<(Value, Value)>),
+            |m| {
+                m.push(("x".into(), Value::Null));
+                m.push(("x".into(), Value::Null));
+            },
+            |m| {
+                let name = m
+                    .iter()
+                    .find(|(k, _)| k.as_text() == Some("name"))
+                    .unwrap()
+                    .clone();
+                m.push(name);
+            },
+            |m| {
+                let key = m
+                    .iter_mut()
+                    .find(|(k, _)| k.as_text() == Some("public_key"))
+                    .unwrap();
+                let fields = key.1.as_map_mut().unwrap();
+                // "algorithm" under its field index instead of its name
+                fields[0].0 = Value::Integer(0.into());
+            },
+            |m| {
+                let key = m
+                    .iter_mut()
+                    .find(|(k, _)| k.as_text() == Some("public_key"))
+                    .unwrap();
+                key.1.as_map_mut().unwrap().push(("x".into(), Value::Null));
+            },
+        ] {
+            assert_eq!(
+                Certificate::decode(&edited(&ca, &node, edit)),
+                Err(CertError::Malformed)
+            );
+        }
+        // known fields are still checked strictly
+        let wrong_type = edited(&ca, &node, |m| {
+            let groups = m
+                .iter_mut()
+                .find(|(k, _)| k.as_text() == Some("groups"))
+                .unwrap();
+            groups.1 = "servers".into();
+        });
+        assert_eq!(Certificate::decode(&wrong_type), Err(CertError::Malformed));
+        let missing = edited(&ca, &node, |m| {
+            m.retain(|(k, _)| k.as_text() != Some("groups"))
+        });
+        assert_eq!(Certificate::decode(&missing), Err(CertError::Malformed));
     }
 
     #[test]

@@ -490,7 +490,19 @@ against nothing: whoever has the CA key can choose any times, and a stolen node 
 `not_after`. It only orders certificates that claim the same address (see Address Collisions).
 
 The CA signs `tbs` with the context `"weft certificate v1"` (see Algorithms). A peer only accepts a certificate with a
-version it knows; security-relevant changes to the format require a new version.
+version it knows.
+
+The TBS ignores fields it doesn't know, so that later versions can add optional information
+(e.g. for display, or for features peers use only if they understand them) without every peer
+having to understand it first. Every key must be a text string and occur only once, in the TBS
+and in `public_key`, and the known fields must be exactly as specified; otherwise the
+certificate is malformed. Ignoring is only right for information that an older peer can do
+without: a field that restricts what the certificate allows (e.g. fewer addresses or groups than
+it lists, or a shorter validity) would be ignored by older peers, which would then accept more
+than the CA meant. Such fields require a new version, which older peers reject. Unknown fields
+are part of the TBS, so they are signed by the CA and part of the certificate's ID: pinning a
+certificate approves them too (`weft print` shows them). The outer map (`tbs` and `signature`)
+and `public_key` don't take further fields.
 
 CAs are not certificates: a CA is a trust anchor, configured locally on every peer, consisting of
 a signature algorithm, a public key, and optionally a name and an expiry time for planned
@@ -681,8 +693,8 @@ signature covers the latter. For the same reason, both must use CBOR's determini
 map keys sorted by their encoded bytes, i.e. `body` before `signature`); the receiver rejects
 any other encoding as malformed. Otherwise an attacker could re-encode message 2 on the way: the
 responder's signature still verifies, but the initiator's transcript wouldn't match the
-responder's. Certificates don't either (see Certificates): an older peer that
-ignored a new restriction would accept more than the CA meant.
+responder's. Certificates follow the same rule as message 1, with one difference: restrictions need a new
+certificate version (see Certificates).
 
 ### Processing
 

@@ -407,6 +407,13 @@ pub fn main() -> io::Result<()> {
                     }
                 }
                 println!("  id:         {}", hex(cert.id()));
+                // trusting the certificate by its id approves these too
+                for (name, value) in cert.unknown_fields() {
+                    println!(
+                        "  {name}: {} (not understood by this version)",
+                        diagnostic(&value)
+                    );
+                }
             } else if text.contains(&format!("BEGIN {LABEL_CA}-")) {
                 let ca = files::decode_ca(&text)?;
                 println!("CA {}", ca.name.as_deref().unwrap_or("(unnamed)"));
@@ -470,9 +477,50 @@ pub fn main() -> io::Result<()> {
     }
 }
 
+/// A CBOR value in diagnostic notation (RFC 8949, section 8), roughly: for
+/// showing certificate fields this version doesn't know.
+fn diagnostic(value: &ciborium::Value) -> String {
+    use ciborium::Value;
+    let list = |items: &mut dyn Iterator<Item = String>| items.collect::<Vec<_>>().join(", ");
+    match value {
+        Value::Integer(i) => i128::from(*i).to_string(),
+        Value::Bytes(b) => format!("h'{}'", hex(b)),
+        Value::Float(f) => f.to_string(),
+        Value::Text(t) => format!("{t:?}"),
+        Value::Bool(b) => b.to_string(),
+        Value::Null => "null".into(),
+        Value::Tag(tag, inner) => format!("{tag}({})", diagnostic(inner)),
+        Value::Array(items) => format!("[{}]", list(&mut items.iter().map(diagnostic))),
+        Value::Map(entries) => format!(
+            "{{{}}}",
+            list(
+                &mut entries
+                    .iter()
+                    .map(|(k, v)| format!("{}: {}", diagnostic(k), diagnostic(v)))
+            )
+        ),
+        _ => "undefined".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Validity, parse_duration, parse_validity};
+    use super::{Validity, diagnostic, parse_duration, parse_validity};
+
+    #[test]
+    fn diagnostic_notation() {
+        use ciborium::Value;
+        let value = Value::Map(vec![
+            ("routes".into(), Value::Array(vec![Value::Bytes(vec![0xab, 1])])),
+            (Value::Integer((-3).into()), Value::Text("a\"b".into())),
+            ("on".into(), Value::Bool(true)),
+            ("tagged".into(), Value::Tag(1, Box::new(Value::Null))),
+        ]);
+        assert_eq!(
+            diagnostic(&value),
+            r#"{"routes": [h'ab01'], -3: "a\"b", "on": true, "tagged": 1(null)}"#
+        );
+    }
 
     #[test]
     fn validities() {

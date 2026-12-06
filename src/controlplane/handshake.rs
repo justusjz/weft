@@ -94,18 +94,9 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, HandshakeEr
 }
 
 /// Decode a message that ignores unknown fields (message 1, or the body of
-/// message 2) from its decoded CBOR value. It must be a map with distinct
-/// text keys: serde would take an integer key for the index of a field,
-/// which would give the same message a second encoding.
+/// message 2) from its decoded CBOR value (see `cbor::from_map`).
 fn from_map<T: serde::de::DeserializeOwned>(value: &ciborium::Value) -> Result<T, HandshakeError> {
-    let map = value.as_map().ok_or(HandshakeError::Malformed)?;
-    let mut keys = std::collections::HashSet::new();
-    for (key, _) in map {
-        if !key.as_text().is_some_and(|k| keys.insert(k)) {
-            return Err(HandshakeError::Malformed);
-        }
-    }
-    value.deserialized().map_err(|_| HandshakeError::Malformed)
+    cbor::from_map(value).ok_or(HandshakeError::Malformed)
 }
 
 #[derive(Debug, PartialEq, Eq)]
