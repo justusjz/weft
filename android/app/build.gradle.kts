@@ -20,8 +20,27 @@ android {
         }
     }
 
+    // The release key: from Gradle properties (e.g. ~/.gradle/gradle.properties)
+    // or the environment, never from the repository. Without it, release
+    // builds are unsigned.
+    fun signing(name: String): String? =
+        providers.gradleProperty("weft.signing.$name").orNull
+            ?: providers.environmentVariable("WEFT_SIGNING_" + name.uppercase()).orNull
+    val storeFile = signing("storeFile")
+    signingConfigs {
+        if (storeFile != null) {
+            create("release") {
+                this.storeFile = file(storeFile)
+                storePassword = signing("storePassword")
+                keyAlias = signing("keyAlias")
+                keyPassword = signing("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
+            signingConfig = signingConfigs.findByName("release")
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
