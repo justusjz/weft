@@ -705,6 +705,13 @@ impl Harness {
             0 => Message::Report {
                 addrs: addrs(r, self),
                 relays: overlays(r, self),
+                // none, the extremes, or something in between
+                interval: match r.u8() % 4 {
+                    0 => None,
+                    1 => Some(0),
+                    2 => Some(u32::MAX),
+                    _ => Some(r.u8().into()),
+                },
             },
             1 => Message::Query {
                 overlay: self.overlay(r.u8()),

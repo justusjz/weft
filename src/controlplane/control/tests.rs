@@ -1581,6 +1581,52 @@ fn lighthouse_tunnels_stay_up_and_reports_expire() {
     assert!(sim.nodes[0].control.locate(b).is_empty());
 }
 
+/// A lighthouse forgets a node after three of the node's report intervals.
+#[test]
+fn reports_expire_after_the_senders_intervals() {
+    let mut sim = lighthouse_net(|i, s| {
+        if i == 2 {
+            s.lighthouse.report_interval = Some(Duration::from_secs(60));
+        }
+    });
+    let (a, b) = (sim.nodes[1].overlay, sim.nodes[2].overlay);
+    sim.advance(Duration::from_secs(1));
+    let records = |sim: &Sim| {
+        let r = &sim.nodes[0].control.records;
+        (r.contains_key(&a), r.contains_key(&b))
+    };
+    assert_eq!(records(&sim), (true, true));
+    // both disappear: A (every 10 s) is forgotten after 30 s, B (every
+    // 60 s) after 180 s
+    sim.drop = Some(Box::new(|from, _, _| from != 0));
+    sim.advance(Duration::from_secs(31));
+    assert_eq!(records(&sim), (false, true));
+    sim.advance(Duration::from_secs(150));
+    assert_eq!(records(&sim), (false, false));
+}
+
+/// Without Reports, a node still finds its peers through the lighthouse,
+/// but keeps no tunnel to it, and can't be found itself.
+#[test]
+fn nodes_can_ask_without_reporting() {
+    let mut sim = lighthouse_net(|i, s| {
+        if i == 1 {
+            s.lighthouse.report_interval = None;
+        }
+    });
+    let a = sim.nodes[1].overlay;
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.tunnels(1, 0), 0);
+    assert!(!sim.nodes[0].control.records.contains_key(&a));
+    sim.send(1, 2, b"outbound");
+    sim.advance(Duration::from_secs(2));
+    assert_eq!(sim.payloads(2), [b"outbound".to_vec()]);
+    sim.send(2, 1, b"answer");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(1), [b"answer".to_vec()]);
+    assert!(!sim.nodes[0].control.records.contains_key(&a));
+}
+
 #[test]
 fn hole_punching_opens_the_nat() {
     let mut sim = lighthouse_net(|_, _| {});

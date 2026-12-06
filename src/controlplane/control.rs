@@ -77,10 +77,10 @@ pub struct Timers {
     pub linger: Duration,
     /// Above this many incomplete responder handshakes, cookies are demanded.
     pub max_responders: usize,
-    /// How often nodes report to the lighthouses.
-    pub report: Duration,
-    /// How long a lighthouse keeps a node's report.
-    pub report_expiry: Duration,
+    /// How often nodes register with their relays.
+    pub registration: Duration,
+    /// How long a relay keeps a registration.
+    pub registration_expiry: Duration,
     /// How often a lookup queries the lighthouses again.
     pub query_retry: Duration,
     /// How long a lookup waits for an answer.
@@ -111,8 +111,8 @@ impl Default for Timers {
             scan: Duration::from_secs(1),
             linger: Duration::from_secs(10),
             max_responders: 1024,
-            report: Duration::from_secs(30),
-            report_expiry: Duration::from_secs(90),
+            registration: Duration::from_secs(30),
+            registration_expiry: Duration::from_secs(90),
             query_retry: Duration::from_secs(1),
             lookup_timeout: Duration::from_secs(5),
             punches: 3,
@@ -140,7 +140,7 @@ impl Timers {
 }
 
 /// Lighthouse configuration.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Lighthouses {
     /// Overlay addresses of the lighthouses.
     pub lighthouses: Vec<Ipv6Addr>,
@@ -149,7 +149,31 @@ pub struct Lighthouses {
     /// Underlay addresses we report in addition to the one the lighthouses
     /// see (e.g. port forwardings).
     pub advertise: Vec<SocketAddr>,
+    /// How often we report to the lighthouses (at most
+    /// `MAX_REPORT_INTERVAL`); `None`: never, we only ask them.
+    pub report_interval: Option<Duration>,
 }
+
+impl Default for Lighthouses {
+    fn default() -> Self {
+        Lighthouses {
+            lighthouses: Vec::new(),
+            am_lighthouse: false,
+            advertise: Vec::new(),
+            report_interval: Some(DEFAULT_REPORT_INTERVAL),
+        }
+    }
+}
+
+/// How often nodes report to the lighthouses by default.
+pub const DEFAULT_REPORT_INTERVAL: Duration = Duration::from_secs(10);
+/// The longest interval between Reports a lighthouse believes.
+pub const MAX_REPORT_INTERVAL: Duration = Duration::from_secs(600);
+/// A lighthouse keeps a Report for this many of the sender's intervals.
+const REPORTS_UNTIL_EXPIRY: u32 = 3;
+/// ... and for this long if the sender doesn't say its interval (nodes
+/// from before Reports said, which reported every 30 s).
+const UNTIMED_REPORT_EXPIRY: Duration = Duration::from_secs(90);
 
 /// Relay configuration.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -193,7 +217,8 @@ pub enum Command {
 struct Record {
     addrs: Vec<SocketAddr>,
     relays: Vec<Ipv6Addr>,
-    updated: Instant,
+    /// When it's forgotten, without a new one.
+    expires: Instant,
 }
 
 /// Peers remembered as unreachable at most (see `Control::unreachable`).
@@ -793,7 +818,8 @@ impl<'n, 'a> Control<'n, 'a> {
             identity.certificate.as_bytes() != self.identity.certificate.as_bytes();
         let lighthouses_changed = lighthouse.lighthouses != self.lighthouse.lighthouses
             || lighthouse.am_lighthouse != self.lighthouse.am_lighthouse
-            || lighthouse.advertise != self.lighthouse.advertise;
+            || lighthouse.advertise != self.lighthouse.advertise
+            || lighthouse.report_interval != self.lighthouse.report_interval;
         self.identity = identity;
         self.hosts = hosts.addrs;
         self.names.set(hosts.names, now);
@@ -891,7 +917,7 @@ impl<'n, 'a> Control<'n, 'a> {
                     .filter_map(|s| s.finished_at.map(|t| t + self.timers.linger)),
             )
             .chain(self.lookups.values().map(|l| l.next_query.min(l.deadline)))
-            .chain(self.reports_lighthouses().then_some(self.next_report))
+            .chain(self.reports_to_lighthouses().then_some(self.next_report))
             .chain(self.punches.iter().map(|p| p.next))
             .chain(self.peers.values().filter_map(|p| {
                 let probing = p.probing.as_ref()?;
@@ -907,9 +933,14 @@ impl<'n, 'a> Control<'n, 'a> {
             .fold(self.next_scan.min(self.next_expiry), Instant::min)
     }
 
-    /// Whether we report to lighthouses (and query them).
-    fn reports_lighthouses(&self) -> bool {
+    /// Whether we ask lighthouses where peers are.
+    fn uses_lighthouses(&self) -> bool {
         !self.lighthouse.am_lighthouse && !self.lighthouse.lighthouses.is_empty()
+    }
+
+    /// Whether we also report to them (and keep tunnels to them for that).
+    fn reports_to_lighthouses(&self) -> bool {
+        self.uses_lighthouses() && self.lighthouse.report_interval.is_some()
     }
 
     pub fn handle_event(&mut self, event: ControlEvent, now: Instant) {
@@ -1465,7 +1496,7 @@ impl<'n, 'a> Control<'n, 'a> {
         }
         if !addrs.is_empty() || !relays.is_empty() {
             self.connect(peer, addrs, relays, now);
-        } else if self.reports_lighthouses() && !self.is_lighthouse(peer) {
+        } else if self.uses_lighthouses() && !self.is_lighthouse(peer) {
             if !self.lookups.contains_key(&peer) {
                 self.lookups.insert(
                     peer,
@@ -1868,8 +1899,10 @@ impl<'n, 'a> Control<'n, 'a> {
         if !rekey && self.is_relay(peer) {
             self.send_message(peer, &Message::RelayRegister, now);
         }
-        if !rekey && self.reports_lighthouses() && self.is_lighthouse(peer) {
-            self.report_to(peer, now);
+        if !rekey && self.uses_lighthouses() && self.is_lighthouse(peer) {
+            if self.reports_to_lighthouses() {
+                self.report_to(peer, now);
+            }
             let waiting: Vec<Ipv6Addr> = self.lookups.keys().copied().collect();
             for overlay in waiting {
                 self.send_message(peer, &Message::Query { overlay }, now);
@@ -2173,7 +2206,7 @@ impl<'n, 'a> Control<'n, 'a> {
                 let known = p.addrs.clone();
                 let addrs: Vec<SocketAddr> =
                     self.host_addrs(peer).into_iter().chain(known).collect();
-                if self.reports_lighthouses() {
+                if self.uses_lighthouses() {
                     for lighthouse in self.lighthouse.lighthouses.clone() {
                         self.send_message(lighthouse, &Message::Query { overlay: peer }, now);
                     }
@@ -2671,13 +2704,26 @@ impl<'n, 'a> Control<'n, 'a> {
             return;
         };
         match message {
-            Message::Report { addrs, relays } if self.lighthouse.am_lighthouse => {
+            Message::Report {
+                addrs,
+                relays,
+                interval,
+            } if self.lighthouse.am_lighthouse => {
+                // a few missed Reports, then the node is gone
+                let lasts = match interval {
+                    Some(interval) => {
+                        let interval = Duration::from_secs(interval.into())
+                            .clamp(Duration::from_secs(1), MAX_REPORT_INTERVAL);
+                        interval * REPORTS_UNTIL_EXPIRY
+                    }
+                    None => UNTIMED_REPORT_EXPIRY,
+                };
                 self.records.insert(
                     from,
                     Record {
                         addrs,
                         relays,
-                        updated: now,
+                        expires: now + lasts,
                     },
                 );
             }
@@ -3008,12 +3054,12 @@ impl<'n, 'a> Control<'n, 'a> {
             // yet, as it started after us) is tried again soon
             self.next_registration = now
                 + if all {
-                    self.timers.report
+                    self.timers.registration
                 } else {
                     self.timers.lookup_timeout
                 };
         }
-        let expiry = self.timers.report_expiry;
+        let expiry = self.timers.registration_expiry;
         let targets = self.shared.relay.targets.pin();
         self.registrations.retain(|node, registered| {
             let keep = now < *registered + expiry;
@@ -3057,13 +3103,21 @@ impl<'n, 'a> Control<'n, 'a> {
         let report = Message::Report {
             addrs: self.lighthouse.advertise.clone(),
             relays: self.our_relays(),
+            // the lighthouse forgets us after a few missed Reports
+            interval: self
+                .lighthouse
+                .report_interval
+                .map(|i| u32::try_from(i.as_secs()).unwrap_or(u32::MAX)),
         };
         self.send_message(lighthouse, &report, now);
     }
 
     fn lighthouse_timeouts(&mut self, now: Instant) {
-        if self.reports_lighthouses() && now >= self.next_report {
-            self.next_report = now + self.timers.report;
+        if let Some(interval) = self.lighthouse.report_interval
+            && self.reports_to_lighthouses()
+            && now >= self.next_report
+        {
+            self.next_report = now + interval;
             for lighthouse in self.lighthouse.lighthouses.clone() {
                 if self
                     .shared
@@ -3098,8 +3152,7 @@ impl<'n, 'a> Control<'n, 'a> {
             self.query(overlay, now);
         }
         self.send_punches(now);
-        let expiry = self.timers.report_expiry;
-        self.records.retain(|_, r| now < r.updated + expiry);
+        self.records.retain(|_, r| now < r.expires);
     }
 
     /// Check the lifecycle of all tunnels.

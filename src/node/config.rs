@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 use crate::{
     controlplane::{
         cert::Blocklist,
+        control::{DEFAULT_REPORT_INTERVAL, MAX_REPORT_INTERVAL},
         hosts::{Hosts, Name},
         kem::Suite,
         message::{MAX_ADDRS, is_usable},
@@ -48,6 +49,10 @@ pub struct Config {
     pub lighthouses: Vec<Ipv6Addr>,
     #[serde(default)]
     pub am_lighthouse: bool,
+    /// Seconds between Reports to the lighthouses; 0: no Reports (we only
+    /// ask them where peers are).
+    #[serde(default = "default_report_interval")]
+    pub report_interval: u64,
     /// Addresses of our relays: nodes that can't be reached directly (e.g.
     /// mobile devices) choose relays to be reached through.
     #[serde(default, deserialize_with = "addresses")]
@@ -449,6 +454,10 @@ fn default_mtu() -> u16 {
     1420
 }
 
+fn default_report_interval() -> u64 {
+    DEFAULT_REPORT_INTERVAL.as_secs()
+}
+
 fn default_tunnel_lifetime() -> u64 {
     15 * 60
 }
@@ -575,6 +584,25 @@ impl Config {
         }
         if self.tunnel_lifetime < 10 {
             return Err("tunnel_lifetime must be at least 10 seconds".into());
+        }
+        if self.report_interval > MAX_REPORT_INTERVAL.as_secs() {
+            return Err(format!(
+                "report_interval must be at most {} seconds",
+                MAX_REPORT_INTERVAL.as_secs()
+            ));
+        }
+        if self.report_interval == 0 && !self.lighthouses.is_empty() {
+            // both only reach the peers through Reports
+            if !self.relays.is_empty() {
+                return Err("relays are announced in Reports to the lighthouses: they need a \
+                            report_interval other than 0"
+                    .into());
+            }
+            if !self.advertise.is_empty() {
+                return Err("advertise is for Reports to the lighthouses: it needs a \
+                            report_interval other than 0"
+                    .into());
+            }
         }
         if self.accepted_suites.is_empty() {
             return Err("accepted_suites must not be empty".into());
@@ -948,6 +976,28 @@ ca = ["ca.crt"]
         for bad in ["\"kill\"", "1"] {
             let e = parse(bad).unwrap_err();
             assert!(e.contains("true, false or \"log\""), "{e}");
+        }
+    }
+
+    #[test]
+    fn report_intervals() {
+        let parse = |extra: &str| {
+            Config::parse(&format!(
+                "listen = \"0.0.0.0:4242\"\ncertificate = \"a.crt\"\nkey = \"a.key\"\n\
+                 ca = [\"ca.crt\"]\nlighthouses = [\"fd00::1\"]\n{extra}\n\
+                 [hosts]\n\"fd00::1\" = [\"203.0.113.10:4242\"]\n"
+            ))
+        };
+        assert_eq!(parse("").unwrap().report_interval, 10);
+        assert_eq!(parse("report_interval = 0").unwrap().report_interval, 0);
+        assert_eq!(parse("report_interval = 600").unwrap().report_interval, 600);
+        let e = parse("report_interval = 601").unwrap_err();
+        assert!(e.contains("at most 600"), "{e}");
+        // what only Reports tell the lighthouses
+        for extra in ["relays = [\"fd00::5\"]", "advertise = [\"203.0.113.5:4242\"]"] {
+            assert!(parse(extra).is_ok());
+            let e = parse(&format!("report_interval = 0\n{extra}")).unwrap_err();
+            assert!(e.contains("report_interval other than 0"), "{e}");
         }
     }
 

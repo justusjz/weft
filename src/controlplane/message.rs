@@ -19,6 +19,7 @@ const KEY_RELAYS: u64 = 3;
 const KEY_NODE: u64 = 4;
 const KEY_SEQ: u64 = 5;
 const KEY_SIZE: u64 = 6;
+const KEY_INTERVAL: u64 = 7;
 
 const TYPE_REPORT: u64 = 1;
 const TYPE_QUERY: u64 = 2;
@@ -45,10 +46,13 @@ pub const MAX_ADDRS: usize = 8;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
     /// Node → lighthouse: underlay addresses we can be reached at, in
-    /// addition to the one the lighthouse sees, and our relays.
+    /// addition to the one the lighthouse sees, and our relays. `interval`:
+    /// seconds until our next Report, if we say (nodes from before it
+    /// existed don't).
     Report {
         addrs: Vec<SocketAddr>,
         relays: Vec<Ipv6Addr>,
+        interval: Option<u32>,
     },
     /// Node → lighthouse: where can `overlay` be reached?
     Query { overlay: Ipv6Addr },
@@ -217,11 +221,18 @@ impl Message {
         let mut fields = Vec::new();
         let mut field = |key: u64, value: Value| fields.push((Value::from(key), value));
         match self {
-            Message::Report { addrs, relays } => {
+            Message::Report {
+                addrs,
+                relays,
+                interval,
+            } => {
                 field(KEY_TYPE, TYPE_REPORT.into());
                 field(KEY_ADDRS, encode_addrs(addrs));
                 if !relays.is_empty() {
                     field(KEY_RELAYS, encode_overlays(relays));
+                }
+                if let Some(interval) = interval {
+                    field(KEY_INTERVAL, (*interval).into());
                 }
             }
             Message::Query { overlay } => {
@@ -290,6 +301,10 @@ impl Message {
             TYPE_REPORT => Message::Report {
                 addrs: decode_addrs(get(KEY_ADDRS))?,
                 relays: decode_overlays(get(KEY_RELAYS))?,
+                interval: match get(KEY_INTERVAL) {
+                    Some(interval) => Some(u32::try_from(interval.as_integer()?).ok()?),
+                    None => None,
+                },
             },
             TYPE_QUERY => Message::Query {
                 overlay: decode_overlay(get(KEY_OVERLAY))?,
@@ -352,10 +367,12 @@ mod tests {
         roundtrip(Message::Report {
             addrs: addrs.clone(),
             relays: relays.clone(),
+            interval: Some(10),
         });
         roundtrip(Message::Report {
             addrs: vec![],
             relays: vec![],
+            interval: None,
         });
         roundtrip(Message::Query {
             overlay: "fd00::7".parse().unwrap(),
@@ -525,11 +542,23 @@ mod tests {
             (2.into(), Value::Array(many)),
             (3.into(), Value::Array(relays)),
         ]);
-        let Some(Message::Report { addrs, relays }) = Message::decode(&m) else {
+        let Some(Message::Report {
+            addrs,
+            relays,
+            interval,
+        }) = Message::decode(&m)
+        else {
             panic!("not decoded");
         };
         assert_eq!(addrs, vec![addr; MAX_ADDRS]);
         assert_eq!(relays.len(), MAX_ADDRS);
+        // from a node that doesn't say its interval
+        assert_eq!(interval, None);
+        // an interval that isn't one
+        for bad in [Value::Text("10".into()), Value::Integer((1u64 << 32).into())] {
+            let m = encode_map(vec![(0.into(), 1.into()), (2.into(), Value::Array(vec![])), (7.into(), bad)]);
+            assert_eq!(Message::decode(&m), None);
+        }
         assert_eq!(Message::decode(b"\xff"), None);
     }
 

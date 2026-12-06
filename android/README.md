@@ -18,6 +18,14 @@ the phone needs. The app stores it encrypted with a key in the Android
 Keystore. The TUN device gets the certificate's addresses, and routes to
 their networks and to the configured `routes`.
 
+With `lighthouses`, the phone reports to them every `report_interval`
+seconds (10 by default), which keeps it reachable for other nodes while it's
+awake, at the cost of waking the radio that often. A phone that only connects
+out can set `report_interval = 0`: it still finds its peers through the
+lighthouses, but sends nothing while idle. Android suspends the phone in deep
+sleep either way; connections from the phone work again right after it wakes,
+on whatever network it's on then.
+
 Host names in `[hosts]` are resolved with the DNS servers of the network the
 phone is on, unless the profile sets `dns_servers`.
 

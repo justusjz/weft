@@ -1021,10 +1021,11 @@ of unknown types are dropped.
 | 4   | `node`    | bstr, an overlay address (16 bytes); optional, absent means the same as `overlay` |
 | 5   | `seq`     | uint, at most 2^32 - 1                                                    |
 | 6   | `size`    | uint, at most 2^16 - 1                                                    |
+| 7   | `interval` | uint, seconds, at most 2^32 - 1; optional                               |
 
 | Type | Message  | Fields             | Direction           |
 |------|----------|--------------------|---------------------|
-| 1    | Report   | `addrs`, `relays`  | node → lighthouse   |
+| 1    | Report   | `addrs`, `relays`, `interval` | node → lighthouse |
 | 2    | Query    | `overlay`          | node → lighthouse   |
 | 3    | Answer   | `overlay`, `node`, `addrs`, `relays` | lighthouse → node |
 | 4    | Punch    | `overlay`, `addrs` | lighthouse → node   |
@@ -1076,13 +1077,17 @@ itself can close its tunnels, which it could also do by going silent.
 
 ### Lighthouses
 
-Lighthouses tell nodes where to reach other nodes. Every node keeps a tunnel to each lighthouse
-and sends it a Report as soon as the tunnel is up, then periodically (recommended: every 30 s;
-this also keeps the tunnel in use, so it is rekeyed). The Report lists the node's relays (see
-Relays), and underlay addresses the node can be reached at in addition to the one the lighthouse
-sees, e.g. port forwardings (often none). The lighthouse attributes the Report to the peer of the
-tunnel it arrived on, so that nodes can only report for themselves, and forgets it after a while
-without a new one (recommended: 90 s).
+Lighthouses tell nodes where to reach other nodes. A node that wants to be found keeps a tunnel
+to each lighthouse and sends it a Report as soon as the tunnel is up, then periodically
+(recommended: every 10 s; this also keeps the tunnel in use, so it is rekeyed, and the node's NAT
+open towards the lighthouse). The Report lists the node's relays (see Relays), underlay addresses
+the node can be reached at in addition to the one the lighthouse sees, e.g. port forwardings
+(often none), and the seconds until the node's next Report (`interval`). The lighthouse
+attributes the Report to the peer of the tunnel it arrived on, so that nodes can only report for
+themselves, and forgets it after three intervals without a new one; it takes the interval as at
+least 1 s and at most 600 s, and without one (from nodes before `interval`) forgets the Report
+after 90 s. A node that only reaches out to others (e.g. a phone) needn't report at all: it can
+still send Queries, but isn't found by others.
 
 To reach a peer it has no address for, a node sends a Query to all lighthouses (recommended:
 again every second, for up to 5 s). The Query may name any of the peer's addresses (see

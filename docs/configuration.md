@@ -248,6 +248,7 @@ itself. A CA-signed certificate of the node itself must still be valid with its 
 | `[hosts]` | none | Fixed underlay addresses of peers, by any of their addresses (see below): IP addresses or host names, each with a port: `"fd00::2" = ["198.51.100.7:4242", "[2001:db8::7]:4242", "weft.example.org:4242"]`. All addresses of a peer are tried at once |
 | `lighthouses` | none | Addresses of the lighthouses. Each needs an entry in `[hosts]` |
 | `am_lighthouse` | `false` | Whether this node is a lighthouse |
+| `report_interval` | `10` | Seconds between Reports to the lighthouses (at most 600), which also keep this node's NAT open towards them; the lighthouses forget the node after three intervals without one. `0`: no Reports, the node only asks the lighthouses where its peers are (e.g. a phone that only connects out, to save battery); then others can't find it through them, and it can't have `relays` or `advertise` |
 | `advertise` | none | Underlay addresses to report to the lighthouses in addition to the one they see, e.g. a port forwarding. At most 8, and only addresses that can be sent to (not unspecified, multicast, broadcast or port 0) |
 
 Peers with an entry in `[hosts]` are contacted there directly. All other peers are looked up at
@@ -509,7 +510,8 @@ error and keeps running with the old configuration. Otherwise:
   away on the next packet to them, without waiting, since they may be trusted now.
 - A new certificate or key of this node is used for new handshakes, and all tunnels are rekeyed
   right away, so that peers see it (e.g. new groups).
-- Changed hosts, lighthouses, relays and advertised addresses take effect for new connections.
+- Changed hosts, lighthouses, report intervals, relays and advertised addresses take effect for
+  new connections; the node reports to the (new) lighthouses right away.
   New host names are looked up right away (if there were host names at startup, see "Host
   Names").
 - A changed tunnel lifetime applies to new tunnels.

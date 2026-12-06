@@ -140,6 +140,8 @@ fn settings(config: &Config) -> Settings {
             lighthouses: config.lighthouses.clone(),
             am_lighthouse: config.am_lighthouse,
             advertise: config.advertise.clone(),
+            report_interval: (config.report_interval > 0)
+                .then(|| Duration::from_secs(config.report_interval)),
         },
         relay: Relays {
             relays: config.relays.clone(),
