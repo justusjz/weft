@@ -300,8 +300,11 @@ impl Prepared {
         thread::scope(|scope| {
             let mut control_running = false;
             let result: io::Result<()> = (|| {
-                for (i, ((socket, pipeline), producer)) in
-                    sockets.iter().zip(&udp_pipelines).zip(udp_producers).enumerate()
+                for (i, ((socket, pipeline), producer)) in sockets
+                    .iter()
+                    .zip(&udp_pipelines)
+                    .zip(udp_producers)
+                    .enumerate()
                 {
                     let input = UdpInput::new(
                         socket.try_clone()?,
@@ -320,8 +323,11 @@ impl Prepared {
                             }
                         })?;
                 }
-                for (j, ((device, pipeline), producer)) in
-                    devices.iter().zip(&tun_pipelines).zip(tun_producers).enumerate()
+                for (j, ((device, pipeline), producer)) in devices
+                    .iter()
+                    .zip(&tun_pipelines)
+                    .zip(tun_producers)
+                    .enumerate()
                 {
                     let input = TunInput::new(
                         device.clone(),
@@ -513,9 +519,7 @@ mod tests {
         sign::SigningKey,
     };
     use crate::dataplane::segment::{checksum, pseudo_header_sum};
-    use crate::node::{
-        files::{LABEL_PRIVATE_KEY, encode_ca, encode_certificate, encode_key},
-    };
+    use crate::node::files::{LABEL_PRIVATE_KEY, encode_ca, encode_certificate, encode_key};
     use nix::{
         poll::{PollFd, PollFlags, PollTimeout, poll},
         sys::socket::{AddressFamily, MsgFlags, SockFlag, SockType, recv, send, socketpair},
@@ -594,7 +598,10 @@ mod tests {
                 name: "node2".into(),
                 addresses: vec!["fd00::2/64".parse().unwrap()],
                 // the overlay network only once
-                routes: vec!["fd00::/64".parse().unwrap(), "192.168.1.0/24".parse().unwrap()],
+                routes: vec![
+                    "fd00::/64".parse().unwrap(),
+                    "192.168.1.0/24".parse().unwrap()
+                ],
                 mtu: 1280,
             }
         );

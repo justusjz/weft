@@ -962,6 +962,11 @@ pub mod tests {
         // no servers: nothing changes
         client.set_servers(vec![]);
         client.send(3, "lh.example.org", 1).unwrap();
-        assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap().result.is_ok());
+        assert!(
+            rx.recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .result
+                .is_ok()
+        );
     }
 }

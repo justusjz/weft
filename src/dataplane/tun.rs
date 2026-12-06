@@ -40,15 +40,15 @@ use crate::dataplane::netlink;
 use crate::dataplane::{
     buffer::BufferPool,
     gro::TunOffload,
-    vnet::{VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_LEN, VirtioNetHdr},
-    segment::checksum,
     pipeline::{
         MAX_MESSAGES, Message, MessageMeta, Output, Pipeline, PipelineProducer, Sink, Work,
     },
+    segment::checksum,
+    vnet::{VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_LEN, VirtioNetHdr},
 };
-use crate::util::stop::Stop;
 #[cfg(target_os = "linux")]
 use crate::util::prefix::Prefix;
+use crate::util::stop::Stop;
 #[cfg(target_os = "linux")]
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -159,8 +159,7 @@ pub fn create_device(
         all.push(first.try_clone()?);
     }
     all.insert(0, first);
-    all
-        .into_iter()
+    all.into_iter()
         .map(|device| {
             device.set_nonblocking(true)?;
             Ok(Arc::new(TunDevice {
@@ -507,7 +506,11 @@ mod tests {
             gro.append(&mut out, p).unwrap();
         }
         // the records really have partial checksums
-        assert!(out.records().zip(&packets).all(|(r, p)| r[VIRTIO_NET_HDR_LEN..] != p[..]));
+        assert!(
+            out.records()
+                .zip(&packets)
+                .all(|(r, p)| r[VIRTIO_NET_HDR_LEN..] != p[..])
+        );
         sink.write(&mut std::iter::once(out));
         assert_eq!(sink.written.load(Ordering::Relaxed), 4);
         for p in &packets {

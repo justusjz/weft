@@ -65,7 +65,6 @@ pub fn too_big(original: &[u8], mtu: usize) -> Vec<u8> {
     }
 }
 
-
 /// An ICMPv4 error about `original` (an IPv4 packet, at least its header):
 /// `field` is the 32 bits after the checksum. Quotes as much of the original
 /// as fits into 576 bytes.

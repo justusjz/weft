@@ -88,7 +88,12 @@ mod tests {
         assert_eq!(VirtioNetHdr::decode(&bytes).unwrap(), h);
         let theirs = tun_rs::VirtioNetHdr::decode(&bytes).unwrap();
         assert_eq!(
-            (theirs.flags, theirs.gso_type, theirs.hdr_len, theirs.gso_size),
+            (
+                theirs.flags,
+                theirs.gso_type,
+                theirs.hdr_len,
+                theirs.gso_size
+            ),
             (h.flags, h.gso_type, h.hdr_len, h.gso_size)
         );
         assert_eq!((theirs.csum_start, theirs.csum_offset), (40, 16));

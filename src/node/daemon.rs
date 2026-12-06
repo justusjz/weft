@@ -141,4 +141,3 @@ fn reload(path: &Path, config_dir: &Path, sandboxed: Sandbox) -> io::Result<Conf
     }
     Ok(config)
 }
-

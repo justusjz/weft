@@ -154,12 +154,12 @@ fn settings(config: &Config) -> Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
     use crate::controlplane::{
         cert::{Certificate, Tbs, TrustAnchor},
         sign::SigningKey,
     };
     use crate::node::files::{encode_ca, encode_certificate, encode_key, encode_psk};
+    use std::path::Path;
 
     /// A whole identity inline in the configuration, or mixed with files.
     #[test]
