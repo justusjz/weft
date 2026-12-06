@@ -178,6 +178,8 @@ pub struct Reload {
 /// What the node tells the control thread.
 pub enum Command {
     Reload(Box<Reload>),
+    /// The network under the node changed (see `Control::network_changed`).
+    NetworkChanged,
     /// Close all tunnels (telling the peers), then stop.
     Shutdown,
 }
@@ -722,6 +724,7 @@ impl<'n, 'a> Control<'n, 'a> {
                 },
                 recv(commands) -> command => match command {
                     Ok(Command::Reload(reload)) => self.reload(*reload, Instant::now()),
+                    Ok(Command::NetworkChanged) => self.network_changed(Instant::now()),
                     Ok(Command::Shutdown) => {
                         self.shutdown(Instant::now());
                         return;
@@ -2673,6 +2676,41 @@ impl<'n, 'a> Control<'n, 'a> {
     /// keep sending into them until they go dead (with a restart, their
     /// packets would get lost for that long). The tunnels stay until the
     /// process exits.
+    /// The network under the node changed, e.g. a phone moved from Wi-Fi
+    /// to mobile data, and our address with it:
+    /// - packets leave from the address the kernel chooses, not one that
+    ///   may be gone (the peer's answers show which one it reaches);
+    /// - every tunnel carries a keepalive, which moves it to our new
+    ///   address on the peer's side (it follows authenticated packets)
+    ///   now, not only when we next send data;
+    /// - path MTU discovery starts over, the paths being new;
+    /// - the lighthouses hear of our new address.
+    pub fn network_changed(&mut self, now: Instant) {
+        let tick = self.tick(now);
+        let mut tunnels = 0;
+        for peer in self.peers.keys().copied().collect::<Vec<_>>() {
+            let p = self.peers.get_mut(&peer).unwrap();
+            p.pmtu.paths.clear();
+            for info in &p.tunnels {
+                let t = &info.tunnel;
+                if let Endpoint::Udp(udp) = t.endpoint()
+                    && udp.local.is_some()
+                {
+                    t.set_endpoint(Endpoint::Udp(UdpEndpoint::from(udp.remote)));
+                }
+                if let Some(mut output) = Output::new(self.shared.output_pool)
+                    && seal_payload(&self.shared.table, t, &[], &mut output, tick)
+                {
+                    self.io.send_data(output);
+                    tunnels += 1;
+                }
+            }
+            self.update_pmtu(peer, now);
+        }
+        self.next_report = now;
+        log::debug!(tunnels; "network changed: told the peers");
+    }
+
     pub fn shutdown(&mut self, now: Instant) {
         let tunnels: Vec<TunnelId> = self
             .peers

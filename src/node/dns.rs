@@ -299,8 +299,9 @@ struct Lookup {
     queries: [Query; 2],
 }
 
-#[derive(Default)]
 struct State {
+    /// Whom to ask (at least one): replaceable, see `Client::set_servers`.
+    servers: Vec<SocketAddr>,
     lookups: HashMap<u32, Lookup>,
     /// Query ID → lookup.
     ids: HashMap<u16, u32>,
@@ -310,7 +311,6 @@ struct State {
 /// of its own, which receives replies and handles timeouts. Results go to
 /// the control thread through `resolved`.
 pub struct Client {
-    servers: Vec<SocketAddr>,
     hosts: HashMap<String, Vec<IpAddr>>,
     v4: Option<UdpSocket>,
     v6: Option<UdpSocket>,
@@ -327,27 +327,29 @@ impl Client {
         hosts: HashMap<String, Vec<IpAddr>>,
         resolved: Sender<Resolved>,
     ) -> io::Result<Client> {
-        let socket = |any: IpAddr| -> io::Result<UdpSocket> {
-            let socket = UdpSocket::bind(SocketAddr::new(any, 0))?;
-            socket.set_nonblocking(true)?;
-            Ok(socket)
+        // a socket for each address family, since the servers may change;
+        // only one the servers need now must work
+        let socket = |any: IpAddr| -> io::Result<Option<UdpSocket>> {
+            let needed = servers.iter().any(|s| s.is_ipv4() == any.is_ipv4());
+            let socket = UdpSocket::bind(SocketAddr::new(any, 0))
+                .and_then(|socket| socket.set_nonblocking(true).map(|()| socket));
+            match socket {
+                Ok(socket) => Ok(Some(socket)),
+                Err(_) if !needed => Ok(None),
+                Err(e) => Err(e),
+            }
         };
-        let v4 = servers
-            .iter()
-            .any(SocketAddr::is_ipv4)
-            .then(|| socket(Ipv4Addr::UNSPECIFIED.into()))
-            .transpose()?;
-        let v6 = servers
-            .iter()
-            .any(SocketAddr::is_ipv6)
-            .then(|| socket(Ipv6Addr::UNSPECIFIED.into()))
-            .transpose()?;
+        let v4 = socket(Ipv4Addr::UNSPECIFIED.into())?;
+        let v6 = socket(Ipv6Addr::UNSPECIFIED.into())?;
         Ok(Client {
-            servers,
             hosts,
             v4,
             v6,
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                servers,
+                lookups: HashMap::new(),
+                ids: HashMap::new(),
+            }),
             resolved,
             random: SystemRandom::new(),
         })
@@ -355,6 +357,39 @@ impl Client {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Ask `servers` from now on, e.g. after the network changed (the old
+    /// ones may be out of reach). Lookups in progress start over with
+    /// them. Does nothing without servers.
+    pub fn set_servers(&self, servers: Vec<SocketAddr>) {
+        if servers.is_empty() {
+            return;
+        }
+        let mut state = self.lock();
+        let state = &mut *state;
+        state.servers = servers;
+        let now = Instant::now();
+        let pending: Vec<(u32, usize)> = state
+            .lookups
+            .iter()
+            .flat_map(|(&lookup_id, lookup)| {
+                lookup
+                    .queries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, q)| q.result.is_none())
+                    .map(move |(i, _)| (lookup_id, i))
+            })
+            .collect();
+        for (lookup_id, index) in pending {
+            let query = &mut state.lookups.get_mut(&lookup_id).unwrap().queries[index];
+            let old = query.id;
+            query.server = 0;
+            query.tries = 0;
+            state.ids.remove(&old);
+            self.send_try(state, lookup_id, index, now);
+        }
     }
 
     /// A query ID no query in progress has.
@@ -380,10 +415,17 @@ impl Client {
         query.tries += 1;
         query.last_error = None;
         query.deadline = now + TRY_TIMEOUT;
-        let server = self.servers[query.server];
+        let server = state.servers[query.server];
         let socket = if server.is_ipv4() { &self.v4 } else { &self.v6 };
         let msg = encode_query(id, &lookup.name, query.qtype);
-        if let Err(e) = socket.as_ref().unwrap().send_to(&msg, server) {
+        let sent = match socket {
+            Some(socket) => socket.send_to(&msg, server).map(drop),
+            None => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "no socket for its address family",
+            )),
+        };
+        if let Err(e) = sent {
             query.last_error = Some(format!("can't send to {server}: {e}"));
             query.deadline = now;
         }
@@ -396,12 +438,12 @@ impl Client {
         let query = &mut lookup.queries[index];
         state.ids.remove(&query.id);
         query.last_error = Some(why);
-        if query.tries >= 2 * self.servers.len() {
+        if query.tries >= 2 * state.servers.len() {
             let why = query.last_error.take().unwrap();
             query.result = Some(Err(ReplyError::Failed(why)));
             self.finish(state, lookup_id);
         } else {
-            query.server = (query.server + 1) % self.servers.len();
+            query.server = (query.server + 1) % state.servers.len();
             self.send_try(state, lookup_id, index, now);
         }
     }
@@ -453,7 +495,7 @@ impl Client {
         let lookup = &state.lookups[&lookup_id];
         let index = lookup.queries.iter().position(|q| q.id == id).unwrap();
         let query = &lookup.queries[index];
-        if from != self.servers[query.server] {
+        if from != state.servers[query.server] {
             return;
         }
         match parse_response(msg, id, &lookup.name, query.qtype) {
@@ -474,6 +516,7 @@ impl Client {
     /// Retry the queries whose try timed out; returns when the next one will.
     fn handle_timeouts(&self, now: Instant) -> Option<Instant> {
         let mut state = self.lock();
+        let servers = &state.servers;
         let expired: Vec<(u32, usize, SocketAddr)> = state
             .lookups
             .iter()
@@ -483,7 +526,7 @@ impl Client {
                     .iter()
                     .enumerate()
                     .filter(move |(_, q)| q.result.is_none() && now >= q.deadline)
-                    .map(move |(i, q)| (lookup_id, i, self.servers[q.server]))
+                    .map(move |(i, q)| (lookup_id, i, servers[q.server]))
             })
             .collect();
         for (lookup_id, index, server) in expired {
@@ -888,5 +931,37 @@ pub mod tests {
         assert!(r.result.unwrap_err().contains("no answer"));
         // two tries of TRY_TIMEOUT each
         assert!(start.elapsed() >= TRY_TIMEOUT * 2);
+    }
+
+    /// After the network changed: lookups in progress move to the new
+    /// servers right away, and so do later ones.
+    #[test]
+    fn client_moves_to_new_servers() {
+        let v4: IpAddr = "192.0.2.1".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (answering, _) = server(Some((v4, v6)), false);
+        let (tx, rx) = bounded(16);
+        let client = std::sync::Arc::new(
+            Client::new(vec![silent.local_addr().unwrap()], HashMap::new(), tx).unwrap(),
+        );
+        let runner = client.clone();
+        thread::spawn(move || runner.run(never_stopped()));
+        let start = Instant::now();
+        client.send(1, "lh.example.org", 1).unwrap();
+        client.set_servers(vec![answering]);
+        let r = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(r.id, 1);
+        assert!(r.result.is_ok());
+        // without waiting for the silent server
+        assert!(start.elapsed() < TRY_TIMEOUT);
+        client.send(2, "lh.example.org", 1).unwrap();
+        let r = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(r.id, 2);
+        assert!(r.result.is_ok());
+        // no servers: nothing changes
+        client.set_servers(vec![]);
+        client.send(3, "lh.example.org", 1).unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap().result.is_ok());
     }
 }

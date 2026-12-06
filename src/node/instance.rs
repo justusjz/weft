@@ -8,7 +8,7 @@
 
 use std::{
     io,
-    net::UdpSocket,
+    net::{SocketAddr, UdpSocket},
     os::fd::OwnedFd,
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
@@ -188,7 +188,7 @@ impl Prepared {
         let node = Node {
             config: self.config.clone(),
             addresses,
-            dns_running: self.dns.is_some(),
+            dns: self.dns.clone(),
             commands: commands_tx.clone(),
             events: events_tx.clone(),
             thread: Mutex::new(None),
@@ -407,7 +407,8 @@ pub struct Node {
     /// What it was started with, to compare reloads with.
     config: Arc<Config>,
     addresses: Vec<Prefix>,
-    dns_running: bool,
+    /// The DNS client, for host names.
+    dns: Option<Arc<dns::Client>>,
     commands: Sender<Command>,
     events: Sender<Event>,
     thread: Mutex<Option<JoinHandle<io::Result<()>>>>,
@@ -426,7 +427,7 @@ impl Node {
     /// running node, or the node has stopped.
     pub fn reload(&self, config: Config) -> io::Result<()> {
         let running = &self.config;
-        if config.has_host_names() && !self.dns_running {
+        if config.has_host_names() && self.dns.is_none() {
             return Err(invalid(
                 "[hosts] has host names now: the DNS client for them only starts with Weft, so \
                  this needs a restart",
@@ -461,6 +462,19 @@ impl Node {
         };
         self.commands
             .send(Command::Reload(Box::new(reload)))
+            .map_err(|_| io::Error::other("the node has stopped"))
+    }
+
+    /// The network under the node changed, e.g. a phone moved from Wi-Fi
+    /// to mobile data: tell the peers where we are now, and ask
+    /// `dns_servers` for host names from now on (unless empty). Fails if
+    /// the node has stopped.
+    pub fn network_changed(&self, dns_servers: Vec<SocketAddr>) -> io::Result<()> {
+        if let Some(dns) = &self.dns {
+            dns.set_servers(dns_servers);
+        }
+        self.commands
+            .send(Command::NetworkChanged)
             .map_err(|_| io::Error::other("the node has stopped"))
     }
 

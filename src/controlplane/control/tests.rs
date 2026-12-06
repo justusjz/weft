@@ -1043,6 +1043,34 @@ fn keepalives_keep_a_quiet_peer_alive() {
     );
 }
 
+/// A moves to another network (e.g. Wi-Fi to mobile data), and says so:
+/// B follows to its new address without A sending data, and its answers
+/// arrive.
+#[test]
+fn peers_follow_a_network_change() {
+    let mut sim = Sim::pair();
+    sim.send(0, 1, b"ping");
+    sim.advance(Duration::from_secs(1));
+    sim.send(1, 0, b"pong");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(0), [b"pong".to_vec()]);
+
+    let moved: SocketAddr = "10.0.1.1:4242".parse().unwrap();
+    sim.nodes[0].addr = moved;
+    let now = sim.now;
+    // sending from the old address would fail (the sim panics)
+    sim.nodes[0].control.network_changed(now);
+    sim.pump(0);
+    sim.advance(Duration::from_millis(100));
+    let a = sim.nodes[0].overlay;
+    let endpoint = sim.nodes[1].shared.table.with_overlay(&a, |t| t.endpoint());
+    assert_eq!(endpoint.and_then(|e| e.remote()), Some(moved));
+    sim.send(1, 0, b"again");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(0), [b"pong".to_vec(), b"again".to_vec()]);
+    assert_eq!(sim.tunnels(0, 1), 1);
+}
+
 #[test]
 fn rejected_handshake_is_abandoned() {
     let mut sim = Sim::pair();
