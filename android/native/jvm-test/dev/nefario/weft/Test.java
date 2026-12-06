@@ -34,6 +34,7 @@ public class Test {
         } catch (java.io.IOException e) {
             check(true, "no TUN device is rejected: " + e.getMessage());
         }
+        Weft.networkChanged(42, new String[] {"192.0.2.53"});
         Weft.stop(42);
         check(Weft.await(42) == null, "unknown handles do nothing");
     }

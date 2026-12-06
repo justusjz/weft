@@ -17,4 +17,6 @@
     <string name="state_connecting">Connecting to %1$s…</string>
     <string name="state_running">Connected: %1$s</string>
     <string name="state_failed">Disconnected: %1$s</string>
+    <string name="tile_connecting">Connecting…</string>
+    <string name="tile_failed">Disconnected</string>
 </resources>

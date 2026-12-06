@@ -24,6 +24,13 @@ object Weft {
      */
     external fun start(profile: String, tunFd: Int, dnsServers: Array<String>): Long
 
+    /**
+     * The network under the node changed (another one, or new addresses):
+     * tells the peers where we are now. [dnsServers]: the new network's,
+     * used as in [start]. Returns quickly; does nothing once stopped.
+     */
+    external fun networkChanged(handle: Long, dnsServers: Array<String>)
+
     /** Tells the peers that the tunnels are closed, and stops; returns right away. */
     external fun stop(handle: Long)
 

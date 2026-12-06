@@ -6,6 +6,8 @@
 //!   `VpnService.Builder`.
 //! - `start(profile, tunFd, dnsServers): Long` runs a node on the TUN
 //!   device the builder established, and returns a handle.
+//! - `networkChanged(handle, dnsServers)`: the underlying network changed
+//!   (Wi-Fi, mobile data): tells the peers where we are now.
 //! - `stop(handle)` stops it (telling the peers); `await(handle): String?`
 //!   waits for the end, and says why if it wasn't `stop`.
 //!
@@ -38,12 +40,24 @@ static NODES: Mutex<Registry> = Mutex::new(Registry {
 
 struct Registry {
     next: jlong,
-    nodes: Option<HashMap<jlong, Arc<Node>>>,
+    nodes: Option<HashMap<jlong, Running>>,
+}
+
+#[derive(Clone)]
+struct Running {
+    node: Arc<Node>,
+    /// Whether the node asks Android's DNS servers (the profile has none
+    /// of its own): then it follows them to other networks.
+    android_dns: bool,
+}
+
+fn running(handle: jlong) -> Option<Running> {
+    let registry = NODES.lock().unwrap();
+    registry.nodes.as_ref()?.get(&handle).cloned()
 }
 
 fn node(handle: jlong) -> Option<Arc<Node>> {
-    let registry = NODES.lock().unwrap();
-    registry.nodes.as_ref()?.get(&handle).cloned()
+    running(handle).map(|r| r.node)
 }
 
 /// What a native method failed with, as the exception Kotlin sees.
@@ -143,9 +157,7 @@ pub extern "system" fn Java_dev_nefario_weft_Weft_start<'caller>(
     let tun = unsafe { OwnedFd::from_raw_fd(tun_fd) };
     unowned
         .with_env(|env| -> jni::errors::Result<jlong> {
-            let servers = (0..dns_servers.len(env)?)
-                .map(|i| dns_servers.get_element(env, i)?.try_to_string(env))
-                .collect::<jni::errors::Result<Vec<String>>>()?;
+            let servers = strings_from(env, &dns_servers)?;
             match start(env, &profile, tun, &servers) {
                 Ok(handle) => Ok(handle),
                 Err(failure) => {
@@ -157,9 +169,20 @@ pub extern "system" fn Java_dev_nefario_weft_Weft_start<'caller>(
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
+/// The items of a `String[]`.
+fn strings_from(
+    env: &mut Env,
+    array: &JObjectArray<JString>,
+) -> jni::errors::Result<Vec<String>> {
+    (0..array.len(env)?)
+        .map(|i| array.get_element(env, i)?.try_to_string(env))
+        .collect()
+}
+
 fn start(env: &Env, profile: &JString, tun: OwnedFd, servers: &[String]) -> Result<jlong, Failure> {
     let mut config = parse(env, profile)?;
-    if config.dns_servers.is_empty() {
+    let android_dns = config.dns_servers.is_empty();
+    if android_dns {
         config.dns_servers = dns_servers(servers);
     }
     log::set_max_level(config.log_level);
@@ -172,7 +195,13 @@ fn start(env: &Env, profile: &JString, tun: OwnedFd, servers: &[String]) -> Resu
     registry
         .nodes
         .get_or_insert_with(HashMap::new)
-        .insert(handle, Arc::new(node));
+        .insert(
+            handle,
+            Running {
+                node: Arc::new(node),
+                android_dns,
+            },
+        );
     Ok(handle)
 }
 
@@ -185,6 +214,33 @@ fn dns_servers(servers: &[String]) -> Vec<SocketAddr> {
         .filter_map(|s| s.parse::<IpAddr>().ok())
         .map(|ip| SocketAddr::new(ip, 53))
         .collect()
+}
+
+/// `networkChanged(handle: Long, dnsServers: Array<String>)`: the
+/// underlying network changed; `dnsServers` are the new one's. Blocks only
+/// briefly (until the node takes the news).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_nefario_weft_Weft_networkChanged<'caller>(
+    mut unowned: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    servers: JObjectArray<'caller, JString<'caller>>,
+) {
+    let Some(running) = running(handle) else {
+        return;
+    };
+    unowned
+        .with_env(|env| -> jni::errors::Result<()> {
+            let servers = if running.android_dns {
+                dns_servers(&strings_from(env, &servers)?)
+            } else {
+                Vec::new()
+            };
+            // it may have stopped meanwhile: `await` says why
+            let _ = running.node.network_changed(servers);
+            Ok(())
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
 /// `stop(handle: Long)`
