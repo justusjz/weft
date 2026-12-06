@@ -930,17 +930,17 @@ values are used for internal messages:
 | `1`         | Control message: the first byte is `0x10`, followed by a CBOR payload |
 | `0`         | Reserved for IPv6 packets with compressed headers                    |
 | `2`         | Relayed datagram: `0x20` (forward) or `0x21` (deliver), see Relays    |
-| `3`         | Reserved                                                             |
+| `3`         | Fragment of an IPv6 packet: `0x30` or `0x31`, see Path MTU           |
 
 All other values are invalid, and such packets are dropped. For control messages, the low nibble
-of the first byte must be zero; for relayed datagrams, it is 0 or 1. An empty payload is a
-keepalive (see Lifecycle).
+of the first byte must be zero; for relayed datagrams and fragments, it is 0 or 1. An empty
+payload is a keepalive (see Lifecycle).
 
 #### Padding
 
 A payload may be followed by zero bytes, its padding, inside the encryption. Receivers find the
 end of the payload from the payload itself (the IP packet's length field, the end of the control
-message's CBOR item, the relayed datagram's length field), and drop packets whose padding contains
+message's CBOR item, the relayed datagram's or fragment's length field), and drop packets whose padding contains
 anything but zeros, so that a later version can give those bytes a meaning. A payload consisting
 only of zeros is a keepalive, like an empty one.
 
@@ -988,6 +988,7 @@ of unknown types are dropped.
 | 3   | `relays`  | array of bstr, overlay addresses (16 bytes each), at most 8 used; optional, absent means empty |
 | 4   | `node`    | bstr, an overlay address (16 bytes); optional, absent means the same as `overlay` |
 | 5   | `seq`     | uint, at most 2^32 - 1                                                    |
+| 6   | `size`    | uint, at most 2^16 - 1                                                    |
 
 | Type | Message  | Fields             | Direction           |
 |------|----------|--------------------|---------------------|
@@ -1000,6 +1001,7 @@ of unknown types are dropped.
 | 7    | Close    | (none)             | either              |
 | 8    | Probe    | `seq` (optional)   | either              |
 | 9    | ProbeAck | `seq`              | either              |
+| 10   | RelayTooBig | `overlay`, `size` | relay → node      |
 
 A Probe asks the other peer to answer right away: it sends an answer back through the same
 tunnel, along the path the Probe arrived on (to its source address, or through the relay that
@@ -1013,6 +1015,10 @@ MTU for how Probes are used.
 
 Nodes from before `seq` existed ignore it (as any unknown key), and answer with a keepalive; the
 prober learns from that that the peer doesn't send ProbeAcks (see Path MTU).
+
+RelayTooBig tells a node that the relay's tunnel to the node `overlay` takes less than before, or
+less than a datagram the node sent through it; `size` is the largest inner datagram the relay can
+deliver to it (see Path MTU). Nodes from before it drop it as a message of unknown type.
 
 A message is malformed (and dropped) if a field its type needs is missing or has the wrong
 encoding. Senders put at most 8 entries into a list; receivers use the first 8, and ignore any
@@ -1257,7 +1263,43 @@ When an IP packet (or a segment of a superpacket) is larger than its tunnel's li
 answers it with Packet Too Big for the limit, or for IPv4 packets without Don't Fragment, splits
 it into IPv4 fragments that fit. Through a relay, the limit is also the relay tunnel's own limit
 minus 51. IPv6 can't be asked to use less than 1280 bytes: on a path that takes less, IPv6
-packets of up to 1280 bytes are sent anyway (and get through only if the path does take them).
+packets of up to 1280 bytes are split into fragments of the tunnel (see Fragmented Packets).
+
+### Fragmented Packets
+
+IPv6 requires every link that can't carry 1280-byte packets in one piece to fragment and
+reassemble them below IPv6 (RFC 8200, section 5); for IPv6, a tunnel is such a link. So a node
+splits an IPv6 packet of at most 1280 bytes that's larger than its tunnel's limit into
+fragments, each sent as the payload of its own data packet (with its own counter, padded like
+any other payload):
+
+| Offset | Size | Field                                                       |
+|--------|------|-------------------------------------------------------------|
+| 0      | 1    | `0x30` (more fragments follow) or `0x31` (the last fragment) |
+| 1      | 3    | Packet ID (u24, little-endian)                              |
+| 4      | 2    | Offset of this fragment's data in the packet (u16, little-endian) |
+| 6      | 2    | Length of this fragment's data (u16, little-endian)          |
+| 8      | n    | Data                                                        |
+
+Senders count packet IDs per tunnel direction, and split a packet into as few fragments as fit
+the limit, of about equal size. Nothing else is fragmented this way: larger IPv6 packets get
+Packet Too Big for 1280, and IPv4 packets are handled as above. A fragment of a superpacket's
+segment is just a fragment of that segment.
+
+The receiver reassembles a tunnel's packets after decrypting them, so only the peer can fill its
+buffers: at most 4 packets per tunnel at a time (a further one replaces the oldest), each for at
+most a second. The data is copied to its offset; a fragment whose data extends beyond 1280
+bytes, overlaps another fragment's, or disagrees with the last fragment about where the packet
+ends drops the whole packet, as do fragments with no data. A packet is complete once the last
+fragment and all bytes before its end have arrived. It must be an IPv6 packet whose length
+matches; it is then handled like any IP packet that arrived in one piece (address checks,
+firewall). Fragments are fragments of IP packets only: not of control messages, relayed
+datagrams or other fragments. Each tunnel reassembles on its own, so packets aren't reassembled
+across a rekey.
+
+Nodes from before fragments existed drop them as payloads of an invalid type. That loses only
+packets which wouldn't have gotten through anyway, so fragments are sent without asking whether
+the peer understands them.
 
 ### Probing
 
@@ -1298,6 +1340,29 @@ that address: the tunnel's ID as the peer knows it (32 random-looking bits) and 
 node has already sent. Someone off the path can't know the ID; someone on it could drop the
 packets anyway. Even then, the limit never drops below 512 bytes, and probing finds the actual
 limit again with the next check. Errors from the node's own interface are trusted as they are.
+
+### Through Relays
+
+A relayed tunnel's path has two legs, A to R and R to B, and its Probes cross both. An ICMP error
+about the second leg only reaches R, though, which lowers the limit of its own tunnel to B. So R
+tells the senders with RelayTooBig (see Control Messages): `overlay` is B, and `size` the limit
+minus 19, the largest inner datagram (with its 19 bytes of relaying in front) it can deliver to
+B. It needs nothing to quote, so it doesn't wait for another datagram:
+
+- When the limit of R's tunnel to B drops (by Packet Too Big or probing), R sends RelayTooBig
+  right away to every node with an open relay connection to B (see Registration).
+- When R gets a datagram from A to forward to B whose relayed form is larger than that limit, it
+  forwards it anyway (its limit may be up to 16 bytes too low, see Probing), and sends A
+  RelayTooBig, at most once per second for each pair of nodes. This covers a RelayTooBig that
+  was lost, and connections opened after the limit dropped.
+
+A RelayTooBig counts only if it arrives through the tunnel to R, and A's tunnel to B currently
+goes through R; it then lowers that tunnel's limit like a Packet Too Big (to `size` minus the
+data packet overhead, at least 512 bytes), and the next round confirms it. The relay tunnel
+authenticates it, and a relay could drop the datagrams anyway. The datagram that showed the leg
+to be smaller is usually lost; from then on, packets that are too large are answered with
+Packet Too Big through the TUN device. Without RelayTooBig (relays from before it), only probing
+finds a smaller second leg.
 
 ### Older Peers
 
