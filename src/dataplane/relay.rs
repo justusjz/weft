@@ -68,10 +68,9 @@ pub struct RelayState {
     /// On a relay: the nodes that registered with us (written by the
     /// control thread). Anyone may send to them through us.
     pub targets: papaya::HashSet<Ipv6Addr>,
-    /// On a relay: connections (opener, registered target) and when they
-    /// were last used, in seconds since the data plane's epoch. Only they
-    /// let datagrams through the other way, from the target to the opener.
-    connections: papaya::HashMap<(Ipv6Addr, Ipv6Addr), AtomicU32>,
+    /// On a relay: connections (opener, registered target). Only they let
+    /// datagrams through the other way, from the target to the opener.
+    connections: papaya::HashMap<(Ipv6Addr, Ipv6Addr), Connection>,
     connection_count: AtomicUsize,
     /// Relays through which we accept datagrams from anyone: our own (we
     /// registered with them). Written by the control thread.
@@ -82,6 +81,26 @@ pub struct RelayState {
     /// never asked for (e.g. copies of a direct tunnel's datagrams, which
     /// roaming would follow). Written by the control thread.
     pub paths: ArcSwap<Vec<(Ipv6Addr, Ipv6Addr)>>,
+}
+
+/// A relay connection, with times in seconds since the data plane's epoch.
+struct Connection {
+    /// When it was last used.
+    seen: AtomicU32,
+    /// When we last told one of the two that a datagram was too big for our
+    /// tunnel to the other (`NEVER` if not yet).
+    too_big: AtomicU32,
+}
+
+const NEVER: u32 = u32::MAX;
+
+impl Connection {
+    fn new(now: u32) -> Connection {
+        Connection {
+            seen: AtomicU32::new(now),
+            too_big: AtomicU32::new(NEVER),
+        }
+    }
 }
 
 impl Default for RelayState {
@@ -103,21 +122,21 @@ impl RelayState {
     pub fn may_forward(&self, from: Ipv6Addr, to: Ipv6Addr, tick: u64) -> bool {
         let now = (tick / TICKS_PER_SECOND) as u32;
         let connections = self.connections.pin();
-        let touch = |seen: &AtomicU32| {
+        let touch = |connection: &Connection| {
             // only write when the second changes, see conntrack
-            if seen.load(Ordering::Relaxed) != now {
-                seen.store(now, Ordering::Relaxed);
+            if connection.seen.load(Ordering::Relaxed) != now {
+                connection.seen.store(now, Ordering::Relaxed);
             }
         };
         if self.targets.pin().contains(&to) {
             match connections.get(&(from, to)) {
-                Some(seen) => touch(seen),
+                Some(connection) => touch(connection),
                 None => {
                     if self.connection_count.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
                         return false;
                     }
                     if connections
-                        .try_insert((from, to), AtomicU32::new(now))
+                        .try_insert((from, to), Connection::new(now))
                         .is_ok()
                     {
                         self.connection_count.fetch_add(1, Ordering::Relaxed);
@@ -127,20 +146,60 @@ impl RelayState {
             return true;
         }
         match connections.get(&(to, from)) {
-            Some(seen) => {
-                touch(seen);
+            Some(connection) => {
+                touch(connection);
                 true
             }
             None => false,
         }
     }
 
+    /// As a relay: whether to tell `from` with a RelayTooBig that its
+    /// datagram to `to` was too big for our tunnel to `to`: at most once a
+    /// second for each connection, whichever way (see "Path MTU" in
+    /// docs/wire-format.md). Only for open connections.
+    pub fn may_report_too_big(&self, from: Ipv6Addr, to: Ipv6Addr, tick: u64) -> bool {
+        let now = (tick / TICKS_PER_SECOND) as u32;
+        let connections = self.connections.pin();
+        let Some(connection) = connections
+            .get(&(from, to))
+            .or_else(|| connections.get(&(to, from)))
+        else {
+            return false;
+        };
+        let last = connection.too_big.load(Ordering::Relaxed);
+        last != now
+            && connection
+                .too_big
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+    }
+
+    /// As a relay: the nodes with an open connection to or from `node`,
+    /// i.e. those that send to it through us.
+    pub fn partners(&self, node: Ipv6Addr) -> Vec<Ipv6Addr> {
+        self.connections
+            .pin()
+            .keys()
+            .filter_map(|&(opener, target)| {
+                if target == node {
+                    Some(opener)
+                } else if opener == node {
+                    Some(target)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     /// As a relay: forget connections that weren't used for a while.
     pub fn expire(&self, tick: u64) {
         let now = (tick / TICKS_PER_SECOND) as u32;
         let mut removed = 0;
-        self.connections.pin().retain(|_, seen| {
-            let keep = now.saturating_sub(seen.load(Ordering::Relaxed)) < CONNECTION_TIMEOUT_SECS;
+        self.connections.pin().retain(|_, connection| {
+            let seen = connection.seen.load(Ordering::Relaxed);
+            let keep = now.saturating_sub(seen) < CONNECTION_TIMEOUT_SECS;
             if !keep {
                 removed += 1;
             }
@@ -318,6 +377,40 @@ mod tests {
         relay.expire(500 * TICKS_PER_SECOND);
         assert!(!relay.may_forward(b, a, 500 * TICKS_PER_SECOND));
         assert_eq!(relay.connection_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn too_big_is_reported_once_a_second_per_connection() {
+        let relay = RelayState::default();
+        let (a, b, c) = (ip(1), ip(2), ip(3));
+        relay.targets.pin().insert(b);
+        // no connection: nothing to report about
+        assert!(!relay.may_report_too_big(a, b, 0));
+        assert!(relay.may_forward(a, b, 0));
+        assert!(relay.may_report_too_big(a, b, 0));
+        assert!(!relay.may_report_too_big(a, b, TICKS_PER_SECOND / 2));
+        // either way: it's the same pair
+        assert!(!relay.may_report_too_big(b, a, TICKS_PER_SECOND / 2));
+        assert!(relay.may_report_too_big(b, a, TICKS_PER_SECOND));
+        assert!(!relay.may_report_too_big(c, b, TICKS_PER_SECOND * 2));
+    }
+
+    #[test]
+    fn partners_are_both_ends_of_connections() {
+        let relay = RelayState::default();
+        let (a, b, c, d) = (ip(1), ip(2), ip(3), ip(4));
+        relay.targets.pin().insert(b);
+        relay.targets.pin().insert(c);
+        assert!(relay.may_forward(a, b, 0));
+        assert!(relay.may_forward(b, c, 0));
+        assert!(relay.may_forward(d, c, 0));
+        let mut partners = relay.partners(b);
+        partners.sort();
+        assert_eq!(partners, vec![a, c]);
+        let mut partners = relay.partners(c);
+        partners.sort();
+        assert_eq!(partners, vec![b, d]);
+        assert!(relay.partners(ip(9)).is_empty());
     }
 
     #[test]

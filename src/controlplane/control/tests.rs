@@ -3291,6 +3291,104 @@ fn local_too_big_needs_no_quote() {
     assert_eq!(path_limit(&sim, 0, 1), Some(1400 - 28 - 32));
 }
 
+/// Node `i` learns from the network that the path of its tunnel to node
+/// `j` takes IP packets of at most `mtu` bytes.
+fn too_big_at(sim: &mut Sim, i: usize, j: usize, mtu: usize) {
+    let (_, remote) = sim.route(i, j).unwrap();
+    let quote = crate::dataplane::tunnel::encode_header(remote, 0, false).to_vec();
+    let event = ControlEvent::TooBig {
+        dst: sim.nodes[j].addr,
+        mtu,
+        quote,
+        local: false,
+    };
+    let now = sim.now;
+    sim.nodes[i].control.handle_event(event, now);
+}
+
+/// R's tunnel to B takes IP packets of 1400 bytes: over IPv4, payloads of
+/// 1400 - 28 - 32, i.e. inner datagrams of that minus 19 through R, which
+/// leaves A that minus 32 for its relayed tunnel to B.
+const RELAYED_LIMIT: usize = 1400 - 28 - 32 - 19 - 32;
+
+#[test]
+fn relays_answer_datagrams_too_big_for_the_second_leg() {
+    let mut sim = relay_net(|_, _| {});
+    sim.advance(Duration::from_secs(1));
+    // R's path to B (and to A, the drop can't tell) takes 1400-byte IPv4
+    // packets, 1372 bytes of UDP payload
+    sim.drop = Some(Box::new(
+        |from, wire, _| matches!(wire, Wire::Data(d) if from == 0 && d.len() > 1372),
+    ));
+    // R learns that before A uses it: there's nobody to tell yet
+    too_big_at(&mut sim, 0, 2, 1400);
+    assert_eq!(path_limit(&sim, 0, 2), Some(1400 - 28 - 32));
+    sim.handshake_via(1, 2, 0);
+    sim.advance(Duration::from_secs(1));
+    // A's first Probes were too big for R's tunnel to B: R forwarded them,
+    // and told A
+    assert!(sim.nodes[0].rx.relay_too_big >= 1);
+    assert_eq!(path_limit(&sim, 1, 2), Some(RELAYED_LIMIT));
+    // large packets get Packet Too Big, others go through
+    sim.send(1, 2, &[7; 1300]);
+    sim.send(1, 2, &[8; 1000]);
+    sim.advance(Duration::from_millis(100));
+    assert_eq!(sim.nodes[1].back.len(), 1);
+    let ptb = &sim.nodes[1].back[0];
+    assert_eq!(
+        u32::from_be_bytes(ptb[44..48].try_into().unwrap()) as usize,
+        RELAYED_LIMIT
+    );
+    assert_eq!(sim.payloads(2), [vec![8; 1000]]);
+}
+
+#[test]
+fn relays_tell_their_senders_right_away_when_the_second_leg_shrinks() {
+    let mut sim = relay_net(|_, _| {});
+    sim.advance(Duration::from_secs(1));
+    sim.handshake_via(1, 2, 0);
+    sim.send(1, 2, b"hello");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(path_limit(&sim, 1, 2), None);
+    too_big_at(&mut sim, 0, 2, 1400);
+    sim.advance(Duration::from_millis(10));
+    // without a datagram that was too big
+    assert_eq!(sim.nodes[0].rx.relay_too_big, 0);
+    assert_eq!(path_limit(&sim, 1, 2), Some(RELAYED_LIMIT));
+}
+
+#[test]
+fn relay_too_big_only_counts_from_the_tunnels_relay() {
+    let mut sim = relay_net(|_, _| {});
+    sim.advance(Duration::from_secs(1));
+    sim.handshake_via(1, 2, 0);
+    sim.send(1, 2, b"hello");
+    sim.advance(Duration::from_secs(1));
+    let (r, b) = (sim.nodes[0].overlay, sim.nodes[2].overlay);
+    let message = |overlay| Message::RelayTooBig { overlay, size: 600 }.encode()[1..].to_vec();
+    let now = sim.now;
+    // B isn't the relay of A's tunnel to B, and R doesn't relay A's
+    // tunnel to R
+    let (to_b, _) = sim.route(1, 2).unwrap();
+    let (to_r, _) = sim.route(1, 0).unwrap();
+    for (tunnel, overlay) in [(to_b, b), (to_r, r)] {
+        let event = ControlEvent::Message {
+            tunnel: tunnel.raw(),
+            message: message(overlay),
+        };
+        sim.nodes[1].control.handle_event(event, now);
+    }
+    assert_eq!(path_limit(&sim, 1, 2), None);
+    assert_eq!(path_limit(&sim, 1, 0), None);
+    // from R about B, it does
+    let event = ControlEvent::Message {
+        tunnel: to_r.raw(),
+        message: message(b),
+    };
+    sim.nodes[1].control.handle_event(event, now);
+    assert_eq!(path_limit(&sim, 1, 2), Some(600 - 32));
+}
+
 #[test]
 fn handshakes_shrink_their_fragments_on_small_ipv4_paths() {
     let mut sim = Sim::pair();

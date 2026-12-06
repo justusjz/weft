@@ -36,7 +36,7 @@ use crate::{
         firewall::Rules,
         gro::Coalescer,
         pipeline::{ControlEvent, Output, Sink},
-        relay::{FORWARD, OVERHEAD as RELAY_OVERHEAD, push_wrapped},
+        relay::{FORWARD, OVERHEAD as RELAY_OVERHEAD, RELAY_HEADER_LEN, push_wrapped},
         rx::{RxContext, RxStats, handle_datagram},
         table::IdAllocator,
         tun::TunSink,
@@ -2314,14 +2314,45 @@ impl<'n, 'a> Control<'n, 'a> {
                 "path MTU changed"
             );
         }
-        self.apply_pmtu(peer);
+        self.apply_pmtu(peer, now);
         if !probes.is_empty() {
             self.send_pmtu_probes(peer, endpoint, &probes, now);
         }
     }
 
-    /// Give each of `peer`'s tunnels the limit of its path.
-    fn apply_pmtu(&self, peer: Ipv6Addr) {
+    /// Give each of `peer`'s tunnels the limit of its path. As a relay, tell
+    /// the nodes that send to `peer` through us when the limit dropped.
+    fn apply_pmtu(&mut self, peer: Ipv6Addr, now: Instant) {
+        let cap = |control: &Self| {
+            control
+                .shared
+                .table
+                .with_overlay(&peer, |t| t.payload_cap())
+        };
+        let before = cap(self);
+        self.set_path_limits(peer);
+        if let (true, Some(before), Some(after)) = (self.relay.am_relay, before, cap(self))
+            && after < before
+        {
+            self.report_relay_too_big(peer, after, now);
+        }
+    }
+
+    /// As a relay: our tunnel to `peer` now takes payloads of at most
+    /// `cap` bytes. Tell the nodes with a relay connection to or from it
+    /// right away, without waiting for a datagram that's too big (see
+    /// "Through Relays" in docs/wire-format.md).
+    fn report_relay_too_big(&mut self, peer: Ipv6Addr, cap: usize, now: Instant) {
+        let message = Message::RelayTooBig {
+            overlay: peer,
+            size: u16::try_from(cap.saturating_sub(RELAY_HEADER_LEN)).unwrap_or(u16::MAX),
+        };
+        for partner in self.shared.relay.partners(peer) {
+            self.send_message(partner, &message, now);
+        }
+    }
+
+    fn set_path_limits(&self, peer: Ipv6Addr) {
         let Some(p) = self.peers.get(&peer) else {
             return;
         };
@@ -2446,35 +2477,56 @@ impl<'n, 'a> Control<'n, 'a> {
             }
         }
         for (peer, endpoint) in hit {
-            let key = path_key(endpoint);
-            let max = self.path_max(&endpoint);
-            let config = self.pmtu_config.clone();
-            let p = self.peers.get_mut(&peer).unwrap();
-            if p.pmtu.path(&key).is_none() {
-                if p.pmtu.paths.len() >= MAX_PMTU_PATHS {
-                    p.pmtu.paths.remove(0);
-                }
-                // not the current path: the next update moves it last
-                p.pmtu.paths.insert(
-                    0,
-                    PmtuPath {
-                        key,
-                        mtu: PathMtu::new(config, max, now),
-                        rx_mark: 0,
-                    },
-                );
+            self.path_too_big(peer, endpoint, limit, now);
+        }
+    }
+
+    /// The relay `relay` says that its tunnel to `peer` takes inner
+    /// datagrams of at most `size` bytes. It counts if our tunnel to `peer`
+    /// goes through that relay: like a Packet Too Big, which the relay
+    /// tunnel authenticates (and the relay could drop the datagrams anyway).
+    fn relay_too_big(&mut self, relay: Ipv6Addr, peer: Ipv6Addr, size: usize, now: Instant) {
+        let endpoint = self.shared.table.with_overlay(&peer, |t| t.endpoint());
+        let Some(endpoint @ Endpoint::Relay { relay: r, peer: p }) = endpoint else {
+            return;
+        };
+        if r == relay && p == peer {
+            self.path_too_big(peer, endpoint, size.saturating_sub(DATA_OVERHEAD), now);
+        }
+    }
+
+    /// The path to `peer` at `endpoint` takes payloads of at most `limit`.
+    fn path_too_big(&mut self, peer: Ipv6Addr, endpoint: Endpoint, limit: usize, now: Instant) {
+        let key = path_key(endpoint);
+        let max = self.path_max(&endpoint);
+        let config = self.pmtu_config.clone();
+        let Some(p) = self.peers.get_mut(&peer) else {
+            return;
+        };
+        if p.pmtu.path(&key).is_none() {
+            if p.pmtu.paths.len() >= MAX_PMTU_PATHS {
+                p.pmtu.paths.remove(0);
             }
-            let path = p.pmtu.path(&key).unwrap();
-            if path.mtu.hint(limit, now) {
-                log::debug!(
-                    peer:% = peer.to_canonical(),
-                    addr:% = endpoint,
-                    limit = limit;
-                    "packet too big"
-                );
-                self.apply_pmtu(peer);
-                self.update_pmtu(peer, now);
-            }
+            // not the current path: the next update moves it last
+            p.pmtu.paths.insert(
+                0,
+                PmtuPath {
+                    key,
+                    mtu: PathMtu::new(config, max, now),
+                    rx_mark: 0,
+                },
+            );
+        }
+        let path = p.pmtu.path(&key).unwrap();
+        if path.mtu.hint(limit, now) {
+            log::debug!(
+                peer:% = peer.to_canonical(),
+                addr:% = endpoint,
+                limit = limit;
+                "packet too big"
+            );
+            self.apply_pmtu(peer, now);
+            self.update_pmtu(peer, now);
         }
     }
 
@@ -2612,6 +2664,9 @@ impl<'n, 'a> Control<'n, 'a> {
             }
             Message::Close => self.handle_close(from, tunnel),
             Message::ProbeAck { seq } => self.probe_acked(from, seq, now),
+            Message::RelayTooBig { overlay, size } => {
+                self.relay_too_big(from, overlay, size.into(), now);
+            }
             Message::Punch { overlay, addrs } if self.is_lighthouse(from) => {
                 // with a tunnel, only a relayed one: the requester looks for
                 // a direct path, and authenticated Probes open our NAT as

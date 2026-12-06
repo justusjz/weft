@@ -17,6 +17,7 @@ const KEY_ADDRS: u64 = 2;
 const KEY_RELAYS: u64 = 3;
 const KEY_NODE: u64 = 4;
 const KEY_SEQ: u64 = 5;
+const KEY_SIZE: u64 = 6;
 
 const TYPE_REPORT: u64 = 1;
 const TYPE_QUERY: u64 = 2;
@@ -27,6 +28,7 @@ const TYPE_NOT_A_RELAY: u64 = 6;
 const TYPE_CLOSE: u64 = 7;
 const TYPE_PROBE: u64 = 8;
 const TYPE_PROBE_ACK: u64 = 9;
+const TYPE_RELAY_TOO_BIG: u64 = 10;
 
 /// Encoded size of an underlay address: IPv6 (IPv4 as IPv4-mapped) and
 /// the port in big endian.
@@ -78,6 +80,9 @@ pub enum Message {
     Probe { seq: Option<u32> },
     /// The answer to a Probe with a sequence number.
     ProbeAck { seq: u32 },
+    /// Relay → node: my tunnel to `overlay` takes at most `size` bytes of
+    /// inner datagram (see "Through Relays" in docs/wire-format.md).
+    RelayTooBig { overlay: Ipv6Addr, size: u16 },
 }
 
 /// The sequence number of a decrypted payload (including the type byte)
@@ -234,6 +239,11 @@ impl Message {
                 field(KEY_TYPE, TYPE_PROBE_ACK.into());
                 field(KEY_SEQ, (*seq).into());
             }
+            Message::RelayTooBig { overlay, size } => {
+                field(KEY_TYPE, TYPE_RELAY_TOO_BIG.into());
+                field(KEY_OVERLAY, Value::Bytes(overlay.octets().to_vec()));
+                field(KEY_SIZE, (*size).into());
+            }
         }
         let mut out = vec![PAYLOAD_TYPE];
         ciborium::into_writer(&Value::Map(fields), &mut out)
@@ -289,6 +299,10 @@ impl Message {
             },
             TYPE_PROBE_ACK => Message::ProbeAck {
                 seq: decode_seq(get(KEY_SEQ))?,
+            },
+            TYPE_RELAY_TOO_BIG => Message::RelayTooBig {
+                overlay: decode_overlay(get(KEY_OVERLAY))?,
+                size: u16::try_from(get(KEY_SIZE)?.as_integer()?).ok()?,
             },
             _ => return None,
         })
@@ -355,6 +369,14 @@ mod tests {
             seq: Some(u32::MAX),
         });
         roundtrip(Message::ProbeAck { seq: 7 });
+        roundtrip(Message::RelayTooBig {
+            overlay: "fd00::9".parse().unwrap(),
+            size: 1300,
+        });
+        roundtrip(Message::RelayTooBig {
+            overlay: "fd00::9".parse().unwrap(),
+            size: u16::MAX,
+        });
     }
 
     #[test]
@@ -446,6 +468,13 @@ mod tests {
                 (0.into(), 1.into()),
                 (2.into(), Value::Array(vec![Value::Bytes(vec![0; 17])])),
             ],
+            // a size that doesn't fit
+            vec![
+                (0.into(), 10.into()),
+                (1.into(), overlay.clone()),
+                (6.into(), 65536.into()),
+            ],
+            vec![(0.into(), 10.into()), (1.into(), overlay.clone())],
         ] {
             assert_eq!(Message::decode(&encode_map(fields)), None);
         }

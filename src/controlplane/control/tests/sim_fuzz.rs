@@ -700,7 +700,7 @@ impl Harness {
                 .map(|_| h.overlay(r.u8()))
                 .collect::<Vec<_>>()
         };
-        match r.u8() % 9 {
+        match r.u8() % 10 {
             0 => Message::Report {
                 addrs: addrs(r, self),
                 relays: overlays(r, self),
@@ -722,6 +722,10 @@ impl Harness {
             5 => Message::NotARelay,
             6 => Message::Close,
             7 => Message::ProbeAck { seq: r.u8().into() },
+            8 => Message::RelayTooBig {
+                overlay: self.overlay(r.u8()),
+                size: u16::from(r.u8()) * 8,
+            },
             _ => Message::Probe {
                 seq: (r.u8() & 1 == 1).then(|| r.u8().into()),
             },

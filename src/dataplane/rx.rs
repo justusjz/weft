@@ -14,7 +14,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use crate::controlplane::message::{is_probe_ack, probe_seq};
+use crate::controlplane::message::{Message, is_probe_ack, probe_seq};
 
 use crate::dataplane::addressing::Addressing;
 use crate::dataplane::segment::set_ipv4_header_checksum;
@@ -22,7 +22,7 @@ use crate::dataplane::{
     endpoint::Endpoint,
     firewall::{Conntrack, Sides, Verdict, check_inbound},
     icmp,
-    relay::{DELIVER, FORWARD, RelayState, parse_payload, push_wrapped},
+    relay::{DELIVER, FORWARD, RELAY_HEADER_LEN, RelayState, parse_payload, push_wrapped},
     tx::seal_payload,
     udp::{ECN_CE, ECN_NOT_ECT},
 };
@@ -88,6 +88,9 @@ pub struct RxStats {
     /// no tunnel to it, they came from a peer that isn't our relay, or the
     /// relay named a sender that isn't the peer of the datagram's tunnel.
     pub relay_dropped: u64,
+    /// As a relay: senders told that a datagram was too big for our tunnel
+    /// to its target (forwarded anyway).
+    pub relay_too_big: u64,
 }
 
 pub struct RxContext<'a, 'p> {
@@ -420,6 +423,23 @@ fn reject(tunnel: &DataTunnel, packet: &[u8], ctx: &mut RxContext) {
     }
 }
 
+/// As a relay: tell the sender at the other end of `tunnel` that our tunnel
+/// to `target` takes inner datagrams of at most `size` bytes.
+fn report_too_big(tunnel: &DataTunnel, target: Ipv6Addr, size: usize, ctx: &mut RxContext) {
+    let message = Message::RelayTooBig {
+        overlay: target,
+        size: u16::try_from(size).unwrap_or(u16::MAX),
+    };
+    if ctx.forward.is_none() {
+        ctx.forward = Output::new(ctx.output_pool);
+    }
+    if let Some(output) = ctx.forward.as_mut()
+        && seal_payload(ctx.table, tunnel, &message.encode(), output, ctx.tick)
+    {
+        ctx.stats.relay_too_big += 1;
+    }
+}
+
 /// A relay payload: on a relay, forward the datagram to its target; on a
 /// node, unwrap a datagram our relay delivered.
 fn relay(
@@ -452,10 +472,18 @@ fn relay(
             }
             let (table, tick, pool) = (ctx.table, ctx.tick, ctx.output_pool);
             let forward = &mut ctx.forward;
+            let mut too_big = None;
             let sent = table.with_overlay(&peer, |target| {
                 let Endpoint::Udp(dst) = target.endpoint() else {
                     return false;
                 };
+                // too big for our tunnel to the target: forwarded anyway
+                // (the limit may be a little low), but the sender is told
+                // (see "Through Relays" in docs/wire-format.md)
+                let cap = target.payload_cap();
+                if RELAY_HEADER_LEN + inner.len() > cap {
+                    too_big = Some(cap - RELAY_HEADER_LEN.min(cap));
+                }
                 if forward.is_none() {
                     *forward = Output::new(pool);
                 }
@@ -468,6 +496,11 @@ fn relay(
                 ctx.stats.relayed += 1;
             } else {
                 ctx.stats.relay_dropped += 1;
+            }
+            if let Some(size) = too_big
+                && ctx.relay.may_report_too_big(from, peer, tick)
+            {
+                report_too_big(tunnel, peer, size, ctx);
             }
         }
         DELIVER if ctx.relay.accepts(tunnel.peer_overlay(), peer) => {
