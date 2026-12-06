@@ -336,20 +336,110 @@ gateway accepts packets to a network only if it serves it.
 A packet goes to a peer whose own address it is for first, and only otherwise to a route's
 gateway; of several routes, the one with the longest prefix wins.
 
-The operating system does the rest:
+Weft only carries the packets between the tunnel and the gateway's TUN device; the gateway's
+operating system forwards them to the network, and that needs some setup, described next.
 
-- The gateway must forward packets between the tunnel and the network
-  (`sysctl net.ipv4.ip_forward=1`, `net.ipv6.conf.all.forwarding=1`).
-- Hosts in the served network must send their answers back through the gateway: either the
-  gateway is their router anyway, or their router has a route to the other side's addresses
-  through it. Alternatively, the gateway can masquerade (e.g. with nftables) what comes out of
-  the tunnel, so that answers come back to it.
-- Packets of the gateway itself go into the tunnel from the address Linux picks, often one that
-  isn't in a served network (and that the peer then drops). To reach a routed network from a
-  gateway, give it an address of its own in the certificate, or send from its address in the
-  served network (e.g. `ping -I`).
-- Two sites can each serve their network and route the other's through each other: then no
-  address translation is needed at all.
+#### Setting Up a Gateway
+
+The examples assume that the gateway's network interface to the served network is `enp2s0`,
+that the TUN device has a fixed name (`tun_name = "weft0"`, so that firewall rules can name it),
+and that the peers' IPv4 overlay addresses are in `10.42.0.0/24`.
+
+1. **Give the gateway an overlay address of each IP version it serves.** Answers from the served
+   network go to the peer's overlay address, and the gateway routes them into the TUN device only
+   if it has an address in the same network (the TUN device gets a route to the network of each of
+   the node's addresses). For an IPv4 network, the gateway needs an IPv4 address in the peers'
+   overlay network, e.g. `--addresses fd00::5/64,10.42.0.5/24`; without one, the answers leave
+   through another interface, or the kernel's reverse path filter drops the requests already.
+   The address also lets the gateway itself reach routed networks: its own packets otherwise
+   leave from an address the peer drops.
+
+2. **Turn on forwarding**, in `/etc/sysctl.d/weft.conf`:
+
+   ```
+   net.ipv4.ip_forward = 1
+   net.ipv6.conf.all.forwarding = 1    # only if it serves IPv6 networks
+   ```
+
+   and `sysctl --system` to apply it right away.
+
+3. **Make the answers come back.** Hosts in the served network must send their answers through
+   the gateway. Either the gateway is their router anyway, or their router gets a route to the
+   peers' overlay addresses through the gateway, or the gateway masquerades what comes out of the
+   tunnel, so that the hosts answer the gateway. Masquerading with nftables, e.g. in
+   `/etc/nftables.conf`:
+
+   ```
+   table ip weft
+   delete table ip weft
+   table ip weft {
+       chain postrouting {
+           type nat hook postrouting priority srcnat;
+           iifname "weft0" oifname "enp2s0" masquerade
+       }
+   }
+   ```
+
+   The first two lines replace the table on each load. Don't use the `flush ruleset` that
+   distributions often put at the top of `/etc/nftables.conf` on hosts that also run Docker,
+   ufw or firewalld: it removes their rules as well. Hosts in the served network then see all
+   connections as coming from the gateway. Two sites that each serve their network and route the
+   other's through each other need no masquerading at all.
+
+4. **Allow forwarding in the host's firewall.** Docker, ufw and firewalld all drop forwarded
+   packets by default, which is the most common reason that the gateway itself is reachable
+   (including its address in the served network) but nothing behind it. Weft's own firewall still
+   decides what may pass; the host's firewall only has to let it through:
+
+   - **Docker** sets the policy of iptables' `FORWARD` chain to `DROP` (see
+     `iptables -S FORWARD`). Allow the traffic in the `DOCKER-USER` chain, which Docker leaves
+     alone:
+
+     ```sh
+     iptables -I DOCKER-USER -i weft0 -o enp2s0 -j ACCEPT
+     iptables -I DOCKER-USER -i enp2s0 -o weft0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+     ```
+
+     These rules don't survive a reboot: save them with `iptables-save` and restore them before
+     Docker starts (`iptables-persistent` on Debian and Ubuntu, `iptables.service` on Arch and
+     Fedora), or add them in an `ExecStartPost=` of a drop-in for `docker.service`.
+   - **ufw** drops forwarded packets (`DEFAULT_FORWARD_POLICY="DROP"` in `/etc/default/ufw`).
+     Allow them with `ufw route allow in on weft0 out on enp2s0`; answers are allowed by ufw's
+     connection tracking.
+   - **firewalld** forwards between zones only where a policy allows it. Put the TUN device into
+     a zone of its own, and allow forwarding from it to the zone of `enp2s0` (here `public`):
+
+     ```sh
+     firewall-cmd --permanent --new-zone=weft
+     firewall-cmd --permanent --zone=weft --add-interface=weft0
+     firewall-cmd --permanent --new-policy=weft-out
+     firewall-cmd --permanent --policy=weft-out --add-ingress-zone=weft
+     firewall-cmd --permanent --policy=weft-out --add-egress-zone=public
+     firewall-cmd --permanent --policy=weft-out --set-target=ACCEPT
+     firewall-cmd --reload
+     ```
+
+     firewalld can masquerade as well (`--policy=weft-out --add-masquerade`), instead of the
+     nftables table above.
+
+If it doesn't work, follow a ping from a peer to a host in the served network on the gateway:
+
+```sh
+ip route get 10.42.0.2                  # a peer's address: must go through weft0
+tcpdump -ni weft0 icmp                  # requests from the tunnel
+tcpdump -ni enp2s0 icmp                 # requests to the host, and its answers
+```
+
+- Requests don't show up on `weft0`: the peer has no route through the gateway, or Weft's
+  firewall on the gateway doesn't allow them (`inbound_action = "reject"` makes that visible).
+- They show up on `weft0`, but not on `enp2s0`: forwarding is off (step 2), the host's firewall
+  drops them (step 4), or the reverse path filter drops them (step 1).
+- They leave `enp2s0` from the peer's overlay address although the gateway should masquerade:
+  the masquerading rule is missing, or names the wrong interfaces (step 3).
+- Answers come back on `enp2s0`, but don't go into `weft0`: the gateway has no route to the
+  peer's address (step 1).
+- Requests leave masqueraded but no answers come: the host doesn't answer, e.g. because its own
+  firewall drops pings.
 
 ### Firewall
 
