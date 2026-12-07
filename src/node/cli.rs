@@ -511,7 +511,10 @@ mod tests {
     fn diagnostic_notation() {
         use ciborium::Value;
         let value = Value::Map(vec![
-            ("routes".into(), Value::Array(vec![Value::Bytes(vec![0xab, 1])])),
+            (
+                "routes".into(),
+                Value::Array(vec![Value::Bytes(vec![0xab, 1])]),
+            ),
             (Value::Integer((-3).into()), Value::Text("a\"b".into())),
             ("on".into(), Value::Bool(true)),
             ("tagged".into(), Value::Tag(1, Box::new(Value::Null))),

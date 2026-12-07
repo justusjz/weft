@@ -555,8 +555,15 @@ mod tests {
         // from a node that doesn't say its interval
         assert_eq!(interval, None);
         // an interval that isn't one
-        for bad in [Value::Text("10".into()), Value::Integer((1u64 << 32).into())] {
-            let m = encode_map(vec![(0.into(), 1.into()), (2.into(), Value::Array(vec![])), (7.into(), bad)]);
+        for bad in [
+            Value::Text("10".into()),
+            Value::Integer((1u64 << 32).into()),
+        ] {
+            let m = encode_map(vec![
+                (0.into(), 1.into()),
+                (2.into(), Value::Array(vec![])),
+                (7.into(), bad),
+            ]);
             assert_eq!(Message::decode(&m), None);
         }
         assert_eq!(Message::decode(b"\xff"), None);

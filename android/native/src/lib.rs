@@ -77,7 +77,9 @@ impl Failure {
 }
 
 fn parse(env: &Env, profile: &JString) -> Result<Config, Failure> {
-    let text = profile.try_to_string(env).map_err(|e| Failure::Profile(e.to_string()))?;
+    let text = profile
+        .try_to_string(env)
+        .map_err(|e| Failure::Profile(e.to_string()))?;
     Config::parse(&text).map_err(Failure::Profile)
 }
 
@@ -170,10 +172,7 @@ pub extern "system" fn Java_dev_nefario_weft_Weft_start<'caller>(
 }
 
 /// The items of a `String[]`.
-fn strings_from(
-    env: &mut Env,
-    array: &JObjectArray<JString>,
-) -> jni::errors::Result<Vec<String>> {
+fn strings_from(env: &mut Env, array: &JObjectArray<JString>) -> jni::errors::Result<Vec<String>> {
     (0..array.len(env)?)
         .map(|i| array.get_element(env, i)?.try_to_string(env))
         .collect()
@@ -192,16 +191,13 @@ fn start(env: &Env, profile: &JString, tun: OwnedFd, servers: &[String]) -> Resu
     let mut registry = NODES.lock().unwrap();
     let handle = registry.next;
     registry.next += 1;
-    registry
-        .nodes
-        .get_or_insert_with(HashMap::new)
-        .insert(
-            handle,
-            Running {
-                node: Arc::new(node),
-                android_dns,
-            },
-        );
+    registry.nodes.get_or_insert_with(HashMap::new).insert(
+        handle,
+        Running {
+            node: Arc::new(node),
+            android_dns,
+        },
+    );
     Ok(handle)
 }
 

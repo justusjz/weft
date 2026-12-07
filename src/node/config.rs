@@ -594,9 +594,11 @@ impl Config {
         if self.report_interval == 0 && !self.lighthouses.is_empty() {
             // both only reach the peers through Reports
             if !self.relays.is_empty() {
-                return Err("relays are announced in Reports to the lighthouses: they need a \
+                return Err(
+                    "relays are announced in Reports to the lighthouses: they need a \
                             report_interval other than 0"
-                    .into());
+                        .into(),
+                );
             }
             if !self.advertise.is_empty() {
                 return Err("advertise is for Reports to the lighthouses: it needs a \
@@ -994,7 +996,10 @@ ca = ["ca.crt"]
         let e = parse("report_interval = 601").unwrap_err();
         assert!(e.contains("at most 600"), "{e}");
         // what only Reports tell the lighthouses
-        for extra in ["relays = [\"fd00::5\"]", "advertise = [\"203.0.113.5:4242\"]"] {
+        for extra in [
+            "relays = [\"fd00::5\"]",
+            "advertise = [\"203.0.113.5:4242\"]",
+        ] {
             assert!(parse(extra).is_ok());
             let e = parse(&format!("report_interval = 0\n{extra}")).unwrap_err();
             assert!(e.contains("report_interval other than 0"), "{e}");
