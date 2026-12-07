@@ -1,4 +1,4 @@
-//! The system's settings and files on Linux (and Android).
+//! The system's settings and files on Linux, Android and macOS.
 
 use std::{fs::OpenOptions, net::SocketAddr, os::unix::fs::OpenOptionsExt, path::PathBuf};
 

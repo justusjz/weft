@@ -1,7 +1,9 @@
 //! Running the node from the command line (`weft run`): reads the
-//! configuration file (on Linux again on SIGHUP), protects the process's
+//! configuration file (on Linux and macOS again on SIGHUP), protects the
+//! process's
 //! memory, and runs the node (on Linux in the sandbox) until told to stop:
 //! SIGINT or SIGTERM, on Windows Ctrl-C, Ctrl-Break or closing the console.
+//! On macOS too, SIGHUP reloads.
 
 use std::{io, path::Path, thread};
 
@@ -40,21 +42,28 @@ fn warn_if_readable(path: &Path, config: &Config) {
 #[cfg(not(unix))]
 fn warn_if_readable(_path: &Path, _config: &Config) {}
 
-/// Settings that promise more than Windows can do yet must be turned off
-/// explicitly, so that a configuration never claims what doesn't happen.
-#[cfg(windows)]
+/// Settings that promise more than this system can do yet must be turned
+/// off explicitly, so that a configuration never claims what doesn't
+/// happen.
+#[cfg(not(target_os = "linux"))]
 fn check_supported(config: &Config) -> io::Result<()> {
+    #[cfg(windows)]
+    const NO_LOCK: &str = "lock_memory = true isn't supported on Windows yet: Weft can't keep its \
+                           keys out of the page file here. Only if that's acceptable on this \
+                           machine (no page file, or an encrypted disk), set lock_memory = false.";
+    #[cfg(target_os = "macos")]
+    const NO_LOCK: &str = "lock_memory = true isn't supported on macOS yet: Weft can't keep its \
+                           keys out of swap here. macOS encrypts its swap, so they aren't \
+                           readable from the disk: set lock_memory = false.";
+    #[cfg(windows)]
+    const NO_SANDBOX: &str = "the sandbox isn't supported on Windows yet: set sandbox = false";
+    #[cfg(target_os = "macos")]
+    const NO_SANDBOX: &str = "the sandbox isn't supported on macOS yet: set sandbox = false";
     if config.lock_memory {
-        return Err(invalid(
-            "lock_memory = true isn't supported on Windows yet: Weft can't keep its keys out of \
-             the page file here. Only if that's acceptable on this machine (no page file, or an \
-             encrypted disk), set lock_memory = false.",
-        ));
+        return Err(invalid(NO_LOCK));
     }
     if config.sandbox.enabled() {
-        return Err(invalid(
-            "the sandbox isn't supported on Windows yet: set sandbox = false",
-        ));
+        return Err(invalid(NO_SANDBOX));
     }
     Ok(())
 }
@@ -111,7 +120,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
 fn run_node(config_path: &Path) -> io::Result<()> {
     let config = Config::load(config_path).map_err(invalid)?;
     logging::set_level(config.log_level);
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     check_supported(&config)?;
     warn_if_readable(config_path, &config);
     protect_memory(config.lock_memory)?;

@@ -8,7 +8,7 @@ use nix::{
     poll::{PollFd, PollFlags, PollTimeout, poll},
 };
 
-use super::event::StopEvent;
+use crate::sys::event::StopEvent;
 use crate::sys::wait::Woken;
 
 /// Nothing: `poll` takes the socket itself.

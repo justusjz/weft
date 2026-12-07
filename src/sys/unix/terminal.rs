@@ -1,4 +1,5 @@
-//! The terminal on Linux: /dev/tty, with echoing turned off by termios.
+//! The terminal on Linux and macOS: /dev/tty, with echoing turned off by
+//! termios.
 
 use std::{
     fs::{File, OpenOptions},

@@ -349,6 +349,12 @@ mod tests {
             assert!(output.status.success(), "nm {name}");
             for line in String::from_utf8(output.stdout).unwrap().lines() {
                 if let [_, _, symbol] = line.split_whitespace().collect::<Vec<_>>()[..] {
+                    // Mach-O puts an underscore in front of C names
+                    let symbol = if cfg!(target_vendor = "apple") {
+                        symbol.strip_prefix('_').unwrap_or(symbol)
+                    } else {
+                        symbol
+                    };
                     assert!(symbol.starts_with("weft_"), "{name}: {symbol}");
                 }
             }

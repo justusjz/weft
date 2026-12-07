@@ -644,8 +644,8 @@ mod tests {
         }
     }
 
-    /// Windows has no SO_REUSEPORT: one socket per port.
-    #[cfg(windows)]
+    /// Elsewhere, sockets that share a port don't share its peers.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     #[test]
     fn one_socket_per_port() {
         assert!(bind_sockets("[::1]:0".parse().unwrap(), 2).is_err());

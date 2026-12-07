@@ -69,11 +69,14 @@ fn force_include(build: &mut cc::Build, header: &Path) {
 ///
 /// On Windows like liboqs's Windows build: without the SHA-3 assembly
 /// (System V calling convention, ELF), so SHA-3 is portable there, and
-/// with `weft/win32/pthread.h` (see `weft/include/oqs/oqsconfig.h`).
+/// with `weft/win32/pthread.h` (see `weft/include/oqs/oqsconfig.h`). On
+/// macOS without the assembly too (ELF directives).
 fn frodo() {
     let dir = Path::new("vendor/frodokem");
     let x86_64 = env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "x86_64";
     let windows = env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows";
+    // Mach-O: the assembly is written for ELF too
+    let apple = env::var("CARGO_CFG_TARGET_VENDOR").unwrap() == "apple";
     let keccak = "src/common/sha3/xkcp_low/KeccakP-1600";
     let keccak4 = "src/common/sha3/xkcp_low/KeccakP-1600times4";
     let avx512 = "src/common/sha3/avx512vl_low";
@@ -110,7 +113,7 @@ fn frodo() {
             true,
         ));
     }
-    if x86_64 && !windows {
+    if x86_64 && !windows && !apple {
         groups[0].0.extend([
             "src/common/sha3/avx512vl_sha3.c".to_string(),
             "src/common/sha3/avx512vl_sha3x4.c".to_string(),
@@ -140,7 +143,7 @@ fn frodo() {
         force_include(&mut build, &dir.join("weft/namespace.h"));
         if windows {
             build.include(dir.join("weft/win32"));
-        } else {
+        } else if !apple {
             // like liboqs: the assembly doesn't mark its stack non-executable
             build.flag("-Wa,--noexecstack");
         }

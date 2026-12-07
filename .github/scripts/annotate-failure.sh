@@ -1,0 +1,24 @@
+#!/bin/bash
+# Run a command; if it fails, report the important lines of its output as
+# error annotations, which can be read through GitHub's API without a token
+# (unlike job logs), then fail. At most 10 annotations per step.
+set -o pipefail
+log=$(mktemp)
+if "$@" 2>&1 | tee "$log"; then
+    exit 0
+fi
+{
+    grep -E '^(error|warning)(\[|:)|^ +--> |^test .* FAILED|panicked at|^---- ' "$log" | head -60
+    echo "--- end of the output:"
+    tail -50 "$log"
+} > "$log.summary"
+split -l 12 "$log.summary" "$log.part."
+n=0
+for part in "$log".part.*; do
+    n=$((n + 1))
+    [ "$n" -gt 10 ] && break
+    # workflow commands encode newlines as %0A (and % itself as %25)
+    message=$(sed -e 's/%/%25/g' "$part" | awk '{printf "%s%%0A", $0}')
+    echo "::error title=output part $n::$message"
+done
+exit 1
