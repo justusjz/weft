@@ -20,6 +20,16 @@
 #   sha256sum -c weft-<version>-x86_64-linux-musl.tar.gz.sha256
 #   gh attestation verify weft-<version>-x86_64-linux-musl.tar.gz --owner <owner>
 #
+# For macOS, a universal binary (Intel and Apple silicon) goes along as
+# weft-1.2.3-macos.tar.gz, with a .sha256 and the same provenance:
+#
+#   shasum -a 256 -c weft-<version>-macos.tar.gz.sha256
+#   gh attestation verify weft-<version>-macos.tar.gz --owner <owner>
+#
+# It isn't signed with an Apple Developer ID nor notarized: macOS refuses to
+# open it from a browser download until its quarantine attribute is removed
+# (xattr -d com.apple.quarantine weft).
+#
 # The Android app goes along as a release APK, weft-1.2.3-android.apk (with a
 # .sha256 and the same provenance), signed with hybrid (RSA + ML-DSA-87) keys
 # for Android 17 and newer, and the original RSA key for older versions (see
@@ -162,6 +172,36 @@ jobs:
           (cd assets && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
           cat "assets/$name.tar.gz.sha256"
           echo "name=$name" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: assets/${{ steps.package.outputs.name }}.tar.gz
+      # --clobber, so that a re-run replaces the files
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh release upload "$TAG" --clobber assets/*
+
+  # The macOS binary (see above), built on Intel like CI's macOS tests (the
+  # Apple-silicon runners are often too busy), Apple silicon cross-compiled.
+  macos:
+    needs: [test, deny]
+    runs-on: macos-15-intel
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+      - id: package
+        env:
+          TAG: ${{ github.ref_name }}
+        run: echo "name=$(.github/scripts/package-macos.sh "${TAG#v}" | tail -1)" >> "$GITHUB_OUTPUT"
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: assets/${{ steps.package.outputs.name }}.tar.gz

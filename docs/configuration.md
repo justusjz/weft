@@ -126,6 +126,14 @@ messages to applications, so path MTU discovery relies on probing alone. And it 
 applications send CE: a Windows relay drops the datagrams it would mark CE instead, which tells
 the endpoints about the congestion just as well, at the cost of a retransmission.
 
+On macOS (experimental, tested only in CI so far), the same holds for `lock_memory` and `sandbox`:
+both must be `false` (macOS encrypts its swap, so keys swapped out aren't readable from the disk).
+Weft needs root for its TUN device, a `utun` device, named by the system unless `tun_name` says
+`utun` and a number; it sets its addresses, MTU and routes with `ifconfig` and `route`, and they
+go away with it. SIGHUP reloads the configuration as on Linux. macOS has no `SO_REUSEPORT` that
+spreads peers and `utun` one queue, so `udp_sockets` and `tun_queues` must be 1, and it reports no
+ICMP Packet Too Big messages to applications, so path MTU discovery relies on probing alone.
+
 A tunnel uses the suite of the node that started its handshake, and both peers send through the
 same tunnel, whichever started it. So a node that only wants to use `efrodo976-p384` (see
 `wire-format.md`, "Algorithms") must also set `accepted_suites = ["efrodo976-p384"]`. Nodes that

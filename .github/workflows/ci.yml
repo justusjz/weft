@@ -42,26 +42,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --release --locked
 
-  # macOS (experimental): the same tests on Apple silicon. Failures are also
-  # reported as annotations (see the script).
-  test-macos:
-    runs-on: macos-latest
-    # a hanging test must not keep a runner for hours
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: .github/scripts/annotate-failure.sh cargo test --locked
-      # a real utun device, as root (the runners have passwordless sudo)
-      - run: .github/scripts/annotate-failure.sh sudo -E env "PATH=$PATH" cargo test --locked utun -- --ignored
-
-  # The same on Intel, which also covers the x86-64 build of the C code
-  # (without its assembly on macOS); Intel runners are usually less busy.
+  # macOS (experimental), on Intel: GitHub's Apple-silicon runners are often
+  # too busy to get one at all. Failures are also reported as annotations
+  # (see the script), since job logs need a token to read.
   test-macos-intel:
     runs-on: macos-15-intel
     # a hanging test must not keep a runner for hours
@@ -77,6 +60,9 @@ jobs:
       - run: .github/scripts/annotate-failure.sh cargo test --locked
       # a real utun device, as root (the runners have passwordless sudo)
       - run: .github/scripts/annotate-failure.sh sudo -E env "PATH=$PATH" cargo test --locked utun -- --ignored
+      # what the release attaches (see release.yml), so that it keeps
+      # working: the universal binary, including Apple silicon
+      - run: .github/scripts/annotate-failure.sh .github/scripts/package-macos.sh ci
 
   # Dependencies: RustSec advisories, licenses, sources (see deny.toml).
   # cargo-deny is built from crates.io (checksummed, with its own lock file)

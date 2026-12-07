@@ -42,7 +42,7 @@ authentication).
   a passphrase, and the running node sandboxed (no capabilities, Landlock and seccomp)
 - A single static binary, also as a Docker image built from scratch
 
-Weft currently runs on Linux, and experimentally on Windows (see
+Weft currently runs on Linux, and experimentally on Windows and macOS (see
 [docs/configuration.md](docs/configuration.md)). Its overlay network is IPv6 only.
 
 The configuration is described in [docs/configuration.md](docs/configuration.md), the wire format
