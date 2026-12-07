@@ -39,7 +39,14 @@ pub const MAX_SOCKETS: Option<usize> = Some(1);
 /// until one is accepted.
 const SOCKET_BUFFER_SIZES: [usize; 4] = [8 << 20, 4 << 20, 2 << 20, 1 << 20];
 
-fn set_int(socket: &impl AsRawFd, level: i32, name: i32, value: libc::c_int) -> io::Result<()> {
+/// Set a socket option; the error names it (`what`).
+fn set_int(
+    socket: &impl AsRawFd,
+    what: &str,
+    level: i32,
+    name: i32,
+    value: libc::c_int,
+) -> io::Result<()> {
     // SAFETY: a live c_int, whose size is passed along
     let result = unsafe {
         libc::setsockopt(
@@ -51,7 +58,8 @@ fn set_int(socket: &impl AsRawFd, level: i32, name: i32, value: libc::c_int) -> 
         )
     };
     if result != 0 {
-        return Err(io::Error::last_os_error());
+        let err = io::Error::last_os_error();
+        return Err(io::Error::new(err.kind(), format!("{what}: {err}")));
     }
     Ok(())
 }
@@ -72,18 +80,45 @@ pub fn bind(addr: SocketAddrV6) -> io::Result<UdpSocket> {
     }
     // the local address and ECN field of received datagrams (IPv4 ones
     // too, on this socket)
-    set_int(&socket, libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO, 1)?;
-    set_int(&socket, libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS, 1)?;
+    set_int(
+        &socket,
+        "IPV6_RECVPKTINFO",
+        libc::IPPROTO_IPV6,
+        libc::IPV6_RECVPKTINFO,
+        1,
+    )?;
+    set_int(
+        &socket,
+        "IPV6_RECVTCLASS",
+        libc::IPPROTO_IPV6,
+        libc::IPV6_RECVTCLASS,
+        1,
+    )?;
     // send as ECT(0) by default
     set_int(
         &socket,
+        "IPV6_TCLASS",
         libc::IPPROTO_IPV6,
         libc::IPV6_TCLASS,
         ECN_ECT0.into(),
     )?;
-    // never fragment (path MTU discovery is ours), for IPv6 and IPv4
-    set_int(&socket, libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG, 1)?;
-    set_int(&socket, libc::IPPROTO_IP, libc::IP_DONTFRAG, 1)?;
+    // never fragment (path MTU discovery is ours): for IPv6, and if macOS
+    // takes it on this socket, for IPv4 too; otherwise it may fragment
+    // IPv4 datagrams, and probing is less exact there
+    set_int(
+        &socket,
+        "IPV6_DONTFRAG",
+        libc::IPPROTO_IPV6,
+        libc::IPV6_DONTFRAG,
+        1,
+    )?;
+    let _ = set_int(
+        &socket,
+        "IP_DONTFRAG",
+        libc::IPPROTO_IP,
+        libc::IP_DONTFRAG,
+        1,
+    );
     socket.bind(&SockAddr::from(addr))?;
     Ok(socket.into())
 }
