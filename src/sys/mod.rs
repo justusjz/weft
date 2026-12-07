@@ -16,7 +16,14 @@ mod imp;
 mod imp;
 
 pub mod event;
+// for the command line, which Android doesn't have
+#[cfg(not(target_os = "android"))]
+pub mod memory;
+#[cfg(not(target_os = "android"))]
+pub mod signals;
 pub mod system;
+#[cfg(not(target_os = "android"))]
+pub mod terminal;
 pub mod tun;
 pub mod udp;
 pub mod wait;

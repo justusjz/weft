@@ -1,31 +1,20 @@
 //! Reading passphrases, for encrypted CA keys.
 
 use std::{
-    fs::OpenOptions,
-    io::{self, Read, Write},
+    io::{self, Read},
     path::Path,
 };
 
-use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
 use zeroize::Zeroizing;
 
-use crate::node::files::read_secret;
+use crate::{node::files::read_secret, sys::terminal::HiddenInput};
 
 /// Longest passphrase we accept, in bytes.
 const MAX_LEN: usize = 1024;
 
 /// Read a passphrase from the terminal, without echoing it.
 pub fn prompt(prompt: &str) -> io::Result<Zeroizing<Vec<u8>>> {
-    let mut tty = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
-    tty.write_all(prompt.as_bytes())?;
-    let original = tcgetattr(&tty)?;
-    let mut silent = original.clone();
-    silent.local_flags.remove(LocalFlags::ECHO);
-    silent.local_flags.insert(LocalFlags::ECHONL);
-    tcsetattr(&tty, SetArg::TCSAFLUSH, &silent)?;
-    let result = read_line(&mut tty);
-    tcsetattr(&tty, SetArg::TCSAFLUSH, &original)?;
-    result
+    read_line(&mut HiddenInput::open(prompt)?)
 }
 
 /// Read a line into a buffer allocated once (no copies left behind).

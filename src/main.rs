@@ -1,6 +1,6 @@
 #![deny(unsafe_code)]
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn main() {
     if let Err(err) = weft::run() {
         eprintln!("error: {err}");
@@ -9,8 +9,8 @@ fn main() {
 }
 
 // Elsewhere (Android), Weft is a library only.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 fn main() {
-    eprintln!("error: the weft command only runs on Linux");
+    eprintln!("error: the weft command only runs on Linux and Windows");
     std::process::exit(1);
 }

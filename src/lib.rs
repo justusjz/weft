@@ -38,7 +38,7 @@ pub use node::{
 pub use util::prefix::Prefix;
 
 /// Run the command line interface.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub fn run() -> std::io::Result<()> {
     node::cli::main()
 }

@@ -1,20 +1,18 @@
 //! Running a node: configuration, files, command line, and wiring the data
 //! and control planes together.
 
-// the command line, and running the node from it: only on Linux, where
-// the TUN device is ours to create and the sandbox exists
-#[cfg(target_os = "linux")]
+// the command line, and running the node from it: on Linux and Windows,
+// where the TUN device is ours to create (on Android, the app has it)
+#[cfg(any(target_os = "linux", windows))]
 pub mod cli;
 pub mod config;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod daemon;
 pub mod dns;
 pub mod files;
 pub mod instance;
 pub mod logging;
-#[cfg(target_os = "linux")]
-pub mod memory;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod passphrase;
 #[cfg(target_os = "linux")]
 pub mod sandbox;

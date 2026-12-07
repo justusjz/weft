@@ -1,4 +1,4 @@
-//! Keeping secrets out of core dumps and swap.
+//! Keeping secrets out of core dumps and swap on Linux (and Android).
 //!
 //! Most key material lives inside aws-lc and the post-quantum crates, in
 //! memory we can't place ourselves, so locking only our own buffers would
@@ -15,6 +15,12 @@ use nix::{
         prctl,
     },
 };
+
+pub const LOCK_HINT: &str = "Run it as root or with CAP_IPC_LOCK (Docker: --cap-add IPC_LOCK), \
+                             or raise the memlock limit.";
+
+pub const SWAP_ADVICE: &str = "Run as root or with CAP_IPC_LOCK, or use a machine without swap (or \
+                               with encrypted swap), especially for the CA.";
 
 /// No core dumps, and no ptrace by other processes of the same user.
 pub fn no_dumps() -> io::Result<()> {
@@ -33,20 +39,4 @@ pub fn lock_all() -> Result<(), &'static str> {
         Errno::EPERM => "not permitted",
         _ => e.desc(),
     })
-}
-
-/// For the commands that handle secret keys (`ca`, `keygen`, `sign`,
-/// `encrypt-key`): they usually run unprivileged and only briefly, so a
-/// failure to lock is a warning, not an error. The CA key is protected at
-/// rest by its encryption.
-pub fn protect_cli() -> io::Result<()> {
-    no_dumps()?;
-    if let Err(reason) = lock_all() {
-        eprintln!(
-            "warning: can't lock memory ({reason}): keys may be swapped out while this runs. \
-             Run as root or with CAP_IPC_LOCK, or use a machine without swap (or with \
-             encrypted swap), especially for the CA."
-        );
-    }
-    Ok(())
 }

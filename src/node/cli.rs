@@ -23,8 +23,9 @@ use crate::{
             self, KdfParams, LABEL_CA, LABEL_CA_PRIVATE_KEY, LABEL_CERTIFICATE, LABEL_PRIVATE_KEY,
             LABEL_PSK, LABEL_PUBLIC_KEY,
         },
-        memory, now, passphrase,
+        now, passphrase,
     },
+    sys,
     util::prefix::Prefix,
 };
 use zeroize::Zeroizing;
@@ -116,7 +117,7 @@ enum Command {
         config: PathBuf,
     },
     /// INSECURE static-key test mode for benchmarking the data plane
-    #[cfg(feature = "insecure-test-mode")]
+    #[cfg(all(feature = "insecure-test-mode", target_os = "linux"))]
     TestMode(crate::test_mode::Args),
 }
 
@@ -277,6 +278,21 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// For the commands that handle secret keys (`ca`, `keygen`, `sign`, `psk`,
+/// `encrypt-key`): they usually run unprivileged and only briefly, so a
+/// failure to lock memory is a warning, not an error. The CA key is
+/// protected at rest by its encryption.
+fn protect_memory() -> io::Result<()> {
+    sys::memory::no_dumps()?;
+    if let Err(reason) = sys::memory::lock_all() {
+        eprintln!(
+            "warning: can't lock memory ({reason}): keys may be swapped out while this runs. {}",
+            sys::memory::SWAP_ADVICE
+        );
+    }
+    Ok(())
+}
+
 pub fn main() -> io::Result<()> {
     match Cli::parse().command {
         Command::Ca {
@@ -287,7 +303,7 @@ pub fn main() -> io::Result<()> {
             passphrase_file,
             unencrypted,
         } => {
-            memory::protect_cli()?;
+            protect_memory()?;
             let passphrase = if unencrypted {
                 None
             } else {
@@ -317,7 +333,7 @@ pub fn main() -> io::Result<()> {
             Ok(())
         }
         Command::Keygen { algorithm, out } => {
-            memory::protect_cli()?;
+            protect_memory()?;
             let key = SigningKey::generate_for(algorithm).expect("validated algorithm");
             let key_path = with_extension(&out, "key");
             let pub_path = with_extension(&out, "pub");
@@ -349,7 +365,7 @@ pub fn main() -> io::Result<()> {
                 ));
             }
             let tbs = args.tbs()?;
-            memory::protect_cli()?;
+            protect_memory()?;
             let ca = load_ca_key(&ca_key, passphrase_file.as_deref())?;
             let key = hex(&tbs.public_key.fingerprint());
             let crt_path = args.write(&Certificate::issue(tbs, &ca))?;
@@ -371,7 +387,7 @@ pub fn main() -> io::Result<()> {
             Ok(())
         }
         Command::Psk { out } => {
-            memory::protect_cli()?;
+            protect_memory()?;
             let psk = Psk::generate();
             let path = with_extension(&out, "psk");
             files::write_new(&path, &files::encode_psk(&psk), true)?;
@@ -452,7 +468,7 @@ pub fn main() -> io::Result<()> {
             out,
             passphrase_file,
         } => {
-            memory::protect_cli()?;
+            protect_memory()?;
             let text = files::read_secret(&key)?;
             if files::is_encrypted_key(&text) {
                 return Err(io::Error::new(
@@ -472,7 +488,7 @@ pub fn main() -> io::Result<()> {
             Ok(())
         }
         Command::Run { config } => crate::node::daemon::run(&config),
-        #[cfg(feature = "insecure-test-mode")]
+        #[cfg(all(feature = "insecure-test-mode", target_os = "linux"))]
         Command::TestMode(args) => crate::test_mode::run(args),
     }
 }

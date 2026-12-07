@@ -109,6 +109,13 @@ names it) and then carries it out. Each system call is logged only the first tim
 trying the sandbox on a new system or version, before turning it on; please report what it logs.
 It needs Linux 5.5 or later (which Landlock's 5.13 already covers).
 
+On Windows (still in progress: it can't run a node yet), Weft can neither lock all its memory nor
+sandbox itself so far, so it refuses to start unless the configuration says so: `lock_memory =
+false` (only where the page file is acceptable: none, or an encrypted disk) and `sandbox = false`.
+The settings will mean what Windows allows once that is supported. There, `/etc/hosts` is
+`%SystemRoot%\System32\drivers\etc\hosts`, the system's DNS servers aren't read yet (set
+`dns_servers`), and there is no reload: Ctrl-C, Ctrl-Break or closing the console stops Weft.
+
 A tunnel uses the suite of the node that started its handshake, and both peers send through the
 same tunnel, whichever started it. So a node that only wants to use `efrodo976-p384` (see
 `wire-format.md`, "Algorithms") must also set `accepted_suites = ["efrodo976-p384"]`. Nodes that

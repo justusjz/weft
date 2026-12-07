@@ -9,7 +9,10 @@
 #![allow(unsafe_code)]
 
 pub mod event;
+pub mod memory;
+pub mod signals;
 pub mod system;
+pub mod terminal;
 pub mod tun;
 pub mod udp;
 pub mod wait;
