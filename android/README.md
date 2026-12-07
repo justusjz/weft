@@ -96,7 +96,7 @@ only takes updates signed with both hybrid keys: the lineages grant the
 original key no rollback. Older versions only know the original RSA key, so
 there an update needs (and a forgery would only need) that key.
 
-Before tagging a release, set `versionName` in `app/build.gradle.kts` to
+Before publishing a release, set `versionName` in `app/build.gradle.kts` to
 the tag's version (`1.2.3` for `v1.2.3`) and increase `versionCode`; the
 release workflow fails otherwise.
 
