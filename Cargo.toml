@@ -15,17 +15,24 @@ ciborium = "0.2.2"
 crossbeam-channel = "0.5.17"
 crossbeam-queue = "0.3.14"
 crossbeam-utils = "0.8.23"
-libc = "0.2.191"
 log = { version = "0.4.34", features = ["kv", "std"] }
-nix = { version = "0.31", default-features = false, features = ["event", "fs", "mman", "net", "poll", "process", "resource", "socket", "term", "uio"] }
 papaya = "0.2.5"
 portable-atomic = "1.15.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_bytes = "0.11.19"
 slh-dsa = { version = "0.2.0", features = ["zeroize"] }
-socket2 = { version = "0.6.5", features = ["all"] }
 toml = "1.2.3"
 zeroize = "1.9.2"
+
+# The system calls of the Linux backend (src/sys/linux), also on Android
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2.191"
+nix = { version = "0.31", default-features = false, features = ["event", "fs", "mman", "net", "poll", "process", "resource", "socket", "term", "uio"] }
+socket2 = { version = "0.6.5", features = ["all"] }
+
+# The system calls of the Windows backend (src/sys/windows)
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_System_Threading"] }
 
 # The command line, the sandbox and creating TUN devices: on Linux only
 # (on Android, Weft is a library)

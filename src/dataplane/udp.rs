@@ -31,7 +31,6 @@
 use std::{
     io, mem,
     net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket},
-    os::fd::AsFd,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     thread,
     time::Duration,
@@ -39,12 +38,6 @@ use std::{
 
 use arrayvec::ArrayVec;
 use crossbeam_channel::Sender;
-use nix::{
-    errno::Errno,
-    poll::{PollFd, PollFlags, PollTimeout, poll},
-    sys::socket::{getsockopt, setsockopt, sockopt},
-};
-use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use crate::dataplane::{
     buffer::{Buffer, BufferPool},
@@ -54,26 +47,25 @@ use crate::dataplane::{
         Work,
     },
     tx::SendGroup,
-    udp_sys::{self, SendMsg},
+};
+use crate::sys::{
+    udp::{self as sys_udp, QueuedError, SendError, SendMsg},
+    wait::{Readiness, wait},
 };
 use crate::util::stop::Stop;
 
-/// Messages received per `recvmmsg` call.
+/// Messages received per call.
 const RECV_BATCH: usize = 32;
-/// Groups sent per `sendmmsg` call.
+/// Groups sent per call.
 const SEND_BATCH: usize = 64;
-const _: () = assert!(RECV_BATCH <= udp_sys::MAX_BATCH && SEND_BATCH <= udp_sys::MAX_BATCH);
+const _: () = assert!(RECV_BATCH <= sys_udp::MAX_BATCH && SEND_BATCH <= sys_udp::MAX_BATCH);
 /// Payload bytes after which a work item is dispatched.
 const WORK_ITEM_BYTES: usize = 64 * 1024;
 /// How long the I/O thread sleeps while the buffer pool or reorder ring is
 /// exhausted. The kernel's socket buffer absorbs traffic meanwhile.
 const BACKOFF: Duration = Duration::from_micros(50);
-const SOCKET_BUFFER_SIZE: usize = 8 << 20;
 
-/// ECN codepoints (the two low bits of the traffic class / TOS byte).
-pub const ECN_NOT_ECT: u8 = 0;
-pub const ECN_ECT0: u8 = 2;
-pub const ECN_CE: u8 = 3;
+pub use crate::sys::udp::{ECN_CE, ECN_NOT_ECT};
 
 /// Convert an IPv4 address to its IPv4-mapped IPv6 form for our sockets.
 pub(crate) fn to_socket(addr: SocketAddr) -> SocketAddrV6 {
@@ -102,58 +94,30 @@ fn socket_ip(ip: IpAddr) -> Ipv6Addr {
     }
 }
 
-/// Set a socket buffer size, bypassing the `rmem_max`/`wmem_max` limits if
-/// we have `CAP_NET_ADMIN`.
-fn set_buffer_sizes(socket: &Socket) -> io::Result<()> {
-    let size = SOCKET_BUFFER_SIZE;
-    setsockopt(socket, sockopt::RcvBufForce, &size)
-        .or_else(|_| setsockopt(socket, sockopt::RcvBuf, &size))?;
-    setsockopt(socket, sockopt::SndBufForce, &size)
-        .or_else(|_| setsockopt(socket, sockopt::SndBuf, &size))?;
-    Ok(())
-}
-
-fn bind_one(addr: SocketAddrV6) -> io::Result<UdpSocket> {
-    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
-    socket.set_only_v6(false)?;
-    socket.set_reuse_port(true)?;
-    set_buffer_sizes(&socket)?;
-    // UDP GRO needs Linux 5.0 (older Android devices don't have it):
-    // without, every datagram arrives on its own
-    match setsockopt(&socket, sockopt::UdpGroSegment, &true) {
-        Ok(()) | Err(Errno::ENOPROTOOPT) => {}
-        Err(e) => return Err(e.into()),
-    }
-    setsockopt(&socket, sockopt::Ipv6RecvPacketInfo, &true)?;
-    // send as ECT(0) by default, and receive the ECN field, for IPv6 and
-    // for IPv4 (as IPv4-mapped addresses on this socket)
-    setsockopt(&socket, sockopt::Ipv6TClass, &ECN_ECT0.into())?;
-    setsockopt(&socket, sockopt::Ipv4Tos, &ECN_ECT0.into())?;
-    setsockopt(&socket, sockopt::Ipv6RecvTClass, &true)?;
-    setsockopt(&socket, sockopt::IpRecvTos, &true)?;
-    udp_sys::set_path_mtu_options(&socket)?;
-    socket.bind(&SockAddr::from(addr))?;
-    Ok(socket.into())
-}
-
-/// Whether the kernel supports UDP GSO (`UDP_SEGMENT`, Linux 4.18). Must be
-/// checked up front: older kernels ignore the control message, and would
-/// send a batch as one large, fragmented datagram. Before the sandbox,
-/// which doesn't allow `getsockopt`.
+/// Whether the system can segment send groups for us (UDP GSO). Before
+/// the sandbox.
 pub fn gso_supported(socket: &UdpSocket) -> bool {
-    getsockopt(socket, sockopt::UdpGsoSegment).is_ok()
+    sys_udp::gso_supported(socket)
 }
 
-/// Bind `count` dual-stack sockets to `addr` with `SO_REUSEPORT`. With port
+/// Bind `count` dual-stack sockets to `addr`, sharing the port. With port
 /// 0, the first socket picks a port and the others join it.
 pub fn bind_sockets(addr: SocketAddr, count: usize) -> io::Result<Vec<UdpSocket>> {
+    if let Some(max) = sys_udp::MAX_SOCKETS
+        && count > max
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("at most {max} UDP sockets can share a port here"),
+        ));
+    }
     let mut addr = to_socket(addr);
-    let first = bind_one(addr)?;
+    let first = sys_udp::bind(addr)?;
     let port = first.local_addr()?.port();
     addr.set_port(port);
     let mut sockets = vec![first];
     for _ in 1..count {
-        sockets.push(bind_one(addr)?);
+        sockets.push(sys_udp::bind(addr)?);
     }
     Ok(sockets)
 }
@@ -178,7 +142,9 @@ pub struct UdpInput<'n, 'a> {
     work: Sender<Work<'n, 'a>>,
     control: Sender<ControlEvent>,
     stop: &'n Stop,
-    /// One buffer per message of the next `recvmmsg` call.
+    /// For waiting on the socket, once we first do.
+    readiness: Option<Readiness>,
+    /// One buffer per message of the next receive.
     bufs: [Option<Buffer<'a>>; RECV_BATCH],
     /// Messages dropped because they were truncated or malformed.
     pub dropped: u64,
@@ -192,41 +158,16 @@ const ERROR_BATCH: usize = 8;
 /// and then some.
 const QUOTE_LEN: usize = 32;
 
-/// Errors a receive can report for an earlier send, which the kernel also
-/// queued (ICMP errors, and sends too big for the interface): they come
-/// from the network, and are never a reason to stop.
-fn is_send_error(err: &io::Error) -> bool {
-    matches!(
-        err.raw_os_error(),
-        Some(
-            libc::ECONNREFUSED
-                | libc::EHOSTUNREACH
-                | libc::ENETUNREACH
-                | libc::EHOSTDOWN
-                | libc::ENETDOWN
-                | libc::EMSGSIZE
-                | libc::EPROTO
-                | libc::ETIMEDOUT
-                | libc::EACCES
-                | libc::EPERM
-                | libc::ENOPROTOOPT
-                | libc::EOPNOTSUPP
-        )
-    )
-}
-
 /// What a queued error means for path MTU discovery: a datagram to `dst`
 /// was too big, and the path (or our interface) takes IP packets of at most
 /// `mtu` bytes. `None` for other errors.
-pub fn too_big(err: &udp_sys::SocketError, quote: &[u8]) -> Option<ControlEvent> {
-    if err.errno != libc::EMSGSIZE || err.info == 0 {
-        return None;
-    }
+pub fn too_big(err: &QueuedError, quote: &[u8]) -> Option<ControlEvent> {
+    let too_big = err.too_big?;
     Some(ControlEvent::TooBig {
         dst: from_socket(err.dst),
-        mtu: err.info as usize,
+        mtu: too_big.mtu,
         quote: quote[..err.quoted.min(quote.len())].to_vec(),
-        local: err.origin == libc::SO_EE_ORIGIN_LOCAL,
+        local: too_big.local,
     })
 }
 
@@ -248,6 +189,7 @@ impl<'n, 'a> UdpInput<'n, 'a> {
             work,
             control,
             stop,
+            readiness: None,
             bufs: [const { None }; RECV_BATCH],
             dropped: 0,
             socket_errors: 0,
@@ -264,7 +206,7 @@ impl<'n, 'a> UdpInput<'n, 'a> {
             let errors = {
                 let mut slices: ArrayVec<&mut [u8], ERROR_BATCH> =
                     quotes.iter_mut().map(|q| &mut q[..]).collect();
-                udp_sys::recv_errors(&self.socket, &mut slices)
+                sys_udp::recv_errors(&self.socket, &mut slices)
             };
             let errors = match errors {
                 Ok(errors) => errors,
@@ -316,8 +258,8 @@ impl<'n, 'a> UdpInput<'n, 'a> {
     }
 
     /// Receive a batch: nothing if we're stopped meanwhile. Without
-    /// anything waiting, `recvmmsg` returns right away and we `poll`, which
-    /// also wakes up when stopped; under load, there's no `poll` at all.
+    /// anything waiting, the receive returns right away and we wait, which
+    /// also wakes up when stopped; under load, there's no waiting at all.
     fn receive(&mut self) -> io::Result<ArrayVec<Received<'a>, RECV_BATCH>> {
         self.refill();
         if self.bufs.iter().any(Option::is_none) {
@@ -330,7 +272,7 @@ impl<'n, 'a> UdpInput<'n, 'a> {
                 .iter_mut()
                 .map(|b| b.as_mut().unwrap().spare_mut())
                 .collect();
-            udp_sys::recvmmsg(&self.socket, &mut slices)
+            sys_udp::recv_batch(&self.socket, &mut slices)
         };
         let metas = match result {
             Ok(metas) => metas,
@@ -338,10 +280,8 @@ impl<'n, 'a> UdpInput<'n, 'a> {
                 self.wait_readable()?;
                 return Ok(ArrayVec::new());
             }
-            // an error for something we sent (with IP(V6)_RECVERR, the
-            // socket reports those once with the next call): it's in the
-            // error queue, too
-            Err(e) if is_send_error(&e) => {
+            // an error for something we sent: it's queued, too
+            Err(e) if sys_udp::reports_earlier_send(&e) => {
                 self.drain_errors()?;
                 return Ok(ArrayVec::new());
             }
@@ -398,25 +338,15 @@ impl<'n, 'a> UdpInput<'n, 'a> {
     }
 
     /// Wait until the socket is readable, or we're stopped. Errors that
-    /// were queued meanwhile are read right away (`poll` reports them
+    /// were queued meanwhile are read right away (waiting reports them
     /// until they are).
     fn wait_readable(&mut self) -> io::Result<()> {
-        let error = loop {
-            let mut fds = [
-                PollFd::new(self.socket.as_fd(), PollFlags::POLLIN),
-                PollFd::new(self.stop.as_fd(), PollFlags::POLLIN),
-            ];
-            match poll(&mut fds, PollTimeout::NONE) {
-                Ok(_) => {
-                    break fds[0]
-                        .revents()
-                        .is_some_and(|r| r.contains(PollFlags::POLLERR));
-                }
-                Err(Errno::EINTR) => continue,
-                Err(err) => return Err(err.into()),
-            }
+        let readiness = match &self.readiness {
+            Some(readiness) => readiness,
+            None => self.readiness.insert(Readiness::new(&self.socket)?),
         };
-        if error {
+        let woken = wait(&[(&self.socket, readiness)], self.stop.event(), None)?;
+        if woken.errors {
             self.drain_errors()?;
         }
         Ok(())
@@ -454,8 +384,8 @@ pub struct UdpSinkStats {
     pub errors: AtomicU64,
 }
 
-/// Sends send groups from outputs through a UDP socket, one `sendmsg` with
-/// UDP GSO per group, batched with `sendmmsg`.
+/// Sends send groups from outputs through a UDP socket, one message with
+/// UDP GSO per group, in batches.
 pub struct UdpSink {
     socket: UdpSocket,
     /// Whether to use GSO: if the kernel supports it (see `gso_supported`),
@@ -464,7 +394,7 @@ pub struct UdpSink {
     pub stats: UdpSinkStats,
 }
 
-/// One message for `sendmmsg`: a run of datagrams to one destination, with
+/// One message to send: a run of datagrams to one destination, with
 /// a segment size if it contains more than one.
 struct Outgoing<'a> {
     dst: UdpEndpoint,
@@ -535,7 +465,7 @@ impl UdpSink {
     }
 
     /// Send a batch. Returns whether a message was too big for the
-    /// interface (`EMSGSIZE`; the error queue has the details).
+    /// interface (the error queue has the details, where there is one).
     fn send_batch(&self, batch: &mut ArrayVec<Outgoing, SEND_BATCH>) -> bool {
         let msgs: ArrayVec<SendMsg, SEND_BATCH> = batch
             .iter()
@@ -551,7 +481,7 @@ impl UdpSink {
         let mut too_big = false;
         let mut i = 0;
         while i < count {
-            let err = match udp_sys::sendmmsg(&self.socket, &msgs[i..]) {
+            let err = match sys_udp::send_batch(&self.socket, &msgs[i..]) {
                 Ok(n) => {
                     self.stats
                         .sent_groups
@@ -561,17 +491,17 @@ impl UdpSink {
                 }
                 Err(err) => err,
             };
-            match err.raw_os_error() {
+            match sys_udp::send_error(&err) {
                 // too big for the interface (path MTU discovery hears of
                 // it through the error queue): drop it
-                Some(libc::EMSGSIZE) => {
+                SendError::TooBig => {
                     too_big = true;
                     self.stats.errors.fetch_add(1, Ordering::Relaxed);
                 }
                 // our address went away or can't be used for this peer
                 // (the error depends on the route: EINVAL, EADDRNOTAVAIL,
-                // ENETUNREACH, ...): let the kernel choose instead
-                Some(_) if batch[i].dst.local.is_some() => {
+                // ENETUNREACH, ...): let the system choose instead
+                _ if batch[i].dst.local.is_some() => {
                     let out = &batch[i];
                     let mut retry = ArrayVec::<Outgoing, SEND_BATCH>::new();
                     retry.push(Outgoing {
@@ -582,11 +512,10 @@ impl UdpSink {
                     });
                     too_big |= self.send_batch(&mut retry);
                 }
-                // the kernel or NIC can't do GSO here, or the segments are
-                // larger than the interface's MTU (the kernel says EINVAL
-                // either way): send them one by one, and if they don't turn
-                // out too big, without GSO for good
-                Some(libc::EIO | libc::EINVAL) if batch[i].segment_size.is_some() => {
+                // the system or NIC can't do GSO here, or the segments are
+                // larger than the interface's MTU: send them one by one,
+                // and if they don't turn out too big, without GSO for good
+                SendError::Segmentation if batch[i].segment_size.is_some() => {
                     let out = &batch[i];
                     let mut single_too_big = false;
                     let size = out.segment_size.unwrap() as usize;
@@ -630,13 +559,16 @@ impl Sink for UdpSink {
     }
 }
 
-#[cfg(test)]
+// The tests need sockets that share a port, GSO and GRO, and an error
+// queue: so far Linux.
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod tests {
     use super::*;
     use crate::dataplane::{
         buffer::{OUTPUT_BUF_SIZE, RECV_BUF_SIZE},
         tx::SEND_HEADER_LEN,
     };
+    use crate::sys::udp::ECN_ECT0;
     use crossbeam_channel::{Receiver, bounded};
 
     #[test]

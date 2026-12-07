@@ -70,7 +70,8 @@ impl From<VirtioNetHdr> for tun_rs::VirtioNetHdr {
     }
 }
 
-#[cfg(test)]
+// tun-rs is only a dependency on Linux
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

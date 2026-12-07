@@ -653,9 +653,9 @@ mod tests {
         pipeline::{MAX_MESSAGES, Message, Pipeline, PipelineProducer, Sink},
         tunnel::{DataTunnelParams, HEADER_LEN, OVERHEAD},
     };
-    use crate::dataplane::{tx::SendGroup, udp::ECN_ECT0};
     use crate::util::prefix::{Prefix, PrefixSet};
     use crate::util::reorder::Ticket;
+    use crate::{dataplane::tx::SendGroup, sys::udp::ECN_ECT0};
     use arrayvec::ArrayVec;
     use crossbeam_channel::{Receiver, bounded};
     use std::sync::{Arc, Mutex};

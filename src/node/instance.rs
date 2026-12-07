@@ -9,7 +9,6 @@
 use std::{
     io,
     net::{SocketAddr, UdpSocket},
-    os::fd::OwnedFd,
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
     time::Instant,
@@ -87,13 +86,14 @@ pub fn inspect(config: &Config) -> io::Result<Interface> {
 /// Where the node's TUN device comes from.
 pub enum Tun {
     /// Create it, with the addresses from our certificate and the routes,
-    /// name, MTU and queues from the configuration (Linux).
-    #[cfg(target_os = "linux")]
+    /// name, MTU and queues from the configuration (not on Android).
+    #[cfg(not(target_os = "android"))]
     Create,
     /// A device someone else set up, with its addresses and routes, e.g.
     /// Android's `VpnService`: one queue, plain packets without
     /// virtio-net headers. Its MTU must be the configuration's.
-    Fd(OwnedFd),
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    Fd(std::os::fd::OwnedFd),
 }
 
 /// A node with everything opened, nothing running yet.
@@ -120,7 +120,7 @@ impl Prepared {
     pub fn new(config: Config, tun: Tun) -> io::Result<Prepared> {
         let identity = load_identity(&config)?;
         let devices = match tun {
-            #[cfg(target_os = "linux")]
+            #[cfg(not(target_os = "android"))]
             Tun::Create => crate::dataplane::tun::create_device(
                 config.tun_name.as_deref(),
                 &identity.certificate.tbs().addresses,
@@ -128,6 +128,7 @@ impl Prepared {
                 config.mtu,
                 config.tun_queues,
             )?,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             Tun::Fd(fd) => vec![Arc::new(TunDevice::from_fd(fd)?)],
         };
         let sockets = bind_sockets(config.listen, config.udp_sockets)?;
@@ -514,7 +515,8 @@ fn shut_down(commands: &Sender<Command>) {
     let _ = commands.send(Command::Shutdown);
 }
 
-#[cfg(test)]
+// The tests run nodes on socket pairs as TUN devices, and UDP: so far Linux.
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod tests {
     use super::*;
     use crate::controlplane::{
@@ -527,7 +529,7 @@ mod tests {
         poll::{PollFd, PollFlags, PollTimeout, poll},
         sys::socket::{AddressFamily, MsgFlags, SockFlag, SockType, recv, send, socketpair},
     };
-    use std::os::fd::{AsFd, AsRawFd};
+    use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 
     /// A node's configuration, with its certificate and key inline.
     fn config(ca_key: &SigningKey, ca: &str, n: u8, extra: &str) -> Config {

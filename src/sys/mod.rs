@@ -1,0 +1,22 @@
+//! What differs between operating systems, kept as thin as possible: the
+//! system calls for UDP and TUN devices, waiting, and the system's
+//! settings. The data plane above (batching, offloads, path MTU discovery)
+//! is the same everywhere.
+//!
+//! One backend per system, chosen at build time: `linux` (also Android)
+//! and `windows`. Each offers the same functions and types, which the
+//! modules here re-export and describe; the compiler checks them where
+//! they're used.
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[path = "linux/mod.rs"]
+mod imp;
+#[cfg(windows)]
+#[path = "windows/mod.rs"]
+mod imp;
+
+pub mod event;
+pub mod system;
+pub mod tun;
+pub mod udp;
+pub mod wait;

@@ -5,7 +5,6 @@
 use std::{
     fs,
     io::{self, Read, Write},
-    os::unix::fs::OpenOptionsExt,
     path::Path,
 };
 
@@ -288,10 +287,10 @@ fn from_cbor<T: serde::de::DeserializeOwned>(bytes: &[u8], what: &str) -> io::Re
 /// Write a new file; never overwrites an existing one. Secret files are
 /// only readable by their owner.
 pub fn write_new(path: &Path, contents: &str, secret: bool) -> io::Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(if secret { 0o600 } else { 0o644 })
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    crate::sys::system::restrict(&mut options, secret);
+    let mut file = options
         .open(path)
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
     file.write_all(contents.as_bytes())

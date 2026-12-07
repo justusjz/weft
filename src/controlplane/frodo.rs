@@ -323,7 +323,11 @@ mod tests {
     /// Every global symbol of the vendored C libraries has Weft's prefix
     /// (`vendor/frodokem/weft/namespace.h` and the others), so that none
     /// clashes with another copy of liboqs, XKCP, HQC or libntruprime.
-    /// Needs `nm`; skipped without it.
+    /// Needs `nm`; skipped without it. Not on Windows, where the libraries
+    /// are named differently, and their objects also define the inline
+    /// functions of Microsoft's C headers (`printf`, ...), which the linker
+    /// merges.
+    #[cfg(not(windows))]
     #[test]
     fn symbols_are_prefixed() {
         let dir = std::path::Path::new(env!("OUT_DIR"));

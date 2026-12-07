@@ -24,16 +24,15 @@ use std::{
     collections::HashMap,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket},
-    os::fd::AsFd,
     sync::Mutex,
     time::{Duration, Instant},
 };
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use crossbeam_channel::Sender;
-use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 
 use crate::controlplane::hosts::{Lookups, Resolved};
+use crate::sys::wait::{Readiness, wait};
 use crate::util::stop::Stop;
 
 /// Longest host name (in its text form, without a trailing dot).
@@ -552,22 +551,28 @@ impl Client {
     pub fn run(&self, stop: &Stop) {
         let mut buf = vec![0; usize::from(UDP_SIZE)];
         let sockets: Vec<&UdpSocket> = self.v4.iter().chain(&self.v6).collect();
+        let readiness = match sockets
+            .iter()
+            .map(|s| Readiness::new(s))
+            .collect::<io::Result<Vec<_>>>()
+        {
+            Ok(readiness) => readiness,
+            Err(e) => {
+                log::error!(error:% = e; "the DNS client can't wait for its sockets");
+                return;
+            }
+        };
+        let waiting: Vec<_> = sockets.iter().copied().zip(&readiness).collect();
         while !stop.is_stopped() {
             let next = self.handle_timeouts(Instant::now());
             // wake up at least every second: lookups started meanwhile have
             // deadlines too
-            let wait = next
+            let timeout = next
                 .map_or(Duration::from_secs(1), |t| {
                     t.saturating_duration_since(Instant::now())
                 })
                 .min(Duration::from_secs(1));
-            let mut fds: Vec<PollFd> = sockets
-                .iter()
-                .map(|s| PollFd::new(s.as_fd(), PollFlags::POLLIN))
-                .chain([PollFd::new(stop.as_fd(), PollFlags::POLLIN)])
-                .collect();
-            let timeout = PollTimeout::try_from(wait).unwrap_or(PollTimeout::MAX);
-            if poll(&mut fds, timeout).is_err() {
+            if wait(&waiting, stop.event(), Some(timeout)).is_err() {
                 continue;
             }
             for socket in &sockets {

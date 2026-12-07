@@ -1,13 +1,11 @@
-//! `recvmmsg` and `sendmmsg` with per-message control messages: the only
-//! socket system calls Weft makes itself, since no safe wrapper offers
-//! control messages per message in a batch (`nix`'s `sendmmsg` shares one
-//! set among all messages). Also reading the socket's error queue (with
-//! `recvmmsg`), and the socket options for path MTU discovery, which
-//! `nix` doesn't offer.
+//! UDP on Linux (and Android): `recvmmsg` and `sendmmsg` with
+//! per-message control messages, since no safe wrapper offers control
+//! messages per message in a batch (`nix`'s `sendmmsg` shares one set among
+//! all messages); UDP GRO and GSO; the socket's error queue (read with
+//! `recvmmsg`); and the socket options for path MTU discovery, which `nix`
+//! doesn't offer.
 //!
-//! This module, the reorder ring and seccomp's log mode are the only places
-//! with `unsafe` code.
-//! Its API is safe: every buffer the kernel gets is a live Rust buffer of
+//! The API is safe: every buffer the kernel gets is a live Rust buffer of
 //! the stated size, control buffers are checked for room before writing
 //! and every control message for its length before reading, and anything
 //! malformed is reported as a dropped message rather than trusted.
@@ -21,67 +19,116 @@ use std::{
 };
 
 use arrayvec::ArrayVec;
+use nix::{
+    errno::Errno,
+    sys::socket::{getsockopt, setsockopt, sockopt},
+};
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
-/// Most messages per call.
-pub const MAX_BATCH: usize = 64;
+use crate::sys::udp::{ECN_ECT0, MAX_BATCH, QueuedError, RecvMeta, SendError, SendMsg, TooBig};
 
 /// Room for our control messages: UDP_GRO or UDP_SEGMENT, IPV6_PKTINFO and
 /// the traffic class or TOS. `u64` for the alignment of `cmsghdr`.
 type ControlBuffer = [u64; 16];
 
-/// What we learned about a received message besides its data.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RecvMeta {
-    /// Bytes received into the buffer.
-    pub len: usize,
-    pub src: SocketAddrV6,
-    /// The size of each datagram, if the kernel coalesced several (UDP_GRO).
-    pub segment_size: Option<usize>,
-    /// The local address the message arrived at (IPV6_PKTINFO).
-    pub local: Option<Ipv6Addr>,
-    /// The ECN field (two bits).
-    pub ecn: u8,
+/// `SO_REUSEPORT` spreads peers across any number of sockets.
+pub const MAX_SOCKETS: Option<usize> = None;
+
+const SOCKET_BUFFER_SIZE: usize = 8 << 20;
+
+/// Set a socket buffer size, bypassing the `rmem_max`/`wmem_max` limits if
+/// we have `CAP_NET_ADMIN`.
+fn set_buffer_sizes(socket: &Socket) -> io::Result<()> {
+    let size = SOCKET_BUFFER_SIZE;
+    setsockopt(socket, sockopt::RcvBufForce, &size)
+        .or_else(|_| setsockopt(socket, sockopt::RcvBuf, &size))?;
+    setsockopt(socket, sockopt::SndBufForce, &size)
+        .or_else(|_| setsockopt(socket, sockopt::SndBuf, &size))?;
+    Ok(())
 }
 
-/// Receive up to `bufs.len()` messages, one per buffer, without blocking
-/// (`WouldBlock` if none is waiting). Entry `i` of the result belongs to
-/// `bufs[i]`; `None` means the message was truncated or malformed and must
-/// be dropped.
-pub fn recvmmsg(
+/// A dual-stack socket bound to `addr` with `SO_REUSEPORT`, set up as
+/// described in `sys::udp`.
+pub fn bind(addr: SocketAddrV6) -> io::Result<UdpSocket> {
+    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_only_v6(false)?;
+    socket.set_reuse_port(true)?;
+    set_buffer_sizes(&socket)?;
+    // UDP GRO needs Linux 5.0 (older Android devices don't have it):
+    // without, every datagram arrives on its own
+    match setsockopt(&socket, sockopt::UdpGroSegment, &true) {
+        Ok(()) | Err(Errno::ENOPROTOOPT) => {}
+        Err(e) => return Err(e.into()),
+    }
+    setsockopt(&socket, sockopt::Ipv6RecvPacketInfo, &true)?;
+    // send as ECT(0) by default, and receive the ECN field, for IPv6 and
+    // for IPv4 (as IPv4-mapped addresses on this socket)
+    setsockopt(&socket, sockopt::Ipv6TClass, &ECN_ECT0.into())?;
+    setsockopt(&socket, sockopt::Ipv4Tos, &ECN_ECT0.into())?;
+    setsockopt(&socket, sockopt::Ipv6RecvTClass, &true)?;
+    setsockopt(&socket, sockopt::IpRecvTos, &true)?;
+    set_path_mtu_options(&socket)?;
+    socket.bind(&SockAddr::from(addr))?;
+    Ok(socket.into())
+}
+
+/// Whether the kernel supports UDP GSO (`UDP_SEGMENT`, Linux 4.18). Must be
+/// checked up front: older kernels ignore the control message, and would
+/// send a batch as one large, fragmented datagram. Before the sandbox,
+/// which doesn't allow `getsockopt`.
+pub fn gso_supported(socket: &UdpSocket) -> bool {
+    getsockopt(socket, sockopt::UdpGsoSegment).is_ok()
+}
+
+/// What a failed send means.
+pub fn send_error(err: &io::Error) -> SendError {
+    match err.raw_os_error() {
+        Some(libc::EMSGSIZE) => SendError::TooBig,
+        // the kernel says EINVAL for both, EIO if the NIC can't
+        Some(libc::EIO | libc::EINVAL) => SendError::Segmentation,
+        _ => SendError::Other,
+    }
+}
+
+/// Whether an error from a receive is one for an earlier send, which the
+/// kernel also queued (ICMP errors, and sends too big for the interface;
+/// with `IP(V6)_RECVERR`, the socket reports those once with the next
+/// call): they come from the network, and are never a reason to stop.
+pub fn reports_earlier_send(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(
+            libc::ECONNREFUSED
+                | libc::EHOSTUNREACH
+                | libc::ENETUNREACH
+                | libc::EHOSTDOWN
+                | libc::ENETDOWN
+                | libc::EMSGSIZE
+                | libc::EPROTO
+                | libc::ETIMEDOUT
+                | libc::EACCES
+                | libc::EPERM
+                | libc::ENOPROTOOPT
+                | libc::EOPNOTSUPP
+        )
+    )
+}
+
+/// Receive a batch (see `sys::udp`), with `recvmmsg`.
+pub fn recv_batch(
     socket: &UdpSocket,
     bufs: &mut [&mut [u8]],
 ) -> io::Result<ArrayVec<Option<RecvMeta>, MAX_BATCH>> {
     recv_with(socket, bufs, 0, received)
 }
 
-/// An error the kernel queued for a datagram we sent (`IPV6_RECVERR`), e.g.
-/// an ICMP Packet Too Big that came back for it, or a send that exceeded
-/// the interface's MTU.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SocketError {
-    /// Where the datagram went (IPv4 as IPv4-mapped; for errors that
-    /// arose locally with IPv4, the port may be 0).
-    pub dst: SocketAddrV6,
-    pub errno: i32,
-    /// `SO_EE_ORIGIN_*`: where the error came from.
-    pub origin: u8,
-    /// The ICMP type and code, for errors from ICMP.
-    pub icmp_type: u8,
-    pub icmp_code: u8,
-    /// For `EMSGSIZE`: the MTU (the largest IP packet).
-    pub info: u32,
-    /// Bytes of the datagram the error quotes (at the start of its buffer).
-    pub quoted: usize,
-}
-
-/// Read errors from the socket's error queue, up to one per buffer, without
-/// blocking (`WouldBlock` if there are none). Each buffer receives what
-/// the error quotes of the datagram. Reading them also clears the error
-/// the socket reports otherwise (with the next send or receive).
+/// Read queued errors (see `sys::udp`) from the socket's error queue.
+/// Reading them also clears the error the socket reports otherwise (with
+/// the next send or receive).
 pub fn recv_errors(
     socket: &UdpSocket,
     bufs: &mut [&mut [u8]],
-) -> io::Result<ArrayVec<Option<SocketError>, MAX_BATCH>> {
+) -> io::Result<ArrayVec<Option<QueuedError>, MAX_BATCH>> {
     recv_with(socket, bufs, libc::MSG_ERRQUEUE, queued_error)
 }
 
@@ -143,7 +190,7 @@ fn recv_with<T>(
         .collect())
 }
 
-fn queued_error(msg: &libc::mmsghdr, name: &libc::sockaddr_in6) -> Option<SocketError> {
+fn queued_error(msg: &libc::mmsghdr, name: &libc::sockaddr_in6) -> Option<QueuedError> {
     let hdr = &msg.msg_hdr;
     // the quoted datagram may well be cut off; the error isn't
     if hdr.msg_flags & libc::MSG_CTRUNC != 0
@@ -161,28 +208,30 @@ fn queued_error(msg: &libc::mmsghdr, name: &libc::sockaddr_in6) -> Option<Socket
     // each), info (u32), data (u32); the offender's address follows
     let err = data.get(..16)?;
     let u32_at = |i: usize| u32::from_ne_bytes(err[i..i + 4].try_into().unwrap());
-    Some(SocketError {
+    let errno = i32::try_from(u32_at(0)).ok()?;
+    // for EMSGSIZE, info is the MTU (the largest IP packet)
+    let mtu = u32_at(8);
+    Some(QueuedError {
         dst: SocketAddrV6::new(
             Ipv6Addr::from_octets(name.sin6_addr.s6_addr),
             u16::from_be(name.sin6_port),
             0,
             name.sin6_scope_id,
         ),
-        errno: i32::try_from(u32_at(0)).ok()?,
-        origin: err[4],
-        icmp_type: err[5],
-        icmp_code: err[6],
-        info: u32_at(8),
+        too_big: (errno == libc::EMSGSIZE && mtu != 0).then(|| TooBig {
+            mtu: mtu as usize,
+            local: err[4] == libc::SO_EE_ORIGIN_LOCAL,
+        }),
         quoted: msg.msg_len as usize,
     })
 }
 
-/// Set the socket options for path MTU discovery (see `udp::bind_one`):
+/// Set the socket options for path MTU discovery:
 /// never fragment, send with Don't Fragment, ignore the kernel's path MTU
 /// cache (`IP(V6)_PMTUDISC_PROBE`), and queue errors for us to read
 /// (`IP(V6)_RECVERR`), for IPv6 and for IPv4 (as IPv4-mapped addresses on
 /// this socket).
-pub fn set_path_mtu_options(socket: &impl AsRawFd) -> io::Result<()> {
+fn set_path_mtu_options(socket: &impl AsRawFd) -> io::Result<()> {
     let options = [
         (
             libc::IPPROTO_IPV6,
@@ -296,23 +345,8 @@ fn control_messages(hdr: &libc::msghdr) -> impl Iterator<Item = (i32, i32, &[u8]
     })
 }
 
-/// A message for `sendmmsg`.
-#[derive(Clone, Copy, Debug)]
-pub struct SendMsg<'a> {
-    /// IPv4 destinations as IPv4-mapped addresses.
-    pub dst: SocketAddrV6,
-    pub data: &'a [u8],
-    /// For UDP GSO: the kernel splits `data` into datagrams of this size.
-    pub segment_size: Option<u16>,
-    /// The local address to send from (IPV6_PKTINFO).
-    pub local: Option<Ipv6Addr>,
-    /// An ECN field other than the socket's default.
-    pub ecn: Option<u8>,
-}
-
-/// Send `msgs` (at most `MAX_BATCH`). Returns how many were sent, at least
-/// one; an error belongs to the first message.
-pub fn sendmmsg(socket: &UdpSocket, msgs: &[SendMsg]) -> io::Result<usize> {
+/// Send a batch (see `sys::udp`), with `sendmmsg`.
+pub fn send_batch(socket: &UdpSocket, msgs: &[SendMsg]) -> io::Result<usize> {
     assert!(
         !msgs.is_empty() && msgs.len() <= MAX_BATCH,
         "invalid batch size"

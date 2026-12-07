@@ -107,25 +107,26 @@ fn load_identity(config: &Config) -> io::Result<Identity> {
     })
 }
 
-/// The DNS client for host names: the configured servers, or those in
-/// /etc/resolv.conf, and the names in /etc/hosts, both read now.
+/// The DNS client for host names: the configured servers, or the system's,
+/// and the names in the hosts file, both read now.
 fn dns_client(config: &Config, resolved: Sender<Resolved>) -> io::Result<dns::Client> {
     let servers = if config.dns_servers.is_empty() {
-        let text = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-        dns::parse_resolv_conf(&text, |name| nix::net::if_::if_nametoindex(name).ok())
+        crate::sys::system::dns_servers()
     } else {
         config.dns_servers.clone()
     };
     if servers.is_empty() {
-        return Err(invalid(
-            "[hosts] has host names, but there are no DNS servers: set dns_servers, or add a \
-             nameserver to /etc/resolv.conf",
-        ));
+        return Err(invalid(format!(
+            "[hosts] has host names, but there are no DNS servers: set dns_servers, or configure \
+             the system's ({})",
+            crate::sys::system::DNS_SETTINGS
+        )));
     }
-    let hosts = match std::fs::read_to_string("/etc/hosts") {
+    let path = crate::sys::system::hosts_file();
+    let hosts = match std::fs::read_to_string(&path) {
         Ok(text) => dns::parse_hosts(&text),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Default::default(),
-        Err(e) => return Err(io::Error::new(e.kind(), format!("/etc/hosts: {e}"))),
+        Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
     };
     let list: Vec<String> = servers.iter().map(ToString::to_string).collect();
     log::debug!(servers = list.join(",").as_str(), hosts = hosts.len(); "DNS client ready");
@@ -161,6 +162,7 @@ mod tests {
         sign::SigningKey,
     };
     use crate::node::files::{encode_ca, encode_certificate, encode_key, encode_psk};
+    #[cfg(target_os = "linux")]
     use std::path::Path;
 
     /// A whole identity inline in the configuration, or mixed with files.
@@ -200,6 +202,7 @@ mod tests {
         let inline = config(&format!("\"\"\"\n{ca}\"\"\""));
         assert!(inline.has_inline_secrets());
         // nothing for the sandbox to check
+        #[cfg(target_os = "linux")]
         sandbox::check_files(&inline, Path::new("/nonexistent")).unwrap();
         let identity = load_identity(&inline).unwrap();
         assert_eq!(identity.certificate, cert);
@@ -214,8 +217,11 @@ mod tests {
         let mixed = config(&format!("{:?}", ca_path.display().to_string()));
         assert_eq!(mixed.ca[0].path(), Some(ca_path.as_path()));
         load_identity(&mixed).unwrap();
-        sandbox::check_files(&mixed, &dir.canonicalize().unwrap()).unwrap();
-        assert!(sandbox::check_files(&mixed, Path::new("/nonexistent")).is_err());
+        #[cfg(target_os = "linux")]
+        {
+            sandbox::check_files(&mixed, &dir.canonicalize().unwrap()).unwrap();
+            assert!(sandbox::check_files(&mixed, Path::new("/nonexistent")).is_err());
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

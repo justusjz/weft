@@ -1,9 +1,8 @@
 //! TUN device, the TUN I/O thread, and the TUN sink.
 //!
-//! A device we create is opened with `IFF_VNET_HDR` and TSO/checksum
-//! offload (via `tun-rs`), so every read and write starts with a
-//! virtio-net header. The data path itself bypasses `tun-rs` and uses plain
-//! `read`/`write` on the queue's file descriptor.
+//! A device we create on Linux is opened with `IFF_VNET_HDR` and TSO/checksum
+//! offload, so every read and write starts with a virtio-net header (see
+//! `sys::tun`).
 //!
 //! A device we're handed (Android's `VpnService`) has no headers. For one,
 //! the TUN thread puts a zeroed header in front of every packet it reads
@@ -14,8 +13,7 @@
 //! the kernel would, and writes the packet without the header.
 
 use std::{
-    io::{self, IoSlice},
-    os::fd::{AsFd, BorrowedFd, OwnedFd},
+    io,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -26,17 +24,7 @@ use std::{
 
 use arrayvec::ArrayVec;
 use crossbeam_channel::Sender;
-use nix::{
-    errno::Errno,
-    fcntl::{FcntlArg, OFlag, fcntl},
-    poll::{PollFd, PollFlags, PollTimeout, poll},
-    sys::uio::writev,
-};
-#[cfg(target_os = "linux")]
-use tun_rs::{DeviceBuilder, SyncDevice};
 
-#[cfg(target_os = "linux")]
-use crate::dataplane::netlink;
 use crate::dataplane::{
     buffer::BufferPool,
     gro::TunOffload,
@@ -46,18 +34,16 @@ use crate::dataplane::{
     segment::checksum,
     vnet::{VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_LEN, VirtioNetHdr},
 };
-#[cfg(target_os = "linux")]
+use crate::sys::tun::{self, Device};
 use crate::util::prefix::Prefix;
 use crate::util::stop::Stop;
-#[cfg(target_os = "linux")]
-use std::net::{IpAddr, Ipv4Addr};
 
 const WORK_ITEM_BYTES: usize = 64 * 1024;
 const BACKOFF: Duration = Duration::from_micros(50);
 
-/// One queue of a TUN device: its descriptor and what it supports.
+/// One queue of a TUN device, and what it supports.
 pub struct TunDevice {
-    fd: Descriptor,
+    device: Device,
     /// Every read and write starts with a virtio-net header, and reads may
     /// be superpackets (TSO).
     pub vnet_hdr: bool,
@@ -67,20 +53,13 @@ pub struct TunDevice {
     pub name: Option<String>,
 }
 
-enum Descriptor {
-    #[cfg(target_os = "linux")]
-    Created(SyncDevice),
-    Given(OwnedFd),
-}
-
 impl TunDevice {
     /// A device someone else set up, e.g. Android's `VpnService`, with
     /// its addresses and routes: plain IP packets, no virtio-net headers.
-    pub fn from_fd(fd: OwnedFd) -> io::Result<TunDevice> {
-        let flags = OFlag::from_bits_retain(fcntl(&fd, FcntlArg::F_GETFL)?);
-        fcntl(&fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn from_fd(fd: std::os::fd::OwnedFd) -> io::Result<TunDevice> {
         Ok(TunDevice {
-            fd: Descriptor::Given(fd),
+            device: Device::from_fd(fd)?,
             vnet_hdr: false,
             offload: TunOffload::None,
             name: None,
@@ -88,21 +67,8 @@ impl TunDevice {
     }
 }
 
-impl AsFd for TunDevice {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        match &self.fd {
-            #[cfg(target_os = "linux")]
-            Descriptor::Created(device) => device.as_fd(),
-            Descriptor::Given(fd) => fd.as_fd(),
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
 /// Create the TUN device with `queues` queues (each a separate descriptor,
-/// for a separate I/O thread), and `addresses` (from our
-/// certificate). Fails if offloading isn't available, since the data plane
-/// relies on virtio-net headers.
+/// for a separate I/O thread), and `addresses` (from our certificate).
 pub fn create_device(
     name: Option<&str>,
     addresses: &[Prefix],
@@ -110,66 +76,24 @@ pub fn create_device(
     mtu: u16,
     queues: usize,
 ) -> io::Result<Vec<Arc<TunDevice>>> {
-    let mut builder = DeviceBuilder::new()
-        .mtu(mtu)
-        .offload(true)
-        .multi_queue(queues > 1);
-    // the builder takes one IPv4 address; further ones are added below
-    let ipv4: Vec<(Ipv4Addr, u8)> = addresses
-        .iter()
-        .filter_map(|n| match n.addr() {
-            IpAddr::V4(a) => Some((a, n.len())),
-            IpAddr::V6(_) => None,
-        })
-        .collect();
-    if let Some(&(addr, len)) = ipv4.first() {
-        builder = builder.ipv4(addr, len, None);
-    }
-    for network in addresses {
-        if let IpAddr::V6(addr) = network.addr() {
-            builder = builder.ipv6(addr, network.len());
-        }
-    }
-    if let Some(name) = name {
-        builder = builder.name(name);
-    }
-    let first = builder.build_sync()?;
-    for &(addr, len) in ipv4.iter().skip(1) {
-        netlink::add_ipv4_address(first.if_index()?, addr, len)?;
-    }
-    for &route in routes {
-        netlink::add_route(first.if_index()?, route).map_err(|e| {
-            io::Error::new(e.kind(), format!("can't add the route to {route}: {e}"))
-        })?;
-    }
-    if !first.tcp_gso() {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "TUN offload (IFF_VNET_HDR with TSO) is not available",
-        ));
-    }
-    let name = first.name()?;
-    let offload = if first.udp_gso() {
-        TunOffload::TcpUdp
-    } else {
-        TunOffload::Tcp
+    let created = tun::create(name, addresses, routes, mtu, queues)?;
+    let offload = match (created.vnet_hdr, created.udp_offload) {
+        (false, _) => TunOffload::None,
+        (true, false) => TunOffload::Tcp,
+        (true, true) => TunOffload::TcpUdp,
     };
-    let mut all = Vec::with_capacity(queues);
-    for _ in 1..queues {
-        all.push(first.try_clone()?);
-    }
-    all.insert(0, first);
-    all.into_iter()
+    Ok(created
+        .queues
+        .into_iter()
         .map(|device| {
-            device.set_nonblocking(true)?;
-            Ok(Arc::new(TunDevice {
-                fd: Descriptor::Created(device),
-                vnet_hdr: true,
+            Arc::new(TunDevice {
+                device,
+                vnet_hdr: created.vnet_hdr,
                 offload,
-                name: Some(name.clone()),
-            }))
+                name: Some(created.name.clone()),
+            })
         })
-        .collect()
+        .collect())
 }
 
 /// The I/O thread for one TUN queue: reads packets and dispatches them as
@@ -284,36 +208,20 @@ impl<'n, 'a> TunInput<'n, 'a> {
         } else {
             VIRTIO_NET_HDR_LEN
         };
-        loop {
-            match nix::unistd::read(&*self.device, &mut buf.spare_mut()[offset..]) {
-                Ok(n) => {
-                    buf.spare_mut()[..offset].fill(0);
-                    buf.set_len(offset + n);
-                    return Ok(Some(Message {
-                        buf,
-                        meta: MessageMeta::Tun,
-                    }));
-                }
-                Err(Errno::EAGAIN) => return Ok(None),
-                Err(Errno::EINTR) => continue,
-                Err(err) => return Err(err.into()),
-            }
-        }
+        let Some(n) = self.device.device.read(&mut buf.spare_mut()[offset..])? else {
+            return Ok(None);
+        };
+        buf.spare_mut()[..offset].fill(0);
+        buf.set_len(offset + n);
+        Ok(Some(Message {
+            buf,
+            meta: MessageMeta::Tun,
+        }))
     }
 
     /// Wait until the device is readable, or we're stopped.
     fn wait_readable(&self) -> io::Result<()> {
-        let mut fds = [
-            PollFd::new(self.device.as_fd(), PollFlags::POLLIN),
-            PollFd::new(self.stop.as_fd(), PollFlags::POLLIN),
-        ];
-        loop {
-            match poll(&mut fds, PollTimeout::NONE) {
-                Ok(_) => return Ok(()),
-                Err(Errno::EINTR) => continue,
-                Err(err) => return Err(err.into()),
-            }
-        }
+        self.device.device.wait_readable(self.stop.event())
     }
 }
 
@@ -341,32 +249,15 @@ impl Sink for TunSink {
         for output in outputs {
             for record in output.records() {
                 let written = if self.device.vnet_hdr {
-                    write_packet(&*self.device, &[record])
+                    self.device.device.write(&[record])
                 } else {
-                    write_plain(&*self.device, record)
+                    write_plain(&self.device.device, record)
                 };
-                // e.g. the kernel rejected the packet, or the queue is full
-                // (EAGAIN on the non-blocking descriptor): drop it
+                // e.g. the system rejected the packet, or the queue is
+                // full: drop it
                 let counter = if written { &self.written } else { &self.errors };
                 counter.fetch_add(1, Ordering::Relaxed);
             }
-        }
-    }
-}
-
-/// Write one packet, given in pieces (one `write`, or `writev` for
-/// several), retrying on `EINTR`. Returns whether it was written.
-fn write_packet(fd: &impl AsFd, pieces: &[&[u8]]) -> bool {
-    let slices: ArrayVec<IoSlice, 3> = pieces.iter().map(|p| IoSlice::new(p)).collect();
-    loop {
-        let result = match pieces {
-            [packet] => nix::unistd::write(fd, packet),
-            _ => writev(fd, &slices),
-        };
-        match result {
-            Ok(_) => return true,
-            Err(Errno::EINTR) => continue,
-            Err(_) => return false,
         }
     }
 }
@@ -375,7 +266,7 @@ fn write_packet(fd: &impl AsFd, pieces: &[&[u8]]) -> bool {
 /// partial checksum (`NEEDS_CSUM`), then write the packet alone. A
 /// superpacket can't be written to such a device, and is dropped (the
 /// receive path never makes one for it).
-fn write_plain(fd: &impl AsFd, record: &[u8]) -> bool {
+fn write_plain(device: &Device, record: &[u8]) -> bool {
     let Ok(hdr) = VirtioNetHdr::decode(record) else {
         return false;
     };
@@ -384,7 +275,7 @@ fn write_plain(fd: &impl AsFd, record: &[u8]) -> bool {
         return false;
     }
     if hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM == 0 {
-        return write_packet(fd, &[packet]);
+        return device.write(&[packet]);
     }
     // The checksum field holds the pseudo-header sum: summing from
     // csum_start over the rest of the packet includes it. Like the kernel,
@@ -399,10 +290,11 @@ fn write_plain(fd: &impl AsFd, record: &[u8]) -> bool {
         0 => 0xffff,
         sum => sum,
     };
-    write_packet(fd, &[&packet[..at], &sum.to_be_bytes(), &packet[at + 2..]])
+    device.write(&[&packet[..at], &sum.to_be_bytes(), &packet[at + 2..]])
 }
 
-#[cfg(test)]
+// The tests use a socket pair as a device without headers.
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod tests {
     use super::*;
     use crate::dataplane::{
@@ -411,8 +303,9 @@ mod tests {
         segment::{pseudo_header_sum, set_ipv4_header_checksum},
     };
     use crossbeam_channel::bounded;
+    use nix::errno::Errno;
     use nix::sys::socket::{AddressFamily, MsgFlags, SockFlag, SockType, recv, send, socketpair};
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, OwnedFd};
 
     /// A device without headers, and the other end of it: a socket pair
     /// that keeps packets apart, like a TUN device.

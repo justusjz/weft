@@ -5,8 +5,8 @@
 //! about unused code: in a library, everything public counts as used.
 
 // Unsafe code is only allowed where it's encapsulated behind a safe API:
-// the reorder ring (util::reorder), the UDP system calls
-// (dataplane::udp_sys), seccomp's log mode (node::sandbox::notify) and the
+// the reorder ring (util::reorder), the system calls of the backends in
+// sys (sys::linux::udp, sys::windows), seccomp's log mode (node::sandbox::notify) and the
 // vendored C code of eFrodoKEM, HQC and sntrup (controlplane::frodo,
 // controlplane::hqc, controlplane::sntrup, and controlplane::valgrind for
 // their constant-time check).
@@ -18,6 +18,7 @@
 mod controlplane;
 mod dataplane;
 mod node;
+mod sys;
 mod util;
 
 #[cfg(all(feature = "insecure-test-mode", target_os = "linux"))]

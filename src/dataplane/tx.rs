@@ -1319,6 +1319,9 @@ mod tests {
         assert!(checksum_valid_after_extension(&got[0].1));
     }
 
+    // with extension headers, tun-rs splits it: only Linux devices make
+    // superpackets
+    #[cfg(target_os = "linux")]
     #[test]
     fn splits_with_extension_headers() {
         let mut s = setup();
