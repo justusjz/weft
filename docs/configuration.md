@@ -122,9 +122,7 @@ the Windows Firewall applies to traffic through it besides Weft's own rules. `/e
 `dns_servers`), and there is no reload: Ctrl-C, Ctrl-Break or closing the console stops Weft.
 Windows has no `SO_REUSEPORT` and Wintun has one queue, so `udp_sockets` and `tun_queues` must be
 1. It reports no ICMP Packet Too Big
-messages to applications, so path MTU discovery relies on probing alone. And it doesn't let
-applications send CE: a Windows relay drops the datagrams it would mark CE instead, which tells
-the endpoints about the congestion just as well, at the cost of a retransmission.
+messages to applications, so path MTU discovery relies on probing alone.
 
 On macOS (experimental, tested only in CI so far), the same holds for `lock_memory` and `sandbox`:
 both must be `false` (macOS encrypts its swap, so keys swapped out aren't readable from the disk).

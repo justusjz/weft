@@ -42,10 +42,6 @@ use windows_sys::{
 use super::wait::readable;
 use crate::sys::udp::{ECN_ECT0, MAX_BATCH, QueuedError, RecvMeta, SendError, SendMsg};
 
-/// Windows refuses to let applications send CE (`WSAEINVAL`); ECT(0) and
-/// ECT(1) are fine.
-pub const CAN_SEND_CE: bool = false;
-
 /// Windows has no `SO_REUSEPORT` that spreads peers across sockets.
 pub const MAX_SOCKETS: Option<usize> = Some(1);
 
@@ -465,7 +461,7 @@ fn send_one(socket: &UdpSocket, msg: &SendMsg) -> io::Result<()> {
         }
     }
     // the socket has no default ECN field: every datagram says it
-    let ecn = u32::from(msg.ecn.unwrap_or(ECN_ECT0));
+    let ecn = u32::from(ECN_ECT0);
     let (level, kind) = if v4 {
         (IPPROTO_IP, IP_ECN)
     } else {

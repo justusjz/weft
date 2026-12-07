@@ -28,8 +28,6 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use crate::sys::udp::{ECN_ECT0, MAX_BATCH, QueuedError, RecvMeta, SendError, SendMsg, TooBig};
 use crate::sys::unix::cmsg::{ControlBuffer, bytes, control_messages, write_control};
 
-pub const CAN_SEND_CE: bool = true;
-
 /// `SO_REUSEPORT` spreads peers across any number of sockets.
 pub const MAX_SOCKETS: Option<usize> = None;
 
@@ -334,7 +332,7 @@ pub fn send_batch(socket: &UdpSocket, msgs: &[SendMsg]) -> io::Result<usize> {
         hdr.msg_namelen = mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
         hdr.msg_iov = &raw mut iovs[i];
         hdr.msg_iovlen = 1;
-        let mut cmsgs = ArrayVec::<(i32, i32, ArrayVec<u8, 20>), 3>::new();
+        let mut cmsgs = ArrayVec::<(i32, i32, ArrayVec<u8, 20>), 2>::new();
         if let Some(size) = msg.segment_size {
             cmsgs.push((libc::SOL_UDP, libc::UDP_SEGMENT, bytes(&size.to_ne_bytes())));
         }
@@ -343,16 +341,6 @@ pub fn send_batch(socket: &UdpSocket, msgs: &[SendMsg]) -> io::Result<usize> {
             let mut info = bytes(&local.octets());
             info.extend(0u32.to_ne_bytes());
             cmsgs.push((libc::IPPROTO_IPV6, libc::IPV6_PKTINFO, info));
-        }
-        if let Some(ecn) = msg.ecn {
-            // IPv4 destinations go through the IPv4 stack
-            let (level, kind) = if msg.dst.ip().to_ipv4_mapped().is_some() {
-                (libc::IPPROTO_IP, libc::IP_TOS)
-            } else {
-                (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
-            };
-            let value: libc::c_int = ecn.into();
-            cmsgs.push((level, kind, bytes(&value.to_ne_bytes())));
         }
         write_control(hdr, &mut controls[i], &cmsgs);
     }

@@ -24,9 +24,9 @@
 //! which the I/O thread reads and passes on to the control thread.
 //!
 //! ECN: every datagram is sent as ECT(0), whatever the packet inside says,
-//! so that the outer header reveals nothing about it (relays may ask for CE
-//! per send group). The ECN field of received datagrams is passed on, so
-//! that congestion marks reach the packets inside (see `rx`).
+//! so that the outer header reveals nothing about it (relays pass marks on
+//! inside the tunnel, see `relay`). The ECN field of received datagrams is
+//! passed on, so that congestion marks reach the packets inside (see `rx`).
 
 use std::{
     io, mem,
@@ -382,10 +382,6 @@ impl<'n, 'a> UdpInput<'n, 'a> {
 pub struct UdpSinkStats {
     pub sent_groups: AtomicU64,
     pub errors: AtomicU64,
-    /// Send groups a relay should have marked CE, dropped instead where
-    /// the system can't send CE (Windows): like a router that can't mark,
-    /// so that the congestion signal still reaches the endpoints.
-    pub ce_dropped: AtomicU64,
 }
 
 /// Sends send groups from outputs through a UDP socket, one message with
@@ -404,8 +400,6 @@ struct Outgoing<'a> {
     dst: UdpEndpoint,
     data: &'a [u8],
     segment_size: Option<u16>,
-    /// An ECN field other than the socket's default ECT(0).
-    ecn: Option<u8>,
 }
 
 impl UdpSink {
@@ -424,7 +418,6 @@ impl UdpSink {
             dst,
             data,
             segment_size: None,
-            ecn: None,
         });
         self.send_batch(&mut batch);
     }
@@ -438,10 +431,6 @@ impl UdpSink {
         let mut batch = ArrayVec::<Outgoing, SEND_BATCH>::new();
         for record in output.records() {
             let group = SendGroup::parse(record);
-            if group.ecn == Some(ECN_CE) && !sys_udp::CAN_SEND_CE {
-                self.stats.ce_dropped.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
             let size = group.segment_size as usize;
             if (group.gso && self.gso.load(Ordering::Relaxed)) || group.datagrams.len() <= size {
                 if batch.is_full() {
@@ -451,7 +440,6 @@ impl UdpSink {
                     dst: group.dst,
                     data: group.datagrams,
                     segment_size: (group.datagrams.len() > size).then_some(group.segment_size),
-                    ecn: group.ecn,
                 });
             } else {
                 for datagram in group.datagrams.chunks(size) {
@@ -462,7 +450,6 @@ impl UdpSink {
                         dst: group.dst,
                         data: datagram,
                         segment_size: None,
-                        ecn: group.ecn,
                     });
                 }
             }
@@ -482,7 +469,6 @@ impl UdpSink {
                 data: out.data,
                 segment_size: out.segment_size,
                 local: out.dst.local.map(socket_ip),
-                ecn: out.ecn,
             })
             .collect();
         let count = batch.len();
@@ -516,7 +502,6 @@ impl UdpSink {
                         dst: out.dst.remote.into(),
                         data: out.data,
                         segment_size: out.segment_size,
-                        ecn: out.ecn,
                     });
                     too_big |= self.send_batch(&mut retry);
                 }
@@ -536,7 +521,6 @@ impl UdpSink {
                             dst: out.dst,
                             data: datagram,
                             segment_size: None,
-                            ecn: out.ecn,
                         });
                     }
                     if !single.is_empty() {
@@ -841,29 +825,16 @@ mod tests {
     }
 
     #[test]
-    fn ecn_marks_per_send_group() {
+    fn sends_ect0() {
         for ip in ["127.0.0.1", "[::1]"] {
             let mut lb = loopback(ip);
-            let plain = output(lb.output_pool, lb.dst.into(), &datagrams(3, 500, 100));
-            let mut marked = output(lb.output_pool, lb.dst.into(), &datagrams(3, 500, 100));
-            crate::dataplane::tx::set_ecn(
-                &mut marked.last_mut().unwrap()[..SEND_HEADER_LEN],
-                ECN_CE,
-            );
-            lb.sink.write(&mut [plain, marked].into_iter());
-            // where CE can't be sent, the marked group is dropped instead
-            let (expected, dropped): (&[u8], u64) = if sys_udp::CAN_SEND_CE {
-                (&[ECN_ECT0, ECN_ECT0, ECN_ECT0, ECN_CE, ECN_CE, ECN_CE], 0)
-            } else {
-                (&[ECN_ECT0, ECN_ECT0, ECN_ECT0], 1)
-            };
-            let ecns: Vec<u8> = receive_with_ecn(&mut lb, expected.len())
+            let out = output(lb.output_pool, lb.dst.into(), &datagrams(3, 500, 100));
+            lb.sink.write(&mut [out].into_iter());
+            let ecns: Vec<u8> = receive_with_ecn(&mut lb, 3)
                 .into_iter()
                 .map(|(_, ecn, _)| ecn)
                 .collect();
-            assert_eq!(ecns, expected, "{ip}");
-            assert_eq!(lb.sink.stats.ce_dropped.load(Ordering::Relaxed), dropped);
-            assert_eq!(lb.sink.stats.errors.load(Ordering::Relaxed), 0);
+            assert_eq!(ecns, [ECN_ECT0; 3], "{ip}");
         }
     }
 

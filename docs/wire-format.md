@@ -940,7 +940,10 @@ classic congestion control can handle.
 When a data packet arrives marked CE (congestion experienced) in its outer header, the receiver
 passes the mark on to the IP packet inside if that is ECN-capable (ECT(0) or ECT(1)), and drops it
 otherwise, as RFC 6040 requires: the congested router would have dropped it, had it known. A relay
-that receives a relayed datagram marked CE sends it on marked CE as well.
+that receives a relayed datagram marked CE passes the mark on inside its tunnel to the receiver,
+as the payload type `0x23` (see Relayed Datagrams), not in the outer header: so the outer header
+of the second hop shows only that hop's congestion, and relays work where the system doesn't let
+applications send CE (Windows).
 
 This costs a little efficiency for flows that aren't ECN-capable: their packets are dropped
 behind the bottleneck instead of at it.
@@ -983,11 +986,11 @@ values are used for internal messages:
 | `6`         | IPv6 packet, unmodified                                              |
 | `1`         | Control message: the first byte is `0x10`, followed by a CBOR payload |
 | `0`         | Reserved for IPv6 packets with compressed headers                    |
-| `2`         | Relayed datagram: `0x20` (forward) or `0x21` (deliver), see Relays    |
+| `2`         | Relayed datagram: `0x20` (forward), `0x21` or `0x23` (deliver), see Relays |
 | `3`         | Fragment of an IPv6 packet: `0x30` or `0x31`, see Path MTU           |
 
 All other values are invalid, and such packets are dropped. For control messages, the low nibble
-of the first byte must be zero; for relayed datagrams and fragments, it is 0 or 1. An empty
+of the first byte must be zero; for relayed datagrams, it is 0, 1 or 3; for fragments, 0 or 1. An empty
 payload is a keepalive (see Lifecycle).
 
 #### Padding
@@ -1183,10 +1186,18 @@ datagram), carried in the payload of data packets of the tunnels A–R and R–B
 ```
 A → R:  0x20 | B (16 bytes) | length (2 bytes) | inner datagram      ("forward to B")
 R → B:  0x21 | A (16 bytes) | length (2 bytes) | inner datagram      ("from A")
+R → B:  0x23 | A (16 bytes) | length (2 bytes) | inner datagram      ("from A, marked CE")
 ```
 
 The length is that of the inner datagram, little-endian; the outer payload is padded like any
 other (see Padding).
+
+R delivers with `0x23` if the datagram from A arrived marked CE in its outer header (see ECN), and
+with `0x21` otherwise. B treats `0x23` like a CE mark in the outer header of the datagram from R:
+it passes the mark on to the inner packet (or drops it, if that isn't ECN-capable). The low nibble
+is a type, not a set of flags: `0x22` (forward, marked CE) means nothing, since A sends its
+datagrams unmarked, and is invalid like `0x24` to `0x2f`. Older receivers drop `0x23`, which tells
+the endpoints about the congestion just as well, at the cost of a retransmission.
 
 R learns A's address from the tunnel the datagram arrived on. It can't read or change inner data
 packets; inner handshake packets are public anyway. B handles the inner datagram as if it had arrived over UDP, with "A through R"

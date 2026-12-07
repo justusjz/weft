@@ -58,7 +58,7 @@ const IPV4_MIN_HEADER_LEN: usize = 20;
 /// | 19     | 2    | segment size (LE)                             |
 /// | 21     | 1    | local address family: 0 (none), 4 or 6        |
 /// | 22     | 1    | flags: 1 = no GSO (send datagrams one by one) |
-/// | 23     | 1    | ECN field to send with, plus 0x80; 0: default |
+/// | 23     | 1    | reserved (0)                                  |
 /// | 24     | 16   | local address (IPv4 in the first four)        |
 pub const SEND_HEADER_LEN: usize = 40;
 /// The kernel's limit on segments per UDP GSO send.
@@ -83,8 +83,6 @@ pub struct SendGroup<'a> {
     /// Whether they may be sent with GSO. Relayed datagrams may exceed the
     /// path MTU, which the kernel rejects for GSO (but fragments otherwise).
     pub gso: bool,
-    /// The ECN field to send with, if not the default ECT(0).
-    pub ecn: Option<u8>,
 }
 
 impl<'a> SendGroup<'a> {
@@ -103,7 +101,6 @@ impl<'a> SendGroup<'a> {
         SendGroup {
             dst: UdpEndpoint::new(remote, ip(header[21], &header[24..40])),
             gso: header[22] & SEND_FLAG_NO_GSO == 0,
-            ecn: (header[23] & SEND_ECN_SET != 0).then_some(header[23] & 3),
             segment_size: u16::from_le_bytes([header[19], header[20]]),
             datagrams,
         }
@@ -111,12 +108,6 @@ impl<'a> SendGroup<'a> {
 }
 
 const SEND_FLAG_NO_GSO: u8 = 1;
-const SEND_ECN_SET: u8 = 0x80;
-
-/// Send a group with this ECN field instead of the default ECT(0).
-pub(crate) fn set_ecn(header: &mut [u8], ecn: u8) {
-    header[23] = SEND_ECN_SET | (ecn & 3);
-}
 
 /// Mark a send group as not to be sent with GSO.
 pub(crate) fn disable_gso(header: &mut [u8]) {

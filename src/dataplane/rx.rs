@@ -23,7 +23,9 @@ use crate::dataplane::{
     firewall::{Conntrack, Sides, Verdict, check_inbound},
     fragment::{self, Outcome, Reassembly},
     icmp,
-    relay::{DELIVER, FORWARD, RELAY_HEADER_LEN, RelayState, parse_payload, push_wrapped},
+    relay::{
+        DELIVER, DELIVER_CE, FORWARD, RELAY_HEADER_LEN, RelayState, parse_payload, push_wrapped,
+    },
     tx::seal_payload,
     udp::{ECN_CE, ECN_NOT_ECT},
 };
@@ -616,10 +618,12 @@ fn relay(
                 if forward.is_none() {
                     *forward = Output::new(pool);
                 }
-                forward.as_mut().is_some_and(|out| {
-                    // a congestion mark on the way here travels on
-                    push_wrapped(out, target, dst, DELIVER, from, inner, ce, tick)
-                })
+                // a congestion mark on the way here travels on, inside
+                // the tunnel (the outer header stays ECT(0))
+                let kind = if ce { DELIVER_CE } else { DELIVER };
+                forward
+                    .as_mut()
+                    .is_some_and(|out| push_wrapped(out, target, dst, kind, from, inner, tick))
             });
             if sent == Some(true) {
                 ctx.stats.relayed += 1;
@@ -632,12 +636,14 @@ fn relay(
                 report_too_big(tunnel, peer, size, ctx);
             }
         }
-        DELIVER if ctx.relay.accepts(tunnel.peer_overlay(), peer) => {
+        DELIVER | DELIVER_CE if ctx.relay.accepts(tunnel.peer_overlay(), peer) => {
             // `peer` sent it; answers go back through the same relay
             let src = Endpoint::Relay {
                 relay: tunnel.peer_overlay(),
                 peer,
             };
+            // congestion on either hop
+            let ce = ce || kind == DELIVER_CE;
             handle_datagram(src, ce, inner, output, gro, ctx);
         }
         _ => ctx.stats.relay_dropped += 1,
@@ -1421,10 +1427,31 @@ mod tests {
         run_ecn(&mut s, endpoint(), &d, None, ECN_CE);
         let d = [seal(&s, &forward(b"unmarked"))];
         run_ecn(&mut s, endpoint(), &d, None, ECN_ECT0);
-        let forwarded = s.forwarded.0.lock().unwrap();
-        let ecns: Vec<Option<u8>> = forwarded.iter().map(|r| SendGroup::parse(r).ecn).collect();
-        assert_eq!(ecns, [Some(ECN_CE), None]);
         assert_eq!(s.stats.relayed, 2);
+        // the mark travels inside the tunnel to the target, as the type
+        // of the relay payload
+        let target_side = DataTunnel::new(DataTunnelParams {
+            id: TunnelId::from_raw(23),
+            remote_id: TunnelId::from_raw(21),
+            peer_overlay: US,
+            addresses: vec![US.into()],
+            routed: vec![],
+            endpoint: endpoint(),
+            algorithm: AeadAlgorithm::ChaCha20Poly1305,
+            send_key: Zeroizing::new([6; KEY_LEN]),
+            recv_key: Zeroizing::new([5; KEY_LEN]),
+            max_ciphertext_len: 1400,
+            rules: crate::dataplane::firewall::PeerRules::allow_all(),
+        });
+        let forwarded = s.forwarded.0.lock().unwrap();
+        let kinds: Vec<u8> = forwarded
+            .iter()
+            .map(|r| {
+                let mut datagram = SendGroup::parse(r).datagrams.to_vec();
+                target_side.open(&mut datagram).unwrap()[0]
+            })
+            .collect();
+        assert_eq!(kinds, [DELIVER_CE, DELIVER]);
     }
 
     #[test]
@@ -1499,6 +1526,39 @@ mod tests {
                 peer: Q
             })
         );
+
+        // a mark on the way to the relay, as DELIVER_CE, or on the way
+        // from it, outside: both reach ECN-capable packets
+        let marked = |ecn: u8| {
+            let mut packet = ipv6_packet_to(Q, US, b"ecn");
+            set_ecn(&mut packet, ecn);
+            let mut inner = vec![0u8; HEADER_LEN];
+            inner.extend_from_slice(&packet);
+            inner.extend_from_slice(&[0u8; TAG_LEN]);
+            q_side.seal(q_side.reserve_counters(1).unwrap(), &mut inner, true);
+            inner
+        };
+        let d = [
+            seal(&s, &relay_payload(DELIVER_CE, Q, &marked(ECN_ECT0))),
+            seal(&s, &relay_payload(DELIVER_CE, Q, &marked(ECN_NOT_ECT))),
+            seal(&s, &relay_payload(DELIVER, Q, &marked(ECN_ECT0))),
+        ];
+        run(&mut s, endpoint(), &d, None);
+        let d = [seal(&s, &relay_payload(DELIVER, Q, &marked(ECN_ECT0)))];
+        run_ecn(&mut s, endpoint(), &d, None, ECN_CE);
+        let got: Vec<u8> = captured(&s)[1..]
+            .iter()
+            .map(|p| ecn(&p[VIRTIO_NET_HDR_LEN..]))
+            .collect();
+        assert_eq!(got, [ECN_CE, ECN_ECT0, ECN_CE]);
+        assert_eq!((s.stats.ce_marked, s.stats.ce_dropped), (2, 1));
+        // forward with a mark makes no sense: invalid, like 0x24 and above
+        let d = [
+            seal(&s, &relay_payload(0x22, Q, &marked(ECN_ECT0))),
+            seal(&s, &relay_payload(0x24, Q, &marked(ECN_ECT0))),
+        ];
+        run(&mut s, endpoint(), &d, None);
+        assert_eq!(captured(&s).len(), 4);
     }
 
     #[test]

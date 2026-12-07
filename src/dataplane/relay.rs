@@ -4,7 +4,9 @@
 //! A to the relay R with the payload `0x20 | B | length | datagram`
 //! ("forward to B"), and from R to B with `0x21 | A | length | datagram`
 //! ("from A"), padded like any payload. The inner datagram is A's and B's
-//! own handshake or data packet; R can't read the data packets.
+//! own handshake or data packet; R can't read the data packets. If the
+//! datagram from A arrived marked CE, R delivers it as `0x23` instead, so
+//! that the mark reaches B without showing in the outer header.
 
 use std::{
     net::Ipv6Addr,
@@ -20,14 +22,16 @@ use crate::dataplane::{
     pipeline::Output,
     table::TunnelTable,
     tunnel::{DataTunnel, HEADER_LEN, is_zero},
-    tx::{MAX_GSO_BYTES, SEND_HEADER_LEN, disable_gso, set_ecn, write_send_header},
-    udp::ECN_CE,
+    tx::{MAX_GSO_BYTES, SEND_HEADER_LEN, disable_gso, write_send_header},
 };
 
 /// Payload type: forward the datagram to the overlay address that follows.
 pub const FORWARD: u8 = 0x20;
 /// Payload type: a datagram from the overlay address that follows.
 pub const DELIVER: u8 = 0x21;
+/// Payload type: like `DELIVER`, and the datagram arrived at the relay
+/// marked CE (congestion experienced).
+pub const DELIVER_CE: u8 = 0x23;
 /// The type byte, the overlay address and the inner datagram's length.
 pub const RELAY_HEADER_LEN: usize = 1 + 16 + 2;
 /// Where the length is in the relay header.
@@ -315,7 +319,6 @@ pub fn push_wrapped(
     kind: u8,
     peer: Ipv6Addr,
     inner: &[u8],
-    ce: bool,
     tick: u64,
 ) -> bool {
     let len = wrapped_len(relay, inner.len());
@@ -331,9 +334,6 @@ pub fn push_wrapped(
     let (header, datagram) = record.split_at_mut(SEND_HEADER_LEN);
     write_send_header(header, dst, len);
     disable_gso(header);
-    if ce {
-        set_ecn(header, ECN_CE);
-    }
     datagram[PREFIX..PREFIX + inner.len()].copy_from_slice(inner);
     seal_for_relay(relay, kind, peer, datagram, inner.len(), counter);
     relay.touch_tx(tick, true);

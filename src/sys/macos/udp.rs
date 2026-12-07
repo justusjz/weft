@@ -28,9 +28,6 @@ use socket2::{Domain, Protocol, SockAddr, SockAddrStorage, Socket, Type};
 use crate::sys::udp::{ECN_ECT0, MAX_BATCH, QueuedError, RecvMeta, SendError, SendMsg};
 use crate::sys::unix::cmsg::{ControlBuffer, bytes, control_messages, write_control};
 
-/// macOS lets applications send CE.
-pub const CAN_SEND_CE: bool = true;
-
 /// macOS's `SO_REUSEPORT` doesn't spread peers across sockets.
 pub const MAX_SOCKETS: Option<usize> = Some(1);
 
@@ -322,20 +319,12 @@ fn send_one(socket: &UdpSocket, msg: &SendMsg) -> io::Result<()> {
     hdr.msg_namelen = mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
     hdr.msg_iov = &raw mut iov;
     hdr.msg_iovlen = 1;
-    let mut cmsgs = ArrayVec::<(i32, i32, ArrayVec<u8, 20>), 3>::new();
+    let mut cmsgs = ArrayVec::<(i32, i32, ArrayVec<u8, 20>), 1>::new();
     if let Some(local) = msg.local {
         // in6_pktinfo: the address, then the interface index (0: any)
         let mut info = bytes(&local.octets());
         info.extend(0u32.to_ne_bytes());
         cmsgs.push((libc::IPPROTO_IPV6, libc::IPV6_PKTINFO, info));
-    }
-    if let Some(ecn) = msg.ecn {
-        let value: libc::c_int = ecn.into();
-        cmsgs.push((
-            libc::IPPROTO_IPV6,
-            libc::IPV6_TCLASS,
-            bytes(&value.to_ne_bytes()),
-        ));
     }
     let mut control = ControlBuffer::default();
     write_control(&mut hdr, &mut control, &cmsgs);

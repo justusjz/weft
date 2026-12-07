@@ -977,7 +977,7 @@ impl<'n, 'a> Control<'n, 'a> {
                         return None;
                     };
                     let mut output = Output::new(self.shared.output_pool)?;
-                    push_wrapped(&mut output, tunnel, dst, FORWARD, peer, packet, false, tick)
+                    push_wrapped(&mut output, tunnel, dst, FORWARD, peer, packet, tick)
                         .then_some(output)
                 });
                 if let Some(Some(output)) = sent {
