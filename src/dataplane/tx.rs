@@ -162,6 +162,8 @@ pub struct TxStats {
     pub bad_source: u64,
     /// Neither IPv4 nor IPv6.
     pub unsupported: u64,
+    /// To a multicast or broadcast address.
+    pub not_unicast: u64,
     /// The tunnel is closed or reached its packet limit.
     pub closed: u64,
     /// Output buffer pool exhausted or output full.
@@ -454,6 +456,13 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
     };
     if !ctx.addressing.is_local(src) {
         ctx.stats.bad_source += 1;
+        return;
+    }
+    // the overlay has no multicast or broadcast: no peer to look up for
+    // them (Windows sends to ff02::1 on every new adapter, and services to
+    // the broadcast address of an IPv4 network as it comes up)
+    if !ctx.addressing.is_unicast(dst) {
+        ctx.stats.not_unicast += 1;
         return;
     }
     let (table, conntrack, tick) = (ctx.table, ctx.conntrack, ctx.tick);
@@ -1196,10 +1205,10 @@ mod tests {
             pending: &s.pending,
             output_pool: s.output_pool,
             control: &s.control_tx,
-            addressing: Box::leak(Box::new(Addressing::own(PrefixSet::new([
-                Prefix::host(US),
-                Prefix::host(US_V4),
-            ])))),
+            addressing: Box::leak(Box::new(
+                Addressing::own(PrefixSet::new([Prefix::host(US), Prefix::host(US_V4)]))
+                    .with_broadcasts(&[Prefix::new(US_V4.into(), 24).unwrap()]),
+            )),
             scratch: &mut vec![0; crate::dataplane::tx::FRAGMENT_SCRATCH],
             side: None,
             tick: 3,
@@ -1920,6 +1929,32 @@ mod tests {
             Ok(ControlEvent::NeedTunnel { overlay: other })
         );
         assert!(s.pending.contains(&other));
+    }
+
+    /// No peer is looked up for multicast and broadcast destinations.
+    #[test]
+    fn drops_multicast_and_broadcast() {
+        let mut s = setup();
+        let broadcast = Ipv4Addr::from(u32::from(US_V4) | 0xff);
+        run(
+            &mut s,
+            &[
+                (no_offload(), ipv6(US, "ff02::1".parse().unwrap(), 58, b"x")),
+                (
+                    no_offload(),
+                    ipv4(US_V4, Ipv4Addr::new(224, 0, 0, 251), 17, b"x", true),
+                ),
+                (
+                    no_offload(),
+                    ipv4(US_V4, Ipv4Addr::BROADCAST, 17, b"x", true),
+                ),
+                (no_offload(), ipv4(US_V4, broadcast, 17, b"x", true)),
+            ],
+        );
+        assert!(received(&s).is_empty());
+        assert_eq!(s.stats.not_unicast, 4);
+        assert_eq!(s.stats.pending, 0);
+        assert!(s.control_rx.try_recv().is_err());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Which addresses packets may have: our own, the networks behind us that
 //! we serve, and the networks behind other nodes that we route to.
 
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use arc_swap::ArcSwap;
 
@@ -53,6 +53,9 @@ pub struct Addressing {
     /// `local_cidrs`. Changes when the rules are reloaded.
     served: ArcSwap<PrefixSet>,
     pub routes: Routes,
+    /// The broadcast addresses of our own IPv4 networks (e.g. 10.0.0.255
+    /// for 10.0.0.3/24), which no peer has.
+    broadcasts: Vec<Ipv4Addr>,
 }
 
 impl Addressing {
@@ -61,6 +64,35 @@ impl Addressing {
             own,
             served: ArcSwap::from_pointee(served),
             routes,
+            broadcasts: Vec::new(),
+        }
+    }
+
+    /// With the broadcast addresses of our own networks: `addresses` as
+    /// our certificate has them, with their prefix lengths. /31 and /32
+    /// have none.
+    pub fn with_broadcasts(mut self, addresses: &[Prefix]) -> Addressing {
+        self.broadcasts = addresses
+            .iter()
+            .filter_map(|prefix| match prefix.addr() {
+                IpAddr::V4(addr) if prefix.len() <= 30 => {
+                    let host_bits = u32::MAX >> prefix.len();
+                    Some(Ipv4Addr::from(u32::from(addr) | host_bits))
+                }
+                _ => None,
+            })
+            .collect();
+        self
+    }
+
+    /// Whether `dst` can be a single peer's: not multicast, nor a
+    /// broadcast address (the overlay has neither).
+    pub fn is_unicast(&self, dst: IpAddr) -> bool {
+        match dst {
+            IpAddr::V6(v6) => !v6.is_multicast(),
+            IpAddr::V4(v4) => {
+                !(v4.is_multicast() || v4.is_broadcast() || self.broadcasts.contains(&v4))
+            }
         }
     }
 
@@ -98,6 +130,36 @@ mod tests {
 
     fn gw(s: &str) -> Ipv6Addr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn multicast_and_broadcast_are_not_unicast() {
+        let addresses: Vec<Prefix> = ["fd00::3/64", "10.99.0.3/24", "10.98.0.1/31", "10.97.0.1/32"]
+            .iter()
+            .map(|p| p.parse().unwrap())
+            .collect();
+        let a = Addressing::own(PrefixSet::default()).with_broadcasts(&addresses);
+        for dst in [
+            "ff02::1",
+            "ff05::1:3",
+            "224.0.0.251",
+            "239.255.255.250",
+            "255.255.255.255",
+            "10.99.0.255",
+        ] {
+            assert!(!a.is_unicast(ip(dst)), "{dst}");
+        }
+        // /31 and /32 have no broadcast address, other networks' are routed
+        for dst in [
+            "fd00::2",
+            "10.99.0.4",
+            "10.99.0.254",
+            "10.98.0.1",
+            "10.97.0.255",
+            "192.168.1.255",
+        ] {
+            assert!(a.is_unicast(ip(dst)), "{dst}");
+        }
     }
 
     #[test]

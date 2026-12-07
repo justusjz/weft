@@ -257,7 +257,8 @@ impl Prepared {
                 PrefixSet::new(addresses.iter().map(|n| Prefix::host(n.addr()))),
                 config.rules().served(),
                 Routes::new(config.routes.iter().map(|r| (r.prefix, r.via))),
-            ),
+            )
+            .with_broadcasts(addresses),
             tun_offload: devices[0].offload,
             epoch: Instant::now(),
         };
