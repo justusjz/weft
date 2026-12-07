@@ -15,14 +15,65 @@ fn main() {
     ntruprime();
 }
 
+/// Whether we build for Windows with MSVC's toolchain, where the C code is
+/// compiled with clang-cl (LLVM's MSVC-compatible driver): the vendored code
+/// needs GCC's extensions (inline assembly, attributes), which MSVC's own
+/// compiler lacks.
+fn msvc() -> bool {
+    env::var("CARGO_CFG_TARGET_ENV").unwrap() == "msvc"
+}
+
+/// A C build, with clang-cl for MSVC targets unless the environment names a
+/// compiler (the variables `cc` reads).
+fn c_build() -> cc::Build {
+    let mut build = cc::Build::new();
+    let target = env::var("TARGET").unwrap();
+    let named = [
+        "CC".to_string(),
+        "TARGET_CC".to_string(),
+        format!("CC_{target}"),
+        format!("CC_{}", target.replace('-', "_")),
+    ]
+    .iter()
+    .any(|v| env::var_os(v).is_some());
+    if msvc() && !named {
+        build.compiler("clang-cl");
+    }
+    build
+}
+
+/// A GCC-style option: clang-cl takes them behind `/clang:`.
+fn gnu_flag(build: &mut cc::Build, flag: &str) {
+    if msvc() {
+        build.flag(format!("/clang:{flag}"));
+    } else {
+        build.flag(flag);
+    }
+}
+
+/// Include `header` before each file (`-include`, clang-cl's `/FI`).
+fn force_include(build: &mut cc::Build, header: &Path) {
+    let header = header.to_str().unwrap();
+    if msvc() {
+        build.flag(format!("/FI{header}"));
+    } else {
+        build.flag("-include").flag(header);
+    }
+}
+
 /// eFrodoKEM-976-SHAKE from liboqs, with liboqs's SHA-3 (XKCP), built like
 /// liboqs builds it: on x86-64 like its default "dist" build, with the
 /// portable, AVX2 and AVX-512 code, chosen at runtime (`OQS_CPU_has_extension`
 /// in `weft/glue.c`); elsewhere portable. All symbols get Weft's prefix
 /// (`weft/namespace.h`).
+///
+/// On Windows like liboqs's Windows build: without the SHA-3 assembly
+/// (System V calling convention, ELF), so SHA-3 is portable there, and
+/// with `weft/win32/pthread.h` (see `weft/include/oqs/oqsconfig.h`).
 fn frodo() {
     let dir = Path::new("vendor/frodokem");
     let x86_64 = env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "x86_64";
+    let windows = env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows";
     let keccak = "src/common/sha3/xkcp_low/KeccakP-1600";
     let keccak4 = "src/common/sha3/xkcp_low/KeccakP-1600times4";
     let avx512 = "src/common/sha3/avx512vl_low";
@@ -52,6 +103,14 @@ fn frodo() {
         ),
     ];
     if x86_64 {
+        groups.push((
+            vec!["src/kem/frodokem/external/efrodo/efrodo976shake_avx2.c".to_string()],
+            None,
+            false,
+            true,
+        ));
+    }
+    if x86_64 && !windows {
         groups[0].0.extend([
             "src/common/sha3/avx512vl_sha3.c".to_string(),
             "src/common/sha3/avx512vl_sha3x4.c".to_string(),
@@ -60,12 +119,6 @@ fn frodo() {
             format!("{avx512}/SHA3-AVX512VL.S"),
             format!("{avx512}/SHA3-times4-AVX512VL.S"),
         ]);
-        groups.push((
-            vec!["src/kem/frodokem/external/efrodo/efrodo976shake_avx2.c".to_string()],
-            None,
-            false,
-            true,
-        ));
         groups.push((
             vec![
                 format!("{keccak}/avx2/KeccakP-1600-AVX2.S"),
@@ -78,16 +131,19 @@ fn frodo() {
     }
     let mut objects = Vec::new();
     for (sources, include, xkcp, avx2) in groups {
-        let mut build = cc::Build::new();
+        let mut build = c_build();
         build
             .std("c11")
             // like liboqs; also keeps debug builds' tests fast
             .opt_level(3)
-            // like liboqs: the assembly doesn't mark its stack non-executable
-            .flag("-Wa,--noexecstack")
-            .flag("-include")
-            .flag(dir.join("weft/namespace.h").to_str().unwrap())
             .include(dir.join("weft/include"));
+        force_include(&mut build, &dir.join("weft/namespace.h"));
+        if windows {
+            build.include(dir.join("weft/win32"));
+        } else {
+            // like liboqs: the assembly doesn't mark its stack non-executable
+            build.flag("-Wa,--noexecstack");
+        }
         if let Some(include) = include {
             build.include(dir.join(include));
         }
@@ -99,12 +155,12 @@ fn frodo() {
         }
         if avx2 {
             // only the AVX2 files, like liboqs
-            build.flag("-mavx2");
+            gnu_flag(&mut build, "-mavx2");
         }
         build.files(sources.iter().map(|s| dir.join(s)));
         objects.extend(build.compile_intermediates());
     }
-    cc::Build::new().objects(objects).compile("weft_frodo");
+    c_build().objects(objects).compile("weft_frodo");
 }
 
 /// HQC-3: the portable build everywhere, the AVX2 build on x86-64 too.
@@ -154,7 +210,7 @@ fn hqc_build(variant: &str, include_dirs: &[&str], sources: &[&str], flags: &[&s
         "weft/randombytes.c",
         "fips202/fips202.c",
     ];
-    let mut build = cc::Build::new();
+    let mut build = c_build();
     build
         .std("c99")
         // always optimized: the portable build is slow even then, and
@@ -165,10 +221,9 @@ fn hqc_build(variant: &str, include_dirs: &[&str], sources: &[&str], flags: &[&s
             "HQC_NAMESPACE_PREFIX",
             format!("weft_hqc3_{variant}").as_str(),
         )
-        .flag("-include")
-        .flag(dir.join("weft/fips202_namespace.h").to_str().unwrap())
         // Weft's own shims come first, then liboqs's
         .include(dir.join("weft"));
+    force_include(&mut build, &dir.join("weft/fips202_namespace.h"));
     for include in include_dirs {
         build.include(dir.join(include));
     }
@@ -177,7 +232,7 @@ fn hqc_build(variant: &str, include_dirs: &[&str], sources: &[&str], flags: &[&s
         .include(dir.join("pqc-hqc_hqc_common"))
         .include(dir.join("fips202"));
     for flag in flags {
-        build.flag(flag);
+        gnu_flag(&mut build, flag);
     }
     for source in sources.iter().chain(&common) {
         build.file(dir.join(source));
@@ -236,7 +291,7 @@ fn ntruprime() {
     let valgrind = env::var_os("WEFT_VALGRIND").is_some();
     if valgrind {
         println!("cargo::rustc-cfg=weft_valgrind");
-        let mut build = cc::Build::new();
+        let mut build = c_build();
         build.file(dir.join("weft/valgrind/ct.c"));
         objects.extend(build.compile_intermediates());
     }
@@ -264,7 +319,7 @@ fn ntruprime() {
                 .include(dir.join(format!("weft/ops/{op}_{primitive}")));
             if avx2 {
                 for flag in AVX2_FLAGS.iter().chain(&["-mavx2", "-mfma"]) {
-                    build.flag(flag);
+                    gnu_flag(&mut build, flag);
                 }
             }
             let mut sources: Vec<_> = std::fs::read_dir(&source_dir)
@@ -285,21 +340,21 @@ fn ntruprime() {
         build.file(dir.join(format!("cryptoint/{name}_optblocker.c")));
     }
     objects.extend(build.compile_intermediates());
-    cc::Build::new().objects(objects).compile("weft_ntruprime");
+    c_build().objects(objects).compile("weft_ntruprime");
 }
 
 /// The settings every libntruprime file is compiled with (its
 /// scripts-build/compile and compilers/ lists).
 fn ntruprime_build(dir: &Path, valgrind: bool) -> cc::Build {
-    let mut build = cc::Build::new();
+    let mut build = c_build();
     if valgrind {
         // ahead of include-build, so that its crypto_declassify.h wins
         build.include(dir.join("include-build-valgrind"));
     }
+    gnu_flag(&mut build, "-fwrapv");
+    gnu_flag(&mut build, "-fvisibility=hidden");
     build
         .opt_level(2)
-        .flag("-fwrapv")
-        .flag("-fvisibility=hidden")
         // -Wall like libntruprime; not -Wextra, which only finds the unused
         // parameters of its uniform primitive interfaces
         .extra_warnings(false)

@@ -1,0 +1,7 @@
+# Windows: link the C runtime statically, so that weft.exe runs without the
+# Visual C++ redistributable (the C code in build.rs follows this setting)
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

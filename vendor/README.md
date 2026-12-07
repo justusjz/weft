@@ -46,6 +46,15 @@ Weft's own (`weft/`):
   are always compiled with liboqs's `ADD_SYMBOL_SUFFIX` (as in its dist
   builds), since only the suffixed names can be prefixed; outside x86-64,
   `namespace.h` maps the plain names liboqs's SHA-3 calls to them.
+- `win32/pthread.h`: for Windows, which has no pthreads, `pthread_once`
+  (which liboqs's SHA-3 uses to pick its permutation once) on top of
+  Windows's `InitOnceExecuteOnce`. On the include path only there.
+
+On Windows (MSVC targets), the C code is compiled with clang-cl, since it
+needs GCC's extensions. Like liboqs's own Windows build, it leaves out the
+SHA-3 assembly (written for the System V calling convention and ELF), so
+SHA-3 is the portable code there, while Frodo's AVX2 code (C) is still
+picked at runtime.
 
 The portable, AVX2 and AVX-512 code all pass the 100 official known-answer
 tests (`eFrodoKEM/KAT/PQCkemKAT_31296_shake.rsp` of PQCrypto-LWEKE); the

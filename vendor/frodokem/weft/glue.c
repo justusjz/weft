@@ -42,6 +42,17 @@ void OQS_MEM_cleanse(void *ptr, size_t len) {
     }
 }
 
+#if defined(_WIN32)
+#include <malloc.h>
+
+void *OQS_MEM_aligned_alloc(size_t alignment, size_t size) {
+    return _aligned_malloc(size, alignment);
+}
+
+void OQS_MEM_aligned_free(void *ptr) {
+    _aligned_free(ptr);
+}
+#else
 void *OQS_MEM_aligned_alloc(size_t alignment, size_t size) {
     void *ptr = NULL;
     if (posix_memalign(&ptr, alignment, size) != 0) {
@@ -53,8 +64,9 @@ void *OQS_MEM_aligned_alloc(size_t alignment, size_t size) {
 void OQS_MEM_aligned_free(void *ptr) {
     free(ptr);
 }
+#endif
 
 void OQS_MEM_aligned_secure_free(void *ptr, size_t len) {
     OQS_MEM_cleanse(ptr, len);
-    free(ptr);
+    OQS_MEM_aligned_free(ptr);
 }
