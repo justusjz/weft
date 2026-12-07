@@ -33,7 +33,7 @@ socket2 = { version = "0.6.5", features = ["all"] }
 # The system calls of the Windows backend (src/sys/windows)
 [target.'cfg(windows)'.dependencies]
 socket2 = { version = "0.6.5", features = ["all"] }
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_System_Console", "Win32_System_IO", "Win32_System_Threading"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
 
 # The command line: on Linux and Windows (on Android, Weft is a library)
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]

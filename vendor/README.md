@@ -1,8 +1,10 @@
-# Vendored C code
+# Vendored code
 
-Weft builds these with `build.rs` (the `cc` crate; no CMake, no bindgen) and
-calls them through small safe wrappers. Each build gets its own symbol
-prefix, so that no symbol clashes with another library's.
+Weft builds the C code here with `build.rs` (the `cc` crate; no CMake, no
+bindgen) and calls it through small safe wrappers. Each build gets its own
+symbol prefix, so that no symbol clashes with another library's. Wintun, the
+TUN driver for Windows, is the exception: a signed binary, embedded as it is
+(see its section).
 
 ## eFrodoKEM (`frodokem/`)
 
@@ -164,3 +166,35 @@ To update: unpack a newer release, rerun its `configure` (no `make` needed)
 to get the generated headers, copy the same implementations (or the ones
 its `priority/` lists now prefer), and run the tests in
 `src/controlplane/sntrup.rs`.
+
+## Wintun (`wintun/`)
+
+The TUN driver for Windows, by WireGuard LLC, version 0.14.1 from
+www.wintun.net/builds/wintun-0.14.1.zip (SHA-256
+`07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51`, as
+published there). Unlike the code above, it isn't built: its signed DLLs
+are the only supported way to distribute Wintun, and Weft embeds them
+unchanged in `weft.exe` (`src/sys/windows/wintun.rs`), so that the binary
+is self-contained.
+
+Copied unchanged from the zip file:
+
+- `bin/amd64/wintun.dll` (SHA-256
+  `e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce`) and
+  `bin/arm64/wintun.dll` (SHA-256
+  `f7ba89005544be9d85231a9e0d5f23b2d15b3311667e2dad0debd344918a3f80`),
+  under the Prebuilt Binaries License in `LICENSE.txt`, which allows
+  distributing them unmodified alongside software that uses only the API
+  of `wintun.h`
+- `include/wintun.h` (GPL-2.0 OR MIT), the API Weft uses, for reference
+- `README.md`, Wintun's own
+
+At runtime, Weft writes the DLL for its architecture to
+`%ProgramData%\Weft` (a directory only Administrators and SYSTEM can
+change), checks its hash through a handle that keeps others from changing
+it, and loads it by its full path while holding that handle. A test checks
+the embedded DLL's hash against the one above.
+
+To update: download the new zip from wintun.net, check its hash against
+the one published there, copy the same files, and update the hashes here
+and in `src/sys/windows/wintun.rs`.

@@ -39,7 +39,6 @@ impl StopEvent {
     }
 
     /// Signaled once set.
-    #[allow(dead_code)] // for Wintun
     pub fn as_raw_handle(&self) -> RawHandle {
         self.event.as_raw_handle()
     }
