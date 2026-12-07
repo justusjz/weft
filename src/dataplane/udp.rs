@@ -710,10 +710,30 @@ mod tests {
     }
 
     /// Like `receive_datagrams`, with each datagram's ECN field.
+    /// Stop the input after 10 s, so that a test waiting for datagrams
+    /// that never come fails instead of hanging (see `check_arrival`).
+    fn watchdog(stop: &'static Stop) {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(10));
+            stop.stop();
+        });
+    }
+
+    /// Fail if the watchdog has stopped the input.
+    fn check_arrival(lb: &Loopback, got: usize, expected: usize) {
+        assert!(
+            !lb.stop.is_stopped(),
+            "only {got} of {expected} datagrams arrived within 10 s ({} sends failed)",
+            lb.sink.stats.errors.load(Ordering::Relaxed)
+        );
+    }
+
     fn receive_with_ecn(lb: &mut Loopback, expected: usize) -> Vec<(UdpEndpoint, u8, Vec<u8>)> {
         let mut got = Vec::new();
+        watchdog(lb.stop);
         while got.len() < expected {
             assert!(lb.input.run_once().unwrap());
+            check_arrival(lb, got.len(), expected);
             while let Ok(work) = lb.work.try_recv() {
                 for m in work.messages.iter() {
                     let MessageMeta::Udp {
@@ -872,8 +892,10 @@ mod tests {
             lb.sink.write(&mut std::iter::once(out));
         }
         let mut total = 0;
+        watchdog(lb.stop);
         while total < sent.len() {
             assert!(lb.input.run_once().unwrap());
+            check_arrival(&lb, total, sent.len());
             while let Ok(work) = lb.work.try_recv() {
                 let bytes: usize = work.messages.iter().map(|m| m.buf.len()).sum();
                 assert!(work.messages.len() == 1 || bytes <= WORK_ITEM_BYTES);
