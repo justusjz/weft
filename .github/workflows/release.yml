@@ -30,6 +30,15 @@
 # open it from a browser download until its quarantine attribute is removed
 # (xattr -d com.apple.quarantine weft).
 #
+# For Windows, weft.exe goes along as weft-1.2.3-windows-x86_64.zip (with
+# Wintun's license, since it contains Wintun's DLL), with a .sha256 and the
+# same provenance:
+#
+#   Get-FileHash weft-<version>-windows-x86_64.zip   (compare with the .sha256)
+#   gh attestation verify weft-<version>-windows-x86_64.zip --owner <owner>
+#
+# It isn't code-signed: SmartScreen warns about it when it's first run.
+#
 # The Android app goes along as a release APK, weft-1.2.3-android.apk (with a
 # .sha256 and the same provenance), signed with hybrid (RSA + ML-DSA-87) keys
 # for Android 17 and newer, and the original RSA key for older versions (see
@@ -207,6 +216,40 @@ jobs:
           subject-path: assets/${{ steps.package.outputs.name }}.tar.gz
       # --clobber, so that a re-run replaces the files
       - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh release upload "$TAG" --clobber assets/*
+
+  # The Windows binary (see above): self-contained, with the C runtime linked
+  # statically and Wintun's DLL embedded.
+  windows:
+    needs: [test, deny]
+    runs-on: windows-latest
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+      - id: package
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: echo "name=$(.github/scripts/package-windows.sh "${TAG#v}" | tail -1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: assets/${{ steps.package.outputs.name }}.zip
+      # --clobber, so that a re-run replaces the files
+      - shell: bash
+        env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
