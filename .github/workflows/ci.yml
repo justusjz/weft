@@ -55,6 +55,8 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: .github/scripts/annotate-failure.sh cargo test --locked
+      # a real utun device, as root (the runners have passwordless sudo)
+      - run: .github/scripts/annotate-failure.sh sudo -E env "PATH=$PATH" cargo test --locked utun -- --ignored
 
   # Dependencies: RustSec advisories, licenses, sources (see deny.toml).
   # cargo-deny is built from crates.io (checksummed, with its own lock file)
