@@ -82,6 +82,10 @@ pub struct Config {
     /// startup. Only for debugging may this be turned off.
     #[serde(default, deserialize_with = "sandbox")]
     pub sandbox: Sandbox,
+    /// The local API's Unix socket, or on Windows its named pipe, for
+    /// `weft reload`. Unused on Android.
+    #[serde(default = "default_local_api")]
+    pub local_api: String,
     /// Least severe log messages to show: error, warn, info or debug.
     #[serde(default = "default_log_level", deserialize_with = "log_level")]
     pub log_level: log::LevelFilter,
@@ -464,6 +468,13 @@ fn default_tunnel_lifetime() -> u64 {
 
 fn one() -> usize {
     1
+}
+
+fn default_local_api() -> String {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    return crate::sys::api::DEFAULT.into();
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    String::new()
 }
 
 fn yes() -> bool {

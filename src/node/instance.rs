@@ -459,6 +459,7 @@ impl Node {
             ("tun_queues", config.tun_queues != running.tun_queues),
             ("lock_memory", config.lock_memory != running.lock_memory),
             ("sandbox", config.sandbox != running.sandbox),
+            ("local_api", config.local_api != running.local_api),
             ("dns_servers", config.dns_servers != running.dns_servers),
             ("routes", config.routes != running.routes),
         ];

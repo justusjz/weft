@@ -6,6 +6,7 @@
 
 #![allow(unsafe_code)]
 
+pub mod api;
 pub mod event;
 mod ipconfig;
 pub mod memory;

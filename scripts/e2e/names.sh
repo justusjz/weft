@@ -29,6 +29,7 @@ certificate = "$WORK/$n.crt"
 key = "$WORK/$n.key"
 ca = ["$WORK/ca.crt"]
 lock_memory = false
+local_api = "$WORK/$n.sock"
 dns_servers = ["127.0.0.1:5353"]
 
 [hosts]

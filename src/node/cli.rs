@@ -19,6 +19,8 @@ use crate::{
         sign::{self, SigningKey},
     },
     node::{
+        api::{self, Request},
+        config::Config,
         files::{
             self, KdfParams, LABEL_CA, LABEL_CA_PRIVATE_KEY, LABEL_CERTIFICATE, LABEL_PRIVATE_KEY,
             LABEL_PSK, LABEL_PUBLIC_KEY,
@@ -115,6 +117,16 @@ enum Command {
     Run {
         #[arg(long)]
         config: PathBuf,
+    },
+    /// Make the running node read its configuration file again, like
+    /// SIGHUP (and also on Windows), through its local API
+    Reload {
+        /// The node's configuration file, to find its local_api
+        #[arg(long, conflicts_with = "local_api")]
+        config: Option<PathBuf>,
+        /// The node's local_api, if not the default
+        #[arg(long)]
+        local_api: Option<String>,
     },
     /// INSECURE static-key test mode for benchmarking the data plane
     #[cfg(all(feature = "insecure-test-mode", target_os = "linux"))]
@@ -488,6 +500,22 @@ pub fn main() -> io::Result<()> {
             Ok(())
         }
         Command::Run { config } => crate::node::daemon::run(&config),
+        Command::Reload { config, local_api } => {
+            let name = match (local_api, config) {
+                (Some(name), _) => name,
+                (None, Some(path)) => Config::load(&path).map_err(io::Error::other)?.local_api,
+                (None, None) => sys::api::DEFAULT.into(),
+            };
+            let response = api::request(&name, &Request::Reload)?;
+            if !response.ok {
+                return Err(io::Error::other(format!(
+                    "reload failed, the node keeps its configuration: {}",
+                    response.error.unwrap_or_default()
+                )));
+            }
+            println!("reloaded");
+            Ok(())
+        }
         #[cfg(all(feature = "insecure-test-mode", target_os = "linux"))]
         Command::TestMode(args) => crate::test_mode::run(args),
     }

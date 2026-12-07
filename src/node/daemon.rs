@@ -1,13 +1,13 @@
 //! Running the node from the command line (`weft run`): reads the
-//! configuration file (on Linux and macOS again on SIGHUP), protects the
-//! process's
-//! memory, and runs the node (on Linux in the sandbox) until told to stop:
-//! SIGINT or SIGTERM, on Windows Ctrl-C, Ctrl-Break or closing the console.
-//! On macOS too, SIGHUP reloads.
+//! configuration file (again on `weft reload` through the local API, and
+//! on Linux and macOS on SIGHUP), protects the process's memory, and runs
+//! the node (on Linux in the sandbox) until told to stop: SIGINT or
+//! SIGTERM, on Windows Ctrl-C, Ctrl-Break or closing the console.
 
-use std::{io, path::Path, thread};
+use std::{io, path::Path, sync::Mutex, thread};
 
 use super::{
+    api::{self, Request, Response},
     config::Config,
     instance::{Prepared, Tun},
     invalid, logging,
@@ -116,7 +116,8 @@ pub fn run(config_path: &Path) -> io::Result<()> {
 }
 
 /// The command line's node: reads the configuration file (again on
-/// SIGHUP), protects its memory, and runs the node in the sandbox.
+/// SIGHUP or `weft reload`), protects its memory, and runs the node in the
+/// sandbox.
 fn run_node(config_path: &Path) -> io::Result<()> {
     let config = Config::load(config_path).map_err(invalid)?;
     logging::set_level(config.log_level);
@@ -136,6 +137,9 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     // before the sandbox: on Linux, this needs a socket pair and signal
     // handlers
     let mut signals = Signals::new()?;
+    // before the sandbox, which can't create files, and before the TUN
+    // device: a node already listening there fails the start
+    let api = sys::api::Listener::bind(&config.local_api)?;
     let prepared = Prepared::new(config, Tun::Create)?;
     // before any thread starts, so that they all inherit it
     #[cfg(target_os = "linux")]
@@ -158,10 +162,31 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     // only now: a failed check above would make "started" misleading
     let node = prepared.start()?;
     let signals_handle = signals.handle();
+    let api_handle = api.handle();
+    // one at a time, whether by signal or the local API
+    let reloading = Mutex::new(());
+    let reload_now = || {
+        let _one = reloading.lock().unwrap_or_else(|e| e.into_inner());
+        let reloaded = reload(config_path, &checks).and_then(|config| {
+            let level = config.log_level;
+            node.reload(config)?;
+            Ok(level)
+        });
+        match reloaded {
+            Ok(level) => {
+                logging::set_level(level);
+                Ok(())
+            }
+            Err(e) => {
+                log::error!(error:% = e; "reload failed, keeping the current configuration");
+                Err(e)
+            }
+        }
+    };
     thread::scope(|scope| {
+        let reload_now = &reload_now;
         let node = &node;
-        let checks = &checks;
-        thread::Builder::new()
+        let spawned = thread::Builder::new()
             .name("signals".into())
             .spawn_scoped(scope, move || {
                 for signal in signals.forever() {
@@ -172,31 +197,34 @@ fn run_node(config_path: &Path) -> io::Result<()> {
                             return;
                         }
                         Signal::Reload => {
-                            let reloaded = reload(config_path, checks).and_then(|config| {
-                                let level = config.log_level;
-                                node.reload(config)?;
-                                Ok(level)
-                            });
-                            match reloaded {
-                                Ok(level) => logging::set_level(level),
-                                Err(e) => log::error!(
-                                    error:% = e;
-                                    "reload failed, keeping the current configuration"
-                                ),
-                            }
+                            let _ = reload_now();
                         }
                     }
                 }
-            })?;
-        // stopped by a signal, or by an error; either way, the signal
-        // thread is done
-        let result = node.wait();
+            })
+            .and_then(|_| {
+                thread::Builder::new()
+                    .name("api".into())
+                    .spawn_scoped(scope, move || {
+                        api::serve(&api, |request| match request {
+                            Request::Reload => match reload_now() {
+                                Ok(()) => Response::ok(),
+                                Err(e) => Response::error(e.to_string()),
+                            },
+                        })
+                    })
+            });
+        // stopped by a signal, or by an error; either way (or if a thread
+        // didn't start), the signal and API threads are done
+        let result = spawned.and_then(|_| node.wait());
         signals_handle.close();
+        api_handle.close();
         result
     })
 }
 
-/// Read the configuration file again (on SIGHUP), for `Node::reload`.
+/// Read the configuration file again (on SIGHUP or `weft reload`), for
+/// `Node::reload`.
 fn reload(path: &Path, checks: &Checks) -> io::Result<Config> {
     let config = Config::load(path).map_err(invalid)?;
     warn_if_readable(path, &config);

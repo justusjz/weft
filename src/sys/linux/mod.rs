@@ -9,5 +9,5 @@ pub mod tun;
 pub mod udp;
 
 #[cfg(target_os = "linux")]
-pub use super::unix::{signals, terminal};
+pub use super::unix::{api, signals, terminal};
 pub use super::unix::{system, wait};

@@ -60,6 +60,7 @@ TOML.
 | `lock_memory` | `true` | Lock all memory, so that keys and decrypted packets never end up in swap (see below) |
 | `sandbox` | `true` | Drop capabilities and enter a sandbox after startup (see below); `"log"` only logs forbidden system calls; turn off only for debugging |
 | `log_level` | `"info"` | Least severe log messages to show: `"error"`, `"warn"`, `"info"` or `"debug"` (see "Logs") |
+| `local_api` | `"/run/weft/weft.sock"`, on macOS `"/var/run/weft/weft.sock"`, on Windows `'\\.\pipe\weft'` | The Unix socket (on Windows, named pipe) of the node's local API, for `weft reload` (see "Reloading"). Each node on a machine needs its own |
 
 `certificate`, `key`, `ca`, `psk` and `accepted_psks` each take either a file name or the
 file's contents (anything starting with `-----BEGIN`), so the whole node can fit into a single
@@ -119,7 +120,8 @@ same network every time; like any new network, it's in the Public firewall profi
 change it (e.g. `Set-NetConnectionProfile -InterfaceAlias weft -NetworkCategory Private`), and
 the Windows Firewall applies to traffic through it besides Weft's own rules. `/etc/hosts` is
 `%SystemRoot%\System32\drivers\etc\hosts` there, the system's DNS servers aren't read yet (set
-`dns_servers`), and there is no reload: Ctrl-C, Ctrl-Break or closing the console stops Weft.
+`dns_servers`), and there is no SIGHUP: `weft reload` reloads (see "Reloading"), and Ctrl-C,
+Ctrl-Break or closing the console stops Weft.
 Windows has no `SO_REUSEPORT` and Wintun has one queue, so `udp_sockets` and `tun_queues` must be
 1. It reports no ICMP Packet Too Big
 messages to applications, so path MTU discovery relies on probing alone.
@@ -128,7 +130,7 @@ On macOS (experimental, tested only in CI so far), the same holds for `lock_memo
 both must be `false` (macOS encrypts its swap, so keys swapped out aren't readable from the disk).
 Weft needs root for its TUN device, a `utun` device, named by the system unless `tun_name` says
 `utun` and a number; it sets its addresses, MTU and routes with `ifconfig` and `route`, and they
-go away with it. SIGHUP reloads the configuration as on Linux. macOS has no `SO_REUSEPORT` that
+go away with it. SIGHUP and `weft reload` reload the configuration as on Linux. macOS has no `SO_REUSEPORT` that
 spreads peers and `utun` one queue, so `udp_sockets` and `tun_queues` must be 1, and it reports no
 ICMP Packet Too Big messages to applications, so path MTU discovery relies on probing alone.
 
@@ -522,8 +524,10 @@ connections.
 
 ## Reloading
 
-On `SIGHUP`, Weft reads the configuration and its files again. If anything is wrong, it logs the
-error and keeps running with the old configuration. Otherwise:
+On `SIGHUP` (Linux and macOS), or with `weft reload` (also on Windows, see "Local API" below),
+Weft reads the configuration and its files again. If anything is wrong, it logs the error and
+keeps running with the old configuration; `weft reload` also prints the error, and fails.
+Otherwise:
 
 - New firewall rules apply to existing tunnels right away. Established connections keep working,
   like with Linux's connection tracking.
@@ -542,9 +546,33 @@ error and keeps running with the old configuration. Otherwise:
   are replaced (within the tunnel lifetime).
 
 These need a restart, and keep their old values until then (Weft logs a warning): `listen`,
-`tun_name`, `mtu`, `threads`, `udp_sockets`, `tun_queues`, `lock_memory`, `sandbox` and
-`routes`. A new
-certificate with other addresses is rejected; changing them needs a restart, too.
+`tun_name`, `mtu`, `threads`, `udp_sockets`, `tun_queues`, `lock_memory`, `sandbox`,
+`local_api`, `dns_servers` and `routes`. A new certificate with other addresses is rejected;
+changing them needs a restart, too.
+
+### Local API
+
+`weft reload` asks the running node to reload through its local API: a Unix socket,
+`/run/weft/weft.sock` by default (`/var/run/weft/weft.sock` on macOS), or on Windows the named
+pipe `\\.\pipe\weft`; the `local_api` setting changes it. `weft reload --config <file>` finds
+it in the node's configuration file, `weft reload --local-api <name>` takes it directly, and
+plain `weft reload` uses the default. In the Docker image: `docker exec <container> /weft reload`.
+
+Only root can use it. Weft creates the socket's directory with mode 700 if it doesn't exist (an
+existing one must belong to root and be writable only by it), gives the socket mode 600, and
+turns away clients that don't run as root (or as the user Weft runs as). On Windows, only SYSTEM
+and Administrators can open the pipe, so `weft reload` needs an elevated prompt there, and no
+other program can take the pipe's name while Weft runs.
+
+Each node on a machine needs its own `local_api`, e.g. `local_api = "/run/weft/home.sock"` for
+`weft@home` and `/run/weft/work.sock` for `weft@work`: a node doesn't start if another one listens
+on its `local_api` already. The socket stays behind when Weft stops (the sandbox can't delete
+it), and the next start replaces it.
+
+Each connection carries one request, and each way it's a line of JSON: the client sends
+`{"command":"reload"}`, and the node answers `{"ok":true}`, or `{"ok":false,"error":"..."}`.
+Fields a side doesn't know are ignored, so other tools can use it, too, e.g.
+`echo '{"command":"reload"}' | socat - UNIX-CONNECT:/run/weft/weft.sock`.
 
 ## Logs
 

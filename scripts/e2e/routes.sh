@@ -34,6 +34,7 @@ ca = ["$WORK/ca.crt"]
 threads = $THREADS
 # no CAP_IPC_LOCK in the user namespace, and too little memlock limit
 lock_memory = false
+local_api = "$WORK/$n.sock"
 
 [hosts]
 "$peer" = ["$peer_ip:4242"]

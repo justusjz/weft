@@ -6,4 +6,4 @@ pub mod memory;
 pub mod tun;
 pub mod udp;
 
-pub use super::unix::{signals, system, terminal, wait};
+pub use super::unix::{api, signals, system, terminal, wait};

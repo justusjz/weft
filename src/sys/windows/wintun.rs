@@ -97,23 +97,10 @@ pub fn wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain([0]).collect()
 }
 
-fn sha256_hex(data: &[u8]) -> String {
-    digest(&SHA256, data)
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-fn directory() -> PathBuf {
-    let root = std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into());
-    PathBuf::from(root).join("Weft")
-}
-
-/// Create `dir` for SYSTEM and Administrators only, or check that the
-/// existing one is theirs.
-fn secure_directory(dir: &Path) -> io::Result<()> {
-    let sddl = wide(OsStr::new(DIRECTORY_SDDL));
+/// Call `f` with security attributes for `sddl`, a security descriptor
+/// in the Security Descriptor Definition Language.
+pub fn with_sddl<T>(sddl: &str, f: impl FnOnce(&SECURITY_ATTRIBUTES) -> T) -> io::Result<T> {
+    let sddl = wide(OsStr::new(sddl));
     let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
     // SAFETY: a zero-terminated string; the descriptor is allocated by
     // the system and freed below
@@ -133,13 +120,35 @@ fn secure_directory(dir: &Path) -> io::Result<()> {
         lpSecurityDescriptor: descriptor,
         bInheritHandle: 0,
     };
-    let path = wide(dir.as_os_str());
-    // SAFETY: a zero-terminated path, and live attributes
-    let created = unsafe { CreateDirectoryW(path.as_ptr(), &attributes) } != 0;
-    // SAFETY: no preconditions
-    let error = unsafe { GetLastError() };
+    let result = f(&attributes);
     // SAFETY: allocated by the system above, not used anymore
     unsafe { LocalFree(descriptor as HLOCAL) };
+    Ok(result)
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    digest(&SHA256, data)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn directory() -> PathBuf {
+    let root = std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into());
+    PathBuf::from(root).join("Weft")
+}
+
+/// Create `dir` for SYSTEM and Administrators only, or check that the
+/// existing one is theirs.
+fn secure_directory(dir: &Path) -> io::Result<()> {
+    let path = wide(dir.as_os_str());
+    let (created, error) = with_sddl(DIRECTORY_SDDL, |attributes| {
+        // SAFETY: a zero-terminated path, and live attributes
+        let created = unsafe { CreateDirectoryW(path.as_ptr(), attributes) } != 0;
+        // SAFETY: no preconditions
+        (created, unsafe { GetLastError() })
+    })?;
     if !created && error != ERROR_ALREADY_EXISTS {
         return Err(io::Error::from_raw_os_error(error as i32));
     }

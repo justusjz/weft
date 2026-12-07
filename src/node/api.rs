@@ -1,0 +1,156 @@
+//! The local API: what the command line asks a running node, e.g. `weft
+//! reload`, over a Unix socket or named pipe that only root can use (see
+//! `sys::api`, and the `local_api` setting).
+//!
+//! One request per connection, each way a line of JSON: the client sends
+//! e.g. `{"command":"reload"}`, the node answers `{"ok":true}` or
+//! `{"ok":false,"error":"..."}` and closes the connection. Both sides
+//! ignore fields they don't know, so that later versions can add some.
+
+use std::{io, thread, time::Duration};
+
+use serde::{Deserialize, Serialize};
+
+use crate::sys::api::{Client, Listener};
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub enum Request {
+    /// Read the configuration file again, like SIGHUP.
+    Reload,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Response {
+    pub ok: bool,
+    /// Why not, unless `ok`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl Response {
+    pub fn ok() -> Response {
+        Response {
+            ok: true,
+            error: None,
+        }
+    }
+
+    pub fn error(message: impl Into<String>) -> Response {
+        Response {
+            ok: false,
+            error: Some(message.into()),
+        }
+    }
+}
+
+/// Longest request line: far more than any request needs.
+const MAX_REQUEST: usize = 64 * 1024;
+
+/// Answer requests with `handle`, one client after another, until the
+/// listener is closed.
+pub fn serve(listener: &Listener, handle: impl Fn(Request) -> Response) {
+    loop {
+        let mut connection = match listener.accept() {
+            Ok(Some(connection)) => connection,
+            Ok(None) => return,
+            Err(e) => {
+                crate::limited!(
+                    log::Level::Error,
+                    error:% = e;
+                    "local API: can't accept a connection"
+                );
+                // e.g. out of file descriptors: don't spin
+                thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+        };
+        let answered = connection.read_line(MAX_REQUEST).and_then(|line| {
+            let response = match serde_json::from_slice::<Request>(&line) {
+                Ok(request) => handle(request),
+                Err(e) => Response::error(format!("invalid request: {e}")),
+            };
+            connection.finish(&serde_json::to_vec(&response).map_err(io::Error::other)?)
+        });
+        if let Err(e) = answered {
+            log::debug!(error:% = e; "local API: no answer");
+        }
+    }
+}
+
+/// Send `request` to the node listening on `name` (its `local_api`), and
+/// return the answer.
+pub fn request(name: &str, request: &Request) -> io::Result<Response> {
+    let line = serde_json::to_vec(request).map_err(io::Error::other)?;
+    let answer = Client::connect(name)?.request(&line)?;
+    serde_json::from_slice(&answer).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the node's answer is invalid: {e}"),
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serves_one_node_per_name_until_closed() {
+        #[cfg(unix)]
+        let dir = std::env::temp_dir().join(format!("weft-api-{}", std::process::id()));
+        #[cfg(unix)]
+        let name = dir.join("api.sock").display().to_string();
+        #[cfg(windows)]
+        let name = format!(r"\\.\pipe\weft-test-{}", std::process::id());
+        let listener = Listener::bind(&name).unwrap();
+        let e = Listener::bind(&name).err().unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::AddrInUse, "{e}");
+        let handle = listener.handle();
+        thread::scope(|s| {
+            s.spawn(|| serve(&listener, |Request::Reload| Response::error("test")));
+            assert_eq!(
+                request(&name, &Request::Reload).unwrap(),
+                Response::error("test")
+            );
+            let answer = Client::connect(&name)
+                .unwrap()
+                .request(b"nonsense")
+                .unwrap();
+            let answer: Response = serde_json::from_slice(&answer).unwrap();
+            assert!(answer.error.unwrap().starts_with("invalid request"));
+            handle.close();
+        });
+        drop(listener);
+        // left behind on Unix, and replaced
+        Listener::bind(&name).unwrap();
+        #[cfg(unix)]
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn requests_and_responses_as_json() {
+        assert_eq!(
+            serde_json::to_string(&Request::Reload).unwrap(),
+            r#"{"command":"reload"}"#
+        );
+        // unknown fields are ignored, unknown commands aren't
+        assert_eq!(
+            serde_json::from_str::<Request>(r#"{"command":"reload","later":1}"#).unwrap(),
+            Request::Reload
+        );
+        assert!(serde_json::from_str::<Request>(r#"{"command":"other"}"#).is_err());
+        assert_eq!(
+            serde_json::to_string(&Response::ok()).unwrap(),
+            r#"{"ok":true}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Response::error("no")).unwrap(),
+            r#"{"ok":false,"error":"no"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Response>(r#"{"ok":true,"later":[]}"#).unwrap(),
+            Response::ok()
+        );
+    }
+}

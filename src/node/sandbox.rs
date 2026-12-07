@@ -219,6 +219,8 @@ const ALLOWED: &[libc::c_long] = &[
     libc::SYS_recvmmsg,
     libc::SYS_sendmmsg,
     libc::SYS_sendmsg,
+    // the local API's connections (getsockopt below)
+    libc::SYS_accept4,
     // signal-hook's self-pipe
     libc::SYS_recvfrom,
     libc::SYS_sendto,
@@ -306,6 +308,14 @@ fn seccomp(log_only: bool) -> io::Result<()> {
     // abort() signals its own process, nothing else
     let pid = std::process::id() as u64;
     rules.insert(libc::SYS_tgkill, vec![rule(vec![masked(0, u64::MAX, pid)])]);
+    // the local API's clients: who they are
+    rules.insert(
+        libc::SYS_getsockopt,
+        vec![rule(vec![
+            int_eq(1, libc::SOL_SOCKET as u64),
+            int_eq(2, libc::SO_PEERCRED as u64),
+        ])],
+    );
     // opening files only for reading
     let write = (libc::O_ACCMODE | libc::O_CREAT | libc::O_TRUNC) as u64;
     rules.insert(libc::SYS_openat, vec![rule(vec![masked(2, write, 0)])]);

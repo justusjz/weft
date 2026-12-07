@@ -20,6 +20,9 @@ mod imp;
 #[cfg(unix)]
 mod unix;
 
+// the local API, for the command line, which Android doesn't have
+#[cfg(not(target_os = "android"))]
+pub mod api;
 pub mod event;
 // for the command line, which Android doesn't have
 #[cfg(not(target_os = "android"))]

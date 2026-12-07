@@ -26,6 +26,7 @@ certificate = "$WORK/$n.crt"
 key = "$WORK/$n.key"
 ca = ["$WORK/ca.crt"]
 lock_memory = false
+local_api = "$WORK/$n.sock"
 
 [hosts]
 "$peer" = ["$peer_ip:4242"]

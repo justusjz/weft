@@ -5,6 +5,8 @@
 // Windows, where the TUN device is ours to create (on Android, the app has
 // it)
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub mod api;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod cli;
 pub mod config;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]

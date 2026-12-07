@@ -36,8 +36,9 @@ authentication).
 - ECN without revealing the inner packets' ECN field, and ICMPv6 Packet Too Big for relayed peers
 - A blocklist for certificates and keys that shouldn't be trusted anymore, even though a CA
   signed them
-- Reloading the configuration, firewall rules, certificates, CAs and the blocklist on `SIGHUP`,
-  closing tunnels to peers that aren't trusted anymore
+- Reloading the configuration, firewall rules, certificates, CAs and the blocklist on `SIGHUP`
+  or with `weft reload` (a local API for root), closing tunnels to peers that aren't trusted
+  anymore
 - Hardening: memory locked (no keys in swap) and kept out of core dumps, the CA key encrypted with
   a passphrase, and the running node sandboxed (no capabilities, Landlock and seccomp)
 - A single static binary, also as a Docker image built from scratch

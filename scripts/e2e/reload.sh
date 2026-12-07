@@ -1,13 +1,16 @@
 #!/bin/sh
-# End-to-end test of reloading on SIGHUP, with two nodes like nodes.sh:
+# End-to-end test of reloading, on SIGHUP and with `weft reload` (the
+# local API), with two nodes like nodes.sh:
 #
 # 1. B allows pings: they pass.
-# 2. B's rules change to no longer allow them: they're dropped, on the
-#    same tunnel.
+# 2. B's rules change to no longer allow them (SIGHUP): they're dropped,
+#    on the same tunnel.
 # 3. B gets a new certificate (with a new key), and pings are allowed
-#    again: B rekeys, and pings pass.
-# 4. B's config gets a setting that needs a restart: B warns.
-# 5. B's config is broken: B keeps running with the old one.
+#    again (`weft reload --local-api`): B rekeys, and pings pass.
+# 4. B's config gets a setting that needs a restart (`weft reload
+#    --config`): B warns.
+# 5. B's config is broken: `weft reload` fails with the reason, and B
+#    keeps running with the old one.
 #
 # Needs no root, only user namespaces:
 #
@@ -34,6 +37,7 @@ key = "$WORK/$crt.key"
 ca = ["$WORK/ca.crt"]
 # no CAP_IPC_LOCK in the user namespace, and too little memlock limit
 lock_memory = false
+local_api = "$WORK/$n.sock"
 $6
 
 [hosts]
@@ -69,12 +73,13 @@ config b b fd00::1 10.9.0.1 "" > b.toml
 kill -HUP $WEFT_B; sleep 0.5
 ping_b "2. pings no longer allowed"
 config b b2 fd00::1 10.9.0.1 "$ICMP" > b.toml
-kill -HUP $WEFT_B; sleep 0.5
+echo "--- weft reload --local-api"; "$BIN" reload --local-api "$WORK/b.sock"; sleep 0.5
 ping_b "3. new certificate, pings allowed again"
 config b b2 fd00::1 10.9.0.1 "$ICMP" "mtu = 1300" > b.toml
-kill -HUP $WEFT_B; sleep 0.5
+echo "--- 4. weft reload --config"; "$BIN" reload --config b.toml
 echo "this is not TOML" > b.toml
-kill -HUP $WEFT_B; sleep 0.5
+echo "--- weft reload, broken config"
+"$BIN" reload --local-api "$WORK/b.sock" || echo "(exit status $?)"
 ping_b "5. broken config: the old one stays"
 
 kill $A $WEFT_B 2>/dev/null || true

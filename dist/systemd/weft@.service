@@ -1,8 +1,14 @@
 # One Weft node per network, each with its own directory:
 #
 #   systemctl enable --now weft@home     # reads /etc/weft/home/config.toml
-#   systemctl reload weft@home           # SIGHUP: configuration, certificates,
-#                                        # CAs and blocklist again
+#   systemctl reload weft@home           # `weft reload`: configuration,
+#                                        # certificates, CAs and blocklist
+#                                        # again; fails with the reason if
+#                                        # anything is wrong
+#
+# With more than one node, give each its own local API socket in its
+# config.toml, e.g. local_api = "/run/weft/home.sock": the default,
+# /run/weft/weft.sock, only works for one.
 #
 # The certificate, key and CA files must be in that directory (or inline in
 # the configuration): once set up, the node sandboxes itself and can't read
@@ -24,7 +30,7 @@ ConditionPathExists=/etc/weft/%i/config.toml
 [Service]
 Type=exec
 ExecStart=/usr/bin/weft run --config /etc/weft/%i/config.toml
-ExecReload=/bin/kill -HUP $MAINPID
+ExecReload=/usr/bin/weft reload --config /etc/weft/%i/config.toml
 Restart=on-failure
 RestartSec=5s
 
@@ -32,6 +38,11 @@ CapabilityBoundingSet=CAP_NET_ADMIN CAP_IPC_LOCK
 AmbientCapabilities=CAP_NET_ADMIN CAP_IPC_LOCK
 NoNewPrivileges=yes
 UMask=0077
+# the local API's socket; kept when one node stops, since others may use
+# the directory, too
+RuntimeDirectory=weft
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 
 DevicePolicy=closed
 DeviceAllow=/dev/net/tun rw
@@ -52,8 +63,9 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
-# UDP, DNS lookups, and netlink for the TUN device's addresses and routes
-RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK
+# UDP, DNS lookups, netlink for the TUN device's addresses and routes, and
+# the local API
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
 
 [Install]
 WantedBy=multi-user.target
