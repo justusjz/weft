@@ -776,8 +776,13 @@ mod tests {
         let got: Vec<Vec<u8>> = got.into_iter().map(|(_, d)| d).collect();
         assert_eq!(got, sent);
         assert_eq!(lb.sink.stats.errors.load(Ordering::Relaxed), 0);
-        // with GSO, the whole group went out as a single message
-        let expected_messages = if gso { 1 } else { sent.len() as u64 };
+        // with GSO (where the system has it), the whole group went out as a
+        // single message
+        let expected_messages = if gso && gso_supported(&lb.sink.socket) {
+            1
+        } else {
+            sent.len() as u64
+        };
         assert_eq!(
             lb.sink.stats.sent_groups.load(Ordering::Relaxed),
             expected_messages

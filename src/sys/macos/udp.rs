@@ -132,6 +132,7 @@ pub fn gso_supported(_socket: &UdpSocket) -> bool {
 pub fn send_error(err: &io::Error) -> SendError {
     match err.raw_os_error() {
         Some(libc::EMSGSIZE) => SendError::TooBig,
+        Some(libc::EOPNOTSUPP) => SendError::Segmentation,
         _ => SendError::Other,
     }
 }
@@ -276,7 +277,11 @@ pub fn send_batch(socket: &UdpSocket, msgs: &[SendMsg]) -> io::Result<usize> {
 }
 
 fn send_one(socket: &UdpSocket, msg: &SendMsg) -> io::Result<()> {
-    assert!(msg.segment_size.is_none(), "no segmentation on macOS");
+    // no segmentation here (`gso_supported`): refused like a system that
+    // can't segment, so that the datagrams go out one by one instead
+    if msg.segment_size.is_some() {
+        return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+    }
     // SAFETY: plain C structs, for which all-zero is a valid value
     let mut name: libc::sockaddr_in6 = unsafe { mem::zeroed() };
     name.sin6_len = mem::size_of::<libc::sockaddr_in6>() as u8;
