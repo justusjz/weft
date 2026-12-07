@@ -8,6 +8,7 @@
 //!   port shared with further sockets (`MAX_SOCKETS`)
 //! - `MAX_SOCKETS`: how many sockets can share a port, with the system
 //!   spreading peers across them (`None`: any number)
+//! - `CAN_SEND_CE`: whether `SendMsg::ecn` may be CE
 //! - `gso_supported(socket)`: whether `SendMsg::segment_size` may be used
 //! - `recv_batch(socket, bufs)`, `send_batch(socket, msgs)`,
 //!   `recv_errors(socket, bufs)`: see their descriptions below
@@ -29,8 +30,8 @@
 use std::net::{Ipv6Addr, SocketAddrV6};
 
 pub use super::imp::udp::{
-    MAX_SOCKETS, bind, gso_supported, recv_batch, recv_errors, reports_earlier_send, send_batch,
-    send_error,
+    CAN_SEND_CE, MAX_SOCKETS, bind, gso_supported, recv_batch, recv_errors, reports_earlier_send,
+    send_batch, send_error,
 };
 
 /// ECN codepoints (the two low bits of the traffic class / TOS byte).

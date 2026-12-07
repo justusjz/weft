@@ -115,6 +115,10 @@ false` (only where the page file is acceptable: none, or an encrypted disk) and 
 The settings will mean what Windows allows once that is supported. There, `/etc/hosts` is
 `%SystemRoot%\System32\drivers\etc\hosts`, the system's DNS servers aren't read yet (set
 `dns_servers`), and there is no reload: Ctrl-C, Ctrl-Break or closing the console stops Weft.
+Windows has no `SO_REUSEPORT`, so `udp_sockets` must be 1. It reports no ICMP Packet Too Big
+messages to applications, so path MTU discovery relies on probing alone. And it doesn't let
+applications send CE: a Windows relay drops the datagrams it would mark CE instead, which tells
+the endpoints about the congestion just as well, at the cost of a retransmission.
 
 A tunnel uses the suite of the node that started its handshake, and both peers send through the
 same tunnel, whichever started it. So a node that only wants to use `efrodo976-p384` (see

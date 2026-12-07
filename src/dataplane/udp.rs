@@ -382,6 +382,10 @@ impl<'n, 'a> UdpInput<'n, 'a> {
 pub struct UdpSinkStats {
     pub sent_groups: AtomicU64,
     pub errors: AtomicU64,
+    /// Send groups a relay should have marked CE, dropped instead where
+    /// the system can't send CE (Windows): like a router that can't mark,
+    /// so that the congestion signal still reaches the endpoints.
+    pub ce_dropped: AtomicU64,
 }
 
 /// Sends send groups from outputs through a UDP socket, one message with
@@ -434,6 +438,10 @@ impl UdpSink {
         let mut batch = ArrayVec::<Outgoing, SEND_BATCH>::new();
         for record in output.records() {
             let group = SendGroup::parse(record);
+            if group.ecn == Some(ECN_CE) && !sys_udp::CAN_SEND_CE {
+                self.stats.ce_dropped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             let size = group.segment_size as usize;
             if (group.gso && self.gso.load(Ordering::Relaxed)) || group.datagrams.len() <= size {
                 if batch.is_full() {
@@ -559,9 +567,7 @@ impl Sink for UdpSink {
     }
 }
 
-// The tests need sockets that share a port, GSO and GRO, and an error
-// queue: so far Linux.
-#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::dataplane::{
@@ -581,6 +587,7 @@ mod tests {
         assert_eq!(from_socket(to_socket(v6)), v6);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn reuseport_sockets_share_a_port() {
         let sockets = bind_sockets("[::1]:0".parse().unwrap(), 3).unwrap();
@@ -637,7 +644,19 @@ mod tests {
         }
     }
 
+    /// Windows has no SO_REUSEPORT: one socket per port.
+    #[cfg(windows)]
+    #[test]
+    fn one_socket_per_port() {
+        assert!(bind_sockets("[::1]:0".parse().unwrap(), 2).is_err());
+        assert_eq!(
+            bind_sockets("[::1]:0".parse().unwrap(), 1).unwrap().len(),
+            1
+        );
+    }
+
     /// Any kernel this runs on in tests has it (Linux 4.18+).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn detects_gso() {
         let socket = bind_sockets("[::1]:0".parse().unwrap(), 1)
@@ -784,9 +803,14 @@ mod tests {
     fn sends_from_the_given_local_address() {
         // all of 127.0.0.0/8 is local: send from a different address than
         // the kernel would choose
-        let alias: IpAddr = "127.0.0.2".parse().unwrap();
-        check_roundtrip_from("127.0.0.1", true, Some(alias), Some(alias));
-        check_roundtrip_from("127.0.0.1", false, Some(alias), Some(alias));
+        // (only on Linux: Windows only sends from addresses assigned to the
+        // interface, which on loopback is 127.0.0.1 alone)
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let alias: IpAddr = "127.0.0.2".parse().unwrap();
+            check_roundtrip_from("127.0.0.1", true, Some(alias), Some(alias));
+            check_roundtrip_from("127.0.0.1", false, Some(alias), Some(alias));
+        }
         let v6: IpAddr = "::1".parse().unwrap();
         check_roundtrip_from("[::1]", true, Some(v6), Some(v6));
     }
@@ -802,15 +826,19 @@ mod tests {
                 ECN_CE,
             );
             lb.sink.write(&mut [plain, marked].into_iter());
-            let ecns: Vec<u8> = receive_with_ecn(&mut lb, 6)
+            // where CE can't be sent, the marked group is dropped instead
+            let (expected, dropped): (&[u8], u64) = if sys_udp::CAN_SEND_CE {
+                (&[ECN_ECT0, ECN_ECT0, ECN_ECT0, ECN_CE, ECN_CE, ECN_CE], 0)
+            } else {
+                (&[ECN_ECT0, ECN_ECT0, ECN_ECT0], 1)
+            };
+            let ecns: Vec<u8> = receive_with_ecn(&mut lb, expected.len())
                 .into_iter()
                 .map(|(_, ecn, _)| ecn)
                 .collect();
-            assert_eq!(
-                ecns,
-                [ECN_ECT0, ECN_ECT0, ECN_ECT0, ECN_CE, ECN_CE, ECN_CE],
-                "{ip}"
-            );
+            assert_eq!(ecns, expected, "{ip}");
+            assert_eq!(lb.sink.stats.ce_dropped.load(Ordering::Relaxed), dropped);
+            assert_eq!(lb.sink.stats.errors.load(Ordering::Relaxed), 0);
         }
     }
 

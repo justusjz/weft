@@ -1,10 +1,9 @@
 //! The Windows backend.
 //!
-//! Waiting works with event objects: the stop event is one, and a socket
-//! signals one of its own (`WSAEventSelect`), so that a thread can wait for
-//! both with `WaitForMultipleObjects`.
+//! Sockets are waited for with `WSAPoll`, which only takes sockets: the
+//! stop event has a socket that becomes readable for it (see `event`).
 //!
-//! UDP and TUN devices are still missing: they report `Unsupported`.
+//! TUN devices are still missing: they report `Unsupported`.
 
 #![allow(unsafe_code)]
 

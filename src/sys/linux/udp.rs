@@ -31,6 +31,8 @@ use crate::sys::udp::{ECN_ECT0, MAX_BATCH, QueuedError, RecvMeta, SendError, Sen
 /// the traffic class or TOS. `u64` for the alignment of `cmsghdr`.
 type ControlBuffer = [u64; 16];
 
+pub const CAN_SEND_CE: bool = true;
+
 /// `SO_REUSEPORT` spreads peers across any number of sockets.
 pub const MAX_SOCKETS: Option<usize> = None;
 
