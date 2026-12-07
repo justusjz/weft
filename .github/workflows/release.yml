@@ -20,12 +20,12 @@
 #   sha256sum -c weft-<version>-x86_64-linux-musl.tar.gz.sha256
 #   gh attestation verify weft-<version>-x86_64-linux-musl.tar.gz --owner <owner>
 #
-# The Android app goes along as a signed release APK, weft-1.2.3-android.apk
-# (with a .sha256 and the same provenance), signed with the release key from
-# the secrets of the "release" environment (see android/README.md). Check the
-# signer with:
+# The Android app goes along as a release APK, weft-1.2.3-android.apk (with a
+# .sha256 and the same provenance), signed with hybrid (RSA + ML-DSA-87) keys
+# for Android 17 and newer, and the original RSA key for older versions (see
+# the android job and android/README.md). Check the signers with:
 #
-#   apksigner verify --print-certs weft-<version>-android.apk
+#   apksigner verify -v --print-certs weft-<version>-android.apk
 #
 # The tag must match the app's versionName.
 name: Release
@@ -177,15 +177,21 @@ jobs:
           fi
           gh release upload "$TAG" --clobber assets/*
 
-  # The Android app, signed with the release key. After the binary job,
-  # which creates the release. The key lives in the "release" environment,
-  # whose secrets only this job sees (and, with a deployment rule for v*
-  # tags, only tag runs):
+  # The Android app, signed with hybrid release keys (APK Signature Scheme
+  # v3.2, Android 17+): an RSA key together with an ML-DSA-87 key, both
+  # rotated from the original RSA key, which signs for Android 16 and older.
+  # After the binary job, which creates the release.
   #
-  #   WEFT_SIGNING_KEYSTORE        the keystore (PKCS12), base64
-  #   WEFT_SIGNING_STOREPASSWORD
-  #   WEFT_SIGNING_KEYALIAS
-  #   WEFT_SIGNING_KEYPASSWORD
+  # The keys live in the "release" environment, whose secrets only this job
+  # sees (and, with a deployment rule for v* tags, only tag runs):
+  #
+  #   WEFT_SIGNING_KEYSTORE        a PKCS12 keystore, base64, with the keys
+  #                                weft (original), weft-classical, weft-pqc
+  #   WEFT_SIGNING_STOREPASSWORD   its password (the keys' too)
+  #
+  # The rotations are android/signing/lineage-{classical,pqc}, in the
+  # repository: apksigner refuses keys that aren't in them, so they pin the
+  # keys (see android/README.md).
   android:
     needs: binary
     runs-on: ubuntu-latest
@@ -197,6 +203,8 @@ jobs:
     env:
       # the NDK the JNI bridge is built with (android/native/build.sh)
       NDK_VERSION: 28.2.13676358
+      # the first with v3.2 (hybrid) signing
+      BUILD_TOOLS_VERSION: 37.0.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -226,45 +234,66 @@ jobs:
         with:
           workspaces: android/native
       # The runner has an SDK with accepted licenses (the Android Gradle
-      # plugin downloads the platform and build tools it is missing); the
-      # NDK is pinned rather than the runner's newest.
+      # plugin downloads the platform it is missing); the NDK and the build
+      # tools (apksigner) are pinned rather than the runner's newest.
       - run: |
           set -eu
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "ndk;$NDK_VERSION" "build-tools;$BUILD_TOOLS_VERSION" > /dev/null
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+      # unsigned (no WEFT_SIGNING_* here, see app/build.gradle.kts): Gradle
+      # can't sign hybrid, apksigner does below
+      - run: ./gradlew --no-daemon assembleRelease
+        working-directory: android
       # The keystore only exists for this step (outside the workspace, which
-      # is cached); without the secrets, fail rather than publish an
-      # unsigned APK.
-      - working-directory: android
-        env:
-          KEYSTORE: ${{ secrets.WEFT_SIGNING_KEYSTORE }}
-          WEFT_SIGNING_STOREPASSWORD: ${{ secrets.WEFT_SIGNING_STOREPASSWORD }}
-          WEFT_SIGNING_KEYALIAS: ${{ secrets.WEFT_SIGNING_KEYALIAS }}
-          WEFT_SIGNING_KEYPASSWORD: ${{ secrets.WEFT_SIGNING_KEYPASSWORD }}
-        run: |
-          set -eu
-          if [ -z "$KEYSTORE" ] || [ -z "$WEFT_SIGNING_STOREPASSWORD" ] \
-            || [ -z "$WEFT_SIGNING_KEYALIAS" ] || [ -z "$WEFT_SIGNING_KEYPASSWORD" ]; then
-            echo "the release environment lacks the WEFT_SIGNING_* secrets" >&2
-            exit 1
-          fi
-          export WEFT_SIGNING_STOREFILE="$RUNNER_TEMP/release.p12"
-          trap 'rm -f "$WEFT_SIGNING_STOREFILE"' EXIT
-          (umask 077 && printf '%s' "$KEYSTORE" | base64 -d > "$WEFT_SIGNING_STOREFILE")
-          ./gradlew --no-daemon assembleRelease
-      # signed after all (Gradle would leave it unsigned, under another name,
-      # without a key), and with which certificate
+      # is cached). Without the secrets or lineages, fail rather than publish
+      # an unsigned or classically signed APK.
       - id: package
         env:
           TAG: ${{ github.ref_name }}
+          KEYSTORE: ${{ secrets.WEFT_SIGNING_KEYSTORE }}
+          WEFT_SIGNING_STOREPASSWORD: ${{ secrets.WEFT_SIGNING_STOREPASSWORD }}
         run: |
           set -eu
-          apk=android/app/build/outputs/apk/release/app-release.apk
-          apksigner="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)/apksigner"
-          "$apksigner" verify --print-certs "$apk" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ -z "$KEYSTORE" ] || [ -z "$WEFT_SIGNING_STOREPASSWORD" ]; then
+            echo "the release environment lacks the WEFT_SIGNING_* secrets" >&2
+            exit 1
+          fi
+          lineages=android/signing
+          for f in "$lineages/lineage-classical" "$lineages/lineage-pqc"; do
+            if [ ! -f "$f" ]; then
+              echo "$f is missing (see android/README.md)" >&2
+              exit 1
+            fi
+          done
+          bt="$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION"
+          unsigned=android/app/build/outputs/apk/release/app-release-unsigned.apk
+          # apksigner keeps the alignment it is given (16 KB for the libraries)
+          "$bt/zipalign" -c -P 16 4 "$unsigned"
+          ks="$RUNNER_TEMP/release.p12"
+          trap 'rm -f "$ks"' EXIT
+          (umask 077 && printf '%s' "$KEYSTORE" | base64 -d > "$ks")
           name="weft-${TAG#v}-android.apk"
           mkdir assets
-          cp "$apk" "assets/$name"
+          pass=env:WEFT_SIGNING_STOREPASSWORD
+          "$bt/apksigner" sign --out "assets/$name" \
+            --v1-signing-enabled false --v4-signing-enabled false \
+            --hybrid-min-sdk-version 37 \
+            --ks "$ks" --ks-pass "$pass" --ks-key-alias weft \
+            --next-signer --ks "$ks" --ks-pass "$pass" --ks-key-alias weft-classical \
+            --hybrid-signer-role classical --signer-lineage "$lineages/lineage-classical" \
+            --next-signer --ks "$ks" --ks-pass "$pass" --ks-key-alias weft-pqc \
+            --hybrid-signer-role pqc --signer-lineage "$lineages/lineage-pqc" \
+            "$unsigned"
+          # both signatures there, and with which certificates
+          "$bt/apksigner" verify -v --print-certs "assets/$name" > verify.txt
+          grep -v -e 'SHA-1' -e 'MD5' verify.txt >> "$GITHUB_STEP_SUMMARY"
+          for scheme in "v3 scheme (APK Signature Scheme v3)" "v3.2 scheme (APK Signature Scheme v3.2)"; do
+            if ! grep -qxF "Verified using $scheme: true" verify.txt; then
+              echo "not signed with the $scheme" >&2
+              exit 1
+            fi
+          done
           (cd assets && sha256sum "$name" > "$name.sha256")
           cat "assets/$name.sha256"
           echo "name=$name" >> "$GITHUB_OUTPUT"
