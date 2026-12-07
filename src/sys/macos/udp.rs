@@ -23,7 +23,7 @@ use std::{
 };
 
 use arrayvec::ArrayVec;
-use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+use socket2::{Domain, Protocol, SockAddr, SockAddrStorage, Socket, Type};
 
 use crate::sys::udp::{ECN_ECT0, MAX_BATCH, QueuedError, RecvMeta, SendError, SendMsg};
 use crate::sys::unix::cmsg::{ControlBuffer, bytes, control_messages, write_control};
@@ -120,6 +120,25 @@ pub fn bind(addr: SocketAddrV6) -> io::Result<UdpSocket> {
         1,
     );
     socket.bind(&SockAddr::from(addr))?;
+    // bound to an IPv4 address, the socket reports IPv4 datagrams in their
+    // IPv4 forms, if at all: ask for them too, where macOS takes them
+    if addr.ip().to_ipv4_mapped().is_some() {
+        let _ = set_int(
+            &socket,
+            "IP_RECVDSTADDR",
+            libc::IPPROTO_IP,
+            libc::IP_RECVDSTADDR,
+            1,
+        );
+        let _ = set_int(&socket, "IP_RECVTOS", libc::IPPROTO_IP, libc::IP_RECVTOS, 1);
+        let _ = set_int(
+            &socket,
+            "IP_TOS",
+            libc::IPPROTO_IP,
+            libc::IP_TOS,
+            ECN_ECT0.into(),
+        );
+    }
     Ok(socket.into())
 }
 
@@ -176,17 +195,19 @@ pub fn recv_batch(
 }
 
 fn recv_one(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<Option<RecvMeta>> {
-    // SAFETY: plain C structs, for which all-zero is a valid value
-    let mut name: libc::sockaddr_in6 = unsafe { mem::zeroed() };
+    // room for either form of the sender's address: on a socket bound to
+    // an IPv4 address, macOS reports IPv4 senders as `sockaddr_in`
+    let mut name = SockAddrStorage::zeroed();
     let mut iov = libc::iovec {
         iov_base: buf.as_mut_ptr().cast(),
         iov_len: buf.len(),
     };
     let mut control = ControlBuffer::default();
-    // SAFETY: as above
+    // SAFETY: a plain C struct, for which all-zero is a valid value
     let mut hdr: libc::msghdr = unsafe { mem::zeroed() };
+    // SockAddrStorage is a transparent sockaddr_storage
     hdr.msg_name = (&raw mut name).cast();
-    hdr.msg_namelen = mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
+    hdr.msg_namelen = name.size_of();
     hdr.msg_iov = &raw mut iov;
     hdr.msg_iovlen = 1;
     hdr.msg_control = control.as_mut_ptr().cast();
@@ -203,24 +224,25 @@ fn recv_one(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<Option<RecvMeta>> 
             return Err(err);
         }
     };
-    Ok(received(&hdr, &name, n.min(buf.len())))
+    // SAFETY: the system wrote an address of `msg_namelen` bytes (at most
+    // the storage's size) into the storage
+    let src = unsafe { SockAddr::new(name, hdr.msg_namelen) }.as_socket();
+    Ok(src.and_then(|src| received(&hdr, src, n.min(buf.len()))))
 }
 
-fn received(hdr: &libc::msghdr, name: &libc::sockaddr_in6, len: usize) -> Option<RecvMeta> {
-    if hdr.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0
-        || (hdr.msg_namelen as usize) < mem::size_of::<libc::sockaddr_in6>()
-        || name.sin6_family != libc::AF_INET6 as libc::sa_family_t
-    {
+fn received(hdr: &libc::msghdr, src: std::net::SocketAddr, len: usize) -> Option<RecvMeta> {
+    if hdr.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
         return None;
     }
+    let src = match src {
+        std::net::SocketAddr::V6(v6) => v6,
+        std::net::SocketAddr::V4(v4) => {
+            SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0)
+        }
+    };
     let mut meta = RecvMeta {
         len,
-        src: SocketAddrV6::new(
-            Ipv6Addr::from_octets(name.sin6_addr.s6_addr),
-            u16::from_be(name.sin6_port),
-            0,
-            name.sin6_scope_id,
-        ),
+        src,
         segment_size: None,
         local: None,
         ecn: 0,
