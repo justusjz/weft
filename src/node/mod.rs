@@ -17,6 +17,9 @@ pub mod instance;
 pub mod logging;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod passphrase;
+// privilege separation: on Linux and macOS for now (Windows next)
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod privsep;
 #[cfg(target_os = "linux")]
 pub mod sandbox;
 
@@ -112,7 +115,7 @@ fn load_identity(config: &Config) -> io::Result<Identity> {
 /// What a node needs from the system besides its configuration: for host
 /// names, the system's DNS servers and the names in its hosts file. Read up
 /// front, since a node in the sandbox can't read them.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct SystemInfo {
     pub dns_servers: Vec<SocketAddr>,
     /// The hosts file's text (empty if there is none).

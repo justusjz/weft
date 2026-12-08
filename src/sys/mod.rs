@@ -23,6 +23,9 @@ mod unix;
 // the local API, for the command line, which Android doesn't have
 #[cfg(not(target_os = "android"))]
 pub mod api;
+// privilege separation: on Linux and macOS for now (Windows next)
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod channel;
 pub mod event;
 // for the command line, which Android doesn't have
 #[cfg(not(target_os = "android"))]
