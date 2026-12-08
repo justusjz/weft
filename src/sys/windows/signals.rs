@@ -100,3 +100,27 @@ impl Handle {
         }
     }
 }
+
+/// The node's console handler: the parent handles console events, and
+/// stops the node. Ctrl-C and Ctrl-Break are ignored; for closing, logging
+/// off and shutting down, after which Windows ends every process on the
+/// console once its handler returns, it waits for the parent to stop the
+/// node (which then exits by itself).
+unsafe extern "system" fn node_handler(event: u32) -> i32 {
+    if matches!(
+        event,
+        CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
+    ) {
+        std::thread::sleep(GRACE);
+    }
+    TRUE
+}
+
+/// In the node (see `node::privsep`): leave console events to the parent.
+pub fn leave_to_parent() -> io::Result<()> {
+    // SAFETY: a handler that is valid for the process's lifetime
+    if unsafe { SetConsoleCtrlHandler(Some(node_handler), TRUE) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}

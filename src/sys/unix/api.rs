@@ -95,7 +95,7 @@ impl Listener {
 
     /// A listener bound by the privileged parent and handed over (see
     /// `node::privsep`).
-    pub fn from_fd(fd: OwnedFd) -> io::Result<Listener> {
+    pub fn from_handle(fd: OwnedFd) -> io::Result<Listener> {
         let listener = UnixListener::from(fd);
         listener.set_nonblocking(true)?;
         Ok(Listener {

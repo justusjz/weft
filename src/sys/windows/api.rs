@@ -59,6 +59,12 @@ pub struct Listener {
     stop: Arc<StopEvent>,
 }
 
+impl std::os::windows::io::AsHandle for Listener {
+    fn as_handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
+        std::os::windows::io::AsHandle::as_handle(&self.pipe)
+    }
+}
+
 #[derive(Clone)]
 pub struct Handle(Arc<StopEvent>);
 
@@ -228,6 +234,16 @@ impl Listener {
         Ok(Listener {
             // SAFETY: a new handle that nothing else owns
             pipe: unsafe { OwnedHandle::from_raw_handle(pipe) },
+            done: new_event(true)?,
+            stop: Arc::new(StopEvent::new()?),
+        })
+    }
+
+    /// The pipe instance the privileged parent created and handed over
+    /// (see `node::privsep`).
+    pub fn from_handle(pipe: OwnedHandle) -> io::Result<Listener> {
+        Ok(Listener {
+            pipe,
             done: new_event(true)?,
             stop: Arc::new(StopEvent::new()?),
         })

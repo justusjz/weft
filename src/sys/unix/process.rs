@@ -1,0 +1,36 @@
+//! Starting the node's process on Linux and macOS.
+
+use std::{
+    io,
+    os::unix::process::CommandExt,
+    process::{Command, ExitStatus, Stdio},
+};
+
+use super::channel::{Channel, NodeEnd};
+
+pub struct Child(std::process::Child);
+
+impl Child {
+    pub fn kill(&mut self) -> io::Result<()> {
+        self.0.kill()
+    }
+
+    pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        self.0.wait()
+    }
+}
+
+/// Start the node, with `end` as its standard input.
+pub fn spawn_node(end: NodeEnd, _channel: &mut Channel) -> io::Result<Child> {
+    // the same executable, even if it was replaced since (an upgrade)
+    #[cfg(target_os = "linux")]
+    let exe = std::path::PathBuf::from("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
+    let exe = std::env::current_exe()?;
+    Command::new(exe)
+        .arg("node")
+        .stdin(Stdio::from(end.0))
+        .process_group(0)
+        .spawn()
+        .map(Child)
+}

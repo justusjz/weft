@@ -120,10 +120,15 @@ names it) and then carries it out. Each system call is logged only the first tim
 trying the sandbox on a new system or version, before turning it on; please report what it logs.
 It needs Linux 5.5 or later (which Landlock's 5.13 already covers).
 
-On Windows (experimental), Weft can neither lock all its memory nor sandbox itself so far, so it
-refuses to start unless the configuration says so: `lock_memory = false` (only where the page
-file is acceptable: none, or an encrypted disk) and `sandbox = false`. The settings will mean
-what Windows allows once that is supported. Weft needs Administrator rights there, for its TUN
+On Windows (experimental), Weft can't lock all its memory so far, so it refuses to start unless
+the configuration says `lock_memory = false` (only where the page file is acceptable: none, or an
+encrypted disk); the setting will mean what Windows allows once that is supported. The sandbox
+works as on Linux, with two processes: the node runs in a Less Privileged AppContainer, from
+which it can open practically nothing (no files, no registry beyond what Winsock needs to read,
+no other processes), and in a job object that ends it with the parent and lets it start no
+processes; Windows has no log mode for that, so `sandbox` is `true` or `false`. The AppContainer
+needs read and execute access to `weft.exe`, which it has in `Program Files`; elsewhere, grant it
+with `icacls weft.exe /grant *S-1-15-2-2:RX`. Weft needs Administrator rights there, for its TUN
 adapter: a Wintun adapter (named after `tun_name`, `weft` by default), whose driver comes with
 `weft.exe` and is written to `%ProgramData%\Weft` when it starts. Windows sees the adapter as the
 same network every time; like any new network, it's in the Public firewall profile until you

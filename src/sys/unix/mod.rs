@@ -8,6 +8,8 @@ pub mod api;
 pub mod channel;
 pub mod cmsg;
 #[cfg(not(target_os = "android"))]
+pub mod process;
+#[cfg(not(target_os = "android"))]
 pub mod signals;
 pub mod system;
 #[cfg(not(target_os = "android"))]

@@ -9,9 +9,11 @@
 //!   is set
 //!
 //! and `create(...)`, which creates a device we own, with our addresses and
-//! routes (see `Created`). The Linux and macOS backends also have
-//! `Device::from_fd`: a device someone else set up (Android's `VpnService`,
-//! or the privileged parent, see `node::privsep`).
+//! routes (see `Created`). The Linux backend also has `Device::from_fd`, a
+//! device someone else set up (Android's `VpnService`); and the others but
+//! Android `device.handles()` and `Device::from_handles(handles)`, to hand
+//! a device to another process (the node, see `node::privsep`): one file
+//! descriptor on Unix, a section and two events on Windows.
 
 use std::io;
 

@@ -34,6 +34,22 @@ impl Device {
         Ok(Device::Given(fd))
     }
 
+    /// A device handed over as its handles (`handles`): one descriptor.
+    pub fn from_handles(handles: Vec<OwnedFd>) -> io::Result<Device> {
+        let Ok([fd]) = <[OwnedFd; 1]>::try_from(handles) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a TUN queue takes one descriptor",
+            ));
+        };
+        Device::from_fd(fd)
+    }
+
+    /// The handles to give another process the device.
+    pub fn handles(&self) -> Vec<BorrowedFd<'_>> {
+        vec![self.as_fd()]
+    }
+
     pub fn read(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
         loop {
             match nix::unistd::read(self, buf) {

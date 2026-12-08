@@ -96,10 +96,10 @@ pub enum Tun {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     Fd(std::os::fd::OwnedFd),
     /// The queues of a device the privileged parent created (see
-    /// `privsep`), and how.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    /// `privsep`), each as its handles, and how.
+    #[cfg(not(target_os = "android"))]
     Given {
-        queues: Vec<std::os::fd::OwnedFd>,
+        queues: Vec<Vec<crate::sys::channel::OwnedHandle>>,
         vnet_hdr: bool,
         udp_offload: bool,
         name: String,
@@ -136,7 +136,7 @@ impl Prepared {
 
     /// Like `new`, with the UDP sockets bound already (by the privileged
     /// parent, see `privsep`): as many as the configuration says.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(not(target_os = "android"))]
     pub fn with_sockets(
         config: Config,
         system: &SystemInfo,
@@ -177,7 +177,7 @@ impl Prepared {
             )?,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             Tun::Fd(fd) => vec![Arc::new(TunDevice::from_fd(fd)?)],
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(not(target_os = "android"))]
             Tun::Given {
                 queues,
                 vnet_hdr,
@@ -185,7 +185,9 @@ impl Prepared {
                 name,
             } => queues
                 .into_iter()
-                .map(|fd| TunDevice::given(fd, vnet_hdr, udp_offload, name.clone()).map(Arc::new))
+                .map(|handles| {
+                    TunDevice::given(handles, vnet_hdr, udp_offload, name.clone()).map(Arc::new)
+                })
                 .collect::<io::Result<_>>()?,
         };
         let sockets = match sockets {
@@ -708,7 +710,7 @@ mod tests {
         // one node as the privileged parent would hand it its device and
         // sockets, the other as Android does
         let given = |fd| Tun::Given {
-            queues: vec![fd],
+            queues: vec![vec![fd]],
             vnet_hdr: false,
             udp_offload: false,
             name: "given".into(),

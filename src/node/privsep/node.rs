@@ -5,7 +5,7 @@
 //! the parent for reloads, and applies the configurations the parent
 //! sends, until the parent tells it to stop (or goes away).
 
-use std::{io, os::fd::OwnedFd, thread, time::Duration};
+use std::{io, thread, time::Duration};
 
 use crossbeam_channel::{Sender, bounded};
 
@@ -13,12 +13,14 @@ use super::{Link, MAX_TO_NODE, Start, ToNode, ToParent};
 use crate::{
     node::{
         api::{self, Request, Response},
-        config::Sandbox,
         daemon::protect_memory,
         instance::{Node, Prepared, Tun},
         invalid, logging,
     },
-    sys::{self, channel::Channel},
+    sys::{
+        self,
+        channel::{self, Channel, OwnedHandle},
+    },
 };
 
 /// How long the local API waits for the parent's answer to a reload
@@ -36,7 +38,8 @@ pub fn run() -> io::Result<()> {
 }
 
 fn run_node() -> io::Result<()> {
-    let link = Link::new(Channel::from_stdin()?);
+    let link = Link::new(Channel::from_stdio()?);
+    sys::signals::leave_to_parent()?;
     // started as /proc/self/exe: called "exe" otherwise
     #[cfg(target_os = "linux")]
     let _ = nix::sys::prctl::set_name(c"weft");
@@ -50,17 +53,19 @@ fn run_node() -> io::Result<()> {
         tun,
         sockets,
     } = start;
-    if fds.len() != tun.queues + sockets + 1 {
+    if fds.len() != tun.queues * tun.handles_per_queue + sockets + 1 {
         return Err(invalid(format!(
-            "{} file descriptors from the parent, for {} queues and {sockets} sockets",
+            "{} handles from the parent, for {} queues and {sockets} sockets",
             fds.len(),
             tun.queues
         )));
     }
     let mut fds = fds.into_iter();
-    let queues: Vec<OwnedFd> = fds.by_ref().take(tun.queues).collect();
-    let sockets = fds.by_ref().take(sockets).map(Into::into).collect();
-    let api = sys::api::Listener::from_fd(fds.next().expect("counted"))?;
+    let queues: Vec<Vec<OwnedHandle>> = (0..tun.queues)
+        .map(|_| fds.by_ref().take(tun.handles_per_queue).collect())
+        .collect();
+    let sockets = fds.by_ref().take(sockets).map(channel::socket).collect();
+    let api = sys::api::Listener::from_handle(fds.next().expect("counted"))?;
 
     let config = loaded.config()?;
     logging::set_level(config.log_level);
@@ -81,7 +86,7 @@ fn run_node() -> io::Result<()> {
     drop(loaded);
     // before any thread starts, so that they all inherit it
     #[cfg(target_os = "linux")]
-    crate::node::sandbox::enter(lock_memory, sandbox == Sandbox::Log)?;
+    crate::node::sandbox::enter(lock_memory, sandbox == crate::node::config::Sandbox::Log)?;
     #[cfg(not(target_os = "linux"))]
     let _ = (sandbox, lock_memory);
     let node = prepared.start()?;

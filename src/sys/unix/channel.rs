@@ -1,5 +1,5 @@
 //! The channel between the privileged parent and the node: a Unix stream
-//! socket pair, the node's end its standard input. Messages are a 4-byte
+//! socket pair, the node's end its standard input (and output, unused). Messages are a 4-byte
 //! length (big-endian) and that many bytes; file descriptors travel with a
 //! message as `SCM_RIGHTS`, attached to its first byte.
 
@@ -7,11 +7,15 @@
 
 use std::{
     io::{self, IoSlice, IoSliceMut, Read},
+    net::UdpSocket,
     os::{
-        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
+        fd::{AsFd, AsRawFd, FromRawFd, RawFd},
         unix::net::UnixStream,
     },
 };
+
+pub use std::os::fd::{BorrowedFd as BorrowedHandle, OwnedFd as OwnedHandle};
+use std::os::fd::{BorrowedFd, OwnedFd};
 
 use nix::{
     cmsg_space,
@@ -31,17 +35,36 @@ pub struct Channel {
     stream: UnixStream,
 }
 
+/// The node's end, for its standard input.
+pub struct NodeEnd(pub OwnedFd);
+
 impl Channel {
-    /// A connected pair: the parent's end, and the node's.
-    pub fn pair() -> io::Result<(Channel, Channel)> {
+    /// A connected pair: the parent's end, and the node's (see
+    /// `sys::process::spawn_node`).
+    pub fn pair() -> io::Result<(Channel, NodeEnd)> {
         let (a, b) = UnixStream::pair()?;
-        Ok((Channel { stream: a }, Channel { stream: b }))
+        Ok((Channel { stream: a }, NodeEnd(b.into())))
+    }
+
+    /// The node's end as a channel in this process (for tests).
+    #[cfg(test)]
+    pub fn node(end: NodeEnd) -> Channel {
+        Channel {
+            stream: UnixStream::from(end.0),
+        }
+    }
+
+    /// A parent's and a node's end, both in this process (for tests).
+    #[cfg(test)]
+    pub fn test_pair() -> (Channel, Channel) {
+        let (parent, end) = Channel::pair().unwrap();
+        (parent, Channel::node(end))
     }
 
     /// The node's end, from its standard input (where the parent put it).
     /// Fails unless that's a Unix stream socket, i.e. if someone runs the
     /// node mode by hand.
-    pub fn from_stdin() -> io::Result<Channel> {
+    pub fn from_stdio() -> io::Result<Channel> {
         let stdin = io::stdin().as_fd().try_clone_to_owned()?;
         let socket_type: Result<nix::sys::socket::SockType, _> =
             nix::sys::socket::getsockopt(&stdin, nix::sys::socket::sockopt::SockType);
@@ -54,11 +77,6 @@ impl Channel {
         Ok(Channel {
             stream: UnixStream::from(stdin),
         })
-    }
-
-    /// The node's end, for its standard input.
-    pub fn into_fd(self) -> OwnedFd {
-        self.stream.into()
     }
 
     /// Send one message, with `fds` (at most `MAX_FDS`).
@@ -175,6 +193,21 @@ impl AsFd for Channel {
     }
 }
 
+/// A socket, as a handle to send.
+pub fn borrow_socket(socket: &UdpSocket) -> BorrowedFd<'_> {
+    socket.as_fd()
+}
+
+/// A socket received as a handle.
+pub fn socket(handle: OwnedFd) -> UdpSocket {
+    UdpSocket::from(handle)
+}
+
+/// Anything with a file descriptor, as one to send.
+pub fn borrow<T: AsFd>(value: &T) -> BorrowedFd<'_> {
+    value.as_fd()
+}
+
 fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
@@ -190,7 +223,8 @@ mod tests {
 
     #[test]
     fn messages_with_and_without_fds() {
-        let (a, b) = Channel::pair().unwrap();
+        let (a, end) = Channel::pair().unwrap();
+        let b = Channel::node(end);
         let mut file = tempfile();
         file.write_all(b"passed").unwrap();
         a.send(b"first", &[file.as_fd()]).unwrap();
@@ -222,11 +256,13 @@ mod tests {
         assert!(b.recv(10).is_err());
 
         // closed between messages
-        let (a, b) = Channel::pair().unwrap();
+        let (a, end) = Channel::pair().unwrap();
+        let b = Channel::node(end);
         a.close().unwrap();
         assert!(b.recv(10).unwrap().is_none());
         // closed within one
-        let (a, b) = Channel::pair().unwrap();
+        let (a, end) = Channel::pair().unwrap();
+        let b = Channel::node(end);
         (&a.stream).write_all(&[0, 0, 0, 5, 1]).unwrap();
         a.close().unwrap();
         assert!(b.recv(10).is_err());

@@ -8,9 +8,11 @@
 #![allow(unsafe_code)]
 
 pub mod api;
+pub mod channel;
 pub mod event;
 mod ipconfig;
 pub mod memory;
+pub mod process;
 mod rings;
 pub mod signals;
 pub mod system;

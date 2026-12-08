@@ -339,7 +339,7 @@ mod tests {
         let dir = PathBuf::from(dir);
         assert_eq!(fs::read_to_string(dir.join("readable")).unwrap(), "yes");
         // the channel to the parent exists before the sandbox, too
-        let (a, b) = crate::sys::channel::Channel::pair().unwrap();
+        let (a, b) = crate::sys::channel::Channel::test_pair();
         landlock().unwrap();
         drop_capabilities(false).unwrap();
         assert!(caps::read(None, CapSet::Effective).unwrap().is_empty());

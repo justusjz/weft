@@ -69,15 +69,15 @@ impl TunDevice {
     /// One queue of a device the privileged parent created and handed
     /// over (see `node::privsep`), with the headers and offloads it
     /// created it with.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(not(target_os = "android"))]
     pub fn given(
-        fd: std::os::fd::OwnedFd,
+        handles: Vec<crate::sys::channel::OwnedHandle>,
         vnet_hdr: bool,
         udp_offload: bool,
         name: String,
     ) -> io::Result<TunDevice> {
         Ok(TunDevice {
-            device: Device::from_fd(fd)?,
+            device: Device::from_handles(handles)?,
             vnet_hdr,
             offload: offload(vnet_hdr, udp_offload),
             name: Some(name),
@@ -86,6 +86,7 @@ impl TunDevice {
 }
 
 /// The superpackets a device takes, from how it was created.
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn offload(vnet_hdr: bool, udp_offload: bool) -> TunOffload {
     match (vnet_hdr, udp_offload) {
         (false, _) => TunOffload::None,

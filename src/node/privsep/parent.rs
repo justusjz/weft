@@ -6,12 +6,8 @@
 
 use std::{
     io,
-    os::{
-        fd::{AsFd, BorrowedFd},
-        unix::process::CommandExt,
-    },
     path::Path,
-    process::{Child, Command, ExitStatus, Stdio},
+    process::ExitStatus,
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::Duration,
@@ -28,7 +24,8 @@ use crate::{
     },
     sys::{
         self,
-        channel::{Channel, MAX_FDS},
+        channel::{self, BorrowedHandle, Channel, MAX_FDS},
+        process::{Child, spawn_node},
         signals::{Signal, Signals},
     },
 };
@@ -56,10 +53,12 @@ pub fn run(config_path: &Path) -> io::Result<()> {
              of ending Weft"
         );
     }
-    // the queues, the sockets and the local API's listener
-    if config.tun_queues + config.udp_sockets + 1 > MAX_FDS {
+    // the queues (up to three handles each), the sockets and the local
+    // API's listener
+    if 3 * config.tun_queues + config.udp_sockets + 1 > MAX_FDS {
         return Err(io::Error::other(format!(
-            "with the sandbox, tun_queues and udp_sockets can be at most {} together",
+            "with the sandbox, tun_queues and udp_sockets are too many: at most {} handles \
+             for the node (three per queue, one per socket)",
             MAX_FDS - 1
         )));
     }
@@ -82,32 +81,27 @@ pub fn run(config_path: &Path) -> io::Result<()> {
     let device = DeviceSettings::new(tun.name.clone(), &config);
     config.forget_files();
 
-    let (ours, theirs) = Channel::pair()?;
-    // the same executable, even if it was replaced since (an upgrade)
-    let mut child = Command::new("/proc/self/exe")
-        .arg("node")
-        .stdin(Stdio::from(theirs.into_fd()))
-        // a Ctrl-C in the terminal reaches only us, and we stop the node
-        .process_group(0)
-        .spawn()
+    let (mut ours, theirs) = Channel::pair()?;
+    let mut child = spawn_node(theirs, &mut ours)
         .map_err(|e| io::Error::new(e.kind(), format!("can't start the node: {e}")))?;
     let link = Link::new(ours);
     let start = ToNode::Start(Box::new(Start {
         loaded,
         tun: TunInfo {
             queues: tun.queues.len(),
+            handles_per_queue: tun.queues[0].handles().len(),
             vnet_hdr: tun.vnet_hdr,
             udp_offload: tun.udp_offload,
             name: tun.name.clone(),
         },
         sockets: sockets.len(),
     }));
-    let fds: Vec<BorrowedFd> = tun
+    let fds: Vec<BorrowedHandle> = tun
         .queues
         .iter()
-        .map(AsFd::as_fd)
-        .chain(sockets.iter().map(AsFd::as_fd))
-        .chain([api.as_fd()])
+        .flat_map(|queue| queue.handles())
+        .chain(sockets.iter().map(channel::borrow_socket))
+        .chain([channel::borrow(&api)])
         .collect();
     if let Err(e) = link.send(&start, &fds) {
         let _ = child.kill();

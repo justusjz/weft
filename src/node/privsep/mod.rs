@@ -19,7 +19,6 @@ pub mod parent;
 
 use std::{
     io,
-    os::fd::{BorrowedFd, OwnedFd},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -28,7 +27,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwn
 use zeroize::Zeroizing;
 
 use super::{SystemInfo, config::Config, files, invalid};
-use crate::sys::channel::Channel;
+use crate::sys::channel::{BorrowedHandle, Channel, OwnedHandle};
 
 /// The largest message the node takes from the parent: the configuration
 /// and its files, far smaller.
@@ -76,6 +75,8 @@ pub struct Start {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TunInfo {
     pub queues: usize,
+    /// How many handles each queue takes (see `sys::tun`).
+    pub handles_per_queue: usize,
     pub vnet_hdr: bool,
     pub udp_offload: bool,
     pub name: String,
@@ -219,7 +220,7 @@ impl Link {
     }
 
     /// Send a message, with `fds`.
-    pub fn send<T: Serialize>(&self, message: &T, fds: &[BorrowedFd]) -> io::Result<()> {
+    pub fn send<T: Serialize>(&self, message: &T, fds: &[BorrowedHandle]) -> io::Result<()> {
         let bytes = encode(message)?;
         let _one = self.sending.lock().unwrap_or_else(|e| e.into_inner());
         self.channel.send(&bytes, fds)
@@ -227,7 +228,10 @@ impl Link {
 
     /// Receive a message of at most `max` bytes, with its file descriptors;
     /// `None` once the other end closed (or after `close`).
-    pub fn recv<T: DeserializeOwned>(&self, max: usize) -> io::Result<Option<(T, Vec<OwnedFd>)>> {
+    pub fn recv<T: DeserializeOwned>(
+        &self,
+        max: usize,
+    ) -> io::Result<Option<(T, Vec<OwnedHandle>)>> {
         match self.channel.recv(max)? {
             Some((bytes, fds)) => Ok(Some((decode(&bytes)?, fds))),
             None => Ok(None),
@@ -243,8 +247,6 @@ impl Link {
 
 #[cfg(test)]
 mod tests {
-    use std::os::fd::AsFd;
-
     use super::*;
 
     const CONFIG: &str = "listen = \"[::]:4242\"\ncertificate = \"a.crt\"\nkey = \"a.key\"\n\
@@ -270,20 +272,22 @@ mod tests {
 
     #[test]
     fn messages_round_trip() {
-        let (parent, node) = Channel::pair().unwrap();
-        let node_fd = node.as_fd().try_clone_to_owned().unwrap();
+        let (parent, node) = Channel::test_pair();
         let (parent, node) = (Link::new(parent), Link::new(node));
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let start = ToNode::Start(Box::new(Start {
             loaded: loaded(),
             tun: TunInfo {
                 queues: 1,
+                handles_per_queue: 1,
                 vnet_hdr: true,
                 udp_offload: false,
                 name: "weft".into(),
             },
             sockets: 2,
         }));
-        parent.send(&start, &[node_fd.as_fd()]).unwrap();
+        let handle = crate::sys::channel::borrow_socket(&socket);
+        parent.send(&start, &[handle]).unwrap();
         let (got, fds) = node.recv::<ToNode>(MAX_TO_NODE).unwrap().unwrap();
         assert_eq!(fds.len(), 1);
         let ToNode::Start(start) = got else {
@@ -303,22 +307,28 @@ mod tests {
             let (got, _) = parent.recv::<ToParent>(MAX_TO_PARENT).unwrap().unwrap();
             assert_eq!(got, message);
         }
-        // closing ends both sides
+        // closing ends the other side, which then closes too (as both do)
         parent.close();
-        assert!(parent.recv::<ToParent>(MAX_TO_PARENT).unwrap().is_none());
         assert!(node.recv::<ToNode>(MAX_TO_NODE).unwrap().is_none());
+        node.close();
+        assert!(parent.recv::<ToParent>(MAX_TO_PARENT).unwrap().is_none());
 
         // after an error, the channel is out of step (and the parent kills
         // the node): a new pair for each
         let pair = || {
-            let (parent, node) = Channel::pair().unwrap();
+            let (parent, node) = Channel::test_pair();
             (Link::new(parent), Link::new(node))
         };
         // the parent takes nothing big from the node
         let (parent, node) = pair();
-        node.send(&ToParent::Reloaded(Err("x".repeat(MAX_TO_PARENT))), &[])
-            .unwrap();
+        // from another thread: more than a pipe holds
+        let sender = std::thread::spawn(move || {
+            let big = ToParent::Reloaded(Err("x".repeat(MAX_TO_PARENT)));
+            let _ = node.send(&big, &[]);
+        });
         assert!(parent.recv::<ToParent>(MAX_TO_PARENT).is_err());
+        drop(parent);
+        sender.join().unwrap();
         // nor anything else than its messages
         let (parent, node) = pair();
         node.channel.send(b"\x01\x02", &[]).unwrap();

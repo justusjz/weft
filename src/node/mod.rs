@@ -17,8 +17,9 @@ pub mod instance;
 pub mod logging;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod passphrase;
-// privilege separation: on Linux and macOS for now (Windows next)
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+// privilege separation: with the command line (on Android, the app is
+// the parent)
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod privsep;
 #[cfg(target_os = "linux")]
 pub mod sandbox;
