@@ -192,8 +192,10 @@ pub struct DataTunnel {
     remote_id: TunnelId,
     peer_overlay: Ipv6Addr,
     addresses: Box<[IpAddr]>,
-    /// The source addresses the peer may send packets from.
-    sources: PrefixSet,
+    /// The source addresses the peer may send packets from: its own, and
+    /// the networks we route through it. Changes when the routes are
+    /// reloaded.
+    sources: ArcSwap<PrefixSet>,
     /// The peer's underlay address. Changes when the peer roams.
     endpoint: ArcSwap<Endpoint>,
     /// The largest payload a packet may carry on the endpoint's path, as
@@ -233,6 +235,17 @@ fn responder_limit(limit: u64) -> u64 {
     limit - limit / 8
 }
 
+/// What a peer may send packets from: its `addresses`, and the networks
+/// `routed` through it.
+fn sources(addresses: &[IpAddr], routed: &[Prefix]) -> PrefixSet {
+    PrefixSet::new(
+        addresses
+            .iter()
+            .map(|&a| Prefix::host(a))
+            .chain(routed.iter().copied()),
+    )
+}
+
 impl DataTunnel {
     pub fn new(params: DataTunnelParams) -> DataTunnel {
         assert!(params.max_ciphertext_len <= MAX_CIPHERTEXT_LEN);
@@ -243,13 +256,7 @@ impl DataTunnel {
             id: params.id,
             remote_id: params.remote_id,
             peer_overlay: params.peer_overlay,
-            sources: PrefixSet::new(
-                params
-                    .addresses
-                    .iter()
-                    .map(|&a| Prefix::host(a))
-                    .chain(params.routed.iter().copied()),
-            ),
+            sources: ArcSwap::from_pointee(sources(&params.addresses, &params.routed)),
             addresses: params.addresses.into(),
             endpoint: ArcSwap::from_pointee(params.endpoint),
             path_limit: AtomicU32::new(0),
@@ -335,13 +342,19 @@ impl DataTunnel {
 
     /// What the peer may send packets from: its addresses and the networks
     /// we route through it.
-    pub fn sources(&self) -> &PrefixSet {
-        &self.sources
+    pub fn sources(&self) -> arc_swap::Guard<std::sync::Arc<PrefixSet>> {
+        self.sources.load()
     }
 
     /// Whether the peer may send packets from `src`.
     pub fn allows_source(&self, src: IpAddr) -> bool {
-        self.sources.contains(src)
+        self.sources.load().contains(src)
+    }
+
+    /// Control thread only: the networks we route through the peer from
+    /// now on (after a reload).
+    pub fn set_routed(&self, routed: &[Prefix]) {
+        self.sources.store(sources(&self.addresses, routed).into());
     }
 
     pub fn endpoint(&self) -> Endpoint {

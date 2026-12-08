@@ -444,7 +444,7 @@ fn deliver_ip(
     }
     let sides = Sides {
         ours: ctx.addressing,
-        theirs: tunnel.sources(),
+        theirs: &tunnel.sources(),
     };
     let verdict = check_inbound(
         packet,

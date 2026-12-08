@@ -24,7 +24,7 @@ use crate::{
         hosts::{Lookups, Resolved},
     },
     dataplane::{
-        addressing::{Addressing, Routes},
+        addressing::Addressing,
         buffer::{BufferPool, OUTPUT_BUF_SIZE, RECV_BUF_SIZE},
         firewall::Conntrack,
         pending::PendingTable,
@@ -121,9 +121,9 @@ pub struct Prepared {
     /// sandbox doesn't allow.
     port: u16,
     tun_name: String,
-    /// Whether someone else owns the device's MTU (Android's
-    /// `VpnService`), so that changing it needs a restart.
-    fixed_mtu: bool,
+    /// Whether someone else owns the device's MTU and routes (Android's
+    /// `VpnService`), so that changing them needs a restart.
+    fixed_device: bool,
 }
 
 impl Prepared {
@@ -163,9 +163,9 @@ impl Prepared {
         // the files' texts (keys among them) aren't needed anymore
         config.forget_files();
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        let fixed_mtu = matches!(tun, Tun::Fd(_));
+        let fixed_device = matches!(tun, Tun::Fd(_));
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let fixed_mtu = false;
+        let fixed_device = false;
         let devices = match tun {
             #[cfg(not(target_os = "android"))]
             Tun::Create => crate::dataplane::tun::create_device(
@@ -217,7 +217,7 @@ impl Prepared {
             stop: Stop::new()?,
             port,
             tun_name,
-            fixed_mtu,
+            fixed_device,
         })
     }
 
@@ -254,7 +254,7 @@ impl Prepared {
         let (events_tx, events_rx) = bounded(16);
         let node = Node {
             config: self.config.clone(),
-            fixed_mtu: self.fixed_mtu,
+            fixed_device: self.fixed_device,
             addresses,
             dns: self.dns.clone(),
             commands: commands_tx.clone(),
@@ -323,7 +323,7 @@ impl Prepared {
             addressing: Addressing::new(
                 PrefixSet::new(addresses.iter().map(|n| Prefix::host(n.addr()))),
                 config.rules().served(),
-                Routes::new(config.routes.iter().map(|r| (r.prefix, r.via))),
+                config.routes(),
             )
             .with_broadcasts(addresses),
             tun_offload: devices[0].offload,
@@ -484,9 +484,9 @@ enum Event {
 pub struct Node {
     /// What it was started with, to compare reloads with.
     config: Arc<Config>,
-    /// See `Prepared::fixed_mtu`: otherwise, whoever reloads sets the
-    /// device's MTU, and the node takes it for new tunnels.
-    fixed_mtu: bool,
+    /// See `Prepared::fixed_device`: otherwise, whoever reloads sets the
+    /// device's MTU and routes, and the node follows.
+    fixed_device: bool,
     addresses: Vec<Prefix>,
     /// The DNS client, for host names.
     dns: Option<Arc<dns::Client>>,
@@ -523,7 +523,7 @@ impl Node {
         let restart = [
             ("listen", config.listen != running.listen),
             ("tun_name", config.tun_name != running.tun_name),
-            ("mtu", self.fixed_mtu && config.mtu != running.mtu),
+            ("mtu", self.fixed_device && config.mtu != running.mtu),
             ("threads", config.threads != running.threads),
             ("udp_sockets", config.udp_sockets != running.udp_sockets),
             ("tun_queues", config.tun_queues != running.tun_queues),
@@ -531,7 +531,10 @@ impl Node {
             ("sandbox", config.sandbox != running.sandbox),
             ("local_api", config.local_api != running.local_api),
             ("dns_servers", config.dns_servers != running.dns_servers),
-            ("routes", config.routes != running.routes),
+            (
+                "routes",
+                self.fixed_device && config.routes != running.routes,
+            ),
         ];
         for (name, changed) in restart {
             if changed {

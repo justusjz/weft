@@ -170,6 +170,28 @@ pub fn set_mtu(name: &str, mtu: u16) -> io::Result<()> {
     super::netlink::set_mtu(index, mtu)
 }
 
+/// Route `prefix` to the device named `name`, on reload. Already there is
+/// fine.
+#[cfg(target_os = "linux")]
+pub fn add_route(name: &str, prefix: Prefix) -> io::Result<()> {
+    let index = nix::net::if_::if_nametoindex(name)?;
+    match super::netlink::add_route(index, prefix) {
+        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => Ok(()),
+        result => result,
+    }
+}
+
+/// Remove the route to `prefix` from the device named `name`, on reload.
+/// Already gone is fine.
+#[cfg(target_os = "linux")]
+pub fn delete_route(name: &str, prefix: Prefix) -> io::Result<()> {
+    let index = nix::net::if_::if_nametoindex(name)?;
+    match super::netlink::delete_route(index, prefix) {
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+        result => result,
+    }
+}
+
 /// On Android, the app's `VpnService` creates the device.
 #[cfg(target_os = "android")]
 pub fn create(

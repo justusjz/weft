@@ -463,13 +463,13 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
     let scratch = &mut *ctx.scratch;
     let packet = &mut message[VIRTIO_NET_HDR_LEN..];
     let addressing = ctx.addressing;
-    let routes = &addressing.routes;
+    let routes = addressing.routes();
     let mut send = |tunnel: &DataTunnel| {
         // a superpacket is a single flow, so its first header is enough
         let rules = tunnel.rules();
         let sides = Sides {
             ours: addressing,
-            theirs: tunnel.sources(),
+            theirs: &tunnel.sources(),
         };
         let verdict = check_outbound(
             packet,

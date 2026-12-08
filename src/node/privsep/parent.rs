@@ -23,7 +23,7 @@ use super::{Link, Loaded, MAX_TO_PARENT, Start, ToNode, ToParent, TunInfo};
 use crate::{
     dataplane::udp::bind_sockets,
     node::{
-        daemon::{DeviceMtu, protect_memory, warn_if_readable},
+        daemon::{DeviceSettings, protect_memory, warn_if_readable},
         load_identity, logging,
     },
     sys::{
@@ -79,7 +79,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
         config.tun_queues,
     )?;
     let sockets = bind_sockets(config.listen, config.udp_sockets)?;
-    let device_mtu = DeviceMtu::new(tun.name.clone(), config.mtu);
+    let device = DeviceSettings::new(tun.name.clone(), &config);
     config.forget_files();
 
     let (ours, theirs) = Channel::pair()?;
@@ -160,7 +160,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
                     .name("reload".into())
                     .spawn_scoped(scope, move || {
                         for asked in reloads {
-                            let result = reload(config_path, link, &replies, &device_mtu);
+                            let result = reload(config_path, link, &replies, &device);
                             if let Err(e) = &result {
                                 log::error!(error:% = e; "reload failed, keeping the current configuration");
                             }
@@ -246,13 +246,13 @@ fn serve(
     }
 }
 
-/// Read the configuration again, have the node apply it, and then set the
-/// TUN device's MTU if it changed (see `DeviceMtu`).
+/// Read the configuration again, have the node apply it, and then the TUN
+/// device's MTU and routes where they changed (see `DeviceSettings`).
 fn reload(
     config_path: &Path,
     link: &Link,
     replies: &Receiver<Result<(), String>>,
-    device_mtu: &DeviceMtu,
+    device: &DeviceSettings,
 ) -> Result<(), String> {
     let (loaded, config) = Loaded::read(config_path).map_err(|e| e.to_string())?;
     warn_if_readable(config_path, &config);
@@ -263,7 +263,9 @@ fn reload(
     replies
         .recv_timeout(RELOAD_TIMEOUT)
         .map_err(|_| "the node didn't apply the configuration".to_string())??;
-    device_mtu.apply(config.mtu).map_err(|e| e.to_string())?;
+    device
+        .apply(DeviceSettings::of(&config))
+        .map_err(|e| e.to_string())?;
     logging::set_level(config.log_level);
     Ok(())
 }

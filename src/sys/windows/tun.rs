@@ -150,8 +150,8 @@ fn adapter_guid(name: &str) -> GUID {
     GUID::from_u128(u128::from_be_bytes(bytes))
 }
 
-/// Set the MTU of the adapter named `name` (one we created), on reload.
-pub fn set_mtu(name: &str, mtu: u16) -> io::Result<()> {
+/// The LUID of the adapter named `name`.
+fn luid(name: &str) -> io::Result<NET_LUID_LH> {
     let alias = wide(OsStr::new(name));
     // SAFETY: a plain C union of integers, for which all-zero is valid
     let mut luid: NET_LUID_LH = unsafe { std::mem::zeroed() };
@@ -165,7 +165,22 @@ pub fn set_mtu(name: &str, mtu: u16) -> io::Result<()> {
     if error != 0 {
         return Err(io::Error::from_raw_os_error(error as i32));
     }
-    ipconfig::set_mtu(luid, mtu)
+    Ok(luid)
+}
+
+/// Set the MTU of the adapter named `name` (one we created), on reload.
+pub fn set_mtu(name: &str, mtu: u16) -> io::Result<()> {
+    ipconfig::set_mtu(luid(name)?, mtu)
+}
+
+/// Route `prefix` to the adapter named `name`, on reload.
+pub fn add_route(name: &str, prefix: Prefix) -> io::Result<()> {
+    ipconfig::add_route(luid(name)?, prefix)
+}
+
+/// Remove the route to `prefix` from the adapter named `name`, on reload.
+pub fn delete_route(name: &str, prefix: Prefix) -> io::Result<()> {
+    ipconfig::delete_route(luid(name)?, prefix)
 }
 
 pub fn create(

@@ -330,7 +330,16 @@ fn make_settings(spec: &NodeSpec) -> Settings {
         rules: spec.rules.clone(),
         timers: spec.timers.clone(),
         max_ciphertext_len: spec.mtu + TAG_LEN,
+        routes: spec_routes(spec),
     }
+}
+
+fn spec_routes(spec: &NodeSpec) -> crate::dataplane::addressing::Routes {
+    crate::dataplane::addressing::Routes::new(
+        spec.routes
+            .iter()
+            .map(|(p, via)| (p.parse().unwrap(), to_mapped(via.parse().unwrap()))),
+    )
 }
 
 fn make_node(cas: &[SigningKey], spec: NodeSpec, start: Instant) -> Node {
@@ -374,11 +383,7 @@ fn make_node_at(cas: &[SigningKey], spec: NodeSpec, start: Instant, now: Instant
         addressing: Addressing::new(
             PrefixSet::new(spec.addresses().iter().map(|n| Prefix::host(n.addr()))),
             spec.rules.served(),
-            crate::dataplane::addressing::Routes::new(
-                spec.routes
-                    .iter()
-                    .map(|(p, via)| (p.parse().unwrap(), to_mapped(via.parse().unwrap()))),
-            ),
+            spec_routes(&spec),
         ),
         tun_offload: TunOffload::TcpUdp,
         epoch: start,
@@ -1783,6 +1788,35 @@ fn served_networks_follow_the_rules_on_reload() {
     sim.advance(Duration::from_secs(1));
     assert_eq!(sim.payloads(1), [b"before".to_vec()]);
     assert_eq!(sim.nodes[1].rx.wrong_destination, 1);
+}
+
+#[test]
+fn routes_follow_a_reload() {
+    let mut sim = site_to_site();
+    sim.send_packet(0, ipv4(v4("10.1.0.5"), v4("10.2.0.7"), b"before"));
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(1), [b"before".to_vec()]);
+    let tunnel = sim.route(0, 1).unwrap();
+    // A stops routing B's network through B: nothing goes there anymore,
+    // and B may not send from it, on the same tunnel
+    sim.reload(0, false, |s| s.routes = vec![]);
+    sim.send_packet(0, ipv4(v4("10.1.0.5"), v4("10.2.0.7"), b"no route"));
+    sim.send_packet(1, ipv4(v4("10.2.0.7"), v4("10.1.0.5"), b"not routed"));
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(1), [b"before".to_vec()]);
+    assert!(sim.payloads(0).is_empty());
+    assert_eq!(sim.nodes[0].rx.spoofed, 1);
+    // and routes it again
+    sim.reload(0, false, |s| s.routes = vec![("10.2.0.0/16", "fd00::2")]);
+    sim.send_packet(0, ipv4(v4("10.1.0.5"), v4("10.2.0.7"), b"again"));
+    sim.send_packet(1, ipv4(v4("10.2.0.7"), v4("10.1.0.5"), b"back"));
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(
+        sim.payloads(1).last().map(Vec::as_slice),
+        Some(&b"again"[..])
+    );
+    assert_eq!(sim.payloads(0), [b"back".to_vec()]);
+    assert_eq!(sim.route(0, 1).unwrap(), tunnel);
 }
 
 #[test]

@@ -355,7 +355,7 @@ via = "fd00::5"      # any of the gateway's addresses
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `[[routes]]` | none | Networks behind other nodes: `prefix` (with no host bits set) and `via`, any address of the gateway. Weft adds a route for each to the TUN device when it starts. Changes need a restart |
+| `[[routes]]` | none | Networks behind other nodes: `prefix` (with no host bits set) and `via`, any address of the gateway. Weft adds a route for each to the TUN device, and changes them on reload (on Android, changes need a restart) |
 
 A gateway serves the networks its firewall rules name in `local_cidrs` (see Firewall): peers may
 send to them through it, and it sends from them into tunnels, as far as the rules allow. Nothing
@@ -556,14 +556,17 @@ Otherwise:
   New host names are looked up right away (if there were host names at startup, see "Host
   Names").
 - A changed `mtu` is set on the TUN device, and all tunnels are rekeyed right away, so that they
-  send packets of the new size (on Android, it needs a restart: the app's VPN interface has it).
+  send packets of the new size.
+- Changed `[[routes]]` are added to and removed from the TUN device, and apply right away, also to
+  what peers may send through existing tunnels.
+- On Android, `mtu` and `[[routes]]` need a restart: the app's VPN interface has them.
 - A changed tunnel lifetime applies to new tunnels.
 - Changed pre-shared keys apply to new handshakes; existing tunnels keep their keys until they
   are replaced (within the tunnel lifetime).
 
 These need a restart, and keep their old values until then (Weft logs a warning): `listen`,
 `tun_name`, `threads`, `udp_sockets`, `tun_queues`, `lock_memory`, `sandbox`,
-`local_api`, `dns_servers` and `routes`. A new certificate with other addresses is rejected;
+`local_api` and `dns_servers`. A new certificate with other addresses is rejected;
 changing them needs a restart, too.
 
 ### Local API

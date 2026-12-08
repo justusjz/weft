@@ -52,7 +52,9 @@ pub struct Addressing {
     /// we forward packets from: those the firewall rules name in
     /// `local_cidrs`. Changes when the rules are reloaded.
     served: ArcSwap<PrefixSet>,
-    pub routes: Routes,
+    /// The networks behind other nodes. Changes when the routes are
+    /// reloaded.
+    routes: ArcSwap<Routes>,
     /// The broadcast addresses of our own IPv4 networks (e.g. 10.0.0.255
     /// for 10.0.0.3/24), which no peer has.
     broadcasts: Vec<Ipv4Addr>,
@@ -63,7 +65,7 @@ impl Addressing {
         Addressing {
             own,
             served: ArcSwap::from_pointee(served),
-            routes,
+            routes: ArcSwap::from_pointee(routes),
             broadcasts: Vec::new(),
         }
     }
@@ -112,6 +114,15 @@ impl Addressing {
 
     pub fn served(&self) -> arc_swap::Guard<std::sync::Arc<PrefixSet>> {
         self.served.load()
+    }
+
+    pub fn routes(&self) -> arc_swap::Guard<std::sync::Arc<Routes>> {
+        self.routes.load()
+    }
+
+    /// Control thread only: the routes from now on.
+    pub fn set_routes(&self, routes: Routes) {
+        self.routes.store(routes.into());
     }
 
     /// Control thread only: the networks we serve from now on.

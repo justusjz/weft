@@ -4,7 +4,8 @@
 //!   rtnetlink, like `ip addr add`;
 //! - adding a route to a network behind another node (see `routes`), like
 //!   `ip route add <prefix> dev <tun>`;
-//! - changing the MTU on reload, like `ip link set <tun> mtu <mtu>`.
+//! - changing the MTU and the routes on reload, like `ip link set <tun> mtu
+//!   <mtu>` and `ip route del <prefix> dev <tun>`.
 
 use std::{
     io,
@@ -67,6 +68,23 @@ fn new_address_request(if_index: u32, addr: Ipv4Addr, prefix_len: u8, seq: u32) 
 /// The request for `RTM_NEWROUTE`: a route to `prefix` through the
 /// interface `if_index`, in the main table.
 fn new_route_request(if_index: u32, prefix: Prefix, seq: u32) -> Vec<u8> {
+    create_request(libc::RTM_NEWROUTE, seq, &route_body(if_index, prefix))
+}
+
+/// The request for `RTM_DELROUTE`: remove the route `new_route_request`
+/// adds.
+fn delete_route_request(if_index: u32, prefix: Prefix, seq: u32) -> Vec<u8> {
+    message(
+        libc::RTM_DELROUTE,
+        libc::NLM_F_REQUEST | libc::NLM_F_ACK,
+        seq,
+        &route_body(if_index, prefix),
+    )
+}
+
+/// A route to `prefix` through the interface `if_index`: an `rtmsg` and
+/// its attributes.
+fn route_body(if_index: u32, prefix: Prefix) -> Vec<u8> {
     let (family, dst) = match prefix.addr() {
         IpAddr::V4(a) => (libc::AF_INET, a.octets().to_vec()),
         IpAddr::V6(a) => (libc::AF_INET6, a.octets().to_vec()),
@@ -87,7 +105,7 @@ fn new_route_request(if_index: u32, prefix: Prefix, seq: u32) -> Vec<u8> {
     body.extend_from_slice(&0u32.to_ne_bytes());
     body.extend(attr(libc::RTA_DST, &dst));
     body.extend(attr(libc::RTA_OIF, &if_index.to_ne_bytes()));
-    create_request(libc::RTM_NEWROUTE, seq, &body)
+    body
 }
 
 /// The result in the kernel's answer to request `seq`: its acknowledgement
@@ -150,6 +168,12 @@ pub fn add_ipv4_address(if_index: u32, addr: Ipv4Addr, prefix_len: u8) -> io::Re
 /// `if_index`.
 pub fn add_route(if_index: u32, prefix: Prefix) -> io::Result<()> {
     request(&new_route_request(if_index, prefix, 1), 1)
+}
+
+/// Remove the route to `prefix` through the interface with index
+/// `if_index`.
+pub fn delete_route(if_index: u32, prefix: Prefix) -> io::Result<()> {
+    request(&delete_route_request(if_index, prefix, 1), 1)
 }
 
 /// Set the MTU of the interface with index `if_index`.
@@ -219,6 +243,21 @@ mod tests {
         let m = new_route_request(7, "2001:db8::/32".parse().unwrap(), 3);
         assert_eq!(m.len(), 16 + 12 + 20 + 8);
         assert_eq!((m[16], m[17]), (libc::AF_INET6 as u8, 32));
+    }
+
+    #[test]
+    fn delete_route_request_layout() {
+        let prefix = "192.168.100.0/24".parse().unwrap();
+        let add = new_route_request(7, prefix, 3);
+        let delete = delete_route_request(7, prefix, 3);
+        assert_eq!(
+            u16::from_ne_bytes([delete[4], delete[5]]),
+            libc::RTM_DELROUTE
+        );
+        let flags = u16::from_ne_bytes([delete[6], delete[7]]) as i32;
+        assert_eq!(flags, libc::NLM_F_REQUEST | libc::NLM_F_ACK);
+        // the same route
+        assert_eq!(delete[16..], add[16..]);
     }
 
     #[test]

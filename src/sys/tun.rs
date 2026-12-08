@@ -49,3 +49,17 @@ pub fn create(
 pub fn set_mtu(name: &str, mtu: u16) -> io::Result<()> {
     super::imp::tun::set_mtu(name, mtu)
 }
+
+/// Route `prefix` to the device named `name`, one we created, on reload.
+/// Already there is fine.
+#[cfg(not(target_os = "android"))]
+pub fn add_route(name: &str, prefix: Prefix) -> io::Result<()> {
+    super::imp::tun::add_route(name, prefix)
+}
+
+/// Remove the route to `prefix` from the device named `name`, on reload.
+/// Already gone is fine.
+#[cfg(not(target_os = "android"))]
+pub fn delete_route(name: &str, prefix: Prefix) -> io::Result<()> {
+    super::imp::tun::delete_route(name, prefix)
+}

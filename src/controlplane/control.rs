@@ -31,6 +31,7 @@ use crate::{
         transport::{self, HandshakeTransport, MAX_ENDPOINTS, ReassemblyBudget},
     },
     dataplane::{
+        addressing::Routes,
         aead::TAG_LEN,
         endpoint::{Endpoint, UdpEndpoint},
         firewall::Rules,
@@ -196,6 +197,8 @@ pub struct Settings {
     pub timers: Timers,
     /// The largest ciphertext the data plane sends.
     pub max_ciphertext_len: usize,
+    /// The networks behind other nodes.
+    pub routes: Routes,
 }
 
 /// A new configuration for `Control::reload`.
@@ -627,6 +630,8 @@ impl<'n, 'a> Control<'n, 'a> {
             rules,
             timers,
             max_ciphertext_len,
+            // in `shared.addressing` from the start
+            routes: _,
         } = settings;
 
         let control = Control {
@@ -813,6 +818,7 @@ impl<'n, 'a> Control<'n, 'a> {
             rules,
             timers,
             max_ciphertext_len,
+            routes,
         } = settings;
         let certificate_changed =
             identity.certificate.as_bytes() != self.identity.certificate.as_bytes();
@@ -826,6 +832,9 @@ impl<'n, 'a> Control<'n, 'a> {
         self.identity = identity;
         self.hosts = hosts.addrs;
         self.names.set(hosts.names, now);
+        if **self.shared.addressing.routes() != routes {
+            self.shared.addressing.set_routes(routes);
+        }
         let served = rules.served();
         if **self.shared.addressing.served() != served {
             log::info!(networks:% = served; "serving other networks now");
@@ -884,6 +893,13 @@ impl<'n, 'a> Control<'n, 'a> {
                     &tbs.groups,
                     &self.shared.addressing.own,
                 ));
+                // and the networks we route through it may have changed
+                let routed = self
+                    .shared
+                    .addressing
+                    .routes()
+                    .through(|via| tbs.has_address(via));
+                info.tunnel.set_routed(&routed);
             }
         }
 
@@ -1846,7 +1862,7 @@ impl<'n, 'a> Control<'n, 'a> {
             routed: self
                 .shared
                 .addressing
-                .routes
+                .routes()
                 .through(|via| tbs.has_address(via)),
             endpoint,
             algorithm: established.aead,

@@ -184,6 +184,7 @@ fn settings(config: &Config) -> Settings {
         rules: config.rules(),
         timers: Timers::with_lifetime(Duration::from_secs(config.tunnel_lifetime)),
         max_ciphertext_len: usize::from(config.mtu) + TAG_LEN,
+        routes: config.routes(),
     }
 }
 

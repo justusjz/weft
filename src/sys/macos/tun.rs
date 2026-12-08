@@ -148,7 +148,7 @@ fn run(program: &str, args: &[&str]) -> io::Result<()> {
 }
 
 /// Route `prefix` to the interface. Already there is fine.
-fn add_route(interface: &str, prefix: Prefix) -> io::Result<()> {
+pub fn add_route(interface: &str, prefix: Prefix) -> io::Result<()> {
     let family = match prefix.addr() {
         IpAddr::V4(_) => "-inet",
         IpAddr::V6(_) => "-inet6",
@@ -159,6 +159,31 @@ fn add_route(interface: &str, prefix: Prefix) -> io::Result<()> {
         &["-q", "-n", "add", family, &network, "-interface", interface],
     ) {
         Err(e) if e.to_string().contains("File exists") => Ok(()),
+        result => result,
+    }
+}
+
+/// Remove the route to `prefix` from the interface, on reload. Already
+/// gone is fine.
+pub fn delete_route(interface: &str, prefix: Prefix) -> io::Result<()> {
+    let family = match prefix.addr() {
+        IpAddr::V4(_) => "-inet",
+        IpAddr::V6(_) => "-inet6",
+    };
+    let network = prefix.network().to_string();
+    match run(
+        ROUTE,
+        &[
+            "-q",
+            "-n",
+            "delete",
+            family,
+            &network,
+            "-interface",
+            interface,
+        ],
+    ) {
+        Err(e) if e.to_string().contains("not in table") => Ok(()),
         result => result,
     }
 }

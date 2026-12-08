@@ -731,6 +731,11 @@ impl Config {
             .any(|s| s.path().is_none())
     }
 
+    /// The networks behind other nodes, for the data plane.
+    pub fn routes(&self) -> crate::dataplane::addressing::Routes {
+        crate::dataplane::addressing::Routes::new(self.routes.iter().map(|r| (r.prefix, r.via)))
+    }
+
     /// Whether handshakes need a PSK: by default, if we have one.
     pub fn require_psk(&self) -> bool {
         self.require_psk.unwrap_or(self.psk.is_some())

@@ -19,9 +19,12 @@ use super::{
     instance::{Prepared, Tun},
     invalid, logging,
 };
-use crate::sys::{
-    self,
-    signals::{Signal, Signals},
+use crate::{
+    sys::{
+        self,
+        signals::{Signal, Signals},
+    },
+    util::prefix::Prefix,
 };
 
 /// Warn if the configuration holds a secret but others may read it. Only
@@ -94,35 +97,59 @@ pub(super) fn protect_memory(lock: bool, quiet: bool) -> io::Result<()> {
     })
 }
 
-/// The MTU of the TUN device we created, which a reload may change: set by
-/// whoever reloads (the node may not be able to, see `privsep`).
-pub(super) struct DeviceMtu {
+/// What a reload may change about the TUN device we created: its MTU and
+/// routes. Set by whoever reloads (the node may not be able to, see
+/// `privsep`), once the node took the new configuration.
+pub(super) struct DeviceSettings {
     name: String,
-    current: Mutex<u16>,
+    current: Mutex<(u16, Vec<Prefix>)>,
 }
 
-impl DeviceMtu {
-    pub(super) fn new(name: String, mtu: u16) -> DeviceMtu {
-        DeviceMtu {
+impl DeviceSettings {
+    /// The device `name`, as `config` set it up.
+    pub(super) fn new(name: String, config: &Config) -> DeviceSettings {
+        DeviceSettings {
             name,
-            current: Mutex::new(mtu),
+            current: Mutex::new(DeviceSettings::of(config)),
         }
     }
 
-    /// Once the node took a reloaded configuration (and so the MTU for its
-    /// tunnels), set the device's MTU, if it changed.
-    pub(super) fn apply(&self, mtu: u16) -> io::Result<()> {
+    /// What `config` wants: the MTU, and the networks routed to the device.
+    pub(super) fn of(config: &Config) -> (u16, Vec<Prefix>) {
+        (config.mtu, config.routes.iter().map(|r| r.prefix).collect())
+    }
+
+    /// Once the node took a reloaded configuration (with the MTU for its
+    /// tunnels, and its routes), set the device's MTU and routes as it
+    /// wants them (`of`), where they changed: new routes first, then the
+    /// old ones go.
+    pub(super) fn apply(&self, (mtu, routes): (u16, Vec<Prefix>)) -> io::Result<()> {
         let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
-        if *current == mtu {
-            return Ok(());
-        }
-        sys::tun::set_mtu(&self.name, mtu).map_err(|e| {
+        let failed = |what: &str, e: io::Error| {
             io::Error::new(
                 e.kind(),
-                format!("the node took the new configuration, but the TUN device's MTU couldn't be set: {e}"),
+                format!(
+                    "the node took the new configuration, but the TUN device's {what} couldn't \
+                     be set: {e}"
+                ),
             )
-        })?;
-        *current = mtu;
+        };
+        if current.0 != mtu {
+            sys::tun::set_mtu(&self.name, mtu).map_err(|e| failed("MTU", e))?;
+            current.0 = mtu;
+        }
+        for &prefix in &routes {
+            if !current.1.contains(&prefix) {
+                sys::tun::add_route(&self.name, prefix).map_err(|e| failed("routes", e))?;
+                current.1.push(prefix);
+            }
+        }
+        for prefix in current.1.clone() {
+            if !routes.contains(&prefix) {
+                sys::tun::delete_route(&self.name, prefix).map_err(|e| failed("routes", e))?;
+                current.1.retain(|&p| p != prefix);
+            }
+        }
         Ok(())
     }
 }
@@ -161,9 +188,8 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     // everything from the file system the node needs, now
     config.read_files(files::read_secret)?;
     let system = SystemInfo::read(&config)?;
-    let start_mtu = config.mtu;
     let prepared = Prepared::new(config, &system, Tun::Create)?;
-    let device_mtu = DeviceMtu::new(prepared.tun_name().into(), start_mtu);
+    let device = DeviceSettings::new(prepared.tun_name().into(), prepared.config());
     let node = prepared.start()?;
     let signals_handle = signals.handle();
     let api_handle = api.handle();
@@ -172,9 +198,9 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     let reload_now = || {
         let _one = reloading.lock().unwrap_or_else(|e| e.into_inner());
         let reloaded = reload(config_path).and_then(|config| {
-            let (level, mtu) = (config.log_level, config.mtu);
+            let (level, wanted) = (config.log_level, DeviceSettings::of(&config));
             node.reload(config)?;
-            device_mtu.apply(mtu)?;
+            device.apply(wanted)?;
             Ok(level)
         });
         match reloaded {

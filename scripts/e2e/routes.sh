@@ -3,8 +3,9 @@
 # (A, B) and a host behind it (HA in 10.1.0.0/16 behind A, HB in
 # 10.2.0.0/16 behind B). The hosts don't run Weft: they reach each other
 # through the gateways, which route the other site's network through their
-# tunnel and serve their own (named in their firewall rules). Needs no
-# root, only user namespaces:
+# tunnel and serve their own (named in their firewall rules). Then A's
+# route goes away on reload, and comes back. Needs no root, only user
+# namespaces:
 #
 #   cargo build --release
 #   unshare -Urn scripts/e2e/routes.sh target/release/weft [THREADS] [SECONDS]
@@ -104,6 +105,17 @@ echo "--- from gateway A, from its underlay address (expected to fail)"
 ping -4 -c 2 -i 0.2 -W 1 10.2.0.7 | grep "packet loss" || true
 echo "--- from gateway A, from its address in 10.1.0.0/16"
 ping -4 -c 2 -i 0.2 -W 1 -I 10.1.0.1 10.2.0.7 | grep "packet loss" || true
+# reloaded without the route: gone from the device, and the hosts can't
+# reach each other; then with it again
+cp a.toml with-route.toml
+sed '/^\[\[routes\]\]/,/^via/d' with-route.toml > a.toml
+echo "--- A reloaded without the route"; "$BIN" reload --config a.toml
+echo "routes on A: $(ip route show dev tun0 | grep -c 10.2.0.0/16) to 10.2.0.0/16"
+inha ping -4 -c 2 -i 0.2 -W 1 10.2.0.7 | grep "packet loss" || true
+cp with-route.toml a.toml
+echo "--- A reloaded with the route again"; "$BIN" reload --config a.toml
+echo "routes on A: $(ip route show dev tun0 | grep -c 10.2.0.0/16) to 10.2.0.0/16"
+inha ping -4 -c 2 -i 0.2 -W 1 10.2.0.7 | grep "packet loss" || true
 sleep 0.5
 # the bracket keeps these patterns from matching the shell running them
 kill $S $A $B 2>/dev/null || true
