@@ -28,7 +28,7 @@ zeroize = "1.9.2"
 # src/sys/macos)
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
-nix = { version = "0.31", default-features = false, features = ["event", "fs", "ioctl", "mman", "net", "poll", "process", "resource", "socket", "term", "uio", "user"] }
+nix = { version = "0.32", default-features = false, features = ["event", "fs", "ioctl", "mman", "net", "poll", "process", "resource", "socket", "term", "uio", "user"] }
 socket2 = { version = "0.6.5", features = ["all"] }
 
 # The system calls of the Windows backend (src/sys/windows)
