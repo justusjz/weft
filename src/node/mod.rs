@@ -22,6 +22,7 @@ pub mod sandbox;
 
 use std::{
     io,
+    net::SocketAddr,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -108,11 +109,44 @@ fn load_identity(config: &Config) -> io::Result<Identity> {
     })
 }
 
+/// What a node needs from the system besides its configuration: for host
+/// names, the system's DNS servers and the names in its hosts file. Read up
+/// front, since a node in the sandbox can't read them.
+#[derive(Debug, Default)]
+pub struct SystemInfo {
+    pub dns_servers: Vec<SocketAddr>,
+    /// The hosts file's text (empty if there is none).
+    pub hosts: String,
+}
+
+impl SystemInfo {
+    /// Read them now, if the configuration has host names (else nothing).
+    pub fn read(config: &Config) -> io::Result<SystemInfo> {
+        if !config.has_host_names() {
+            return Ok(SystemInfo::default());
+        }
+        let path = crate::sys::system::hosts_file();
+        let hosts = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+        };
+        Ok(SystemInfo {
+            dns_servers: crate::sys::system::dns_servers(),
+            hosts,
+        })
+    }
+}
+
 /// The DNS client for host names: the configured servers, or the system's,
-/// and the names in the hosts file, both read now.
-fn dns_client(config: &Config, resolved: Sender<Resolved>) -> io::Result<dns::Client> {
+/// and the names in the hosts file.
+fn dns_client(
+    config: &Config,
+    system: &SystemInfo,
+    resolved: Sender<Resolved>,
+) -> io::Result<dns::Client> {
     let servers = if config.dns_servers.is_empty() {
-        crate::sys::system::dns_servers()
+        system.dns_servers.clone()
     } else {
         config.dns_servers.clone()
     };
@@ -123,12 +157,7 @@ fn dns_client(config: &Config, resolved: Sender<Resolved>) -> io::Result<dns::Cl
             crate::sys::system::DNS_SETTINGS
         )));
     }
-    let path = crate::sys::system::hosts_file();
-    let hosts = match std::fs::read_to_string(&path) {
-        Ok(text) => dns::parse_hosts(&text),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Default::default(),
-        Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
-    };
+    let hosts = dns::parse_hosts(&system.hosts);
     let list: Vec<String> = servers.iter().map(ToString::to_string).collect();
     log::debug!(servers = list.join(",").as_str(), hosts = hosts.len(); "DNS client ready");
     dns::Client::new(servers, hosts, resolved)

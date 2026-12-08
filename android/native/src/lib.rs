@@ -30,7 +30,7 @@ use jni::{
     strings::JNIString,
     sys::{jint, jlong},
 };
-use weft::{Config, Node, Prepared, Tun};
+use weft::{Config, Node, Prepared, SystemInfo, Tun};
 
 /// Running nodes, by handle.
 static NODES: Mutex<Registry> = Mutex::new(Registry {
@@ -185,7 +185,8 @@ fn start(env: &Env, profile: &JString, tun: OwnedFd, servers: &[String]) -> Resu
         config.dns_servers = dns_servers(servers);
     }
     log::set_max_level(config.log_level);
-    let node = Prepared::new(config, Tun::Fd(tun))
+    let node = SystemInfo::read(&config)
+        .and_then(|system| Prepared::new(config, &system, Tun::Fd(tun)))
         .and_then(Prepared::start)
         .map_err(Failure::Io)?;
     let mut registry = NODES.lock().unwrap();

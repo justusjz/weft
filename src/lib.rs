@@ -31,6 +31,7 @@ pub mod fuzz;
 // For the Android app: check a configuration, and run a node on a TUN
 // device it was handed.
 pub use node::{
+    SystemInfo,
     config::Config,
     instance::{Interface, Node, Prepared, Tun, inspect},
     logging::message as log_message,

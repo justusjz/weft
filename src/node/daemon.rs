@@ -7,8 +7,10 @@
 use std::{io, path::Path, sync::Mutex, thread};
 
 use super::{
+    SystemInfo,
     api::{self, Request, Response},
     config::Config,
+    files,
     instance::{Prepared, Tun},
     invalid, logging,
 };
@@ -119,7 +121,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
 /// SIGHUP or `weft reload`), protects its memory, and runs the node in the
 /// sandbox.
 fn run_node(config_path: &Path) -> io::Result<()> {
-    let config = Config::load(config_path).map_err(invalid)?;
+    let mut config = Config::load(config_path).map_err(invalid)?;
     logging::set_level(config.log_level);
     #[cfg(not(target_os = "linux"))]
     check_supported(&config)?;
@@ -140,7 +142,10 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     // before the sandbox, which can't create files, and before the TUN
     // device: a node already listening there fails the start
     let api = sys::api::Listener::bind(&config.local_api)?;
-    let prepared = Prepared::new(config, Tun::Create)?;
+    // everything from the file system the node needs, now
+    config.read_files(files::read_secret)?;
+    let system = SystemInfo::read(&config)?;
+    let prepared = Prepared::new(config, &system, Tun::Create)?;
     // before any thread starts, so that they all inherit it
     #[cfg(target_os = "linux")]
     {

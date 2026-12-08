@@ -16,7 +16,7 @@ use std::{
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 
-use super::{dns, dns_client, invalid, load_identity, settings};
+use super::{SystemInfo, dns, dns_client, invalid, load_identity, settings};
 use crate::{
     controlplane::{
         control::{Command, Control, NetIo, Reload},
@@ -116,10 +116,12 @@ pub struct Prepared {
 
 impl Prepared {
     /// Load the identity, and open the TUN device, the sockets and, for
-    /// host names, the DNS client (which reads /etc/resolv.conf and
-    /// /etc/hosts now).
-    pub fn new(config: Config, tun: Tun) -> io::Result<Prepared> {
+    /// host names, the DNS client (with `system`'s DNS servers, unless the
+    /// configuration has some, and hosts file).
+    pub fn new(mut config: Config, system: &SystemInfo, tun: Tun) -> io::Result<Prepared> {
         let identity = load_identity(&config)?;
+        // the files' texts (keys among them) aren't needed anymore
+        config.forget_files();
         let devices = match tun {
             #[cfg(not(target_os = "android"))]
             Tun::Create => crate::dataplane::tun::create_device(
@@ -143,7 +145,7 @@ impl Prepared {
         // sockets
         let (resolved_tx, resolved) = bounded(64);
         let dns = if config.has_host_names() {
-            Some(Arc::new(dns_client(&config, resolved_tx)?))
+            Some(Arc::new(dns_client(&config, system, resolved_tx)?))
         } else {
             None
         };
@@ -631,13 +633,15 @@ mod tests {
             name: None,
             not_after: None,
         });
+        // no host names, so nothing from the system
+        let none = SystemInfo::default();
         let (a_tun, a_other) = device();
-        let a = Prepared::new(config(&ca_key, &ca, 1, ""), Tun::Fd(a_tun)).unwrap();
+        let a = Prepared::new(config(&ca_key, &ca, 1, ""), &none, Tun::Fd(a_tun)).unwrap();
         let a_port = a.port;
         let a = a.start().unwrap();
         let (b_tun, b_other) = device();
         let hosts = format!("[hosts]\n\"fd00::1\" = [\"[::1]:{a_port}\"]\n");
-        let b = Prepared::new(config(&ca_key, &ca, 2, &hosts), Tun::Fd(b_tun))
+        let b = Prepared::new(config(&ca_key, &ca, 2, &hosts), &none, Tun::Fd(b_tun))
             .unwrap()
             .start()
             .unwrap();

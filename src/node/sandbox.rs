@@ -70,14 +70,10 @@ pub fn check_files(config: &Config, dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The files the configuration refers to (not inline values).
+/// The files the configuration refers to (not inline values), also those
+/// read already: a reload reads them again.
 fn files(config: &Config) -> impl Iterator<Item = &Path> {
-    [&config.certificate, &config.key]
-        .into_iter()
-        .chain(&config.ca)
-        .chain(&config.psk)
-        .chain(&config.accepted_psks)
-        .filter_map(|source| source.path())
+    config.sources().filter_map(|source| source.path())
 }
 
 /// Check, once in the sandbox, that the configuration file and the files it

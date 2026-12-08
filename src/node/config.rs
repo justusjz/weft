@@ -143,12 +143,18 @@ pub struct Config {
 pub enum Source {
     File(PathBuf),
     Inline(Zeroizing<String>),
+    /// A file's text, read earlier (see `Config::read_files`).
+    Read {
+        path: PathBuf,
+        text: Zeroizing<String>,
+    },
 }
 
 impl Source {
+    /// The file's path (also once read), or `None` if inline.
     pub fn path(&self) -> Option<&Path> {
         match self {
-            Source::File(path) => Some(path),
+            Source::File(path) | Source::Read { path, .. } => Some(path),
             Source::Inline(_) => None,
         }
     }
@@ -156,7 +162,7 @@ impl Source {
     /// For messages: the path, or `inline <what>`.
     pub fn describe(&self, what: &str) -> String {
         match self {
-            Source::File(path) => path.display().to_string(),
+            Source::File(path) | Source::Read { path, .. } => path.display().to_string(),
             Source::Inline(_) => format!("inline {what}"),
         }
     }
@@ -165,7 +171,7 @@ impl Source {
     pub fn read(&self) -> io::Result<String> {
         match self {
             Source::File(path) => files::read(path),
-            Source::Inline(text) => Ok(text.to_string()),
+            Source::Inline(text) | Source::Read { text, .. } => Ok(text.to_string()),
         }
     }
 
@@ -173,7 +179,7 @@ impl Source {
     pub fn read_secret(&self) -> io::Result<Zeroizing<String>> {
         match self {
             Source::File(path) => files::read_secret(path),
-            Source::Inline(text) => Ok(text.clone()),
+            Source::Inline(text) | Source::Read { text, .. } => Ok(text.clone()),
         }
     }
 }
@@ -182,7 +188,7 @@ impl Source {
 impl fmt::Debug for Source {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Source::File(path) => path.fmt(f),
+            Source::File(path) | Source::Read { path, .. } => path.fmt(f),
             Source::Inline(_) => f.write_str("<inline>"),
         }
     }
@@ -668,6 +674,53 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// The certificate, key, CAs and PSKs: where each comes from.
+    pub fn sources(&self) -> impl Iterator<Item = &Source> {
+        [&self.certificate, &self.key]
+            .into_iter()
+            .chain(&self.ca)
+            .chain(&self.psk)
+            .chain(&self.accepted_psks)
+    }
+
+    /// Read the files the configuration refers to now, with `read` (e.g.
+    /// `files::read_secret`): afterwards, nothing in it needs the file
+    /// system. Their texts are wiped when dropped, since keys are among
+    /// them.
+    pub fn read_files(
+        &mut self,
+        mut read: impl FnMut(&Path) -> io::Result<Zeroizing<String>>,
+    ) -> io::Result<()> {
+        let sources = [&mut self.certificate, &mut self.key]
+            .into_iter()
+            .chain(&mut self.ca)
+            .chain(&mut self.psk)
+            .chain(&mut self.accepted_psks);
+        for source in sources {
+            if let Source::File(path) = source {
+                let text = read(path)?;
+                let path = std::mem::take(path);
+                *source = Source::Read { path, text };
+            }
+        }
+        Ok(())
+    }
+
+    /// Forget the texts `read_files` read (wiping them), once they're
+    /// loaded: what's left refers to the files again.
+    pub fn forget_files(&mut self) {
+        let sources = [&mut self.certificate, &mut self.key]
+            .into_iter()
+            .chain(&mut self.ca)
+            .chain(&mut self.psk)
+            .chain(&mut self.accepted_psks);
+        for source in sources {
+            if let Source::Read { path, .. } = source {
+                *source = Source::File(std::mem::take(path));
+            }
+        }
     }
 
     /// Whether the configuration itself holds a secret: an inline key or PSK.
@@ -1271,5 +1324,46 @@ not_after = 2027-06-01T12:00:00+02:00
         ))
         .unwrap();
         assert!(c.has_inline_secrets());
+    }
+
+    #[test]
+    fn files_read_up_front() {
+        let pem = "-----BEGIN WEFT CERTIFICATE-----\nAAAA\n-----END WEFT CERTIFICATE-----\n";
+        let mut c = Config::parse(&format!(
+            "listen = \"[::]:4242\"\ncertificate = \"a.crt\"\nkey = \"a.key\"\n\
+             ca = [\"ca.crt\", \"\"\"\n{pem}\"\"\"]\npsk = \"a.psk\"\n"
+        ))
+        .unwrap();
+        let mut asked = Vec::new();
+        c.read_files(|path| {
+            asked.push(path.to_path_buf());
+            Ok(Zeroizing::new(format!("text of {}", path.display())))
+        })
+        .unwrap();
+        // each file once, inline values not at all
+        assert_eq!(
+            asked,
+            ["a.crt", "a.key", "ca.crt", "a.psk"].map(PathBuf::from)
+        );
+        assert_eq!(c.key.read_secret().unwrap().as_str(), "text of a.key");
+        assert_eq!(c.ca[1].read().unwrap(), pem);
+        // still files for messages, the sandbox's checks and reloads, and
+        // not secrets in the configuration
+        assert_eq!(c.key.path(), Some(Path::new("a.key")));
+        assert_eq!(c.psk.as_ref().unwrap().describe("PSK"), "a.psk");
+        assert!(!c.has_inline_secrets());
+        assert!(!format!("{c:?}").contains("text of"));
+        c.forget_files();
+        assert_eq!(c.key, Source::File("a.key".into()));
+        assert_eq!(c.ca[1].read().unwrap(), pem);
+        // a file that can't be read fails it
+        let mut c = Config::parse(
+            "listen = \"[::]:4242\"\ncertificate = \"a.crt\"\nkey = \"a.key\"\nca = [\"ca.crt\"]\n",
+        )
+        .unwrap();
+        assert!(
+            c.read_files(|_| Err(io::ErrorKind::NotFound.into()))
+                .is_err()
+        );
     }
 }
