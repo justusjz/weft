@@ -1,37 +1,30 @@
-//! The sandbox Weft enters once its TUN device and sockets exist, before it
-//! starts any thread (capabilities, Landlock and seccomp are per thread, and
-//! only inherited by threads created afterwards).
+//! The sandbox the node enters (see `privsep`) once it has its TUN device
+//! and sockets from the privileged parent, before it starts any thread
+//! (capabilities, Landlock and seccomp are per thread, and only inherited
+//! by threads created afterwards).
 //!
-//! Weft stays root, but without capabilities, so it can't change the system
-//! anymore. Root still owns many files and processes, though, which file
-//! permissions and signals don't protect against root without capabilities:
-//! Landlock limits file access to reading the configuration's directory,
-//! and seccomp limits the system calls to those Weft makes while running,
-//! killing the process on any other. With `sandbox = "log"`, seccomp logs
-//! such calls and carries them out instead (see `notify`), to try the
-//! allowlist in production.
+//! The node stays root, but without capabilities, so it can't change the
+//! system anymore. Root still owns many files and processes, though, which
+//! file permissions and signals don't protect against root without
+//! capabilities: Landlock forbids all file access (the parent reads the
+//! configuration and its files for the node), and seccomp limits the
+//! system calls to those the node makes while running, killing the process
+//! on any other. With `sandbox = "log"`, seccomp logs such calls and
+//! carries them out instead (see `notify`), to try the allowlist in
+//! production.
 //!
 //! The allowlist comes from tracing all e2e scenarios with `strace -f`, for
 //! glibc and musl builds (they differ, e.g. `clone` vs `clone3`, `open` vs
 //! `openat`, `sendmsg` vs `sendmmsg`), plus rare but legitimate calls.
 
-use std::{
-    collections::BTreeMap,
-    io,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, io};
 
 use caps::{CapSet, Capability, CapsHashSet};
-use landlock::{
-    ABI, Access, AccessFs, AccessNet, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus,
-    Scope, path_beneath_rules,
-};
+use landlock::{ABI, Access, AccessFs, AccessNet, Ruleset, RulesetAttr, RulesetStatus, Scope};
 use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
     SeccompRule,
 };
-
-use crate::node::config::Config;
 
 mod notify;
 
@@ -41,81 +34,22 @@ fn error(what: &str, e: impl std::fmt::Display) -> io::Error {
     ))
 }
 
-/// The directory Landlock lets us read: the configuration file's.
-pub fn config_dir(config_path: &Path) -> io::Result<PathBuf> {
-    let path = config_path.canonicalize()?;
-    Ok(path.parent().unwrap_or(Path::new("/")).to_path_buf())
-}
-
-/// Check that all files the configuration refers to (not inline values) lie beneath `dir`
-/// (after resolving symlinks): the sandbox can't read anything else, so a
-/// reload would fail later.
-pub fn check_files(config: &Config, dir: &Path) -> io::Result<()> {
-    for file in files(config) {
-        let resolved = file
-            .canonicalize()
-            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", file.display())))?;
-        if !resolved.starts_with(dir) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "{} is outside {}: with the sandbox, Weft can only read files in the \
-                     configuration file's directory",
-                    file.display(),
-                    dir.display()
-                ),
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// The files the configuration refers to (not inline values), also those
-/// read already: a reload reads them again.
-fn files(config: &Config) -> impl Iterator<Item = &Path> {
-    config.sources().filter_map(|source| source.path())
-}
-
-/// Check, once in the sandbox, that the configuration file and the files it
-/// refers to can still be opened, as a reload will. Without capabilities,
-/// root is subject to file permissions like any user: e.g. a key with mode
-/// 600 owned by another user (typical for files mounted into a container)
-/// was readable at startup, but a reload would fail. Opening is enough:
-/// that's where permissions and Landlock are checked.
-pub fn check_readable(config_path: &Path, config: &Config) -> io::Result<()> {
-    for file in std::iter::once(config_path).chain(files(config)) {
-        if let Err(e) = std::fs::File::open(file) {
-            let hint = if e.kind() == io::ErrorKind::PermissionDenied {
-                ". In the sandbox, Weft has no capabilities, so file permissions apply to it even \
-                 as root: make the user Weft runs as own the file (e.g. chown root)"
-            } else {
-                ""
-            };
-            return Err(io::Error::new(
-                e.kind(),
-                format!("{}: {e}{hint}", file.display()),
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// Enter the sandbox. With `keep_ipc_lock`, CAP_IPC_LOCK stays: memory is
 /// locked with MCL_FUTURE, so every later allocation is locked, which
 /// without the capability counts against the memlock limit (seccomp
 /// blocks all explicit locking, so it grants nothing else). With
 /// `log_only`, seccomp logs system calls outside its allowlist instead of
 /// killing the process.
-pub fn enter(config_dir: &Path, keep_ipc_lock: bool, log_only: bool) -> io::Result<()> {
-    landlock(config_dir)?;
+pub fn enter(keep_ipc_lock: bool, log_only: bool) -> io::Result<()> {
+    landlock()?;
     drop_capabilities(keep_ipc_lock)?;
     seccomp(log_only)
 }
 
-fn landlock(dir: &Path) -> io::Result<()> {
+fn landlock() -> io::Result<()> {
     // all file system rights of the newest ABI this crate knows (older
-    // kernels enforce what they can): we only read in the config directory,
-    // so new rights can only forbid what we don't do. Network rights and
+    // kernels enforce what they can), and none granted: the node reads no
+    // files, so new rights can only forbid what we don't do. Network rights and
     // scopes are listed explicitly instead: newer ABIs add some that would
     // forbid what we need (ABI 10's ConnectSendUdp covers every datagram
     // sent to an explicit address). No TCP at all, and no new UDP binds:
@@ -128,12 +62,6 @@ fn landlock(dir: &Path) -> io::Result<()> {
         })
         .and_then(|r| r.scope(Scope::Signal | Scope::AbstractUnixSocket))
         .and_then(|r| r.create())
-        .and_then(|r| {
-            r.add_rules(path_beneath_rules(
-                [dir],
-                AccessFs::ReadFile | AccessFs::ReadDir,
-            ))
-        })
         .and_then(|r| r.restrict_self())
         .map_err(|e| error("Landlock", e))?;
     if status.ruleset == RulesetStatus::NotEnforced {
@@ -215,6 +143,9 @@ const ALLOWED: &[libc::c_long] = &[
     libc::SYS_recvmmsg,
     libc::SYS_sendmmsg,
     libc::SYS_sendmsg,
+    // the channel to the parent (`privsep`)
+    libc::SYS_recvmsg,
+    libc::SYS_shutdown,
     // the local API's connections (getsockopt below)
     libc::SYS_accept4,
     // signal-hook's self-pipe
@@ -370,7 +301,7 @@ fn notify_instead_of_trap(program: &mut BpfProgram) {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, os::unix::process::ExitStatusExt, process::Command};
+    use std::{fs, os::unix::process::ExitStatusExt, path::PathBuf, process::Command};
 
     use super::*;
 
@@ -387,14 +318,22 @@ mod tests {
             return;
         };
         let dir = PathBuf::from(dir);
-        landlock(&dir).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("readable")).unwrap(), "yes");
+        // the channel to the parent exists before the sandbox, too
+        let (a, b) = crate::sys::channel::Channel::pair().unwrap();
+        landlock().unwrap();
         drop_capabilities(false).unwrap();
         assert!(caps::read(None, CapSet::Effective).unwrap().is_empty());
         assert!(caps::read(None, CapSet::Permitted).unwrap().is_empty());
         seccomp(false).unwrap();
-        // reading in the directory works, elsewhere it doesn't
-        assert_eq!(fs::read_to_string(dir.join("allowed")).unwrap(), "yes");
+        // no file can be read anymore
+        let e = fs::read_to_string(dir.join("readable")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
         assert!(fs::read_to_string("/etc/hostname").is_err());
+        // and still works
+        a.send(b"hello", &[]).unwrap();
+        assert_eq!(&b.recv(10).unwrap().unwrap().0[..], b"hello");
+        a.close().unwrap();
         // papaya's barriers: creating a map queries and registers them,
         // retiring enough entries issues one
         let map = papaya::HashMap::new();
@@ -417,8 +356,8 @@ mod tests {
         };
         let dir = PathBuf::from(dir);
         crate::node::logging::init();
-        enter(&dir, false, true).unwrap();
-        assert_eq!(fs::read_to_string(dir.join("allowed")).unwrap(), "yes");
+        enter(false, true).unwrap();
+        assert!(fs::read_to_string(dir.join("readable")).is_err());
         // outside the allowlist, so logged and carried out, and then
         // Landlock refuses it
         for _ in 0..3 {
@@ -430,11 +369,11 @@ mod tests {
     }
 
     /// Run test `name` in a child process, with a directory containing a
-    /// file "allowed".
+    /// file "readable" (until the sandbox).
     fn run_child(name: &str) -> (std::process::ExitStatus, String) {
         let dir = std::env::temp_dir().join(format!("weft-{name}-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("allowed"), "yes").unwrap();
+        fs::write(dir.join("readable"), "yes").unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -452,7 +391,7 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_restricts_files_and_kills_on_forbidden_calls() {
+    fn sandbox_forbids_files_and_kills_on_forbidden_calls() {
         let (status, stderr) = run_child("sandbox_child");
         // the checks passed, then seccomp killed it (SIGSYS) when writing
         assert!(stderr.contains("checks passed"), "{stderr}");

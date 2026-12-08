@@ -11,12 +11,17 @@
 //!
 //! This module is the protocol between the two: the messages, as CBOR
 //! over `sys::channel`. Each direction has its own message type, and the
-//! parent takes only small messages from the node.
+//! parent takes only small messages from the node. `parent` and `node` run
+//! each side.
+
+pub mod node;
+pub mod parent;
 
 use std::{
     io,
     os::fd::{BorrowedFd, OwnedFd},
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
@@ -198,20 +203,41 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
     Ok(message)
 }
 
-/// Send a message, with `fds`.
-pub fn send<T: Serialize>(channel: &Channel, message: &T, fds: &[BorrowedFd]) -> io::Result<()> {
-    channel.send(&encode(message)?, fds)
+/// One side of the channel: messages sent from any thread (each whole),
+/// received by one.
+pub struct Link {
+    channel: Channel,
+    sending: Mutex<()>,
 }
 
-/// Receive a message of at most `max` bytes, with its file descriptors;
-/// `None` once the other end closed.
-pub fn recv<T: DeserializeOwned>(
-    channel: &Channel,
-    max: usize,
-) -> io::Result<Option<(T, Vec<OwnedFd>)>> {
-    match channel.recv(max)? {
-        Some((bytes, fds)) => Ok(Some((decode(&bytes)?, fds))),
-        None => Ok(None),
+impl Link {
+    pub fn new(channel: Channel) -> Link {
+        Link {
+            channel,
+            sending: Mutex::new(()),
+        }
+    }
+
+    /// Send a message, with `fds`.
+    pub fn send<T: Serialize>(&self, message: &T, fds: &[BorrowedFd]) -> io::Result<()> {
+        let bytes = encode(message)?;
+        let _one = self.sending.lock().unwrap_or_else(|e| e.into_inner());
+        self.channel.send(&bytes, fds)
+    }
+
+    /// Receive a message of at most `max` bytes, with its file descriptors;
+    /// `None` once the other end closed (or after `close`).
+    pub fn recv<T: DeserializeOwned>(&self, max: usize) -> io::Result<Option<(T, Vec<OwnedFd>)>> {
+        match self.channel.recv(max)? {
+            Some((bytes, fds)) => Ok(Some((decode(&bytes)?, fds))),
+            None => Ok(None),
+        }
+    }
+
+    /// Close the channel both ways: our `recv` returns `None`, and so does
+    /// the other side's.
+    pub fn close(&self) {
+        let _ = self.channel.close();
     }
 }
 
@@ -245,6 +271,8 @@ mod tests {
     #[test]
     fn messages_round_trip() {
         let (parent, node) = Channel::pair().unwrap();
+        let node_fd = node.as_fd().try_clone_to_owned().unwrap();
+        let (parent, node) = (Link::new(parent), Link::new(node));
         let start = ToNode::Start(Box::new(Start {
             loaded: loaded(),
             tun: TunInfo {
@@ -255,8 +283,8 @@ mod tests {
             },
             sockets: 2,
         }));
-        send(&parent, &start, &[node.as_fd()]).unwrap();
-        let (got, fds) = recv::<ToNode>(&node, MAX_TO_NODE).unwrap().unwrap();
+        parent.send(&start, &[node_fd.as_fd()]).unwrap();
+        let (got, fds) = node.recv::<ToNode>(MAX_TO_NODE).unwrap().unwrap();
         assert_eq!(fds.len(), 1);
         let ToNode::Start(start) = got else {
             panic!("{got:?}")
@@ -271,21 +299,30 @@ mod tests {
             ToParent::ReloadRequest,
             ToParent::Reloaded(Err("x".into())),
         ] {
-            send(&node, &message, &[]).unwrap();
-            let (got, _) = recv::<ToParent>(&parent, MAX_TO_PARENT).unwrap().unwrap();
+            node.send(&message, &[]).unwrap();
+            let (got, _) = parent.recv::<ToParent>(MAX_TO_PARENT).unwrap().unwrap();
             assert_eq!(got, message);
         }
+        // closing ends both sides
+        parent.close();
+        assert!(parent.recv::<ToParent>(MAX_TO_PARENT).unwrap().is_none());
+        assert!(node.recv::<ToNode>(MAX_TO_NODE).unwrap().is_none());
+
+        // after an error, the channel is out of step (and the parent kills
+        // the node): a new pair for each
+        let pair = || {
+            let (parent, node) = Channel::pair().unwrap();
+            (Link::new(parent), Link::new(node))
+        };
         // the parent takes nothing big from the node
-        send(
-            &node,
-            &ToParent::Reloaded(Err("x".repeat(MAX_TO_PARENT))),
-            &[],
-        )
-        .unwrap();
-        assert!(recv::<ToParent>(&parent, MAX_TO_PARENT).is_err());
+        let (parent, node) = pair();
+        node.send(&ToParent::Reloaded(Err("x".repeat(MAX_TO_PARENT))), &[])
+            .unwrap();
+        assert!(parent.recv::<ToParent>(MAX_TO_PARENT).is_err());
         // nor anything else than its messages
-        node.send(b"\x01\x02", &[]).unwrap();
-        assert!(recv::<ToParent>(&parent, MAX_TO_PARENT).is_err());
+        let (parent, node) = pair();
+        node.channel.send(b"\x01\x02", &[]).unwrap();
+        assert!(parent.recv::<ToParent>(MAX_TO_PARENT).is_err());
         // a message and something after it
         let mut bytes = encode(&ToParent::Started).unwrap().to_vec();
         bytes.push(0);

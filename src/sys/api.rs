@@ -7,6 +7,8 @@
 //!   pipe's name
 //! - `Listener::bind(name)`: listen; fails if another running node listens
 //!   there already. Before the sandbox
+//! - `Listener::from_fd(fd)` (Unix): one the privileged parent bound and
+//!   handed over (see `node::privsep`)
 //! - `listener.handle()`, whose `close()` makes `accept` return `None`, and
 //!   ends the connection being served
 //! - `listener.accept()`: the next client allowed in (others are turned

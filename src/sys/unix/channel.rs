@@ -23,6 +23,9 @@ use zeroize::Zeroizing;
 /// and the local API's listener, each far fewer.
 pub const MAX_FDS: usize = 64;
 
+/// A received message (wiped when dropped), with its file descriptors.
+pub type Received = (Zeroizing<Vec<u8>>, Vec<OwnedFd>);
+
 /// One end of the channel.
 pub struct Channel {
     stream: UnixStream,
@@ -98,7 +101,7 @@ impl Channel {
     /// Receive one message of at most `max` bytes, with its file
     /// descriptors; `None` once the other end is closed (between
     /// messages). The message is wiped when dropped: it may hold keys.
-    pub fn recv(&self, max: usize) -> io::Result<Option<(Zeroizing<Vec<u8>>, Vec<OwnedFd>)>> {
+    pub fn recv(&self, max: usize) -> io::Result<Option<Received>> {
         let mut len = [0u8; 4];
         let mut got = 0;
         let mut fds = Vec::new();
@@ -159,9 +162,10 @@ impl Channel {
         Ok(Some((message, fds)))
     }
 
-    /// Close our sending side: the other end's `recv` returns `None`.
-    pub fn shutdown(&self) -> io::Result<()> {
-        self.stream.shutdown(std::net::Shutdown::Write)
+    /// Close both ways: the other end's `recv` returns `None`, and so does
+    /// ours (also one waiting in another thread).
+    pub fn close(&self) -> io::Result<()> {
+        self.stream.shutdown(std::net::Shutdown::Both)
     }
 }
 
@@ -219,12 +223,12 @@ mod tests {
 
         // closed between messages
         let (a, b) = Channel::pair().unwrap();
-        a.shutdown().unwrap();
+        a.close().unwrap();
         assert!(b.recv(10).unwrap().is_none());
         // closed within one
         let (a, b) = Channel::pair().unwrap();
         (&a.stream).write_all(&[0, 0, 0, 5, 1]).unwrap();
-        a.shutdown().unwrap();
+        a.close().unwrap();
         assert!(b.recv(10).is_err());
     }
 

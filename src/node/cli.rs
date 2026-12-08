@@ -118,6 +118,11 @@ enum Command {
         #[arg(long)]
         config: PathBuf,
     },
+    /// The node's process, which `run` starts with the sandbox: not for
+    /// starting by hand
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[command(hide = true)]
+    Node,
     /// Make the running node read its configuration file again, like
     /// SIGHUP (and also on Windows), through its local API
     Reload {
@@ -500,6 +505,8 @@ pub fn main() -> io::Result<()> {
             Ok(())
         }
         Command::Run { config } => crate::node::daemon::run(&config),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Command::Node => crate::node::privsep::node::run(),
         Command::Reload { config, local_api } => {
             let name = match (local_api, config) {
                 (Some(name), _) => name,

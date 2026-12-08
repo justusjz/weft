@@ -12,7 +12,7 @@
 //!   `MAX_FDS` handles
 //! - `channel.recv(max)`: the next message (at most `max` bytes, wiped when
 //!   dropped) with its handles, or `None` once the other end closed
-//! - `channel.shutdown()`: stop sending, so that the other end's `recv`
-//!   returns `None`
+//! - `channel.close()`: close both ways, so that the other end's `recv`
+//!   returns `None`, and ours too (also one waiting in another thread)
 
 pub use super::imp::channel::{Channel, MAX_FDS};

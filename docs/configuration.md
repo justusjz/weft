@@ -58,7 +58,7 @@ TOML.
 | `accepted_psks` | none | Further pre-shared key files accepted from other nodes, e.g. while changing the PSK |
 | `require_psk` | `true` if `psk` is set | Never set up a tunnel without a pre-shared key |
 | `lock_memory` | `true` | Lock all memory, so that keys and decrypted packets never end up in swap (see below) |
-| `sandbox` | `true` | Drop capabilities and enter a sandbox after startup (see below); `"log"` only logs forbidden system calls; turn off only for debugging |
+| `sandbox` | `true` | Run the node in a separate, sandboxed process (see below); `"log"` only logs forbidden system calls; turn off only for debugging |
 | `log_level` | `"info"` | Least severe log messages to show: `"error"`, `"warn"`, `"info"` or `"debug"` (see "Logs") |
 | `local_api` | `"/run/weft/weft.sock"`, on macOS `"/var/run/weft/weft.sock"`, on Windows `'\\.\pipe\weft'` | The Unix socket (on Windows, named pipe) of the node's local API, for `weft reload` (see "Reloading"). Each node on a machine needs its own |
 
@@ -91,20 +91,28 @@ IPC_LOCK`), or a high enough memlock limit. Only on machines where swapping is a
 swap, or encrypted swap) should `lock_memory = false` be set; Weft then warns at startup. Either
 way, Weft's memory is kept out of core dumps.
 
-Once its TUN device and sockets exist, Weft drops all capabilities (except `CAP_IPC_LOCK`, while
-memory is locked) and sandboxes itself: with Landlock (Linux 5.13 or later), it can only read
-files in the configuration file's directory and its subdirectories, and with seccomp, it can only
-make the system calls it needs while running; any other kills it. So the certificate, key, CA
-and pre-shared key files (unless they're inline) must lie in that directory (symlinks are resolved): Weft checks this at startup and on
-reload. Weft refuses to start if it can't enter the sandbox.
+With the sandbox (the default, on Linux), Weft runs as two processes, both called `weft`. A
+privileged parent reads the configuration and the files it refers to, creates the TUN device,
+binds the sockets and the local API's socket, and starts the node: the same executable again
+(the hidden command `weft node`, only for this), handed all of that. The node runs the tunnels.
+It drops all capabilities (except `CAP_IPC_LOCK`, while memory is locked) and sandboxes itself:
+with Landlock (Linux 5.13 or later), it can't open any file, and with seccomp, it can only make
+the system calls it needs while running; any other kills it. Weft refuses to start if the node
+can't enter the sandbox.
 
-Without capabilities, file permissions apply to Weft even as root: the configuration file and
-the files it refers to must be readable by the user Weft runs as, e.g. owned by root with mode
-600 (a key owned by another user, as with files mounted into a container from the host, isn't).
-Weft checks this once in the sandbox, so that a reload can't fail on it later.
+The only thing the node can ask of the parent is a reload (for `weft reload`): the parent then
+reads the configuration and its files again itself, and hands them over. The parent handles the
+stop signals and `SIGHUP`, stops the node, and exits when the node does: with an error if the
+node stopped on its own (e.g. killed by seccomp, which the parent logs as `signal: 31 (SIGSYS)`).
+So the configuration's files can be anywhere the parent can read them. As root without
+`CAP_DAC_OVERRIDE` (as with the systemd unit), file permissions apply to it: they must be readable
+by the user Weft runs as, e.g. owned by root with mode 600 (a key owned by another user, as with
+files mounted into a container from the host, isn't).
 
-With `sandbox = "log"`, everything stays the same, except that seccomp doesn't kill Weft on a
-system call outside its allowlist: Weft logs it as a warning (`system call outside the seccomp
+With `sandbox = false`, Weft runs as a single process without the sandbox.
+
+With `sandbox = "log"`, everything stays the same, except that seccomp doesn't kill the node on
+a system call outside its allowlist: the node logs it as a warning (`system call outside the seccomp
 allowlist`, with the system call's number and arguments, e.g. `syscall=257`; `ausyscall 257`
 names it) and then carries it out. Each system call is logged only the first time. This is for
 trying the sandbox on a new system or version, before turning it on; please report what it logs.
@@ -290,9 +298,8 @@ sooner when a handshake to the peer fails (at most every 30 seconds); a failed l
 addresses from the last one that worked, and is retried with backoff. A name that doesn't resolve
 at startup doesn't keep Weft from starting: it logs the failure and keeps trying.
 
-Weft reads `/etc/hosts` and `/etc/resolv.conf` only once, at startup, before entering its
-sandbox: the sandbox can't allow reading them without allowing all of `/etc`, including secrets
-such as `/etc/shadow`. So changes to them, and to `dns_servers`, need a restart, as does adding
+Weft reads `/etc/hosts` and `/etc/resolv.conf` only once, at startup (the parent, for the
+sandboxed node, which can't read files). So changes to them, and to `dns_servers`, need a restart, as does adding
 the first host name on reload. Unlike other programs, Weft doesn't use the C library's resolver,
 so other name services (mDNS, LDAP, `systemd-resolved`'s split DNS) only work through a DNS
 server that provides them, such as `systemd-resolved` at `127.0.0.53` (which also answers from
@@ -571,8 +578,8 @@ other program can take the pipe's name while Weft runs.
 
 Each node on a machine needs its own `local_api`, e.g. `local_api = "/run/weft/home.sock"` for
 `weft@home` and `/run/weft/work.sock` for `weft@work`: a node doesn't start if another one listens
-on its `local_api` already. The socket stays behind when Weft stops (the sandbox can't delete
-it), and the next start replaces it.
+on its `local_api` already. The socket stays behind when Weft stops, and the next start
+replaces it.
 
 Each connection carries one request, and each way it's a line of JSON: the client sends
 `{"command":"reload"}`, and the node answers `{"ok":true}`, or `{"ok":false,"error":"..."}`.

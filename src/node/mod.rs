@@ -195,8 +195,6 @@ mod tests {
         sign::SigningKey,
     };
     use crate::node::files::{encode_ca, encode_certificate, encode_key, encode_psk};
-    #[cfg(target_os = "linux")]
-    use std::path::Path;
 
     /// A whole identity inline in the configuration, or mixed with files.
     #[test]
@@ -234,9 +232,6 @@ mod tests {
 
         let inline = config(&format!("\"\"\"\n{ca}\"\"\""));
         assert!(inline.has_inline_secrets());
-        // nothing for the sandbox to check
-        #[cfg(target_os = "linux")]
-        sandbox::check_files(&inline, Path::new("/nonexistent")).unwrap();
         let identity = load_identity(&inline).unwrap();
         assert_eq!(identity.certificate, cert);
         assert_eq!(identity.psk.send.unwrap().id(), psk.id());
@@ -250,11 +245,6 @@ mod tests {
         let mixed = config(&format!("{:?}", ca_path.display().to_string()));
         assert_eq!(mixed.ca[0].path(), Some(ca_path.as_path()));
         load_identity(&mixed).unwrap();
-        #[cfg(target_os = "linux")]
-        {
-            sandbox::check_files(&mixed, &dir.canonicalize().unwrap()).unwrap();
-            assert!(sandbox::check_files(&mixed, Path::new("/nonexistent")).is_err());
-        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

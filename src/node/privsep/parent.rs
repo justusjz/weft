@@ -1,0 +1,243 @@
+//! The privileged parent (see `privsep`): reads the configuration and its
+//! files, creates the TUN device, binds the sockets and the local API, and
+//! starts the node with all of that. Then it waits: for stop signals and
+//! SIGHUP, which it passes on, and for the node's messages. It reads the
+//! configuration again for every reload, and exits when the node does.
+
+use std::{
+    io,
+    os::{
+        fd::{AsFd, BorrowedFd},
+        unix::process::CommandExt,
+    },
+    path::Path,
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::Duration,
+};
+
+use crossbeam_channel::{Receiver, Sender, bounded};
+
+use super::{Link, Loaded, MAX_TO_PARENT, Start, ToNode, ToParent, TunInfo};
+use crate::{
+    dataplane::udp::bind_sockets,
+    node::{
+        daemon::{protect_memory, warn_if_readable},
+        load_identity, logging,
+    },
+    sys::{
+        self,
+        channel::{Channel, MAX_FDS},
+        signals::{Signal, Signals},
+    },
+};
+
+/// How long the parent waits for the node to apply a reload.
+const RELOAD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Who asked for a reload, and so gets the answer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    Signal,
+    Node,
+}
+
+/// Run the parent, until the node exits.
+pub fn run(config_path: &Path) -> io::Result<()> {
+    let (loaded, mut config) = Loaded::read(config_path)?;
+    logging::set_level(config.log_level);
+    warn_if_readable(config_path, &config);
+    // it reads keys, too
+    protect_memory(config.lock_memory, false)?;
+    if config.sandbox == crate::node::config::Sandbox::Log {
+        log::warn!(
+            "seccomp only logs system calls outside the allowlist (sandbox = \"log\"), instead \
+             of ending Weft"
+        );
+    }
+    // the queues, the sockets and the local API's listener
+    if config.tun_queues + config.udp_sockets + 1 > MAX_FDS {
+        return Err(io::Error::other(format!(
+            "with the sandbox, tun_queues and udp_sockets can be at most {} together",
+            MAX_FDS - 1
+        )));
+    }
+    let mut signals = Signals::new()?;
+    // before the TUN device: a node already listening there fails the
+    // start
+    let api = sys::api::Listener::bind(&config.local_api)?;
+    // checks that the certificate, key and CAs fit, before anything is
+    // created; the device gets the certificate's addresses
+    let addresses = load_identity(&config)?.certificate.tbs().addresses.clone();
+    let routes: Vec<_> = config.routes.iter().map(|r| r.prefix).collect();
+    let tun = sys::tun::create(
+        config.tun_name.as_deref(),
+        &addresses,
+        &routes,
+        config.mtu,
+        config.tun_queues,
+    )?;
+    let sockets = bind_sockets(config.listen, config.udp_sockets)?;
+    config.forget_files();
+
+    let (ours, theirs) = Channel::pair()?;
+    // the same executable, even if it was replaced since (an upgrade)
+    let mut child = Command::new("/proc/self/exe")
+        .arg("node")
+        .stdin(Stdio::from(theirs.into_fd()))
+        // a Ctrl-C in the terminal reaches only us, and we stop the node
+        .process_group(0)
+        .spawn()
+        .map_err(|e| io::Error::new(e.kind(), format!("can't start the node: {e}")))?;
+    let link = Link::new(ours);
+    let start = ToNode::Start(Box::new(Start {
+        loaded,
+        tun: TunInfo {
+            queues: tun.queues.len(),
+            vnet_hdr: tun.vnet_hdr,
+            udp_offload: tun.udp_offload,
+            name: tun.name.clone(),
+        },
+        sockets: sockets.len(),
+    }));
+    let fds: Vec<BorrowedFd> = tun
+        .queues
+        .iter()
+        .map(AsFd::as_fd)
+        .chain(sockets.iter().map(AsFd::as_fd))
+        .chain([api.as_fd()])
+        .collect();
+    if let Err(e) = link.send(&start, &fds) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::new(
+            e.kind(),
+            format!("can't start the node: {e}"),
+        ));
+    }
+    // the node has its own copies; the device's queues stay open here, so
+    // that the device lives as long as we do
+    drop(fds);
+    drop((start, sockets, api));
+
+    let stopping = AtomicBool::new(false);
+    let signals_handle = signals.handle();
+    let (reloads_tx, reloads) = bounded::<Asked>(4);
+    let (replies_tx, replies) = bounded::<Result<(), String>>(1);
+    let result = thread::scope(|scope| {
+        let link = &link;
+        let stopping = &stopping;
+        let spawned = thread::Builder::new()
+            .name("signals".into())
+            .spawn_scoped(scope, {
+                let reloads_tx = reloads_tx.clone();
+                move || {
+                    for signal in signals.forever() {
+                        match signal {
+                            Signal::Stop(name) => {
+                                log::info!(signal = name; "stopping");
+                                stopping.store(true, Ordering::Relaxed);
+                                let _ = link.send(&ToNode::Stop, &[]);
+                                return;
+                            }
+                            Signal::Reload => {
+                                let _ = reloads_tx.try_send(Asked::Signal);
+                            }
+                        }
+                    }
+                }
+            })
+            .and_then(|_| {
+                thread::Builder::new()
+                    .name("reload".into())
+                    .spawn_scoped(scope, move || {
+                        for asked in reloads {
+                            let result = reload(config_path, link, &replies);
+                            if let Err(e) = &result {
+                                log::error!(error:% = e; "reload failed, keeping the current configuration");
+                            }
+                            if asked == Asked::Node {
+                                let _ = link.send(&ToNode::ReloadAnswer(result), &[]);
+                            }
+                        }
+                    })
+            });
+        let result = spawned.and_then(|_| serve(link, &reloads_tx, &replies_tx));
+        // the node is gone (or misbehaved): so are the other threads
+        link.close();
+        signals_handle.close();
+        drop(reloads_tx);
+        drop(replies_tx);
+        result
+    });
+    let status = wait(&mut child, result.is_err())?;
+    result?;
+    if !status.success() {
+        return Err(io::Error::other(format!("the node stopped: {status}")));
+    }
+    if !stopping.load(Ordering::Relaxed) {
+        return Err(io::Error::other("the node stopped on its own"));
+    }
+    Ok(())
+}
+
+/// Take the node's messages until it closes the channel.
+fn serve(
+    link: &Link,
+    reloads: &Sender<Asked>,
+    replies: &Sender<Result<(), String>>,
+) -> io::Result<()> {
+    loop {
+        let Some((message, fds)) = link.recv::<ToParent>(MAX_TO_PARENT)? else {
+            return Ok(());
+        };
+        if !fds.is_empty() {
+            return Err(io::Error::other("the node sent file descriptors"));
+        }
+        match message {
+            ToParent::Started => log::debug!("the node started"),
+            ToParent::Reloaded(result) => {
+                // dropped if nobody waits for it anymore (timed out)
+                let _ = replies.try_send(result);
+            }
+            ToParent::ReloadRequest => {
+                if reloads.try_send(Asked::Node).is_err() {
+                    link.send(
+                        &ToNode::ReloadAnswer(Err("too many reloads at once".into())),
+                        &[],
+                    )?;
+                }
+            }
+        }
+    }
+}
+
+/// Read the configuration again, and have the node apply it.
+fn reload(
+    config_path: &Path,
+    link: &Link,
+    replies: &Receiver<Result<(), String>>,
+) -> Result<(), String> {
+    let (loaded, config) = Loaded::read(config_path).map_err(|e| e.to_string())?;
+    warn_if_readable(config_path, &config);
+    // an answer that came too late for an earlier reload
+    while replies.try_recv().is_ok() {}
+    link.send(&ToNode::Reload(Box::new(loaded)), &[])
+        .map_err(|e| e.to_string())?;
+    let result = replies
+        .recv_timeout(RELOAD_TIMEOUT)
+        .map_err(|_| "the node didn't apply the configuration".to_string())?;
+    if result.is_ok() {
+        logging::set_level(config.log_level);
+    }
+    result
+}
+
+/// Wait for the node to exit; kill it first if it misbehaved.
+fn wait(child: &mut Child, kill: bool) -> io::Result<ExitStatus> {
+    if kill {
+        let _ = child.kill();
+    }
+    child.wait()
+}

@@ -10,7 +10,7 @@ use std::{
     fs,
     io::{self, Read, Write},
     os::{
-        fd::{AsFd, BorrowedFd},
+        fd::{AsFd, BorrowedFd, OwnedFd},
         unix::{
             fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
             net::{UnixListener, UnixStream},
@@ -45,6 +45,12 @@ pub struct Listener {
     /// Our effective user, allowed in besides root (no system call for it
     /// in the sandbox).
     euid: u32,
+}
+
+impl AsFd for Listener {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.listener.as_fd()
+    }
 }
 
 #[derive(Clone)]
@@ -84,6 +90,18 @@ impl Listener {
             listener,
             stop: Arc::new(StopEvent::new()?),
             euid,
+        })
+    }
+
+    /// A listener bound by the privileged parent and handed over (see
+    /// `node::privsep`).
+    pub fn from_fd(fd: OwnedFd) -> io::Result<Listener> {
+        let listener = UnixListener::from(fd);
+        listener.set_nonblocking(true)?;
+        Ok(Listener {
+            listener,
+            stop: Arc::new(StopEvent::new()?),
+            euid: geteuid().as_raw(),
         })
     }
 

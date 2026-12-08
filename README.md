@@ -40,7 +40,8 @@ authentication).
   or with `weft reload` (a local API for root), closing tunnels to peers that aren't trusted
   anymore
 - Hardening: memory locked (no keys in swap) and kept out of core dumps, the CA key encrypted with
-  a passphrase, and the running node sandboxed (no capabilities, Landlock and seccomp)
+  a passphrase, and the running node in a separate process, sandboxed (no capabilities, Landlock
+  and seccomp, no file access)
 - A single static binary, also as a Docker image built from scratch
 
 Weft currently runs on Linux, and experimentally on Windows and macOS (see
@@ -117,9 +118,9 @@ public-key cryptography (see [docs/configuration.md](docs/configuration.md), "Pr
 
 The node needs `CAP_NET_ADMIN` for its TUN device, and `CAP_IPC_LOCK` to lock its memory, so that
 keys can't end up in swap (or root for both). Without `CAP_IPC_LOCK`, it refuses to start unless
-`lock_memory = false` is set. Once it's set up, it drops its capabilities and sandboxes itself
-(Landlock and seccomp), so its certificate, key and CA files must be in the configuration file's
-directory, or inline in the configuration file itself. See [docs/configuration.md](docs/configuration.md) for the configuration file.
+`lock_memory = false` is set. A privileged parent process reads the configuration and its files
+and sets everything up; the node itself runs in a process of its own, without capabilities, in a
+sandbox (Landlock and seccomp). See [docs/configuration.md](docs/configuration.md) for the configuration file.
 
 ## Docker
 

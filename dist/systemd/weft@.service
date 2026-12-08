@@ -10,16 +10,15 @@
 # config.toml, e.g. local_api = "/run/weft/home.sock": the default,
 # /run/weft/weft.sock, only works for one.
 #
-# The certificate, key and CA files must be in that directory (or inline in
-# the configuration): once set up, the node sandboxes itself and can't read
-# anything else.
-#
-# It runs as root, but with only the two capabilities it needs (CAP_NET_ADMIN
-# for the TUN device and its routes, CAP_IPC_LOCK to lock its memory), and
-# drops those itself once it's set up. The settings below are a second layer
-# around its own sandbox (Landlock and seccomp). There is deliberately no
-# SystemCallFilter=: the node installs its own seccomp filter, and a second
-# list here would only break when the two drift apart.
+# Weft runs as two processes: a parent, which reads the configuration and
+# its files, sets up the TUN device and sockets, and starts the node, which
+# runs the tunnels in its own sandbox (no capabilities, Landlock with no file
+# access, seccomp). Both run as root, with at most the two capabilities
+# Weft needs (CAP_NET_ADMIN for the TUN device and its routes, CAP_IPC_LOCK
+# to lock its memory); the node drops them. The settings below are a second
+# layer around that. There is deliberately no SystemCallFilter=: the node
+# installs its own seccomp filter, and a second list here would only break
+# when the two drift apart.
 [Unit]
 Description=Weft overlay network (%i)
 Documentation=https://github.com/justusjz/weft
@@ -33,6 +32,9 @@ ExecStart=/usr/bin/weft run --config /etc/weft/%i/config.toml
 ExecReload=/usr/bin/weft reload --config /etc/weft/%i/config.toml
 Restart=on-failure
 RestartSec=5s
+# SIGTERM only to the parent, which stops the node (closing its tunnels
+# cleanly); anything left gets SIGKILL after the timeout
+KillMode=mixed
 
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_IPC_LOCK
 AmbientCapabilities=CAP_NET_ADMIN CAP_IPC_LOCK
