@@ -150,6 +150,24 @@ fn adapter_guid(name: &str) -> GUID {
     GUID::from_u128(u128::from_be_bytes(bytes))
 }
 
+/// Set the MTU of the adapter named `name` (one we created), on reload.
+pub fn set_mtu(name: &str, mtu: u16) -> io::Result<()> {
+    let alias = wide(OsStr::new(name));
+    // SAFETY: a plain C union of integers, for which all-zero is valid
+    let mut luid: NET_LUID_LH = unsafe { std::mem::zeroed() };
+    // SAFETY: a zero-terminated string, and a live value to write to
+    let error = unsafe {
+        windows_sys::Win32::NetworkManagement::IpHelper::ConvertInterfaceAliasToLuid(
+            alias.as_ptr(),
+            &mut luid,
+        )
+    };
+    if error != 0 {
+        return Err(io::Error::from_raw_os_error(error as i32));
+    }
+    ipconfig::set_mtu(luid, mtu)
+}
+
 pub fn create(
     name: Option<&str>,
     addresses: &[Prefix],

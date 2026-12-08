@@ -121,6 +121,9 @@ pub struct Prepared {
     /// sandbox doesn't allow.
     port: u16,
     tun_name: String,
+    /// Whether someone else owns the device's MTU (Android's
+    /// `VpnService`), so that changing it needs a restart.
+    fixed_mtu: bool,
 }
 
 impl Prepared {
@@ -159,6 +162,10 @@ impl Prepared {
         let identity = load_identity(&config)?;
         // the files' texts (keys among them) aren't needed anymore
         config.forget_files();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let fixed_mtu = matches!(tun, Tun::Fd(_));
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let fixed_mtu = false;
         let devices = match tun {
             #[cfg(not(target_os = "android"))]
             Tun::Create => crate::dataplane::tun::create_device(
@@ -210,7 +217,13 @@ impl Prepared {
             stop: Stop::new()?,
             port,
             tun_name,
+            fixed_mtu,
         })
+    }
+
+    /// The TUN device's name.
+    pub fn tun_name(&self) -> &str {
+        &self.tun_name
     }
 
     /// The configuration the node runs with.
@@ -241,6 +254,7 @@ impl Prepared {
         let (events_tx, events_rx) = bounded(16);
         let node = Node {
             config: self.config.clone(),
+            fixed_mtu: self.fixed_mtu,
             addresses,
             dns: self.dns.clone(),
             commands: commands_tx.clone(),
@@ -470,6 +484,9 @@ enum Event {
 pub struct Node {
     /// What it was started with, to compare reloads with.
     config: Arc<Config>,
+    /// See `Prepared::fixed_mtu`: otherwise, whoever reloads sets the
+    /// device's MTU, and the node takes it for new tunnels.
+    fixed_mtu: bool,
     addresses: Vec<Prefix>,
     /// The DNS client, for host names.
     dns: Option<Arc<dns::Client>>,
@@ -506,7 +523,7 @@ impl Node {
         let restart = [
             ("listen", config.listen != running.listen),
             ("tun_name", config.tun_name != running.tun_name),
-            ("mtu", config.mtu != running.mtu),
+            ("mtu", self.fixed_mtu && config.mtu != running.mtu),
             ("threads", config.threads != running.threads),
             ("udp_sockets", config.udp_sockets != running.udp_sockets),
             ("tun_queues", config.tun_queues != running.tun_queues),

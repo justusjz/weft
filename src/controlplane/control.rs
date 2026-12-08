@@ -812,10 +812,13 @@ impl<'n, 'a> Control<'n, 'a> {
             relay,
             rules,
             timers,
-            max_ciphertext_len: _,
+            max_ciphertext_len,
         } = settings;
         let certificate_changed =
             identity.certificate.as_bytes() != self.identity.certificate.as_bytes();
+        // a new MTU: new tunnels, and path MTU discovery, take it from here
+        let mtu_changed = max_ciphertext_len != self.max_ciphertext_len;
+        self.max_ciphertext_len = max_ciphertext_len;
         let lighthouses_changed = lighthouse.lighthouses != self.lighthouse.lighthouses
             || lighthouse.am_lighthouse != self.lighthouse.am_lighthouse
             || lighthouse.advertise != self.lighthouse.advertise
@@ -884,8 +887,10 @@ impl<'n, 'a> Control<'n, 'a> {
             }
         }
 
-        // peers only learn our new certificate from a handshake
-        if certificate_changed {
+        // peers only learn our new certificate from a handshake; and a
+        // tunnel's largest packet is fixed when it's set up (for AES-GCM,
+        // so is the key's limit, which a larger one would exceed)
+        if certificate_changed || mtu_changed {
             let peers: Vec<Ipv6Addr> = self.peers.keys().copied().collect();
             for peer in peers {
                 let p = self.peers.get_mut(&peer).unwrap();
@@ -900,10 +905,14 @@ impl<'n, 'a> Control<'n, 'a> {
                 }
             }
         }
-        if certificate_changed {
-            log::info!("configuration reloaded, rekeying all tunnels for the new certificate");
-        } else {
-            log::info!("configuration reloaded");
+        match (certificate_changed, mtu_changed) {
+            (true, _) => {
+                log::info!("configuration reloaded, rekeying all tunnels for the new certificate")
+            }
+            (false, true) => {
+                log::info!("configuration reloaded, rekeying all tunnels for the new MTU")
+            }
+            (false, false) => log::info!("configuration reloaded"),
         }
     }
 

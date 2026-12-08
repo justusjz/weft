@@ -7,8 +7,9 @@
 #    on the same tunnel.
 # 3. B gets a new certificate (with a new key), and pings are allowed
 #    again (`weft reload --local-api`): B rekeys, and pings pass.
-# 4. B's config gets a setting that needs a restart (`weft reload
-#    --config`): B warns.
+# 4. B's MTU changes (`weft reload --config`): B sets its TUN device's MTU
+#    and rekeys, and pings pass; its config also gets a setting that needs
+#    a restart: B warns.
 # 5. B's config is broken: `weft reload` fails with the reason, and B
 #    keeps running with the old one.
 #
@@ -75,8 +76,11 @@ ping_b "2. pings no longer allowed"
 config b b2 fd00::1 10.9.0.1 "$ICMP" > b.toml
 echo "--- weft reload --local-api"; "$BIN" reload --local-api "$WORK/b.sock"; sleep 0.5
 ping_b "3. new certificate, pings allowed again"
-config b b2 fd00::1 10.9.0.1 "$ICMP" "mtu = 1300" > b.toml
-echo "--- 4. weft reload --config"; "$BIN" reload --config b.toml
+config b b2 fd00::1 10.9.0.1 "$ICMP" "mtu = 1300
+threads = 3" > b.toml
+echo "--- 4. weft reload --config"; "$BIN" reload --config b.toml; sleep 0.5
+echo "B's $(inb ip link show tun0 | grep -o 'mtu [0-9]*')"
+ping_b "4. new MTU, pings pass"
 echo "this is not TOML" > b.toml
 echo "--- weft reload, broken config"
 "$BIN" reload --local-api "$WORK/b.sock" || echo "(exit status $?)"

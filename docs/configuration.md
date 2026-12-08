@@ -555,12 +555,14 @@ Otherwise:
   new connections; the node reports to the (new) lighthouses right away.
   New host names are looked up right away (if there were host names at startup, see "Host
   Names").
+- A changed `mtu` is set on the TUN device, and all tunnels are rekeyed right away, so that they
+  send packets of the new size (on Android, it needs a restart: the app's VPN interface has it).
 - A changed tunnel lifetime applies to new tunnels.
 - Changed pre-shared keys apply to new handshakes; existing tunnels keep their keys until they
   are replaced (within the tunnel lifetime).
 
 These need a restart, and keep their old values until then (Weft logs a warning): `listen`,
-`tun_name`, `mtu`, `threads`, `udp_sockets`, `tun_queues`, `lock_memory`, `sandbox`,
+`tun_name`, `threads`, `udp_sockets`, `tun_queues`, `lock_memory`, `sandbox`,
 `local_api`, `dns_servers` and `routes`. A new certificate with other addresses is rejected;
 changing them needs a restart, too.
 

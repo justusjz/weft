@@ -94,6 +94,39 @@ pub(super) fn protect_memory(lock: bool, quiet: bool) -> io::Result<()> {
     })
 }
 
+/// The MTU of the TUN device we created, which a reload may change: set by
+/// whoever reloads (the node may not be able to, see `privsep`).
+pub(super) struct DeviceMtu {
+    name: String,
+    current: Mutex<u16>,
+}
+
+impl DeviceMtu {
+    pub(super) fn new(name: String, mtu: u16) -> DeviceMtu {
+        DeviceMtu {
+            name,
+            current: Mutex::new(mtu),
+        }
+    }
+
+    /// Once the node took a reloaded configuration (and so the MTU for its
+    /// tunnels), set the device's MTU, if it changed.
+    pub(super) fn apply(&self, mtu: u16) -> io::Result<()> {
+        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        if *current == mtu {
+            return Ok(());
+        }
+        sys::tun::set_mtu(&self.name, mtu).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("the node took the new configuration, but the TUN device's MTU couldn't be set: {e}"),
+            )
+        })?;
+        *current = mtu;
+        Ok(())
+    }
+}
+
 /// Run a node with the given configuration file, until told to stop.
 /// Errors are logged, and end the process.
 pub fn run(config_path: &Path) -> io::Result<()> {
@@ -128,7 +161,9 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     // everything from the file system the node needs, now
     config.read_files(files::read_secret)?;
     let system = SystemInfo::read(&config)?;
+    let start_mtu = config.mtu;
     let prepared = Prepared::new(config, &system, Tun::Create)?;
+    let device_mtu = DeviceMtu::new(prepared.tun_name().into(), start_mtu);
     let node = prepared.start()?;
     let signals_handle = signals.handle();
     let api_handle = api.handle();
@@ -137,8 +172,9 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     let reload_now = || {
         let _one = reloading.lock().unwrap_or_else(|e| e.into_inner());
         let reloaded = reload(config_path).and_then(|config| {
-            let level = config.log_level;
+            let (level, mtu) = (config.log_level, config.mtu);
             node.reload(config)?;
+            device_mtu.apply(mtu)?;
             Ok(level)
         });
         match reloaded {

@@ -2308,6 +2308,37 @@ fn reload_with_a_new_certificate_rekeys() {
     assert_eq!(tcp_payloads(&sim, 0), [b"now".to_vec()]);
 }
 
+#[test]
+fn reload_with_a_new_mtu_rekeys() {
+    let mut sim = Sim::pair();
+    sim.send(0, 1, b"first");
+    sim.advance(Duration::from_secs(1));
+    let cap = |sim: &Sim| {
+        sim.nodes[0]
+            .shared
+            .table
+            .with_overlay(&sim.nodes[1].overlay, |t| t.payload_cap())
+            .unwrap()
+    };
+    assert_eq!(cap(&sim), MTU);
+    // the same MTU: nothing to do
+    let before = sim.route(0, 1).unwrap();
+    sim.reload(0, false, |_| {});
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.route(0, 1).unwrap(), before);
+    // a smaller one: a new tunnel, sending smaller packets
+    sim.reload(0, false, |s| s.mtu = 1300);
+    sim.advance(Duration::from_secs(1));
+    assert_ne!(sim.route(0, 1).unwrap(), before);
+    assert_eq!(cap(&sim), 1300);
+    sim.send(0, 1, b"second");
+    sim.advance(Duration::from_millis(100));
+    assert_eq!(
+        sim.payloads(1).last().map(Vec::as_slice),
+        Some(&b"second"[..])
+    );
+}
+
 /// Found by the `net` fuzz target: message 1 carries the certificate of
 /// when the handshake started, but message 3 was signed with the key of
 /// the identity at the time message 2 arrived. A reload with a new

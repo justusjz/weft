@@ -3,7 +3,8 @@
 //!   interface's only (primary) IPv4 address, so further ones go through
 //!   rtnetlink, like `ip addr add`;
 //! - adding a route to a network behind another node (see `routes`), like
-//!   `ip route add <prefix> dev <tun>`.
+//!   `ip route add <prefix> dev <tun>`;
+//! - changing the MTU on reload, like `ip link set <tun> mtu <mtu>`.
 
 use std::{
     io,
@@ -33,8 +34,13 @@ fn attr(kind: u16, data: &[u8]) -> Vec<u8> {
 /// A request that creates something, failing if it exists already: the
 /// netlink header for `kind`, then `body`.
 fn create_request(kind: u16, seq: u32, body: &[u8]) -> Vec<u8> {
-    let len = NLMSG_HEADER_LEN + body.len();
     let flags = libc::NLM_F_REQUEST | libc::NLM_F_ACK | libc::NLM_F_EXCL | libc::NLM_F_CREATE;
+    message(kind, flags, seq, body)
+}
+
+/// The netlink header for `kind` with `flags`, then `body`.
+fn message(kind: u16, flags: i32, seq: u32, body: &[u8]) -> Vec<u8> {
+    let len = NLMSG_HEADER_LEN + body.len();
     let mut m = Vec::with_capacity(len);
     m.extend_from_slice(&(len as u32).to_ne_bytes());
     m.extend_from_slice(&kind.to_ne_bytes());
@@ -100,6 +106,22 @@ fn parse_ack(answer: &[u8], seq: u32) -> io::Result<()> {
     }
 }
 
+/// The request for `RTM_SETLINK`: set the MTU of the interface `if_index`.
+fn set_mtu_request(if_index: u32, mtu: u16, seq: u32) -> Vec<u8> {
+    // ifinfomsg: family, padding, type, index, flags, change (no flags)
+    let mut body = vec![libc::AF_UNSPEC as u8, 0, 0, 0];
+    body.extend_from_slice(&if_index.to_ne_bytes());
+    body.extend_from_slice(&0u32.to_ne_bytes());
+    body.extend_from_slice(&0u32.to_ne_bytes());
+    body.extend(attr(libc::IFLA_MTU, &u32::from(mtu).to_ne_bytes()));
+    message(
+        libc::RTM_SETLINK,
+        libc::NLM_F_REQUEST | libc::NLM_F_ACK,
+        seq,
+        &body,
+    )
+}
+
 /// Send one request to the kernel and wait for its answer.
 fn request(message: &[u8], seq: u32) -> io::Result<()> {
     let fd = socket(
@@ -130,9 +152,28 @@ pub fn add_route(if_index: u32, prefix: Prefix) -> io::Result<()> {
     request(&new_route_request(if_index, prefix, 1), 1)
 }
 
+/// Set the MTU of the interface with index `if_index`.
+pub fn set_mtu(if_index: u32, mtu: u16) -> io::Result<()> {
+    request(&set_mtu_request(if_index, mtu, 1), 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mtu_request_layout() {
+        let m = set_mtu_request(7, 1400, 2);
+        // header, ifinfomsg, IFLA_MTU (4 + 4)
+        assert_eq!(m.len(), 16 + 16 + 8);
+        assert_eq!(u16::from_ne_bytes([m[4], m[5]]), libc::RTM_SETLINK);
+        // no NLM_F_CREATE or NLM_F_EXCL: the interface exists
+        let flags = u16::from_ne_bytes([m[6], m[7]]) as i32;
+        assert_eq!(flags, libc::NLM_F_REQUEST | libc::NLM_F_ACK);
+        assert_eq!(u32::from_ne_bytes(m[20..24].try_into().unwrap()), 7);
+        assert_eq!(u16::from_ne_bytes([m[34], m[35]]), libc::IFLA_MTU);
+        assert_eq!(u32::from_ne_bytes(m[36..40].try_into().unwrap()), 1400);
+    }
 
     #[test]
     fn address_request_layout() {

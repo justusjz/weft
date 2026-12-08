@@ -42,3 +42,10 @@ pub fn create(
 ) -> io::Result<Created> {
     super::imp::tun::create(name, addresses, routes, mtu, queues)
 }
+
+/// Set the MTU of the device named `name`, one we created (not on
+/// Android), on reload.
+#[cfg(not(target_os = "android"))]
+pub fn set_mtu(name: &str, mtu: u16) -> io::Result<()> {
+    super::imp::tun::set_mtu(name, mtu)
+}

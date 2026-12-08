@@ -163,6 +163,11 @@ fn add_route(interface: &str, prefix: Prefix) -> io::Result<()> {
     }
 }
 
+/// Set the MTU of the device named `name` (one we created), on reload.
+pub fn set_mtu(name: &str, mtu: u16) -> io::Result<()> {
+    run(IFCONFIG, &[name, "mtu", &mtu.to_string()])
+}
+
 pub fn create(
     name: Option<&str>,
     addresses: &[Prefix],

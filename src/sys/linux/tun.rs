@@ -163,6 +163,13 @@ pub fn create(
     })
 }
 
+/// Set the MTU of the device named `name` (one we created), on reload.
+#[cfg(target_os = "linux")]
+pub fn set_mtu(name: &str, mtu: u16) -> io::Result<()> {
+    let index = nix::net::if_::if_nametoindex(name)?;
+    super::netlink::set_mtu(index, mtu)
+}
+
 /// On Android, the app's `VpnService` creates the device.
 #[cfg(target_os = "android")]
 pub fn create(
