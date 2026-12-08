@@ -30,7 +30,7 @@ use std::{
 use aws_lc_rs::digest::{SHA256, digest};
 use windows_sys::{
     Win32::{
-        Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HLOCAL, HMODULE, LocalFree},
+        Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HLOCAL, HMODULE, LocalFree},
         NetworkManagement::Ndis::NET_LUID_LH,
         Security::{
             Authorization::{
@@ -63,20 +63,12 @@ const DLL_SHA256: &str = "f7ba89005544be9d85231a9e0d5f23b2d15b3311667e2dad0debd3
 const DIRECTORY_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 
 pub type Adapter = *mut c_void;
-pub type Session = *mut c_void;
 
 /// Wintun's functions (see `vendor/wintun/include/wintun.h`).
 pub struct Wintun {
     pub create_adapter: unsafe extern "system" fn(PCWSTR, PCWSTR, *const GUID) -> Adapter,
     pub close_adapter: unsafe extern "system" fn(Adapter),
     pub get_adapter_luid: unsafe extern "system" fn(Adapter, *mut NET_LUID_LH),
-    pub start_session: unsafe extern "system" fn(Adapter, u32) -> Session,
-    pub end_session: unsafe extern "system" fn(Session),
-    pub get_read_wait_event: unsafe extern "system" fn(Session) -> HANDLE,
-    pub receive_packet: unsafe extern "system" fn(Session, *mut u32) -> *mut u8,
-    pub release_receive_packet: unsafe extern "system" fn(Session, *const u8),
-    pub allocate_send_packet: unsafe extern "system" fn(Session, u32) -> *mut u8,
-    pub send_packet: unsafe extern "system" fn(Session, *const u8),
     set_logger: unsafe extern "system" fn(Option<Logger>),
 }
 
@@ -303,13 +295,6 @@ fn functions(module: HMODULE) -> io::Result<Wintun> {
             create_adapter: function(module, "WintunCreateAdapter")?,
             close_adapter: function(module, "WintunCloseAdapter")?,
             get_adapter_luid: function(module, "WintunGetAdapterLUID")?,
-            start_session: function(module, "WintunStartSession")?,
-            end_session: function(module, "WintunEndSession")?,
-            get_read_wait_event: function(module, "WintunGetReadWaitEvent")?,
-            receive_packet: function(module, "WintunReceivePacket")?,
-            release_receive_packet: function(module, "WintunReleaseReceivePacket")?,
-            allocate_send_packet: function(module, "WintunAllocateSendPacket")?,
-            send_packet: function(module, "WintunSendPacket")?,
             set_logger: function(module, "WintunSetLogger")?,
         })
     }

@@ -1,23 +1,40 @@
-//! TUN devices on Windows: a Wintun adapter and its session (see
-//! `wintun`). Packets are plain IP packets, without virtio-net headers or
-//! offloads, and there is one queue.
+//! TUN devices on Windows: a Wintun adapter, and its session's rings (see
+//! `rings`), registered by whoever created the adapter: this process, or
+//! the privileged parent, which hands the node the rings (see
+//! `node::privsep`). Packets are plain IP packets, without virtio-net
+//! headers or offloads, and there is one queue.
 //!
 //! The adapter's GUID is derived from its name, so that Windows recognizes
 //! it as the same network every time (and keeps, for example, its firewall
 //! profile). Wintun removes the adapter when we close it, or when the
 //! process ends.
 
-use std::{ffi::OsStr, io, slice};
+use std::{
+    ffi::OsStr,
+    io, mem,
+    os::windows::io::{BorrowedHandle, FromRawHandle, OwnedHandle},
+    ptr,
+};
 
 use aws_lc_rs::digest::{SHA256, digest};
 use windows_sys::{
     Win32::{
+        Devices::DeviceAndDriverInstallation::{
+            CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_Device_Interface_List_SizeW,
+            CM_Get_Device_Interface_ListW, CR_SUCCESS, DICS_FLAG_GLOBAL, DIGCF_PRESENT, DIREG_DRV,
+            GUID_DEVCLASS_NET, SP_DEVINFO_DATA, SetupDiDestroyDeviceInfoList,
+            SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW,
+            SetupDiOpenDevRegKey,
+        },
         Foundation::{
-            ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_HANDLE_EOF, ERROR_NO_MORE_ITEMS,
-            GetLastError, HANDLE, WAIT_FAILED,
+            ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GENERIC_READ, GENERIC_WRITE, GetLastError,
+            INVALID_HANDLE_VALUE,
         },
         NetworkManagement::Ndis::NET_LUID_LH,
-        System::Threading::{INFINITE, WaitForMultipleObjects},
+        Storage::FileSystem::{
+            CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        },
+        System::Registry::{KEY_READ, RegCloseKey, RegQueryValueExW},
     },
     core::GUID,
 };
@@ -25,19 +42,17 @@ use windows_sys::{
 use super::{
     event::StopEvent,
     ipconfig,
+    rings::Rings,
     wintun::{self, Wintun, wide},
 };
 use crate::{sys::tun::Created, util::prefix::Prefix};
 
 /// The adapter's name if the configuration doesn't give one.
 const DEFAULT_NAME: &str = "weft";
-/// The size of each of the session's rings (Wintun allows 128 KiB to
-/// 64 MiB): about 6000 full-sized packets, like WireGuard's.
-const RING_CAPACITY: u32 = 0x80_0000;
 /// ERROR_ALREADY_EXISTS as an HRESULT.
 const HRESULT_ALREADY_EXISTS: u32 = 0x8007_00b7;
-/// The largest IP packet Wintun takes.
-const MAX_PACKET: usize = 0xffff;
+/// `GUID_DEVINTERFACE_NET`: the device interface of network adapters.
+const GUID_DEVINTERFACE_NET: GUID = GUID::from_u128(0xcac88484_7515_4c03_82e6_71a87abac361);
 
 /// The adapter, removed when dropped.
 struct Adapter {
@@ -52,91 +67,212 @@ impl Drop for Adapter {
     }
 }
 
-/// The one queue of a Wintun adapter: its session.
-pub struct Device {
-    wintun: &'static Wintun,
-    session: wintun::Session,
-    read_event: HANDLE,
-    // dropped after the session, which needs it
+// SAFETY: Wintun's adapter functions are thread-safe; the handle is only
+// closed when dropped
+unsafe impl Send for Adapter {}
+// SAFETY: as above
+unsafe impl Sync for Adapter {}
+
+/// What keeps the session going, in the process that registered the
+/// rings: the adapter's device file (closing it ends the session), and the
+/// adapter.
+struct Owner {
+    _device: OwnedHandle,
     _adapter: Adapter,
 }
 
-// SAFETY: Wintun's receive, release, allocate and send functions are
-// thread-safe (wintun.h); the handles are only used through them, and the
-// session lives as long as `Device`
-unsafe impl Send for Device {}
-// SAFETY: as above
-unsafe impl Sync for Device {}
-
-impl Drop for Device {
-    fn drop(&mut self) {
-        // SAFETY: a live session, ended once; nothing uses it anymore
-        unsafe { (self.wintun.end_session)(self.session) };
-    }
+/// The one queue of a Wintun adapter: its session's rings.
+pub struct Device {
+    // first: closing the device file ends the session before the rings'
+    // memory goes
+    _owner: Option<Owner>,
+    rings: Rings,
 }
 
 impl Device {
-    pub fn read(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
-        let mut size = 0u32;
-        // SAFETY: a live session, and a live value to write to
-        let packet = unsafe { (self.wintun.receive_packet)(self.session, &mut size) };
-        if packet.is_null() {
-            // SAFETY: no preconditions
-            return match unsafe { GetLastError() } {
-                ERROR_NO_MORE_ITEMS => Ok(None),
-                ERROR_HANDLE_EOF => Err(io::Error::other("the Wintun adapter went away")),
-                error => Err(io::Error::from_raw_os_error(error as i32)),
-            };
-        }
-        let size = size as usize;
-        // a packet too big for the buffer (Wintun's are at most 64 KiB,
-        // as are our buffers): dropped, read as empty
-        let n = if size <= buf.len() {
-            // SAFETY: Wintun hands out `size` readable bytes, ours until
-            // released below
-            buf[..size].copy_from_slice(unsafe { slice::from_raw_parts(packet, size) });
-            size
-        } else {
-            0
+    /// The rings of a device the privileged parent created, from the
+    /// handles `handles` gave it (section, then the two events).
+    pub fn from_handles(handles: Vec<OwnedHandle>) -> io::Result<Device> {
+        let Ok([section, readable, written]) = <[OwnedHandle; 3]>::try_from(handles) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a Wintun session takes three handles",
+            ));
         };
-        // SAFETY: the packet received above, released once
-        unsafe { (self.wintun.release_receive_packet)(self.session, packet) };
-        Ok(Some(n))
+        Ok(Device {
+            _owner: None,
+            rings: Rings::from_handles(section, readable, written)?,
+        })
+    }
+
+    /// The handles to give another process the device (see `from_handles`).
+    pub fn handles(&self) -> Vec<BorrowedHandle<'_>> {
+        self.rings.handles().into()
+    }
+
+    pub fn read(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        self.rings.read(buf)
     }
 
     /// Write one packet. If the ring is full, it's dropped, like a write
     /// to a full TUN queue on Linux.
     pub fn write(&self, pieces: &[&[u8]]) -> bool {
-        let len: usize = pieces.iter().map(|p| p.len()).sum();
-        if len == 0 || len > MAX_PACKET {
-            return false;
-        }
-        // SAFETY: a live session
-        let packet = unsafe { (self.wintun.allocate_send_packet)(self.session, len as u32) };
-        if packet.is_null() {
-            return false;
-        }
-        // SAFETY: Wintun hands out `len` writable bytes, ours until sent
-        let out = unsafe { slice::from_raw_parts_mut(packet, len) };
-        let mut at = 0;
-        for piece in pieces {
-            out[at..at + piece.len()].copy_from_slice(piece);
-            at += piece.len();
-        }
-        // SAFETY: the packet allocated above, sent once
-        unsafe { (self.wintun.send_packet)(self.session, packet) };
-        true
+        self.rings.write(pieces)
     }
 
     pub fn wait_readable(&self, stop: &StopEvent) -> io::Result<()> {
-        let handles = [self.read_event, stop.as_raw_handle()];
-        // SAFETY: live event handles (the session's, which it manages, and
-        // the stop event's)
-        if unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) } == WAIT_FAILED {
+        self.rings.wait_readable(stop)
+    }
+}
+
+/// Open the device file of the network adapter whose instance GUID
+/// (`NetCfgInstanceId`) is `guid`, as Wintun finds it for its own sessions
+/// (`AdapterGetDeviceObjectFileName`): through the adapter's device
+/// instance, its interface of class `GUID_DEVINTERFACE_NET`.
+fn open_device(guid: &GUID) -> io::Result<OwnedHandle> {
+    let want = format!(
+        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        guid.data1,
+        guid.data2,
+        guid.data3,
+        guid.data4[0],
+        guid.data4[1],
+        guid.data4[2],
+        guid.data4[3],
+        guid.data4[4],
+        guid.data4[5],
+        guid.data4[6],
+        guid.data4[7]
+    );
+    // SAFETY: the network class, present devices only
+    let set = unsafe {
+        SetupDiGetClassDevsW(
+            &GUID_DEVCLASS_NET,
+            ptr::null(),
+            ptr::null_mut(),
+            DIGCF_PRESENT,
+        )
+    };
+    if set == INVALID_HANDLE_VALUE as isize {
+        return Err(io::Error::last_os_error());
+    }
+    struct Set(windows_sys::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO);
+    impl Drop for Set {
+        fn drop(&mut self) {
+            // SAFETY: a list we got, destroyed once
+            unsafe { SetupDiDestroyDeviceInfoList(self.0) };
+        }
+    }
+    let set = Set(set);
+    for index in 0.. {
+        // SAFETY: plain data, for which all-zero is valid
+        let mut info: SP_DEVINFO_DATA = unsafe { mem::zeroed() };
+        info.cbSize = size_of::<SP_DEVINFO_DATA>() as u32;
+        // SAFETY: a live list, and a live value to fill in
+        if unsafe { SetupDiEnumDeviceInfo(set.0, index, &mut info) } == 0 {
+            break;
+        }
+        // SAFETY: a live list and device
+        let key =
+            unsafe { SetupDiOpenDevRegKey(set.0, &info, DICS_FLAG_GLOBAL, 0, DIREG_DRV, KEY_READ) };
+        if key == INVALID_HANDLE_VALUE as _ {
+            continue;
+        }
+        let mut value = [0u16; 64];
+        let mut len = (value.len() * 2) as u32;
+        let name = wide(OsStr::new("NetCfgInstanceId"));
+        // SAFETY: an open key, a zero-terminated name, and a buffer of `len`
+        // bytes
+        let result = unsafe {
+            RegQueryValueExW(
+                key,
+                name.as_ptr(),
+                ptr::null(),
+                ptr::null_mut(),
+                value.as_mut_ptr() as *mut u8,
+                &mut len,
+            )
+        };
+        // SAFETY: the key we opened, closed once
+        unsafe { RegCloseKey(key) };
+        if result != 0 {
+            continue;
+        }
+        let got = String::from_utf16_lossy(&value[..(len as usize / 2).min(value.len())]);
+        if !got.trim_end_matches('\0').eq_ignore_ascii_case(&want) {
+            continue;
+        }
+        let mut id = [0u16; 512];
+        // SAFETY: a live list and device, and a buffer of the size given
+        if unsafe {
+            SetupDiGetDeviceInstanceIdW(
+                set.0,
+                &info,
+                id.as_mut_ptr(),
+                id.len() as u32,
+                ptr::null_mut(),
+            )
+        } == 0
+        {
             return Err(io::Error::last_os_error());
         }
-        Ok(())
+        let mut size = 0u32;
+        // SAFETY: a zero-terminated instance ID
+        let result = unsafe {
+            CM_Get_Device_Interface_List_SizeW(
+                &mut size,
+                &GUID_DEVINTERFACE_NET,
+                id.as_ptr(),
+                CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+            )
+        };
+        if result != CR_SUCCESS || size == 0 {
+            return Err(io::Error::other(
+                "the Wintun adapter has no device interface",
+            ));
+        }
+        let mut list = vec![0u16; size as usize];
+        // SAFETY: as above, and a buffer of `size` characters
+        let result = unsafe {
+            CM_Get_Device_Interface_ListW(
+                &GUID_DEVINTERFACE_NET,
+                id.as_ptr(),
+                list.as_mut_ptr(),
+                size,
+                CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+            )
+        };
+        if result != CR_SUCCESS {
+            return Err(io::Error::other(
+                "can't get the Wintun adapter's device interface",
+            ));
+        }
+        // the first of the zero-terminated paths, zero-terminated
+        let end = list.iter().position(|&c| c == 0).unwrap_or(list.len() - 1);
+        list.truncate(end);
+        list.push(0);
+        // SAFETY: a zero-terminated path; no security attributes or
+        // template, both optional
+        let device = unsafe {
+            CreateFileW(
+                list.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ptr::null(),
+                OPEN_EXISTING,
+                0,
+                ptr::null_mut(),
+            )
+        };
+        if device == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a new handle that nothing else owns
+        return Ok(unsafe { OwnedHandle::from_raw_handle(device) });
     }
+    Err(io::Error::other(format!(
+        "the Wintun adapter {want} wasn't found"
+    )))
 }
 
 /// The adapter's GUID, from its name: the same name gives the same
@@ -241,18 +377,16 @@ pub fn create(
             io::Error::new(e.kind(), format!("can't add the route to {route}: {e}"))
         })?;
     }
-    // SAFETY: a live adapter, and a capacity Wintun allows
-    let session = unsafe { (wintun.start_session)(adapter.handle, RING_CAPACITY) };
-    if session.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: a live session; the event belongs to it
-    let read_event = unsafe { (wintun.get_read_wait_event)(session) };
+    // the session: our rings, registered on the adapter's device file
+    let rings = Rings::new()?;
+    let device = open_device(&guid)?;
+    rings.register(&device)?;
     let device = Device {
-        wintun,
-        session,
-        read_event,
-        _adapter: adapter,
+        _owner: Some(Owner {
+            _device: device,
+            _adapter: adapter,
+        }),
+        rings,
     };
     Ok(Created {
         queues: vec![device],

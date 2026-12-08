@@ -2,7 +2,8 @@
 //!
 //! Sockets are waited for with `WSAPoll`, which only takes sockets: the
 //! stop event has a socket that becomes readable for it (see `event`).
-//! TUN devices are Wintun adapters (see `wintun` and `tun`).
+//! TUN devices are Wintun adapters, with rings of our own (see `wintun`,
+//! `rings` and `tun`).
 
 #![allow(unsafe_code)]
 
@@ -10,6 +11,7 @@ pub mod api;
 pub mod event;
 mod ipconfig;
 pub mod memory;
+mod rings;
 pub mod signals;
 pub mod system;
 pub mod terminal;
