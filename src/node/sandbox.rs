@@ -79,13 +79,32 @@ fn drop_capabilities(keep_ipc_lock: bool) -> io::Result<()> {
     } else {
         CapsHashSet::new()
     };
-    drop_bounding(&keep)?;
+    keep_only(&keep)
+}
+
+/// Limit the privileged parent (see `privsep`) to the capabilities it
+/// still needs once the node runs: `CAP_NET_ADMIN`, to change the TUN
+/// device's MTU and routes on reload, and with `keep_ipc_lock`
+/// `CAP_IPC_LOCK` (see `enter`). Only those it has: it may have been
+/// started with fewer.
+pub fn limit_parent(keep_ipc_lock: bool) -> io::Result<()> {
+    let mut keep: CapsHashSet = [Capability::CAP_NET_ADMIN].into();
+    if keep_ipc_lock {
+        keep.insert(Capability::CAP_IPC_LOCK);
+    }
+    let permitted = caps::read(None, CapSet::Permitted).map_err(|e| error("capabilities", e))?;
+    keep_only(&keep.intersection(&permitted).copied().collect())
+}
+
+/// Drop all capabilities but `keep`, in every set.
+fn keep_only(keep: &CapsHashSet) -> io::Result<()> {
+    drop_bounding(keep)?;
     caps::clear(None, CapSet::Ambient).map_err(|e| error("capabilities", e))?;
     caps::clear(None, CapSet::Inheritable).map_err(|e| error("capabilities", e))?;
-    caps::set(None, CapSet::Effective, &keep).map_err(|e| error("capabilities", e))?;
-    caps::set(None, CapSet::Permitted, &keep).map_err(|e| error("capabilities", e))?;
+    caps::set(None, CapSet::Effective, keep).map_err(|e| error("capabilities", e))?;
+    caps::set(None, CapSet::Permitted, keep).map_err(|e| error("capabilities", e))?;
     let permitted = caps::read(None, CapSet::Permitted).map_err(|e| error("capabilities", e))?;
-    if !permitted.is_subset(&keep) {
+    if !permitted.is_subset(keep) {
         return Err(error("capabilities", format!("still have {permitted:?}")));
     }
     Ok(())

@@ -120,6 +120,12 @@ pub fn run(config_path: &Path) -> io::Result<()> {
     // that the device lives as long as we do
     drop(fds);
     drop((start, sockets, api));
+    #[cfg(target_os = "linux")]
+    if let Err(e) = limit(config_path, &config) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
+    }
 
     let stopping = AtomicBool::new(false);
     let signals_handle = signals.handle();
@@ -178,6 +184,32 @@ pub fn run(config_path: &Path) -> io::Result<()> {
     }
     if !stopping.load(Ordering::Relaxed) {
         return Err(io::Error::other("the node stopped on its own"));
+    }
+    Ok(())
+}
+
+/// Drop the capabilities we don't need anymore (see
+/// `sandbox::limit_parent`), and check that we can still read the files a
+/// reload reads: without `CAP_DAC_OVERRIDE`, file permissions apply to us
+/// even as root, e.g. to a key owned by another user with mode 600 (as
+/// with files mounted into a container), which was readable at startup.
+#[cfg(target_os = "linux")]
+fn limit(config_path: &Path, config: &crate::node::config::Config) -> io::Result<()> {
+    crate::node::sandbox::limit_parent(config.lock_memory)?;
+    let files = config.sources().filter_map(|source| source.path());
+    for file in std::iter::once(config_path).chain(files) {
+        if let Err(e) = std::fs::File::open(file) {
+            let hint = if e.kind() == io::ErrorKind::PermissionDenied {
+                ". Weft drops its capabilities once it's set up, so file permissions apply to it \
+                 even as root: make the user Weft runs as own the file (e.g. chown root)"
+            } else {
+                ""
+            };
+            return Err(io::Error::new(
+                e.kind(),
+                format!("{}: {e}{hint}", file.display()),
+            ));
+        }
     }
     Ok(())
 }

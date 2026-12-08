@@ -104,10 +104,12 @@ The only thing the node can ask of the parent is a reload (for `weft reload`): t
 reads the configuration and its files again itself, and hands them over. The parent handles the
 stop signals and `SIGHUP`, stops the node, and exits when the node does: with an error if the
 node stopped on its own (e.g. killed by seccomp, which the parent logs as `signal: 31 (SIGSYS)`).
-So the configuration's files can be anywhere the parent can read them. As root without
-`CAP_DAC_OVERRIDE` (as with the systemd unit), file permissions apply to it: they must be readable
-by the user Weft runs as, e.g. owned by root with mode 600 (a key owned by another user, as with
-files mounted into a container from the host, isn't).
+Once the node runs, the parent keeps only `CAP_NET_ADMIN` (to change the TUN device's MTU on
+reload) and, while memory is locked, `CAP_IPC_LOCK`. So the configuration's files can be anywhere,
+but file permissions apply to the parent even as root: the files must be readable by the user Weft
+runs as, e.g. owned by root with mode 600 (a key owned by another user, as with files mounted into
+a container from the host, isn't). Weft checks this at startup, so that a reload can't fail on it
+later.
 
 With `sandbox = false`, Weft runs as a single process without the sandbox.
 
