@@ -2665,7 +2665,19 @@ impl<'n, 'a> Control<'n, 'a> {
         self.probe_timeouts(now);
         self.pmtu_timeouts(now);
         if now >= self.next_expiry {
-            self.shared.conntrack.expire(self.tick(now));
+            let conntrack = &self.shared.conntrack;
+            for dropped in conntrack.expire(self.tick(now)) {
+                crate::limited!(
+                    log::Level::Warn,
+                    peer:% = dropped.peer.to_canonical(),
+                    packets = dropped.packets,
+                    tracked = conntrack.len(),
+                    max = conntrack.max(),
+                    opened_by_peer = dropped.opened,
+                    max_per_peer = conntrack.max_per_peer();
+                    "connection tracking full, new connections dropped"
+                );
+            }
             self.shared.relay.expire(self.tick(now));
             self.next_expiry = now + self.timers.conntrack_expiry;
         }

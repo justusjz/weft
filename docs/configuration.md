@@ -484,10 +484,15 @@ All rules allow traffic; there are no deny rules.
   node (or a network it serves) and the peer (or a network routed through it). The operating
   system acts on the packet an error quotes, so an error from one peer about traffic with
   another peer could otherwise lower the MTU toward that peer, or break its UDP connections.
-- Replies are tracked per connection (up to 65,536 connections, at most 4096 per peer, so that a
-  single peer can't use up the table for everyone else). Connections are forgotten when the side
-  that opened them sends nothing for a while: 10 minutes for TCP, 3 for UDP, 30 seconds for
-  ICMP.
+- Replies are tracked per connection, up to 65,536 connections. Connections a peer opens count
+  against a limit of 4096 per peer, so that a single peer can't use up the table for everyone
+  else; connections this node opens don't. When the table is full, packets of new connections
+  that need tracking are dropped (or rejected, see `inbound_action` and `outbound_action`), and
+  Weft logs a warning naming the peer.
+- Connections are forgotten when the side that opened them sends nothing for a while. TCP: 10
+  minutes while open, 2 minutes once one side closed it, 1 minute while unanswered, and 10
+  seconds after both sides closed it or either reset it. UDP: 3 minutes, but 30 seconds for a
+  single question and its answer (DNS). ICMP: 30 seconds. Other protocols: 3 minutes.
 
 Each rule has these keys:
 

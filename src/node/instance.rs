@@ -47,7 +47,8 @@ const PENDING_BUFFERS: usize = 256;
 const PENDING_PER_PEER: usize = 16;
 /// Connections tracked at most.
 const CONNTRACK_MAX: usize = 65_536;
-/// So that one peer can't fill the table (see `Conntrack`).
+/// Connections opened by any one peer tracked at most, so that one peer
+/// can't fill the table (see `Conntrack`).
 const CONNTRACK_PER_PEER: usize = CONNTRACK_MAX / 16;
 
 /// What a TUN device for a node needs, for whoever sets it up (Android's

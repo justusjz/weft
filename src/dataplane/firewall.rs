@@ -8,7 +8,10 @@
 //! A packet a rule doesn't allow still passes if it belongs to a connection
 //! the other side's rules allowed (conntrack): replies to our connections
 //! inbound, replies to the peer's connections outbound. Packets only create
-//! conntrack entries if their replies wouldn't pass the rules anyway.
+//! conntrack entries if their replies wouldn't pass the rules anyway, and
+//! are dropped if the table is full (their replies would be). Entries
+//! follow TCP's state loosely (no sequence numbers: the tunnel already
+//! authenticates the peer), so that closed connections free their places.
 //!
 //! The rules that apply to a peer are decided once per tunnel, from its
 //! certificate (groups or addresses): `Rules::for_addresses` turns them
@@ -17,7 +20,7 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
 use crate::dataplane::addressing::Addressing;
@@ -262,11 +265,13 @@ impl AllowList {
 /// What the firewall needs to know about an IP packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flow {
-    /// TCP or UDP.
+    /// TCP or UDP. `flags`: TCP's flags (0 for UDP, and if the TCP header
+    /// ends before them), which only conntrack looks at.
     Ports {
         proto: u8,
         src: u16,
         dst: u16,
+        flags: u8,
     },
     IcmpEcho {
         request: bool,
@@ -376,6 +381,14 @@ pub fn addresses(packet: &[u8]) -> (IpAddr, IpAddr) {
     }
 }
 
+/// The flags of a TCP header `header` (of protocol `proto`), or 0.
+fn tcp_flags(proto: u8, header: &[u8]) -> u8 {
+    match proto {
+        NEXT_TCP => header.get(13).copied().unwrap_or(0),
+        _ => 0,
+    }
+}
+
 impl Flow {
     /// Parse an IP packet (IPv6: following extension headers). Returns
     /// `None` for malformed packets, and those of other IP versions.
@@ -407,6 +420,7 @@ impl Flow {
                     proto,
                     src: u16::from_be_bytes([ports[0], ports[1]]),
                     dst: u16::from_be_bytes([ports[2], ports[3]]),
+                    flags: tcp_flags(proto, rest),
                 }
             }
             PROTO_ICMP => match *rest.first()? {
@@ -444,6 +458,7 @@ impl Flow {
                         proto: next,
                         src: u16::from_be_bytes([ports[0], ports[1]]),
                         dst: u16::from_be_bytes([ports[2], ports[3]]),
+                        flags: tcp_flags(next, rest),
                     });
                 }
                 NEXT_ICMPV6 => {
@@ -491,14 +506,25 @@ impl Flow {
     /// The flow of the replies to a packet with this flow.
     fn reply(&self) -> Option<Flow> {
         match *self {
-            Flow::Ports { proto, src, dst } => Some(Flow::Ports {
+            Flow::Ports {
+                proto, src, dst, ..
+            } => Some(Flow::Ports {
                 proto,
                 src: dst,
                 dst: src,
+                flags: 0,
             }),
             Flow::IcmpEcho { request: true, id } => Some(Flow::IcmpEcho { request: false, id }),
             Flow::Other { proto } => Some(Flow::Other { proto }),
             _ => None,
+        }
+    }
+
+    /// TCP's flags, or 0.
+    fn tcp_flags(&self) -> u8 {
+        match *self {
+            Flow::Ports { flags, .. } => flags,
+            _ => 0,
         }
     }
 
@@ -509,8 +535,12 @@ impl Flow {
     /// key. `icmp` is the protocol number of ICMP in the packet's family.
     fn key(&self, outgoing: bool, icmp: u8) -> Option<(u8, u16, u16)> {
         match *self {
-            Flow::Ports { proto, src, dst } if outgoing => Some((proto, src, dst)),
-            Flow::Ports { proto, src, dst } => Some((proto, dst, src)),
+            Flow::Ports {
+                proto, src, dst, ..
+            } if outgoing => Some((proto, src, dst)),
+            Flow::Ports {
+                proto, src, dst, ..
+            } => Some((proto, dst, src)),
             Flow::IcmpEcho { request, id } => Some((icmp, id, u16::from(request != outgoing))),
             Flow::Other { proto } => Some((proto, 0, 0)),
             _ => None,
@@ -521,11 +551,38 @@ impl Flow {
 /// Converts data-plane ticks to the seconds conntrack counts in.
 pub const TICKS_PER_SECOND: u64 = 10;
 
-/// How long a connection stays tracked without outgoing packets, in
-/// seconds.
-fn timeout(proto: u8) -> u32 {
+const TCP_FIN: u8 = 0x01;
+const TCP_SYN: u8 = 0x02;
+const TCP_RST: u8 = 0x04;
+const TCP_ACK: u8 = 0x10;
+
+/// What a connection's entry has seen (bits of `Entry::state`).
+/// A packet in the reply direction.
+const REPLIED: u8 = 1;
+/// A packet in the opening direction after a reply (UDP: more than a
+/// single question and answer).
+const STREAM: u8 = 2;
+/// TCP: a FIN from the side that opened the connection, or from the other.
+const FIN_OPENER: u8 = 4;
+const FIN_REPLY: u8 = 8;
+/// TCP: a RST from either side.
+const RESET: u8 = 16;
+
+/// How long a connection stays tracked without packets in its opening
+/// direction, in seconds, given what its entry has seen. Like Linux's
+/// conntrack, closed and unanswered connections go soon, so that they
+/// don't hold their places in the table.
+fn timeout(proto: u8, state: u8) -> u32 {
     match proto {
+        NEXT_TCP if state & RESET != 0 => 10,
+        NEXT_TCP if state & (FIN_OPENER | FIN_REPLY) == FIN_OPENER | FIN_REPLY => 10,
+        // e.g. SYN without an answer
+        NEXT_TCP if state & REPLIED == 0 => 60,
+        // half closed
+        NEXT_TCP if state & (FIN_OPENER | FIN_REPLY) != 0 => 120,
         NEXT_TCP => 600,
+        // a question and its answer (DNS) is done
+        NEXT_UDP if state & STREAM == 0 => 30,
         NEXT_ICMPV6 | PROTO_ICMP => 30,
         _ => 180,
     }
@@ -550,25 +607,79 @@ struct ConnKey {
     remote: u16,
 }
 
+struct Entry {
+    /// Last packet in the opening direction, in seconds since the data
+    /// plane's epoch.
+    seen: AtomicU32,
+    /// What the connection has seen (`REPLIED` etc.).
+    state: AtomicU8,
+    /// Whether the peer opened the connection (counted per peer).
+    by_peer: bool,
+}
+
+impl Entry {
+    /// Note what a packet of TCP flags `flags` showed. Only writes if that
+    /// is new, so that busy flows don't bounce the cache line between
+    /// threads.
+    fn note(&self, proto: u8, flags: u8, from_opener: bool) {
+        let state = self.state.load(Ordering::Relaxed);
+        let mut seen = 0;
+        if from_opener {
+            if state & REPLIED != 0 {
+                seen |= STREAM;
+            }
+        } else {
+            seen |= REPLIED;
+        }
+        if proto == NEXT_TCP {
+            if flags & TCP_FIN != 0 {
+                seen |= if from_opener { FIN_OPENER } else { FIN_REPLY };
+            }
+            if flags & TCP_RST != 0 {
+                seen |= RESET;
+            }
+        }
+        if state & seen != seen {
+            self.state.fetch_or(seen, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Per peer: the entries of connections it opened, and packets dropped
+/// because the table was full.
+#[derive(Default)]
+struct PeerEntries {
+    opened: AtomicUsize,
+    dropped: AtomicU64,
+}
+
 /// Connections the rules allowed, so that their replies pass. Shared by all
 /// workers; lookups are lock-free.
 pub struct Conntrack {
-    /// Last packet in the opening direction, in seconds since the data
-    /// plane's epoch.
-    map: papaya::HashMap<ConnKey, AtomicU32>,
+    map: papaya::HashMap<ConnKey, Entry>,
     len: AtomicUsize,
     max: usize,
-    /// Entries per peer, so that one peer can't fill the table and keep
-    /// our connections with everyone else from being tracked. Increased on
+    /// So that one peer can't fill the table and keep our connections with
+    /// everyone else from being tracked, connections opened by peers count
+    /// against a limit per peer; ours only against `max`. Increased on
     /// insert, recounted from the table by `expire`.
-    per_peer: papaya::HashMap<Ipv6Addr, AtomicUsize>,
+    per_peer: papaya::HashMap<Ipv6Addr, PeerEntries>,
     max_per_peer: usize,
-    /// Connections not tracked because the table was full.
+    /// Packets dropped because the table was full.
     pub full: AtomicU64,
 }
 
+/// Packets dropped because the table was full, since the last `expire`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Dropped {
+    pub peer: Ipv6Addr,
+    pub packets: u64,
+    /// Entries of connections the peer opened (at most `max_per_peer`).
+    pub opened: usize,
+}
+
 impl Conntrack {
-    /// At most `max` connections, and `max_per_peer` per peer.
+    /// At most `max` connections, and `max_per_peer` opened by any peer.
     pub fn new(max: usize, max_per_peer: usize) -> Conntrack {
         Conntrack {
             map: papaya::HashMap::new(),
@@ -580,42 +691,51 @@ impl Conntrack {
         }
     }
 
-    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.len.load(Ordering::Relaxed)
     }
 
+    pub fn max(&self) -> usize {
+        self.max
+    }
+
+    pub fn max_per_peer(&self) -> usize {
+        self.max_per_peer
+    }
+
     /// An outgoing packet to `peer`: whether it passes. Tracks its
-    /// connection if the replies wouldn't pass the inbound rules.
+    /// connection if the replies wouldn't pass the inbound rules, and drops
+    /// it if the table is full (its replies wouldn't pass).
     pub fn outgoing(&self, ends: Ends, flow: &Flow, rules: &PeerRules, tick: u64) -> bool {
         if rules.allows_outbound(flow, ends.local) {
             if flow
                 .reply()
                 .is_some_and(|r| !rules.allows_inbound(&r, ends.local))
             {
-                self.track(ends, flow, true, tick);
+                return self.track(ends, flow, true, tick);
             }
             true
         } else {
             // a reply to a connection the peer opened
-            self.contains(ends, flow, true)
+            self.answers(ends, flow, true)
         }
     }
 
     /// An inbound packet from `peer`: whether it passes. Tracks its
-    /// connection if the replies wouldn't pass the outbound rules.
+    /// connection if the replies wouldn't pass the outbound rules, and drops
+    /// it if the table is full.
     pub fn inbound(&self, ends: Ends, flow: &Flow, rules: &PeerRules, tick: u64) -> bool {
         if rules.allows_inbound(flow, ends.local) {
             if flow
                 .reply()
                 .is_some_and(|r| !rules.allows_outbound(&r, ends.local))
             {
-                self.track(ends, flow, false, tick);
+                return self.track(ends, flow, false, tick);
             }
             true
         } else {
             // a reply to a connection we opened
-            self.contains(ends, flow, false)
+            self.answers(ends, flow, false)
         }
     }
 
@@ -634,45 +754,93 @@ impl Conntrack {
         })
     }
 
-    fn contains(&self, ends: Ends, flow: &Flow, outgoing: bool) -> bool {
-        Self::conn_key(ends, flow, outgoing).is_some_and(|key| self.map.pin().contains_key(&key))
+    /// Whether a packet in the reply direction belongs to a tracked
+    /// connection; notes what it shows.
+    fn answers(&self, ends: Ends, flow: &Flow, outgoing: bool) -> bool {
+        let Some(key) = Self::conn_key(ends, flow, outgoing) else {
+            return false;
+        };
+        match self.map.pin().get(&key) {
+            Some(entry) => {
+                entry.note(key.proto, flow.tcp_flags(), false);
+                true
+            }
+            None => false,
+        }
     }
 
-    /// Create or refresh the entry for a packet in its opening direction.
-    fn track(&self, ends: Ends, flow: &Flow, outgoing: bool, tick: u64) {
+    /// Create or refresh the entry for a packet in its opening direction:
+    /// whether it's tracked (false: the table is full).
+    fn track(&self, ends: Ends, flow: &Flow, outgoing: bool, tick: u64) -> bool {
         let Some(key) = Self::conn_key(ends, flow, outgoing) else {
-            return;
+            return true;
         };
+        let flags = flow.tcp_flags();
         let now = (tick / TICKS_PER_SECOND) as u32;
         let map = self.map.pin();
-        if let Some(seen) = map.get(&key) {
+        if let Some(entry) = map.get(&key) {
             // only write when the second changes, so that busy flows
             // don't bounce the cache line between threads
-            if seen.load(Ordering::Relaxed) != now {
-                seen.store(now, Ordering::Relaxed);
+            if entry.seen.load(Ordering::Relaxed) != now {
+                entry.seen.store(now, Ordering::Relaxed);
             }
-            return;
+            // a new connection on the ports of an old one
+            if key.proto == NEXT_TCP
+                && flags & (TCP_SYN | TCP_ACK) == TCP_SYN
+                && entry.state.load(Ordering::Relaxed) != 0
+            {
+                entry.state.store(0, Ordering::Relaxed);
+            }
+            entry.note(key.proto, flags, true);
+            return true;
         }
+        // nothing will answer a reset
+        if key.proto == NEXT_TCP && flags & TCP_RST != 0 {
+            return true;
+        }
+        let by_peer = !outgoing;
         let per_peer = self.per_peer.pin();
-        let count = per_peer.get_or_insert_with(ends.peer, || AtomicUsize::new(0));
-        if self.len.load(Ordering::Relaxed) >= self.max
-            || count.load(Ordering::Relaxed) >= self.max_per_peer
-        {
+        let peer_full = || {
+            per_peer
+                .get_or_insert_with(ends.peer, PeerEntries::default)
+                .opened
+                .load(Ordering::Relaxed)
+                >= self.max_per_peer
+        };
+        if self.len.load(Ordering::Relaxed) >= self.max || (by_peer && peer_full()) {
             self.full.fetch_add(1, Ordering::Relaxed);
-            return;
+            per_peer
+                .get_or_insert_with(ends.peer, PeerEntries::default)
+                .dropped
+                .fetch_add(1, Ordering::Relaxed);
+            return false;
         }
-        if map.try_insert(key, AtomicU32::new(now)).is_ok() {
+        let entry = Entry {
+            seen: AtomicU32::new(now),
+            state: AtomicU8::new(0),
+            by_peer,
+        };
+        entry.note(key.proto, flags, true);
+        if map.try_insert(key, entry).is_ok() {
             self.len.fetch_add(1, Ordering::Relaxed);
-            count.fetch_add(1, Ordering::Relaxed);
+            if by_peer {
+                per_peer
+                    .get_or_insert_with(ends.peer, PeerEntries::default)
+                    .opened
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
+        true
     }
 
-    /// Remove connections that timed out.
-    pub fn expire(&self, tick: u64) {
+    /// Remove connections that timed out. Returns the peers whose packets
+    /// were dropped because the table was full since the last call.
+    pub fn expire(&self, tick: u64) -> Vec<Dropped> {
         let now = (tick / TICKS_PER_SECOND) as u32;
         let mut removed = 0;
-        self.map.pin().retain(|key, seen| {
-            let keep = now.saturating_sub(seen.load(Ordering::Relaxed)) < timeout(key.proto);
+        self.map.pin().retain(|key, entry| {
+            let idle = now.saturating_sub(entry.seen.load(Ordering::Relaxed));
+            let keep = idle < timeout(key.proto, entry.state.load(Ordering::Relaxed));
             if !keep {
                 removed += 1;
             }
@@ -682,18 +850,27 @@ impl Conntrack {
         // recount per peer: exact again after every pass, even if a worker
         // raced with the removal of a peer's counter
         let mut counts: HashMap<Ipv6Addr, usize> = HashMap::new();
-        for key in self.map.pin().keys() {
-            *counts.entry(key.ends.peer).or_default() += 1;
+        for (key, entry) in self.map.pin().iter() {
+            if entry.by_peer {
+                *counts.entry(key.ends.peer).or_default() += 1;
+            }
         }
-        self.per_peer
-            .pin()
-            .retain(|peer, count| match counts.get(peer) {
-                Some(&n) => {
-                    count.store(n, Ordering::Relaxed);
-                    true
-                }
-                None => false,
-            });
+        let mut dropped = Vec::new();
+        self.per_peer.pin().retain(|peer, entries| {
+            let opened = counts.get(peer).copied().unwrap_or(0);
+            entries.opened.store(opened, Ordering::Relaxed);
+            let packets = entries.dropped.swap(0, Ordering::Relaxed);
+            if packets > 0 {
+                dropped.push(Dropped {
+                    peer: *peer,
+                    packets,
+                    opened,
+                });
+            }
+            opened > 0
+        });
+        dropped.sort_by_key(|d| std::cmp::Reverse(d.packets));
+        dropped
     }
 }
 
@@ -873,6 +1050,7 @@ mod tests {
             proto: NEXT_TCP,
             src,
             dst,
+            flags: 0,
         }
     }
 
@@ -887,7 +1065,8 @@ mod tests {
             Some(Flow::Ports {
                 proto: 17,
                 src: 53,
-                dst: 4000
+                dst: 4000,
+                flags: 0
             })
         );
         assert_eq!(
@@ -947,7 +1126,8 @@ mod tests {
             Some(Flow::Ports {
                 proto: 17,
                 src: 53,
-                dst: 4000
+                dst: 4000,
+                flags: 0
             })
         );
         assert_eq!(
@@ -1194,7 +1374,7 @@ mod tests {
     impl Conntrack {
         /// Whether an inbound packet answers a tracked connection.
         fn allows(&self, ends: Ends, flow: &Flow) -> bool {
-            self.contains(ends, flow, false)
+            self.answers(ends, flow, false)
         }
     }
 
@@ -1242,6 +1422,7 @@ mod tests {
             proto: NEXT_UDP,
             src: 4000,
             dst: 53,
+            flags: 0,
         };
         assert!(in_cidr.allows_inbound(&dns, US.into()) && !admin.allows_inbound(&dns, US.into()));
         // TCP rules don't allow UDP
@@ -1249,7 +1430,8 @@ mod tests {
             &Flow::Ports {
                 proto: NEXT_UDP,
                 src: 1000,
-                dst: 22
+                dst: 22,
+                flags: 0
             },
             US.into()
         ));
@@ -1372,7 +1554,8 @@ mod tests {
             &Flow::Ports {
                 proto: NEXT_UDP,
                 src: 80,
-                dst: 40000
+                dst: 40000,
+                flags: 0
             }
         ));
         // ping: the reply with the same identifier passes, a request doesn't
@@ -1413,70 +1596,196 @@ mod tests {
         assert_eq!(ct.len(), 1);
     }
 
+    fn tcp_with(src: u16, dst: u16, flags: u8) -> Flow {
+        Flow::Ports {
+            proto: NEXT_TCP,
+            src,
+            dst,
+            flags,
+        }
+    }
+
+    #[test]
+    fn parses_tcp_flags() {
+        let mut header = ports(1000, 22);
+        header[13] = TCP_SYN | TCP_ACK;
+        assert_eq!(
+            Flow::parse(&packet(NEXT_TCP, &header)),
+            Some(tcp_with(1000, 22, TCP_SYN | TCP_ACK))
+        );
+        // not for UDP, nor without them
+        let udp = Flow::parse(&packet(NEXT_UDP, &header));
+        assert!(matches!(udp, Some(Flow::Ports { flags: 0, .. })));
+        assert_eq!(
+            Flow::parse(&packet(NEXT_TCP, &header[..13])),
+            Some(tcp(1000, 22))
+        );
+    }
+
     #[test]
     fn connections_expire() {
         let ct = Conntrack::new(100, 100);
         let rules = PeerRules::default();
-        let udp = Flow::Ports {
+        let udp = |src, dst| Flow::Ports {
             proto: NEXT_UDP,
-            src: 5000,
-            dst: 53,
+            src,
+            dst,
+            flags: 0,
         };
-        ct.outgoing(at(PEER), &tcp(40000, 80), &rules, 0);
-        ct.outgoing(at(PEER), &udp, &rules, 0);
-        // UDP times out after 3 minutes, TCP after 10
-        ct.expire(179 * TICKS_PER_SECOND);
+        let s = TICKS_PER_SECOND;
+        // a connection that's answered, one that isn't
+        ct.outgoing(at(PEER), &tcp_with(40000, 80, TCP_SYN), &rules, 0);
+        assert!(ct.allows(at(PEER), &tcp_with(80, 40000, TCP_SYN | TCP_ACK)));
+        ct.outgoing(at(PEER), &tcp_with(40001, 80, TCP_SYN), &rules, 0);
+        // a DNS question and its answer; and a UDP stream
+        ct.outgoing(at(PEER), &udp(5000, 53), &rules, 0);
+        assert!(ct.allows(at(PEER), &udp(53, 5000)));
+        ct.outgoing(at(PEER), &udp(5001, 443), &rules, 0);
+        assert!(ct.allows(at(PEER), &udp(443, 5001)));
+        ct.outgoing(at(PEER), &udp(5001, 443), &rules, 0);
+        assert_eq!(ct.len(), 4);
+        // the answered DNS question goes after 30 seconds, the unanswered
+        // SYN after 60, the UDP stream after 3 minutes, TCP after 10
+        ct.expire(29 * s);
+        assert_eq!(ct.len(), 4);
+        ct.expire(30 * s);
+        assert_eq!(ct.len(), 3);
+        assert!(!ct.allows(at(PEER), &udp(53, 5000)));
+        ct.expire(60 * s);
         assert_eq!(ct.len(), 2);
-        ct.expire(180 * TICKS_PER_SECOND);
+        assert!(!ct.allows(at(PEER), &tcp(80, 40001)));
+        ct.expire(180 * s);
         assert_eq!(ct.len(), 1);
         // traffic keeps a connection alive
-        ct.outgoing(at(PEER), &tcp(40000, 80), &rules, 500 * TICKS_PER_SECOND);
-        ct.expire(1000 * TICKS_PER_SECOND);
+        ct.outgoing(at(PEER), &tcp_with(40000, 80, TCP_ACK), &rules, 500 * s);
+        ct.expire(1099 * s);
         assert_eq!(ct.len(), 1);
-        ct.expire(1100 * TICKS_PER_SECOND);
+        ct.expire(1100 * s);
         assert_eq!(ct.len(), 0);
         assert!(!ct.allows(at(PEER), &tcp(80, 40000)));
+    }
+
+    #[test]
+    fn closed_tcp_connections_go_soon() {
+        let ct = Conntrack::new(100, 100);
+        let rules = PeerRules::default();
+        let s = TICKS_PER_SECOND;
+        let open = |port| {
+            ct.outgoing(at(PEER), &tcp_with(port, 80, TCP_SYN), &rules, 0);
+            assert!(ct.allows(at(PEER), &tcp_with(80, port, TCP_SYN | TCP_ACK)));
+            ct.outgoing(at(PEER), &tcp_with(port, 80, TCP_ACK), &rules, 0);
+        };
+        // closed by both sides
+        open(1);
+        ct.outgoing(at(PEER), &tcp_with(1, 80, TCP_FIN | TCP_ACK), &rules, 0);
+        assert!(ct.allows(at(PEER), &tcp_with(80, 1, TCP_FIN | TCP_ACK)));
+        ct.outgoing(at(PEER), &tcp_with(1, 80, TCP_ACK), &rules, 0);
+        // reset by the peer
+        open(2);
+        assert!(ct.allows(at(PEER), &tcp_with(80, 2, TCP_RST)));
+        // by us
+        open(3);
+        ct.outgoing(at(PEER), &tcp_with(3, 80, TCP_RST | TCP_ACK), &rules, 0);
+        // half closed
+        open(4);
+        ct.outgoing(at(PEER), &tcp_with(4, 80, TCP_FIN | TCP_ACK), &rules, 0);
+        // open, and closed with the ports used again right away
+        open(5);
+        open(6);
+        ct.outgoing(at(PEER), &tcp_with(6, 80, TCP_RST), &rules, 0);
+        ct.outgoing(at(PEER), &tcp_with(6, 80, TCP_SYN), &rules, 0);
+        assert_eq!(ct.len(), 6);
+        ct.expire(9 * s);
+        assert_eq!(ct.len(), 6);
+        ct.expire(10 * s);
+        assert_eq!(ct.len(), 3);
+        assert!(!ct.allows(at(PEER), &tcp(80, 1)));
+        // the new connection is unanswered
+        ct.expire(60 * s);
+        assert_eq!(ct.len(), 2);
+        ct.expire(120 * s);
+        assert_eq!(ct.len(), 1);
+        assert!(ct.allows(at(PEER), &tcp(80, 5)));
+        // a reset that belongs to nothing isn't tracked, but goes out
+        assert!(ct.outgoing(at(PEER), &tcp_with(7, 80, TCP_RST), &rules, 0));
+        assert_eq!(ct.len(), 1);
     }
 
     #[test]
     fn full_table_drops_new_connections() {
         let ct = Conntrack::new(2, 2);
         let rules = PeerRules::default();
-        for port in 1..=3 {
-            ct.outgoing(at(PEER), &tcp(port, 80), &rules, 0);
-        }
+        assert!(ct.outgoing(at(PEER), &tcp(1, 80), &rules, 0));
+        assert!(ct.outgoing(at(PEER), &tcp(2, 80), &rules, 0));
+        // its replies wouldn't pass: the opening packet doesn't either
+        assert!(!ct.outgoing(at(PEER), &tcp(3, 80), &rules, 0));
+        assert!(!ct.outgoing(at(PEER), &tcp(3, 80), &rules, 0));
         assert_eq!(ct.len(), 2);
-        assert_eq!(ct.full.load(Ordering::Relaxed), 1);
+        assert_eq!(ct.full.load(Ordering::Relaxed), 2);
         assert!(!ct.allows(at(PEER), &tcp(80, 3)));
         // existing connections are still refreshed
-        ct.outgoing(at(PEER), &tcp(1, 80), &rules, 0);
-        assert_eq!(ct.full.load(Ordering::Relaxed), 1);
+        assert!(ct.outgoing(at(PEER), &tcp(1, 80), &rules, 0));
+        assert_eq!(ct.full.load(Ordering::Relaxed), 2);
+        // reported once
+        let dropped = Dropped {
+            peer: PEER,
+            packets: 2,
+            opened: 0,
+        };
+        assert_eq!(ct.expire(0), vec![dropped]);
+        assert_eq!(ct.expire(0), vec![]);
+        // denied like the rules would: rejected if they say so
+        let tcp_packet = packet(NEXT_TCP, &ports(4, 80));
+        let reject = Rules {
+            reject_outbound: true,
+            ..Rules::default()
+        }
+        .for_peer(PEER, &[]);
+        for (rules, verdict) in [(&rules, Verdict::Drop), (&reject, Verdict::Reject)] {
+            assert_eq!(
+                check_outbound(&tcp_packet, PEER, &sides(), rules, &ct, 0),
+                verdict
+            );
+        }
     }
 
     #[test]
     fn one_peer_cant_fill_the_table() {
         let ct = Conntrack::new(100, 3);
-        let rules = PeerRules::default();
+        // the peer may connect to our SSH server, but our replies need
+        // entries; we may connect to its database
+        let web = outbound_rules().for_peer(PEER, &["web".into()]);
+        let db = outbound_rules().for_peer(PEER, &["databases".into()]);
         let other: Ipv6Addr = "fd00::3".parse().unwrap();
-        for port in 1..=5 {
-            ct.outgoing(at(PEER), &tcp(port, 80), &rules, 0);
+        for port in 1..=3 {
+            assert!(ct.inbound(at(PEER), &tcp(port, 22), &web, 0));
         }
-        assert_eq!(ct.len(), 3);
-        assert!(!ct.allows(at(PEER), &tcp(80, 4)));
+        assert!(!ct.inbound(at(PEER), &tcp(4, 22), &web, 0));
+        assert!(!ct.outgoing(at(PEER), &tcp(22, 4), &web, 0));
         // other peers aren't affected
-        ct.outgoing(at(other), &tcp(1, 80), &rules, 0);
-        assert!(ct.allows(at(other), &tcp(80, 1)));
+        assert!(ct.inbound(at(other), &tcp(1, 22), &web, 0));
+        assert!(ct.outgoing(at(other), &tcp(22, 1), &web, 0));
+        // nor are our own connections to the peer
+        for port in 40000..40010 {
+            assert!(ct.outgoing(at(PEER), &tcp(port, 5432), &db, 0));
+        }
+        assert_eq!(ct.len(), 14);
+        let dropped = Dropped {
+            peer: PEER,
+            packets: 1,
+            opened: 3,
+        };
+        assert_eq!(ct.expire(0), vec![dropped]);
         // once some of the peer's connections expire, it gets new ones (one
         // is still in use here, so two)
-        ct.outgoing(at(PEER), &tcp(1, 80), &rules, 100 * TICKS_PER_SECOND);
-        ct.expire(700 * TICKS_PER_SECOND - 1);
-        assert_eq!(ct.len(), 1);
+        assert!(ct.outgoing(at(PEER), &tcp(22, 1), &web, 0));
+        ct.inbound(at(PEER), &tcp(1, 22), &web, 100 * TICKS_PER_SECOND);
+        ct.expire(100 * TICKS_PER_SECOND);
         for port in 10..=12 {
-            ct.outgoing(at(PEER), &tcp(port, 80), &rules, 700 * TICKS_PER_SECOND);
+            ct.inbound(at(PEER), &tcp(port, 22), &web, 100 * TICKS_PER_SECOND);
         }
-        assert_eq!(ct.len(), 3);
-        assert!(ct.allows(at(PEER), &tcp(80, 11)));
-        assert!(!ct.allows(at(PEER), &tcp(80, 12)));
+        assert!(ct.outgoing(at(PEER), &tcp(22, 11), &web, 0));
+        assert!(!ct.outgoing(at(PEER), &tcp(22, 12), &web, 0));
     }
 
     fn outbound_rules() -> Rules {
