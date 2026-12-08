@@ -95,6 +95,15 @@ pub enum Tun {
     /// virtio-net headers. Its MTU must be the configuration's.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     Fd(std::os::fd::OwnedFd),
+    /// The queues of a device the privileged parent created (see
+    /// `privsep`), and how.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Given {
+        queues: Vec<std::os::fd::OwnedFd>,
+        vnet_hdr: bool,
+        udp_offload: bool,
+        name: String,
+    },
 }
 
 /// A node with everything opened, nothing running yet.
@@ -118,7 +127,35 @@ impl Prepared {
     /// Load the identity, and open the TUN device, the sockets and, for
     /// host names, the DNS client (with `system`'s DNS servers, unless the
     /// configuration has some, and hosts file).
-    pub fn new(mut config: Config, system: &SystemInfo, tun: Tun) -> io::Result<Prepared> {
+    pub fn new(config: Config, system: &SystemInfo, tun: Tun) -> io::Result<Prepared> {
+        Prepared::open(config, system, tun, None)
+    }
+
+    /// Like `new`, with the UDP sockets bound already (by the privileged
+    /// parent, see `privsep`): as many as the configuration says.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn with_sockets(
+        config: Config,
+        system: &SystemInfo,
+        tun: Tun,
+        sockets: Vec<UdpSocket>,
+    ) -> io::Result<Prepared> {
+        if sockets.len() != config.udp_sockets {
+            return Err(invalid(format!(
+                "{} UDP sockets for udp_sockets = {}",
+                sockets.len(),
+                config.udp_sockets
+            )));
+        }
+        Prepared::open(config, system, tun, Some(sockets))
+    }
+
+    fn open(
+        mut config: Config,
+        system: &SystemInfo,
+        tun: Tun,
+        sockets: Option<Vec<UdpSocket>>,
+    ) -> io::Result<Prepared> {
         let identity = load_identity(&config)?;
         // the files' texts (keys among them) aren't needed anymore
         config.forget_files();
@@ -133,8 +170,21 @@ impl Prepared {
             )?,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             Tun::Fd(fd) => vec![Arc::new(TunDevice::from_fd(fd)?)],
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Tun::Given {
+                queues,
+                vnet_hdr,
+                udp_offload,
+                name,
+            } => queues
+                .into_iter()
+                .map(|fd| TunDevice::given(fd, vnet_hdr, udp_offload, name.clone()).map(Arc::new))
+                .collect::<io::Result<_>>()?,
         };
-        let sockets = bind_sockets(config.listen, config.udp_sockets)?;
+        let sockets = match sockets {
+            Some(sockets) => sockets,
+            None => bind_sockets(config.listen, config.udp_sockets)?,
+        };
         let port = sockets[0].local_addr()?.port();
         let gso = gso_supported(&sockets[0]);
         if !gso {
@@ -635,8 +685,26 @@ mod tests {
         });
         // no host names, so nothing from the system
         let none = SystemInfo::default();
+        // one node as the privileged parent would hand it its device and
+        // sockets, the other as Android does
+        let given = |fd| Tun::Given {
+            queues: vec![fd],
+            vnet_hdr: false,
+            udp_offload: false,
+            name: "given".into(),
+        };
+        let listen = "[::1]:0".parse().unwrap();
+        // as many sockets as the configuration says
+        let (other_tun, _other) = device();
+        let two = crate::dataplane::udp::bind_sockets(listen, 2).unwrap();
+        let wrong =
+            Prepared::with_sockets(config(&ca_key, &ca, 1, ""), &none, given(other_tun), two);
+        assert!(wrong.is_err_and(|e| e.to_string().contains("2 UDP sockets")));
         let (a_tun, a_other) = device();
-        let a = Prepared::new(config(&ca_key, &ca, 1, ""), &none, Tun::Fd(a_tun)).unwrap();
+        let sockets = crate::dataplane::udp::bind_sockets(listen, 1).unwrap();
+        let a = Prepared::with_sockets(config(&ca_key, &ca, 1, ""), &none, given(a_tun), sockets)
+            .unwrap();
+        assert_eq!(a.tun_name, "given");
         let a_port = a.port;
         let a = a.start().unwrap();
         let (b_tun, b_other) = device();

@@ -65,6 +65,33 @@ impl TunDevice {
             name: None,
         })
     }
+
+    /// One queue of a device the privileged parent created and handed
+    /// over (see `node::privsep`), with the headers and offloads it
+    /// created it with.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn given(
+        fd: std::os::fd::OwnedFd,
+        vnet_hdr: bool,
+        udp_offload: bool,
+        name: String,
+    ) -> io::Result<TunDevice> {
+        Ok(TunDevice {
+            device: Device::from_fd(fd)?,
+            vnet_hdr,
+            offload: offload(vnet_hdr, udp_offload),
+            name: Some(name),
+        })
+    }
+}
+
+/// The superpackets a device takes, from how it was created.
+fn offload(vnet_hdr: bool, udp_offload: bool) -> TunOffload {
+    match (vnet_hdr, udp_offload) {
+        (false, _) => TunOffload::None,
+        (true, false) => TunOffload::Tcp,
+        (true, true) => TunOffload::TcpUdp,
+    }
 }
 
 /// Create the TUN device with `queues` queues (each a separate descriptor,
@@ -77,11 +104,7 @@ pub fn create_device(
     queues: usize,
 ) -> io::Result<Vec<Arc<TunDevice>>> {
     let created = tun::create(name, addresses, routes, mtu, queues)?;
-    let offload = match (created.vnet_hdr, created.udp_offload) {
-        (false, _) => TunOffload::None,
-        (true, false) => TunOffload::Tcp,
-        (true, true) => TunOffload::TcpUdp,
-    };
+    let offload = offload(created.vnet_hdr, created.udp_offload);
     Ok(created
         .queues
         .into_iter()

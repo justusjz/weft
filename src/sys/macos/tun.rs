@@ -50,6 +50,12 @@ fn header(version: u8) -> [u8; 4] {
 }
 
 impl Device {
+    /// A device the privileged parent created and handed over.
+    pub fn from_fd(fd: OwnedFd) -> io::Result<Device> {
+        fcntl(&fd, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
+        Ok(Device(fd))
+    }
+
     pub fn read(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
         let mut family = [0u8; 4];
         loop {
