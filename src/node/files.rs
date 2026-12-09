@@ -459,6 +459,54 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Files written by 0.1.6, which encoded CBOR with ciborium (map keys
+    /// in field order), read as before (see src/testdata/0.1.6/README.md).
+    #[test]
+    fn reads_files_from_0_1_6() {
+        use crate::controlplane::cert::TrustAnchors;
+        macro_rules! fixture {
+            ($name:literal) => {
+                include_str!(concat!("../testdata/0.1.6/", $name))
+            };
+        }
+        let ca_key = decode_key(LABEL_CA_PRIVATE_KEY, fixture!("ca.key")).unwrap();
+        let ca = decode_ca(fixture!("ca.crt")).unwrap();
+        assert_eq!(&ca.public_key, ca_key.public_key());
+        assert_eq!(ca.name.as_deref(), Some("fixture CA"));
+        assert_eq!(ca.not_after, None);
+        let encrypted = fixture!("ca-encrypted.key");
+        let decrypted = decrypt_key(encrypted, fixture!("passphrase").trim().as_bytes()).unwrap();
+        assert_eq!(decrypted.seeds(), ca_key.seeds());
+
+        let node_key = decode_key(LABEL_PRIVATE_KEY, fixture!("node.key")).unwrap();
+        let node_pub = decode_public_key(fixture!("node.pub")).unwrap();
+        assert_eq!(&node_pub, node_key.public_key());
+
+        let cert = decode_certificate(fixture!("node.crt")).unwrap();
+        let tbs = cert.tbs();
+        assert_eq!(tbs.name, "node-a");
+        assert_eq!(
+            tbs.addresses,
+            ["fd00::2/64".parse().unwrap(), "10.42.0.2/24".parse().unwrap()]
+        );
+        assert_eq!(tbs.groups, ["ops", "web"]);
+        assert_eq!(tbs.public_key, node_pub);
+        assert!(cert.unknown_fields().is_empty());
+        let anchors = TrustAnchors::new([ca]);
+        assert_eq!(cert.verify(&anchors, tbs.issued_at), Ok(tbs));
+        // the ID is the hash of the TBS as it was written
+        let unsigned = decode_certificate(fixture!("unsigned.crt")).unwrap();
+        let id: String = unsigned.id().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            id,
+            "1eebb68f67b3f0e94da051cf5ae1bb2508992a4244bddb01b91f11723cab4e55"
+        );
+        assert_eq!(unsigned.issuer(), None);
+        assert_eq!(unsigned.tbs().name, "node-u");
+        let pinned = TrustAnchors::new([]).with_pinned([*unsigned.id()]);
+        assert!(unsigned.verify(&pinned, tbs.issued_at).is_ok());
+    }
+
     /// Cheap parameters, so that tests stay fast.
     const TEST_KDF: KdfParams = KdfParams {
         memory_kib: 64,
