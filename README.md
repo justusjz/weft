@@ -9,11 +9,16 @@ post-quantum cryptography, both for key encapsulation (ML-KEM-768 + X25519) and 
 both now (against harvest now, decrypt later) and once they actually exist (to protect
 authentication).
 
-> [!WARNING]
-> Weft is young and has not had an independent security review. The code that handles what
-> peers send is fuzzed, but there are rough edges: for example, an unexpected error reading from the UDP socket or
-> the TUN device stops that I/O thread instead of being handled. Don't rely on it
-> for anything critical yet.
+More about what Weft is for, how it compares to Nebula, WireGuard and Tailscale, and the
+documentation: [weft.nefario.dev](https://weft.nefario.dev).
+
+> [!NOTE]
+> Weft is young: it's before 1.0, and it hasn't had an independent security review yet. It's
+> robust in most areas already, though: the handshake is proven secure in a symbolic Tamarin model
+> ([verification/weft.spthy](verification/weft.spthy)), the code that handles what peers send is
+> fuzzed, it has been through several security reviews of our own, and it runs in production in
+> a few places. Whether it fits what you need is yours to judge; the protocol is documented in
+> full in [docs/wire-format.md](docs/wire-format.md).
 
 ## Features
 
@@ -33,7 +38,9 @@ authentication).
   reachable through it
 - A stateful firewall (inbound and outbound rules by certificate group or address prefix),
   dropping or rejecting what it doesn't allow
-- ECN without revealing the inner packets' ECN field, and ICMPv6 Packet Too Big for relayed peers
+- Path MTU discovery for each path (probing, and Packet Too Big from the network), so tunnels
+  work over paths with a smaller MTU without lowering it everywhere
+- ECN without revealing the inner packets' ECN field
 - A blocklist for certificates and keys that shouldn't be trusted anymore, even though a CA
   signed them
 - Reloading the configuration, firewall rules, certificates, CAs and the blocklist on `SIGHUP`
@@ -44,8 +51,9 @@ authentication).
   and seccomp, no file access)
 - A single static binary, also as a Docker image built from scratch
 
-Weft currently runs on Linux, and experimentally on Windows and macOS (see
-[docs/configuration.md](docs/configuration.md)). Its overlay network is IPv6 only.
+Weft runs on Linux, and experimentally on Windows and macOS (see
+[docs/configuration.md](docs/configuration.md)). There's also an Android app (see
+[android/README.md](android/README.md)).
 
 The configuration is described in [docs/configuration.md](docs/configuration.md), the wire format
 and protocol in [docs/wire-format.md](docs/wire-format.md).
@@ -128,12 +136,12 @@ sandbox (Landlock and seccomp). See [docs/configuration.md](docs/configuration.m
 ## Docker
 
 Each release (a tag `v1.2.3`) publishes an image with just the static binary as
-`ghcr.io/justusjz/weft:1.2.3` (also `:1.2`, and `:latest` unless it's a pre-release). The image
+`ghcr.io/justusjz/weft:1.2.3` (also `:1.2` and `:latest`, except for pre-releases). The image
 expects the configuration in `/etc/weft/config.toml`, and needs the TUN device:
 
 ```
 docker run -d --name weft --cap-add NET_ADMIN --cap-add IPC_LOCK --device /dev/net/tun \
-  --network host -v /etc/weft:/etc/weft:ro ghcr.io/justusjz/weft:0.1.0
+  --network host -v /etc/weft:/etc/weft:ro ghcr.io/justusjz/weft:latest
 ```
 
 With the host's network, the node can be reached on its own port. When publishing a port
@@ -155,8 +163,10 @@ unshare -Urn scripts/e2e/nodes.sh target/release/weft 4 5   # two nodes, 4 threa
 ```
 
 `lighthouse.sh`, `nat.sh` (hole punching through real NATs), `relay.sh` (symmetric NATs),
-`reload.sh`, `restart.sh` (clean shutdown) and `names.sh` (host names in `[hosts]`) work the same
-way; `e2e.sh` benchmarks the data plane alone (build with `--features insecure-test-mode`).
+`pmtu.sh` (path MTU discovery), `routes.sh` (external routes), `reload.sh`, `restart.sh` (clean
+shutdown) and `names.sh` (host names in `[hosts]`) work the same way; `e2e.sh` benchmarks the
+data plane alone (build with `--features insecure-test-mode`). `macos.sh` runs a node on macOS,
+as root (in CI).
 
 ## Roadmap
 
@@ -169,5 +179,6 @@ way; `e2e.sh` benchmarks the data plane alone (build with `--features insecure-t
 - [x] Host names in `[hosts]`
 - [x] External routes
 - [x] IPv4 in the overlay
-- [ ] Other platforms
-- [ ] Hardening, fuzzing and security review
+- [x] Windows, macOS and Android (experimental)
+- [x] Hardening, fuzzing and a Tamarin model of the handshake
+- [ ] Independent security review

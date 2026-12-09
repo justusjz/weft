@@ -1,7 +1,9 @@
 # Security Policy
 
-Weft is still early: it has not had a significant security review, and it is not ready for
-production use. Reports are very welcome all the same, and so are fixes.
+Weft is young: it hasn't had an independent security review yet. Its handshake is proven secure in
+a symbolic Tamarin model (`verification/weft.spthy`), the code that handles what peers send is
+fuzzed, and it has been through several security reviews of our own. Reports are very welcome,
+and so are fixes.
 
 ## Reporting a vulnerability
 
