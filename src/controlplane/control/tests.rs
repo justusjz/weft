@@ -397,14 +397,19 @@ fn make_node_at(cas: &[SigningKey], spec: NodeSpec, start: Instant, now: Instant
         restricted: spec.restricted,
         opened: HashSet::new(),
         overlay,
-        control: Control::new(
-            identity,
-            shared,
-            Box::new(io.clone()),
-            make_settings(&spec),
-            Some(Box::new(RecordLookups(lookups.clone()))),
-            now,
-        ),
+        control: {
+            let mut control = Control::new(
+                identity,
+                shared,
+                Box::new(io.clone()),
+                make_settings(&spec),
+                Some(Box::new(RecordLookups(lookups.clone()))),
+                now,
+            );
+            // simulated time, Unix time included
+            control.clock = Clock::Derived(now, unix_now());
+            control
+        },
         lookups,
         spec,
         shared,
@@ -2340,6 +2345,26 @@ fn reload_with_a_new_certificate_rekeys() {
     sim.send_tcp(1, 0, (40000, 22), b"now");
     sim.advance(Duration::from_secs(1));
     assert_eq!(tcp_payloads(&sim, 0), [b"now".to_vec()]);
+}
+
+/// The Unix time comes from the system's clock, not from instants: after a
+/// suspend, the monotonic clock is behind (on Linux, it stops), and a node
+/// deriving Unix time from it fails handshakes with peers whose clocks are
+/// right.
+#[test]
+fn unix_time_follows_the_system_clock() {
+    let mut sim = Sim::pair();
+    let control = &mut sim.nodes[0].control;
+    control.clock = Clock::System;
+    // as if the monotonic clock were ten hours behind, or ahead
+    let behind = Instant::now();
+    let ahead = behind + Duration::from_secs(10 * 3600);
+    for now in [behind, ahead] {
+        assert!(control.unix(now).abs_diff(unix_now()) <= 1);
+    }
+    // the tests' clock follows the instants instead
+    control.clock = Clock::Derived(behind, 1000);
+    assert_eq!(control.unix(ahead), 1000 + 10 * 3600);
 }
 
 #[test]

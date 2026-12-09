@@ -287,6 +287,22 @@ fn ticks(d: Duration) -> u64 {
     (d.as_nanos() / TICK.as_nanos()) as u64
 }
 
+/// Where the control plane's Unix time (for handshake timestamps and
+/// certificates' validity) comes from.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Clock {
+    /// The system's clock, read each time. Not derived from `Instant`s:
+    /// the monotonic clock stops while the system is suspended (on Linux),
+    /// and doesn't follow corrections, so after a night in suspend a node
+    /// would think it's still the evening before, and fail handshakes with
+    /// peers whose clocks are right.
+    System,
+    /// Derived from the `now` passed in: an instant, and the Unix time at
+    /// that instant. For tests, which control time.
+    #[cfg_attr(not(any(test, fuzzing)), allow(dead_code))]
+    Derived(Instant, u64),
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -556,9 +572,8 @@ pub struct Control<'n, 'a> {
     identity: Identity,
     shared: &'n Shared<'a>,
     io: Box<dyn ControlIo>,
-    /// An instant and the Unix time at that instant: all times are derived
-    /// from the `now` passed in, so that tests can control them.
-    clock: (Instant, u64),
+    /// Where the Unix time comes from.
+    clock: Clock,
     /// Static underlay addresses of peers, from `[hosts]`.
     hosts: BTreeMap<Ipv6Addr, Vec<SocketAddr>>,
     /// Host names of peers, from `[hosts]`.
@@ -638,7 +653,7 @@ impl<'n, 'a> Control<'n, 'a> {
             identity,
             shared,
             io,
-            clock: (now, unix_now()),
+            clock: Clock::System,
             hosts: hosts.addrs,
             names: Names::new(lookups, hosts.names, now),
             lighthouse,
@@ -736,8 +751,10 @@ impl<'n, 'a> Control<'n, 'a> {
 
     /// Unix seconds at `now`.
     fn unix(&self, now: Instant) -> u64 {
-        let (base, unix) = self.clock;
-        unix + now.saturating_duration_since(base).as_secs()
+        match self.clock {
+            Clock::System => unix_now(),
+            Clock::Derived(base, unix) => unix + now.saturating_duration_since(base).as_secs(),
+        }
     }
 
     /// The data plane's coarse timestamp at `now`.
