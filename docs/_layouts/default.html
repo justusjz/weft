@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% if page.url == "/" %}{{ site.title }}: {{ site.description }}{% else %}{{ page.title }} · {{ site.title }}{% endif %}</title>
+  <meta name="description" content="{{ page.description | default: site.description }}">
+  <link rel="stylesheet" href="{{ '/assets/style.css' | relative_url }}">
+</head>
+<body>
+  <header>
+    <nav>
+      <a class="name" href="{{ '/' | relative_url }}">Weft</a>
+      <a href="{{ '/configuration.html' | relative_url }}">Configuration</a>
+      <a href="{{ '/wire-format.html' | relative_url }}">Protocol</a>
+      <a href="https://github.com/{{ site.repository }}">GitHub</a>
+      <a href="https://github.com/{{ site.repository }}/releases">Releases</a>
+    </nav>
+  </header>
+  <main{% if page.url != "/" %} class="doc"{% endif %}>
+    {{ content }}
+  </main>
+  <footer>
+    Weft is free software under the Apache License 2.0.
+    <a href="https://github.com/{{ site.repository }}/edit/main/docs/{{ page.path }}">Edit this page</a>
+  </footer>
+  {% if page.url != "/" %}
+  <script>
+    // A table of contents for the long documents, from their h2 and h3 headings (the Markdown stays
+    // plain, so that it reads the same on GitHub).
+    (function () {
+      var headings = document.querySelectorAll("main h2[id], main h3[id]");
+      var first = document.querySelector("main h1");
+      if (headings.length < 4 || !first) return;
+      var details = document.createElement("details");
+      details.className = "toc";
+      var summary = document.createElement("summary");
+      summary.textContent = "Contents";
+      details.appendChild(summary);
+      var list = document.createElement("ul");
+      headings.forEach(function (h) {
+        var item = document.createElement("li");
+        if (h.tagName === "H3") item.className = "sub";
+        var link = document.createElement("a");
+        link.href = "#" + h.id;
+        link.textContent = h.textContent;
+        item.appendChild(link);
+        list.appendChild(item);
+      });
+      details.appendChild(list);
+      first.after(details);
+    })();
+  </script>
+  {% endif %}
+</body>
+</html>

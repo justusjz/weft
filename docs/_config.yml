@@ -1,0 +1,28 @@
+# GitHub Pages builds this directory with Jekyll (Settings > Pages: deploy from the branch main,
+# folder /docs). The Markdown files stay plain GitHub Markdown: no front matter needed, titles come
+# from their first heading, and links between .md files are rewritten to the generated pages.
+title: Weft
+description: A post-quantum overlay network
+repository: justusjz/weft
+
+markdown: kramdown
+kramdown:
+  input: GFM
+  hard_wrap: false
+
+plugins:
+  - jekyll-optional-front-matter
+  - jekyll-relative-links
+  - jekyll-titles-from-headings
+
+relative_links:
+  enabled: true
+
+defaults:
+  - scope:
+      path: ""
+    values:
+      layout: default
+
+optional_front_matter:
+  remove_originals: true
