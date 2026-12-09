@@ -926,8 +926,14 @@ impl<'n, 'a> Control<'n, 'a> {
         if certificate_changed || mtu_changed {
             let peers: Vec<Ipv6Addr> = self.peers.keys().copied().collect();
             for peer in peers {
+                // not while a handshake is on its way; one that only waits
+                // for the acknowledgement of message 3 doesn't count (see
+                // `connecting`)
+                if self.connecting(peer) {
+                    continue;
+                }
                 let p = self.peers.get_mut(&peer).unwrap();
-                if !p.initiating.is_empty() || p.tunnels.is_empty() {
+                if p.tunnels.is_empty() {
                     continue;
                 }
                 for info in &mut p.tunnels {
@@ -1492,6 +1498,42 @@ impl<'n, 'a> Control<'n, 'a> {
         }
     }
 
+    /// Whether a handshake we started with `peer` is still on its way to a
+    /// tunnel. Once it installed its tunnel, it only retransmits message 3
+    /// until the responder acknowledges it, and doesn't count: it won't
+    /// create another tunnel, nor send packets that wait for one. Waiting
+    /// for it would mean waiting for nothing, e.g. when its tunnel was
+    /// removed before the acknowledgement arrived (the responder was killed
+    /// right after message 3).
+    fn connecting(&self, peer: Ipv6Addr) -> bool {
+        self.peers.get(&peer).is_some_and(|p| {
+            p.initiating
+                .iter()
+                .any(|id| self.sessions.get(id).is_some_and(|s| s.tunnel_id.is_some()))
+        })
+    }
+
+    /// Peers with queued packets that nothing will send or drop: no tunnel
+    /// is on its way to them (no handshake, no lookup). The data plane only
+    /// asks for a tunnel with a peer's first queued packet (see
+    /// `dataplane::pending`), so such a peer would stay unreachable for
+    /// good: every later packet just joins the queue. The simulation checks
+    /// that there are none whenever the control thread is idle.
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn orphaned_pending(&self) -> Vec<Ipv6Addr> {
+        self.shared
+            .pending
+            .peers()
+            .into_iter()
+            .filter(|&addr| {
+                let peer = self.resolve(addr);
+                ![addr, peer]
+                    .iter()
+                    .any(|&p| self.connecting(p) || self.lookups.contains_key(&p))
+            })
+            .collect()
+    }
+
     fn need_tunnel(&mut self, addr: Ipv6Addr, now: Instant) {
         if self.shared.table.with_overlay(&addr, |_| ()).is_some() {
             // the tunnel came up since the packets were queued
@@ -1509,11 +1551,8 @@ impl<'n, 'a> Control<'n, 'a> {
                 self.move_pending(addr, peer);
             }
         }
-        if self
-            .peers
-            .get(&peer)
-            .is_some_and(|p| !p.initiating.is_empty())
-        {
+        if self.connecting(peer) {
+            // its tunnel takes the queued packets
             return;
         }
         if self
@@ -1644,8 +1683,20 @@ impl<'n, 'a> Control<'n, 'a> {
                     .map(|relay| Endpoint::Relay { relay, peer }),
             )
             .collect();
-        if !endpoints.is_empty() {
+        if endpoints.is_empty() {
+            // e.g. its only relay is the peer itself, or us
+            self.nothing_on_the_way(peer, "no usable address");
+        } else {
             self.start_handshake(peer, endpoints, now);
+        }
+    }
+
+    /// A tunnel to `peer` was asked for, but none is on its way: drop the
+    /// packets waiting for it, so that the next packet asks again (only a
+    /// peer's first queued packet asks, see `dataplane::pending`).
+    fn nothing_on_the_way(&mut self, peer: Ipv6Addr, reason: &'static str) {
+        if !self.connecting(peer) && self.shared.table.with_overlay(&peer, |_| ()).is_none() {
+            self.unreachable(peer, reason);
         }
     }
 
@@ -1684,10 +1735,12 @@ impl<'n, 'a> Control<'n, 'a> {
         }
         unique.truncate(MAX_ENDPOINTS);
         if unique.is_empty() {
+            self.nothing_on_the_way(peer, "no usable address");
             return;
         }
         let Some(tunnel_id) = self.allocator.allocate() else {
             crate::limited!(log::Level::Error, peer:% = peer.to_canonical(); "no tunnel: out of tunnel IDs");
+            self.nothing_on_the_way(peer, "out of tunnel IDs");
             return;
         };
         let (initiator, message_1) = Initiator::start(
@@ -2055,6 +2108,13 @@ impl<'n, 'a> Control<'n, 'a> {
         };
         log::log!(level, peer:% = peer.to_canonical(), reason = why; "tunnel removed");
         self.update_route(peer);
+        // the handshake that built it may still wait for the acknowledgement
+        // of message 3 (e.g. the peer was killed before it sent one): it
+        // can't do anything for the peer anymore, so it ends here, and the
+        // next packet starts a new one (see `connecting`)
+        if info.initiator && self.sessions.contains_key(&info.handshake_id) {
+            self.finish(&info.handshake_id);
+        }
         if self
             .peers
             .get(&peer)
@@ -3034,11 +3094,7 @@ impl<'n, 'a> Control<'n, 'a> {
             return;
         }
         self.lookups.remove(&overlay);
-        if self
-            .peers
-            .get(&overlay)
-            .is_some_and(|p| !p.initiating.is_empty())
-        {
+        if self.connecting(overlay) {
             return;
         }
         if self.shared.table.with_overlay(&overlay, |_| ()).is_some() {
@@ -3228,10 +3284,12 @@ impl<'n, 'a> Control<'n, 'a> {
             let mut index = self.peers.get(&peer).map_or(0, |p| p.tunnels.len());
             while index > 0 {
                 index -= 1;
+                // a handshake that only waits for the acknowledgement of
+                // message 3 doesn't hold up a rekey
+                let connecting = self.connecting(peer);
                 let Some(p) = self.peers.get_mut(&peer) else {
                     break;
                 };
-                let initiating = !p.initiating.is_empty();
                 let info = &mut p.tunnels[index];
                 let t = info.tunnel.clone();
 
@@ -3303,7 +3361,7 @@ impl<'n, 'a> Control<'n, 'a> {
                 let used =
                     t.last_rx_data().max(t.last_tx_data()) + ticks(info.rekey_margin) >= tick;
                 if !info.rekeyed
-                    && !initiating
+                    && !connecting
                     && ((info.initiator && ending && used) || t.needs_rekey(info.initiator))
                 {
                     info.rekeyed = true;

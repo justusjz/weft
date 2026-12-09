@@ -105,6 +105,13 @@ impl<'p> PendingTable<'p> {
     pub fn contains(&self, peer: &Ipv6Addr) -> bool {
         self.peers.pin().contains_key(peer)
     }
+
+    /// The peers with an entry (for the simulation's check that each one
+    /// still stands for a request, see `Control::orphaned_pending`).
+    #[cfg(any(test, fuzzing))]
+    pub fn peers(&self) -> Vec<Ipv6Addr> {
+        self.peers.pin().keys().copied().collect()
+    }
 }
 
 #[cfg(test)]

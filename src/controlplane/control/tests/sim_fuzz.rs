@@ -12,6 +12,9 @@
 //!   the receive path can't have coalesced);
 //! - liveness: once the network is healed, every pair of nodes that should
 //!   be able to talk can, within a bounded time;
+//! - whenever a control thread is idle, every peer with queued packets has
+//!   a tunnel on its way (see `Control::orphaned_pending`): only a peer's
+//!   first queued packet asks for one;
 //! - no buffers are leaked.
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc};

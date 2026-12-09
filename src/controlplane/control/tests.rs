@@ -617,7 +617,25 @@ impl Sim {
             node.control.handle_event(event, now);
         }
         node.control.handle_timeouts(now);
+        // every queued packet must still have a tunnel on its way (or be
+        // dropped): otherwise its peer is unreachable for good
+        let orphaned = node.control.orphaned_pending();
+        assert!(
+            orphaned.is_empty(),
+            "node {i}: packets queued for {orphaned:?} with nothing to send or drop them"
+        );
         self.collect(i);
+    }
+
+    /// Node `i` is killed and started again: a new node from the same
+    /// configuration, without any state, that told nobody it went away.
+    fn restart(&mut self, i: usize) {
+        let spec = self.nodes[i].spec.clone();
+        let mut node = make_node_at(&self.cas, spec, self.start, self.now);
+        // the same Unix clock as the others (and as before)
+        node.control.clock = self.nodes[i].control.clock;
+        self.nodes[i] = node;
+        self.off.retain(|&j| j != i);
     }
 
     /// An application on node `from` sends a packet to node `to`, through
@@ -1042,6 +1060,156 @@ fn dead_peer_is_detected() {
     // the tunnel was removed after about 15 s; newer packets started a new
     // handshake, which can't complete
     assert_eq!(sim.tunnels(0, 1), 0);
+}
+
+/// Drops `node`'s acknowledgements of message 3.
+fn drop_acks_of_message_3(node: usize) -> DropFn {
+    Box::new(move |from, wire, _| {
+        let Wire::Handshake(p) = wire else {
+            return false;
+        };
+        let p = Packet::parse(p).unwrap();
+        from == node && p.header.message == 3 && matches!(p.body, Body::Ack { .. })
+    })
+}
+
+/// Whether node `i` runs a handshake with node `j` that it started.
+fn initiating(sim: &Sim, i: usize, j: usize) -> bool {
+    let peer = sim.nodes[j].overlay;
+    sim.nodes[i]
+        .control
+        .peers
+        .get(&peer)
+        .is_some_and(|p| !p.initiating.is_empty())
+}
+
+/// Node `from` sends to node `to` every second for `seconds`; returns how
+/// many of those packets arrived.
+fn send_every_second(sim: &mut Sim, from: usize, to: usize, seconds: u8) -> usize {
+    let before = sim.payloads(to).len();
+    for i in 0..seconds {
+        sim.send(from, to, &[i]);
+        sim.advance(Duration::from_secs(1));
+    }
+    sim.payloads(to).len() - before
+}
+
+/// A user's incident (Weft 0.1.5): the responder was killed after it took
+/// message 3, before its acknowledgement arrived, and without a Close. The
+/// initiator's handshake stayed registered until it gave up (30 s after
+/// it started), although its tunnel was up. The tunnel went dead after
+/// 15 s; the next packet was queued and asked for a tunnel, but
+/// `need_tunnel` left that to the handshake that was still registered,
+/// which ended without looking at the queue. Every later packet only joined
+/// the queue (only a peer's first queued packet asks, see
+/// `dataplane::pending`): the peer stayed unreachable for good, even once
+/// it was back, and nothing was logged.
+#[test]
+fn peer_killed_before_acknowledging_message_3() {
+    let mut sim = Sim::pair();
+    sim.drop = Some(drop_acks_of_message_3(1));
+    sim.send(0, 1, b"hello");
+    sim.advance(Duration::from_millis(100));
+    assert_eq!(sim.payloads(1), [b"hello".to_vec()]);
+    assert_eq!(sim.tunnels(0, 1), 1);
+    assert!(
+        initiating(&sim, 0, 1),
+        "still waiting for the acknowledgement"
+    );
+    // B is killed
+    sim.off.push(1);
+    // A keeps sending: the tunnel goes dead after 15 s, and later packets
+    // land in the window before the old handshake gives up
+    sim.drop = None;
+    send_every_second(&mut sim, 0, 1, 25);
+    assert_eq!(sim.tunnels(0, 1), 0);
+    // B is back, and A's packets reach it again
+    sim.restart(1);
+    let arrived = send_every_second(&mut sim, 0, 1, 60);
+    assert!(arrived > 0, "A never reached B again");
+    assert_eq!(sim.tunnels(0, 1), 1);
+}
+
+/// The same, with the peer found through a lighthouse (`handle_answer`
+/// waits for running handshakes as well), behind NATs that need hole
+/// punching.
+#[test]
+fn peer_killed_before_acknowledging_message_3_through_a_lighthouse() {
+    let mut sim = lighthouse_net(|_, _| {});
+    sim.advance(Duration::from_secs(1));
+    sim.drop = Some(drop_acks_of_message_3(2));
+    sim.send(1, 2, b"hello");
+    sim.advance(Duration::from_millis(500));
+    assert_eq!(sim.payloads(2), [b"hello".to_vec()]);
+    assert!(
+        initiating(&sim, 1, 2),
+        "still waiting for the acknowledgement"
+    );
+    sim.off.push(2);
+    sim.drop = None;
+    send_every_second(&mut sim, 1, 2, 25);
+    assert_eq!(sim.tunnels(1, 2), 0);
+    sim.restart(2);
+    let arrived = send_every_second(&mut sim, 1, 2, 60);
+    assert!(arrived > 0, "A never reached B again");
+}
+
+/// A handshake that installed its tunnel and only waits for the
+/// acknowledgement of message 3 doesn't hold up a rekey: here, the one for
+/// a new certificate. It used to wait until that handshake gave up, and
+/// then never happened (the tunnel kept the old certificate until it
+/// expired).
+#[test]
+fn waiting_for_an_acknowledgement_doesnt_hold_up_a_rekey() {
+    let mut sim = Sim::pair();
+    // A never hears that B got message 3, and B sends no data that would
+    // tell it either
+    sim.drop = Some(drop_acks_of_message_3(1));
+    sim.send(0, 1, b"hello");
+    sim.advance(Duration::from_secs(1));
+    assert!(initiating(&sim, 0, 1));
+    let before = sim.route(0, 1).unwrap();
+    sim.reload(0, true, |_| {});
+    sim.advance(Duration::from_secs(1));
+    let new = certificate_id(&sim, 0);
+    let a = sim.nodes[0].overlay;
+    assert!(
+        sim.nodes[1].control.peers[&a]
+            .tunnels
+            .iter()
+            .any(|t| *t.peer_certificate.id() == new),
+        "B has no tunnel with A's new certificate"
+    );
+    sim.send(0, 1, b"after");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(1).last().unwrap(), b"after");
+    assert_ne!(sim.route(0, 1).unwrap(), before);
+}
+
+/// A handshake that lost its tunnel while it waited for the acknowledgement
+/// of message 3 ends with it: it can't do anything for the peer anymore.
+#[test]
+fn removing_a_tunnel_ends_its_handshake() {
+    let mut sim = Sim::pair();
+    sim.drop = Some(drop_acks_of_message_3(1));
+    sim.send(0, 1, b"hello");
+    sim.advance(Duration::from_millis(100));
+    assert!(initiating(&sim, 0, 1));
+    let sessions = sim.nodes[0].control.sessions.len();
+    // B closes the tunnel (it would be the same with dead peer detection)
+    let b = sim.nodes[1].overlay;
+    let now = sim.now;
+    let index = 0;
+    sim.nodes[0].control.remove_tunnel(b, index, "test");
+    sim.nodes[0].control.handle_timeouts(now);
+    assert!(!initiating(&sim, 0, 1));
+    assert_eq!(sim.nodes[0].control.sessions.len(), sessions - 1);
+    assert!(!sim.nodes[0].control.peers.contains_key(&b), "nothing left");
+    // and the next packet starts a new one right away
+    sim.drop = None;
+    sim.send(0, 1, b"again");
+    sim.advance(Duration::from_millis(100));
+    assert_eq!(sim.payloads(1).last().unwrap(), b"again");
 }
 
 #[test]
@@ -1559,6 +1727,31 @@ fn unknown_peer_is_given_up_right_away() {
             .take(&"fd00::9".parse().unwrap())
             .is_empty()
     );
+}
+
+/// An Answer whose only way to the peer is unusable (here: through the
+/// peer itself) starts no handshake. The packets waiting for the peer must
+/// go then, or the next packet would never ask again (see
+/// `peer_killed_before_acknowledging_message_3`).
+#[test]
+fn answer_without_a_usable_path_drops_the_queue() {
+    let mut sim = lighthouse_net(|_, _| {});
+    sim.advance(Duration::from_secs(1));
+    let (lighthouse, nine): (Ipv6Addr, Ipv6Addr) =
+        (sim.nodes[0].overlay, "fd00::9".parse().unwrap());
+    sim.send_to(1, nine, b"first");
+    assert_eq!(sim.nodes[1].control.lookups.len(), 1);
+    // before the lighthouse's own answer arrives
+    let now = sim.now;
+    sim.nodes[1]
+        .control
+        .handle_answer(lighthouse, nine, nine, vec![], vec![nine], now);
+    // checks that nothing waits in vain
+    sim.pump(1);
+    assert!(!sim.nodes[1].shared.pending.contains(&nine));
+    // the next packet asks again
+    sim.send_to(1, nine, b"second");
+    assert_eq!(sim.nodes[1].control.lookups.len(), 1);
 }
 
 #[test]
