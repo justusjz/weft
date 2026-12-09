@@ -24,6 +24,8 @@ LEMMAS = [
     "agreement_initiator_transcript",
     "malleable_transcript",
     "aead_downgrade",
+    "secrecy_psk_initiator",
+    "secrecy_psk_responder",
     "executable",
 ]
 
@@ -70,13 +72,14 @@ MUTANTS = {
     # with other addresses).
     "R_cert_unsigned": (
         [
-            ("      body = <aead, $tunnelR, ct, certificate(addrsB, ~signingKey, ~issuer), $used>",
-             "      body = <aead, $tunnelR, ct, $used>"),
+            ("      body = <aead, $tunnelR, canonical(ct), certificate(addrsB, ~signingKey, ~issuer),"
+             " $used>",
+             "      body = <aead, $tunnelR, canonical(ct), $used>"),
             ("      m2 = <body, signature(responderSigned(m1, body), ~signingKey)>",
              "      m2 = <body, certificate(addrsB, ~signingKey, ~issuer),"
              " signature(responderSigned(m1, body), ~signingKey)>"),
-            ("      body = <aead, tunnelR, ct, certB, used>",
-             "      body = <aead, tunnelR, ct, used>"),
+            ("      body = <aead, tunnelR, <ct, ctVariant>, certB, used>",
+             "      body = <aead, tunnelR, <ct, ctVariant>, used>"),
             ("      m2 = <body, <sigB, variantB>>",
              "      m2 = <body, certB, <sigB, variantB>>"),
         ],
@@ -100,6 +103,22 @@ MUTANTS = {
     "non_malleable": (
         [("      m2 = <body, <sigB, variantB>>", "      m2 = <body, <sigB, 'canonical'>>")],
         {"malleable_transcript"},
+    ),
+    # Keys without the transcript: sessions with different transcripts can
+    # then share keys, so revealing one session's keys (identified by th)
+    # reveals the other's. secrecy_psk_*: an attacker who can act as
+    # responder (here: an insider) encapsulates the same secret to two
+    # initiator sessions, which then derive the same keys even with the PSK.
+    # secrecy_initiator: the attacker
+    # re-encodes message 2, and signs message 3 for the responder's th with
+    # the initiator's leaked key; the two partners then have different th,
+    # but the same keys.
+    "keys_without_th": (
+        [
+            ("<'weft v1 initiator to responder', th>", "'weft v1 initiator to responder'"),
+            ("<'weft v1 responder to initiator', th>", "'weft v1 responder to initiator'"),
+        ],
+        {"secrecy_initiator", "secrecy_psk_initiator", "secrecy_psk_responder"},
     ),
     # Symbolically harmless: the two signed structures differ anyway.
     "same_context_both": (

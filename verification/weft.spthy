@@ -118,6 +118,16 @@ begin
  *   spliced_transcript_is_rejected in src/controlplane/handshake/tests.rs).
  * - Decapsulating a ciphertext that wasn't made for the key yields an
  *   unrelated value (implicit rejection, as in ML-KEM).
+ * - The KEM doesn't bind its key to the encoding of the public key and the
+ *   ciphertext: like signatures, both are pairs of the value proper and an
+ *   encoding variant that the KEM ignores, so the attacker can re-encode
+ *   them without changing the shared secret (e.g. X25519 ignores bit 255
+ *   of a public value, and accepts non-canonical ones). That doesn't help
+ *   it: both signatures cover both encodings, and so does th, which goes
+ *   into the keys. Not modeled: binding failures with keys an attacker
+ *   generated (e.g. ML-KEM's with a crafted expanded key), where two
+ *   decapsulation keys yield the same shared secret. Honest nodes generate
+ *   their own ephemeral keys, and th covers the public key either way.
  * - Not modeled: that the initiator verifies R's signature before
  *   decapsulating (it only matters computationally, against malicious
  *   ciphertexts).
@@ -159,8 +169,10 @@ equations:
  * macros.
  */
 macros:
-  // a signature as an honest signer sends it (see the header)
-  signature(message, key) = <sign(message, key), 'canonical'>,
+  // how honest nodes encode signatures, public keys and ciphertexts (see
+  // the header): attackers may choose other encodings
+  canonical(value) = <value, 'canonical'>,
+  signature(message, key) = canonical(sign(message, key)),
 
   certificateSigned(addrs, publicKey) = <'weft certificate v1', addrs, publicKey>,
   certificate(addrs, signingKey, caKey) =
@@ -273,7 +285,7 @@ restriction equal:
 // I asks for an address B of the responder.
 rule I_Start:
   let m1 = < $offer, $timestamp, $tunnelI, $B, pskId(psk)
-           , kemPk(~ephemeralKey)
+           , canonical(kemPk(~ephemeralKey))
            , certificate(addrsA, ~signingKey, ~issuer) >
   in
   [ !Node(addrsA, ~signingKey, ~issuer), !PSK(psk), Fr(~ephemeralKey) ]
@@ -286,10 +298,10 @@ rule I_Start:
 // A's certificate must be signed by a CA that R trusts.
 rule R_Respond:
   let certA = <<addrsA, pkA>, <caSigA, caVariantA>>
-      m1 = <offer, timestamp, tunnelI, B, receivedPskId, ek, certA>
+      m1 = <offer, timestamp, tunnelI, B, receivedPskId, <ek, ekVariant>, certA>
       aead = pick(offer)
       ct = encaps(~sharedSecret, ek)
-      body = <aead, $tunnelR, ct, certificate(addrsB, ~signingKey, ~issuer), $used>
+      body = <aead, $tunnelR, canonical(ct), certificate(addrsB, ~signingKey, ~issuer), $used>
       m2 = <body, signature(responderSigned(m1, body), ~signingKey)>
   in
   [ !Node(addrsB, ~signingKey, ~issuer)
@@ -314,7 +326,7 @@ rule R_Respond:
 rule I_HandleMessage2:
   let addrsB = $B + othersB
       certB = <<addrsB, pkB>, <caSigB, caVariantB>>
-      body = <aead, tunnelR, ct, certB, used>
+      body = <aead, tunnelR, <ct, ctVariant>, certB, used>
       m2 = <body, <sigB, variantB>>
       sharedSecret = decaps(~ephemeralKey, ct)
       m3 = signature(initiatorSigned(m1, m2), ~signingKey)
