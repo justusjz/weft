@@ -78,10 +78,17 @@ pub struct Config {
     /// encrypted swap) may this be turned off.
     #[serde(default = "yes")]
     pub lock_memory: bool,
-    /// Drop capabilities and enter a Landlock and seccomp sandbox after
-    /// startup. Only for debugging may this be turned off.
+    /// Run the node in a separate, sandboxed process (see
+    /// `node::privsep`). Only for debugging may this be turned off.
     #[serde(default, deserialize_with = "sandbox")]
     pub sandbox: Sandbox,
+    /// Windows only: let everything inbound on the adapter past Defender,
+    /// so that only the inbound rules filter the overlay.
+    #[serde(default = "yes")]
+    pub windows_firewall_bypass: bool,
+    /// Windows only: the adapter's network category.
+    #[serde(default)]
+    pub windows_network_category: NetworkCategory,
     /// The local API's Unix socket, or on Windows its named pipe, for
     /// `weft reload`. Unused on Android.
     #[serde(default = "default_local_api")]
@@ -409,6 +416,18 @@ fn hosts<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<Ipv6Addr, Vec<HostA
 
 fn default_log_level() -> log::LevelFilter {
     log::LevelFilter::Info
+}
+
+/// The `windows_network_category` setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NetworkCategory {
+    #[default]
+    Private,
+    Public,
+    /// Left to Windows (usually Public for a new network, or what the
+    /// user chose).
+    Unset,
 }
 
 /// The `sandbox` setting.

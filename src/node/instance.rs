@@ -223,6 +223,11 @@ impl Prepared {
         })
     }
 
+    /// The UDP port the node listens on.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
     /// The TUN device's name.
     pub fn tun_name(&self) -> &str {
         &self.tun_name
@@ -531,6 +536,14 @@ impl Node {
             ("tun_queues", config.tun_queues != running.tun_queues),
             ("lock_memory", config.lock_memory != running.lock_memory),
             ("sandbox", config.sandbox != running.sandbox),
+            (
+                "windows_firewall_bypass",
+                config.windows_firewall_bypass != running.windows_firewall_bypass,
+            ),
+            (
+                "windows_network_category",
+                config.windows_network_category != running.windows_network_category,
+            ),
             ("local_api", config.local_api != running.local_api),
             ("dns_servers", config.dns_servers != running.dns_servers),
             (

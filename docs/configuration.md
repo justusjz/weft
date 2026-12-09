@@ -59,6 +59,8 @@ TOML.
 | `require_psk` | `true` if `psk` is set | Never set up a tunnel without a pre-shared key |
 | `lock_memory` | `true` | Lock all memory, so that keys and decrypted packets never end up in swap (see below) |
 | `sandbox` | `true` | Run the node in a separate, sandboxed process (see below); `"log"` only logs forbidden system calls; turn off only for debugging |
+| `windows_firewall_bypass` | `true` | Windows only: let everything inbound on the TUN adapter past Windows Defender Firewall, so that only the `[[inbound]]` rules decide what peers reach; `false` leaves Defender in charge as a second layer, by the network category (see below) |
+| `windows_network_category` | `"private"` | Windows only: the TUN adapter's network category, `"private"`, `"public"` or `"unset"` (left to Windows); Defender's rules for that profile apply to the overlay when `windows_firewall_bypass = false` |
 | `log_level` | `"info"` | Least severe log messages to show: `"error"`, `"warn"`, `"info"` or `"debug"` (see "Logs") |
 | `local_api` | `"/run/weft/weft.sock"`, on macOS `"/var/run/weft/weft.sock"`, on Windows `'\\.\pipe\weft'` | The Unix socket (on Windows, named pipe) of the node's local API, for `weft reload` (see "Reloading"). Each node on a machine needs its own |
 
@@ -131,9 +133,18 @@ needs read and execute access to `weft.exe`, which it has in `Program Files`; el
 with `icacls weft.exe /grant *S-1-15-2-2:RX`. Weft needs Administrator rights there, for its TUN
 adapter: a Wintun adapter (named after `tun_name`, `weft` by default), whose driver comes with
 `weft.exe` and is written to `%ProgramData%\Weft` when it starts. Windows sees the adapter as the
-same network every time; like any new network, it's in the Public firewall profile until you
-change it (e.g. `Set-NetConnectionProfile -InterfaceAlias weft -NetworkCategory Private`), and
-the Windows Firewall applies to traffic through it besides Weft's own rules. `/etc/hosts` is
+same network every time.
+
+Windows Defender Firewall would block peers' handshakes to the listen port, and filter the overlay
+besides Weft's own rules. So while Weft runs, it adds permits beneath Defender (in the Windows
+Filtering Platform, removed when Weft exits, even if it crashes): always for UDP to the listen
+port, which peers must reach (Weft authenticates everything itself, and hole punching opens paths
+to its peers through any firewall anyway, so a Defender rule on the port couldn't restrict them),
+and with `windows_firewall_bypass = true` (the default) for everything inbound on the adapter, so
+that, as on Linux, only Weft's `[[inbound]]` rules decide what peers reach. With
+`windows_firewall_bypass = false`, Defender filters the overlay as a second layer, by the network
+category Weft sets on the adapter (`windows_network_category`, Private by default; Private still
+blocks what no Defender rule for private networks allows, Public almost everything). `/etc/hosts` is
 `%SystemRoot%\System32\drivers\etc\hosts` there, the system's DNS servers aren't read yet (set
 `dns_servers`), and there is no SIGHUP: `weft reload` reloads (see "Reloading"), and Ctrl-C,
 Ctrl-Break or closing the console stops Weft.
@@ -571,7 +582,7 @@ Otherwise:
 
 These need a restart, and keep their old values until then (Weft logs a warning): `listen`,
 `tun_name`, `threads`, `udp_sockets`, `tun_queues`, `lock_memory`, `sandbox`,
-`local_api` and `dns_servers`. A new certificate with other addresses is rejected;
+`windows_firewall_bypass`, `windows_network_category`, `local_api` and `dns_servers`. A new certificate with other addresses is rejected;
 changing them needs a restart, too.
 
 ### Local API

@@ -27,6 +27,8 @@ pub mod api;
 #[cfg(not(target_os = "android"))]
 pub mod channel;
 pub mod event;
+#[cfg(not(target_os = "android"))]
+pub mod firewall;
 // for the command line, which Android doesn't have
 #[cfg(not(target_os = "android"))]
 pub mod memory;

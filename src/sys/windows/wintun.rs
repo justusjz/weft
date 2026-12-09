@@ -276,12 +276,16 @@ fn load() -> io::Result<Wintun> {
 /// # Safety
 ///
 /// `F` must be the function's type: a function pointer with its signature.
-unsafe fn function<F: Copy>(module: HMODULE, name: &str) -> io::Result<F> {
+pub(super) unsafe fn function<F: Copy>(
+    module: HMODULE,
+    library: &str,
+    name: &str,
+) -> io::Result<F> {
     assert_eq!(size_of::<F>(), size_of::<usize>(), "not a function pointer");
     let zero_terminated = format!("{name}\0");
     // SAFETY: a loaded module and a zero-terminated name
     let f = unsafe { GetProcAddress(module, zero_terminated.as_ptr()) }
-        .ok_or_else(|| io::Error::other(format!("wintun.dll has no {name}")))?;
+        .ok_or_else(|| io::Error::other(format!("{library} has no {name}")))?;
     // SAFETY: by the caller, F is the function's type, and both are
     // function pointers of the same size
     Ok(unsafe { std::mem::transmute_copy::<unsafe extern "system" fn() -> isize, F>(&f) })
@@ -292,10 +296,10 @@ fn functions(module: HMODULE) -> io::Result<Wintun> {
     // wintun.h, which the declarations of `Wintun` follow
     unsafe {
         Ok(Wintun {
-            create_adapter: function(module, "WintunCreateAdapter")?,
-            close_adapter: function(module, "WintunCloseAdapter")?,
-            get_adapter_luid: function(module, "WintunGetAdapterLUID")?,
-            set_logger: function(module, "WintunSetLogger")?,
+            create_adapter: function(module, "wintun.dll", "WintunCreateAdapter")?,
+            close_adapter: function(module, "wintun.dll", "WintunCloseAdapter")?,
+            get_adapter_luid: function(module, "wintun.dll", "WintunGetAdapterLUID")?,
+            set_logger: function(module, "wintun.dll", "WintunSetLogger")?,
         })
     }
 }

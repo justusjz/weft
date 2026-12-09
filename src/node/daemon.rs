@@ -162,6 +162,25 @@ impl DeviceSettings {
     }
 }
 
+/// Let peers through the system's firewall, and set it up around the
+/// TUN device `name` as the configuration says (see `sys::firewall`; only
+/// Windows has one in the way). Kept so until dropped.
+pub(super) fn open_firewall(
+    config: &Config,
+    port: u16,
+    name: &str,
+) -> io::Result<sys::firewall::Firewall> {
+    use super::config::NetworkCategory;
+    use sys::firewall::Category;
+    let category = match config.windows_network_category {
+        NetworkCategory::Private => Some(Category::Private),
+        NetworkCategory::Public => Some(Category::Public),
+        NetworkCategory::Unset => None,
+    };
+    sys::firewall::open(port, name, config.windows_firewall_bypass, category)
+        .map_err(|e| io::Error::new(e.kind(), format!("can't set up the firewall: {e}")))
+}
+
 /// Run a node with the given configuration file, until told to stop.
 /// Errors are logged, and end the process.
 pub fn run(config_path: &Path) -> io::Result<()> {
@@ -198,6 +217,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     let system = SystemInfo::read(&config)?;
     let prepared = Prepared::new(config, &system, Tun::Create)?;
     let device = DeviceSettings::new(prepared.tun_name().into(), prepared.config());
+    let _firewall = open_firewall(prepared.config(), prepared.port(), prepared.tun_name())?;
     let node = prepared.start()?;
     let signals_handle = signals.handle();
     let api_handle = api.handle();

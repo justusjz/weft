@@ -19,7 +19,7 @@ use super::{Link, Loaded, MAX_TO_PARENT, Start, ToNode, ToParent, TunInfo};
 use crate::{
     dataplane::udp::bind_sockets,
     node::{
-        daemon::{DeviceSettings, protect_memory, warn_if_readable},
+        daemon::{DeviceSettings, open_firewall, protect_memory, warn_if_readable},
         load_identity, logging,
     },
     sys::{
@@ -79,6 +79,8 @@ pub fn run(config_path: &Path) -> io::Result<()> {
     )?;
     let sockets = bind_sockets(config.listen, config.udp_sockets)?;
     let device = DeviceSettings::new(tun.name.clone(), &config);
+    // as long as we run
+    let _firewall = open_firewall(&config, sockets[0].local_addr()?.port(), &tun.name)?;
     config.forget_files();
 
     let (mut ours, theirs) = Channel::pair()?;

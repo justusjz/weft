@@ -277,7 +277,7 @@ fn open_device(guid: &GUID) -> io::Result<OwnedHandle> {
 
 /// The adapter's GUID, from its name: the same name gives the same
 /// network to Windows every time.
-fn adapter_guid(name: &str) -> GUID {
+pub(super) fn adapter_guid(name: &str) -> GUID {
     let hash = digest(&SHA256, format!("weft tun adapter {name}").as_bytes());
     let mut bytes: [u8; 16] = hash.as_ref()[..16].try_into().unwrap();
     // an RFC 9562 UUID of version 8 (custom)
@@ -287,7 +287,7 @@ fn adapter_guid(name: &str) -> GUID {
 }
 
 /// The LUID of the adapter named `name`.
-fn luid(name: &str) -> io::Result<NET_LUID_LH> {
+pub(super) fn luid(name: &str) -> io::Result<NET_LUID_LH> {
     let alias = wide(OsStr::new(name));
     // SAFETY: a plain C union of integers, for which all-zero is valid
     let mut luid: NET_LUID_LH = unsafe { std::mem::zeroed() };
