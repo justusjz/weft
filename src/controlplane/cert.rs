@@ -20,12 +20,10 @@ use std::{
 
 use aws_lc_rs::digest;
 
-use serde::{Deserialize, Serialize};
-
 use crate::{
     controlplane::sign::{Fingerprint, PublicKey, SigningKey},
     util::{
-        cbor,
+        cbor::Value,
         prefix::{Prefix, to_mapped},
     },
 };
@@ -47,40 +45,114 @@ const KNOWN_FIELDS: [&str; 8] = [
 
 // The wire representation. All binary fields are byte strings (CBOR major
 // type 2), never arrays of integers, which would almost double their size.
+// All maps have distinct text keys (`Value::fields`).
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Strict: no unknown fields.
 struct RawCertificate {
-    #[serde(with = "serde_bytes")]
     tbs: Vec<u8>,
-    #[serde(with = "serde_bytes")]
     signature: Vec<u8>,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+impl RawCertificate {
+    fn encode(&self) -> Vec<u8> {
+        Value::map([
+            ("tbs", self.tbs.as_slice().into()),
+            ("signature", self.signature.as_slice().into()),
+        ])
+        .encode()
+    }
+
+    fn decode(bytes: &[u8]) -> Option<RawCertificate> {
+        let value = Value::decode(bytes)?;
+        let f = value.fields().filter(|f| f.only(&["tbs", "signature"]))?;
+        Some(RawCertificate {
+            tbs: f.get("tbs")?.as_bytes()?.to_vec(),
+            signature: f.get("signature")?.as_bytes()?.to_vec(),
+        })
+    }
+}
+
+/// Strict: no unknown fields.
 struct RawPublicKey {
     algorithm: u16,
-    #[serde(with = "serde_bytes")]
     key: Vec<u8>,
 }
 
 // Unknown fields are ignored, so that later versions can add optional
 // information without every peer understanding it first. Anything older
 // peers must not ignore (a restriction) needs a new `version`, which they
-// reject. Known fields are still checked strictly, and all keys must be
-// distinct text strings (`cbor::from_map`).
-#[derive(Serialize, Deserialize)]
+// reject. Known fields are still checked strictly.
 struct RawTbs {
     version: u64,
     name: String,
-    addresses: Vec<serde_bytes::ByteBuf>,
+    addresses: Vec<Vec<u8>>,
     groups: Vec<String>,
     issued_at: u64,
     not_after: u64,
     public_key: RawPublicKey,
-    #[serde(with = "serde_bytes")]
     issuer: Vec<u8>,
+}
+
+impl RawTbs {
+    fn to_value(&self) -> Value<'_> {
+        Value::map([
+            ("version", self.version.into()),
+            ("name", self.name.as_str().into()),
+            (
+                "addresses",
+                Value::Array(self.addresses.iter().map(|a| a.as_slice().into()).collect()),
+            ),
+            (
+                "groups",
+                Value::Array(self.groups.iter().map(|g| g.as_str().into()).collect()),
+            ),
+            ("issued_at", self.issued_at.into()),
+            ("not_after", self.not_after.into()),
+            (
+                "public_key",
+                Value::map([
+                    ("algorithm", u64::from(self.public_key.algorithm).into()),
+                    ("key", self.public_key.key.as_slice().into()),
+                ]),
+            ),
+            ("issuer", self.issuer.as_slice().into()),
+        ])
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        self.to_value().encode()
+    }
+
+    fn from_value(value: &Value) -> Option<RawTbs> {
+        let f = value.fields()?;
+        let key = f
+            .get("public_key")?
+            .fields()
+            .filter(|k| k.only(&["algorithm", "key"]))?;
+        Some(RawTbs {
+            version: f.get("version")?.as_uint()?,
+            name: f.get("name")?.as_text()?.to_owned(),
+            addresses: f
+                .get("addresses")?
+                .as_array()?
+                .iter()
+                .map(|a| Some(a.as_bytes()?.to_vec()))
+                .collect::<Option<_>>()?,
+            groups: f
+                .get("groups")?
+                .as_array()?
+                .iter()
+                .map(|g| Some(g.as_text()?.to_owned()))
+                .collect::<Option<_>>()?,
+            issued_at: f.get("issued_at")?.as_uint()?,
+            not_after: f.get("not_after")?.as_uint()?,
+            public_key: RawPublicKey {
+                algorithm: key.get("algorithm")?.as_uint()?,
+                key: key.get("key")?.as_bytes()?.to_vec(),
+            },
+            issuer: f.get("issuer")?.as_bytes()?.to_vec(),
+        })
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -151,12 +223,6 @@ pub fn valid_addresses(addresses: &[Prefix]) -> bool {
     !addresses.is_empty() && addresses.len() <= MAX_ADDRESSES && distinct
 }
 
-fn encode<T: Serialize>(value: &T) -> Vec<u8> {
-    let mut out = Vec::new();
-    ciborium::into_writer(value, &mut out).expect("CBOR encoding into a Vec can't fail");
-    out
-}
-
 /// A decoded certificate. Decoding does not check it; use `verify`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Certificate {
@@ -188,11 +254,7 @@ impl Certificate {
         let raw = RawTbs {
             version: VERSION,
             name: tbs.name.clone(),
-            addresses: tbs
-                .addresses
-                .iter()
-                .map(|n| serde_bytes::ByteBuf::from(n.to_wire().to_vec()))
-                .collect(),
+            addresses: tbs.addresses.iter().map(|n| n.to_wire().to_vec()).collect(),
             groups: tbs.groups.clone(),
             issued_at: tbs.issued_at,
             not_after: tbs.not_after,
@@ -202,38 +264,30 @@ impl Certificate {
             },
             issuer: ca.map_or_else(Vec::new, |ca| ca.public_key().fingerprint().to_vec()),
         };
-        let tbs_bytes = encode(&raw);
+        let tbs_bytes = raw.encode();
         let signature = ca.map_or_else(Vec::new, |ca| ca.sign(CERTIFICATE_CONTEXT, &tbs_bytes));
-        let bytes = encode(&RawCertificate {
+        let bytes = RawCertificate {
             tbs: tbs_bytes,
             signature,
-        });
+        }
+        .encode();
         Certificate::decode(&bytes).expect("freshly issued certificate")
     }
 
     /// Decode a certificate without checking it.
     pub fn decode(bytes: &[u8]) -> Result<Certificate, CertError> {
-        let raw: RawCertificate = cbor::decode(bytes).ok_or(CertError::Malformed)?;
+        let raw = RawCertificate::decode(bytes).ok_or(CertError::Malformed)?;
         // the version is checked first, so that a newer format is reported
         // as such rather than as malformed
-        let value: ciborium::Value = cbor::decode(&raw.tbs).ok_or(CertError::Malformed)?;
-        let version_matches = value
+        let value = Value::decode(&raw.tbs).ok_or(CertError::Malformed)?;
+        let version = value
             .as_map()
             .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some("version")))
-            .and_then(|(_, v)| v.as_integer())
-            .is_some_and(|v| u64::try_from(v) == Ok(VERSION));
-        if !version_matches {
+            .and_then(|(_, v)| v.as_uint::<u64>());
+        if version != Some(VERSION) {
             return Err(CertError::UnknownVersion);
         }
-        // the public key's map is strict, but needs text keys as well
-        let key_map_ok = value
-            .as_map()
-            .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some("public_key")))
-            .is_none_or(|(_, v)| cbor::text_keys(v));
-        if !key_map_ok {
-            return Err(CertError::Malformed);
-        }
-        let tbs: RawTbs = cbor::from_map(&value).ok_or(CertError::Malformed)?;
+        let tbs = RawTbs::from_value(&value).ok_or(CertError::Malformed)?;
         let addresses = tbs
             .addresses
             .iter()
@@ -304,14 +358,13 @@ impl Certificate {
 
     /// The TBS fields this version doesn't know, in their encoded order, so
     /// that whoever pins the certificate can see everything it approves.
-    pub fn unknown_fields(&self) -> Vec<(String, ciborium::Value)> {
-        let value: ciborium::Value = cbor::decode(&self.tbs_bytes).expect("decoded before");
-        value
-            .into_map()
-            .expect("decoded before")
-            .into_iter()
-            .filter_map(|(k, v)| Some((k.into_text().ok()?, v)))
-            .filter(|(k, _)| !KNOWN_FIELDS.contains(&k.as_str()))
+    pub fn unknown_fields(&self) -> Vec<(String, Value<'_>)> {
+        let value = Value::decode(&self.tbs_bytes).expect("decoded before");
+        let fields = value.fields().expect("decoded before");
+        fields
+            .iter()
+            .filter(|(k, _)| !KNOWN_FIELDS.contains(k))
+            .map(|(k, v)| (k.to_owned(), v.clone()))
             .collect()
     }
 
@@ -441,6 +494,36 @@ impl TrustAnchors {
 mod tests {
     use super::*;
 
+    /// The map pairs of a decoded TBS, owned, to edit.
+    type Pairs = Vec<(Value<'static>, Value<'static>)>;
+
+    trait Encode {
+        fn bytes(&self) -> Vec<u8>;
+    }
+
+    impl Encode for RawCertificate {
+        fn bytes(&self) -> Vec<u8> {
+            RawCertificate::encode(self)
+        }
+    }
+
+    impl Encode for RawTbs {
+        fn bytes(&self) -> Vec<u8> {
+            RawTbs::encode(self)
+        }
+    }
+
+    /// As it is, also with duplicate keys.
+    impl Encode for Value<'_> {
+        fn bytes(&self) -> Vec<u8> {
+            self.encode_as_is()
+        }
+    }
+
+    fn encode<T: Encode>(value: &T) -> Vec<u8> {
+        value.bytes()
+    }
+
     const NOW: u64 = 1_800_000_000;
 
     fn tbs(key: &SigningKey) -> Tbs {
@@ -479,33 +562,44 @@ mod tests {
 
     #[test]
     fn binary_fields_are_byte_strings() {
-        use ciborium::Value;
         let ca = SigningKey::generate();
         let node = SigningKey::generate();
         let cert = Certificate::issue(tbs(&node), &ca);
-        let outer: Value = ciborium::from_reader(cert.as_bytes()).unwrap();
-        let field = |v: &Value, name: &str| {
-            v.as_map()
-                .unwrap()
-                .iter()
-                .find(|(k, _)| k.as_text() == Some(name))
-                .unwrap()
-                .1
-                .clone()
+        let outer = Value::decode(cert.as_bytes()).unwrap();
+        let field = |v: &Value<'static>, name: &str| -> Value<'static> {
+            v.fields().unwrap().get(name).unwrap().clone()
         };
-        assert!(field(&outer, "tbs").is_bytes());
-        assert!(field(&outer, "signature").is_bytes());
-        let tbs: Value =
-            ciborium::from_reader(field(&outer, "tbs").as_bytes().unwrap().as_slice()).unwrap();
+        let outer = outer.into_owned();
+        assert!(field(&outer, "tbs").as_bytes().is_some());
+        assert!(field(&outer, "signature").as_bytes().is_some());
+        let tbs = Value::decode(field(&outer, "tbs").as_bytes().unwrap())
+            .unwrap()
+            .into_owned();
         let addresses = field(&tbs, "addresses");
-        assert!(addresses.as_array().unwrap().iter().all(Value::is_bytes));
-        assert!(field(&tbs, "issuer").is_bytes());
-        assert!(field(&field(&tbs, "public_key"), "key").is_bytes());
+        let is_bytes = |v: &Value| v.as_bytes().is_some();
+        assert!(addresses.as_array().unwrap().iter().all(is_bytes));
+        assert!(is_bytes(&field(&tbs, "issuer")));
+        assert!(is_bytes(&field(&field(&tbs, "public_key"), "key")));
         // the encoding adds little beyond the raw binary data; as arrays of
         // integers, each byte >= 24 would take two bytes instead of one
         let raw = 2484 + 1344 + 32 + 17;
         let len = cert.as_bytes().len();
         assert!(len > raw && len < raw + 200, "{len} bytes");
+    }
+
+    /// New certificates use the deterministic encoding, outside and in the
+    /// TBS (older ones had the keys in field order; see the 0.1.6 fixtures
+    /// in `files`).
+    #[test]
+    fn issued_certificates_are_deterministic() {
+        let ca = SigningKey::generate();
+        for cert in [
+            Certificate::issue(tbs(&SigningKey::generate()), &ca),
+            Certificate::unsigned(tbs(&SigningKey::generate())),
+        ] {
+            assert!(Value::decode_deterministic(cert.as_bytes()).is_some());
+            assert!(Value::decode_deterministic(&cert.tbs_bytes).is_some());
+        }
     }
 
     #[test]
@@ -540,7 +634,7 @@ mod tests {
         let cert = Certificate::issue(tbs(&SigningKey::generate()), &ca);
         let anchors = TrustAnchors::new([anchor(&ca)]);
         // change the name inside the TBS, keeping the CBOR valid
-        let mut raw: RawCertificate = ciborium::from_reader(cert.as_bytes()).unwrap();
+        let mut raw: RawCertificate = RawCertificate::decode(cert.as_bytes()).unwrap();
         let pos = raw.tbs.windows(6).position(|w| w == b"node-a").unwrap();
         raw.tbs[pos + 5] = b'b';
         let forged = Certificate::decode(&encode(&raw)).unwrap();
@@ -555,9 +649,7 @@ mod tests {
         let raw = |version: u64| RawTbs {
             version,
             name: "x".into(),
-            addresses: vec![serde_bytes::ByteBuf::from(
-                "fd00::1/64".parse::<Prefix>().unwrap().to_wire().to_vec(),
-            )],
+            addresses: vec!["fd00::1/64".parse::<Prefix>().unwrap().to_wire().to_vec()],
             groups: vec![],
             issued_at: 0,
             not_after: 1,
@@ -580,15 +672,13 @@ mod tests {
         );
         // invalid addresses: none, a wrong length, the same address twice,
         // an IPv4-mapped address with too short a prefix, too many
-        let network = |text: &str| {
-            serde_bytes::ByteBuf::from(text.parse::<Prefix>().unwrap().to_wire().to_vec())
-        };
+        let network = |text: &str| text.parse::<Prefix>().unwrap().to_wire().to_vec();
         let mut mapped_short = network("10.0.0.1/8");
         mapped_short[16] = 90;
         let too_many = (1..=9).map(|i| network(&format!("fd00::{i}/64"))).collect();
         for addresses in [
             vec![],
-            vec![serde_bytes::ByteBuf::from(vec![0; 16])],
+            vec![vec![0; 16]],
             vec![network("fd00::1/64"), network("fd00::1/120")],
             vec![mapped_short],
             too_many,
@@ -611,13 +701,9 @@ mod tests {
     }
 
     /// The TBS as a CBOR map, with `edit` applied, signed by `ca`.
-    fn edited(
-        ca: &SigningKey,
-        node: &SigningKey,
-        edit: impl FnOnce(&mut Vec<(ciborium::Value, ciborium::Value)>),
-    ) -> Vec<u8> {
+    fn edited(ca: &SigningKey, node: &SigningKey, edit: impl FnOnce(&mut Pairs)) -> Vec<u8> {
         let cert = Certificate::issue(tbs(node), ca);
-        let mut value: ciborium::Value = ciborium::from_reader(cert.tbs_bytes.as_slice()).unwrap();
+        let mut value = Value::decode(&cert.tbs_bytes).unwrap().into_owned();
         edit(value.as_map_mut().unwrap());
         let tbs = encode(&value);
         encode(&RawCertificate {
@@ -628,7 +714,6 @@ mod tests {
 
     #[test]
     fn ignores_unknown_fields() {
-        use ciborium::Value;
         let ca = SigningKey::generate();
         let node = SigningKey::generate();
         let anchors = TrustAnchors::new([anchor(&ca)]);
@@ -636,7 +721,7 @@ mod tests {
         let bytes = edited(&ca, &node, |m| {
             m.push((
                 "routes".into(),
-                Value::Array(vec![Value::Bytes(vec![1; 17])]),
+                Value::Array(vec![Value::from(vec![1; 17])]),
             ));
             m.push(("comment".into(), "hello".into()));
         });
@@ -647,7 +732,7 @@ mod tests {
             vec![
                 (
                     "routes".into(),
-                    Value::Array(vec![Value::Bytes(vec![1; 17])])
+                    Value::Array(vec![Value::from(vec![1; 17])])
                 ),
                 ("comment".into(), "hello".into()),
             ]
@@ -661,8 +746,7 @@ mod tests {
         );
         // but keys are still distinct text strings, also in the public key
         for edit in [
-            (|m: &mut Vec<(Value, Value)>| m.push((Value::Integer(9.into()), Value::Null)))
-                as fn(&mut Vec<(Value, Value)>),
+            (|m: &mut Pairs| m.push((Value::Uint(9), Value::Null))) as fn(&mut Pairs),
             |m| {
                 m.push(("x".into(), Value::Null));
                 m.push(("x".into(), Value::Null));
@@ -681,8 +765,8 @@ mod tests {
                     .find(|(k, _)| k.as_text() == Some("public_key"))
                     .unwrap();
                 let fields = key.1.as_map_mut().unwrap();
-                // "algorithm" under its field index instead of its name
-                fields[0].0 = Value::Integer(0.into());
+                // a field under its index instead of its name
+                fields[0].0 = Value::Uint(0);
             },
             |m| {
                 let key = m
@@ -763,7 +847,7 @@ mod tests {
             Err(CertError::Blocked)
         );
         // the same TBS with another signature (signing is randomized)
-        let mut raw: RawCertificate = ciborium::from_reader(cert.as_bytes()).unwrap();
+        let mut raw: RawCertificate = RawCertificate::decode(cert.as_bytes()).unwrap();
         raw.signature = ca.sign(CERTIFICATE_CONTEXT, &raw.tbs);
         let resigned = Certificate::decode(&encode(&raw)).unwrap();
         assert_ne!(resigned.as_bytes(), cert.as_bytes());
@@ -804,7 +888,7 @@ mod tests {
         assert_eq!(decoded, cert);
         assert_eq!(decoded.issuer(), None);
         // only the TBS and an empty signature: no CA signature to carry
-        let raw: RawCertificate = ciborium::from_reader(cert.as_bytes()).unwrap();
+        let raw: RawCertificate = RawCertificate::decode(cert.as_bytes()).unwrap();
         assert!(raw.signature.is_empty());
         let ca = SigningKey::generate();
         let with_ca = TrustAnchors::new([anchor(&ca)]);
@@ -854,8 +938,7 @@ mod tests {
         let node = SigningKey::generate();
         let signed = Certificate::issue(tbs(&node), &ca);
         let unsigned = Certificate::unsigned(tbs(&node));
-        let parts =
-            |c: &Certificate| -> RawCertificate { ciborium::from_reader(c.as_bytes()).unwrap() };
+        let parts = |c: &Certificate| RawCertificate::decode(c.as_bytes()).unwrap();
         // a signed TBS without its signature
         let mut raw = parts(&signed);
         raw.signature = vec![];

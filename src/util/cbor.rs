@@ -28,7 +28,7 @@
 use std::borrow::Cow;
 
 pub mod legacy;
-pub use legacy::{decode, from_map, text_keys};
+pub use legacy::decode;
 
 /// How deeply arrays and maps may nest (the top level is depth 0).
 pub const MAX_DEPTH: usize = 16;
@@ -130,6 +130,35 @@ impl<'a> Value<'a> {
         }
     }
 
+    /// For tests: encode maps in their order, without checking for
+    /// duplicate keys, e.g. as ciborium wrote them, or malformed.
+    #[cfg(test)]
+    pub fn encode_as_is(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.encode_as_is_into(&mut out);
+        out
+    }
+
+    #[cfg(test)]
+    fn encode_as_is_into(&self, out: &mut Vec<u8>) {
+        match self {
+            Value::Array(items) => {
+                header(out, MAJOR_ARRAY, items.len() as u64);
+                for item in items {
+                    item.encode_as_is_into(out);
+                }
+            }
+            Value::Map(pairs) => {
+                header(out, MAJOR_MAP, pairs.len() as u64);
+                for (key, value) in pairs {
+                    key.encode_as_is_into(out);
+                    value.encode_as_is_into(out);
+                }
+            }
+            other => other.encode_into(out),
+        }
+    }
+
     /// The length of the encoding.
     pub fn encoded_len(&self) -> usize {
         match self {
@@ -198,6 +227,13 @@ impl<'a> Value<'a> {
     }
 
     pub fn as_map(&self) -> Option<&[(Value<'a>, Value<'a>)]> {
+        match self {
+            Value::Map(pairs) => Some(pairs),
+            _ => None,
+        }
+    }
+
+    pub fn as_map_mut(&mut self) -> Option<&mut Vec<(Value<'a>, Value<'a>)>> {
         match self {
             Value::Map(pairs) => Some(pairs),
             _ => None,

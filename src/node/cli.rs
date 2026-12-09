@@ -528,17 +528,16 @@ pub fn main() -> io::Result<()> {
 
 /// A CBOR value in diagnostic notation (RFC 8949, section 8), roughly: for
 /// showing certificate fields this version doesn't know.
-fn diagnostic(value: &ciborium::Value) -> String {
-    use ciborium::Value;
+fn diagnostic(value: &crate::util::cbor::Value) -> String {
+    use crate::util::cbor::Value;
     let list = |items: &mut dyn Iterator<Item = String>| items.collect::<Vec<_>>().join(", ");
     match value {
-        Value::Integer(i) => i128::from(*i).to_string(),
+        Value::Uint(n) => n.to_string(),
+        Value::Nint(n) => (-1 - i128::from(*n)).to_string(),
         Value::Bytes(b) => format!("h'{}'", hex(b)),
-        Value::Float(f) => f.to_string(),
         Value::Text(t) => format!("{t:?}"),
         Value::Bool(b) => b.to_string(),
         Value::Null => "null".into(),
-        Value::Tag(tag, inner) => format!("{tag}({})", diagnostic(inner)),
         Value::Array(items) => format!("[{}]", list(&mut items.iter().map(diagnostic))),
         Value::Map(entries) => format!(
             "{{{}}}",
@@ -548,7 +547,6 @@ fn diagnostic(value: &ciborium::Value) -> String {
                     .map(|(k, v)| format!("{}: {}", diagnostic(k), diagnostic(v)))
             )
         ),
-        _ => "undefined".into(),
     }
 }
 
@@ -558,19 +556,23 @@ mod tests {
 
     #[test]
     fn diagnostic_notation() {
-        use ciborium::Value;
+        use crate::util::cbor::Value;
         let value = Value::Map(vec![
             (
                 "routes".into(),
-                Value::Array(vec![Value::Bytes(vec![0xab, 1])]),
+                Value::Array(vec![Value::from(vec![0xab, 1])]),
             ),
-            (Value::Integer((-3).into()), Value::Text("a\"b".into())),
+            (Value::Uint(3), Value::from("a\"b")),
             ("on".into(), Value::Bool(true)),
-            ("tagged".into(), Value::Tag(1, Box::new(Value::Null))),
+            ("none".into(), Value::Null),
+            (
+                "minus".into(),
+                Value::Array(vec![Value::Nint(2), Value::Nint(u64::MAX)]),
+            ),
         ]);
         assert_eq!(
             diagnostic(&value),
-            r#"{"routes": [h'ab01'], -3: "a\"b", "on": true, "tagged": 1(null)}"#
+            r#"{"routes": [h'ab01'], 3: "a\"b", "on": true, "none": null, "minus": [-3, -18446744073709551616]}"#
         );
     }
 
