@@ -333,7 +333,7 @@ impl Coalescer {
         }
         let l4 = open.ip_len;
         let l4_len = open.header_len + open.payload_len;
-        set_ip_length(ip, l4, l4 + l4_len);
+        set_ip_length(ip, l4 + l4_len);
         match open.proto {
             Proto::Tcp if segment.psh => ip[l4 + 13] |= TCP_PSH,
             Proto::Tcp => {}

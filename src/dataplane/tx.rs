@@ -4,7 +4,7 @@
 //! superpacket, it is cut into segments (fixing up headers) directly into
 //! the output buffer, leaving room for our header in front of each segment.
 //! TCP and UDP checksums the kernel left to us stay partial (see `segment`),
-//! unless extension headers come first; then `gso_split` and
+//! unless extension headers come first; then `segment::split_complete` and
 //! `finish_checksum` complete them. Each segment is then encrypted in place,
 //! with counters reserved once per superpacket.
 //!
@@ -27,8 +27,6 @@ use crate::util::prefix::to_mapped;
 
 use arrayvec::ArrayVec;
 use crossbeam_channel::Sender;
-#[cfg(target_os = "linux")]
-use tun_rs::gso_split;
 
 use crate::dataplane::{
     buffer::BufferPool,
@@ -352,7 +350,11 @@ fn send_ipv6_fragments(
         fragment_packet(packet, output, stats);
     } else {
         // a superpacket: cut into segments of at most 1280 bytes first
-        let hdr_len = partial.map_or(usize::from(hdr.hdr_len), Transport::headers_len);
+        let Some(split) = Split::of(hdr, packet, partial) else {
+            stats.malformed += 1;
+            return None;
+        };
+        let hdr_len = split.transport().headers_len();
         let gso_size = usize::from(hdr.gso_size);
         if gso_size == 0 || hdr_len >= packet.len() {
             stats.malformed += 1;
@@ -370,9 +372,7 @@ fn send_ipv6_fragments(
         };
         let mut slots: ArrayVec<&mut [u8], MAX_SEGMENTS> = scratch.chunks_mut(slot).collect();
         let mut sizes = [0usize; MAX_SEGMENTS];
-        if split_superpacket(packet, hdr, partial, gso_size, &mut slots, &mut sizes, 0)
-            != Some(segments)
-        {
+        if split.run(packet, gso_size, &mut slots, &mut sizes, 0) != Some(segments) {
             stats.malformed += 1;
             return None;
         }
@@ -390,37 +390,49 @@ struct Segments<'a> {
     scratch: &'a mut [u8],
 }
 
-/// Cut a superpacket into segments of `gso_size` bytes of payload each,
-/// with headers, at `offset` into each of `slots`, recording their sizes
-/// in `sizes`. Returns the number of segments, or `None` if the
-/// superpacket is malformed.
-fn split_superpacket(
-    packet: &mut [u8],
-    hdr: &VirtioNetHdr,
-    partial: Option<Transport>,
-    gso_size: usize,
-    slots: &mut [&mut [u8]],
-    sizes: &mut [usize],
-    offset: usize,
-) -> Option<usize> {
-    match partial {
-        Some(transport) => segment::split(packet, transport, gso_size, slots, sizes, offset),
-        #[cfg(target_os = "linux")]
-        None => gso_split(
-            packet,
-            (*hdr).into(),
-            slots,
-            sizes,
-            offset,
-            packet[0] >> 4 == 6,
-        )
-        .ok(),
-        // only devices with headers make superpackets, and only Linux has
-        // those
-        #[cfg(not(target_os = "linux"))]
-        None => {
-            let _ = (hdr, offset);
-            None
+/// How to cut a superpacket: at a transport header right after the IP
+/// header, leaving checksums partial, or after IPv6 extension headers,
+/// completing them (see `segment`).
+#[derive(Clone, Copy)]
+enum Split {
+    Partial(Transport),
+    Complete(Transport),
+}
+
+impl Split {
+    /// `None` if the superpacket is malformed, or its virtio-net header
+    /// doesn't match it. `partial` is `partial_checksum(hdr, packet)`.
+    fn of(hdr: &VirtioNetHdr, packet: &[u8], partial: Option<Transport>) -> Option<Split> {
+        if let Some(transport) = partial {
+            return Some(Split::Partial(transport));
+        }
+        let transport = Transport::parse_extended(packet)?;
+        matches_header(hdr, transport).then_some(Split::Complete(transport))
+    }
+
+    fn transport(self) -> Transport {
+        match self {
+            Split::Partial(t) | Split::Complete(t) => t,
+        }
+    }
+
+    /// Cut the superpacket into segments of `gso_size` bytes of payload
+    /// each, with headers, at `offset` into each of `slots`, recording their
+    /// sizes in `sizes`. Returns the number of segments, or `None` if the
+    /// superpacket is malformed.
+    fn run(
+        self,
+        packet: &[u8],
+        gso_size: usize,
+        slots: &mut [&mut [u8]],
+        sizes: &mut [usize],
+        offset: usize,
+    ) -> Option<usize> {
+        match self {
+            Split::Partial(t) => segment::split(packet, t, gso_size, slots, sizes, offset),
+            Split::Complete(t) => {
+                segment::split_complete(packet, t, gso_size, slots, sizes, offset)
+            }
         }
     }
 }
@@ -643,8 +655,12 @@ fn send_via(
 
     // a superpacket: hdr_len bytes of headers, then the payload, which is
     // cut into gso_size chunks. The kernel's hdr_len may cover more than the
-    // headers, so take it from the packet where we can.
-    let hdr_len = partial.map_or(usize::from(hdr.hdr_len), Transport::headers_len);
+    // headers, so take it from the packet.
+    let Some(split) = Split::of(hdr, packet, partial) else {
+        stats.malformed += 1;
+        return None;
+    };
+    let hdr_len = split.transport().headers_len();
     let gso_size = usize::from(hdr.gso_size);
     if gso_size == 0 || hdr_len >= packet.len() {
         stats.malformed += 1;
@@ -667,9 +683,8 @@ fn send_via(
         stats.malformed += 1;
         return None;
     }
-    // every slot is allocated at full size, since gso_split requires that
-    // even for the last segment (and it keeps this simple); the last record
-    // is shrunk afterwards
+    // every slot is allocated at full size, even for the last segment (it
+    // keeps this simple); the last record is shrunk afterwards
     let mut lens = ArrayVec::<usize, MAX_GROUPS>::new();
     let mut remaining = segments;
     while remaining > 0 {
@@ -703,10 +718,8 @@ fn send_via(
         slots.extend(datagrams.chunks_mut(full_slot));
     }
     let mut sizes = [0usize; MAX_SEGMENTS];
-    let split = split_superpacket(
+    let split = split.run(
         packet,
-        hdr,
-        partial,
         gso_size,
         &mut slots[..],
         &mut sizes[..],
@@ -834,8 +847,8 @@ fn largest_packet(hdr: &VirtioNetHdr, packet: &[u8]) -> usize {
     if hdr.gso_type & !VIRTIO_NET_HDR_GSO_ECN == VIRTIO_NET_HDR_GSO_NONE {
         packet.len()
     } else {
-        let headers =
-            partial_checksum(hdr, packet).map_or(usize::from(hdr.hdr_len), Transport::headers_len);
+        let headers = Split::of(hdr, packet, partial_checksum(hdr, packet))
+            .map_or(usize::from(hdr.hdr_len), |s| s.transport().headers_len());
         headers + usize::from(hdr.gso_size)
     }
 }
@@ -847,18 +860,24 @@ fn largest_packet(hdr: &VirtioNetHdr, packet: &[u8]) -> usize {
 /// completed, or the packet is malformed.
 fn partial_checksum(hdr: &VirtioNetHdr, packet: &[u8]) -> Option<Transport> {
     let transport = Transport::parse(packet)?;
+    matches_header(hdr, transport).then_some(transport)
+}
+
+/// Whether the kernel left the checksum of `transport` to us, and the GSO
+/// type (if any) matches it.
+fn matches_header(hdr: &VirtioNetHdr, transport: Transport) -> bool {
     let expected_gso = match transport.proto {
         IPPROTO_TCP if transport.is_ipv4() => VIRTIO_NET_HDR_GSO_TCPV4,
         IPPROTO_TCP => VIRTIO_NET_HDR_GSO_TCPV6,
         IPPROTO_UDP => VIRTIO_NET_HDR_GSO_UDP_L4,
-        _ => return None,
+        _ => return false,
     };
     let gso_type = hdr.gso_type & !VIRTIO_NET_HDR_GSO_ECN;
     let at_checksum = hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0
         && usize::from(hdr.csum_start) == transport.ip_len
         && usize::from(hdr.csum_offset) == transport.csum_offset();
     let gso_ok = gso_type == VIRTIO_NET_HDR_GSO_NONE || gso_type == expected_gso;
-    (at_checksum && gso_ok).then_some(transport)
+    at_checksum && gso_ok
 }
 
 /// Write a packet back into TUN (an ICMP error for a local application)
@@ -1319,14 +1338,15 @@ mod tests {
         assert!(checksum_valid_after_extension(&got[0].1));
     }
 
-    // with extension headers, tun-rs splits it: only Linux devices make
-    // superpackets
-    #[cfg(target_os = "linux")]
     #[test]
     fn splits_with_extension_headers() {
         let mut s = setup();
         let (mut hdr, packet) = tcp_superpacket(&[7u8; 3000], 1000);
-        let packet = with_hop_by_hop(&packet);
+        let mut packet = with_hop_by_hop(&packet);
+        // the kernel's partial sum, over the whole superpacket's length
+        let l4_len = packet.len() - IPV6_HEADER_LEN - 8;
+        let partial = fold(pseudo_header_sum(&packet, 6, l4_len));
+        packet[64..66].copy_from_slice(&partial.to_be_bytes());
         hdr.csum_start += 8;
         hdr.hdr_len += 8;
         run(&mut s, &[(hdr, packet)]);

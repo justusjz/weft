@@ -9,11 +9,20 @@
 //! so the kernel completes the checksum only if the packet leaves the host
 //! again. Other packets (other protocols, extension headers in front, IPv4
 //! fragments) keep complete checksums.
+//!
+//! Superpackets may also come with IPv6 extension headers in front; their
+//! segments get complete checksums (see `split_complete`).
 
 const IPV6_HEADER_LEN: usize = 40;
 const IPV4_MIN_HEADER_LEN: usize = 20;
 pub const IPPROTO_TCP: u8 = 6;
 pub const IPPROTO_UDP: u8 = 17;
+// IPv6 extension headers a superpacket may carry in front of TCP or UDP:
+// hop-by-hop options, routing, and destination options. Not fragment
+// headers, nor AH, which covers the payload.
+const IPPROTO_HOPOPTS: u8 = 0;
+const IPPROTO_ROUTING: u8 = 43;
+const IPPROTO_DSTOPTS: u8 = 60;
 const UDP_HEADER_LEN: usize = 8;
 
 const TCP_FIN: u8 = 0x01;
@@ -25,7 +34,9 @@ const TCP_CWR: u8 = 0x80;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Transport {
     pub proto: u8,
-    /// Length of the IP header in front: 40, or IPv4's with options.
+    pub ipv4: bool,
+    /// Length of the IP header in front: 40, or IPv4's with options (or,
+    /// from `parse_extended`, IPv6's with extension headers).
     pub ip_len: usize,
     /// Length of the TCP or UDP header.
     pub header_len: usize,
@@ -49,6 +60,27 @@ impl Transport {
         if ip_len < IPV4_MIN_HEADER_LEN {
             return None;
         }
+        Transport::at(packet, proto, ip_len)
+    }
+
+    /// Like `parse`, but an IPv6 packet's TCP or UDP header may also follow
+    /// hop-by-hop, routing or destination options headers. For superpackets,
+    /// which `split_complete` cuts.
+    pub fn parse_extended(packet: &[u8]) -> Option<Transport> {
+        if packet.first()? >> 4 != 6 || packet.len() < IPV6_HEADER_LEN {
+            return Transport::parse(packet);
+        }
+        let (mut proto, mut ip_len) = (packet[6], IPV6_HEADER_LEN);
+        while let IPPROTO_HOPOPTS | IPPROTO_ROUTING | IPPROTO_DSTOPTS = proto {
+            let header = packet.get(ip_len..ip_len + 2)?;
+            proto = header[0];
+            ip_len += (usize::from(header[1]) + 1) * 8;
+        }
+        Transport::at(packet, proto, ip_len)
+    }
+
+    /// The TCP or UDP header (`proto`) at `ip_len` into `packet`.
+    fn at(packet: &[u8], proto: u8, ip_len: usize) -> Option<Transport> {
         let l4 = packet.get(ip_len..)?;
         let (header_len, min) = match proto {
             IPPROTO_TCP if l4.len() >= 20 => (usize::from(l4[12] >> 4) * 4, 20),
@@ -57,13 +89,14 @@ impl Transport {
         };
         (header_len >= min && header_len <= l4.len()).then_some(Transport {
             proto,
+            ipv4: packet[0] >> 4 == 4,
             ip_len,
             header_len,
         })
     }
 
     pub fn is_ipv4(self) -> bool {
-        self.ip_len != IPV6_HEADER_LEN
+        self.ipv4
     }
 
     /// Offset of the checksum field within the transport header.
@@ -97,14 +130,15 @@ pub fn set_ipv4_header_checksum(packet: &mut [u8]) {
     packet[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
 }
 
-/// Set the length fields of an IP packet's header to `len` bytes in all,
-/// `ip_len` of them the IP header. For IPv4, also the header checksum.
-pub fn set_ip_length(packet: &mut [u8], ip_len: usize, len: usize) {
+/// Set the length field of an IP packet's header to `len` bytes in all.
+/// For IPv4, also the header checksum.
+pub fn set_ip_length(packet: &mut [u8], len: usize) {
     if packet[0] >> 4 == 4 {
         packet[2..4].copy_from_slice(&(len as u16).to_be_bytes());
         set_ipv4_header_checksum(packet);
     } else {
-        packet[4..6].copy_from_slice(&((len - ip_len) as u16).to_be_bytes());
+        // IPv6's payload length counts extension headers too
+        packet[4..6].copy_from_slice(&((len - IPV6_HEADER_LEN) as u16).to_be_bytes());
     }
 }
 
@@ -189,7 +223,7 @@ pub fn split(
         if let Some(id) = id {
             out[4..6].copy_from_slice(&id.wrapping_add(i as u16).to_be_bytes());
         }
-        set_ip_length(out, l4, len);
+        set_ip_length(out, len);
         match seq {
             Some(seq) => {
                 let seq = seq.wrapping_add((i * gso_size) as u32);
@@ -207,6 +241,49 @@ pub fn split(
         }
         set_partial_checksum(out, transport);
         sizes[i] = len;
+    }
+    Some(count)
+}
+
+/// Like `split`, but completing every segment's checksum: for superpackets
+/// with IPv6 extension headers (see `Transport::parse_extended`), whose
+/// checksums the receiver doesn't leave partial.
+///
+/// The checksum field of the superpacket must hold the kernel's partial
+/// sum, over the pseudo-header with the superpacket's transport length.
+/// Each segment's is adjusted to its own length, like Linux's GSO does: the
+/// addresses stay as the kernel summed them, which matters with a routing
+/// header, whose final destination is in the pseudo-header rather than the
+/// IPv6 destination.
+pub fn split_complete(
+    packet: &[u8],
+    transport: Transport,
+    gso_size: usize,
+    slots: &mut [&mut [u8]],
+    sizes: &mut [usize],
+    offset: usize,
+) -> Option<usize> {
+    let at = transport.csum_at();
+    let field = u16::from_be_bytes(packet.get(at..at + 2)?.try_into().unwrap());
+    let total_l4 = packet.len() - transport.ip_len;
+    let count = split(packet, transport, gso_size, slots, sizes, offset)?;
+    for (slot, &len) in slots.iter_mut().zip(&sizes[..count]) {
+        let out = &mut slot[offset..offset + len];
+        let l4_len = len - transport.ip_len;
+        // ones' complement: subtract the old length by adding its complement
+        let sum = u64::from(field)
+            + u64::from(!(total_l4 >> 16) as u16)
+            + u64::from(!(total_l4 as u16))
+            + (l4_len >> 16) as u64
+            + u64::from(l4_len as u16);
+        out[at..at + 2].fill(0);
+        // a computed 0 is sent as 0xffff (required for UDP, where 0 means
+        // "no checksum")
+        let checksum = match checksum(&out[transport.ip_len..], sum) {
+            0 => 0xffff,
+            c => c,
+        };
+        out[at..at + 2].copy_from_slice(&checksum.to_be_bytes());
     }
     Some(count)
 }
@@ -284,7 +361,7 @@ pub fn fragment_ipv4(packet: &[u8], mtu: usize, mut emit: impl FnMut(&mut [u8]))
         let field = (((offset + at) / 8) as u16) | if last && !more { 0 } else { 0x2000 };
         out[6..8].copy_from_slice(&field.to_be_bytes());
         out[header..].copy_from_slice(&data[at..at + len]);
-        set_ip_length(out, header, header + len);
+        set_ip_length(out, header + len);
         emit(out);
         at += len;
     }
@@ -324,6 +401,81 @@ mod tests {
         tcp[12] = 4 << 4;
         assert!(Transport::parse(&ipv6(IPPROTO_TCP, &tcp)).is_none());
         assert!(Transport::parse(&ipv6(0, &tcp)).is_none());
+    }
+
+    /// IPv6 `transport` behind extension headers, each given as its next
+    /// header field's value and length in 8-byte units (beyond the first 8).
+    fn with_extensions(proto: u8, extensions: &[(u8, u8)], transport: &[u8]) -> Vec<u8> {
+        let mut l4 = Vec::new();
+        for (i, &(_, units)) in extensions.iter().enumerate() {
+            let next = extensions.get(i + 1).map_or(proto, |e| e.0);
+            let mut header = vec![0u8; (usize::from(units) + 1) * 8];
+            header[0] = next;
+            header[1] = units;
+            l4.extend_from_slice(&header);
+        }
+        l4.extend_from_slice(transport);
+        ipv6(extensions.first().map_or(proto, |e| e.0), &l4)
+    }
+
+    #[test]
+    fn parses_after_extension_headers() {
+        let mut tcp = vec![0u8; 20];
+        tcp[12] = 5 << 4;
+        let exts = [(IPPROTO_HOPOPTS, 0), (IPPROTO_DSTOPTS, 1)];
+        let p = with_extensions(IPPROTO_TCP, &exts, &tcp);
+        assert!(Transport::parse(&p).is_none());
+        let t = Transport::parse_extended(&p).unwrap();
+        assert_eq!((t.proto, t.ip_len, t.header_len), (IPPROTO_TCP, 64, 20));
+        assert!(!t.is_ipv4());
+        // without extension headers, the same as `parse`
+        let plain = ipv6(IPPROTO_TCP, &tcp);
+        assert_eq!(Transport::parse_extended(&plain), Transport::parse(&plain));
+        // a fragment header, AH, a truncated chain
+        let fragment = with_extensions(IPPROTO_TCP, &[(IPPROTO_ROUTING, 0), (44, 0)], &tcp);
+        assert!(Transport::parse_extended(&fragment).is_none());
+        let ah = with_extensions(IPPROTO_TCP, &[(51, 1)], &tcp);
+        assert!(Transport::parse_extended(&ah).is_none());
+        assert!(Transport::parse_extended(&p[..60]).is_none());
+        assert!(Transport::parse_extended(&p[..41]).is_none());
+    }
+
+    #[test]
+    fn completes_checksums_after_extension_headers() {
+        let mut udp = vec![0u8; 8];
+        udp.extend((0..251u32).map(|i| i as u8));
+        let mut p = with_extensions(IPPROTO_UDP, &[(IPPROTO_ROUTING, 2)], &udp);
+        let t = Transport::parse_extended(&p).unwrap();
+        assert_eq!(t.ip_len, 64);
+        // with a routing header, the pseudo-header holds the final
+        // destination, not the IPv6 destination
+        let with_final = |packet: &[u8]| {
+            let mut copy = packet.to_vec();
+            copy[24..40].copy_from_slice(&[0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]);
+            copy
+        };
+        let total = p.len() - 64;
+        let partial = pseudo_header_sum(&with_final(&p), IPPROTO_UDP, total);
+        p[70..72].copy_from_slice(&partial.to_be_bytes());
+        let mut bufs = vec![vec![0u8; 2 + 72 + 100]; 3];
+        let mut slots: Vec<&mut [u8]> = bufs.iter_mut().map(|b| &mut b[..]).collect();
+        let mut sizes = [0; 3];
+        assert_eq!(
+            split_complete(&p, t, 100, &mut slots, &mut sizes, 2),
+            Some(3)
+        );
+        assert_eq!(sizes, [172, 172, 123]);
+        for (i, buf) in bufs.iter().enumerate() {
+            let s = &buf[2..2 + sizes[i]];
+            let l4_len = sizes[i] - 64;
+            // the payload length counts the routing header
+            assert_eq!(u16::from_be_bytes([s[4], s[5]]) as usize, sizes[i] - 40);
+            assert_eq!(u16::from_be_bytes([s[68], s[69]]) as usize, l4_len);
+            assert_eq!(&s[40..64], &p[40..64]);
+            let pseudo = pseudo_header_sum(&with_final(s), IPPROTO_UDP, l4_len);
+            assert_eq!(checksum(&s[64..], u64::from(pseudo)), 0, "segment {i}");
+            assert_eq!(&s[72..], &udp[8 + i * 100..(8 + (i + 1) * 100).min(259)]);
+        }
     }
 
     #[test]

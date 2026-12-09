@@ -1,8 +1,7 @@
 //! The virtio-net header in front of every TUN read and write (`struct
 //! virtio_net_hdr`, without `num_buffers`), in the host's byte order.
-//!
-//! Our own, rather than tun-rs's, since tun-rs only has it on Linux: on
-//! Android, the TUN thread adds a zeroed one to every packet (see `tun`).
+//! On Android, the TUN thread adds a zeroed one to every packet (see
+//! `tun`).
 
 use std::io;
 
@@ -55,28 +54,12 @@ impl VirtioNetHdr {
     }
 }
 
-/// For tun-rs's `gso_split`.
-#[cfg(target_os = "linux")]
-impl From<VirtioNetHdr> for tun_rs::VirtioNetHdr {
-    fn from(h: VirtioNetHdr) -> tun_rs::VirtioNetHdr {
-        tun_rs::VirtioNetHdr {
-            flags: h.flags,
-            gso_type: h.gso_type,
-            hdr_len: h.hdr_len,
-            gso_size: h.gso_size,
-            csum_start: h.csum_start,
-            csum_offset: h.csum_offset,
-        }
-    }
-}
-
-// tun-rs is only a dependency on Linux
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn roundtrip_matches_tun_rs() {
+    fn layout() {
         let h = VirtioNetHdr {
             flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
             gso_type: VIRTIO_NET_HDR_GSO_TCPV6,
@@ -86,18 +69,10 @@ mod tests {
             csum_offset: 16,
         };
         let bytes = h.encode();
+        let ne = |v: u16| v.to_ne_bytes();
+        let expected = [[1, 4], ne(60), ne(1400), ne(40), ne(16)].concat();
+        assert_eq!(bytes[..], expected[..]);
         assert_eq!(VirtioNetHdr::decode(&bytes).unwrap(), h);
-        let theirs = tun_rs::VirtioNetHdr::decode(&bytes).unwrap();
-        assert_eq!(
-            (
-                theirs.flags,
-                theirs.gso_type,
-                theirs.hdr_len,
-                theirs.gso_size
-            ),
-            (h.flags, h.gso_type, h.hdr_len, h.gso_size)
-        );
-        assert_eq!((theirs.csum_start, theirs.csum_offset), (40, 16));
         assert!(VirtioNetHdr::decode(&bytes[..9]).is_err());
     }
 }
