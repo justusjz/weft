@@ -89,8 +89,7 @@ purpose: finding peers, NAT traversal, relays, a firewall by identity, and certi
 networks too large to list every peer on every node. WireGuard, on the other hand, is in the Linux
 kernel and on every platform, its protocol has been formally analysed, it's a fraction of Weft's
 size, and it's far more mature. Its key exchange isn't post-quantum, though a pre-shared key can
-add that (for example with Rosenpass). If plain point-to-point tunnels are all you need,
-WireGuard is the simpler choice.
+add that (for example with Rosenpass).
 
 ## What It Isn't
 
