@@ -8,7 +8,6 @@
 
 use std::{net::Ipv6Addr, sync::Arc};
 
-use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -19,7 +18,7 @@ use crate::{
         sign::SigningKey,
     },
     dataplane::aead::AeadAlgorithm,
-    util::cbor,
+    util::cbor::Value,
 };
 
 const VERSION: u64 = 1;
@@ -34,9 +33,9 @@ const INITIATOR_CONTEXT: &[u8] = b"weft handshake v1 initiator";
 // can add or strip fields on the way. The outer map of message 2 and
 // message 3 aren't covered by a signature by themselves, so they stay
 // strict: no unknown fields, and only the deterministic encoding (RFC 8949,
-// section 4.2.1), which is what `encode` produces.
+// section 4.2.1), which is what `encode` produces. All maps must have
+// distinct text keys (`Value::fields`).
 
-#[derive(Serialize, Deserialize)]
 struct Message1 {
     version: u64,
     suite: u16,
@@ -44,59 +43,148 @@ struct Message1 {
     timestamp: u64,
     tunnel_id: u32,
     /// The overlay address the initiator wants to reach (16 bytes).
-    #[serde(with = "serde_bytes")]
     responder: Vec<u8>,
     /// The ID of the initiator's PSK (8 bytes), or empty.
-    #[serde(with = "serde_bytes")]
     psk_id: Vec<u8>,
-    #[serde(with = "serde_bytes")]
     ephemeral_key: Vec<u8>,
-    #[serde(with = "serde_bytes")]
     certificate: Vec<u8>,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Message2 {
-    #[serde(with = "serde_bytes")]
     body: Vec<u8>,
-    #[serde(with = "serde_bytes")]
     signature: Vec<u8>,
 }
 
-#[derive(Serialize, Deserialize)]
 struct Body2 {
     aead: u16,
     tunnel_id: u32,
-    #[serde(with = "serde_bytes")]
     ciphertext: Vec<u8>,
-    #[serde(with = "serde_bytes")]
     certificate: Vec<u8>,
     /// Whether the responder used the initiator's PSK.
     psk: bool,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Message3 {
-    #[serde(with = "serde_bytes")]
     signature: Vec<u8>,
 }
 
-fn encode<T: Serialize>(value: &T) -> Vec<u8> {
-    let mut out = Vec::new();
-    ciborium::into_writer(value, &mut out).expect("CBOR encoding into a Vec can't fail");
-    out
+/// A message (or the body of message 2) and its CBOR map.
+trait Wire: Sized {
+    fn to_value(&self) -> Value<'_>;
+    /// `None` if a field is missing or has the wrong type, or (for the
+    /// strict maps) there are unknown fields.
+    fn from_value(value: &Value) -> Option<Self>;
 }
 
-fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, HandshakeError> {
-    cbor::decode(bytes).ok_or(HandshakeError::Malformed)
+impl Wire for Message1 {
+    fn to_value(&self) -> Value<'_> {
+        Value::map([
+            ("version", self.version.into()),
+            ("suite", u64::from(self.suite).into()),
+            (
+                "aeads",
+                Value::Array(self.aeads.iter().map(|&a| u64::from(a).into()).collect()),
+            ),
+            ("timestamp", self.timestamp.into()),
+            ("tunnel_id", u64::from(self.tunnel_id).into()),
+            ("responder", self.responder.as_slice().into()),
+            ("psk_id", self.psk_id.as_slice().into()),
+            ("ephemeral_key", self.ephemeral_key.as_slice().into()),
+            ("certificate", self.certificate.as_slice().into()),
+        ])
+    }
+
+    fn from_value(value: &Value) -> Option<Message1> {
+        let f = value.fields()?;
+        Some(Message1 {
+            version: f.get("version")?.as_uint()?,
+            suite: f.get("suite")?.as_uint()?,
+            aeads: f
+                .get("aeads")?
+                .as_array()?
+                .iter()
+                .map(Value::as_uint)
+                .collect::<Option<_>>()?,
+            timestamp: f.get("timestamp")?.as_uint()?,
+            tunnel_id: f.get("tunnel_id")?.as_uint()?,
+            responder: f.get("responder")?.as_bytes()?.to_vec(),
+            psk_id: f.get("psk_id")?.as_bytes()?.to_vec(),
+            ephemeral_key: f.get("ephemeral_key")?.as_bytes()?.to_vec(),
+            certificate: f.get("certificate")?.as_bytes()?.to_vec(),
+        })
+    }
 }
 
-/// Decode a message that ignores unknown fields (message 1, or the body of
-/// message 2) from its decoded CBOR value (see `cbor::from_map`).
-fn from_map<T: serde::de::DeserializeOwned>(value: &ciborium::Value) -> Result<T, HandshakeError> {
-    cbor::from_map(value).ok_or(HandshakeError::Malformed)
+impl Wire for Message2 {
+    fn to_value(&self) -> Value<'_> {
+        Value::map([
+            ("body", self.body.as_slice().into()),
+            ("signature", self.signature.as_slice().into()),
+        ])
+    }
+
+    fn from_value(value: &Value) -> Option<Message2> {
+        let f = value.fields().filter(|f| f.only(&["body", "signature"]))?;
+        Some(Message2 {
+            body: f.get("body")?.as_bytes()?.to_vec(),
+            signature: f.get("signature")?.as_bytes()?.to_vec(),
+        })
+    }
+}
+
+impl Wire for Body2 {
+    fn to_value(&self) -> Value<'_> {
+        Value::map([
+            ("aead", u64::from(self.aead).into()),
+            ("tunnel_id", u64::from(self.tunnel_id).into()),
+            ("ciphertext", self.ciphertext.as_slice().into()),
+            ("certificate", self.certificate.as_slice().into()),
+            ("psk", self.psk.into()),
+        ])
+    }
+
+    fn from_value(value: &Value) -> Option<Body2> {
+        let f = value.fields()?;
+        Some(Body2 {
+            aead: f.get("aead")?.as_uint()?,
+            tunnel_id: f.get("tunnel_id")?.as_uint()?,
+            ciphertext: f.get("ciphertext")?.as_bytes()?.to_vec(),
+            certificate: f.get("certificate")?.as_bytes()?.to_vec(),
+            psk: f.get("psk")?.as_bool()?,
+        })
+    }
+}
+
+impl Wire for Message3 {
+    fn to_value(&self) -> Value<'_> {
+        Value::map([("signature", self.signature.as_slice().into())])
+    }
+
+    fn from_value(value: &Value) -> Option<Message3> {
+        let f = value.fields().filter(|f| f.only(&["signature"]))?;
+        Some(Message3 {
+            signature: f.get("signature")?.as_bytes()?.to_vec(),
+        })
+    }
+}
+
+/// The deterministic encoding (see `cbor`).
+fn encode<T: Wire>(message: &T) -> Vec<u8> {
+    message.to_value().encode()
+}
+
+/// Decode a message that may ignore unknown fields: message 1, or the body
+/// of message 2. Its keys may come in any order.
+fn decode<T: Wire>(bytes: &[u8]) -> Result<T, HandshakeError> {
+    let value = Value::decode(bytes).ok_or(HandshakeError::Malformed)?;
+    T::from_value(&value).ok_or(HandshakeError::Malformed)
+}
+
+/// Decode a strict message: the outer map of message 2, or message 3. Only
+/// the deterministic encoding, so that it can't be re-encoded on the way.
+fn decode_deterministic<T: Wire>(bytes: &[u8]) -> Result<T, HandshakeError> {
+    let value = Value::decode_deterministic(bytes).ok_or(HandshakeError::Malformed)?;
+    T::from_value(&value).ok_or(HandshakeError::Malformed)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -291,14 +379,11 @@ impl Initiator {
         message_2: &[u8],
         now: u64,
     ) -> Result<(Vec<u8>, Established), HandshakeError> {
-        let outer: Message2 = decode(message_2)?;
         // the transcript covers the bytes, the signature only the body:
         // another encoding of the same map would pass the signature check,
         // and fail message 3 at the responder
-        if encode(&outer) != message_2 {
-            return Err(HandshakeError::Malformed);
-        }
-        let body: Body2 = from_map(&decode(&outer.body)?)?;
+        let outer: Message2 = decode_deterministic(message_2)?;
+        let body: Body2 = decode(&outer.body)?;
         let peer = verify_certificate(&body.certificate, identity, now)?;
         // we may know the peer by any of its addresses
         if !peer.tbs().has_address(self.peer) {
@@ -381,15 +466,15 @@ pub fn respond(
     allocate: impl FnOnce() -> Option<u32>,
 ) -> Result<(Responder, Vec<u8>), HandshakeError> {
     // check the version first, so that a newer format is reported as such
-    let value: ciborium::Value = decode(message_1)?;
+    let value = Value::decode(message_1).ok_or(HandshakeError::Malformed)?;
     let version = value
         .as_map()
         .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some("version")))
-        .and_then(|(_, v)| v.as_integer());
-    if version.is_none_or(|v| u64::try_from(v) != Ok(VERSION)) {
+        .and_then(|(_, v)| v.as_uint::<u64>());
+    if version != Some(VERSION) {
         return Err(HandshakeError::UnknownVersion);
     }
-    let m1: Message1 = from_map(&value)?;
+    let m1 = Message1::from_value(&value).ok_or(HandshakeError::Malformed)?;
     let suite = Suite::from_id(m1.suite)
         .filter(|s| identity.accepted_suites.contains(s))
         .ok_or(HandshakeError::SuiteNotAccepted)?;
@@ -462,10 +547,7 @@ impl Responder {
     /// Process message 3. Returns the tunnel; the responder may send data
     /// from now on.
     pub fn handle_message_3(self, message_3: &[u8]) -> Result<Established, HandshakeError> {
-        let m3: Message3 = decode(message_3)?;
-        if encode(&m3) != message_3 {
-            return Err(HandshakeError::Malformed);
-        }
+        let m3: Message3 = decode_deterministic(message_3)?;
         let transcript_hash = self.suite.hash(&[&self.message_1, &self.message_2]);
         if !self
             .peer

@@ -381,29 +381,22 @@ fn responder_checks_message_3() {
 fn messages_use_byte_strings() {
     let p = pair();
     let (_, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
-    let value: ciborium::Value = ciborium::from_reader(m1.as_slice()).unwrap();
-    let field = |name: &str| {
-        value
-            .as_map()
-            .unwrap()
-            .iter()
-            .find(|(k, _)| k.as_text() == Some(name))
-            .unwrap()
-            .1
-            .clone()
-    };
-    assert!(field("ephemeral_key").is_bytes());
-    assert!(field("certificate").is_bytes());
-    assert!(field("psk_id").is_bytes());
+    let value = Value::decode(&m1).unwrap();
+    let fields = value.fields().unwrap();
+    for name in ["ephemeral_key", "certificate", "psk_id"] {
+        assert!(fields.get(name).unwrap().as_bytes().is_some(), "{name}");
+    }
 }
 
-/// `value` (a map) with `(key, 1)` added.
-fn with_field(value: &ciborium::Value, key: ciborium::Value) -> Vec<u8> {
-    let mut value = value.clone();
-    if let ciborium::Value::Map(m) = &mut value {
-        m.push((key, 1.into()));
-    }
-    encode(&value)
+/// `map` (an encoded map of fewer than 23 entries) with `(key, 1)` added at
+/// the end, by hand: also a key it has already.
+fn with_field(map: &[u8], key: Value) -> Vec<u8> {
+    assert!(map[0] >= 0xa0 && map[0] < 0xa0 + 23);
+    let mut out = vec![map[0] + 1];
+    out.extend_from_slice(&map[1..]);
+    key.encode_into(&mut out);
+    out.push(0x01);
+    out
 }
 
 /// Message 1 and the body of message 2 ignore unknown text keys, which later
@@ -412,8 +405,7 @@ fn with_field(value: &ciborium::Value, key: ciborium::Value) -> Vec<u8> {
 fn unknown_fields_in_signed_messages_are_ignored() {
     let p = pair();
     let (initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
-    let value: ciborium::Value = decode(&m1).unwrap();
-    let extended = with_field(&value, "extension".into());
+    let extended = with_field(&m1, "extension".into());
     let (_, m2) = respond(&p.b, &extended, NOW, allow_all, || Some(2)).unwrap();
     // added on the way: the responder signed a different message 1
     assert_eq!(
@@ -422,12 +414,7 @@ fn unknown_fields_in_signed_messages_are_ignored() {
     );
     // integer keys (serde would read them as field indices), and duplicate
     // keys, are malformed
-    let extended: ciborium::Value = decode(&extended).unwrap();
-    for key in [
-        ciborium::Value::from(10),
-        "version".into(),
-        "extension".into(),
-    ] {
+    for key in [Value::Uint(10), "version".into(), "extension".into()] {
         assert_eq!(
             reject(&p.b, &with_field(&extended, key), true),
             HandshakeError::Malformed
@@ -437,7 +424,7 @@ fn unknown_fields_in_signed_messages_are_ignored() {
     // the same for the body of message 2, signed by the responder
     let extend_body = |m1: &[u8], m2: &[u8], sign: bool| {
         let outer: Message2 = decode(m2).unwrap();
-        let body = with_field(&decode(&outer.body).unwrap(), "extension".into());
+        let body = with_field(&outer.body, "extension".into());
         let signature = if sign {
             p.b.key.sign(RESPONDER_CONTEXT, &SUITE.hash(&[m1, &body]))
         } else {
@@ -460,10 +447,18 @@ fn unknown_fields_in_signed_messages_are_ignored() {
     );
 
     // the outer map of message 2, and message 3, aren't signed by
-    // themselves, so they stay strict
+    // themselves, so they stay strict: an unknown field is malformed, even
+    // in the deterministic encoding
+    let with_sorted_field = |message: &[u8]| {
+        let Value::Map(mut pairs) = Value::decode(message).unwrap() else {
+            panic!("not a map");
+        };
+        pairs.push(("extension".into(), Value::Uint(1)));
+        Value::Map(pairs).encode()
+    };
     let (initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
     let (_, m2) = respond(&p.b, &m1, NOW, allow_all, || Some(2)).unwrap();
-    let extended = with_field(&decode(&m2).unwrap(), "extension".into());
+    let extended = with_sorted_field(&m2);
     assert_eq!(
         initiator.handle_message_2(&p.a, &extended, NOW).err(),
         Some(HandshakeError::Malformed)
@@ -471,7 +466,7 @@ fn unknown_fields_in_signed_messages_are_ignored() {
     let (initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
     let (responder, m2) = respond(&p.b, &m1, NOW, allow_all, || Some(2)).unwrap();
     let (m3, _) = initiator.handle_message_2(&p.a, &m2, NOW).unwrap();
-    let extended = with_field(&decode(&m3).unwrap(), "extension".into());
+    let extended = with_sorted_field(&m3);
     assert_eq!(
         responder.handle_message_3(&extended).err(),
         Some(HandshakeError::Malformed)
@@ -782,11 +777,6 @@ fn only_the_deterministic_encoding_of_unsigned_maps_is_accepted() {
     let p = pair();
     let (initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 11, NOW);
     let (responder, m2) = respond(&p.b, &m1, NOW, allow_all, || Some(22)).unwrap();
-    let encode = |v: &ciborium::Value| {
-        let mut out = Vec::new();
-        ciborium::into_writer(v, &mut out).unwrap();
-        out
-    };
     // a byte string at the end with its 2-byte length (0x59) in the 4-byte
     // form (0x5a): longer than needed
     let longer_length = |m: &[u8], len: usize| {
@@ -795,14 +785,19 @@ fn only_the_deterministic_encoding_of_unsigned_maps_is_accepted() {
         [&m[..at], &[0x5a, 0, 0], &m[at + 1..]].concat()
     };
     // message 2: the keys the other way round, or a longer length
-    let outer: ciborium::Value = cbor::decode(&m2).unwrap();
-    let mut entries = outer.into_map().unwrap();
-    entries.reverse();
-    let reordered = encode(&ciborium::Value::Map(entries));
-    let signature_len = cbor::decode::<Message2>(&m2).unwrap().signature.len();
+    let outer: Message2 = decode(&m2).unwrap();
+    let mut reordered = vec![0xa2];
+    Value::from("signature").encode_into(&mut reordered);
+    Value::from(outer.signature.as_slice()).encode_into(&mut reordered);
+    Value::from("body").encode_into(&mut reordered);
+    Value::from(outer.body.as_slice()).encode_into(&mut reordered);
+    let signature_len = outer.signature.len();
     let longer = longer_length(&m2, signature_len);
+    // the keys out of order still decode where that's allowed; a longer
+    // length never does
+    assert!(Value::decode(&reordered).is_some());
+    assert!(Value::decode(&longer).is_none());
     for bad in [reordered, longer] {
-        assert!(cbor::decode::<ciborium::Value>(&bad).is_some());
         let (i, _) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 11, NOW);
         // (a different message 1, but the encoding is checked first)
         assert!(matches!(
@@ -818,5 +813,63 @@ fn only_the_deterministic_encoding_of_unsigned_maps_is_accepted() {
         responder2.handle_message_3(&longer),
         Err(HandshakeError::Malformed)
     ));
+    assert!(responder.handle_message_3(&m3).is_ok());
+}
+
+/// `map` (encoded) with its fields in `order`, as nodes up to 0.1.6
+/// encoded them (with ciborium, in the order of the struct's fields).
+fn in_field_order(map: &[u8], order: &[&str]) -> Vec<u8> {
+    let value = Value::decode(map).unwrap();
+    let fields = value.fields().unwrap();
+    assert_eq!(fields.iter().count(), order.len());
+    let mut out = vec![0xa0 + order.len() as u8];
+    for name in order {
+        Value::from(*name).encode_into(&mut out);
+        fields.get(name).unwrap().encode_into(&mut out);
+    }
+    out
+}
+
+/// Message 1 and the body of message 2 from nodes up to 0.1.6, with their
+/// keys in field order rather than sorted, still work.
+#[test]
+fn messages_in_the_old_field_order() {
+    let p = pair();
+    let (mut initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
+    let old_m1 = in_field_order(
+        &m1,
+        &[
+            "version",
+            "suite",
+            "aeads",
+            "timestamp",
+            "tunnel_id",
+            "responder",
+            "psk_id",
+            "ephemeral_key",
+            "certificate",
+        ],
+    );
+    assert_ne!(old_m1, m1);
+    assert!(Value::decode_deterministic(&old_m1).is_none());
+    initiator.message_1 = old_m1.clone();
+    let (responder, m2) = respond(&p.b, &old_m1, NOW, allow_all, || Some(2)).unwrap();
+    // the body as an old responder wrote it, signed again
+    let outer: Message2 = decode(&m2).unwrap();
+    let body = in_field_order(
+        &outer.body,
+        &["aead", "tunnel_id", "ciphertext", "certificate", "psk"],
+    );
+    assert_ne!(body, outer.body);
+    let signature =
+        p.b.key
+            .sign(RESPONDER_CONTEXT, &SUITE.hash(&[&old_m1, &body]));
+    let old_m2 = encode(&Message2 { body, signature });
+    let (m3, established) = initiator.handle_message_2(&p.a, &old_m2, NOW).unwrap();
+    assert_eq!(established.remote_tunnel_id, 2);
+    // the responder hashes the message 2 it sent: here, give it the one the
+    // initiator got
+    let mut responder = responder;
+    responder.message_2 = old_m2;
     assert!(responder.handle_message_3(&m3).is_ok());
 }
