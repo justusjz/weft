@@ -9,6 +9,14 @@
 //! Seatbelt checks access when something is opened, so the descriptors the
 //! node already has (the utun device, the sockets, the channel to the
 //! parent, standard error) keep working.
+//!
+//! `sandbox_init` has been deprecated since macOS 10.8, with no replacement
+//! for a process that sandboxes itself (App Sandbox is the same mechanism,
+//! but set up by the system for a signed app from its start, which doesn't
+//! fit a node started by its own parent). Should a future macOS drop it,
+//! the call fails and so does the node's start: it never runs without its
+//! sandbox (`sandbox = false` is the way out). A macOS app would use a
+//! Network Extension instead.
 
 #![allow(unsafe_code)]
 

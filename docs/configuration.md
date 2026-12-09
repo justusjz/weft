@@ -156,7 +156,9 @@ On macOS (experimental, tested only in CI so far), the same holds for `lock_memo
 `false` (macOS encrypts its swap, so keys swapped out aren't readable from the disk). The sandbox
 works with two processes as on Linux: the node stops being root (it becomes `nobody`) and enters a
 Seatbelt profile (the mechanism behind macOS's app sandbox) that allows only sockets: no files, no
-programs; there is no log mode, so `sandbox` is `true` or `false`.
+programs; there is no log mode, so `sandbox` is `true` or `false`. macOS deprecated the call
+behind it (`sandbox_init`) long ago, though it still works and browsers still rely on it; should a
+future macOS drop it, the node refuses to start rather than run without its sandbox.
 Weft needs root for its TUN device, a `utun` device, named by the system unless `tun_name` says
 `utun` and a number; it sets its addresses, MTU and routes with `ifconfig` and `route`, and they
 go away with it. SIGHUP and `weft reload` reload the configuration as on Linux. macOS has no `SO_REUSEPORT` that

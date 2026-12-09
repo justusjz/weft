@@ -18,11 +18,12 @@ python=$(command -v python3 || command -v python)
 "$python" - "$out" >&2 <<'PY'
 import json, os, sys
 packages = json.load(open(sys.argv[1])).get("packages", [])
-crates = sorted(
+# once each: the Android app has the same crates in a library per ABI
+crates = sorted({
     p["name"] + " " + p.get("versionInfo", "")
     for p in packages
     if any(r.get("referenceLocator", "").startswith("pkg:cargo/") for r in p.get("externalRefs", []))
-)
+})
 print(f"{sys.argv[1]}: {len(crates)} crates")
 for crate in crates[:10]:
     print(f"  {crate}")
