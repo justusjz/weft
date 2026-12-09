@@ -45,6 +45,24 @@ pub fn message(data: &[u8]) {
     }
 }
 
+/// The CBOR codec: whatever decodes re-encodes deterministically, to
+/// bytes that decode to a value with the same encoding. Bytes that decode
+/// as the deterministic encoding are exactly what encoding gives.
+pub fn cbor(data: &[u8]) {
+    use crate::util::cbor::Value;
+    if let Some(value) = Value::decode(data) {
+        let encoded = value.encode();
+        assert_eq!(encoded.len(), value.encoded_len());
+        let again = Value::decode_deterministic(&encoded).expect("deterministic");
+        assert_eq!(again.encode(), encoded);
+        if Value::decode_deterministic(data).is_some() {
+            assert_eq!(encoded, data);
+        }
+    } else {
+        assert!(Value::decode_deterministic(data).is_none());
+    }
+}
+
 /// The firewall's view of an IP packet. The result goes through
 /// `black_box`: the parser is a pure function, and with its result unused,
 /// the compiler removed most of it (the first runs never got past the IPv6

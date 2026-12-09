@@ -110,3 +110,10 @@ path = "fuzz_targets/initiator.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "cbor"
+path = "fuzz_targets/cbor.rs"
+test = false
+doc = false
+bench = false
