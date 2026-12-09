@@ -5,9 +5,8 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
 use arrayvec::ArrayVec;
-use ciborium::Value;
 
-use crate::util::cbor;
+use crate::util::cbor::Value;
 
 /// The first payload byte of a control message.
 pub const PAYLOAD_TYPE: u8 = 0x10;
@@ -136,10 +135,10 @@ pub fn is_probe_ack(payload: &[u8]) -> bool {
 }
 
 fn decode_seq(value: Option<&Value>) -> Option<u32> {
-    u32::try_from(value?.as_integer()?).ok()
+    value?.as_uint()
 }
 
-fn encode_addr(addr: &SocketAddr) -> Value {
+fn encode_addr(addr: &SocketAddr) -> Value<'static> {
     let ip = match addr {
         SocketAddr::V4(a) => a.ip().to_ipv6_mapped(),
         SocketAddr::V6(a) => *a.ip(),
@@ -147,11 +146,11 @@ fn encode_addr(addr: &SocketAddr) -> Value {
     let mut bytes = Vec::with_capacity(ADDR_LEN);
     bytes.extend_from_slice(&ip.octets());
     bytes.extend_from_slice(&addr.port().to_be_bytes());
-    Value::Bytes(bytes)
+    bytes.into()
 }
 
 fn decode_addr(value: &Value) -> Option<SocketAddr> {
-    let bytes: &[u8; ADDR_LEN] = value.as_bytes()?.as_slice().try_into().ok()?;
+    let bytes: &[u8; ADDR_LEN] = value.as_bytes()?.try_into().ok()?;
     let ip = Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[..16]).unwrap());
     let port = u16::from_be_bytes([bytes[16], bytes[17]]);
     Some(match ip.to_ipv4_mapped() {
@@ -160,7 +159,7 @@ fn decode_addr(value: &Value) -> Option<SocketAddr> {
     })
 }
 
-fn encode_addrs(addrs: &[SocketAddr]) -> Value {
+fn encode_addrs(addrs: &[SocketAddr]) -> Value<'static> {
     Value::Array(addrs.iter().take(MAX_ADDRS).map(encode_addr).collect())
 }
 
@@ -187,12 +186,12 @@ pub fn is_usable(addr: &SocketAddr) -> bool {
         && ip != IpAddr::V4(Ipv4Addr::BROADCAST)
 }
 
-fn encode_overlays(overlays: &[Ipv6Addr]) -> Value {
+fn encode_overlays(overlays: &[Ipv6Addr]) -> Value<'static> {
     Value::Array(
         overlays
             .iter()
             .take(MAX_ADDRS)
-            .map(|o| Value::Bytes(o.octets().to_vec()))
+            .map(|o| o.octets().to_vec().into())
             .collect(),
     )
 }
@@ -211,7 +210,7 @@ fn decode_overlays(value: Option<&Value>) -> Option<Vec<Ipv6Addr>> {
 }
 
 fn decode_overlay(value: Option<&Value>) -> Option<Ipv6Addr> {
-    let bytes: [u8; 16] = value?.as_bytes()?.as_slice().try_into().ok()?;
+    let bytes: [u8; 16] = value?.as_bytes()?.try_into().ok()?;
     Some(Ipv6Addr::from(bytes))
 }
 
@@ -219,7 +218,7 @@ impl Message {
     /// The full payload, including the type byte.
     pub fn encode(&self) -> Vec<u8> {
         let mut fields = Vec::new();
-        let mut field = |key: u64, value: Value| fields.push((Value::from(key), value));
+        let mut field = |key: u64, value: Value<'static>| fields.push((Value::from(key), value));
         match self {
             Message::Report {
                 addrs,
@@ -232,12 +231,12 @@ impl Message {
                     field(KEY_RELAYS, encode_overlays(relays));
                 }
                 if let Some(interval) = interval {
-                    field(KEY_INTERVAL, (*interval).into());
+                    field(KEY_INTERVAL, u64::from(*interval).into());
                 }
             }
             Message::Query { overlay } => {
                 field(KEY_TYPE, TYPE_QUERY.into());
-                field(KEY_OVERLAY, Value::Bytes(overlay.octets().to_vec()));
+                field(KEY_OVERLAY, overlay.octets().to_vec().into());
             }
             Message::Answer {
                 overlay,
@@ -246,9 +245,9 @@ impl Message {
                 relays,
             } => {
                 field(KEY_TYPE, TYPE_ANSWER.into());
-                field(KEY_OVERLAY, Value::Bytes(overlay.octets().to_vec()));
+                field(KEY_OVERLAY, overlay.octets().to_vec().into());
                 if node != overlay {
-                    field(KEY_NODE, Value::Bytes(node.octets().to_vec()));
+                    field(KEY_NODE, node.octets().to_vec().into());
                 }
                 field(KEY_ADDRS, encode_addrs(addrs));
                 if !relays.is_empty() {
@@ -257,7 +256,7 @@ impl Message {
             }
             Message::Punch { overlay, addrs } => {
                 field(KEY_TYPE, TYPE_PUNCH.into());
-                field(KEY_OVERLAY, Value::Bytes(overlay.octets().to_vec()));
+                field(KEY_OVERLAY, overlay.octets().to_vec().into());
                 field(KEY_ADDRS, encode_addrs(addrs));
             }
             Message::RelayRegister => field(KEY_TYPE, TYPE_RELAY_REGISTER.into()),
@@ -266,22 +265,21 @@ impl Message {
             Message::Probe { seq } => {
                 field(KEY_TYPE, TYPE_PROBE.into());
                 if let Some(seq) = seq {
-                    field(KEY_SEQ, (*seq).into());
+                    field(KEY_SEQ, u64::from(*seq).into());
                 }
             }
             Message::ProbeAck { seq } => {
                 field(KEY_TYPE, TYPE_PROBE_ACK.into());
-                field(KEY_SEQ, (*seq).into());
+                field(KEY_SEQ, u64::from(*seq).into());
             }
             Message::RelayTooBig { overlay, size } => {
                 field(KEY_TYPE, TYPE_RELAY_TOO_BIG.into());
-                field(KEY_OVERLAY, Value::Bytes(overlay.octets().to_vec()));
-                field(KEY_SIZE, (*size).into());
+                field(KEY_OVERLAY, overlay.octets().to_vec().into());
+                field(KEY_SIZE, u64::from(*size).into());
             }
         }
         let mut out = vec![PAYLOAD_TYPE];
-        ciborium::into_writer(&Value::Map(fields), &mut out)
-            .expect("CBOR encoding into a Vec can't fail");
+        Value::Map(fields).encode_into(&mut out);
         out
     }
 
@@ -289,20 +287,15 @@ impl Message {
     /// padded with zeros. Returns `None` for malformed messages and unknown
     /// types; unknown keys are ignored.
     pub fn decode(body: &[u8]) -> Option<Message> {
-        let value: Value = cbor::decode_padded(body)?;
-        let map = value.as_map()?;
-        let get = |key: u64| {
-            map.iter()
-                .find(|(k, _)| k.as_integer().is_some_and(|k| u64::try_from(k) == Ok(key)))
-                .map(|(_, v)| v)
-        };
-        let kind = u64::try_from(get(KEY_TYPE)?.as_integer()?).ok()?;
+        let value = Value::decode_padded(body)?;
+        let get = |key: u64| value.get_uint_key(key);
+        let kind: u64 = get(KEY_TYPE)?.as_uint()?;
         Some(match kind {
             TYPE_REPORT => Message::Report {
                 addrs: decode_addrs(get(KEY_ADDRS))?,
                 relays: decode_overlays(get(KEY_RELAYS))?,
                 interval: match get(KEY_INTERVAL) {
-                    Some(interval) => Some(u32::try_from(interval.as_integer()?).ok()?),
+                    Some(interval) => Some(interval.as_uint()?),
                     None => None,
                 },
             },
@@ -340,7 +333,7 @@ impl Message {
             },
             TYPE_RELAY_TOO_BIG => Message::RelayTooBig {
                 overlay: decode_overlay(get(KEY_OVERLAY))?,
-                size: u16::try_from(get(KEY_SIZE)?.as_integer()?).ok()?,
+                size: get(KEY_SIZE)?.as_uint()?,
             },
             _ => return None,
         })
@@ -477,12 +470,37 @@ mod tests {
     #[test]
     fn old_nodes_see_a_probe() {
         let probe = Message::Probe { seq: Some(9) }.encode();
-        let value: Value = cbor::decode_padded(&probe[1..]).unwrap();
+        let value = Value::decode_padded(&probe[1..]).unwrap();
         let map = value.as_map().unwrap();
         assert!(
             map.iter()
                 .any(|(k, v)| *k == Value::from(0) && *v == Value::from(8))
         );
+    }
+
+    /// An Answer as nodes up to 0.1.6 encoded it (with ciborium): keys in
+    /// the order they were added, 0, 1, 4, 2, 3. Newer nodes sort them.
+    #[test]
+    fn decodes_the_old_key_order() {
+        let old = "a500030150fd0000000000000000000000000000070450fd000000000000000000\
+                   00000000000802815200000000000000000000ffffc00002011092038150fd0000\
+                   00000000000000000000000005";
+        let bytes: Vec<u8> = (0..old.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&old[i..i + 2], 16).unwrap())
+            .collect();
+        let message = Message::Answer {
+            overlay: "fd00::7".parse().unwrap(),
+            node: "fd00::8".parse().unwrap(),
+            addrs: vec!["192.0.2.1:4242".parse().unwrap()],
+            relays: vec!["fd00::5".parse().unwrap()],
+        };
+        assert_eq!(Message::decode(&bytes), Some(message.clone()));
+        // the same map, sorted
+        let encoded = message.encode();
+        assert_ne!(encoded[1..], bytes[..]);
+        assert_eq!(encoded.len(), 1 + bytes.len());
+        assert!(Value::decode_deterministic(&encoded[1..]).is_some());
     }
 
     #[test]
@@ -497,14 +515,12 @@ mod tests {
     }
 
     fn encode_map(fields: Vec<(Value, Value)>) -> Vec<u8> {
-        let mut out = Vec::new();
-        ciborium::into_writer(&Value::Map(fields), &mut out).unwrap();
-        out
+        Value::Map(fields).encode()
     }
 
     #[test]
     fn rejects_malformed_and_ignores_unknown_keys() {
-        let overlay = Value::Bytes(vec![0xfd; 16]);
+        let overlay = Value::from(vec![0xfd; 16]);
         // unknown key: fine
         let m = encode_map(vec![
             (0.into(), 2.into()),
@@ -516,10 +532,10 @@ mod tests {
         for fields in [
             vec![(0.into(), 99.into()), (1.into(), overlay.clone())],
             vec![(0.into(), 2.into())],
-            vec![(0.into(), 2.into()), (1.into(), Value::Bytes(vec![0; 4]))],
+            vec![(0.into(), 2.into()), (1.into(), Value::from(vec![0; 4]))],
             vec![
                 (0.into(), 1.into()),
-                (2.into(), Value::Array(vec![Value::Bytes(vec![0; 17])])),
+                (2.into(), Value::Array(vec![Value::from(vec![0; 17])])),
             ],
             // a size that doesn't fit
             vec![
@@ -534,9 +550,9 @@ mod tests {
         // entries past the limit are ignored, whatever they contain
         let addr: SocketAddr = "203.0.113.5:4242".parse().unwrap();
         let mut many = vec![encode_addr(&addr); MAX_ADDRS];
-        many.push(Value::Text("from a later version".into()));
-        let mut relays = vec![Value::Bytes(vec![1; 16]); MAX_ADDRS];
-        relays.push(Value::Integer(7.into()));
+        many.push(Value::from("from a later version"));
+        let mut relays = vec![Value::from(vec![1; 16]); MAX_ADDRS];
+        relays.push(Value::Uint(7));
         let m = encode_map(vec![
             (0.into(), 1.into()),
             (2.into(), Value::Array(many)),
@@ -555,10 +571,7 @@ mod tests {
         // from a node that doesn't say its interval
         assert_eq!(interval, None);
         // an interval that isn't one
-        for bad in [
-            Value::Text("10".into()),
-            Value::Integer((1u64 << 32).into()),
-        ] {
+        for bad in [Value::from("10"), Value::Uint(1 << 32)] {
             let m = encode_map(vec![
                 (0.into(), 1.into()),
                 (2.into(), Value::Array(vec![])),

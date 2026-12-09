@@ -28,7 +28,7 @@
 use std::borrow::Cow;
 
 pub mod legacy;
-pub use legacy::{decode, decode_padded, from_map, text_keys};
+pub use legacy::{decode, from_map, text_keys};
 
 /// How deeply arrays and maps may nest (the top level is depth 0).
 pub const MAX_DEPTH: usize = 16;
@@ -245,18 +245,6 @@ impl<'a> Value<'a> {
 impl From<u64> for Value<'_> {
     fn from(n: u64) -> Self {
         Value::Uint(n)
-    }
-}
-
-impl From<u32> for Value<'_> {
-    fn from(n: u32) -> Self {
-        Value::Uint(n.into())
-    }
-}
-
-impl From<u16> for Value<'_> {
-    fn from(n: u16) -> Self {
-        Value::Uint(n.into())
     }
 }
 

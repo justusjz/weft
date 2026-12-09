@@ -1242,10 +1242,12 @@ mod tests {
             Some(b) if b >> 4 == 3 => {
                 fragment::HEADER_LEN + usize::from(u16::from_le_bytes([payload[6], payload[7]]))
             }
+            // a control message, which we encode deterministically: as long
+            // as its encoding
             Some(0x10) => {
-                let mut rest = &payload[1..];
-                let _: ciborium::Value = ciborium::from_reader(&mut rest).unwrap();
-                payload.len() - rest.len()
+                1 + crate::util::cbor::Value::decode_padded(&payload[1..])
+                    .unwrap()
+                    .encoded_len()
             }
             Some(b) => panic!("unexpected payload type {b:#x}"),
         };
