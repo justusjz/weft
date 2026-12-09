@@ -23,6 +23,8 @@ pub mod passphrase;
 pub mod privsep;
 #[cfg(target_os = "linux")]
 pub mod sandbox;
+#[cfg(target_os = "macos")]
+pub mod seatbelt;
 
 use std::{
     io,

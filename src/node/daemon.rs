@@ -4,12 +4,11 @@
 //! the node until told to stop: SIGINT or SIGTERM, on Windows Ctrl-C,
 //! Ctrl-Break or closing the console.
 //!
-//! With the sandbox (Linux), the node runs in a process of its own, started
-//! by a privileged parent (see `privsep`); otherwise in this one.
+//! With the sandbox, the node runs in a process of its own, started by a
+//! privileged parent (see `privsep`); otherwise in this one.
 
 use std::{io, path::Path, sync::Mutex, thread};
 
-#[cfg(any(target_os = "linux", windows))]
 use super::privsep;
 use super::{
     SystemInfo,
@@ -66,19 +65,11 @@ fn check_supported(config: &Config) -> io::Result<()> {
     if config.lock_memory {
         return Err(invalid(NO_LOCK));
     }
-    // on Windows, the node's sandbox is an AppContainer, which has no log
-    // mode
-    #[cfg(windows)]
+    // the node's sandbox is an AppContainer on Windows and a Seatbelt
+    // profile on macOS, neither of which has a log mode
     if config.sandbox == super::config::Sandbox::Log {
         return Err(invalid(
-            "sandbox = \"log\" isn't supported on Windows: set sandbox = true (or false, only \
-             to debug)",
-        ));
-    }
-    #[cfg(target_os = "macos")]
-    if config.sandbox.enabled() {
-        return Err(invalid(
-            "the sandbox isn't supported on macOS yet: set sandbox = false",
+            "sandbox = \"log\" is only for Linux: set sandbox = true (or false, only to debug)",
         ));
     }
     Ok(())
@@ -199,14 +190,12 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     let mut config = Config::load(config_path).map_err(invalid)?;
     #[cfg(not(target_os = "linux"))]
     check_supported(&config)?;
-    #[cfg(any(target_os = "linux", windows))]
     if config.sandbox.enabled() {
         return privsep::parent::run(config_path);
     }
     logging::set_level(config.log_level);
     warn_if_readable(config_path, &config);
     protect_memory(config.lock_memory, false)?;
-    #[cfg(any(target_os = "linux", windows))]
     log::warn!("no sandbox (sandbox = false): only for debugging");
     let mut signals = Signals::new()?;
     // before the TUN device: a node already listening there fails the

@@ -87,6 +87,8 @@ fn run_node() -> io::Result<()> {
     // before any thread starts, so that they all inherit it
     #[cfg(target_os = "linux")]
     crate::node::sandbox::enter(lock_memory, sandbox == crate::node::config::Sandbox::Log)?;
+    #[cfg(target_os = "macos")]
+    crate::node::seatbelt::enter()?;
     #[cfg(not(target_os = "linux"))]
     let _ = (sandbox, lock_memory);
     let node = prepared.start()?;

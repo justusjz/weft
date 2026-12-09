@@ -63,6 +63,11 @@ jobs:
       - run: .github/scripts/annotate-failure.sh cargo test --locked
       # a real utun device, as root (the runners have passwordless sudo)
       - run: .github/scripts/annotate-failure.sh sudo -E env "PATH=$PATH" cargo test --locked utun -- --ignored
+      # the node's sandbox as root: no longer root afterwards
+      - run: .github/scripts/annotate-failure.sh sudo -E env "PATH=$PATH" cargo test --locked macos_root -- --ignored
+      # a real node with the sandbox: two processes, the node as nobody
+      - run: cargo build --locked --release
+      - run: .github/scripts/annotate-failure.sh sudo scripts/e2e/macos.sh target/release/weft
       # what the release attaches (see release.yml), so that it keeps
       # working: the universal binary, including Apple silicon
       - run: .github/scripts/annotate-failure.sh .github/scripts/package-macos.sh ci
