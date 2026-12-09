@@ -2598,6 +2598,66 @@ fn reload_with_a_new_mtu_rekeys() {
 /// signature), after the initiator had installed the tunnel, and the
 /// responder's acknowledgement of message 3 made it the sending tunnel:
 /// traffic went nowhere until the dead peer detection.
+/// The certificate node `i` knows node `j` by, in the tunnel it sends
+/// through to `j`.
+fn routed_certificate(sim: &Sim, i: usize, j: usize) -> [u8; 32] {
+    let (id, _) = sim.route(i, j).unwrap();
+    let peer = sim.nodes[j].overlay;
+    let info = sim.nodes[i].control.peers[&peer]
+        .tunnels
+        .iter()
+        .find(|t| t.tunnel.id() == id)
+        .unwrap();
+    *info.peer_certificate.id()
+}
+
+/// A handshake keeps the certificate it started with: one we started
+/// before a reload with a new certificate brings up a tunnel with the old
+/// one. The reload skips the peer while that handshake runs, so it's
+/// rekeyed once the tunnel is up; otherwise the peer would only learn
+/// our new certificate when the tunnel expires.
+#[test]
+fn reload_during_our_handshake_rekeys_for_the_new_certificate() {
+    let mut sim = Sim::pair();
+    sim.handshake_delay = Duration::from_millis(50);
+    sim.send(0, 1, b"first");
+    // A reloads with a new certificate while message 1 is on its way
+    sim.advance(Duration::from_millis(5));
+    sim.reload(0, true, |_| {});
+    sim.advance(Duration::from_secs(2));
+    assert_eq!(routed_certificate(&sim, 1, 0), certificate_id(&sim, 0));
+    assert_eq!(routed_certificate(&sim, 0, 1), certificate_id(&sim, 1));
+    sim.send(0, 1, b"second");
+    sim.send(1, 0, b"reply");
+    sim.advance(Duration::from_millis(100));
+    assert_eq!(sim.payloads(1).last().unwrap(), b"second");
+    assert_eq!(sim.payloads(0).last().unwrap(), b"reply");
+}
+
+/// The same for a handshake the peer started: we answered message 1 with
+/// our old certificate, before the reload.
+#[test]
+fn reload_during_the_peers_handshake_rekeys_for_the_new_certificate() {
+    let mut sim = Sim::pair();
+    // each handshake message takes 60 ms
+    sim.handshake_delay = Duration::from_millis(50);
+    sim.send(0, 1, b"first");
+    // B sent message 2 (at 60 ms), message 3 arrives at 180 ms
+    sim.advance(Duration::from_millis(100));
+    sim.reload(1, true, |_| {});
+    sim.advance(Duration::from_secs(2));
+    assert_eq!(sim.payloads(1), [b"first".to_vec()]);
+    assert_eq!(routed_certificate(&sim, 0, 1), certificate_id(&sim, 1));
+    assert_eq!(routed_certificate(&sim, 1, 0), certificate_id(&sim, 0));
+    // once: no more rekeys after that
+    let routes = (sim.route(0, 1), sim.route(1, 0));
+    sim.advance(Duration::from_secs(60));
+    assert_eq!((sim.route(0, 1), sim.route(1, 0)), routes);
+    sim.send(0, 1, b"second");
+    sim.advance(Duration::from_millis(100));
+    assert_eq!(sim.payloads(1).last().unwrap(), b"second");
+}
+
 #[test]
 fn reload_during_a_handshake_keeps_the_tunnel_working() {
     let mut sim = Sim::pair();

@@ -376,6 +376,10 @@ struct Session {
     /// Our tunnel ID, until the tunnel is installed.
     tunnel_id: Option<TunnelId>,
     finished_at: Option<Instant>,
+    /// Which of our certificates the handshake uses (see
+    /// `Control::certificate_generation`): the initiator's from the start,
+    /// the responder's from message 1 on.
+    generation: u64,
 }
 
 struct TunnelInfo {
@@ -601,6 +605,11 @@ pub struct Control<'n, 'a> {
     lookups: HashMap<Ipv6Addr, Lookup>,
     punches: Vec<Punch>,
     next_report: Instant,
+    /// Counts our certificate's changes on reloads. A handshake keeps the
+    /// certificate it started with, so one that was running during a
+    /// reload brings up a tunnel with the old one, which is rekeyed at once
+    /// (see `install`).
+    certificate_generation: u64,
     /// Relay: when each node last registered with us.
     registrations: HashMap<Ipv6Addr, Instant>,
     /// Node: when to register with our relays next.
@@ -659,6 +668,7 @@ impl<'n, 'a> Control<'n, 'a> {
             lighthouse,
             relay,
             rules,
+            certificate_generation: 0,
             registrations: HashMap::new(),
             next_registration: now,
             next_scan: now + timers.scan,
@@ -842,6 +852,9 @@ impl<'n, 'a> Control<'n, 'a> {
         // a new MTU: new tunnels, and path MTU discovery, take it from here
         let mtu_changed = max_ciphertext_len != self.max_ciphertext_len;
         self.max_ciphertext_len = max_ciphertext_len;
+        if certificate_changed {
+            self.certificate_generation += 1;
+        }
         let lighthouses_changed = lighthouse.lighthouses != self.lighthouse.lighthouses
             || lighthouse.am_lighthouse != self.lighthouse.am_lighthouse
             || lighthouse.advertise != self.lighthouse.advertise
@@ -922,26 +935,13 @@ impl<'n, 'a> Control<'n, 'a> {
 
         // peers only learn our new certificate from a handshake; and a
         // tunnel's largest packet is fixed when it's set up (for AES-GCM,
-        // so is the key's limit, which a larger one would exceed)
+        // so is the key's limit, which a larger one would exceed). Handshakes
+        // running now bring up tunnels with the new MTU, and are rekeyed for
+        // the new certificate once they're up (see `install`).
         if certificate_changed || mtu_changed {
             let peers: Vec<Ipv6Addr> = self.peers.keys().copied().collect();
             for peer in peers {
-                // not while a handshake is on its way; one that only waits
-                // for the acknowledgement of message 3 doesn't count (see
-                // `connecting`)
-                if self.connecting(peer) {
-                    continue;
-                }
-                let p = self.peers.get_mut(&peer).unwrap();
-                if p.tunnels.is_empty() {
-                    continue;
-                }
-                for info in &mut p.tunnels {
-                    info.rekeyed = true;
-                }
-                if let Some(endpoint) = self.shared.table.with_overlay(&peer, |t| t.endpoint()) {
-                    self.rekey(peer, endpoint, now);
-                }
+                self.rekey_now(peer, now);
             }
         }
         match (certificate_changed, mtu_changed) {
@@ -1241,6 +1241,8 @@ impl<'n, 'a> Control<'n, 'a> {
                 role: Role::Responding { responder: None },
                 tunnel_id: None,
                 finished_at: None,
+                // set with message 1
+                generation: self.certificate_generation,
             },
         );
         true
@@ -1309,6 +1311,7 @@ impl<'n, 'a> Control<'n, 'a> {
                         }
                         *responder = Some(state);
                         session.tunnel_id = allocated;
+                        session.generation = self.certificate_generation;
                         if let Some(tunnel_id) = allocated {
                             self.shared.table.reserve_early(tunnel_id);
                         }
@@ -1700,6 +1703,28 @@ impl<'n, 'a> Control<'n, 'a> {
         }
     }
 
+    /// Replace all tunnels to `peer` right away (after a reload: for our new
+    /// certificate or MTU), unless a handshake with it is on its way. One
+    /// that only waits for the acknowledgement of message 3 doesn't count
+    /// (see `connecting`).
+    fn rekey_now(&mut self, peer: Ipv6Addr, now: Instant) {
+        if self.connecting(peer) {
+            return;
+        }
+        let Some(p) = self.peers.get_mut(&peer) else {
+            return;
+        };
+        if p.tunnels.is_empty() {
+            return;
+        }
+        for info in &mut p.tunnels {
+            info.rekeyed = true;
+        }
+        if let Some(endpoint) = self.shared.table.with_overlay(&peer, |t| t.endpoint()) {
+            self.rekey(peer, endpoint, now);
+        }
+    }
+
     /// Rekey the tunnel at `current`, with a single handshake to the
     /// current endpoint, the peer's known direct addresses and its relays.
     fn rekey(&mut self, peer: Ipv6Addr, current: Endpoint, now: Instant) {
@@ -1779,6 +1804,7 @@ impl<'n, 'a> Control<'n, 'a> {
                 ),
                 tunnel_id: Some(tunnel_id),
                 finished_at: None,
+                generation: self.certificate_generation,
             },
         );
         self.peers.entry(peer).or_default().initiating.push(id);
@@ -1902,6 +1928,11 @@ impl<'n, 'a> Control<'n, 'a> {
         initiator: bool,
         now: Instant,
     ) {
+        // the handshake ran across a reload that changed our certificate
+        let outdated = self
+            .sessions
+            .get(&handshake_id)
+            .is_some_and(|s| s.generation != self.certificate_generation);
         let superseded = self.claims.claim(&established.peer, &self.identity.anchors);
         let tbs = established.peer.tbs();
         let peer = tbs.address();
@@ -2002,6 +2033,15 @@ impl<'n, 'a> Control<'n, 'a> {
             for overlay in waiting {
                 self.send_message(peer, &Message::Query { overlay }, now);
             }
+        }
+        if outdated {
+            // the peer has our old certificate: it only learns the new one
+            // from a handshake, as the reload's rekeys gave the others
+            log::debug!(
+                peer:% = peer.to_canonical();
+                "tunnel with our previous certificate, rekeying"
+            );
+            self.rekey_now(peer, now);
         }
     }
 
