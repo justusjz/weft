@@ -1,4 +1,4 @@
-//! The terminal on Linux and macOS: /dev/tty, with echoing turned off by
+//! The terminal on Linux, macOS and FreeBSD: /dev/tty, with echoing turned off by
 //! termios.
 
 use std::{

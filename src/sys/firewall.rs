@@ -1,8 +1,9 @@
 //! The system's firewall around Weft: on Windows, Defender (see the
 //! backend), which would block peers' handshakes to the listen port, and
 //! filter the overlay by the adapter's network category. Elsewhere,
-//! nothing: on Linux and macOS, nothing filters the TUN device unless an
-//! administrator sets that up, and they don't block our port by default.
+//! nothing: on Linux, macOS and FreeBSD, nothing filters the TUN device
+//! unless an administrator sets that up, and they don't block our port by
+//! default.
 //!
 //! `open(port, adapter, bypass, category)` lets UDP to `port` through
 //! (always: peers must reach Weft, and hole punching opens paths to them

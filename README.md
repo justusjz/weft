@@ -51,7 +51,7 @@ documentation: [weft.nefario.dev](https://weft.nefario.dev).
   and seccomp, no file access)
 - A single static binary, also as a Docker image built from scratch
 
-Weft runs on Linux, and experimentally on Windows and macOS (see
+Weft runs on Linux, and experimentally on Windows, macOS and FreeBSD (see
 [docs/configuration.md](docs/configuration.md)). There's also an Android app (see
 [android/README.md](android/README.md)).
 
@@ -71,7 +71,7 @@ cargo build --release --target x86_64-unknown-linux-musl
 The Docker image (see below) is built from the `Dockerfile` the same way.
 
 Each release also has the static binary from that image (x86-64) as
-`weft-1.2.3-x86_64-linux-musl.tar.gz`, along with the macOS, Windows and Android builds. Releases
+`weft-1.2.3-x86_64-linux-musl.tar.gz`, along with the macOS, Windows, FreeBSD and Android builds. Releases
 are immutable: once published, their files can't change. `SHA512SUMS` lists every file's
 checksum, each file has a signed build provenance, and each build an SBOM (`.spdx.json`) listing
 the crates in it:
@@ -166,7 +166,13 @@ unshare -Urn scripts/e2e/nodes.sh target/release/weft 4 5   # two nodes, 4 threa
 `pmtu.sh` (path MTU discovery), `routes.sh` (external routes), `reload.sh`, `restart.sh` (clean
 shutdown) and `names.sh` (host names in `[hosts]`) work the same way; `e2e.sh` benchmarks the
 data plane alone (build with `--features insecure-test-mode`). `macos.sh` runs a node on macOS,
-as root (in CI).
+as root (in CI). `freebsd.sh` runs two nodes on FreeBSD, one in a vnet jail, as root; FreeBSD's
+tests run in a VM (`scripts/freebsd-vm.sh`, QEMU with KVM, here and in CI):
+
+```
+scripts/freebsd-vm.sh start && scripts/freebsd-vm.sh setup && scripts/freebsd-vm.sh sync
+scripts/freebsd-vm.sh ssh 'cd weft && cargo test && cargo build --release && scripts/e2e/freebsd.sh target/release/weft'
+```
 
 ## Roadmap
 
@@ -179,6 +185,6 @@ as root (in CI).
 - [x] Host names in `[hosts]`
 - [x] External routes
 - [x] IPv4 in the overlay
-- [x] Windows, macOS and Android (experimental)
+- [x] Windows, macOS, FreeBSD and Android (experimental)
 - [x] Hardening, fuzzing and a Tamarin model of the handshake
 - [ ] Independent security review

@@ -3,6 +3,8 @@ mode = sys.argv[1]
 if mode == "server":
     s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    # IPv4 too (FreeBSD's default is IPv6 only)
+    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
     s.bind(("::", int(sys.argv[2]))); s.listen(8)
     while True:
         c, _ = s.accept()

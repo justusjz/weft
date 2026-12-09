@@ -64,7 +64,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: .github/scripts/annotate-failure.sh cargo test --locked
       # a real utun device, as root (the runners have passwordless sudo)
-      - run: .github/scripts/annotate-failure.sh sudo -E env "PATH=$PATH" cargo test --locked utun -- --ignored
+      - run: .github/scripts/annotate-failure.sh sudo -E env "PATH=$PATH" cargo test --locked bsd_tun -- --ignored
       # the node's sandbox as root: no longer root afterwards
       - run: .github/scripts/annotate-failure.sh sudo -E env "PATH=$PATH" cargo test --locked macos_root -- --ignored
       # a real node with the sandbox: two processes, the node as nobody
@@ -74,6 +74,37 @@ jobs:
       # working: the universal binary, including Apple silicon
       - run: .github/scripts/install-tools.sh
       - run: .github/scripts/annotate-failure.sh .github/scripts/package-macos.sh ci
+
+  # FreeBSD, in a VM on Linux: the official image in QEMU with KVM (see
+  # scripts/freebsd-vm.sh), Rust from FreeBSD's packages. The tests, a real
+  # tun device and two nodes (one in a vnet jail) as root, on the oldest and
+  # the newest supported release; on the oldest, which builds the release's
+  # binary, also what the release attaches. Failures are also reported as
+  # annotations (see the script), since job logs need a token to read.
+  test-freebsd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ["14.5", "15.1"]
+    env:
+      FREEBSD_VM_VERSION: ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: .github/scripts/setup-qemu.sh
+      - run: .github/scripts/annotate-failure.sh scripts/freebsd-vm.sh start
+      - run: .github/scripts/annotate-failure.sh scripts/freebsd-vm.sh setup
+      - run: scripts/freebsd-vm.sh sync
+      - run: .github/scripts/annotate-failure.sh scripts/freebsd-vm.sh ssh 'cd weft && cargo test --locked'
+      - run: .github/scripts/annotate-failure.sh scripts/freebsd-vm.sh ssh 'cd weft && cargo test --locked bsd_tun -- --ignored'
+      - run: .github/scripts/annotate-failure.sh scripts/freebsd-vm.sh ssh 'cd weft && cargo build --locked --release && scripts/e2e/freebsd.sh target/release/weft'
+      - if: matrix.version == '14.5'
+        run: .github/scripts/install-tools.sh syft
+      - if: matrix.version == '14.5'
+        run: .github/scripts/annotate-failure.sh .github/scripts/package-freebsd.sh ci
 
   # Dependencies: RustSec advisories, licenses, sources (see deny.toml).
   # cargo-deny is built from crates.io (checksummed, with its own lock file)

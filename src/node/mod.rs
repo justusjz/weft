@@ -1,25 +1,50 @@
 //! Running a node: configuration, files, command line, and wiring the data
 //! and control planes together.
 
-// the command line, and running the node from it: on Linux, macOS and
-// Windows, where the TUN device is ours to create (on Android, the app has
-// it)
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+// the command line, and running the node from it: on Linux, macOS, FreeBSD
+// and Windows, where the TUN device is ours to create (on Android, the app
+// has it)
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 pub mod api;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 pub mod cli;
 pub mod config;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 pub mod daemon;
 pub mod dns;
 pub mod files;
 pub mod instance;
 pub mod logging;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 pub mod passphrase;
 // privilege separation: with the command line (on Android, the app is
 // the parent)
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 pub mod privsep;
 #[cfg(target_os = "linux")]
 pub mod sandbox;

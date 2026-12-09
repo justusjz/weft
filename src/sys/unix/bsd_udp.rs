@@ -1,13 +1,14 @@
-//! UDP on macOS: `recvmsg` and `sendmsg`, one message per call (macOS has
-//! no `recvmmsg`/`sendmmsg`, nor receive coalescing or send segmentation),
-//! with the local address and ECN field of each datagram as control
-//! messages.
+//! UDP on macOS and FreeBSD: `recvmsg` and `sendmsg`, one message per call
+//! (macOS has no `recvmmsg`/`sendmmsg`; neither has receive coalescing or
+//! send segmentation), with the local address and ECN field of each
+//! datagram as control messages.
 //!
-//! On this dual-stack socket, macOS reports IPv4 datagrams like IPv6 ones:
-//! the local address as an IPv4-mapped `IPV6_PKTINFO`, the TOS as
-//! `IPV6_TCLASS`; the IPv4 forms are understood too.
+//! On a dual-stack socket, both report IPv4 datagrams like IPv6 ones: the
+//! local address as an IPv4-mapped `IPV6_PKTINFO`, the TOS as
+//! `IPV6_TCLASS`; the IPv4 forms are understood too. On FreeBSD, a socket
+//! for an IPv4 address is an IPv4 socket (see `bind_ipv4`).
 //!
-//! macOS queues no errors for earlier sends: path MTU discovery relies on
+//! Neither queues errors for earlier sends: path MTU discovery relies on
 //! probing alone here.
 //!
 //! The API is safe: every buffer the system gets is a live Rust buffer of
@@ -61,10 +62,8 @@ fn set_int(
     Ok(())
 }
 
-/// A dual-stack socket bound to `addr`, set up as described in `sys::udp`.
-pub fn bind(addr: SocketAddrV6) -> io::Result<UdpSocket> {
-    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
-    socket.set_only_v6(false)?;
+/// The largest socket buffers the system takes.
+fn set_buffer_sizes(socket: &Socket) {
     for size in SOCKET_BUFFER_SIZES {
         if socket.set_recv_buffer_size(size).is_ok() {
             break;
@@ -75,6 +74,18 @@ pub fn bind(addr: SocketAddrV6) -> io::Result<UdpSocket> {
             break;
         }
     }
+}
+
+/// A dual-stack socket bound to `addr`, set up as described in `sys::udp`.
+/// On FreeBSD, an IPv4 address gets an IPv4 socket (see `bind_ipv4`).
+pub fn bind(addr: SocketAddrV6) -> io::Result<UdpSocket> {
+    #[cfg(target_os = "freebsd")]
+    if let Some(ip) = addr.ip().to_ipv4_mapped() {
+        return bind_ipv4(std::net::SocketAddrV4::new(ip, addr.port()));
+    }
+    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_only_v6(false)?;
+    set_buffer_sizes(&socket);
     // the local address and ECN field of received datagrams (IPv4 ones
     // too, on this socket)
     set_int(
@@ -139,7 +150,41 @@ pub fn bind(addr: SocketAddrV6) -> io::Result<UdpSocket> {
     Ok(socket.into())
 }
 
-/// macOS has no send segmentation.
+/// An IPv4 socket bound to `addr`. On FreeBSD, an IPv6 socket bound to an
+/// IPv4(-mapped) address reports neither the local address nor the ECN
+/// field of what it receives, and takes no IPv4 options; an IPv4 socket
+/// does both, with the IPv4 forms of the control messages.
+#[cfg(target_os = "freebsd")]
+fn bind_ipv4(addr: std::net::SocketAddrV4) -> io::Result<UdpSocket> {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    set_buffer_sizes(&socket);
+    set_int(
+        &socket,
+        "IP_RECVDSTADDR",
+        libc::IPPROTO_IP,
+        libc::IP_RECVDSTADDR,
+        1,
+    )?;
+    set_int(&socket, "IP_RECVTOS", libc::IPPROTO_IP, libc::IP_RECVTOS, 1)?;
+    set_int(
+        &socket,
+        "IP_TOS",
+        libc::IPPROTO_IP,
+        libc::IP_TOS,
+        ECN_ECT0.into(),
+    )?;
+    set_int(
+        &socket,
+        "IP_DONTFRAG",
+        libc::IPPROTO_IP,
+        libc::IP_DONTFRAG,
+        1,
+    )?;
+    socket.bind(&SockAddr::from(addr))?;
+    Ok(socket.into())
+}
+
+/// macOS and FreeBSD have no send segmentation.
 pub fn gso_supported(_socket: &UdpSocket) -> bool {
     false
 }
@@ -251,7 +296,8 @@ fn received(hdr: &libc::msghdr, src: std::net::SocketAddr, len: usize) -> Option
                 meta.local = Some(Ipv6Addr::from_octets(data.get(..16)?.try_into().unwrap()));
             }
             // in_pktinfo: the interface index, the local address it was
-            // sent to, then the destination
+            // sent to, then the destination (FreeBSD has none)
+            #[cfg(target_os = "macos")]
             (libc::IPPROTO_IP, libc::IP_PKTINFO) => {
                 let addr: [u8; 4] = data.get(8..12)?.try_into().unwrap();
                 meta.local = Some(Ipv4Addr::from(addr).to_ipv6_mapped());
@@ -283,8 +329,10 @@ pub fn send_batch(socket: &UdpSocket, msgs: &[SendMsg]) -> io::Result<usize> {
         !msgs.is_empty() && msgs.len() <= MAX_BATCH,
         "invalid batch size"
     );
+    // an IPv4 socket (see `bind_ipv4`) takes IPv4 addresses
+    let ipv4 = cfg!(target_os = "freebsd") && socket.local_addr()?.is_ipv4();
     for (i, msg) in msgs.iter().enumerate() {
-        if let Err(err) = send_one(socket, msg) {
+        if let Err(err) = send_one(socket, ipv4, msg) {
             if i == 0 {
                 return Err(err);
             }
@@ -295,36 +343,52 @@ pub fn send_batch(socket: &UdpSocket, msgs: &[SendMsg]) -> io::Result<usize> {
     Ok(msgs.len())
 }
 
-fn send_one(socket: &UdpSocket, msg: &SendMsg) -> io::Result<()> {
+/// Send one message, on an IPv4 socket if `ipv4`.
+fn send_one(socket: &UdpSocket, ipv4: bool, msg: &SendMsg) -> io::Result<()> {
     // no segmentation here (`gso_supported`): refused like a system that
     // can't segment, so that the datagrams go out one by one instead
     if msg.segment_size.is_some() {
         return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
     }
-    // SAFETY: plain C structs, for which all-zero is a valid value
-    let mut name: libc::sockaddr_in6 = unsafe { mem::zeroed() };
-    name.sin6_len = mem::size_of::<libc::sockaddr_in6>() as u8;
-    name.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-    name.sin6_port = msg.dst.port().to_be();
-    name.sin6_addr.s6_addr = msg.dst.ip().octets();
-    name.sin6_scope_id = msg.dst.scope_id();
+    let name = match (ipv4, msg.dst.ip().to_ipv4_mapped()) {
+        (false, _) => SockAddr::from(msg.dst),
+        (true, Some(ip)) => SockAddr::from(std::net::SocketAddrV4::new(ip, msg.dst.port())),
+        (true, None) => return Err(io::Error::from_raw_os_error(libc::EAFNOSUPPORT)),
+    };
     let mut iov = libc::iovec {
         // the system only reads from it
         iov_base: msg.data.as_ptr().cast_mut().cast(),
         iov_len: msg.data.len(),
     };
-    // SAFETY: as above
+    // SAFETY: a plain C struct, for which all-zero is a valid value
     let mut hdr: libc::msghdr = unsafe { mem::zeroed() };
-    hdr.msg_name = (&raw mut name).cast();
-    hdr.msg_namelen = mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
+    // the system only reads the address
+    hdr.msg_name = name.as_ptr().cast_mut().cast();
+    hdr.msg_namelen = name.len();
     hdr.msg_iov = &raw mut iov;
     hdr.msg_iovlen = 1;
     let mut cmsgs = ArrayVec::<(i32, i32, ArrayVec<u8, 20>), 1>::new();
-    if let Some(local) = msg.local {
+    match (msg.local, ipv4) {
+        (None, _) => {}
         // in6_pktinfo: the address, then the interface index (0: any)
-        let mut info = bytes(&local.octets());
-        info.extend(0u32.to_ne_bytes());
-        cmsgs.push((libc::IPPROTO_IPV6, libc::IPV6_PKTINFO, info));
+        (Some(local), false) => {
+            let mut info = bytes(&local.octets());
+            info.extend(0u32.to_ne_bytes());
+            cmsgs.push((libc::IPPROTO_IPV6, libc::IPV6_PKTINFO, info));
+        }
+        // an in_addr; an IPv6 address can't be the source here
+        #[cfg(target_os = "freebsd")]
+        (Some(local), true) => {
+            if let Some(local) = local.to_ipv4_mapped() {
+                cmsgs.push((
+                    libc::IPPROTO_IP,
+                    libc::IP_SENDSRCADDR,
+                    bytes(&local.octets()),
+                ));
+            }
+        }
+        #[cfg(not(target_os = "freebsd"))]
+        (Some(_), true) => unreachable!("IPv4 sockets are FreeBSD's"),
     }
     let mut control = ControlBuffer::default();
     write_control(&mut hdr, &mut control, &cmsgs);

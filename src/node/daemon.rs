@@ -1,8 +1,8 @@
 //! Running the node from the command line (`weft run`): reads the
 //! configuration file (again on `weft reload` through the local API, and
-//! on Linux and macOS on SIGHUP), protects the process's memory, and runs
-//! the node until told to stop: SIGINT or SIGTERM, on Windows Ctrl-C,
-//! Ctrl-Break or closing the console.
+//! on Linux, macOS and FreeBSD on SIGHUP), protects the process's memory,
+//! and runs the node until told to stop: SIGINT or SIGTERM, on Windows
+//! Ctrl-C, Ctrl-Break or closing the console.
 //!
 //! With the sandbox, the node runs in a process of its own, started by a
 //! privileged parent (see `privsep`); otherwise in this one.
@@ -62,8 +62,17 @@ fn check_supported(config: &Config) -> io::Result<()> {
     const NO_LOCK: &str = "lock_memory = true isn't supported on macOS yet: Weft can't keep its \
                            keys out of swap here. macOS encrypts its swap, so they aren't \
                            readable from the disk: set lock_memory = false.";
+    #[cfg(not(target_os = "freebsd"))]
     if config.lock_memory {
         return Err(invalid(NO_LOCK));
+    }
+    // no sandbox for the node yet: a configuration that asks for one
+    // mustn't run without it
+    #[cfg(target_os = "freebsd")]
+    if config.sandbox.enabled() {
+        return Err(invalid(
+            "the node's sandbox isn't supported on FreeBSD yet: set sandbox = false",
+        ));
     }
     // the node's sandbox is an AppContainer on Windows and a Seatbelt
     // profile on macOS, neither of which has a log mode

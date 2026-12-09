@@ -1,9 +1,9 @@
-//! The macOS backend. Waiting, the terminal, signals and the system's
-//! files are shared with Linux (`unix`).
+//! The macOS backend. UDP and much of the TUN device are shared with
+//! FreeBSD; waiting, the terminal, signals and the system's files with
+//! Linux too (`unix`).
 
 pub mod event;
 pub mod memory;
 pub mod tun;
-pub mod udp;
 
-pub use super::unix::{api, channel, process, signals, system, terminal, wait};
+pub use super::unix::{api, bsd_udp as udp, channel, process, signals, system, terminal, wait};

@@ -28,6 +28,7 @@
 #                                           Apple silicon)
 #   weft-1.2.3-windows-x86_64.zip          weft.exe (with Wintun's license,
 #                                           since it contains Wintun's DLL)
+#   weft-1.2.3-x86_64-freebsd.tar.gz       for FreeBSD 14.5 and newer
 #   weft-1.2.3-android.apk                 the Android app
 #   weft-1.2.3-*.spdx.json                 each one's SBOM (SPDX): the
 #                                           crates in it, as cargo-auditable
@@ -302,6 +303,44 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: gh release upload "$TAG" --clobber assets/*
 
+  # The FreeBSD binary (see above), built in a FreeBSD 14.5 VM (see
+  # scripts/freebsd-vm.sh) so that it runs on 14.5 and newer, and packaged
+  # here.
+  freebsd:
+    needs: draft
+    runs-on: ubuntu-latest
+    env:
+      FREEBSD_VM_VERSION: "14.5"
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: .github/scripts/setup-qemu.sh
+      - run: scripts/freebsd-vm.sh start
+      - run: scripts/freebsd-vm.sh setup
+      - run: .github/scripts/install-tools.sh syft
+      - id: package
+        env:
+          TAG: ${{ github.ref_name }}
+        run: echo "name=$(.github/scripts/package-freebsd.sh "${TAG#v}" | tail -1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: assets/${{ steps.package.outputs.name }}.tar.gz
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: assets/${{ steps.package.outputs.name }}.tar.gz
+          sbom-path: assets/${{ steps.package.outputs.name }}.spdx.json
+      # --clobber, so that a re-run replaces the files
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh release upload "$TAG" --clobber assets/*
+
   # The Android app, signed with hybrid release keys (APK Signature Scheme
   # v3.2, Android 17+): an RSA key together with an ML-DSA-87 key, both
   # rotated from the original RSA key, which signs for Android 16 and older.
@@ -442,7 +481,7 @@ jobs:
 
   # SHA512SUMS, over all the draft's files, once they're all there.
   checksums:
-    needs: [binary, macos, windows, android]
+    needs: [binary, macos, windows, freebsd, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write

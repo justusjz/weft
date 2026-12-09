@@ -62,7 +62,7 @@ TOML.
 | `windows_firewall_bypass` | `true` | Windows only: let everything inbound on the TUN adapter past Windows Defender Firewall, so that only the `[[inbound]]` rules decide what peers reach; `false` leaves Defender in charge as a second layer, by the network category (see below) |
 | `windows_network_category` | `"private"` | Windows only: the TUN adapter's network category, `"private"`, `"public"` or `"unset"` (left to Windows); Defender's rules for that profile apply to the overlay when `windows_firewall_bypass = false` |
 | `log_level` | `"info"` | Least severe log messages to show: `"error"`, `"warn"`, `"info"` or `"debug"` (see "Logs") |
-| `local_api` | `"/run/weft/weft.sock"`, on macOS `"/var/run/weft/weft.sock"`, on Windows `'\\.\pipe\weft'` | The Unix socket (on Windows, named pipe) of the node's local API, for `weft reload` (see "Reloading"). Each node on a machine needs its own |
+| `local_api` | `"/run/weft/weft.sock"`, on macOS and FreeBSD `"/var/run/weft/weft.sock"`, on Windows `'\\.\pipe\weft'` | The Unix socket (on Windows, named pipe) of the node's local API, for `weft reload` (see "Reloading"). Each node on a machine needs its own |
 
 `certificate`, `key`, `ca`, `psk` and `accepted_psks` each take either a file name or the
 file's contents (anything starting with `-----BEGIN`), so the whole node can fit into a single
@@ -164,6 +164,18 @@ Weft needs root for its TUN device, a `utun` device, named by the system unless 
 go away with it. SIGHUP and `weft reload` reload the configuration as on Linux. macOS has no `SO_REUSEPORT` that
 spreads peers and `utun` one queue, so `udp_sockets` and `tun_queues` must be 1, and it reports no
 ICMP Packet Too Big messages to applications, so path MTU discovery relies on probing alone.
+
+On FreeBSD (experimental; 14.5 and newer, amd64), memory is locked as on Linux (as root), but
+the node has no sandbox yet: Weft refuses to start unless the configuration says `sandbox =
+false`, which will change once FreeBSD's sandbox is supported. Weft needs root for its TUN
+device, a `tun` device: a new one named by the system (`tun0`, `tun1`, ...) unless `tun_name`
+says `tunN` (that device) or another name, which the new device is renamed to. It sets its
+addresses, MTU and routes with `ifconfig` and `route`, as on macOS. The device and its routes go
+away when Weft stops; on FreeBSD 15 and newer also when it crashes (on 14, a crashed node leaves
+the device behind, and the next start with the same `tun_name` fails until `ifconfig <name>
+destroy` removes it). SIGHUP and `weft reload` reload the configuration as on Linux. Weft uses one UDP socket there so
+far, and a `tun` device has one queue, so `udp_sockets` and `tun_queues` must be 1; as on macOS,
+path MTU discovery relies on probing alone.
 
 A tunnel uses the suite of the node that started its handshake, and both peers send through the
 same tunnel, whichever started it. So a node that only wants to use `efrodo976-p384` (see
@@ -559,7 +571,7 @@ connections.
 
 ## Reloading
 
-On `SIGHUP` (Linux and macOS), or with `weft reload` (also on Windows, see "Local API" below),
+On `SIGHUP` (Linux, macOS and FreeBSD), or with `weft reload` (also on Windows, see "Local API" below),
 Weft reads the configuration and its files again. If anything is wrong, it logs the error and
 keeps running with the old configuration; `weft reload` also prints the error, and fails.
 Otherwise:
@@ -593,7 +605,7 @@ changing them needs a restart, too.
 ### Local API
 
 `weft reload` asks the running node to reload through its local API: a Unix socket,
-`/run/weft/weft.sock` by default (`/var/run/weft/weft.sock` on macOS), or on Windows the named
+`/run/weft/weft.sock` by default (`/var/run/weft/weft.sock` on macOS and FreeBSD), or on Windows the named
 pipe `\\.\pipe\weft`; the `local_api` setting changes it. `weft reload --config <file>` finds
 it in the node's configuration file, `weft reload --local-api <name>` takes it directly, and
 plain `weft reload` uses the default. In the Docker image: `docker exec <container> /weft reload`.

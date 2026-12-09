@@ -1,4 +1,4 @@
-//! Starting the node's process on Linux and macOS.
+//! Starting the node's process on Linux, macOS and FreeBSD.
 
 use std::{
     io,

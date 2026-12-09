@@ -1,4 +1,4 @@
-//! The local API on Linux and macOS: a Unix socket (mode 0600) in a
+//! The local API on Linux, macOS and FreeBSD: a Unix socket (mode 0600) in a
 //! directory only its owner can write to (created with mode 0700). On top
 //! of the file permissions, each client's user is checked: root, or the
 //! user Weft runs as (the same when it runs as root).
@@ -36,7 +36,7 @@ use crate::sys::{
 
 #[cfg(target_os = "linux")]
 pub const DEFAULT: &str = "/run/weft/weft.sock";
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
 pub const DEFAULT: &str = "/var/run/weft/weft.sock";
 
 pub struct Listener {
@@ -302,7 +302,7 @@ fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     Ok(getsockopt(stream, sockopt::PeerCredentials)?.uid())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
 fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     Ok(getsockopt(stream, sockopt::LocalPeerCred)?.uid())
 }

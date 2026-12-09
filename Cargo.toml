@@ -22,8 +22,8 @@ slh-dsa = { version = "0.2.0", features = ["zeroize"] }
 toml = "1.2.3"
 zeroize = "1.9.2"
 
-# The system calls of the Unix backends (src/sys/linux, also on Android, and
-# src/sys/macos)
+# The system calls of the Unix backends (src/sys/linux, also on Android,
+# src/sys/macos and src/sys/freebsd)
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 nix = { version = "0.32", default-features = false, features = ["event", "fs", "ioctl", "mman", "net", "poll", "process", "resource", "socket", "term", "uio", "user"] }
@@ -34,14 +34,14 @@ socket2 = { version = "0.6.5", features = ["all"] }
 socket2 = { version = "0.6.5", features = ["all"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Isolation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_Rpc", "Win32_System_Threading"] }
 
-# The command line and the local API: on Linux, macOS and Windows (on
-# Android, Weft is a library)
-[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+# The command line and the local API: on Linux, macOS, FreeBSD and Windows
+# (on Android, Weft is a library)
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", windows))'.dependencies]
 clap = { version = "4.6.10", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 serde_json = "1.0.157"
 
-# Signals: on Linux and macOS
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+# Signals: on Linux, macOS and FreeBSD
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))'.dependencies]
 signal-hook = "0.4.6"
 
 # The sandbox: on Linux only

@@ -89,6 +89,9 @@ fn run_node() -> io::Result<()> {
     crate::node::sandbox::enter(lock_memory, sandbox == crate::node::config::Sandbox::Log)?;
     #[cfg(target_os = "macos")]
     crate::node::seatbelt::enter()?;
+    // never without the sandbox (`check_supported` refuses it before)
+    #[cfg(target_os = "freebsd")]
+    Err::<(), _>(invalid("no sandbox for the node on FreeBSD yet"))?;
     #[cfg(not(target_os = "linux"))]
     let _ = (sandbox, lock_memory);
     let node = prepared.start()?;

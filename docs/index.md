@@ -119,7 +119,7 @@ themselves before deciding.
 | Finding peers, NAT traversal | Lighthouses, hole punching, relays | Lighthouses, hole punching, relays | None | Coordination server, relays |
 | Firewall | Stateful, by group or prefix | Stateful, by group or prefix | None (use the host's) | Central ACLs |
 | DNS for peers | No | Lighthouses (basic) | No | Yes |
-| Runs on | Linux; Windows and macOS (experimental); Android | Linux, macOS, Windows, FreeBSD, iOS, Android | Everywhere, in the kernel on Linux | Everywhere |
+| Runs on | Linux; Windows, macOS and FreeBSD (experimental); Android | Linux, macOS, Windows, FreeBSD, iOS, Android | Everywhere, in the kernel on Linux | Everywhere |
 | Self-hosted | Fully | Fully | Fully | Partly (e.g. with Headscale) |
 | Maturity | Young: Tamarin model, fuzzing, own reviews; no independent review yet | Mature, in large deployments | Very mature, formally analysed | Mature |
 

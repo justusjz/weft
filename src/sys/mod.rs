@@ -4,15 +4,18 @@
 //! is the same everywhere.
 //!
 //! One backend per system, chosen at build time: `linux` (also Android),
-//! `macos` and `windows`; the Unix ones share `unix`. Each offers the same
-//! functions and types, which the modules here re-export and describe; the
-//! compiler checks them where they're used.
+//! `macos`, `freebsd` and `windows`; the Unix ones share `unix`. Each
+//! offers the same functions and types, which the modules here re-export
+//! and describe; the compiler checks them where they're used.
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[path = "linux/mod.rs"]
 mod imp;
 #[cfg(target_os = "macos")]
 #[path = "macos/mod.rs"]
+mod imp;
+#[cfg(target_os = "freebsd")]
+#[path = "freebsd/mod.rs"]
 mod imp;
 #[cfg(windows)]
 #[path = "windows/mod.rs"]
