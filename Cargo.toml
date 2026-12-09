@@ -15,10 +15,10 @@ ciborium = "0.2.2"
 crossbeam-channel = "0.5.17"
 crossbeam-queue = "0.3.14"
 crossbeam-utils = "0.8.23"
-log = { version = "0.4.34", features = ["kv", "std"] }
+log = { version = "0.4.35", features = ["kv", "std"] }
 papaya = "0.2.5"
 portable-atomic = "1.15.0"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_bytes = "0.11.19"
 slh-dsa = { version = "0.2.0", features = ["zeroize"] }
 toml = "1.2.3"
@@ -28,7 +28,7 @@ zeroize = "1.9.2"
 # src/sys/macos)
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
-nix = { version = "0.31", default-features = false, features = ["event", "fs", "ioctl", "mman", "net", "poll", "process", "resource", "socket", "term", "uio", "user"] }
+nix = { version = "0.32", default-features = false, features = ["event", "fs", "ioctl", "mman", "net", "poll", "process", "resource", "socket", "term", "uio", "user"] }
 socket2 = { version = "0.6.5", features = ["all"] }
 
 # The system calls of the Windows backend (src/sys/windows)
@@ -44,7 +44,7 @@ serde_json = "1.0.157"
 
 # Signals: on Linux and macOS
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-signal-hook = "0.4.5"
+signal-hook = "0.4.6"
 
 # The sandbox: on Linux only
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -53,7 +53,7 @@ landlock = "0.4.8"
 seccompiler = "0.5.0"
 
 [build-dependencies]
-cc = "1.12.0"
+cc = "1.13.0"
 
 [lints.rust]
 # cargo-fuzz builds with --cfg fuzzing, which enables the fuzz module
