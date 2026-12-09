@@ -1,6 +1,6 @@
-//! TUN devices on Linux (created with `tun-rs`, with virtio-net headers
-//! and offloads) and Android (handed to us by `VpnService`), read and
-//! written with plain `read`/`write` on their file descriptors.
+//! TUN devices on Linux (created by us, with virtio-net headers and
+//! offloads) and Android (handed to us by `VpnService`), read and written
+//! with plain `read`/`write` on their file descriptors.
 
 use std::{
     io::{self, IoSlice},
@@ -19,19 +19,15 @@ use super::event::StopEvent;
 #[cfg(target_os = "linux")]
 use crate::{sys::tun::Created, util::prefix::Prefix};
 
-/// One queue of a TUN device.
-pub enum Device {
-    #[cfg(target_os = "linux")]
-    Created(tun_rs::SyncDevice),
-    Given(OwnedFd),
-}
+/// One queue of a TUN device (non-blocking).
+pub struct Device(OwnedFd);
 
 impl Device {
     /// A device someone else set up, e.g. Android's `VpnService`.
     pub fn from_fd(fd: OwnedFd) -> io::Result<Device> {
         let flags = OFlag::from_bits_retain(fcntl(&fd, FcntlArg::F_GETFL)?);
         fcntl(&fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
-        Ok(Device::Given(fd))
+        Ok(Device(fd))
     }
 
     /// A device handed over as its handles (`handles`): one descriptor.
@@ -96,17 +92,13 @@ impl Device {
 
 impl AsFd for Device {
     fn as_fd(&self) -> BorrowedFd<'_> {
-        match self {
-            #[cfg(target_os = "linux")]
-            Device::Created(device) => device.as_fd(),
-            Device::Given(fd) => fd.as_fd(),
-        }
+        self.0.as_fd()
     }
 }
 
-/// Create the device with `IFF_VNET_HDR` and TSO/checksum offload (via
-/// `tun-rs`). Fails if offloading isn't available, since the data plane
-/// relies on virtio-net headers here.
+/// Create the device with `IFF_VNET_HDR` and TSO/checksum offload, and
+/// UDP segmentation offload if the kernel has it. Fails if offloading
+/// isn't available, since the data plane relies on virtio-net headers here.
 #[cfg(target_os = "linux")]
 pub fn create(
     name: Option<&str>,
@@ -115,64 +107,42 @@ pub fn create(
     mtu: u16,
     queues: usize,
 ) -> io::Result<Created> {
-    use super::netlink;
-    use std::net::{IpAddr, Ipv4Addr};
-    use tun_rs::DeviceBuilder;
+    use super::{netlink, tun_ioctl};
 
-    let mut builder = DeviceBuilder::new()
-        .mtu(mtu)
-        .offload(true)
-        .multi_queue(queues > 1);
-    // the builder takes one IPv4 address; further ones are added below
-    let ipv4: Vec<(Ipv4Addr, u8)> = addresses
-        .iter()
-        .filter_map(|n| match n.addr() {
-            IpAddr::V4(a) => Some((a, n.len())),
-            IpAddr::V6(_) => None,
-        })
-        .collect();
-    if let Some(&(addr, len)) = ipv4.first() {
-        builder = builder.ipv4(addr, len, None);
+    let multi_queue = queues > 1;
+    let (first, name) = tun_ioctl::open_queue(name, multi_queue)?;
+    // the offloads apply to the whole device, so once is enough
+    tun_ioctl::set_offload(first.as_fd(), tun_ioctl::TCP_OFFLOADS).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("TUN offload (IFF_VNET_HDR with TSO) is not available: {e}"),
+        )
+    })?;
+    let udp_offload = tun_ioctl::set_offload(
+        first.as_fd(),
+        tun_ioctl::TCP_OFFLOADS | tun_ioctl::UDP_OFFLOADS,
+    )
+    .is_ok();
+    let mut all = vec![Device(first)];
+    for _ in 1..queues {
+        let (queue, _) = tun_ioctl::open_queue(Some(&name), multi_queue)?;
+        all.push(Device(queue));
     }
+    // up before the routes, which the kernel refuses on a link that's down
+    let index = nix::net::if_::if_nametoindex(name.as_str())?;
+    netlink::set_mtu_and_up(index, mtu)?;
     for network in addresses {
-        if let IpAddr::V6(addr) = network.addr() {
-            builder = builder.ipv6(addr, network.len());
-        }
-    }
-    if let Some(name) = name {
-        builder = builder.name(name);
-    }
-    let first = builder.build_sync()?;
-    for &(addr, len) in ipv4.iter().skip(1) {
-        netlink::add_ipv4_address(first.if_index()?, addr, len)?;
+        netlink::add_address(index, network.addr(), network.len()).map_err(|e| {
+            io::Error::new(e.kind(), format!("can't add the address {network}: {e}"))
+        })?;
     }
     for &route in routes {
-        netlink::add_route(first.if_index()?, route).map_err(|e| {
+        netlink::add_route(index, route).map_err(|e| {
             io::Error::new(e.kind(), format!("can't add the route to {route}: {e}"))
         })?;
     }
-    if !first.tcp_gso() {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "TUN offload (IFF_VNET_HDR with TSO) is not available",
-        ));
-    }
-    let name = first.name()?;
-    let udp_offload = first.udp_gso();
-    let mut all = Vec::with_capacity(queues);
-    for _ in 1..queues {
-        all.push(first.try_clone()?);
-    }
-    all.insert(0, first);
-    let queues = all
-        .into_iter()
-        .map(|device| {
-            device.set_nonblocking(true)?;
-            Ok(Device::Created(device))
-        })
-        .collect::<io::Result<_>>()?;
     Ok(Created {
-        queues,
+        queues: all,
         vnet_hdr: true,
         udp_offload,
         name,

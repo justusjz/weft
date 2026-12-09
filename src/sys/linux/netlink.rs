@@ -1,17 +1,13 @@
-//! The few netlink requests Weft needs to set up the TUN device:
-//! - adding an IPv4 address: the ioctl that `tun_rs` uses sets an
-//!   interface's only (primary) IPv4 address, so further ones go through
-//!   rtnetlink, like `ip addr add`;
+//! The few netlink requests Weft needs to set up the TUN device (which
+//! `tun_ioctl` creates):
+//! - setting the MTU and bringing it up, like `ip link set <tun> mtu <mtu>
+//!   up`, and changing the MTU on reload;
+//! - adding its addresses, like `ip addr add`;
 //! - adding a route to a network behind another node (see `routes`), like
-//!   `ip route add <prefix> dev <tun>`;
-//! - changing the MTU and the routes on reload, like `ip link set <tun> mtu
-//!   <mtu>` and `ip route del <prefix> dev <tun>`.
+//!   `ip route add <prefix> dev <tun>`, and removing it on reload, like
+//!   `ip route del <prefix> dev <tun>`.
 
-use std::{
-    io,
-    net::{IpAddr, Ipv4Addr},
-    os::fd::AsRawFd,
-};
+use std::{io, net::IpAddr, os::fd::AsRawFd};
 
 use nix::sys::socket::{
     AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType, recv, sendto, socket,
@@ -54,14 +50,18 @@ fn message(kind: u16, flags: i32, seq: u32, body: &[u8]) -> Vec<u8> {
 
 /// The request for `RTM_NEWADDR`: add `addr`/`prefix_len` to the interface
 /// `if_index`.
-fn new_address_request(if_index: u32, addr: Ipv4Addr, prefix_len: u8, seq: u32) -> Vec<u8> {
+fn new_address_request(if_index: u32, addr: IpAddr, prefix_len: u8, seq: u32) -> Vec<u8> {
+    let (family, octets) = match addr {
+        IpAddr::V4(a) => (libc::AF_INET, a.octets().to_vec()),
+        IpAddr::V6(a) => (libc::AF_INET6, a.octets().to_vec()),
+    };
     // ifaddrmsg: family, prefix length, flags, scope (universe), index
-    let mut body = vec![libc::AF_INET as u8, prefix_len, 0, libc::RT_SCOPE_UNIVERSE];
+    let mut body = vec![family as u8, prefix_len, 0, libc::RT_SCOPE_UNIVERSE];
     body.extend_from_slice(&if_index.to_ne_bytes());
     // on a point-to-point link, IFA_ADDRESS would be the peer's address;
     // TUN isn't one here, so both are ours, as `ip addr add` sends them
-    body.extend(attr(libc::IFA_LOCAL, &addr.octets()));
-    body.extend(attr(libc::IFA_ADDRESS, &addr.octets()));
+    body.extend(attr(libc::IFA_LOCAL, &octets));
+    body.extend(attr(libc::IFA_ADDRESS, &octets));
     create_request(libc::RTM_NEWADDR, seq, &body)
 }
 
@@ -124,13 +124,16 @@ fn parse_ack(answer: &[u8], seq: u32) -> io::Result<()> {
     }
 }
 
-/// The request for `RTM_SETLINK`: set the MTU of the interface `if_index`.
-fn set_mtu_request(if_index: u32, mtu: u16, seq: u32) -> Vec<u8> {
-    // ifinfomsg: family, padding, type, index, flags, change (no flags)
+/// The request for `RTM_SETLINK`: set the MTU of the interface `if_index`,
+/// and bring it up if `up` (otherwise its flags stay).
+fn set_link_request(if_index: u32, mtu: u16, up: bool, seq: u32) -> Vec<u8> {
+    // ifinfomsg: family, padding, type, index, flags, change (which flags
+    // to set to those in flags)
+    let change = if up { libc::IFF_UP as u32 } else { 0 };
     let mut body = vec![libc::AF_UNSPEC as u8, 0, 0, 0];
     body.extend_from_slice(&if_index.to_ne_bytes());
-    body.extend_from_slice(&0u32.to_ne_bytes());
-    body.extend_from_slice(&0u32.to_ne_bytes());
+    body.extend_from_slice(&change.to_ne_bytes());
+    body.extend_from_slice(&change.to_ne_bytes());
     body.extend(attr(libc::IFLA_MTU, &u32::from(mtu).to_ne_bytes()));
     message(
         libc::RTM_SETLINK,
@@ -159,8 +162,8 @@ fn request(message: &[u8], seq: u32) -> io::Result<()> {
     parse_ack(&answer[..n], seq)
 }
 
-/// Add an IPv4 address to the interface with index `if_index`.
-pub fn add_ipv4_address(if_index: u32, addr: Ipv4Addr, prefix_len: u8) -> io::Result<()> {
+/// Add an address to the interface with index `if_index`.
+pub fn add_address(if_index: u32, addr: IpAddr, prefix_len: u8) -> io::Result<()> {
     request(&new_address_request(if_index, addr, prefix_len, 1), 1)
 }
 
@@ -178,7 +181,12 @@ pub fn delete_route(if_index: u32, prefix: Prefix) -> io::Result<()> {
 
 /// Set the MTU of the interface with index `if_index`.
 pub fn set_mtu(if_index: u32, mtu: u16) -> io::Result<()> {
-    request(&set_mtu_request(if_index, mtu, 1), 1)
+    request(&set_link_request(if_index, mtu, false, 1), 1)
+}
+
+/// Set the MTU of the interface with index `if_index`, and bring it up.
+pub fn set_mtu_and_up(if_index: u32, mtu: u16) -> io::Result<()> {
+    request(&set_link_request(if_index, mtu, true, 1), 1)
 }
 
 #[cfg(test)]
@@ -186,8 +194,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mtu_request_layout() {
-        let m = set_mtu_request(7, 1400, 2);
+    fn link_request_layout() {
+        let m = set_link_request(7, 1400, false, 2);
         // header, ifinfomsg, IFLA_MTU (4 + 4)
         assert_eq!(m.len(), 16 + 16 + 8);
         assert_eq!(u16::from_ne_bytes([m[4], m[5]]), libc::RTM_SETLINK);
@@ -197,11 +205,18 @@ mod tests {
         assert_eq!(u32::from_ne_bytes(m[20..24].try_into().unwrap()), 7);
         assert_eq!(u16::from_ne_bytes([m[34], m[35]]), libc::IFLA_MTU);
         assert_eq!(u32::from_ne_bytes(m[36..40].try_into().unwrap()), 1400);
+        // flags and change: none, or IFF_UP
+        assert_eq!(&m[24..32], &[0; 8]);
+        let up = set_link_request(7, 1400, true, 2);
+        let iff_up = (libc::IFF_UP as u32).to_ne_bytes();
+        assert_eq!(&up[24..32], &[iff_up, iff_up].concat()[..]);
+        assert_eq!(up[..24], m[..24]);
+        assert_eq!(up[32..], m[32..]);
     }
 
     #[test]
     fn address_request_layout() {
-        let m = new_address_request(7, Ipv4Addr::new(10, 42, 0, 2), 24, 5);
+        let m = new_address_request(7, "10.42.0.2".parse().unwrap(), 24, 5);
         assert_eq!(m.len(), 40);
         assert_eq!(u32::from_ne_bytes(m[0..4].try_into().unwrap()), 40);
         assert_eq!(u16::from_ne_bytes([m[4], m[5]]), libc::RTM_NEWADDR);
@@ -213,6 +228,16 @@ mod tests {
             assert_eq!(u16::from_ne_bytes([m[at], m[at + 1]]), 8);
             assert_eq!(u16::from_ne_bytes([m[at + 2], m[at + 3]]), kind);
             assert_eq!(&m[at + 4..at + 8], &[10, 42, 0, 2]);
+        }
+        // IPv6: 16-byte addresses
+        let m = new_address_request(7, "fd00::2".parse().unwrap(), 64, 5);
+        assert_eq!(m.len(), 16 + 8 + 2 * 20);
+        assert_eq!(&m[16..18], &[libc::AF_INET6 as u8, 64]);
+        for (at, kind) in [(24, libc::IFA_LOCAL), (44, libc::IFA_ADDRESS)] {
+            assert_eq!(u16::from_ne_bytes([m[at], m[at + 1]]), 20);
+            assert_eq!(u16::from_ne_bytes([m[at + 2], m[at + 3]]), kind);
+            assert_eq!(m[at + 4], 0xfd);
+            assert_eq!(m[at + 19], 2);
         }
     }
 

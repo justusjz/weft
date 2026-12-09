@@ -6,6 +6,8 @@ pub mod memory;
 #[cfg(target_os = "linux")]
 mod netlink;
 pub mod tun;
+#[cfg(target_os = "linux")]
+mod tun_ioctl;
 pub mod udp;
 
 #[cfg(target_os = "linux")]
