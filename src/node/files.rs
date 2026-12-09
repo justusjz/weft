@@ -13,7 +13,6 @@ use aws_lc_rs::{
     rand,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::controlplane::{
@@ -21,6 +20,7 @@ use crate::controlplane::{
     psk::{PSK_LEN, Psk},
     sign::{PublicKey, SigningKey},
 };
+use crate::util::cbor::{Fields, Value};
 
 pub const LABEL_PRIVATE_KEY: &str = "WEFT PRIVATE KEY";
 pub const LABEL_CA_PRIVATE_KEY: &str = "WEFT CA PRIVATE KEY";
@@ -30,37 +30,83 @@ pub const LABEL_CERTIFICATE: &str = "WEFT CERTIFICATE";
 pub const LABEL_PUBLIC_KEY: &str = "WEFT PUBLIC KEY";
 pub const LABEL_PSK: &str = "WEFT PRE-SHARED KEY";
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct KeyFile {
-    algorithm: u16,
-    #[serde(with = "serde_bytes")]
-    seeds: Vec<u8>,
+// All files are CBOR maps with text keys, strict: no unknown fields.
+
+/// Append a private key file to `out`: the algorithm and the seeds the key
+/// derives from, written straight from the key, so that the seeds are only
+/// copied into `out`.
+fn encode_key_file(key: &SigningKey, out: &mut Vec<u8>) {
+    Value::map([
+        ("algorithm", u64::from(key.public_key().algorithm()).into()),
+        ("seeds", key.seeds().into()),
+    ])
+    .encode_into(out);
 }
 
-impl Drop for KeyFile {
-    fn drop(&mut self) {
-        self.seeds.zeroize();
-    }
+/// The key in a private key file, made straight from the seeds in `bytes`.
+fn decode_key_file(bytes: &[u8]) -> io::Result<SigningKey> {
+    let value = parse(bytes, &["algorithm", "seeds"], "private key")?;
+    let f = fields(&value);
+    let read = || Some((f.get("algorithm")?.as_uint()?, f.get("seeds")?.as_bytes()?));
+    let (algorithm, seeds) = read().ok_or_else(|| malformed("private key"))?;
+    SigningKey::from_seeds(algorithm, seeds)
+        .map_err(|e| invalid(format!("invalid private key: {e:?}")))
 }
 
 /// An encrypted key file: the encoded `KeyFile`, encrypted with
 /// ChaCha20-Poly1305 under a key derived from a passphrase with Argon2id
 /// (version 1.3). The version fixes these algorithms.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct EncryptedKeyFile {
     version: u64,
     /// Argon2id parameters: memory in KiB, iterations, lanes.
     memory_kib: u32,
     iterations: u32,
     parallelism: u32,
-    #[serde(with = "serde_bytes")]
     salt: Vec<u8>,
-    #[serde(with = "serde_bytes")]
     nonce: Vec<u8>,
-    #[serde(with = "serde_bytes")]
     ciphertext: Vec<u8>,
+}
+
+const ENCRYPTED_KEY_FIELDS: [&str; 7] = [
+    "version",
+    "memory_kib",
+    "iterations",
+    "parallelism",
+    "salt",
+    "nonce",
+    "ciphertext",
+];
+
+impl EncryptedKeyFile {
+    fn encode(&self) -> Vec<u8> {
+        Value::map([
+            ("version", self.version.into()),
+            ("memory_kib", u64::from(self.memory_kib).into()),
+            ("iterations", u64::from(self.iterations).into()),
+            ("parallelism", u64::from(self.parallelism).into()),
+            ("salt", self.salt.as_slice().into()),
+            ("nonce", self.nonce.as_slice().into()),
+            ("ciphertext", self.ciphertext.as_slice().into()),
+        ])
+        .encode()
+    }
+
+    fn decode(bytes: &[u8]) -> io::Result<EncryptedKeyFile> {
+        let value = parse(bytes, &ENCRYPTED_KEY_FIELDS, "encrypted key")?;
+        let f = fields(&value);
+        let read = || {
+            Some(EncryptedKeyFile {
+                version: f.get("version")?.as_uint()?,
+                memory_kib: f.get("memory_kib")?.as_uint()?,
+                iterations: f.get("iterations")?.as_uint()?,
+                parallelism: f.get("parallelism")?.as_uint()?,
+                salt: f.get("salt")?.as_bytes()?.to_vec(),
+                nonce: f.get("nonce")?.as_bytes()?.to_vec(),
+                ciphertext: f.get("ciphertext")?.as_bytes()?.to_vec(),
+            })
+        };
+        read().ok_or_else(|| malformed("encrypted key"))
+    }
 }
 
 const ENCRYPTED_KEY_VERSION: u64 = 1;
@@ -121,13 +167,9 @@ pub fn encrypt_key(key: &SigningKey, passphrase: &[u8], params: KdfParams) -> io
     let mut nonce = [0u8; NONCE_LEN];
     rand::fill(&mut salt).expect("system randomness unavailable");
     rand::fill(&mut nonce).expect("system randomness unavailable");
-    let file = KeyFile {
-        algorithm: key.public_key().algorithm(),
-        seeds: key.seeds().to_vec(),
-    };
     // room for the tag too, so that sealing in place doesn't reallocate
     let mut data = Zeroizing::new(Vec::with_capacity(KEY_FILE_CAPACITY + TAG_LEN));
-    ciborium::into_writer(&file, &mut *data).expect("CBOR encoding into a Vec can't fail");
+    encode_key_file(key, &mut data);
     let encryption_key = params.derive(passphrase, &salt)?;
     chacha(&encryption_key)
         .seal_in_place_append_tag(
@@ -146,7 +188,7 @@ pub fn encrypt_key(key: &SigningKey, passphrase: &[u8], params: KdfParams) -> io
         nonce: nonce.to_vec(),
         ciphertext: data.to_vec(),
     };
-    Ok(encode_pem(LABEL_ENCRYPTED_CA_PRIVATE_KEY, &cbor(&encrypted)).to_string())
+    Ok(encode_pem(LABEL_ENCRYPTED_CA_PRIVATE_KEY, &encrypted.encode()).to_string())
 }
 
 /// Whether `text` holds an encrypted CA key.
@@ -165,10 +207,7 @@ pub fn encrypted_key_params(text: &str) -> io::Result<KdfParams> {
 }
 
 fn decode_encrypted(text: &str) -> io::Result<EncryptedKeyFile> {
-    let file: EncryptedKeyFile = from_cbor(
-        &decode_pem(LABEL_ENCRYPTED_CA_PRIVATE_KEY, text)?,
-        "encrypted key",
-    )?;
+    let file = EncryptedKeyFile::decode(&decode_pem(LABEL_ENCRYPTED_CA_PRIVATE_KEY, text)?)?;
     if file.version != ENCRYPTED_KEY_VERSION {
         return Err(invalid(format!(
             "unknown encrypted key version {}",
@@ -203,33 +242,12 @@ pub fn decrypt_key(text: &str, passphrase: &[u8]) -> io::Result<SigningKey> {
             &mut data[..],
         )
         .map_err(|_| invalid("wrong passphrase (or the key file was modified)"))?;
-    let key: KeyFile = from_cbor(plain, "private key")?;
-    SigningKey::from_seeds(key.algorithm, &key.seeds)
-        .map_err(|e| invalid(format!("invalid private key: {e:?}")))
+    decode_key_file(plain)
 }
 
 /// Room for an encoded `KeyFile` (the longest seeds are 96 bytes), so that
 /// encoding never reallocates and leaves copies of the seeds behind.
 const KEY_FILE_CAPACITY: usize = 256;
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PublicKeyFile {
-    algorithm: u16,
-    #[serde(with = "serde_bytes")]
-    key: Vec<u8>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CaFile {
-    algorithm: u16,
-    #[serde(with = "serde_bytes")]
-    key: Vec<u8>,
-    name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    not_after: Option<u64>,
-}
 
 fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
@@ -274,14 +292,21 @@ pub fn decode_pem(label: &str, text: &str) -> io::Result<Zeroizing<Vec<u8>>> {
         .map_err(|_| invalid(format!("invalid base64 in {label}")))
 }
 
-fn cbor<T: Serialize>(value: &T) -> Vec<u8> {
-    let mut out = Vec::new();
-    ciborium::into_writer(value, &mut out).expect("CBOR encoding into a Vec can't fail");
-    out
+fn malformed(what: &str) -> io::Error {
+    invalid(format!("malformed {what}"))
 }
 
-fn from_cbor<T: serde::de::DeserializeOwned>(bytes: &[u8], what: &str) -> io::Result<T> {
-    crate::util::cbor::decode(bytes).ok_or_else(|| invalid(format!("malformed {what}")))
+/// Decode the map in `bytes`: a file of type `what` (for the error), with
+/// text keys and no fields but `known`.
+fn parse<'a>(bytes: &'a [u8], known: &[&str], what: &str) -> io::Result<Value<'a>> {
+    Value::decode(bytes)
+        .filter(|v| v.fields().is_some_and(|f| f.only(known)))
+        .ok_or_else(|| malformed(what))
+}
+
+/// The fields of a map `parse` returned.
+fn fields<'v, 'a>(value: &'v Value<'a>) -> Fields<'v, 'a> {
+    value.fields().expect("checked by parse")
 }
 
 /// Write a new file; never overwrites an existing one. Secret files are
@@ -297,61 +322,75 @@ pub fn write_new(path: &Path, contents: &str, secret: bool) -> io::Result<()> {
 }
 
 pub fn encode_key(label: &str, key: &SigningKey) -> Zeroizing<String> {
-    let file = KeyFile {
-        algorithm: key.public_key().algorithm(),
-        seeds: key.seeds().to_vec(),
-    };
     let mut encoded = Zeroizing::new(Vec::with_capacity(KEY_FILE_CAPACITY));
-    ciborium::into_writer(&file, &mut *encoded).expect("CBOR encoding into a Vec can't fail");
+    encode_key_file(key, &mut encoded);
     assert_eq!(encoded.capacity(), KEY_FILE_CAPACITY, "reallocated");
     encode_pem(label, &encoded)
 }
 
 pub fn decode_key(label: &str, text: &str) -> io::Result<SigningKey> {
-    let file: KeyFile = from_cbor(&decode_pem(label, text)?, "private key")?;
-    SigningKey::from_seeds(file.algorithm, &file.seeds)
-        .map_err(|e| invalid(format!("invalid private key: {e:?}")))
+    decode_key_file(&decode_pem(label, text)?)
 }
 
 /// A node's public key, to take to the CA for signing.
 pub fn encode_public_key(key: &PublicKey) -> String {
-    encode_pem(
-        LABEL_PUBLIC_KEY,
-        &cbor(&PublicKeyFile {
-            algorithm: key.algorithm(),
-            key: key.key().to_vec(),
-        }),
-    )
-    .to_string()
+    let file = Value::map([
+        ("algorithm", u64::from(key.algorithm()).into()),
+        ("key", key.key().into()),
+    ]);
+    encode_pem(LABEL_PUBLIC_KEY, &file.encode()).to_string()
 }
 
 pub fn decode_public_key(text: &str) -> io::Result<PublicKey> {
-    let file: PublicKeyFile = from_cbor(&decode_pem(LABEL_PUBLIC_KEY, text)?, "public key")?;
-    PublicKey::new(file.algorithm, file.key)
+    let bytes = decode_pem(LABEL_PUBLIC_KEY, text)?;
+    let value = parse(&bytes, &["algorithm", "key"], "public key")?;
+    let f = fields(&value);
+    let read = || Some((f.get("algorithm")?.as_uint()?, f.get("key")?.as_bytes()?));
+    let (algorithm, key) = read().ok_or_else(|| malformed("public key"))?;
+    PublicKey::new(algorithm, key.to_vec())
         .map_err(|e| invalid(format!("invalid public key: {e:?}")))
 }
 
 pub fn encode_ca(anchor: &TrustAnchor) -> String {
-    encode_pem(
-        LABEL_CA,
-        &cbor(&CaFile {
-            algorithm: anchor.public_key.algorithm(),
-            key: anchor.public_key.key().to_vec(),
-            name: anchor.name.clone().unwrap_or_default(),
-            not_after: anchor.not_after,
-        }),
-    )
-    .to_string()
+    let mut file = Value::map([
+        ("algorithm", u64::from(anchor.public_key.algorithm()).into()),
+        ("key", anchor.public_key.key().into()),
+        ("name", anchor.name.as_deref().unwrap_or_default().into()),
+    ]);
+    // left out without an expiry
+    if let Some(not_after) = anchor.not_after {
+        file.as_map_mut()
+            .unwrap()
+            .push(("not_after".into(), not_after.into()));
+    }
+    encode_pem(LABEL_CA, &file.encode()).to_string()
 }
 
 pub fn decode_ca(text: &str) -> io::Result<TrustAnchor> {
-    let file: CaFile = from_cbor(&decode_pem(LABEL_CA, text)?, "CA")?;
-    let public_key = PublicKey::new(file.algorithm, file.key)
+    let bytes = decode_pem(LABEL_CA, text)?;
+    let known = ["algorithm", "key", "name", "not_after"];
+    let value = parse(&bytes, &known, "CA")?;
+    let f = fields(&value);
+    let read = || {
+        // no expiry: left out (or null, which 0.1.6 also read)
+        let not_after = match f.get("not_after") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_uint()?),
+        };
+        Some((
+            f.get("algorithm")?.as_uint()?,
+            f.get("key")?.as_bytes()?,
+            f.get("name")?.as_text()?,
+            not_after,
+        ))
+    };
+    let (algorithm, key, name, not_after) = read().ok_or_else(|| malformed("CA"))?;
+    let public_key = PublicKey::new(algorithm, key.to_vec())
         .map_err(|e| invalid(format!("invalid CA key: {e:?}")))?;
     Ok(TrustAnchor {
         public_key,
-        name: Some(file.name).filter(|n| !n.is_empty()),
-        not_after: file.not_after,
+        name: Some(name.to_owned()).filter(|n| !n.is_empty()),
+        not_after,
     })
 }
 
@@ -487,7 +526,10 @@ mod tests {
         assert_eq!(tbs.name, "node-a");
         assert_eq!(
             tbs.addresses,
-            ["fd00::2/64".parse().unwrap(), "10.42.0.2/24".parse().unwrap()]
+            [
+                "fd00::2/64".parse().unwrap(),
+                "10.42.0.2/24".parse().unwrap()
+            ]
         );
         assert_eq!(tbs.groups, ["ops", "web"]);
         assert_eq!(tbs.public_key, node_pub);
@@ -518,7 +560,7 @@ mod tests {
     fn modify(text: &str, f: impl FnOnce(&mut EncryptedKeyFile)) -> String {
         let mut file = decode_encrypted(text).unwrap();
         f(&mut file);
-        encode_pem(LABEL_ENCRYPTED_CA_PRIVATE_KEY, &cbor(&file)).to_string()
+        encode_pem(LABEL_ENCRYPTED_CA_PRIVATE_KEY, &file.encode()).to_string()
     }
 
     #[test]

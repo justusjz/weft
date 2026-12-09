@@ -28,7 +28,6 @@
 use std::borrow::Cow;
 
 pub mod legacy;
-pub use legacy::decode;
 
 /// How deeply arrays and maps may nest (the top level is depth 0).
 pub const MAX_DEPTH: usize = 16;
