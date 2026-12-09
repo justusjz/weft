@@ -22,12 +22,7 @@
 //!
 //! Strings are borrowed from the decoded bytes, so decoding copies nothing.
 
-// until the callers move over from `legacy`
-#![allow(dead_code)]
-
 use std::borrow::Cow;
-
-pub mod legacy;
 
 /// How deeply arrays and maps may nest (the top level is depth 0).
 pub const MAX_DEPTH: usize = 16;
@@ -258,6 +253,7 @@ impl<'a> Value<'a> {
     }
 
     /// A copy that borrows nothing.
+    #[cfg(test)]
     pub fn into_owned(self) -> Value<'static> {
         match self {
             Value::Uint(n) => Value::Uint(n),
@@ -694,44 +690,6 @@ mod tests {
             let bytes = hex(encoded);
             assert_eq!(Value::decode(&bytes), None, "{encoded}");
         }
-    }
-
-    /// What ciborium wrote decodes, and re-encodes to what ciborium reads
-    /// back as the same value (until ciborium is gone).
-    #[test]
-    fn reads_what_ciborium_writes() {
-        use ciborium::Value as C;
-        let theirs = C::Map(vec![
-            ("version".into(), C::Integer(1.into())),
-            ("name".into(), C::Text("node".into())),
-            ("addresses".into(), C::Array(vec![C::Bytes(vec![0xfd; 17])])),
-            ("big".into(), C::Integer(u64::MAX.into())),
-            ("psk".into(), C::Bool(true)),
-            (
-                "public_key".into(),
-                // already in deterministic order (shorter keys first), so
-                // that only the outer map's order differs below
-                C::Map(vec![
-                    ("key".into(), C::Bytes(vec![7; 300])),
-                    ("algorithm".into(), C::Integer(3.into())),
-                ]),
-            ),
-            ("nothing".into(), C::Null),
-        ]);
-        let mut bytes = Vec::new();
-        ciborium::into_writer(&theirs, &mut bytes).unwrap();
-        let ours = Value::decode(&bytes).unwrap();
-        assert_eq!(ours.encoded_len(), bytes.len());
-        let fields = ours.fields().unwrap();
-        assert_eq!(fields.get("version"), Some(&Value::Uint(1)));
-        assert_eq!(fields.get("big"), Some(&Value::Uint(u64::MAX)));
-        let back: C = ciborium::from_reader(ours.encode().as_slice()).unwrap();
-        let sorted = |v: C| {
-            let mut m = v.into_map().unwrap();
-            m.sort_by(|a, b| a.0.as_text().cmp(&b.0.as_text()));
-            m
-        };
-        assert_eq!(sorted(back), sorted(theirs));
     }
 
     #[test]

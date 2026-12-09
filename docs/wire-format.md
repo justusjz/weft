@@ -2,11 +2,30 @@
 
 This document specifies Weft's protocol: how all packets are encoded, and how peers behave, from
 handshakes and tunnels to lighthouses and relays. Where alignment and compactness matter (data
-packets and the handshake transport), packets use binary layouts; everything else is CBOR.
-A CBOR value must span exactly the bytes it is decoded from: trailing bytes after it make the
-whole message (or certificate) malformed.
+packets and the handshake transport), packets use binary layouts; everything else is CBOR (see
+Encoding).
 Recommended values (timers, limits) are those of the implementation. How to configure a node is
 described in [configuration.md](configuration.md).
+
+## Encoding
+
+Weft uses a subset of CBOR (RFC 8949): unsigned and negative integers, byte and text strings,
+arrays, maps, `true`, `false` and `null`. Map keys are unsigned integers or text strings. A
+decoder rejects as malformed:
+
+- anything else: tags, floating-point numbers, other simple values;
+- indefinite lengths, and integers, lengths and counts not in their shortest form;
+- other map keys, and a key that occurs twice in the same map;
+- arrays and maps nested more than 16 deep;
+- text strings that aren't valid UTF-8;
+- trailing bytes: a value must span exactly the bytes it is decoded from. The only exception is
+  a control message's padding (see Padding), which the AEAD authenticates.
+
+This is CBOR's deterministic encoding (RFC 8949, section 4.2.1), except that map keys may come in
+any order: Weft up to 0.1.6 wrote them in an order of its own, and its certificates and files must
+stay valid. Where a map isn't covered by a signature on its own (the outer map of message 2, and
+message 3), its keys must also be sorted by their encoded bytes (see Extensions). Encoders always
+sort them, i.e. they always write the deterministic encoding.
 
 ## Outer Packet Type
 
@@ -691,7 +710,8 @@ Message 1 and `Body2` ignore fields they don't know, so that later versions can 
 fields without a new handshake version, which would need every node to accept it before any node
 may send it (see Rejections). This is safe because both signatures cover the exact bytes of both:
 nobody else can add or strip a field on the way, the transcripts just wouldn't match. Every key
-must still be a text string, and occur only once; otherwise the message is malformed.
+must still be a text string (and, as everywhere, occur only once); otherwise the message is
+malformed.
 
 A feature that needs both sides is requested in message 1 and confirmed in `Body2`, and only
 used once confirmed, like the pre-shared key (see Pre-Shared Keys): an older responder ignores the

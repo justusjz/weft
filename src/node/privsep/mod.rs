@@ -13,21 +13,27 @@
 //! over `sys::channel`. Each direction has its own message type, and the
 //! parent takes only small messages from the node. `parent` and `node` run
 //! each side.
+//!
+//! Both sides are always the same executable, so the encoding can change
+//! freely between versions. Each message is a map with text keys: `type`
+//! (the variant, e.g. `"start"`) and its fields; a result is an `error`
+//! text, left out for success. Unknown fields are rejected.
 
 pub mod node;
 pub mod parent;
 
 use std::{
     io,
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::Mutex,
 };
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 use zeroize::Zeroizing;
 
 use super::{SystemInfo, config::Config, files, invalid};
 use crate::sys::channel::{BorrowedHandle, Channel, OwnedHandle};
+use crate::util::cbor::{Fields, Value};
 
 /// The largest message the node takes from the parent: the configuration
 /// and its files, far smaller.
@@ -36,7 +42,7 @@ pub const MAX_TO_NODE: usize = 16 << 20;
 pub const MAX_TO_PARENT: usize = 64 << 10;
 
 /// From the parent to the node.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug)]
 pub enum ToNode {
     /// Run. The handles come with it: the TUN device's queues, then the
     /// UDP sockets, then the local API's listener.
@@ -50,7 +56,7 @@ pub enum ToNode {
 }
 
 /// From the node to the parent.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum ToParent {
     /// Running.
     Started,
@@ -62,7 +68,7 @@ pub enum ToParent {
 }
 
 /// What `ToNode::Start` says besides `Loaded`.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug)]
 pub struct Start {
     pub loaded: Loaded,
     pub tun: TunInfo,
@@ -72,7 +78,7 @@ pub struct Start {
 
 /// The TUN device the parent created (`sys::tun::Created`, without the
 /// queues, which come as handles).
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug)]
 pub struct TunInfo {
     pub queues: usize,
     /// How many handles each queue takes (see `sys::tun`).
@@ -84,7 +90,7 @@ pub struct TunInfo {
 
 /// Everything the node needs from the file system and the system: the
 /// configuration's text, the files it refers to, and `SystemInfo`.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug)]
 pub struct Loaded {
     pub config: Secret,
     /// Each file's text, by its path as the configuration has it.
@@ -129,9 +135,9 @@ impl Loaded {
     }
 }
 
-/// A text that may hold a key, wiped when dropped. Decoded right from
-/// `decode`'s scratch buffer into an allocation of its size, so that no
-/// copies are left behind.
+/// A text that may hold a key, wiped when dropped. Decoded right from the
+/// received message (itself wiped) into an allocation of its size, so that
+/// no copies are left behind.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(pub Zeroizing<String>);
 
@@ -141,67 +147,219 @@ impl std::fmt::Debug for Secret {
     }
 }
 
-impl Serialize for Secret {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&self.0)
+/// A message, and its CBOR map (see the module documentation).
+pub trait Message: Sized {
+    fn to_value(&self) -> io::Result<Value<'_>>;
+    /// `None` if the map isn't one of our messages.
+    fn from_value(value: &Value) -> Option<Self>;
+}
+
+/// The fields of a map with text keys and no fields but `known`.
+fn strict<'v, 'a>(value: &'v Value<'a>, known: &[&str]) -> Option<Fields<'v, 'a>> {
+    value.fields().filter(|f| f.only(known))
+}
+
+/// A message of type `kind` with `fields`.
+fn message<'a>(kind: &'a str, fields: impl IntoIterator<Item = (&'a str, Value<'a>)>) -> Value<'a> {
+    Value::map(std::iter::once(("type", kind.into())).chain(fields))
+}
+
+/// The `error` field for `result`: none for success.
+fn error_field(result: &Result<(), String>) -> Option<(&str, Value<'_>)> {
+    result.as_ref().err().map(|e| ("error", e.as_str().into()))
+}
+
+fn result_from(fields: Fields) -> Option<Result<(), String>> {
+    match fields.get("error") {
+        None => Some(Ok(())),
+        Some(e) => Some(Err(e.as_text()?.to_owned())),
     }
 }
 
-impl<'de> Deserialize<'de> for Secret {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl serde::de::Visitor<'_> for Visitor {
-            type Value = Secret;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a text")
+impl Message for ToNode {
+    fn to_value(&self) -> io::Result<Value<'_>> {
+        Ok(match self {
+            ToNode::Start(start) => message(
+                "start",
+                [
+                    ("loaded", start.loaded.to_value()?),
+                    ("tun", start.tun.to_value()),
+                    ("sockets", (start.sockets as u64).into()),
+                ],
+            ),
+            ToNode::Reload(loaded) => message("reload", [("loaded", loaded.to_value()?)]),
+            ToNode::ReloadAnswer(result) => message("reload_answer", error_field(result)),
+            ToNode::Stop => message("stop", []),
+        })
+    }
+
+    fn from_value(value: &Value) -> Option<ToNode> {
+        let kind = value.fields()?.get("type")?.as_text()?;
+        Some(match kind {
+            "start" => {
+                let f = strict(value, &["type", "loaded", "tun", "sockets"])?;
+                ToNode::Start(Box::new(Start {
+                    loaded: Loaded::from_value(f.get("loaded")?)?,
+                    tun: TunInfo::from_value(f.get("tun")?)?,
+                    sockets: f.get("sockets")?.as_uint()?,
+                }))
             }
-            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Secret, E> {
-                Ok(Secret(Zeroizing::new(text.to_owned())))
+            "reload" => {
+                let f = strict(value, &["type", "loaded"])?;
+                ToNode::Reload(Box::new(Loaded::from_value(f.get("loaded")?)?))
             }
-            fn visit_string<E: serde::de::Error>(self, text: String) -> Result<Secret, E> {
-                Ok(Secret(Zeroizing::new(text)))
+            "reload_answer" => {
+                ToNode::ReloadAnswer(result_from(strict(value, &["type", "error"])?)?)
             }
-        }
-        d.deserialize_str(Visitor)
+            "stop" => {
+                strict(value, &["type"])?;
+                ToNode::Stop
+            }
+            _ => return None,
+        })
     }
 }
 
-/// Encode a message: into a buffer of exactly its size (measured first),
-/// so that it's never copied by growing; wiped when dropped.
-fn encode<T: Serialize>(message: &T) -> io::Result<Zeroizing<Vec<u8>>> {
-    struct Count(usize);
-    impl io::Write for Count {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0 += bytes.len();
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
+impl Message for ToParent {
+    fn to_value(&self) -> io::Result<Value<'_>> {
+        Ok(match self {
+            ToParent::Started => message("started", []),
+            ToParent::Reloaded(result) => message("reloaded", error_field(result)),
+            ToParent::ReloadRequest => message("reload_request", []),
+        })
     }
-    let mut count = Count(0);
-    ciborium::into_writer(message, &mut count).map_err(io::Error::other)?;
-    let mut bytes = Zeroizing::new(Vec::with_capacity(count.0));
-    ciborium::into_writer(message, &mut *bytes).map_err(io::Error::other)?;
-    debug_assert_eq!(bytes.len(), count.0);
+
+    fn from_value(value: &Value) -> Option<ToParent> {
+        let kind = value.fields()?.get("type")?.as_text()?;
+        Some(match kind {
+            "started" => {
+                strict(value, &["type"])?;
+                ToParent::Started
+            }
+            "reloaded" => ToParent::Reloaded(result_from(strict(value, &["type", "error"])?)?),
+            "reload_request" => {
+                strict(value, &["type"])?;
+                ToParent::ReloadRequest
+            }
+            _ => return None,
+        })
+    }
+}
+
+impl TunInfo {
+    fn to_value(&self) -> Value<'_> {
+        Value::map([
+            ("queues", (self.queues as u64).into()),
+            ("handles_per_queue", (self.handles_per_queue as u64).into()),
+            ("vnet_hdr", self.vnet_hdr.into()),
+            ("udp_offload", self.udp_offload.into()),
+            ("name", self.name.as_str().into()),
+        ])
+    }
+
+    fn from_value(value: &Value) -> Option<TunInfo> {
+        let known = [
+            "queues",
+            "handles_per_queue",
+            "vnet_hdr",
+            "udp_offload",
+            "name",
+        ];
+        let f = strict(value, &known)?;
+        Some(TunInfo {
+            queues: f.get("queues")?.as_uint()?,
+            handles_per_queue: f.get("handles_per_queue")?.as_uint()?,
+            vnet_hdr: f.get("vnet_hdr")?.as_bool()?,
+            udp_offload: f.get("udp_offload")?.as_bool()?,
+            name: f.get("name")?.as_text()?.to_owned(),
+        })
+    }
+}
+
+impl Loaded {
+    /// Fails for a path that isn't UTF-8 (they come from the configuration,
+    /// which is).
+    fn to_value(&self) -> io::Result<Value<'_>> {
+        let files = self
+            .files
+            .iter()
+            .map(|(path, text)| {
+                let path = path
+                    .to_str()
+                    .ok_or_else(|| invalid(format!("{}: not UTF-8", path.display())))?;
+                Ok(Value::Array(vec![path.into(), text.0.as_str().into()]))
+            })
+            .collect::<io::Result<_>>()?;
+        let dns_servers = self
+            .system
+            .dns_servers
+            .iter()
+            .map(|a| a.to_string().into())
+            .collect();
+        Ok(Value::map([
+            ("config", self.config.0.as_str().into()),
+            ("files", Value::Array(files)),
+            (
+                "system",
+                Value::map([
+                    ("dns_servers", Value::Array(dns_servers)),
+                    ("hosts", self.system.hosts.as_str().into()),
+                ]),
+            ),
+        ]))
+    }
+
+    fn from_value(value: &Value) -> Option<Loaded> {
+        let f = strict(value, &["config", "files", "system"])?;
+        let files = f
+            .get("files")?
+            .as_array()?
+            .iter()
+            .map(|file| match file.as_array()? {
+                [path, text] => Some((PathBuf::from(path.as_text()?), Secret::from(text)?)),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        let system = strict(f.get("system")?, &["dns_servers", "hosts"])?;
+        Some(Loaded {
+            config: Secret::from(f.get("config")?)?,
+            files,
+            system: SystemInfo {
+                dns_servers: system
+                    .get("dns_servers")?
+                    .as_array()?
+                    .iter()
+                    .map(|a| a.as_text()?.parse::<SocketAddr>().ok())
+                    .collect::<Option<_>>()?,
+                hosts: system.get("hosts")?.as_text()?.to_owned(),
+            },
+        })
+    }
+}
+
+impl Secret {
+    /// From a text: copied once, into an allocation of its size.
+    fn from(value: &Value) -> Option<Secret> {
+        Some(Secret(Zeroizing::new(value.as_text()?.to_owned())))
+    }
+}
+
+/// Encode a message: into a buffer of exactly its size, so that it's never
+/// copied by growing; wiped when dropped.
+fn encode<T: Message>(message: &T) -> io::Result<Zeroizing<Vec<u8>>> {
+    let value = message.to_value()?;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(value.encoded_len()));
+    value.encode_into(&mut bytes);
+    debug_assert_eq!(bytes.len(), bytes.capacity());
     Ok(bytes)
 }
 
-/// Decode a message, all of `bytes`. The scratch buffer is as big as the
-/// message, so that every text is decoded from it whole (see `Secret`);
-/// it's wiped afterwards.
-fn decode<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
-    let mut scratch = Zeroizing::new(vec![0u8; bytes.len()]);
-    let mut rest = bytes;
-    let message = ciborium::de::from_reader_with_buffer(&mut rest, &mut scratch)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    if !rest.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "trailing bytes after a message",
-        ));
-    }
-    Ok(message)
+/// Decode a message, all of `bytes`. Texts are borrowed from `bytes` until
+/// they're copied into their own allocations (see `Secret`).
+fn decode<T: Message>(bytes: &[u8]) -> io::Result<T> {
+    Value::decode(bytes)
+        .and_then(|value| T::from_value(&value))
+        .ok_or_else(|| invalid("malformed message"))
 }
 
 /// One side of the channel: messages sent from any thread (each whole),
@@ -220,7 +378,7 @@ impl Link {
     }
 
     /// Send a message, with `fds`.
-    pub fn send<T: Serialize>(&self, message: &T, fds: &[BorrowedHandle]) -> io::Result<()> {
+    pub fn send<T: Message>(&self, message: &T, fds: &[BorrowedHandle]) -> io::Result<()> {
         let bytes = encode(message)?;
         let _one = self.sending.lock().unwrap_or_else(|e| e.into_inner());
         self.channel.send(&bytes, fds)
@@ -228,10 +386,7 @@ impl Link {
 
     /// Receive a message of at most `max` bytes, with its file descriptors;
     /// `None` once the other end closed (or after `close`).
-    pub fn recv<T: DeserializeOwned>(
-        &self,
-        max: usize,
-    ) -> io::Result<Option<(T, Vec<OwnedHandle>)>> {
+    pub fn recv<T: Message>(&self, max: usize) -> io::Result<Option<(T, Vec<OwnedHandle>)>> {
         match self.channel.recv(max)? {
             Some((bytes, fds)) => Ok(Some((decode(&bytes)?, fds))),
             None => Ok(None),
@@ -340,12 +495,46 @@ mod tests {
     }
 
     #[test]
+    fn every_message_round_trips() {
+        for message in [
+            ToParent::Started,
+            ToParent::ReloadRequest,
+            ToParent::Reloaded(Ok(())),
+            ToParent::Reloaded(Err("bad".into())),
+        ] {
+            let bytes = encode(&message).unwrap();
+            assert_eq!(decode::<ToParent>(&bytes).unwrap(), message);
+        }
+        for message in [
+            ToNode::Stop,
+            ToNode::ReloadAnswer(Ok(())),
+            ToNode::ReloadAnswer(Err("busy".into())),
+            ToNode::Reload(Box::new(loaded())),
+        ] {
+            let bytes = encode(&message).unwrap();
+            let again = encode(&decode::<ToNode>(&bytes).unwrap()).unwrap();
+            assert_eq!(again, bytes);
+        }
+        // unknown types and fields, and a result that isn't a text
+        for value in [
+            message("restart", []),
+            message("started", [("extra", Value::Uint(1))]),
+            message("reloaded", [("error", Value::Uint(1))]),
+            Value::map([("kind", "started".into())]),
+        ] {
+            assert!(decode::<ToParent>(&value.encode()).is_err());
+        }
+    }
+
+    #[test]
     fn exact_sizes() {
         // each secret decoded into an allocation of its size, and the
         // encoded message in one of its size
-        let bytes = encode(&loaded()).unwrap();
+        let bytes = encode(&ToNode::Reload(Box::new(loaded()))).unwrap();
         assert_eq!(bytes.capacity(), bytes.len());
-        let decoded: Loaded = decode(&bytes).unwrap();
+        let ToNode::Reload(decoded) = decode(&bytes).unwrap() else {
+            panic!("not a reload");
+        };
         for (_, text) in &decoded.files {
             assert_eq!(text.0.capacity(), text.0.len());
         }

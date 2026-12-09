@@ -118,7 +118,7 @@ fn load_identity(config: &Config) -> io::Result<Identity> {
 /// What a node needs from the system besides its configuration: for host
 /// names, the system's DNS servers and the names in its hosts file. Read up
 /// front, since a node in the sandbox can't read them.
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default)]
 pub struct SystemInfo {
     pub dns_servers: Vec<SocketAddr>,
     /// The hosts file's text (empty if there is none).
