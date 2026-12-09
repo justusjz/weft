@@ -14,11 +14,14 @@ begin
  *
  * Run with:
  *
- *   tamarin-prover interactive --stop-on-trace=SEQDFS verification/
+ *   tamarin-prover interactive --stop-on-trace=SEQDFS --derivcheck-timeout=60 verification/
  *
  * SEQDFS searches exists-trace lemmas strictly depth-first, in the order
  * Tamarin proposes goals and cases. The default (DFS) searches differently
- * and is much slower here. All lemmas take one to two minutes together.
+ * and is much slower here. The derivation checks take a few seconds more
+ * than Tamarin's default timeout of 5 seconds (0 would turn them off). All
+ * lemmas take about a minute together (`tamarin-prover --prove` with the
+ * same options).
  *
  * verification/mutants.py checks that the lemmas can fail: it weakens the
  * protocol in several ways and expects specific lemmas to be falsified.
@@ -92,11 +95,18 @@ begin
  *   matter for aead_downgrade, which is about the offer itself being
  *   changed (e.g. reordered or shortened). The initiator accepts any AEAD
  *   it offered, which the model over-approximates as any AEAD at all.
- * - Signatures are checked by pattern matching the received signature
- *   against what it must cover, rather than with verify(): that's equivalent
- *   for Tamarin's ideal signatures, and lets Tamarin see from the context
- *   string which rule could have made a signature. Weaker signature
- *   properties (e.g. key substitution) would need verify() again. That
+ * - Signatures are malleable: a signature on the wire is a pair of the
+ *   signature proper and an encoding variant that it doesn't cover. Honest
+ *   signers send the variant 'canonical', receivers accept any, and the
+ *   attacker can change it without the key. That models algorithms with
+ *   several valid encodings of one signature (ECDSA's s and n - s, in
+ *   algorithms 2 to 4) at their worst. It matters where signature bytes
+ *   are hashed: th covers the responder's signature, so an attacker can
+ *   make the two sides' th differ (malleable_transcript), and the initiator
+ *   only agrees with the responder on what the responder signed
+ *   (agreement_initiator_transcript). The handshake then fails at message
+ *   3, like when message 3 is dropped.
+ * - Signatures are checked with verify(), as an equality restriction. That
  *   contexts can't be confused rests on the implementation signing
  *   len(context) || context || algorithm || data (see "Algorithms" in
  *   docs/wire-format.md), not on the strings themselves.
@@ -149,10 +159,13 @@ equations:
  * macros.
  */
 macros:
+  // a signature as an honest signer sends it (see the header)
+  signature(message, key) = <sign(message, key), 'canonical'>,
+
   certificateSigned(addrs, publicKey) = <'weft certificate v1', addrs, publicKey>,
   certificate(addrs, signingKey, caKey) =
     < <addrs, pk(signingKey)>
-    , sign(certificateSigned(addrs, pk(signingKey)), caKey) >,
+    , signature(certificateSigned(addrs, pk(signingKey)), caKey) >,
 
   // what the signatures cover
   responderSigned(m1, body) = <'weft handshake v1 responder', h(<m1, body>)>,
@@ -207,7 +220,7 @@ rule Node_Trust:
 rule Insider_Setup:
   [ In(<addrs, publicKey>), !CA(~caKey) ]
   --[ Certified(pk(~caKey), addrs, publicKey), Insider(pk(~caKey), addrs) ]->
-  [ Out(sign(certificateSigned(addrs, publicKey), ~caKey)) ]
+  [ Out(signature(certificateSigned(addrs, publicKey), ~caKey)) ]
 
 // A pre-shared key; Reveal_PSK leaks it.
 rule PSK_Setup:
@@ -241,6 +254,10 @@ restriction psk_accept_nopsk:
   "All own psk used policy #i. PskAccept(own, psk, used, policy) @ #i & not (used = 'psk')
    ==> used = 'nopsk' & policy = 'optional' & (Ex #r. RevealPSK(psk) @ #r & #r < #i)"
 
+// Signature checks: Eq(verify(...), true).
+restriction equal:
+  "All x y #i. Eq(x, y) @ #i ==> x = y"
+
 /* ------------------------------------------------------------ Handshake */
 
 /*
@@ -248,12 +265,9 @@ restriction psk_accept_nopsk:
  * address the initiator asked for, the AEAD offer and choice, the ephemeral
  * public key ek, the ciphertext ct, and (once known) the transcript hash th
  * and the keys. ek and ct identify a handshake for the reveal rules. The
- * PSK choices are in separate actions (RChoice, IPsk, RPsk), so that the
- * lemmas without PSKs stay as they are.
- *
- * The rules that check signatures trigger Tamarin's "Message Derivation
- * Checks" warning for skA/skB. That's expected: they pattern-match the
- * signer's key inside pk(...), see the header.
+ * PSK choices are in separate actions (RChoice, IPsk, RPsk), and so are
+ * the hashes of what the responder signs and of the transcript
+ * (RTranscript, ITranscript), so that the other lemmas stay as they are.
  */
 
 // I asks for an address B of the responder.
@@ -271,46 +285,51 @@ rule I_Start:
 
 // A's certificate must be signed by a CA that R trusts.
 rule R_Respond:
-  let certA = <<addrsA, pk(skA)>, sign(certificateSigned(addrsA, pk(skA)), ~caA)>
+  let certA = <<addrsA, pkA>, <caSigA, caVariantA>>
       m1 = <offer, timestamp, tunnelI, B, receivedPskId, ek, certA>
       aead = pick(offer)
       ct = encaps(~sharedSecret, ek)
       body = <aead, $tunnelR, ct, certificate(addrsB, ~signingKey, ~issuer), $used>
-      m2 = <body, sign(responderSigned(m1, body), ~signingKey)>
+      m2 = <body, signature(responderSigned(m1, body), ~signingKey)>
   in
   [ !Node(addrsB, ~signingKey, ~issuer)
   , !Trusts(~signingKey, ~caA)
   , !PSK(psk)
   , In(m1)
   , Fr(~sharedSecret) ]
-  --[ RRunning(addrsB, pk(~signingKey), pk(~issuer), addrsA, pk(skA), pk(~caA),
+  --[ Eq(verify(caSigA, certificateSigned(addrsA, pkA), pk(~caA)), true)
+    , RRunning(addrsB, pk(~signingKey), pk(~issuer), addrsA, pkA, pk(~caA),
                offer, aead, ek, ct)
+    , RTranscript(ek, ct, h(<m1, body>), h(<m1, m2>))
     , RChoice(ek, ct, receivedPskId, $used)
     , PskRespond(receivedPskId, psk, $used, $policy)
     , PskUse(psk, $used) ]->
-  [ St_R_AwaitMessage3(addrsB, pk(~signingKey), pk(~issuer), addrsA, pk(skA), pk(~caA),
+  [ St_R_AwaitMessage3(addrsB, pk(~signingKey), pk(~issuer), addrsA, pkA, pk(~caA),
                        offer, aead, ek, ~sharedSecret, psk, $policy, $used, m1, m2)
   , !SharedSecret(ct, ~sharedSecret)
   , Out(m2) ]
 
 // B's certificate must contain the address I asked for, and be signed by a
-// CA that I trusts, and B must have signed the transcript.
+// CA that I trusts, and B must have signed message 1 and the body.
 rule I_HandleMessage2:
   let addrsB = $B + othersB
-      certB = <<addrsB, pk(skB)>, sign(certificateSigned(addrsB, pk(skB)), ~caB)>
+      certB = <<addrsB, pkB>, <caSigB, caVariantB>>
       body = <aead, tunnelR, ct, certB, used>
-      m2 = <body, sign(responderSigned(m1, body), skB)>
+      m2 = <body, <sigB, variantB>>
       sharedSecret = decaps(~ephemeralKey, ct)
-      m3 = sign(initiatorSigned(m1, m2), ~signingKey)
+      m3 = signature(initiatorSigned(m1, m2), ~signingKey)
       th = h(<m1, m2>)
   in
   [ St_I_AwaitMessage2(addrsA, caA, $B, $offer, ~signingKey, ~ephemeralKey, own, policy, m1)
   , !Trusts(~signingKey, ~caB)
   , !PSK(psk)
   , In(m2) ]
-  --[ IAccept(addrsA, pk(~signingKey), caA, $B, addrsB, pk(skB), pk(~caB), $offer, aead,
+  --[ Eq(verify(caSigB, certificateSigned(addrsB, pkB), pk(~caB)), true)
+    , Eq(verify(sigB, responderSigned(m1, body), pkB), true)
+    , IAccept(addrsA, pk(~signingKey), caA, $B, addrsB, pkB, pk(~caB), $offer, aead,
               kemPk(~ephemeralKey), ct, th,
               keyIR(psk, sharedSecret, th), keyRI(psk, sharedSecret, th))
+    , ITranscript(kemPk(~ephemeralKey), ct, h(<m1, body>), th)
     , IPsk(kemPk(~ephemeralKey), ct, th, own, policy, used)
     , PskAccept(own, psk, used, policy)
     , PskUse(psk, used)
@@ -320,13 +339,14 @@ rule I_HandleMessage2:
 // A must have signed the transcript.
 rule R_HandleMessage3:
   let ct = encaps(~sharedSecret, ek)
-      m3 = sign(initiatorSigned(m1, m2), skA)
+      m3 = <sigA, variantA>
       th = h(<m1, m2>)
   in
-  [ St_R_AwaitMessage3(addrsB, pkB, caB, addrsA, pk(skA), caA, offer, aead, ek,
+  [ St_R_AwaitMessage3(addrsB, pkB, caB, addrsA, pkA, caA, offer, aead, ek,
                        ~sharedSecret, psk, policy, used, m1, m2)
   , In(m3) ]
-  --[ RAccept(addrsB, pkB, caB, addrsA, pk(skA), caA, offer, aead, ek, ct, th,
+  --[ Eq(verify(sigA, initiatorSigned(m1, m2), pkA), true)
+    , RAccept(addrsB, pkB, caB, addrsA, pkA, caA, offer, aead, ek, ct, th,
               keyIR(psk, ~sharedSecret, th), keyRI(psk, ~sharedSecret, th))
     , RPsk(th, psk, policy, used)
     ]->
@@ -532,6 +552,27 @@ lemma agreement_initiator:
        IAccept(aA, pkA, cA, B, aB, pkB, cB, offer, aead, ek, ct, th, kIR, kRI) @ #i
      & not Compromised(pkA, B, #i)
    ==> (Ex #j. RRunning(aB, pkB, cB, aA, pkA, cA, offer, aead, ek, ct) @ #j & #j < #i)"
+
+// Moreover, the initiator agrees with that responder on everything it
+// signed: all of message 1 and the body of message 2 (e.g. the timestamp
+// and both tunnel IDs). Not on th, see malleable_transcript.
+lemma agreement_initiator_transcript:
+  "All aA pkA cA B aB pkB cB offer aead ek ct th kIR kRI signed #i.
+       IAccept(aA, pkA, cA, B, aB, pkB, cB, offer, aead, ek, ct, th, kIR, kRI) @ #i
+     & ITranscript(ek, ct, signed, th) @ #i
+     & not Compromised(pkA, B, #i)
+   ==> (Ex responderTh #j. RTranscript(ek, ct, signed, responderTh) @ #j & #j < #i)"
+
+// Expected: without any compromise, the initiator can accept with another
+// th than the responder's, since th covers the encoding of the responder's
+// signature. The responder then rejects message 3.
+lemma malleable_transcript:
+  exists-trace
+  "Ex ek ct signed th responderTh #i #j.
+       ITranscript(ek, ct, signed, th) @ #i
+     & RTranscript(ek, ct, signed, responderTh) @ #j
+     & not (th = responderTh)
+     & NoCompromise()"
 
 // When the responder accepts, an honest node with the address A (any of the
 // initiator's certificate) accepted the same handshake, with the

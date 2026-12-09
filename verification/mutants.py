@@ -21,6 +21,8 @@ LEMMAS = [
     "secrecy_responder",
     "agreement_initiator",
     "agreement_responder",
+    "agreement_initiator_transcript",
+    "malleable_transcript",
     "aead_downgrade",
     "executable",
 ]
@@ -30,8 +32,9 @@ MUTANTS = {
     "original": ([], set()),
     "R_no_cert_check": (
         [(
-            "  let certA = <<addrsA, pk(skA)>, sign(certificateSigned(addrsA, pk(skA)), ~caA)>",
-            "  let certA = <<addrsA, pk(skA)>, caSigA>",
+            "  --[ Eq(verify(caSigA, certificateSigned(addrsA, pkA), pk(~caA)), true)\n"
+            "    , RRunning(",
+            "  --[ RRunning(",
         )],
         # agreement_initiator too: the responder then records a CA it trusts
         # as the issuer, not the one that signed the certificate.
@@ -42,23 +45,25 @@ MUTANTS = {
             "  let addrsB = $B + othersB",
             "  let addrsB = othersB",
         )],
-        {"secrecy_initiator", "agreement_initiator", "aead_downgrade"},
+        # agreement_initiator_transcript too: an insider for another address
+        # can then sign anything.
+        {"secrecy_initiator", "agreement_initiator", "agreement_initiator_transcript",
+         "aead_downgrade"},
     ),
     # Certificates from any CA, not just the trusted ones.
     "I_no_trust_check": (
         [("  , !Trusts(~signingKey, ~caB)", "  , !CA(~caB)")],
-        {"secrecy_initiator", "agreement_initiator", "aead_downgrade"},
+        {"secrecy_initiator", "agreement_initiator", "agreement_initiator_transcript",
+         "aead_downgrade"},
     ),
     "R_no_trust_check": (
         [("  , !Trusts(~signingKey, ~caA)", "  , !CA(~caA)")],
         {"secrecy_responder", "agreement_responder"},
     ),
     "I_no_sig_check": (
-        [(
-            "      m2 = <body, sign(responderSigned(m1, body), skB)>",
-            "      m2 = <body, sigB>",
-        )],
-        {"secrecy_initiator", "agreement_initiator", "aead_downgrade"},
+        [("    , Eq(verify(sigB, responderSigned(m1, body), pkB), true)\n", "")],
+        {"secrecy_initiator", "agreement_initiator", "agreement_initiator_transcript",
+         "aead_downgrade"},
     ),
     # The responder's certificate outside what it signs: an attacker can swap
     # it for another certificate of the same key (e.g. from another CA, or
@@ -67,13 +72,13 @@ MUTANTS = {
         [
             ("      body = <aead, $tunnelR, ct, certificate(addrsB, ~signingKey, ~issuer), $used>",
              "      body = <aead, $tunnelR, ct, $used>"),
-            ("      m2 = <body, sign(responderSigned(m1, body), ~signingKey)>",
+            ("      m2 = <body, signature(responderSigned(m1, body), ~signingKey)>",
              "      m2 = <body, certificate(addrsB, ~signingKey, ~issuer),"
-             " sign(responderSigned(m1, body), ~signingKey)>"),
+             " signature(responderSigned(m1, body), ~signingKey)>"),
             ("      body = <aead, tunnelR, ct, certB, used>",
              "      body = <aead, tunnelR, ct, used>"),
-            ("      m2 = <body, sign(responderSigned(m1, body), skB)>",
-             "      m2 = <body, certB, sign(responderSigned(m1, body), skB)>"),
+            ("      m2 = <body, <sigB, variantB>>",
+             "      m2 = <body, certB, <sigB, variantB>>"),
         ],
         {"agreement_initiator"},
     ),
@@ -82,7 +87,7 @@ MUTANTS = {
             "responderSigned(m1, body) = <'weft handshake v1 responder', h(<m1, body>)>",
             "responderSigned(m1, body) = <'weft handshake v1 responder', h(body)>",
         )],
-        {"agreement_initiator", "aead_downgrade"},
+        {"agreement_initiator", "agreement_initiator_transcript", "aead_downgrade"},
     ),
     "I_signs_m1_only": (
         [(
@@ -90,6 +95,11 @@ MUTANTS = {
             "initiatorSigned(m1, m2) = <'weft handshake v1 initiator', h(m1)>",
         )],
         {"agreement_responder"},
+    ),
+    # Signatures with only one encoding: then the transcripts can't differ.
+    "non_malleable": (
+        [("      m2 = <body, <sigB, variantB>>", "      m2 = <body, <sigB, 'canonical'>>")],
+        {"malleable_transcript"},
     ),
     # Symbolically harmless: the two signed structures differ anyway.
     "same_context_both": (
@@ -107,7 +117,8 @@ MUTANTS = {
 def prove(path, lemma):
     try:
         out = subprocess.run(
-            ["tamarin-prover", f"--prove={lemma}", str(path)],
+            ["tamarin-prover", "--stop-on-trace=SEQDFS", "--derivcheck-timeout=60",
+             f"--prove={lemma}", str(path)],
             capture_output=True, text=True, timeout=300,
         ).stdout
     except subprocess.TimeoutExpired:

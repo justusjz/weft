@@ -780,7 +780,13 @@ let an attacker change without invalidating it.
 
 Generally, signatures may be malleable: a different encoding of a valid signature can be valid
 too. So nothing in Weft may identify a certificate or message by a hash over bytes that include a
-signature; certificates are identified by their public key or their TBS.
+signature; certificates are identified by their public key or their TBS. The transcript hash is the
+one exception: it covers message 2, including the responder's signature. An attacker who changes
+that signature's encoding makes the initiator's transcript hash differ from the responder's, so
+the responder rejects message 3, as if message 3 had been dropped. It can't make the two sides
+complete a handshake with different keys. Both sides still agree on everything the responder
+signed (the Tamarin model checks both, see `malleable_transcript` and
+`agreement_initiator_transcript` in `verification/weft.spthy`).
 
 ### Pre-Shared Keys
 
