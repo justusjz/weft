@@ -42,6 +42,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --release --locked
       # what the release attaches (see release.yml), so that it keeps working
+      - run: .github/scripts/install-tools.sh
+        shell: bash
       - run: .github/scripts/package-windows.sh ci
         shell: bash
 
@@ -70,6 +72,7 @@ jobs:
       - run: .github/scripts/annotate-failure.sh sudo scripts/e2e/macos.sh target/release/weft
       # what the release attaches (see release.yml), so that it keeps
       # working: the universal binary, including Apple silicon
+      - run: .github/scripts/install-tools.sh
       - run: .github/scripts/annotate-failure.sh .github/scripts/package-macos.sh ci
 
   # Dependencies: RustSec advisories, licenses, sources (see deny.toml).

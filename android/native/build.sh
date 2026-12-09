@@ -6,7 +6,8 @@
 #
 # Needs the NDK (ANDROID_NDK_HOME, or the newest under
 # $ANDROID_HOME/ndk) and the Rust targets aarch64-linux-android and
-# x86_64-linux-android.
+# x86_64-linux-android. With AUDITABLE=1 (the release workflow), it builds
+# with cargo-auditable, which embeds the dependency list in the library.
 set -eu
 cd "$(dirname "$0")"
 OUT=${1:-../app/src/main/jniLibs}
@@ -15,6 +16,7 @@ if [ -z "${ANDROID_NDK_HOME:-}" ]; then
   ANDROID_NDK_HOME=$(ls -d "${ANDROID_HOME:?set ANDROID_HOME or ANDROID_NDK_HOME}"/ndk/* | sort -V | tail -1)
 fi
 BIN=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+if [ "${AUDITABLE:-}" = 1 ]; then build="auditable build"; else build=build; fi
 export ANDROID_NDK_HOME
 for pair in aarch64:arm64-v8a x86_64:x86_64; do
   arch=${pair%%:*}
@@ -25,7 +27,7 @@ for pair in aarch64:arm64-v8a x86_64:x86_64; do
   triple=$(echo "$target" | tr '-' '_')
   upper=$(echo "$triple" | tr '[:lower:]' '[:upper:]')
   env "CC_$triple=$cc" "AR_$triple=$BIN/llvm-ar" "CARGO_TARGET_${upper}_LINKER=$cc" \
-    cargo build --release --target "$target"
+    cargo $build --release --target "$target"
   mkdir -p "$OUT/$abi"
   cp "target/$target/release/libweft_android.so" "$OUT/$abi/"
 done

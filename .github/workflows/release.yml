@@ -1,62 +1,63 @@
-# Releases: when a release for a tag v1.2.3 is published (in the web
-# interface, or with `gh release create`), test, then build the Docker image
-# (a static binary in a scratch image) and push it to ghcr.io/<owner>/weft
-# as :1.2.3, :1.2 and :latest. Pre-releases (v1.3.0-rc1) only get their
-# version tag, not :latest.
+# Releases are immutable: once published, a release's files and its tag
+# can't change anymore. So pushing a tag v1.2.3 builds everything into a
+# draft release first; publishing it (after a look at the files and with
+# the release notes written) locks it, and tags the Docker image (see
+# publish.yml):
 #
-# Every image gets a signed SLSA build provenance (Sigstore, with this
-# workflow's identity), pushed to the registry next to it, so that anyone
-# can check that it was built here, and from which commit. Verify it with:
+#   1. bump the version (Cargo.toml, and versionName and versionCode in
+#      android/app/build.gradle.kts), commit
+#   2. git tag v1.2.3 && git push origin v1.2.3
+#   3. this workflow tests, creates the draft (a pre-release for tags like
+#      v1.3.0-rc1) and builds the files into it
+#   4. check the files and SHA512SUMS, write the notes, publish
 #
+# Until it's published, a failed job can be re-run (it replaces its files),
+# or the draft and the tag deleted and the tag pushed again. After that, a
+# fix is a new version.
+#
+# The repository's settings this relies on: release immutability turned on
+# (Settings, General, Releases), and a tag ruleset for refs/tags/v* that
+# only the maintainer may bypass, restricting creations, updates and
+# deletions, so that nobody can move a tag before its release is locked.
+#
+# The release's files, and how to check them:
+#
+#   SHA512SUMS                              the SHA-512 of every other file
+#   weft-1.2.3-x86_64-linux-musl.tar.gz    the static binary from the image
+#   weft-1.2.3-macos.tar.gz                a universal binary (Intel and
+#                                           Apple silicon)
+#   weft-1.2.3-windows-x86_64.zip          weft.exe (with Wintun's license,
+#                                           since it contains Wintun's DLL)
+#   weft-1.2.3-android.apk                 the Android app
+#   weft-1.2.3-*.spdx.json                 each one's SBOM (SPDX): the
+#                                           crates in it, as cargo-auditable
+#                                           embedded them in the binaries
+#   weft-1.2.3-image.txt                   the Docker image, by digest
+#
+#   sha512sum -c --ignore-missing SHA512SUMS
+#   gh attestation verify weft-<version>-x86_64-linux-musl.tar.gz --owner <owner>
 #   gh attestation verify oci://ghcr.io/<owner>/weft:<version> --owner <owner>
 #
-# The image also carries BuildKit's own (unsigned) provenance and an SBOM,
-# which scanners read.
+# Every file and the image get a build provenance (SLSA), and the SBOMs an
+# attestation of their own, signed through Sigstore with this workflow's
+# identity: that they were built here, and from which commit. (Sigstore
+# signs with ECDSA P-256 so far.) The image also carries BuildKit's own,
+# unsigned, provenance and SBOM, which scanners read.
 #
-# The same static binary is also attached to the release as
-# weft-1.2.3-x86_64-linux-musl.tar.gz, with a .sha256 file next to it. It
-# gets the same kind of provenance:
-#
-#   sha256sum -c weft-<version>-x86_64-linux-musl.tar.gz.sha256
-#   gh attestation verify weft-<version>-x86_64-linux-musl.tar.gz --owner <owner>
-#
-# For macOS, a universal binary (Intel and Apple silicon) goes along as
-# weft-1.2.3-macos.tar.gz, with a .sha256 and the same provenance:
-#
-#   shasum -a 256 -c weft-<version>-macos.tar.gz.sha256
-#   gh attestation verify weft-<version>-macos.tar.gz --owner <owner>
-#
-# It isn't signed with an Apple Developer ID nor notarized: macOS refuses to
-# open it from a browser download until its quarantine attribute is removed
-# (xattr -d com.apple.quarantine weft).
-#
-# For Windows, weft.exe goes along as weft-1.2.3-windows-x86_64.zip (with
-# Wintun's license, since it contains Wintun's DLL), with a .sha256 and the
-# same provenance:
-#
-#   Get-FileHash weft-<version>-windows-x86_64.zip   (compare with the .sha256)
-#   gh attestation verify weft-<version>-windows-x86_64.zip --owner <owner>
-#
-# It isn't code-signed: SmartScreen warns about it when it's first run.
-#
-# The Android app goes along as a release APK, weft-1.2.3-android.apk (with a
-# .sha256 and the same provenance), signed with hybrid (RSA + ML-DSA-87) keys
-# for Android 17 and newer, and the original RSA key for older versions (see
-# the android job and android/README.md). Check the signers with:
+# The macOS binary isn't signed with an Apple Developer ID nor notarized:
+# macOS refuses to open it from a browser download until its quarantine
+# attribute is removed (xattr -d com.apple.quarantine weft). weft.exe isn't
+# code-signed: SmartScreen warns about it when it's first run. The APK is
+# signed with hybrid (RSA + ML-DSA-87) keys for Android 17 and newer, and
+# the original RSA key for older versions (see the android job and
+# android/README.md); check the signers with:
 #
 #   apksigner verify -v --print-certs weft-<version>-android.apk
-#
-# The tag must match the app's versionName.
-#
-# Only publishing a release starts this; pushing a tag alone doesn't. The
-# release is public while the files are built, and stays without them if a
-# job fails: fix it and re-run the failed jobs, which replace the files.
 name: Release
 
 on:
-  release:
-    # releases and pre-releases; not drafts, which are only published later
-    types: [published]
+  push:
+    tags: ["v*"]
 
 permissions:
   contents: read
@@ -74,7 +75,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --release --locked
 
-  # no image while a dependency has a known vulnerability (see ci.yml)
+  # no release while a dependency has a known vulnerability (see ci.yml)
   deny:
     runs-on: ubuntu-latest
     steps:
@@ -89,6 +90,31 @@ jobs:
       - run: cargo deny --log-level warn check
       - run: cargo deny --log-level warn --manifest-path android/native/Cargo.toml --config deny.toml check
 
+  # The draft the other jobs build into: only this job creates releases. A
+  # re-run leaves an existing draft alone.
+  draft:
+    needs: [test, deny]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "the release for $TAG exists already"
+            exit 0
+          fi
+          prerelease=""
+          case "$TAG" in *-*) prerelease="--prerelease" ;; esac
+          gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes "" $prerelease
+
+  # The image is pushed by its digest only: publishing the release gives it
+  # its version tags and :latest (see publish.yml), so that nothing points
+  # to it before.
   image:
     needs: [test, deny]
     runs-on: ubuntu-latest
@@ -99,6 +125,8 @@ jobs:
       # storing it
       id-token: write
       attestations: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -109,19 +137,18 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # only for the image's labels (version, source, revision): the tags
+      # are set on publishing
       - id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ github.repository }}
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+          tags: type=semver,pattern={{version}}
       - id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
@@ -135,12 +162,13 @@ jobs:
           # storage records only exist for organization-owned repositories
           create-storage-record: false
 
-  # The binary from the image, as a tarball on the GitHub release. It is
-  # exported from the same Dockerfile; after the image job, every layer comes
-  # from its cache, so this is the very binary in the image (and was tested
-  # by the same jobs). A separate job, so that the image job can't write releases.
+  # The binary from the image, as a tarball on the release, and the image's
+  # digest. It is exported from the same Dockerfile; after the image job,
+  # every layer comes from its cache, so this is the very binary in the
+  # image (and was tested by the same jobs). A separate job, so that the
+  # image job can't write releases.
   binary:
-    needs: image
+    needs: [image, draft]
     runs-on: ubuntu-latest
     permissions:
       # for uploading to the release
@@ -161,12 +189,15 @@ jobs:
           cache-from: type=gha
           provenance: false
           sbom: false
+      # Syft only: the binary has its dependency list from the Dockerfile
+      - run: .github/scripts/install-tools.sh syft
       # Reproducible, given the binary: fixed order, owner and times (the
       # commit's), and no name or time in the gzip header. LICENSE goes along,
       # as the Apache license asks for.
       - id: package
         env:
           TAG: ${{ github.ref_name }}
+          IMAGE: ghcr.io/${{ github.repository }}@${{ needs.image.outputs.digest }}
         run: |
           set -eu
           version="${TAG#v}"
@@ -178,12 +209,17 @@ jobs:
           tar --sort=name --owner=0 --group=0 --numeric-owner \
             --mtime="@$(git log -1 --format=%ct)" -cf - "$name" \
             | gzip -9n > "assets/$name.tar.gz"
-          (cd assets && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
-          cat "assets/$name.tar.gz.sha256"
+          .github/scripts/sbom.sh out/weft "assets/$name.spdx.json" "$version"
+          echo "$IMAGE" > "assets/weft-$version-image.txt"
+          sha512sum assets/*
           echo "name=$name" >> "$GITHUB_OUTPUT"
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: assets/${{ steps.package.outputs.name }}.tar.gz
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: assets/${{ steps.package.outputs.name }}.tar.gz
+          sbom-path: assets/${{ steps.package.outputs.name }}.spdx.json
       # --clobber, so that a re-run replaces the files
       - env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -194,7 +230,7 @@ jobs:
   # The macOS binary (see above), built on Intel like CI's macOS tests (the
   # Apple-silicon runners are often too busy), Apple silicon cross-compiled.
   macos:
-    needs: [test, deny]
+    needs: draft
     runs-on: macos-15-intel
     permissions:
       contents: write
@@ -207,6 +243,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
           toolchain: stable
+      - run: .github/scripts/install-tools.sh
       - id: package
         env:
           TAG: ${{ github.ref_name }}
@@ -214,6 +251,10 @@ jobs:
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: assets/${{ steps.package.outputs.name }}.tar.gz
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: assets/${{ steps.package.outputs.name }}.tar.gz
+          sbom-path: assets/${{ steps.package.outputs.name }}.spdx.json
       # --clobber, so that a re-run replaces the files
       - env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -224,7 +265,7 @@ jobs:
   # The Windows binary (see above): self-contained, with the C runtime linked
   # statically and Wintun's DLL embedded.
   windows:
-    needs: [test, deny]
+    needs: draft
     runs-on: windows-latest
     env:
       AWS_LC_SYS_PREBUILT_NASM: "1"
@@ -239,6 +280,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
           toolchain: stable
+      - run: .github/scripts/install-tools.sh
+        shell: bash
       - id: package
         shell: bash
         env:
@@ -247,6 +290,10 @@ jobs:
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: assets/${{ steps.package.outputs.name }}.zip
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: assets/${{ steps.package.outputs.name }}.zip
+          sbom-path: assets/${{ steps.package.outputs.name }}.spdx.json
       # --clobber, so that a re-run replaces the files
       - shell: bash
         env:
@@ -271,7 +318,7 @@ jobs:
   # repository: apksigner refuses keys that aren't in them, so they pin the
   # keys (see android/README.md).
   android:
-    needs: [test, deny]
+    needs: draft
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -283,6 +330,8 @@ jobs:
       NDK_VERSION: 28.2.13676358
       # the first with v3.2 (hybrid) signing
       BUILD_TOOLS_VERSION: 37.0.0
+      # the JNI bridge with its dependency list embedded (for the SBOM)
+      AUDITABLE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -311,6 +360,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: android/native
+      - run: .github/scripts/install-tools.sh
       # The runner has an SDK with accepted licenses (the Android Gradle
       # plugin downloads the platform it is missing); the NDK and the build
       # tools (apksigner) are pinned rather than the runner's newest.
@@ -351,10 +401,11 @@ jobs:
           ks="$RUNNER_TEMP/release.p12"
           trap 'rm -f "$ks"' EXIT
           (umask 077 && printf '%s' "$KEYSTORE" | base64 -d > "$ks")
-          name="weft-${TAG#v}-android.apk"
+          version="${TAG#v}"
+          name="weft-$version-android"
           mkdir assets
           pass=env:WEFT_SIGNING_STOREPASSWORD
-          "$bt/apksigner" sign --out "assets/$name" \
+          "$bt/apksigner" sign --out "assets/$name.apk" \
             --v1-signing-enabled false --v4-signing-enabled false \
             --hybrid-min-sdk-version 37 \
             --ks "$ks" --ks-pass "$pass" --ks-key-alias weft \
@@ -364,7 +415,7 @@ jobs:
             --hybrid-signer-role pqc --signer-lineage "$lineages/lineage-pqc" \
             "$unsigned"
           # both signatures there, and with which certificates
-          "$bt/apksigner" verify -v --print-certs "assets/$name" > verify.txt
+          "$bt/apksigner" verify -v --print-certs "assets/$name.apk" > verify.txt
           grep -v -e 'SHA-1' -e 'MD5' verify.txt >> "$GITHUB_STEP_SUMMARY"
           for scheme in "v3 scheme (APK Signature Scheme v3)" "v3.2 scheme (APK Signature Scheme v3.2)"; do
             if ! grep -qxF "Verified using $scheme: true" verify.txt; then
@@ -372,14 +423,40 @@ jobs:
               exit 1
             fi
           done
-          (cd assets && sha256sum "$name" > "$name.sha256")
-          cat "assets/$name.sha256"
+          # the Rust part only: the JNI bridge, for each ABI
+          .github/scripts/sbom.sh android/app/src/main/jniLibs "assets/$name.spdx.json" "$version"
+          sha512sum assets/*
           echo "name=$name" >> "$GITHUB_OUTPUT"
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: assets/${{ steps.package.outputs.name }}
+          subject-path: assets/${{ steps.package.outputs.name }}.apk
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: assets/${{ steps.package.outputs.name }}.apk
+          sbom-path: assets/${{ steps.package.outputs.name }}.spdx.json
       - env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: gh release upload "$TAG" --clobber assets/*
+
+  # SHA512SUMS, over all the draft's files, once they're all there.
+  checksums:
+    needs: [binary, macos, windows, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          mkdir assets
+          gh release download "$TAG" --dir assets
+          cd assets
+          rm -f SHA512SUMS
+          sha512sum -- * > ../SHA512SUMS
+          cat ../SHA512SUMS
+          gh release upload "$TAG" --clobber ../SHA512SUMS

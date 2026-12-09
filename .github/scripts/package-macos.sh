@@ -1,8 +1,9 @@
 #!/bin/bash
 # Build weft for macOS as a universal binary (Intel and Apple silicon) and
-# package it: assets/weft-<version>-macos.tar.gz and a .sha256 file next to
-# it. Run on a macOS runner, by the release workflow and, to keep it
-# working, by CI. Prints the package's name on its last line.
+# package it: assets/weft-<version>-macos.tar.gz, and its SBOM next to it
+# (.spdx.json). Run on a macOS runner, by the release workflow and, to keep
+# it working, by CI, after install-tools.sh. Prints the package's name on
+# its last line.
 #
 # As close to reproducible as macOS's tools allow: fixed file order, owner
 # and times (the commit's), no extended attributes, and no name or time in
@@ -15,7 +16,7 @@ targets=(x86_64-apple-darwin aarch64-apple-darwin)
 export MACOSX_DEPLOYMENT_TARGET=11.0
 for target in "${targets[@]}"; do
     rustup target add "$target" >&2
-    cargo build --release --locked --target "$target" >&2
+    cargo auditable build --release --locked --target "$target" >&2
 done
 rm -rf "assets" "$name"
 mkdir "assets" "$name"
@@ -30,6 +31,7 @@ touch -t "$stamp" "$name" "$name/weft" "$name/LICENSE" "$name/README.md"
 tar --format ustar --uid 0 --gid 0 --numeric-owner --no-xattrs --no-mac-metadata \
     -cf - -n "$name" "$name/LICENSE" "$name/README.md" "$name/weft" \
     | gzip -9n > "assets/$name.tar.gz"
-(cd assets && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
-cat "assets/$name.tar.gz.sha256" >&2
+# from the universal binary, which has both architectures' lists
+"$(dirname "$0")/sbom.sh" "$name/weft" "assets/$name.spdx.json" "$version"
+shasum -a 512 "assets/$name.tar.gz" >&2
 echo "$name"

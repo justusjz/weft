@@ -63,10 +63,13 @@ cargo build --release --target x86_64-unknown-linux-musl
 The Docker image (see below) is built from the `Dockerfile` the same way.
 
 Each release also has the static binary from that image (x86-64) as
-`weft-1.2.3-x86_64-linux-musl.tar.gz`, with its SHA-256 checksum and a signed build provenance:
+`weft-1.2.3-x86_64-linux-musl.tar.gz`, along with the macOS, Windows and Android builds. Releases
+are immutable: once published, their files can't change. `SHA512SUMS` lists every file's
+checksum, each file has a signed build provenance, and each build an SBOM (`.spdx.json`) listing
+the crates in it:
 
 ```
-sha256sum -c weft-1.2.3-x86_64-linux-musl.tar.gz.sha256
+sha512sum -c --ignore-missing SHA512SUMS
 gh attestation verify weft-1.2.3-x86_64-linux-musl.tar.gz --owner justusjz
 ```
 
