@@ -158,7 +158,6 @@ const ALLOWED: &[libc::c_long] = &[
     libc::SYS_writev,
     libc::SYS_close,
     libc::SYS_lseek,
-    libc::SYS_fcntl,
     libc::SYS_recvmmsg,
     libc::SYS_sendmmsg,
     libc::SYS_sendmsg,
@@ -251,6 +250,28 @@ fn seccomp(log_only: bool) -> io::Result<()> {
         .map(|cmd| rule(vec![int_eq(0, cmd as u64), int_eq(1, 0)]))
         .collect(),
     );
+    // descriptor flags, duplicating, non-blocking mode. Not F_SETOWN,
+    // F_SETSIG and O_ASYNC, which would let the node have the kernel signal
+    // any process (as root, every permission check passes; Landlock's
+    // signal scope covers that only from Linux 6.12), nor leases and
+    // directory notifications, which signal too
+    let o_async = libc::O_ASYNC as u64;
+    rules.insert(
+        libc::SYS_fcntl,
+        [
+            libc::F_GETFD,
+            libc::F_SETFD,
+            libc::F_GETFL,
+            libc::F_DUPFD_CLOEXEC,
+        ]
+        .into_iter()
+        .map(|cmd| rule(vec![int_eq(1, cmd as u64)]))
+        .chain([rule(vec![
+            int_eq(1, libc::F_SETFL as u64),
+            masked(2, o_async, 0),
+        ])])
+        .collect(),
+    );
     // abort() signals its own process, nothing else
     let pid = std::process::id() as u64;
     rules.insert(libc::SYS_tgkill, vec![rule(vec![masked(0, u64::MAX, pid)])]);
@@ -340,6 +361,7 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join("readable")).unwrap(), "yes");
         // the channel to the parent exists before the sandbox, too
         let (a, b) = crate::sys::channel::Channel::test_pair();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         landlock().unwrap();
         drop_capabilities(false).unwrap();
         assert!(caps::read(None, CapSet::Effective).unwrap().is_empty());
@@ -353,6 +375,8 @@ mod tests {
         a.send(b"hello", &[]).unwrap();
         assert_eq!(&b.recv(10).unwrap().unwrap().0[..], b"hello");
         a.close().unwrap();
+        // the descriptor flags the node changes
+        fcntl_allowed(&socket);
         // papaya's barriers: creating a map queries and registers them,
         // retiring enough entries issues one
         let map = papaya::HashMap::new();
@@ -364,6 +388,63 @@ mod tests {
         let _ = fs::write(dir.join("new"), "no");
         // not reached
         std::process::exit(0);
+    }
+
+    /// The fcntl commands the node uses (the C libraries' and ours).
+    fn fcntl_allowed(socket: &std::net::UdpSocket) {
+        use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
+        let flags = OFlag::from_bits_retain(fcntl(socket, FcntlArg::F_GETFL).unwrap());
+        fcntl(socket, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)).unwrap();
+        let fd = FdFlag::from_bits_retain(fcntl(socket, FcntlArg::F_GETFD).unwrap());
+        fcntl(socket, FcntlArg::F_SETFD(fd | FdFlag::FD_CLOEXEC)).unwrap();
+        socket.try_clone().unwrap();
+    }
+
+    const CALL: &str = "WEFT_SANDBOX_TEST_CALL";
+
+    /// Runs in a child process: makes the fcntl call named by `CALL`,
+    /// which must kill it.
+    #[test]
+    fn sandbox_fcntl_child() {
+        use nix::fcntl::{FcntlArg, OFlag, fcntl};
+        let Some(call) = std::env::var_os(CALL) else {
+            return;
+        };
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        enter(false, false).unwrap();
+        eprintln!("entered");
+        let _ = match call.to_str().unwrap() {
+            // signal-driven I/O: with F_SETOWN/F_SETSIG, the kernel would
+            // signal any process for us
+            "async" => fcntl(&socket, FcntlArg::F_SETFL(OFlag::O_ASYNC)),
+            // a command outside the list
+            "dupfd" => fcntl(&socket, FcntlArg::F_DUPFD(100)),
+            other => panic!("unknown call {other}"),
+        };
+        // not reached
+        std::process::exit(0);
+    }
+
+    #[test]
+    fn sandbox_kills_on_forbidden_fcntl() {
+        for call in ["async", "dupfd"] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "node::sandbox::tests::sandbox_fcntl_child",
+                    "--nocapture",
+                ])
+                .env(CALL, call)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("entered"), "{call}: {stderr}");
+            assert_eq!(
+                output.status.signal(),
+                Some(libc::SIGSYS),
+                "{call}: {stderr}"
+            );
+        }
     }
 
     /// Like `sandbox_child`, in log mode: a forbidden system call is
