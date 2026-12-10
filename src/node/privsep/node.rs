@@ -118,6 +118,7 @@ fn run_node() -> io::Result<()> {
                             Err(_) => Response::error("no answer from the parent"),
                         }
                     }
+                    Request::Status => Response::status_of(node.status()),
                 })
             })
             .and_then(|_| {

@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 use crate::{
     controlplane::{
@@ -19,13 +19,13 @@ use crate::{
         sign::{self, SigningKey},
     },
     node::{
-        api::{self, Request},
+        api::{self, Request, Response},
         config::Config,
         files::{
             self, KdfParams, LABEL_CA, LABEL_CA_PRIVATE_KEY, LABEL_CERTIFICATE, LABEL_PRIVATE_KEY,
             LABEL_PSK, LABEL_PUBLIC_KEY,
         },
-        now, passphrase,
+        now, passphrase, status,
     },
     sys,
     util::prefix::Prefix,
@@ -37,6 +37,34 @@ use zeroize::Zeroizing;
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+/// Which running node a command talks to.
+#[derive(Args)]
+struct NodeArgs {
+    /// The node's configuration file, to find its local_api
+    #[arg(long, conflicts_with = "local_api", global = true)]
+    config: Option<PathBuf>,
+    /// The node's local_api, if not the default
+    #[arg(long, global = true)]
+    local_api: Option<String>,
+}
+
+impl NodeArgs {
+    /// The node's local API.
+    fn api(self) -> io::Result<String> {
+        Ok(match (self.local_api, self.config) {
+            (Some(name), _) => name,
+            (None, Some(path)) => Config::load(&path).map_err(io::Error::other)?.local_api,
+            (None, None) => sys::api::DEFAULT.into(),
+        })
+    }
+}
+
+#[derive(Subcommand)]
+enum StatusSection {
+    /// Everything about one peer, by name or address
+    Peer { peer: String },
 }
 
 #[derive(Subcommand)]
@@ -127,12 +155,18 @@ enum Command {
     /// Make the running node read its configuration file again, like
     /// SIGHUP (and also on Windows), through its local API
     Reload {
-        /// The node's configuration file, to find its local_api
-        #[arg(long, conflicts_with = "local_api")]
-        config: Option<PathBuf>,
-        /// The node's local_api, if not the default
-        #[arg(long)]
-        local_api: Option<String>,
+        #[command(flatten)]
+        node: NodeArgs,
+    },
+    /// Show the running node and its peers, through its local API
+    Status {
+        #[command(flatten)]
+        node: NodeArgs,
+        /// The node's answer as JSON (not stable yet: fields may change)
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        section: Option<StatusSection>,
     },
     /// INSECURE static-key test mode for benchmarking the data plane
     #[cfg(all(feature = "insecure-test-mode", target_os = "linux"))]
@@ -290,6 +324,13 @@ fn load_ca_key(path: &Path, passphrase_file: Option<&Path>) -> io::Result<Signin
         path.display()
     );
     files::decode_key(LABEL_CA_PRIVATE_KEY, &text)
+}
+
+/// Pretty-printed, with a final newline.
+fn json_text(value: &impl serde::Serialize) -> io::Result<String> {
+    let mut text = serde_json::to_string_pretty(value).map_err(io::Error::other)?;
+    text.push('\n');
+    Ok(text)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -507,13 +548,8 @@ pub fn main() -> io::Result<()> {
         }
         Command::Run { config } => crate::node::daemon::run(&config),
         Command::Node => crate::node::privsep::node::run(),
-        Command::Reload { config, local_api } => {
-            let name = match (local_api, config) {
-                (Some(name), _) => name,
-                (None, Some(path)) => Config::load(&path).map_err(io::Error::other)?.local_api,
-                (None, None) => sys::api::DEFAULT.into(),
-            };
-            let response = api::request(&name, &Request::Reload)?;
+        Command::Reload { node } => {
+            let response = api::request(&node.api()?, &Request::Reload)?;
             if !response.ok {
                 return Err(io::Error::other(format!(
                     "reload failed, the node keeps its configuration: {}",
@@ -521,6 +557,41 @@ pub fn main() -> io::Result<()> {
                 )));
             }
             println!("reloaded");
+            Ok(())
+        }
+        Command::Status {
+            node,
+            json,
+            section,
+        } => {
+            let response = api::request(&node.api()?, &Request::Status)?;
+            let status = match response {
+                Response {
+                    ok: true,
+                    status: Some(status),
+                    ..
+                } => status,
+                Response { error: Some(e), .. } => {
+                    return Err(io::Error::other(format!("no status: {e}")));
+                }
+                _ => return Err(io::Error::other("no status in the node's answer")),
+            };
+            let now = crate::node::now();
+            let text = match section {
+                None if json => json_text(&*status)?,
+                None => status::overview(&status, now),
+                Some(StatusSection::Peer { peer }) => {
+                    let found = status::find(&status, &peer).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::NotFound, format!("no peer {peer}"))
+                    })?;
+                    if json {
+                        json_text(found)?
+                    } else {
+                        status::peer(found, now)
+                    }
+                }
+            };
+            print!("{text}");
             Ok(())
         }
         #[cfg(all(feature = "insecure-test-mode", target_os = "linux"))]

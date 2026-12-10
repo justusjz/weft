@@ -308,7 +308,6 @@ impl DataTunnel {
     }
 
     /// The path limit set for the current path, if any.
-    #[cfg(any(test, fuzzing))]
     pub fn path_limit(&self) -> Option<usize> {
         match self.path_limit.load(Ordering::Relaxed) {
             0 => None,

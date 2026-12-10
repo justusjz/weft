@@ -1,0 +1,115 @@
+//! What `weft status` shows: a snapshot of the node and its peers, taken
+//! by the control thread (see `Control::status`) and sent as JSON through
+//! the local API.
+//!
+//! The JSON isn't stable yet: fields may still change between releases.
+//! Readers ignore fields they don't know, so that newer nodes can add some.
+//! Times are seconds: ages relative to the snapshot (`*_ago`, `uptime`),
+//! expiries as Unix time.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Status {
+    pub version: String,
+    /// Seconds since the node started.
+    pub uptime: u64,
+    pub node: NodeInfo,
+    /// Every peer we have or want a tunnel with, and our lighthouses and
+    /// relays, ordered by address.
+    pub peers: Vec<PeerStatus>,
+}
+
+/// The node itself, from its certificate and configuration.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeInfo {
+    pub name: String,
+    /// With prefix lengths, the first one identifies the node.
+    pub addresses: Vec<String>,
+    pub groups: Vec<String>,
+    pub certificate_id: String,
+    /// Unix seconds.
+    pub certificate_expires: u64,
+    pub lighthouse: bool,
+    pub relay: bool,
+}
+
+/// Where a peer's tunnel stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerState {
+    /// At least one tunnel.
+    Up,
+    /// No tunnel yet, but a handshake is running.
+    Connecting,
+    /// The last attempt failed (no address, no answer, rejected).
+    Unreachable,
+    /// None of the above, e.g. a lighthouse not tried yet.
+    #[default]
+    Down,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerStatus {
+    /// The overlay address it's known by (its certificate's first).
+    pub address: String,
+    pub state: PeerState,
+    /// From its certificate, once there's a tunnel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_id: Option<String>,
+    /// Unix seconds: the end of the certificate's or its CA's validity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_expires: Option<u64>,
+    /// One of our lighthouses / relays.
+    #[serde(default)]
+    pub lighthouse: bool,
+    #[serde(default)]
+    pub relay: bool,
+    /// Where the tunnel we send through goes: the peer's underlay address,
+    /// or `relay <overlay address>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Looking for a direct path, while relayed.
+    #[serde(default)]
+    pub probing: bool,
+    /// The largest payload on the path, as path MTU discovery found it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_mtu: Option<usize>,
+    /// Where the peer was last known to be reachable (configuration or
+    /// lighthouses), and the relays it named.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_addresses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_relays: Vec<String>,
+    /// Tunnels (more than one while rekeying).
+    #[serde(default)]
+    pub tunnels: usize,
+    /// Of the tunnel we send through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aead: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psk: Option<bool>,
+    /// Whether we started its handshake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initiator: Option<bool>,
+    /// Since when the peer has had a tunnel without a break.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up_for: Option<u64>,
+    /// The newest tunnel's handshake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handshake_ago: Option<u64>,
+    /// The last packet of any kind (keepalives included), over all of the
+    /// peer's tunnels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received_ago: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_ago: Option<u64>,
+}

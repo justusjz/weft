@@ -268,6 +268,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
                                 Ok(()) => Response::ok(),
                                 Err(e) => Response::error(e.to_string()),
                             },
+                            Request::Status => Response::status_of(node.status()),
                         })
                     })
             });

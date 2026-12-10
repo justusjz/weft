@@ -102,7 +102,8 @@ with Landlock (Linux 5.13 or later), it can't open any file, and with seccomp, i
 the system calls it needs while running; any other kills it. Weft refuses to start if the node
 can't enter the sandbox.
 
-The only thing the node can ask of the parent is a reload (for `weft reload`): the parent then
+The only thing the node can ask of the parent is a reload (for `weft reload`; `weft status` is
+answered by the node alone): the parent then
 reads the configuration and its files again itself, and hands them over. The parent handles the
 stop signals and `SIGHUP`, stops the node, and exits when the node does: with an error if the
 node stopped on its own (e.g. killed by seccomp, which the parent logs as `signal: 31 (SIGSYS)`).
@@ -625,6 +626,34 @@ Each connection carries one request, and each way it's a line of JSON: the clien
 `{"command":"reload"}`, and the node answers `{"ok":true}`, or `{"ok":false,"error":"..."}`.
 Fields a side doesn't know are ignored, so other tools can use it, too, e.g.
 `echo '{"command":"reload"}' | socat - UNIX-CONNECT:/run/weft/weft.sock`.
+
+### Status
+
+`weft status` shows the running node (its certificate, uptime and roles) and a line per peer:
+every peer with a tunnel or a handshake running, and our lighthouses and relays even without
+one. It takes `--config` and `--local-api` like `weft reload`.
+
+```
+$ weft status
+weft 0.1.6, up 2h 3m
+node:        a (fd00::1/64)
+groups:      test
+certificate: e14a92f8435105e56829a0b6933f9a4523138469a923f5ac8bec600e2357db86
+expires:     2027-03-01 00:00:00 UTC (in 80d 13h)
+
+PEER     NAME       STATE  PATH           UP     RECEIVED  SENT
+fd00::2  b          up     10.9.0.2:4242  2h 1m  0s ago    3s ago
+fd00::9  - (relay)  down   -              -      -         -
+```
+
+A peer is `up` with at least one tunnel, `connecting` while a handshake runs, `unreachable`
+after the last attempt failed, and `down` otherwise. `PATH` is where we send its packets: its
+address, or `relay <address>`. `weft status peer <name or address>` shows everything about one
+peer: its certificate, the addresses it was last known at, path MTU, KEM suite, AEAD, whether the
+tunnel uses the PSK, and who started the last handshake.
+
+`--json` prints the node's answer (the local API's `{"command":"status"}`) instead. Its fields
+aren't stable yet: they may still change between releases.
 
 ## Logs
 

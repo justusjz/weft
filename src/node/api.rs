@@ -11,28 +11,36 @@ use std::{io, thread, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
-use crate::sys::api::{Client, Listener};
+use crate::{
+    controlplane::status::Status,
+    sys::api::{Client, Listener},
+};
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Request {
     /// Read the configuration file again, like SIGHUP.
     Reload,
+    /// The node and its peers, for `weft status`.
+    Status,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Response {
     pub ok: bool,
     /// Why not, unless `ok`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The answer to `status`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<Box<Status>>,
 }
 
 impl Response {
     pub fn ok() -> Response {
         Response {
             ok: true,
-            error: None,
+            ..Response::default()
         }
     }
 
@@ -40,6 +48,23 @@ impl Response {
         Response {
             ok: false,
             error: Some(message.into()),
+            ..Response::default()
+        }
+    }
+
+    pub fn status(status: Status) -> Response {
+        Response {
+            ok: true,
+            status: Some(Box::new(status)),
+            ..Response::default()
+        }
+    }
+
+    /// The answer to a `status` request from `node`.
+    pub fn status_of(status: std::io::Result<Status>) -> Response {
+        match status {
+            Ok(status) => Response::status(status),
+            Err(e) => Response::error(e.to_string()),
         }
     }
 }
@@ -108,7 +133,7 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::AddrInUse, "{e}");
         let handle = listener.handle();
         thread::scope(|s| {
-            s.spawn(|| serve(&listener, |Request::Reload| Response::error("test")));
+            s.spawn(|| serve(&listener, |_| Response::error("test")));
             assert_eq!(
                 request(&name, &Request::Reload).unwrap(),
                 Response::error("test")
@@ -140,6 +165,23 @@ mod tests {
             Request::Reload
         );
         assert!(serde_json::from_str::<Request>(r#"{"command":"other"}"#).is_err());
+        assert_eq!(
+            serde_json::to_string(&Request::Status).unwrap(),
+            r#"{"command":"status"}"#
+        );
+        let status = Status {
+            version: "1.2.3".into(),
+            ..Status::default()
+        };
+        let line = serde_json::to_string(&Response::status(status.clone())).unwrap();
+        assert!(
+            line.starts_with(r#"{"ok":true,"status":{"version":"1.2.3","#),
+            "{line}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Response>(&line).unwrap(),
+            Response::status(status)
+        );
         assert_eq!(
             serde_json::to_string(&Response::ok()).unwrap(),
             r#"{"ok":true}"#

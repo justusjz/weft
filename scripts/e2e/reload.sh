@@ -2,7 +2,7 @@
 # End-to-end test of reloading, on SIGHUP and with `weft reload` (the
 # local API), with two nodes like nodes.sh:
 #
-# 1. B allows pings: they pass.
+# 1. B allows pings: they pass, and `weft status` shows the tunnel.
 # 2. B's rules change to no longer allow them (SIGHUP): they're dropped,
 #    on the same tunnel.
 # 3. B gets a new certificate (with a new key), and pings are allowed
@@ -70,6 +70,9 @@ WEFT_B=$(pgrep -f "[w]eft run --config b.toml")
 ping_b() { echo "--- $1"; ping -6 -c 5 -i 0.2 -W 1 fd00::2 | grep "packet loss" || true; }
 
 ping_b "1. pings allowed"
+echo "--- weft status (A)"; "$BIN" status --local-api "$WORK/a.sock"
+echo "--- weft status peer b (A)"; "$BIN" status --config a.toml peer b
+echo "--- weft status --json (B): $("$BIN" status --local-api "$WORK/b.sock" --json | grep -c '"state": "up"') peer(s) up"
 config b b fd00::1 10.9.0.1 "" > b.toml
 kill -HUP $WEFT_B; sleep 0.5
 ping_b "2. pings no longer allowed"

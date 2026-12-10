@@ -14,6 +14,7 @@ pub mod pmtu;
 pub mod psk;
 pub mod sign;
 pub mod sntrup;
+pub mod status;
 pub mod token;
 pub mod transport;
 #[cfg(weft_valgrind)]

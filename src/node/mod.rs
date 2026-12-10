@@ -37,6 +37,13 @@ pub mod logging;
     windows
 ))]
 pub mod passphrase;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
+pub mod status;
 // privilege separation: with the command line (on Android, the app is
 // the parent)
 #[cfg(any(

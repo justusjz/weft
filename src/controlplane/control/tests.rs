@@ -4141,3 +4141,53 @@ fn path_mtu_discovery_stops_with_the_last_tunnel() {
     assert_eq!(sim.tunnels(0, 1), 1);
     assert_eq!(probe_acks(&sim, 0, 1), ProbeAcks::Yes);
 }
+
+#[test]
+fn status_shows_the_node_and_its_peers() {
+    let relay: Ipv6Addr = "fd00::9".parse().unwrap();
+    let mut sim = Sim::pair_with(|s| s.relay.relays = vec![relay]);
+    let status = sim.nodes[0].control.status(sim.now);
+    assert_eq!(status.node.addresses, ["fd00::1/64"]);
+    assert_eq!(status.node.groups, ["test"]);
+    assert_eq!(status.node.certificate_id.len(), 64);
+    // our relay, though there's no tunnel to it
+    let peers: Vec<&str> = status.peers.iter().map(|p| p.address.as_str()).collect();
+    assert_eq!(peers, ["fd00::9"]);
+    assert!(status.peers[0].relay);
+    assert_ne!(status.peers[0].state, PeerState::Up);
+
+    sim.send(0, 1, b"hello");
+    sim.advance(Duration::from_secs(1));
+    sim.send(1, 0, b"reply");
+    sim.advance(Duration::from_secs(3));
+    let status = sim.nodes[0].control.status(sim.now);
+    assert_eq!(status.uptime, 4);
+    let b = status
+        .peers
+        .iter()
+        .find(|p| p.address == "fd00::2")
+        .unwrap();
+    assert_eq!(b.state, PeerState::Up);
+    assert_eq!(b.addresses, ["fd00::2/64"]);
+    assert_eq!(b.path.as_deref(), Some("10.0.0.2:4242"));
+    assert_eq!(b.known_addresses, ["10.0.0.2:4242"]);
+    assert_eq!(b.suite.as_deref(), Some("mlkem768-x25519"));
+    assert_eq!(b.psk, Some(false));
+    assert_eq!(b.initiator, Some(true));
+    assert_eq!(b.tunnels, 1);
+    assert!(!b.relay && !b.lighthouse);
+    // the handshake ended after a round trip, the reply came at 1.01 s
+    // (in 100 ms ticks): whole seconds, rounded down
+    assert_eq!(b.up_for, Some(3));
+    assert_eq!(b.handshake_ago, Some(3));
+    assert_eq!(b.received_ago, Some(3));
+    assert!(b.name.is_some() && b.certificate_id.is_some());
+    // B's view: it answered the handshake
+    let status = sim.nodes[1].control.status(sim.now);
+    let a = status
+        .peers
+        .iter()
+        .find(|p| p.address == "fd00::1")
+        .unwrap();
+    assert_eq!(a.initiator, Some(false));
+}

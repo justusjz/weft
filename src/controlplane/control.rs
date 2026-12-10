@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use crossbeam_channel::Receiver;
+use crossbeam_channel::{Receiver, Sender};
 
 use crate::{
     controlplane::{
@@ -23,16 +23,18 @@ use crate::{
             reject_reason_text, respond,
         },
         hosts::{DnsReply, Hosts, Lookups, Names},
+        kem::Suite,
         message::{MAX_ADDRS, Message, is_usable},
         packet::{Body, HandshakeId, Header, MIN_FRAGMENT_PAYLOAD, NO_TOKEN, Packet},
         pmtu::{self, PathMtu, RoundResult},
         sign::Fingerprint,
+        status::{NodeInfo, PeerState, PeerStatus, Status},
         token::TokenJar,
         transport::{self, HandshakeTransport, MAX_ENDPOINTS, ReassemblyBudget},
     },
     dataplane::{
         addressing::Routes,
-        aead::TAG_LEN,
+        aead::{AeadAlgorithm, TAG_LEN},
         endpoint::{Endpoint, UdpEndpoint},
         firewall::Rules,
         fragment::Reassembly,
@@ -218,6 +220,8 @@ pub enum Command {
     },
     /// Close all tunnels (telling the peers), then stop.
     Shutdown,
+    /// Send a snapshot for `weft status`.
+    Status(Sender<Status>),
 }
 
 /// A node's report, kept by a lighthouse.
@@ -297,6 +301,15 @@ struct Lookup {
 
 fn ticks(d: Duration) -> u64 {
     (d.as_nanos() / TICK.as_nanos()) as u64
+}
+
+/// Whole seconds in `ticks` data-plane ticks.
+fn ticks_to_secs(ticks: u64) -> u64 {
+    (u128::from(ticks) * TICK.as_nanos() / 1_000_000_000) as u64
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Where the control plane's Unix time (for handshake timestamps and
@@ -401,6 +414,10 @@ struct TunnelInfo {
     transcript_hash: Vec<u8>,
     handshake_id: HandshakeId,
     initiator: bool,
+    /// What the handshake agreed on, for `status`.
+    suite: Suite,
+    aead: AeadAlgorithm,
+    psk: bool,
     established: Instant,
     rekeyed: bool,
     /// The peer's certificate, to check it again when the CAs change.
@@ -457,6 +474,20 @@ struct Peer {
     /// The fragment size (payload) for our next handshakes, after one
     /// went unanswered over IPv4 (see `shrink_handshake`).
     handshake_fragment: Option<usize>,
+    /// Since when the peer has had at least one tunnel.
+    up_since: Option<Instant>,
+}
+
+impl Peer {
+    /// The tunnel we send through: the best confirmed one, or the best
+    /// one if none is confirmed yet (see `TunnelInfo::rank`).
+    fn sending(&self) -> Option<&TunnelInfo> {
+        self.tunnels
+            .iter()
+            .filter(|t| t.confirmed)
+            .max_by(|a, b| a.rank().cmp(&b.rank()))
+            .or_else(|| self.tunnels.iter().max_by(|a, b| a.rank().cmp(&b.rank())))
+    }
 }
 
 /// Initiator: after this many retransmissions of message 1 without any
@@ -648,6 +679,8 @@ pub struct Control<'n, 'a> {
     aliases: HashMap<Ipv6Addr, Ipv6Addr>,
     /// Which certificate each address belongs to, when several claim it.
     claims: Claims,
+    /// When the node started, for `status`.
+    started: Instant,
 }
 
 impl<'n, 'a> Control<'n, 'a> {
@@ -709,6 +742,7 @@ impl<'n, 'a> Control<'n, 'a> {
             not_relays: HashSet::new(),
             aliases: HashMap::new(),
             claims: Claims::default(),
+            started: now,
         };
         control.update_accepted_relays();
         control
@@ -821,6 +855,9 @@ impl<'n, 'a> Control<'n, 'a> {
                     Ok(Command::Shutdown) => {
                         self.shutdown(Instant::now());
                         return;
+                    }
+                    Ok(Command::Status(answer)) => {
+                        let _ = answer.try_send(self.status(Instant::now()));
                     }
                     // every handle to the node is gone
                     Err(_) => return,
@@ -2030,12 +2067,16 @@ impl<'n, 'a> Control<'n, 'a> {
         let p = self.peers.entry(peer).or_default();
         p.retry_at = None;
         p.handshake_fragment = None;
+        p.up_since.get_or_insert(now);
         p.tunnels.push(TunnelInfo {
             tunnel,
             timestamp: established.timestamp,
             transcript_hash: established.transcript_hash,
             handshake_id,
             initiator,
+            suite: established.suite,
+            aead: established.aead,
+            psk: established.psk,
             established: now,
             rekeyed: false,
             valid_until: established.peer.valid_until(&self.identity.anchors),
@@ -2139,13 +2180,7 @@ impl<'n, 'a> Control<'n, 'a> {
         let Some(p) = self.peers.get(&peer) else {
             return;
         };
-        let best = p
-            .tunnels
-            .iter()
-            .filter(|t| t.confirmed)
-            .max_by(|a, b| a.rank().cmp(&b.rank()))
-            .or_else(|| p.tunnels.iter().max_by(|a, b| a.rank().cmp(&b.rank())));
-        if let Some(best) = best {
+        if let Some(best) = p.sending() {
             self.shared.table.route(best.tunnel.clone());
         }
     }
@@ -2181,6 +2216,9 @@ impl<'n, 'a> Control<'n, 'a> {
             return;
         };
         let info = p.tunnels.swap_remove(index);
+        if p.tunnels.is_empty() {
+            p.up_since = None;
+        }
         if let Some(remote) = info.tunnel.endpoint().remote() {
             if self.last_direct.len() >= MAX_LAST_DIRECT && !self.last_direct.contains_key(&peer) {
                 // rarely reached; forgetting only costs a round trip
@@ -3087,6 +3125,92 @@ impl<'n, 'a> Control<'n, 'a> {
         }
         self.next_report = now;
         log::debug!(tunnels; "network changed: told the peers");
+    }
+
+    /// A snapshot of the node and its peers, for `weft status`.
+    pub fn status(&self, now: Instant) -> Status {
+        let tick = self.tick(now);
+        // seconds since a data-plane tick
+        let ago = |then: u64| ticks_to_secs(tick.saturating_sub(then));
+        let seconds = |since: Instant| now.saturating_duration_since(since).as_secs();
+        let tbs = self.identity.certificate.tbs();
+        let node = NodeInfo {
+            name: tbs.name.clone(),
+            addresses: tbs.addresses.iter().map(ToString::to_string).collect(),
+            groups: tbs.groups.clone(),
+            certificate_id: hex(self.identity.certificate.id()),
+            certificate_expires: self
+                .identity
+                .certificate
+                .valid_until(&self.identity.anchors),
+            lighthouse: self.lighthouse.am_lighthouse,
+            relay: self.relay.am_relay,
+        };
+        // our lighthouses and relays even without a tunnel
+        let addrs: BTreeSet<Ipv6Addr> = self
+            .peers
+            .keys()
+            .copied()
+            .chain(self.lighthouse.lighthouses.iter().map(|&l| self.resolve(l)))
+            .chain(self.relay.relays.iter().map(|&r| self.resolve(r)))
+            .collect();
+        let peers = addrs
+            .into_iter()
+            .map(|addr| {
+                let mut status = PeerStatus {
+                    address: addr.to_canonical().to_string(),
+                    lighthouse: self.is_lighthouse(addr),
+                    relay: self.is_relay(addr),
+                    state: if self.unreachable.contains(&addr) {
+                        PeerState::Unreachable
+                    } else {
+                        PeerState::Down
+                    },
+                    ..PeerStatus::default()
+                };
+                let Some(p) = self.peers.get(&addr) else {
+                    return status;
+                };
+                if !p.tunnels.is_empty() {
+                    status.state = PeerState::Up;
+                } else if !p.initiating.is_empty() {
+                    status.state = PeerState::Connecting;
+                }
+                status.known_addresses = p.addrs.iter().map(ToString::to_string).collect();
+                status.known_relays = p
+                    .relays
+                    .iter()
+                    .map(|r| r.to_canonical().to_string())
+                    .collect();
+                status.probing = p.probing.is_some();
+                status.tunnels = p.tunnels.len();
+                status.up_for = p.up_since.map(seconds);
+                status.handshake_ago = p.tunnels.iter().map(|t| seconds(t.established)).min();
+                status.received_ago = p.tunnels.iter().map(|t| ago(t.tunnel.last_rx())).min();
+                status.sent_ago = p.tunnels.iter().map(|t| ago(t.tunnel.last_tx())).min();
+                if let Some(t) = p.sending() {
+                    let tbs = t.peer_certificate.tbs();
+                    status.name = Some(tbs.name.clone());
+                    status.addresses = tbs.addresses.iter().map(ToString::to_string).collect();
+                    status.groups = tbs.groups.clone();
+                    status.certificate_id = Some(hex(t.peer_certificate.id()));
+                    status.certificate_expires = Some(t.valid_until);
+                    status.path = Some(t.tunnel.endpoint().to_string());
+                    status.path_mtu = t.tunnel.path_limit();
+                    status.suite = Some(t.suite.name().into());
+                    status.aead = Some(t.aead.name().into());
+                    status.psk = Some(t.psk);
+                    status.initiator = Some(t.initiator);
+                }
+                status
+            })
+            .collect();
+        Status {
+            version: env!("CARGO_PKG_VERSION").into(),
+            uptime: seconds(self.started),
+            node,
+            peers,
+        }
     }
 
     pub fn shutdown(&mut self, now: Instant) {

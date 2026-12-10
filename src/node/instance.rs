@@ -22,6 +22,7 @@ use crate::{
         control::{Command, Control, NetIo, Reload},
         handshake::Identity,
         hosts::{DnsReply, Lookups},
+        status::Status,
     },
     dataplane::{
         addressing::Addressing,
@@ -499,6 +500,9 @@ enum Event {
 }
 
 /// A running node. Dropping it stops it, and waits for that.
+/// How long `Node::status` waits for the control thread.
+const STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub struct Node {
     /// What it was started with, to compare reloads with.
     config: Arc<Config>,
@@ -584,6 +588,19 @@ impl Node {
         self.commands
             .send(Command::NetworkChanged { dns_servers })
             .map_err(|_| io::Error::other("the node has stopped"))
+    }
+
+    /// A snapshot of the node and its peers, from the control thread.
+    /// Fails if the node has stopped, or the control thread doesn't answer
+    /// in time (e.g. busy with a long reload).
+    pub fn status(&self) -> io::Result<Status> {
+        let (answer, status) = bounded(1);
+        self.commands
+            .send_timeout(Command::Status(answer), STATUS_TIMEOUT)
+            .map_err(|_| io::Error::other("the node has stopped or is busy"))?;
+        status
+            .recv_timeout(STATUS_TIMEOUT)
+            .map_err(|_| io::Error::other("the node didn't answer in time"))
     }
 
     /// Wait until the node has stopped: `Ok` after `stop`, or the error
