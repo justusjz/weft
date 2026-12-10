@@ -204,6 +204,15 @@ pub fn peer(peer: &PeerStatus, now: u64) -> String {
         peer.traffic
             .map(|_| direction(traffic.sent_bytes, traffic.sent_packets, peer.sent_ago)),
     );
+    let (dropped_in, dropped_out) = (
+        traffic.firewall_dropped_received,
+        traffic.firewall_dropped_sent,
+    );
+    add(
+        "firewall",
+        (dropped_in + dropped_out > 0)
+            .then(|| format!("dropped {dropped_in} received, {dropped_out} outgoing packets")),
+    );
     let width = lines.iter().map(|(k, _)| k.len()).max().unwrap_or(0) + 1;
     let mut out = String::new();
     for (key, value) in lines {
@@ -674,6 +683,7 @@ mod tests {
                         received_bytes: 1_234_567,
                         sent_packets: 3,
                         sent_bytes: 999,
+                        ..Traffic::default()
                     }),
                     ..PeerStatus::default()
                 },
@@ -781,6 +791,12 @@ up:        10m 0s
 received:  1.23 MB in 1000 packets, the last 1s ago
 sent:      999 B in 3 packets, the last 0s ago
 "
+        );
+        let mut dropping = bob.clone();
+        dropping.traffic.as_mut().unwrap().firewall_dropped_received = 4;
+        assert!(
+            super::peer(&dropping, 0)
+                .ends_with("firewall:  dropped 4 received, 0 outgoing packets\n")
         );
     }
 

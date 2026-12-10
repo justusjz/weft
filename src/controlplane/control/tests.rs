@@ -4342,6 +4342,9 @@ fn firewall_rules_count_what_they_let_through() {
     ssh(&mut sim);
     sim.send_tcp(0, 1, (40000, 23), b"nope");
     sim.advance(Duration::from_secs(1));
+    // and out to a port the outbound rules don't allow
+    sim.send_tcp(1, 0, (40001, 80), b"nope");
+    sim.advance(Duration::from_secs(1));
     let status = sim.nodes[1].control.status(sim.now);
     let f = &status.firewall;
     assert_eq!(f.inbound[0].rule, "tcp port 22");
@@ -4360,6 +4363,12 @@ fn firewall_rules_count_what_they_let_through() {
     assert!(!f.open_outbound);
     // (the simulation keeps the receive counters itself)
     assert_eq!(sim.nodes[1].rx.firewall, 1);
+    // and per peer
+    let a = status.peers.iter().find_map(|p| p.traffic).unwrap();
+    assert_eq!(
+        (a.firewall_dropped_received, a.firewall_dropped_sent),
+        (1, 1)
+    );
     // A: out without rules, in through its rule for everything
     let f = sim.nodes[0].control.status(sim.now).firewall;
     assert!(f.open_outbound);

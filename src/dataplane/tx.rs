@@ -499,6 +499,7 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
             Ok(hit) => hit,
             Err(verdict) => {
                 stats.firewall += 1;
+                tunnel.count_dropped_by_firewall();
                 // tell the application right away, as if from the
                 // destination
                 if verdict == Verdict::Reject && tunnel.may_answer(tick) {

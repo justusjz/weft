@@ -658,8 +658,9 @@ tunnels' datagrams without UDP and IP headers, but with Weft's own header, paddi
 authentication tag, and keepalives and control messages: a bit more than the packets inside.
 A relay's line includes what it relays for us. `weft status peer <name or address>` shows
 everything about one peer: its certificate, the addresses it was last known at, path MTU, KEM
-suite, AEAD, whether the tunnel uses the PSK, who started the last handshake, and packets and
-bytes each way, with how long ago the last one came and went.
+suite, AEAD, whether the tunnel uses the PSK, who started the last handshake, packets and
+bytes each way, with how long ago the last one came and went, and the packets the firewall
+dropped each way (if any).
 
 `weft status --watch` shows the overview every 2 seconds (`--watch 5`: every 5), with what the
 node and each peer received and sent per second since the one before (`RX/S`, `TX/S`, in bits

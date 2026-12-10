@@ -134,27 +134,51 @@ pub struct RxContext<'a, 'p> {
 /// `DataTunnel::count_received`). A few tunnels at a time: a relayed
 /// datagram counts for the tunnel to the relay and for the one inside.
 #[derive(Default)]
-pub struct Received(ArrayVec<(TunnelId, u64, u64), 4>);
+pub struct Received(ArrayVec<(TunnelId, Counts), 4>);
+
+/// A tunnel's counts in `Received`.
+#[derive(Clone, Copy, Default)]
+struct Counts {
+    packets: u64,
+    bytes: u64,
+    firewall_dropped: u64,
+}
 
 impl Received {
-    fn add(&mut self, table: &TunnelTable, id: TunnelId, bytes: usize) {
-        if let Some(entry) = self.0.iter_mut().find(|e| e.0 == id) {
-            entry.1 += 1;
-            entry.2 += bytes as u64;
-            return;
+    fn entry(&mut self, table: &TunnelTable, id: TunnelId) -> &mut Counts {
+        if let Some(i) = self.0.iter().position(|e| e.0 == id) {
+            return &mut self.0[i].1;
         }
         if self.0.is_full() {
-            let (id, packets, bytes) = self.0.remove(0);
-            table.with_id(id, |t| t.count_received(packets, bytes));
+            let (id, counts) = self.0.remove(0);
+            Self::count(table, id, counts);
         }
-        self.0.push((id, 1, bytes as u64));
+        self.0.push((id, Counts::default()));
+        &mut self.0.last_mut().expect("just pushed").1
+    }
+
+    fn add(&mut self, table: &TunnelTable, id: TunnelId, bytes: usize) {
+        let counts = self.entry(table, id);
+        counts.packets += 1;
+        counts.bytes += bytes as u64;
+    }
+
+    /// A packet the inbound firewall dropped.
+    fn dropped_by_firewall(&mut self, table: &TunnelTable, id: TunnelId) {
+        self.entry(table, id).firewall_dropped += 1;
+    }
+
+    fn count(table: &TunnelTable, id: TunnelId, c: Counts) {
+        table.with_id(id, |t| {
+            t.count_received(c.packets, c.bytes, c.firewall_dropped)
+        });
     }
 
     /// Add everything to the tunnels' counters (a tunnel removed since
     /// isn't counted anymore).
     pub fn flush(&mut self, table: &TunnelTable) {
-        for (id, packets, bytes) in self.0.drain(..) {
-            table.with_id(id, |t| t.count_received(packets, bytes));
+        for (id, counts) in self.0.drain(..) {
+            Self::count(table, id, counts);
         }
     }
 }
@@ -502,6 +526,7 @@ fn deliver_ip(
         }
         Err(verdict) => {
             ctx.stats.firewall += 1;
+            ctx.received.dropped_by_firewall(ctx.table, tunnel.id());
             if verdict == Verdict::Reject && tunnel.may_answer(ctx.tick) {
                 reject(tunnel, packet, ctx);
             }

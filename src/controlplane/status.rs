@@ -181,6 +181,12 @@ pub struct Traffic {
     pub sent_bytes: u64,
     pub received_packets: u64,
     pub received_bytes: u64,
+    /// IP packets the firewall dropped (see `weft status firewall`):
+    /// received ones, and ones we'd have sent.
+    #[serde(default)]
+    pub firewall_dropped_received: u64,
+    #[serde(default)]
+    pub firewall_dropped_sent: u64,
 }
 
 impl From<crate::dataplane::tunnel::Traffic> for Traffic {
@@ -190,6 +196,8 @@ impl From<crate::dataplane::tunnel::Traffic> for Traffic {
             sent_bytes: t.sent_bytes,
             received_packets: t.received_packets,
             received_bytes: t.received_bytes,
+            firewall_dropped_received: t.firewall_dropped_received,
+            firewall_dropped_sent: t.firewall_dropped_sent,
         }
     }
 }

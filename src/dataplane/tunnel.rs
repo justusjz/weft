@@ -180,6 +180,8 @@ struct SendState {
     max_packets: u64,
     /// Bytes of the datagrams sent (see `Traffic`).
     bytes: AtomicU64,
+    /// Packets the outbound firewall dropped instead.
+    firewall_dropped: AtomicU64,
 }
 
 struct RecvState {
@@ -190,6 +192,8 @@ struct RecvState {
     /// Datagrams received (authenticated), and their bytes.
     packets: AtomicU64,
     bytes: AtomicU64,
+    /// Packets in them the inbound firewall dropped.
+    firewall_dropped: AtomicU64,
 }
 
 /// What a tunnel carried, for `weft status`: its datagrams (header,
@@ -202,6 +206,10 @@ pub struct Traffic {
     pub sent_bytes: u64,
     pub received_packets: u64,
     pub received_bytes: u64,
+    /// IP packets the firewall dropped: received ones (inbound rules), and
+    /// ones we'd have sent (outbound rules).
+    pub firewall_dropped_received: u64,
+    pub firewall_dropped_sent: u64,
 }
 
 impl std::ops::AddAssign for Traffic {
@@ -210,6 +218,8 @@ impl std::ops::AddAssign for Traffic {
         self.sent_bytes += other.sent_bytes;
         self.received_packets += other.received_packets;
         self.received_bytes += other.received_bytes;
+        self.firewall_dropped_received += other.firewall_dropped_received;
+        self.firewall_dropped_sent += other.firewall_dropped_sent;
     }
 }
 
@@ -292,6 +302,7 @@ impl DataTunnel {
                 counter: AtomicU64::new(0),
                 max_packets,
                 bytes: AtomicU64::new(0),
+                firewall_dropped: AtomicU64::new(0),
             }),
             recv: CachePadded::new(RecvState {
                 key: algorithm.key(&params.recv_key),
@@ -300,6 +311,7 @@ impl DataTunnel {
                 max_failed,
                 packets: AtomicU64::new(0),
                 bytes: AtomicU64::new(0),
+                firewall_dropped: AtomicU64::new(0),
             }),
             rx_activity: CachePadded::new(Activity::default()),
             tx_activity: CachePadded::new(Activity::default()),
@@ -433,10 +445,21 @@ impl DataTunnel {
         self.send.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
-    /// Count datagrams received, once per batch (see `rx::Received`).
-    pub fn count_received(&self, packets: u64, bytes: u64) {
+    /// Count datagrams received, and packets in them the firewall dropped,
+    /// once per batch (see `rx::Received`).
+    pub fn count_received(&self, packets: u64, bytes: u64, firewall_dropped: u64) {
         self.recv.packets.fetch_add(packets, Ordering::Relaxed);
         self.recv.bytes.fetch_add(bytes, Ordering::Relaxed);
+        if firewall_dropped > 0 {
+            self.recv
+                .firewall_dropped
+                .fetch_add(firewall_dropped, Ordering::Relaxed);
+        }
+    }
+
+    /// Count a packet (or superpacket) the outbound firewall dropped.
+    pub fn count_dropped_by_firewall(&self) {
+        self.send.firewall_dropped.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn traffic(&self) -> Traffic {
@@ -451,6 +474,8 @@ impl DataTunnel {
             sent_bytes: self.send.bytes.load(Ordering::Relaxed),
             received_packets: self.recv.packets.load(Ordering::Relaxed),
             received_bytes: self.recv.bytes.load(Ordering::Relaxed),
+            firewall_dropped_received: self.recv.firewall_dropped.load(Ordering::Relaxed),
+            firewall_dropped_sent: self.send.firewall_dropped.load(Ordering::Relaxed),
         }
     }
 
