@@ -232,6 +232,10 @@ const MAX_UNREACHABLE: usize = 4096;
 /// many peers coming and going.
 const MAX_ALIASES: usize = 65_536;
 
+/// Lookups in progress at most: each answer may lead to a handshake, so
+/// this also bounds how many a lighthouse's answers can start at once.
+const MAX_LOOKUPS: usize = 256;
+
 /// Peers whose last direct endpoint we remember at most (see
 /// `Control::last_direct`).
 const MAX_LAST_DIRECT: usize = 4096;
@@ -279,6 +283,10 @@ struct Punch {
 struct Lookup {
     deadline: Instant,
     next_query: Instant,
+    /// Whether a tunnel through the peer's relays is any use (see
+    /// `Control::need_tunnel_via`): not if anything wants the peer as a
+    /// relay.
+    relayed: bool,
     /// Lighthouses that answered they don't know the peer.
     unknown_to: BTreeSet<Ipv6Addr>,
 }
@@ -1545,7 +1553,9 @@ impl<'n, 'a> Control<'n, 'a> {
     /// Without, for a tunnel to a relay we want to send through: nothing
     /// relayed travels through a relayed tunnel (see `dataplane::rx`), so
     /// only a direct one is any use. That also bounds the recursion of
-    /// `connect` on a lighthouse, which knows the relays of the relays.
+    /// `connect` on a lighthouse, which knows the relays of the relays, and
+    /// elsewhere keeps the relays a lighthouse names for a relay from being
+    /// followed, from relay to relay.
     fn need_tunnel_via(&mut self, addr: Ipv6Addr, relayed: bool, now: Instant) {
         if self.shared.table.with_overlay(&addr, |_| ()).is_some() {
             // the tunnel came up since the packets were queued
@@ -1592,12 +1602,17 @@ impl<'n, 'a> Control<'n, 'a> {
         if !addrs.is_empty() || !relays.is_empty() {
             self.connect(peer, addrs, relays, now);
         } else if self.uses_lighthouses() && !self.is_lighthouse(peer) {
-            if !self.lookups.contains_key(&peer) {
+            if let Some(lookup) = self.lookups.get_mut(&peer) {
+                lookup.relayed &= relayed;
+            } else if self.lookups.len() >= MAX_LOOKUPS {
+                self.unreachable(peer, "too many lookups in progress");
+            } else {
                 self.lookups.insert(
                     peer,
                     Lookup {
                         deadline: now + self.timers.lookup_timeout,
                         next_query: now,
+                        relayed,
                         unknown_to: BTreeSet::new(),
                     },
                 );
@@ -3119,7 +3134,10 @@ impl<'n, 'a> Control<'n, 'a> {
             self.add_alias(overlay, node);
             self.move_pending(overlay, node);
             let lookup = self.lookups.remove(&overlay).unwrap();
-            self.lookups.entry(node).or_insert(lookup);
+            self.lookups
+                .entry(node)
+                .and_modify(|l| l.relayed &= lookup.relayed)
+                .or_insert(lookup);
         }
         let overlay = node;
         let Some(lookup) = self.lookups.get_mut(&overlay) else {
@@ -3138,6 +3156,10 @@ impl<'n, 'a> Control<'n, 'a> {
             }
             return;
         };
+        // a relay is only reached directly, never through relays of its
+        // own (see `need_tunnel_via`): an answer with only relays is no
+        // better than none
+        let relays = if lookup.relayed { relays } else { Vec::new() };
         if addrs.is_empty() && relays.is_empty() {
             lookup.unknown_to.insert(lighthouse);
             if lookup.unknown_to.len() == self.lighthouse.lighthouses.len() {
@@ -3423,6 +3445,16 @@ impl<'n, 'a> Control<'n, 'a> {
                 }
             }
         }
+        // peers whose handshakes failed, once they may be tried again:
+        // what we knew about them only served connecting, and the next
+        // attempt looks it up afresh (`[hosts]`, lighthouses). Peers whose
+        // last tunnel went are forgotten at once (`remove_tunnel`).
+        self.peers.retain(|_, p| {
+            !p.tunnels.is_empty()
+                || !p.initiating.is_empty()
+                || p.probing.is_some()
+                || p.retry_at.is_some_and(|t| now < t)
+        });
     }
 }
 

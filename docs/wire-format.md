@@ -1277,7 +1277,9 @@ first carries the new tunnel; there are never separate tunnels for separate path
 
 A node without a tunnel to one of those relays connects to it, too, but only directly, never
 through the relay's own relays: nothing relayed travels through a relayed tunnel (see Relayed
-Datagrams).
+Datagrams). If it asks a lighthouse for the relay, it ignores the relays the Answer names, so
+nodes naming each other as relays (or a lighthouse making relays up) can't lead it from relay to
+relay.
 
 ### Path Migration
 

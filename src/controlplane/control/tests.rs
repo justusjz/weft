@@ -1766,6 +1766,121 @@ fn answer_without_a_usable_path_drops_the_queue() {
     assert_eq!(sim.nodes[1].control.lookups.len(), 1);
 }
 
+/// A tunnel to a relay is only of use directly: the relays a lighthouse
+/// names for it aren't followed, or a chain of nodes naming each other as
+/// relays (or a lighthouse making them up) would lead from lookup to
+/// lookup.
+#[test]
+fn relays_of_relays_are_not_followed() {
+    let mut sim = lighthouse_net(|_, _| {});
+    sim.advance(Duration::from_secs(1));
+    let ip = |s: &str| -> Ipv6Addr { s.parse().unwrap() };
+    let (lighthouse, peer, relay, beyond) = (
+        sim.nodes[0].overlay,
+        ip("fd00::9"),
+        ip("fd00::a"),
+        ip("fd00::b"),
+    );
+    sim.send_to(1, peer, b"hello");
+    let now = sim.now;
+    let control = &mut sim.nodes[1].control;
+    // the peer only through a relay: a handshake through it, and a lookup
+    // for the relay itself
+    control.handle_answer(lighthouse, peer, peer, vec![], vec![relay], now);
+    assert!(control.connecting(peer));
+    assert!(control.lookups.contains_key(&relay));
+    // the relay, with a relay of its own: only directly
+    control.handle_answer(
+        lighthouse,
+        relay,
+        relay,
+        vec![addr("192.0.2.10:4242")],
+        vec![beyond],
+        now,
+    );
+    assert!(control.connecting(relay));
+    assert!(control.peers[&relay].relays.is_empty());
+    assert!(!control.lookups.contains_key(&beyond));
+    assert!(!control.connecting(beyond));
+}
+
+/// An answer naming only relays for a relay is as good as none.
+#[test]
+fn relay_reachable_only_through_relays_is_unknown() {
+    let mut sim = lighthouse_net(|_, _| {});
+    sim.advance(Duration::from_secs(1));
+    let ip = |s: &str| -> Ipv6Addr { s.parse().unwrap() };
+    let (lighthouse, peer, relay, beyond) = (
+        sim.nodes[0].overlay,
+        ip("fd00::9"),
+        ip("fd00::a"),
+        ip("fd00::b"),
+    );
+    sim.send_to(1, peer, b"hello");
+    let now = sim.now;
+    let control = &mut sim.nodes[1].control;
+    control.handle_answer(lighthouse, peer, peer, vec![], vec![relay], now);
+    control.handle_answer(lighthouse, relay, relay, vec![], vec![beyond], now);
+    assert!(control.lookups.is_empty());
+    assert!(!control.connecting(relay));
+    assert!(!control.connecting(beyond));
+}
+
+/// Lookups in progress are capped; beyond, peers are unreachable for now.
+#[test]
+fn lookups_are_capped() {
+    let mut sim = lighthouse_net(|_, _| {});
+    sim.advance(Duration::from_secs(1));
+    // the lighthouse doesn't answer
+    sim.drop = Some(Box::new(|from, _, _| from == 0));
+    for i in 0..MAX_LOOKUPS as u16 + 10 {
+        let peer = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 1, i);
+        sim.send_to(1, peer, b"anyone?");
+    }
+    assert_eq!(sim.nodes[1].control.lookups.len(), MAX_LOOKUPS);
+    let last = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 1, MAX_LOOKUPS as u16 + 9);
+    assert!(!sim.nodes[1].shared.pending.contains(&last));
+}
+
+/// A peer whose handshake failed is forgotten once it may be tried again:
+/// its addresses only served connecting.
+#[test]
+fn failed_peers_are_forgotten() {
+    let mut sim = lighthouse_net(|_, _| {});
+    sim.advance(Duration::from_secs(1));
+    let (lighthouse, peer): (Ipv6Addr, Ipv6Addr) =
+        (sim.nodes[0].overlay, "fd00::9".parse().unwrap());
+    sim.send_to(1, peer, b"hello");
+    let now = sim.now;
+    sim.nodes[1].control.handle_answer(
+        lighthouse,
+        peer,
+        peer,
+        vec![addr("192.0.2.10:4242")],
+        vec![],
+        now,
+    );
+    assert!(sim.nodes[1].control.connecting(peer));
+    // nobody answers there: the handshake gives up (after trying smaller
+    // fragments), and then it may be tried again right away
+    for _ in 0..120 {
+        if !sim.nodes[1].control.connecting(peer) {
+            break;
+        }
+        sim.advance(Duration::from_secs(1));
+    }
+    assert!(!sim.nodes[1].control.connecting(peer));
+    sim.advance(Duration::from_secs(1));
+    assert!(!sim.nodes[1].control.peers.contains_key(&peer));
+    // after a rejection, it's kept until then
+    let retry_at = sim.now + Duration::from_secs(10);
+    sim.nodes[1].control.peers.entry(peer).or_default().retry_at = Some(retry_at);
+    sim.advance(Duration::from_secs(5));
+    assert!(sim.nodes[1].control.peers.contains_key(&peer));
+    sim.advance(Duration::from_secs(6));
+    assert!(!sim.nodes[1].control.peers.contains_key(&peer));
+}
+
 #[test]
 fn lookup_times_out_without_a_lighthouse() {
     let mut sim = lighthouse_net(|_, _| {});
