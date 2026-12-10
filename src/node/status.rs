@@ -4,7 +4,7 @@ use std::fmt::Write;
 
 use crate::{
     controlplane::status::{
-        Hostmap, PeerState, PeerStatus, RelayStatus, RuleCounts, Status, Traffic,
+        ConntrackStatus, Hostmap, PeerState, PeerStatus, RelayStatus, RuleCounts, Status, Traffic,
     },
     node::files::format_time,
 };
@@ -129,6 +129,54 @@ pub fn overview(status: &Status, now: u64, earlier: Option<&Earlier>) -> String 
             row.extend([received, sent]);
         }
         rows.push(row);
+    }
+    out.push('\n');
+    table(&mut out, &rows);
+    out
+}
+
+/// A peer's connections in conntrack, a line each.
+pub fn conntrack(conntrack: &ConntrackStatus) -> String {
+    let mut out = String::new();
+    let n = conntrack.connections.len();
+    let _ = writeln!(
+        out,
+        "{} connection{} with {}",
+        n,
+        if n == 1 { "" } else { "s" },
+        conntrack.peer
+    );
+    if n == 0 {
+        return out;
+    }
+    let mut rows = vec![
+        [
+            "PROTO",
+            "LOCAL",
+            "REMOTE",
+            "OPENED BY",
+            "STATE",
+            "IDLE",
+            "EXPIRES",
+            "RULE",
+        ]
+        .map(String::from),
+    ];
+    for c in &conntrack.connections {
+        let local = match c.id {
+            Some(id) => format!("{} (id {id})", c.local),
+            None => c.local.clone(),
+        };
+        rows.push([
+            c.protocol.clone(),
+            local,
+            c.remote.clone(),
+            c.opened_by.clone(),
+            c.state.clone(),
+            duration(c.idle),
+            format!("in {}", duration(c.expires_in)),
+            c.rule.clone(),
+        ]);
     }
     out.push('\n');
     table(&mut out, &rows);
@@ -715,6 +763,50 @@ fd00::2  bob        up     203.0.113.5:4242  10m 0s  1.23 MB   999 B
 fd00::9  - (relay)  down   -                 -       -         -
 "
         );
+    }
+
+    #[test]
+    fn connections() {
+        use crate::controlplane::status::Connection;
+        let mut conntrack = ConntrackStatus {
+            peer: "fd00::2".into(),
+            connections: vec![
+                Connection {
+                    protocol: "tcp".into(),
+                    local: "[fd00::1]:22".into(),
+                    remote: "[fd00::2]:40000".into(),
+                    id: None,
+                    opened_by: "peer".into(),
+                    state: "established".into(),
+                    rule: "tcp port 22".into(),
+                    idle: 5,
+                    expires_in: 595,
+                },
+                Connection {
+                    protocol: "icmpv6".into(),
+                    local: "fd00::1".into(),
+                    remote: "fd00::2".into(),
+                    id: Some(7),
+                    opened_by: "us".into(),
+                    state: "answered".into(),
+                    rule: "implicit".into(),
+                    idle: 1,
+                    expires_in: 29,
+                },
+            ],
+        };
+        assert_eq!(
+            super::conntrack(&conntrack),
+            "\
+2 connections with fd00::2
+
+PROTO   LOCAL           REMOTE           OPENED BY  STATE        IDLE  EXPIRES    RULE
+tcp     [fd00::1]:22    [fd00::2]:40000  peer       established  5s    in 9m 55s  tcp port 22
+icmpv6  fd00::1 (id 7)  fd00::2          us         answered     1s    in 29s     implicit
+"
+        );
+        conntrack.connections.clear();
+        assert_eq!(super::conntrack(&conntrack), "0 connections with fd00::2\n");
     }
 
     #[test]

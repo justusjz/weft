@@ -688,6 +688,15 @@ connection's next packet in its own direction finds its rule again. Below each d
 packets no rule allowed since the node started (and how many of them were answered, with
 `inbound_action` or `outbound_action = "reject"`).
 
+`weft status conntrack <name or address>` lists the connections with one peer that conntrack
+tracks: protocol, both ends (ICMP echo with its identifier), who opened it, what it has seen
+(`unanswered`, `answered`, `stream`, `established`, `closing`, `closed`, `reset`), how long
+since its last packet in the opening direction, when it's forgotten without another, and the
+rule that allowed it (`implicit` if it needed none, `earlier` if it was before the last
+reload). Only connections whose replies the rules wouldn't let through anyway are tracked: with
+no outbound rules, say, the peer's connections to us aren't. There's no listing of the whole
+table, which can be large.
+
 On a lighthouse, `weft status hostmap` shows every node's latest report: the addresses the
 lighthouse answers queries with (where the node's tunnel is, what it reported, and `[hosts]`),
 its relays, and when the report expires. On a relay, `weft status relay` shows the nodes

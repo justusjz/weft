@@ -272,6 +272,9 @@ fn run_node(config_path: &Path) -> io::Result<()> {
                             Request::Status => Response::status_of(node.status()),
                             Request::Hostmap => Response::hostmap_of(node.hostmap()),
                             Request::Relay => Response::relay_of(node.relay()),
+                            Request::Conntrack { peer } => {
+                                Response::conntrack_of(node.conntrack(peer))
+                            }
                         })
                     })
             });

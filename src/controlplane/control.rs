@@ -29,9 +29,9 @@ use crate::{
         pmtu::{self, PathMtu, RoundResult},
         sign::Fingerprint,
         status::{
-            ConntrackCounters, Counters, FirewallStatus, HandshakeCounters, Hostmap, HostmapEntry,
-            NodeInfo, PeerState, PeerStatus, Registered, RelayConnection, RelayStatus,
-            ReloadFailure, RuleStatus, Status,
+            Connection, ConntrackCounters, ConntrackStatus, Counters, FirewallStatus,
+            HandshakeCounters, Hostmap, HostmapEntry, NodeInfo, PeerState, PeerStatus, Registered,
+            RelayConnection, RelayStatus, ReloadFailure, RuleStatus, Status,
         },
         token::TokenJar,
         transport::{self, HandshakeTransport, MAX_ENDPOINTS, ReassemblyBudget},
@@ -229,8 +229,10 @@ pub enum Command {
     Reloaded(Result<(), String>),
     /// Send a snapshot for `weft status`.
     Status(Sender<Status>),
-    /// The same for `weft status hostmap` and `weft status relay`.
+    /// The same for `weft status hostmap`, `weft status relay` and `weft
+    /// status conntrack` (a peer's connections, by any of its addresses).
     Hostmap(Sender<Hostmap>),
+    Conntrack(Ipv6Addr, Sender<ConntrackStatus>),
     Relay(Sender<RelayStatus>),
 }
 
@@ -902,6 +904,9 @@ impl<'n, 'a> Control<'n, 'a> {
                     }
                     Ok(Command::Status(answer)) => {
                         let _ = answer.try_send(self.status(Instant::now()));
+                    }
+                    Ok(Command::Conntrack(peer, answer)) => {
+                        let _ = answer.try_send(self.conntrack_status(peer, Instant::now()));
                     }
                     Ok(Command::Hostmap(answer)) => {
                         let _ = answer.try_send(self.hostmap(Instant::now()));
@@ -3300,6 +3305,62 @@ impl<'n, 'a> Control<'n, 'a> {
                     expires_in: record.expires.saturating_duration_since(now).as_secs(),
                 })
                 .collect(),
+        }
+    }
+
+    /// `peer`'s connections in conntrack, for `weft status conntrack`.
+    pub fn conntrack_status(&self, peer: Ipv6Addr, now: Instant) -> ConntrackStatus {
+        use crate::dataplane::firewall::{EARLIER, IMPLICIT};
+        let peer = self.resolve(peer);
+        let generation = self.rule_counters.generation;
+        let connections = self
+            .shared
+            .conntrack
+            .connections(peer, self.tick(now), generation)
+            .into_iter()
+            .map(|t| {
+                let ports = matches!(t.proto, 6 | 17);
+                let end = |addr: std::net::IpAddr, port: u16| {
+                    if ports {
+                        SocketAddr::new(addr, port).to_string()
+                    } else {
+                        addr.to_string()
+                    }
+                };
+                let rules = if t.by_peer {
+                    &self.rules.inbound
+                } else {
+                    &self.rules.outbound
+                };
+                let rule = match t.rule {
+                    None | Some(EARLIER) => "earlier".into(),
+                    Some(IMPLICIT) => "implicit".into(),
+                    Some(slot) => rules
+                        .get(usize::from(slot))
+                        .map_or("earlier".into(), ToString::to_string),
+                };
+                Connection {
+                    protocol: match t.proto {
+                        6 => "tcp".into(),
+                        17 => "udp".into(),
+                        1 => "icmp".into(),
+                        58 => "icmpv6".into(),
+                        n => n.to_string(),
+                    },
+                    local: end(t.ends.local, t.local_port),
+                    remote: end(t.ends.remote, t.remote_port),
+                    id: matches!(t.proto, 1 | 58).then_some(t.local_port),
+                    opened_by: if t.by_peer { "peer" } else { "us" }.into(),
+                    state: t.state.into(),
+                    rule,
+                    idle: t.idle.into(),
+                    expires_in: t.expires_in.into(),
+                }
+            })
+            .collect();
+        ConntrackStatus {
+            peer: peer.to_canonical().to_string(),
+            connections,
         }
     }
 

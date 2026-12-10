@@ -71,6 +71,9 @@ enum StatusSection {
     /// The firewall rules, with what each let through since the last
     /// reload
     Firewall,
+    /// A peer's connections in conntrack (by name or address), with the
+    /// rule that allowed each
+    Conntrack { peer: String },
     /// On a lighthouse: every node's report
     Hostmap,
     /// On a relay: the nodes registered with it, and who sends to whom
@@ -608,6 +611,29 @@ pub fn main() -> io::Result<()> {
                     print!("{text}");
                     return Ok(());
                 }
+                Some(StatusSection::Conntrack { peer }) => {
+                    // a name needs the status to find the address
+                    let address = match peer.parse::<std::net::IpAddr>() {
+                        Ok(address) => address,
+                        Err(_) => {
+                            let status = ask(&Request::Status)?.status.ok_or_else(missing)?;
+                            let found = status::find(&status, &peer).ok_or_else(|| {
+                                io::Error::new(io::ErrorKind::NotFound, format!("no peer {peer}"))
+                            })?;
+                            found.address.parse().map_err(io::Error::other)?
+                        }
+                    };
+                    let conntrack = ask(&Request::Conntrack { peer: address })?
+                        .conntrack
+                        .ok_or_else(missing)?;
+                    let text = if json {
+                        json_text(&*conntrack)?
+                    } else {
+                        status::conntrack(&conntrack)
+                    };
+                    print!("{text}");
+                    return Ok(());
+                }
                 Some(StatusSection::Relay) => {
                     let relay = ask(&Request::Relay)?.relay.ok_or_else(missing)?;
                     let text = if json {
@@ -662,7 +688,11 @@ pub fn main() -> io::Result<()> {
                 Some(StatusSection::Counters) => status::counters(&status),
                 Some(StatusSection::Firewall) if json => json_text(&status.firewall)?,
                 Some(StatusSection::Firewall) => status::firewall(&status),
-                Some(StatusSection::Hostmap | StatusSection::Relay) => unreachable!("asked above"),
+                Some(
+                    StatusSection::Hostmap | StatusSection::Relay | StatusSection::Conntrack { .. },
+                ) => {
+                    unreachable!("asked above")
+                }
                 Some(StatusSection::Peer { peer }) => {
                     let found = status::find(&status, &peer).ok_or_else(|| {
                         io::Error::new(io::ErrorKind::NotFound, format!("no peer {peer}"))

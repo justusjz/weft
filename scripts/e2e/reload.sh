@@ -86,6 +86,7 @@ config b b2 fd00::1 10.9.0.1 "$ICMP" > b.toml
 echo "--- weft reload --local-api"; "$BIN" reload --local-api "$WORK/b.sock"; sleep 0.5
 ping_b "3. new certificate, pings allowed again"
 echo "--- weft status firewall (B): counted since the reload"; inb "$BIN" status --config b.toml firewall
+echo "--- weft status conntrack b (A): its pings, whose replies need conntrack"; "$BIN" status --config a.toml conntrack b
 config b b2 fd00::1 10.9.0.1 "$ICMP" "mtu = 1300
 threads = 3" > b.toml
 echo "--- 4. weft reload --config"; "$BIN" reload --config b.toml; sleep 0.5

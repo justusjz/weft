@@ -12,7 +12,7 @@ use std::{io, thread, time::Duration};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    controlplane::status::{Hostmap, RelayStatus, Status},
+    controlplane::status::{ConntrackStatus, Hostmap, RelayStatus, Status},
     sys::api::{Client, Listener},
 };
 
@@ -27,6 +27,9 @@ pub enum Request {
     Hostmap,
     /// A relay's registrations and connections, for `weft status relay`.
     Relay,
+    /// A peer's connections in conntrack, by any of its overlay addresses,
+    /// for `weft status conntrack`.
+    Conntrack { peer: std::net::IpAddr },
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +47,9 @@ pub struct Response {
     /// The answer to `relay`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<Box<RelayStatus>>,
+    /// The answer to `conntrack`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conntrack: Option<Box<ConntrackStatus>>,
 }
 
 impl Response {
@@ -83,6 +89,17 @@ impl Response {
             Ok(hostmap) => Response {
                 ok: true,
                 hostmap: Some(Box::new(hostmap)),
+                ..Response::default()
+            },
+            Err(e) => Response::error(e.to_string()),
+        }
+    }
+
+    pub fn conntrack_of(conntrack: std::io::Result<ConntrackStatus>) -> Response {
+        match conntrack {
+            Ok(conntrack) => Response {
+                ok: true,
+                conntrack: Some(Box::new(conntrack)),
                 ..Response::default()
             },
             Err(e) => Response::error(e.to_string()),

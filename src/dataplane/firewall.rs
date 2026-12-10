@@ -1142,6 +1142,84 @@ impl Conntrack {
     }
 }
 
+/// A tracked connection, for `weft status conntrack`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tracked {
+    pub ends: Ends,
+    /// The protocol number (ICMP's in the packets' family).
+    pub proto: u8,
+    /// TCP and UDP: our port and the peer's. ICMP echo: the identifier,
+    /// and who sent the requests (0: we did, 1: the peer).
+    pub local_port: u16,
+    pub remote_port: u16,
+    /// Whether the peer opened it (else we did).
+    pub by_peer: bool,
+    /// What it has seen, e.g. `established`.
+    pub state: &'static str,
+    /// Seconds since the last packet in the opening direction, and until
+    /// the entry goes without another.
+    pub idle: u32,
+    pub expires_in: u32,
+    /// The counter slot of the rule that allowed it (see `Hit`), `None` if
+    /// that was before the last reload.
+    pub rule: Option<u16>,
+}
+
+/// What a connection has seen, in words.
+fn describe(proto: u8, state: u8) -> &'static str {
+    match proto {
+        NEXT_TCP if state & RESET != 0 => "reset",
+        NEXT_TCP if state & (FIN_OPENER | FIN_REPLY) == FIN_OPENER | FIN_REPLY => "closed",
+        NEXT_TCP if state & (FIN_OPENER | FIN_REPLY) != 0 => "closing",
+        _ if state & REPLIED == 0 => "unanswered",
+        NEXT_TCP => "established",
+        NEXT_ICMPV6 | PROTO_ICMP => "answered",
+        _ if state & STREAM == 0 => "answered",
+        _ => "stream",
+    }
+}
+
+impl Conntrack {
+    /// The connections with `peer`, for `weft status conntrack`: goes
+    /// through the whole table, like `expire`. `generation`: the rules'
+    /// (see `RuleCounters`).
+    pub fn connections(&self, peer: Ipv6Addr, tick: u64, generation: u8) -> Vec<Tracked> {
+        let now = (tick / TICKS_PER_SECOND) as u32;
+        let mut found: Vec<Tracked> = self
+            .map
+            .pin()
+            .iter()
+            .filter(|(key, _)| key.ends.peer == peer)
+            .map(|(key, entry)| {
+                let state = entry.state.load(Ordering::Relaxed);
+                let idle = now.saturating_sub(entry.seen.load(Ordering::Relaxed));
+                let current = entry.generation.load(Ordering::Relaxed) == generation;
+                Tracked {
+                    ends: key.ends,
+                    proto: key.proto,
+                    local_port: key.local,
+                    remote_port: key.remote,
+                    by_peer: entry.by_peer,
+                    state: describe(key.proto, state),
+                    idle,
+                    expires_in: timeout(key.proto, state).saturating_sub(idle),
+                    rule: current.then(|| entry.rule.load(Ordering::Relaxed)),
+                }
+            })
+            .collect();
+        found.sort_by_key(|t| {
+            (
+                t.proto,
+                t.ends.local,
+                t.local_port,
+                t.ends.remote,
+                t.remote_port,
+            )
+        });
+        found
+    }
+}
+
 /// What to do with a packet. The data path only sees the verdicts against
 /// one (see `inbound_hit`); tests compare `Allow` too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -22,7 +22,7 @@ use crate::{
         control::{Command, Control, NetIo, Reload},
         handshake::Identity,
         hosts::{DnsReply, Lookups},
-        status::{Hostmap, RelayStatus, Status},
+        status::{ConntrackStatus, Hostmap, RelayStatus, Status},
     },
     dataplane::{
         addressing::Addressing,
@@ -614,6 +614,16 @@ impl Node {
     /// A lighthouse's records, from the control thread (see `status`).
     pub fn hostmap(&self) -> io::Result<Hostmap> {
         self.ask(Command::Hostmap)
+    }
+
+    /// A peer's connections in conntrack, by any of its overlay addresses
+    /// (see `status`).
+    pub fn conntrack(&self, peer: std::net::IpAddr) -> io::Result<ConntrackStatus> {
+        let peer = match peer {
+            std::net::IpAddr::V4(v4) => v4.to_ipv6_mapped(),
+            std::net::IpAddr::V6(v6) => v6,
+        };
+        self.ask(|answer| Command::Conntrack(peer, answer))
     }
 
     /// A relay's registrations and connections (see `status`).

@@ -310,6 +310,40 @@ pub struct HostmapEntry {
     pub expires_in: u64,
 }
 
+/// A peer's tracked connections, for `weft status conntrack`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConntrackStatus {
+    pub peer: String,
+    pub connections: Vec<Connection>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Connection {
+    /// `tcp`, `udp`, `icmp`, `icmpv6`, or the protocol number.
+    pub protocol: String,
+    /// Our end and the peer's: addresses, with ports for TCP and UDP.
+    pub local: String,
+    pub remote: String,
+    /// ICMP echo's identifier.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<u16>,
+    /// Who opened it: `us` or `peer`.
+    pub opened_by: String,
+    /// What it has seen: `unanswered`, `answered`, `stream` (UDP and
+    /// others: more after the answer), `established`, `closing`, `closed`,
+    /// `reset`.
+    pub state: String,
+    /// The rule that allowed it (as in `weft status firewall`), `implicit`
+    /// if it needed none, or `earlier` if that was before the last reload.
+    pub rule: String,
+    /// Seconds since the last packet in the opening direction, and until
+    /// the entry goes without another.
+    pub idle: u64,
+    pub expires_in: u64,
+}
+
 /// A relay's view, for `weft status relay`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

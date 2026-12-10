@@ -4369,6 +4369,25 @@ fn firewall_rules_count_what_they_let_through() {
         (a.firewall_dropped_received, a.firewall_dropped_sent),
         (1, 1)
     );
+    // the SSH connection in B's conntrack, with its rule
+    let a_addr: Ipv6Addr = status.peers[0].address.parse().unwrap();
+    let tracked = sim.nodes[1].control.conntrack_status(a_addr, sim.now);
+    assert_eq!(tracked.peer, a_addr.to_string());
+    let [ssh_conn] = &tracked.connections[..] else {
+        panic!("{tracked:?}");
+    };
+    assert_eq!(
+        (
+            ssh_conn.protocol.as_str(),
+            ssh_conn.opened_by.as_str(),
+            ssh_conn.state.as_str(),
+            ssh_conn.rule.as_str()
+        ),
+        ("tcp", "peer", "established", "tcp port 22")
+    );
+    assert!(ssh_conn.local.ends_with("]:22"), "{ssh_conn:?}");
+    assert!(ssh_conn.remote.ends_with("]:40000"), "{ssh_conn:?}");
+    assert!(ssh_conn.expires_in > 500, "{ssh_conn:?}");
     // A: out without rules, in through its rule for everything
     let f = sim.nodes[0].control.status(sim.now).firewall;
     assert!(f.open_outbound);
