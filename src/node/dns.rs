@@ -24,14 +24,14 @@ use std::{
     collections::HashMap,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket},
-    sync::Mutex,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Sender, TrySendError};
 
-use crate::controlplane::hosts::{Lookups, Resolved};
+use crate::controlplane::hosts::{DnsReply, Lookups, Resolved};
 use crate::sys::wait::{Readiness, wait};
 use crate::util::stop::Stop;
 
@@ -298,23 +298,20 @@ struct Lookup {
     queries: [Query; 2],
 }
 
-struct State {
-    /// Whom to ask (at least one): replaceable, see `Client::set_servers`.
+/// The DNS client, run by the control thread (`Lookups`). It owns all its
+/// state; only the datagrams arriving on its sockets come from another
+/// thread (`receive`).
+pub struct Client {
+    hosts: HashMap<String, Vec<IpAddr>>,
+    v4: Option<Arc<UdpSocket>>,
+    v6: Option<Arc<UdpSocket>>,
+    /// Whom to ask (at least one): replaceable, see `set_servers`.
     servers: Vec<SocketAddr>,
     lookups: HashMap<u32, Lookup>,
     /// Query ID → lookup.
     ids: HashMap<u16, u32>,
-}
-
-/// The DNS client: `Lookups` for the control thread, and `run` for a thread
-/// of its own, which receives replies and handles timeouts. Results go to
-/// the control thread through `resolved`.
-pub struct Client {
-    hosts: HashMap<String, Vec<IpAddr>>,
-    v4: Option<UdpSocket>,
-    v6: Option<UdpSocket>,
-    state: Mutex<State>,
-    resolved: Sender<Resolved>,
+    /// Finished lookups, until `take_resolved`.
+    resolved: Vec<Resolved>,
     random: SystemRandom,
 }
 
@@ -324,16 +321,15 @@ impl Client {
     pub fn new(
         servers: Vec<SocketAddr>,
         hosts: HashMap<String, Vec<IpAddr>>,
-        resolved: Sender<Resolved>,
     ) -> io::Result<Client> {
         // a socket for each address family, since the servers may change;
         // only one the servers need now must work
-        let socket = |any: IpAddr| -> io::Result<Option<UdpSocket>> {
+        let socket = |any: IpAddr| -> io::Result<Option<Arc<UdpSocket>>> {
             let needed = servers.iter().any(|s| s.is_ipv4() == any.is_ipv4());
             let socket = UdpSocket::bind(SocketAddr::new(any, 0))
                 .and_then(|socket| socket.set_nonblocking(true).map(|()| socket));
             match socket {
-                Ok(socket) => Ok(Some(socket)),
+                Ok(socket) => Ok(Some(Arc::new(socket))),
                 Err(_) if !needed => Ok(None),
                 Err(e) => Err(e),
             }
@@ -344,60 +340,26 @@ impl Client {
             hosts,
             v4,
             v6,
-            state: Mutex::new(State {
-                servers,
-                lookups: HashMap::new(),
-                ids: HashMap::new(),
-            }),
-            resolved,
+            servers,
+            lookups: HashMap::new(),
+            ids: HashMap::new(),
+            resolved: Vec::new(),
             random: SystemRandom::new(),
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Ask `servers` from now on, e.g. after the network changed (the old
-    /// ones may be out of reach). Lookups in progress start over with
-    /// them. Does nothing without servers.
-    pub fn set_servers(&self, servers: Vec<SocketAddr>) {
-        if servers.is_empty() {
-            return;
-        }
-        let mut state = self.lock();
-        let state = &mut *state;
-        state.servers = servers;
-        let now = Instant::now();
-        let pending: Vec<(u32, usize)> = state
-            .lookups
-            .iter()
-            .flat_map(|(&lookup_id, lookup)| {
-                lookup
-                    .queries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, q)| q.result.is_none())
-                    .map(move |(i, _)| (lookup_id, i))
-            })
-            .collect();
-        for (lookup_id, index) in pending {
-            let query = &mut state.lookups.get_mut(&lookup_id).unwrap().queries[index];
-            let old = query.id;
-            query.server = 0;
-            query.tries = 0;
-            state.ids.remove(&old);
-            self.send_try(state, lookup_id, index, now);
-        }
+    /// The sockets replies arrive on, for `receive`.
+    pub fn sockets(&self) -> Vec<Arc<UdpSocket>> {
+        self.v4.iter().chain(&self.v6).cloned().collect()
     }
 
     /// A query ID no query in progress has.
-    fn new_id(&self, state: &State) -> u16 {
+    fn new_id(&self) -> u16 {
         loop {
             let mut bytes = [0; 2];
             self.random.fill(&mut bytes).expect("system randomness");
             let id = u16::from_be_bytes(bytes);
-            if !state.ids.contains_key(&id) {
+            if !self.ids.contains_key(&id) {
                 return id;
             }
         }
@@ -405,18 +367,19 @@ impl Client {
 
     /// Send a query's next try (to its current server). A failed send
     /// counts as a try without an answer: the next check moves on.
-    fn send_try(&self, state: &mut State, lookup_id: u32, index: usize, now: Instant) {
-        let id = self.new_id(state);
-        state.ids.insert(id, lookup_id);
-        let lookup = state.lookups.get_mut(&lookup_id).unwrap();
+    fn send_try(&mut self, lookup_id: u32, index: usize, now: Instant) {
+        let id = self.new_id();
+        self.ids.insert(id, lookup_id);
+        let lookup = self.lookups.get_mut(&lookup_id).unwrap();
         let query = &mut lookup.queries[index];
         query.id = id;
         query.tries += 1;
         query.last_error = None;
         query.deadline = now + TRY_TIMEOUT;
-        let server = state.servers[query.server];
+        let server = self.servers[query.server];
         let socket = if server.is_ipv4() { &self.v4 } else { &self.v6 };
         let msg = encode_query(id, &lookup.name, query.qtype);
+        // non-blocking: a full send buffer is a lost query
         let sent = match socket {
             Some(socket) => socket.send_to(&msg, server).map(drop),
             None => Err(io::Error::new(
@@ -432,28 +395,28 @@ impl Client {
 
     /// A query's try failed: ask the next server, or give up after every
     /// server was asked twice.
-    fn retry(&self, state: &mut State, lookup_id: u32, index: usize, why: String, now: Instant) {
-        let lookup = state.lookups.get_mut(&lookup_id).unwrap();
+    fn retry(&mut self, lookup_id: u32, index: usize, why: String, now: Instant) {
+        let lookup = self.lookups.get_mut(&lookup_id).unwrap();
         let query = &mut lookup.queries[index];
-        state.ids.remove(&query.id);
+        self.ids.remove(&query.id);
         query.last_error = Some(why);
-        if query.tries >= 2 * state.servers.len() {
+        if query.tries >= 2 * self.servers.len() {
             let why = query.last_error.take().unwrap();
             query.result = Some(Err(ReplyError::Failed(why)));
-            self.finish(state, lookup_id);
+            self.finish(lookup_id);
         } else {
-            query.server = (query.server + 1) % state.servers.len();
-            self.send_try(state, lookup_id, index, now);
+            query.server = (query.server + 1) % self.servers.len();
+            self.send_try(lookup_id, index, now);
         }
     }
 
     /// Report the lookup once both queries are done.
-    fn finish(&self, state: &mut State, lookup_id: u32) {
-        let lookup = &state.lookups[&lookup_id];
+    fn finish(&mut self, lookup_id: u32) {
+        let lookup = &self.lookups[&lookup_id];
         if lookup.queries.iter().any(|q| q.result.is_none()) {
             return;
         }
-        let lookup = state.lookups.remove(&lookup_id).unwrap();
+        let lookup = self.lookups.remove(&lookup_id).unwrap();
         let mut addrs = Vec::new();
         let mut errors = Vec::new();
         for query in lookup.queries {
@@ -475,123 +438,19 @@ impl Client {
                 _ => Err("no addresses".into()),
             }
         };
-        // the control thread drains its channel; blocking here only delays
-        // other replies, never the control thread
-        let _ = self.resolved.send(Resolved {
+        self.resolved.push(Resolved {
             id: lookup_id,
             result,
         });
     }
-
-    fn handle_reply(&self, from: SocketAddr, msg: &[u8], now: Instant) {
-        let Some(id) = msg.get(..2).map(|b| u16::from_be_bytes([b[0], b[1]])) else {
-            return;
-        };
-        let mut state = self.lock();
-        let Some(&lookup_id) = state.ids.get(&id) else {
-            return;
-        };
-        let lookup = &state.lookups[&lookup_id];
-        let index = lookup.queries.iter().position(|q| q.id == id).unwrap();
-        let query = &lookup.queries[index];
-        if from != state.servers[query.server] {
-            return;
-        }
-        match parse_response(msg, id, &lookup.name, query.qtype) {
-            Err(ReplyError::Ignored) => {}
-            Err(ReplyError::Failed(why)) => {
-                let why = format!("{from}: {why}");
-                self.retry(&mut state, lookup_id, index, why, now);
-            }
-            result => {
-                state.ids.remove(&id);
-                let lookup = state.lookups.get_mut(&lookup_id).unwrap();
-                lookup.queries[index].result = Some(result);
-                self.finish(&mut state, lookup_id);
-            }
-        }
-    }
-
-    /// Retry the queries whose try timed out; returns when the next one will.
-    fn handle_timeouts(&self, now: Instant) -> Option<Instant> {
-        let mut state = self.lock();
-        let servers = &state.servers;
-        let expired: Vec<(u32, usize, SocketAddr)> = state
-            .lookups
-            .iter()
-            .flat_map(|(&lookup_id, lookup)| {
-                lookup
-                    .queries
-                    .iter()
-                    .enumerate()
-                    .filter(move |(_, q)| q.result.is_none() && now >= q.deadline)
-                    .map(move |(i, q)| (lookup_id, i, servers[q.server]))
-            })
-            .collect();
-        for (lookup_id, index, server) in expired {
-            // a send that failed, or silence
-            let query = &state.lookups[&lookup_id].queries[index];
-            let why = query
-                .last_error
-                .clone()
-                .unwrap_or_else(|| format!("no answer from {server}"));
-            self.retry(&mut state, lookup_id, index, why, now);
-        }
-        state
-            .lookups
-            .values()
-            .flat_map(|l| l.queries.iter())
-            .filter(|q| q.result.is_none())
-            .map(|q| q.deadline)
-            .min()
-    }
-
-    /// Receive replies and handle timeouts until stopped (in a thread of
-    /// its own).
-    pub fn run(&self, stop: &Stop) {
-        let mut buf = vec![0; usize::from(UDP_SIZE)];
-        let sockets: Vec<&UdpSocket> = self.v4.iter().chain(&self.v6).collect();
-        let readiness = match sockets
-            .iter()
-            .map(|s| Readiness::new(s))
-            .collect::<io::Result<Vec<_>>>()
-        {
-            Ok(readiness) => readiness,
-            Err(e) => {
-                log::error!(error:% = e; "the DNS client can't wait for its sockets");
-                return;
-            }
-        };
-        let waiting: Vec<_> = sockets.iter().copied().zip(&readiness).collect();
-        while !stop.is_stopped() {
-            let next = self.handle_timeouts(Instant::now());
-            // wake up at least every second: lookups started meanwhile have
-            // deadlines too
-            let timeout = next
-                .map_or(Duration::from_secs(1), |t| {
-                    t.saturating_duration_since(Instant::now())
-                })
-                .min(Duration::from_secs(1));
-            if wait(&waiting, stop.event(), Some(timeout)).is_err() {
-                continue;
-            }
-            for socket in &sockets {
-                while let Ok((len, from)) = socket.recv_from(&mut buf) {
-                    self.handle_reply(from, &buf[..len], Instant::now());
-                }
-            }
-        }
-    }
 }
 
-impl Lookups for std::sync::Arc<Client> {
-    fn send(&self, id: u32, name: &str, port: u16) -> io::Result<()> {
+impl Lookups for Client {
+    fn send(&mut self, id: u32, name: &str, port: u16) -> io::Result<()> {
         if let Some(addrs) = self.hosts.get(name) {
             let result = Ok(addrs.iter().map(|&ip| SocketAddr::new(ip, port)).collect());
-            return self
-                .resolved
-                .try_send(Resolved { id, result })
-                .map_err(|_| io::ErrorKind::WouldBlock.into());
+            self.resolved.push(Resolved { id, result });
+            return Ok(());
         }
         if !is_valid_name(name) {
             return Err(io::Error::new(
@@ -609,8 +468,7 @@ impl Lookups for std::sync::Arc<Client> {
             last_error: None,
             result: None,
         };
-        let mut state = self.lock();
-        state.lookups.insert(
+        self.lookups.insert(
             id,
             Lookup {
                 name: name.to_ascii_lowercase(),
@@ -618,9 +476,145 @@ impl Lookups for std::sync::Arc<Client> {
                 queries: [query(TYPE_AAAA), query(TYPE_A)],
             },
         );
-        self.send_try(&mut state, id, 0, now);
-        self.send_try(&mut state, id, 1, now);
+        self.send_try(id, 0, now);
+        self.send_try(id, 1, now);
         Ok(())
+    }
+
+    fn reply(&mut self, from: SocketAddr, msg: &[u8], now: Instant) {
+        let Some(id) = msg.get(..2).map(|b| u16::from_be_bytes([b[0], b[1]])) else {
+            return;
+        };
+        let Some(&lookup_id) = self.ids.get(&id) else {
+            return;
+        };
+        let lookup = &self.lookups[&lookup_id];
+        // the other query may have finished with the same ID earlier
+        let index = lookup
+            .queries
+            .iter()
+            .position(|q| q.id == id && q.result.is_none())
+            .unwrap();
+        let query = &lookup.queries[index];
+        if from != self.servers[query.server] {
+            return;
+        }
+        match parse_response(msg, id, &lookup.name, query.qtype) {
+            Err(ReplyError::Ignored) => {}
+            Err(ReplyError::Failed(why)) => {
+                let why = format!("{from}: {why}");
+                self.retry(lookup_id, index, why, now);
+            }
+            result => {
+                self.ids.remove(&id);
+                let lookup = self.lookups.get_mut(&lookup_id).unwrap();
+                lookup.queries[index].result = Some(result);
+                self.finish(lookup_id);
+            }
+        }
+    }
+
+    fn handle_timeouts(&mut self, now: Instant) {
+        let servers = &self.servers;
+        let expired: Vec<(u32, usize, SocketAddr)> = self
+            .lookups
+            .iter()
+            .flat_map(|(&lookup_id, lookup)| {
+                lookup
+                    .queries
+                    .iter()
+                    .enumerate()
+                    .filter(move |(_, q)| q.result.is_none() && now >= q.deadline)
+                    .map(move |(i, q)| (lookup_id, i, servers[q.server]))
+            })
+            .collect();
+        for (lookup_id, index, server) in expired {
+            // a send that failed, or silence
+            let query = &self.lookups[&lookup_id].queries[index];
+            let why = query
+                .last_error
+                .clone()
+                .unwrap_or_else(|| format!("no answer from {server}"));
+            self.retry(lookup_id, index, why, now);
+        }
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.lookups
+            .values()
+            .flat_map(|l| l.queries.iter())
+            .filter(|q| q.result.is_none())
+            .map(|q| q.deadline)
+            .min()
+    }
+
+    /// Lookups in progress start over with the new servers (the old ones
+    /// may be out of reach).
+    fn set_servers(&mut self, servers: Vec<SocketAddr>, now: Instant) {
+        if servers.is_empty() {
+            return;
+        }
+        self.servers = servers;
+        let pending: Vec<(u32, usize)> = self
+            .lookups
+            .iter()
+            .flat_map(|(&lookup_id, lookup)| {
+                lookup
+                    .queries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, q)| q.result.is_none())
+                    .map(move |(i, _)| (lookup_id, i))
+            })
+            .collect();
+        for (lookup_id, index) in pending {
+            let query = &mut self.lookups.get_mut(&lookup_id).unwrap().queries[index];
+            let old = query.id;
+            query.server = 0;
+            query.tries = 0;
+            self.ids.remove(&old);
+            self.send_try(lookup_id, index, now);
+        }
+    }
+
+    fn take_resolved(&mut self) -> Vec<Resolved> {
+        std::mem::take(&mut self.resolved)
+    }
+}
+
+/// Pass the datagrams arriving on `sockets` (`Client::sockets`) on to the
+/// control thread, until stopped or the control thread is gone (in a
+/// thread of its own). Never blocks on the control thread: if it's behind,
+/// datagrams are dropped, like lost ones (the query is tried again).
+pub fn receive(sockets: &[Arc<UdpSocket>], replies: &Sender<DnsReply>, stop: &Stop) {
+    let mut buf = vec![0; usize::from(UDP_SIZE)];
+    let readiness = match sockets
+        .iter()
+        .map(|s| Readiness::new(s))
+        .collect::<io::Result<Vec<_>>>()
+    {
+        Ok(readiness) => readiness,
+        Err(e) => {
+            log::error!(error:% = e; "the DNS client can't wait for its sockets");
+            return;
+        }
+    };
+    let waiting: Vec<_> = sockets.iter().map(|s| &**s).zip(&readiness).collect();
+    while !stop.is_stopped() {
+        if wait(&waiting, stop.event(), None).is_err() {
+            continue;
+        }
+        for socket in sockets {
+            while let Ok((len, from)) = socket.recv_from(&mut buf) {
+                let reply = DnsReply {
+                    from,
+                    msg: buf[..len].to_vec(),
+                };
+                if let Err(TrySendError::Disconnected(_)) = replies.try_send(reply) {
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -628,7 +622,7 @@ impl Lookups for std::sync::Arc<Client> {
 pub mod tests {
     use std::{net::UdpSocket, thread};
 
-    use crossbeam_channel::bounded;
+    use crossbeam_channel::{Receiver, bounded};
 
     use super::*;
 
@@ -865,21 +859,85 @@ pub mod tests {
         (addr, handle)
     }
 
-    /// For client threads that run until the test ends.
+    /// For receiving threads that run until the test ends.
     fn never_stopped() -> &'static Stop {
         Box::leak(Box::new(Stop::new().unwrap()))
     }
 
+    /// Start `client`'s receiving thread.
+    fn start(client: &Client) -> Receiver<DnsReply> {
+        let (tx, rx) = bounded(64);
+        let sockets = client.sockets();
+        thread::spawn(move || receive(&sockets, &tx, never_stopped()));
+        rx
+    }
+
+    /// Run `client` as the control thread does, until `count` lookups
+    /// finished.
+    fn drive(client: &mut Client, replies: &Receiver<DnsReply>, count: usize) -> Vec<Resolved> {
+        let give_up = Instant::now() + Duration::from_secs(10);
+        let mut done = Vec::new();
+        loop {
+            done.extend(client.take_resolved());
+            if done.len() >= count {
+                return done;
+            }
+            assert!(Instant::now() < give_up, "no result");
+            let timeout = client
+                .next_deadline()
+                .map_or(Duration::from_millis(100), |t| {
+                    t.saturating_duration_since(Instant::now())
+                });
+            match replies.recv_timeout(timeout) {
+                Ok(reply) => client.reply(reply.from, &reply.msg, Instant::now()),
+                Err(_) => client.handle_timeouts(Instant::now()),
+            }
+        }
+    }
+
     #[test]
-    fn client_stops() {
-        let (tx, _rx) = bounded(16);
+    fn receiving_stops() {
         let server = "[::1]:53".parse().unwrap();
-        let client = Client::new(vec![server], Default::default(), tx).unwrap();
+        let client = Client::new(vec![server], Default::default()).unwrap();
+        let (tx, _rx) = bounded(16);
         let stop = Stop::new().unwrap();
         thread::scope(|s| {
-            s.spawn(|| client.run(&stop));
+            s.spawn(|| receive(&client.sockets(), &tx, &stop));
             stop.stop();
         });
+    }
+
+    /// The receiving thread never waits for the control thread: while it's
+    /// behind, datagrams are dropped (once a deadlock: the client's thread
+    /// waited for the control thread while holding what it needed).
+    #[test]
+    fn receiving_drops_what_the_control_thread_has_no_room_for() {
+        let server = "127.0.0.1:53".parse().unwrap();
+        let client = Client::new(vec![server], Default::default()).unwrap();
+        let sockets = client.sockets();
+        let to = sockets[0].local_addr().unwrap();
+        let to = SocketAddr::new("127.0.0.1".parse().unwrap(), to.port());
+        let (tx, rx) = bounded(1);
+        let stop = Stop::new().unwrap();
+        thread::scope(|s| {
+            let receiving = s.spawn(|| receive(&sockets, &tx, &stop));
+            let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+            for i in 0..10u8 {
+                sender.send_to(&[i], to).unwrap();
+            }
+            // all of them received (the socket's queue is empty), one kept
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while sockets[0].peek_from(&mut [0]).is_ok() {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            thread::sleep(Duration::from_millis(50));
+            stop.stop();
+            receiving.join().unwrap();
+        });
+        let kept: Vec<DnsReply> = rx.try_iter().collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].msg, [0]);
     }
 
     #[test]
@@ -890,21 +948,16 @@ pub mod tests {
         let (refusing, _) = server(None, true);
         let (answering, _) = server(Some((v4, v6)), false);
         let (missing, _) = server(None, false);
-        let (tx, rx) = bounded(16);
         let hosts = parse_hosts("192.0.2.9 fixed.example\n");
-        let client = std::sync::Arc::new(
-            Client::new(vec![refusing, answering], hosts.clone(), tx.clone()).unwrap(),
-        );
-        let runner = client.clone();
-        thread::spawn(move || runner.run(never_stopped()));
+        let mut client = Client::new(vec![refusing, answering], hosts.clone()).unwrap();
+        let replies = start(&client);
 
         client.send(1, "fixed.example", 4242).unwrap();
         client.send(2, "lh.example.org", 4242).unwrap();
-        let mut got = HashMap::new();
-        for _ in 0..2 {
-            let r = rx.recv_timeout(Duration::from_secs(10)).unwrap();
-            got.insert(r.id, r.result);
-        }
+        let got: HashMap<u32, _> = drive(&mut client, &replies, 2)
+            .into_iter()
+            .map(|r| (r.id, r.result))
+            .collect();
         assert_eq!(got[&1], Ok(vec!["192.0.2.9:4242".parse().unwrap()]));
         assert_eq!(
             got[&2],
@@ -912,30 +965,34 @@ pub mod tests {
         );
 
         // a name that doesn't exist
-        let client = std::sync::Arc::new(Client::new(vec![missing], hosts, tx).unwrap());
-        let runner = client.clone();
-        thread::spawn(move || runner.run(never_stopped()));
+        let mut client = Client::new(vec![missing], hosts).unwrap();
+        let replies = start(&client);
         client.send(3, "nope.example", 1).unwrap();
-        let r = rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert_eq!(r.result, Err("no such host name".into()));
+        let r = drive(&mut client, &replies, 1);
+        assert_eq!(r[0].result, Err("no such host name".into()));
     }
 
     #[test]
     fn client_gives_up_on_silent_servers() {
         // bound, but never answers
         let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let (tx, rx) = bounded(16);
-        let client = std::sync::Arc::new(
-            Client::new(vec![silent.local_addr().unwrap()], HashMap::new(), tx).unwrap(),
-        );
-        let runner = client.clone();
-        thread::spawn(move || runner.run(never_stopped()));
+        let mut client = Client::new(vec![silent.local_addr().unwrap()], HashMap::new()).unwrap();
         let start = Instant::now();
         client.send(1, "lh.example.org", 1).unwrap();
-        let r = rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert!(r.result.unwrap_err().contains("no answer"));
         // two tries of TRY_TIMEOUT each
-        assert!(start.elapsed() >= TRY_TIMEOUT * 2);
+        let first = client.next_deadline().unwrap();
+        assert!(first >= start + TRY_TIMEOUT);
+        client.handle_timeouts(first - Duration::from_millis(1));
+        assert!(client.take_resolved().is_empty());
+        client.handle_timeouts(first);
+        assert!(client.take_resolved().is_empty());
+        let second = client.next_deadline().unwrap();
+        assert_eq!(second, first + TRY_TIMEOUT);
+        client.handle_timeouts(second);
+        let r = client.take_resolved();
+        assert_eq!(r.len(), 1);
+        assert!(r[0].result.as_ref().unwrap_err().contains("no answer"));
+        assert!(client.next_deadline().is_none());
     }
 
     /// After the network changed: lookups in progress move to the new
@@ -946,32 +1003,23 @@ pub mod tests {
         let v6: IpAddr = "2001:db8::1".parse().unwrap();
         let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
         let (answering, _) = server(Some((v4, v6)), false);
-        let (tx, rx) = bounded(16);
-        let client = std::sync::Arc::new(
-            Client::new(vec![silent.local_addr().unwrap()], HashMap::new(), tx).unwrap(),
-        );
-        let runner = client.clone();
-        thread::spawn(move || runner.run(never_stopped()));
+        let mut client = Client::new(vec![silent.local_addr().unwrap()], HashMap::new()).unwrap();
+        let replies = start(&client);
         let start = Instant::now();
         client.send(1, "lh.example.org", 1).unwrap();
-        client.set_servers(vec![answering]);
-        let r = rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert_eq!(r.id, 1);
-        assert!(r.result.is_ok());
+        client.set_servers(vec![answering], Instant::now());
+        let r = drive(&mut client, &replies, 1);
+        assert_eq!(r[0].id, 1);
+        assert!(r[0].result.is_ok());
         // without waiting for the silent server
         assert!(start.elapsed() < TRY_TIMEOUT);
         client.send(2, "lh.example.org", 1).unwrap();
-        let r = rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert_eq!(r.id, 2);
-        assert!(r.result.is_ok());
+        let r = drive(&mut client, &replies, 1);
+        assert_eq!(r[0].id, 2);
+        assert!(r[0].result.is_ok());
         // no servers: nothing changes
-        client.set_servers(vec![]);
+        client.set_servers(vec![], Instant::now());
         client.send(3, "lh.example.org", 1).unwrap();
-        assert!(
-            rx.recv_timeout(Duration::from_secs(10))
-                .unwrap()
-                .result
-                .is_ok()
-        );
+        assert!(drive(&mut client, &replies, 1)[0].result.is_ok());
     }
 }

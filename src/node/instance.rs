@@ -21,7 +21,7 @@ use crate::{
     controlplane::{
         control::{Command, Control, NetIo, Reload},
         handshake::Identity,
-        hosts::{Lookups, Resolved},
+        hosts::{DnsReply, Lookups},
     },
     dataplane::{
         addressing::Addressing,
@@ -114,8 +114,9 @@ pub struct Prepared {
     sockets: Vec<UdpSocket>,
     /// Whether the kernel supports UDP GSO.
     gso: bool,
-    dns: Option<Arc<dns::Client>>,
-    resolved: Receiver<Resolved>,
+    dns: Option<dns::Client>,
+    dns_replies: Receiver<DnsReply>,
+    dns_replies_tx: Sender<DnsReply>,
     stop: Stop,
     /// For the "started" line: getting these may need system calls the
     /// sandbox doesn't allow.
@@ -202,9 +203,11 @@ impl Prepared {
         let tun_name = devices[0].name.clone().unwrap_or_else(|| "(given)".into());
         // only for host names, so that nodes without them have no DNS
         // sockets
-        let (resolved_tx, resolved) = bounded(64);
+        // datagrams for the DNS client, from its receiving thread; while
+        // the control thread is behind, more are dropped
+        let (dns_replies_tx, dns_replies) = bounded(64);
         let dns = if config.has_host_names() {
-            Some(Arc::new(dns_client(&config, system, resolved_tx)?))
+            Some(dns_client(&config, system)?)
         } else {
             None
         };
@@ -215,7 +218,8 @@ impl Prepared {
             sockets,
             gso,
             dns,
-            resolved,
+            dns_replies,
+            dns_replies_tx,
             stop: Stop::new()?,
             port,
             tun_name,
@@ -263,7 +267,7 @@ impl Prepared {
             config: self.config.clone(),
             fixed_device: self.fixed_device,
             addresses,
-            dns: self.dns.clone(),
+            has_dns: self.dns.is_some(),
             commands: commands_tx.clone(),
             events: events_tx.clone(),
             thread: Mutex::new(None),
@@ -291,7 +295,8 @@ impl Prepared {
             sockets,
             gso,
             dns,
-            resolved,
+            dns_replies,
+            dns_replies_tx,
             stop,
             ..
         } = self;
@@ -436,16 +441,22 @@ impl Prepared {
                         .spawn_scoped(scope, move || worker::run(id, work_rx, shared, None))?;
                 }
 
+                // without a DNS client, the channel closes right away
                 let lookups: Option<Box<dyn Lookups>> = match dns {
                     Some(client) => {
-                        let runner = client.clone();
+                        let sockets = client.sockets();
                         let stop = &stop;
                         thread::Builder::new()
                             .name("dns".into())
-                            .spawn_scoped(scope, move || runner.run(stop))?;
+                            .spawn_scoped(scope, move || {
+                                dns::receive(&sockets, &dns_replies_tx, stop)
+                            })?;
                         Some(Box::new(client))
                     }
-                    None => None,
+                    None => {
+                        drop(dns_replies_tx);
+                        None
+                    }
                 };
                 let io = NetIo::new(sockets[0].try_clone()?, TunSink::new(devices[0].clone()));
                 let control = Control::new(
@@ -459,7 +470,7 @@ impl Prepared {
                 thread::Builder::new()
                     .name("control".into())
                     .spawn_scoped(scope, move || {
-                        control.run(control_rx, handshakes_rx, commands_rx, resolved)
+                        control.run(control_rx, handshakes_rx, commands_rx, dns_replies)
                     })?;
                 control_running = true;
 
@@ -495,8 +506,8 @@ pub struct Node {
     /// device's MTU and routes, and the node follows.
     fixed_device: bool,
     addresses: Vec<Prefix>,
-    /// The DNS client, for host names.
-    dns: Option<Arc<dns::Client>>,
+    /// Whether there's a DNS client, for host names.
+    has_dns: bool,
     commands: Sender<Command>,
     events: Sender<Event>,
     thread: Mutex<Option<JoinHandle<io::Result<()>>>>,
@@ -515,7 +526,7 @@ impl Node {
     /// running node, or the node has stopped.
     pub fn reload(&self, config: Config) -> io::Result<()> {
         let running = &self.config;
-        if config.has_host_names() && self.dns.is_none() {
+        if config.has_host_names() && !self.has_dns {
             return Err(invalid(
                 "[hosts] has host names now: the DNS client for them only starts with Weft, so \
                  this needs a restart",
@@ -570,11 +581,8 @@ impl Node {
     /// `dns_servers` for host names from now on (unless empty). Fails if
     /// the node has stopped.
     pub fn network_changed(&self, dns_servers: Vec<SocketAddr>) -> io::Result<()> {
-        if let Some(dns) = &self.dns {
-            dns.set_servers(dns_servers);
-        }
         self.commands
-            .send(Command::NetworkChanged)
+            .send(Command::NetworkChanged { dns_servers })
             .map_err(|_| io::Error::other("the node has stopped"))
     }
 

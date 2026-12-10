@@ -57,14 +57,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use crossbeam_channel::Sender;
-
 use crate::{
     controlplane::{
         cert::{CertError, TrustAnchors},
         control::{Lighthouses, Relays, Settings, Timers},
         handshake::Identity,
-        hosts::Resolved,
         psk::{Psk, PskConfig},
     },
     dataplane::aead::TAG_LEN,
@@ -171,11 +168,7 @@ impl SystemInfo {
 
 /// The DNS client for host names: the configured servers, or the system's,
 /// and the names in the hosts file.
-fn dns_client(
-    config: &Config,
-    system: &SystemInfo,
-    resolved: Sender<Resolved>,
-) -> io::Result<dns::Client> {
+fn dns_client(config: &Config, system: &SystemInfo) -> io::Result<dns::Client> {
     let servers = if config.dns_servers.is_empty() {
         system.dns_servers.clone()
     } else {
@@ -191,7 +184,7 @@ fn dns_client(
     let hosts = dns::parse_hosts(&system.hosts);
     let list: Vec<String> = servers.iter().map(ToString::to_string).collect();
     log::debug!(servers = list.join(",").as_str(), hosts = hosts.len(); "DNS client ready");
-    dns::Client::new(servers, hosts, resolved)
+    dns::Client::new(servers, hosts)
 }
 
 /// The control thread's settings from the configuration.

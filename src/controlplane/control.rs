@@ -22,7 +22,7 @@ use crate::{
             Established, HandshakeError, Identity, Initiator, REJECT_CERTIFICATE, Responder,
             reject_reason_text, respond,
         },
-        hosts::{Hosts, Lookups, Names, Resolved},
+        hosts::{DnsReply, Hosts, Lookups, Names},
         message::{MAX_ADDRS, Message, is_usable},
         packet::{Body, HandshakeId, Header, MIN_FRAGMENT_PAYLOAD, NO_TOKEN, Packet},
         pmtu::{self, PathMtu, RoundResult},
@@ -210,8 +210,12 @@ pub struct Reload {
 /// What the node tells the control thread.
 pub enum Command {
     Reload(Box<Reload>),
-    /// The network under the node changed (see `Control::network_changed`).
-    NetworkChanged,
+    /// The network under the node changed (see `Control::network_changed`);
+    /// host names are looked up with `dns_servers` from now on (unless
+    /// empty).
+    NetworkChanged {
+        dns_servers: Vec<SocketAddr>,
+    },
     /// Close all tunnels (telling the peers), then stop.
     Shutdown,
 }
@@ -791,7 +795,7 @@ impl<'n, 'a> Control<'n, 'a> {
         events: Receiver<ControlEvent>,
         handshakes: Receiver<ControlEvent>,
         commands: Receiver<Command>,
-        mut resolved: Receiver<Resolved>,
+        mut dns_replies: Receiver<DnsReply>,
     ) {
         loop {
             self.round(&events, &handshakes);
@@ -809,7 +813,11 @@ impl<'n, 'a> Control<'n, 'a> {
                 },
                 recv(commands) -> command => match command {
                     Ok(Command::Reload(reload)) => self.reload(*reload, Instant::now()),
-                    Ok(Command::NetworkChanged) => self.network_changed(Instant::now()),
+                    Ok(Command::NetworkChanged { dns_servers }) => {
+                        let now = Instant::now();
+                        self.names.set_servers(dns_servers, now);
+                        self.network_changed(now);
+                    }
                     Ok(Command::Shutdown) => {
                         self.shutdown(Instant::now());
                         return;
@@ -817,12 +825,16 @@ impl<'n, 'a> Control<'n, 'a> {
                     // every handle to the node is gone
                     Err(_) => return,
                 },
-                recv(resolved) -> result => match result {
-                    Ok(result) => self.handle_resolved(result, Instant::now()),
+                recv(dns_replies) -> reply => match reply {
+                    Ok(reply) => {
+                        let now = Instant::now();
+                        let changed = self.names.reply(reply, now);
+                        self.addresses_changed(changed, now);
+                    }
                     Err(_) => {
                         // no DNS client
                         self.names.lost();
-                        resolved = crossbeam_channel::never();
+                        dns_replies = crossbeam_channel::never();
                     }
                 },
                 default(timeout) => {}
@@ -1663,12 +1675,23 @@ impl<'n, 'a> Control<'n, 'a> {
         addrs
     }
 
-    /// A host name lookup finished. Lighthouses and relays whose addresses
-    /// changed are connected to right away if there's no tunnel to them
-    /// (we'd only try again at the next report or registration); other
-    /// peers once there's traffic for them.
-    pub fn handle_resolved(&mut self, resolved: Resolved, now: Instant) {
-        for peer in self.names.resolved(resolved, now) {
+    /// A host name lookup finished, as if the DNS client had finished it.
+    #[cfg(test)]
+    pub fn handle_resolved(
+        &mut self,
+        resolved: crate::controlplane::hosts::Resolved,
+        now: Instant,
+    ) {
+        let changed = self.names.resolved(resolved, now);
+        self.addresses_changed(changed, now);
+    }
+
+    /// The host names of `peers` resolved to new addresses. Lighthouses and
+    /// relays among them are connected to right away if there's no tunnel
+    /// to them (we'd only try again at the next report or registration);
+    /// other peers once there's traffic for them.
+    fn addresses_changed(&mut self, peers: Vec<Ipv6Addr>, now: Instant) {
+        for peer in peers {
             let wanted =
                 self.lighthouse.lighthouses.contains(&peer) || self.relay.relays.contains(&peer);
             if wanted && self.shared.table.with_overlay(&peer, |_| ()).is_none() {
@@ -2807,7 +2830,8 @@ impl<'n, 'a> Control<'n, 'a> {
     // --- timers --------------------------------------------------------
 
     pub fn handle_timeouts(&mut self, now: Instant) {
-        self.names.poll(now);
+        let changed = self.names.poll(now);
+        self.addresses_changed(changed, now);
         let ids: Vec<HandshakeId> = self.sessions.keys().copied().collect();
         for id in ids {
             let session = self.sessions.get_mut(&id).unwrap();

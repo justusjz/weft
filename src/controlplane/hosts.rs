@@ -1,8 +1,11 @@
 //! Static peers from `[hosts]`: IP addresses, and host names that are
 //! resolved again and again.
 //!
-//! Lookups go to the DNS client (`node::dns`) without blocking:
-//! each name is looked up every [`REFRESH`], at most one lookup per name at
+//! The control thread runs the DNS client (`node::dns`) itself, through
+//! [`Lookups`], which never blocks: it sends queries, and a thread of the
+//! client's only passes on the datagrams arriving on its sockets
+//! ([`DnsReply`]). So no state is shared, and nothing waits for anything
+//! while holding something. Each name is looked up every [`REFRESH`], at most one lookup per name at
 //! a time, sooner after a failed lookup (with backoff), and sooner when a
 //! handshake to a peer with names fails ([`Names::refresh`]). A failed
 //! lookup keeps the addresses from the last one that worked.
@@ -34,9 +37,32 @@ pub struct Hosts {
     pub names: BTreeMap<Ipv6Addr, Vec<Name>>,
 }
 
-/// Sends lookups (to the DNS client). Never blocks.
+/// The DNS client, run by the control thread. Never blocks.
 pub trait Lookups: Send {
-    fn send(&self, id: u32, name: &str, port: u16) -> io::Result<()>;
+    /// Start looking `name` up; the result comes from `take_resolved`.
+    fn send(&mut self, id: u32, name: &str, port: u16) -> io::Result<()>;
+    /// A datagram arrived on one of the client's sockets.
+    fn reply(&mut self, _from: SocketAddr, _msg: &[u8], _now: Instant) {}
+    /// Retry or give up the queries whose time is up.
+    fn handle_timeouts(&mut self, _now: Instant) {}
+    /// When `handle_timeouts` has something to do next.
+    fn next_deadline(&self) -> Option<Instant> {
+        None
+    }
+    /// Ask `servers` from now on, e.g. after the network changed (unless
+    /// empty).
+    fn set_servers(&mut self, _servers: Vec<SocketAddr>, _now: Instant) {}
+    /// The lookups that finished since the last call.
+    fn take_resolved(&mut self) -> Vec<Resolved> {
+        Vec::new()
+    }
+}
+
+/// A datagram that arrived on one of the DNS client's sockets.
+#[derive(Debug)]
+pub struct DnsReply {
+    pub from: SocketAddr,
+    pub msg: Vec<u8>,
 }
 
 /// A lookup's result.
@@ -125,19 +151,63 @@ impl Names {
         self.peers.contains_key(&peer) && self.addrs(peer).next().is_none()
     }
 
-    /// When the next lookup is due.
+    /// When the next lookup is due, or the DNS client's next timeout.
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.lookups.as_ref()?;
+        let lookups = self.lookups.as_ref()?;
         self.entries
             .values()
             .filter(|e| e.pending.is_none())
             .map(|e| e.next)
+            .chain(lookups.next_deadline())
             .min()
     }
 
+    /// Handle the DNS client's timeouts, and send the lookups that are due.
+    /// Returns the peers whose addresses changed.
+    pub fn poll(&mut self, now: Instant) -> Vec<Ipv6Addr> {
+        if let Some(lookups) = &mut self.lookups {
+            lookups.handle_timeouts(now);
+        }
+        self.send_due(now);
+        self.take_resolved(now)
+    }
+
+    /// A datagram for the DNS client. Returns the peers whose addresses
+    /// changed.
+    pub fn reply(&mut self, reply: DnsReply, now: Instant) -> Vec<Ipv6Addr> {
+        let Some(lookups) = &mut self.lookups else {
+            return Vec::new();
+        };
+        lookups.reply(reply.from, &reply.msg, now);
+        self.take_resolved(now)
+    }
+
+    /// Ask `servers` from now on (unless empty).
+    pub fn set_servers(&mut self, servers: Vec<SocketAddr>, now: Instant) {
+        if let Some(lookups) = &mut self.lookups {
+            lookups.set_servers(servers, now);
+        }
+    }
+
+    /// Handle the lookups the DNS client finished.
+    fn take_resolved(&mut self, now: Instant) -> Vec<Ipv6Addr> {
+        let Some(lookups) = &mut self.lookups else {
+            return Vec::new();
+        };
+        let mut changed = Vec::new();
+        for resolved in lookups.take_resolved() {
+            for peer in self.resolved(resolved, now) {
+                if !changed.contains(&peer) {
+                    changed.push(peer);
+                }
+            }
+        }
+        changed
+    }
+
     /// Send the lookups that are due.
-    pub fn poll(&mut self, now: Instant) {
-        let Some(lookups) = &self.lookups else {
+    fn send_due(&mut self, now: Instant) {
+        let Some(lookups) = &mut self.lookups else {
             return;
         };
         let mut lost = false;
@@ -151,7 +221,7 @@ impl Names {
                     self.next_id = self.next_id.wrapping_add(1);
                     entry.pending = Some(id);
                 }
-                // the helper is busy: later
+                // the client is busy: later
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     entry.next = now + RETRY;
                 }
@@ -251,7 +321,7 @@ impl Names {
             .collect()
     }
 
-    /// The helper is gone: names keep their last addresses.
+    /// The DNS client is gone: names keep their last addresses.
     pub fn lost(&mut self) {
         self.lookups = None;
         for entry in self.entries.values_mut() {
@@ -271,13 +341,65 @@ mod tests {
     struct Recorder(Sent, Option<io::ErrorKind>);
 
     impl Lookups for Recorder {
-        fn send(&self, id: u32, name: &str, port: u16) -> io::Result<()> {
+        fn send(&mut self, id: u32, name: &str, port: u16) -> io::Result<()> {
             if let Some(kind) = self.1 {
                 return Err(kind.into());
             }
             self.0.lock().unwrap().push((id, name.into(), port));
             Ok(())
         }
+    }
+
+    /// Answers the last lookup with 192.0.2.1 once a datagram (any)
+    /// arrives.
+    struct Answering {
+        waiting: Vec<(u32, u16)>,
+        done: Vec<Resolved>,
+    }
+
+    impl Lookups for Answering {
+        fn send(&mut self, id: u32, _name: &str, port: u16) -> io::Result<()> {
+            self.waiting.push((id, port));
+            Ok(())
+        }
+
+        fn reply(&mut self, _from: SocketAddr, _msg: &[u8], _now: Instant) {
+            if let Some((id, port)) = self.waiting.pop() {
+                let result = Ok(vec![SocketAddr::new([192, 0, 2, 1].into(), port)]);
+                self.done.push(Resolved { id, result });
+            }
+        }
+
+        fn take_resolved(&mut self) -> Vec<Resolved> {
+            std::mem::take(&mut self.done)
+        }
+    }
+
+    /// What the DNS client finishes comes out of `reply` (and `poll`), with
+    /// the peers whose addresses changed, each once.
+    #[test]
+    fn client_results_change_peers() {
+        let now = Instant::now();
+        let peers = [
+            (peer(1), vec![name("a.example")]),
+            (peer(2), vec![name("a.example")]),
+        ]
+        .into();
+        let client = Answering {
+            waiting: Vec::new(),
+            done: Vec::new(),
+        };
+        let mut names = Names::new(Some(Box::new(client)), peers, now);
+        assert!(names.poll(now).is_empty());
+        let reply = DnsReply {
+            from: addr("127.0.0.1:53"),
+            msg: vec![],
+        };
+        assert_eq!(names.reply(reply, now), [peer(1), peer(2)]);
+        assert_eq!(
+            names.addrs(peer(2)).collect::<Vec<_>>(),
+            [addr("192.0.2.1:4242")]
+        );
     }
 
     fn peer(n: u16) -> Ipv6Addr {

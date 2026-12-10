@@ -15,6 +15,7 @@ use std::{collections::HashSet, net::Ipv4Addr, sync::Mutex};
 use crossbeam_channel::bounded;
 
 use super::*;
+use crate::controlplane::hosts::Resolved;
 use crate::controlplane::psk::{PSK_LEN, Psk, PskConfig};
 use crate::dataplane::addressing::Addressing;
 use crate::dataplane::gro::TunOffload;
@@ -302,7 +303,7 @@ type SentLookups = Arc<Mutex<Vec<(u32, String, u16)>>>;
 struct RecordLookups(SentLookups);
 
 impl Lookups for RecordLookups {
-    fn send(&self, id: u32, name: &str, port: u16) -> std::io::Result<()> {
+    fn send(&mut self, id: u32, name: &str, port: u16) -> std::io::Result<()> {
         self.0.lock().unwrap().push((id, name.into(), port));
         Ok(())
     }
