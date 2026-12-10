@@ -2320,6 +2320,33 @@ fn lighthouse_forgets_a_node_that_shut_down() {
 }
 
 #[test]
+fn lighthouse_survives_nodes_that_relay_for_each_other() {
+    // A and B report each other as their relay, and the lighthouse has no
+    // tunnel to either: connecting to A needed B, which needed A again
+    let mut sim = lighthouse_net(|_, _| {});
+    let (a, b) = (sim.nodes[1].overlay, sim.nodes[2].overlay);
+    let expires = sim.now + Duration::from_secs(60);
+    for (node, relay, at) in [(a, b, "198.51.100.2:30002"), (b, a, "198.51.100.3:30003")] {
+        sim.nodes[0].control.records.insert(
+            node,
+            Record {
+                addrs: vec![addr(at)],
+                relays: vec![relay],
+                expires,
+            },
+        );
+    }
+    sim.send(0, 1, b"hello A");
+    let lighthouse = &sim.nodes[0].control;
+    assert!(lighthouse.connecting(a));
+    assert_eq!(lighthouse.peers[&a].relays, [b]);
+    // B, as A's relay, only directly: nothing relayed travels through a
+    // relayed tunnel
+    assert!(lighthouse.connecting(b));
+    assert!(lighthouse.peers[&b].relays.is_empty());
+}
+
+#[test]
 fn reload_closes_tunnels_to_blocked_peers() {
     let mut sim = Sim::new(vec![
         spec("fd00::1", "10.0.0.1:4242", "fd00::2", "10.0.0.2:4242"),

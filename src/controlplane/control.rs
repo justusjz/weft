@@ -1538,6 +1538,15 @@ impl<'n, 'a> Control<'n, 'a> {
     }
 
     fn need_tunnel(&mut self, addr: Ipv6Addr, now: Instant) {
+        self.need_tunnel_via(addr, true, now);
+    }
+
+    /// `need_tunnel`, but through the peer's relays only if `relayed`.
+    /// Without, for a tunnel to a relay we want to send through: nothing
+    /// relayed travels through a relayed tunnel (see `dataplane::rx`), so
+    /// only a direct one is any use. That also bounds the recursion of
+    /// `connect` on a lighthouse, which knows the relays of the relays.
+    fn need_tunnel_via(&mut self, addr: Ipv6Addr, relayed: bool, now: Instant) {
         if self.shared.table.with_overlay(&addr, |_| ()).is_some() {
             // the tunnel came up since the packets were queued
             self.flush_pending(addr, now);
@@ -1576,7 +1585,9 @@ impl<'n, 'a> Control<'n, 'a> {
                     addrs.push(addr);
                 }
             }
-            relays = self.relays_of(peer);
+            if relayed {
+                relays = self.relays_of(peer);
+            }
         }
         if !addrs.is_empty() || !relays.is_empty() {
             self.connect(peer, addrs, relays, now);
@@ -1670,27 +1681,29 @@ impl<'n, 'a> Control<'n, 'a> {
         let p = self.peers.entry(peer).or_default();
         p.addrs = addrs.clone();
         p.relays = relays.clone();
-        for &relay in &relays {
-            // until the tunnel to the relay is up, the handshake's
-            // retransmissions through it go nowhere
-            if self.shared.table.with_overlay(&relay, |_| ()).is_none() {
-                self.need_tunnel(relay, now);
-            }
-        }
         let endpoints: Vec<Endpoint> = addrs
             .into_iter()
             .map(Endpoint::from)
-            .chain(
-                relays
-                    .into_iter()
-                    .map(|relay| Endpoint::Relay { relay, peer }),
-            )
+            .chain(relays.iter().map(|&relay| Endpoint::Relay { relay, peer }))
             .collect();
         if endpoints.is_empty() {
             // e.g. its only relay is the peer itself, or us
             self.nothing_on_the_way(peer, "no usable address");
-        } else {
-            self.start_handshake(peer, endpoints, now);
+            return;
+        }
+        self.start_handshake(peer, endpoints, now);
+        // Until the tunnel to a relay is up, the handshake's
+        // retransmissions through it go nowhere: connect to the relays,
+        // directly (see `need_tunnel_via`). Only once the handshake is on
+        // its way, so that anything the relay's need_tunnel leads back to
+        // finds this peer connecting.
+        if !self.connecting(peer) {
+            return;
+        }
+        for relay in relays {
+            if self.shared.table.with_overlay(&relay, |_| ()).is_none() {
+                self.need_tunnel_via(relay, false, now);
+            }
         }
     }
 

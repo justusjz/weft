@@ -1275,6 +1275,10 @@ through all of its relays at once (see Endpoints). Rekeys do the same, with the 
 endpoint, the peer's known direct addresses and its relays as candidates. Whichever path answers
 first carries the new tunnel; there are never separate tunnels for separate paths.
 
+A node without a tunnel to one of those relays connects to it, too, but only directly, never
+through the relay's own relays: nothing relayed travels through a relayed tunnel (see Relayed
+Datagrams).
+
 ### Path Migration
 
 A tunnel isn't tied to the path its handshake took. It moves to a direct path as soon as one
