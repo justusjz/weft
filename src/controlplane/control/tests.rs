@@ -608,15 +608,27 @@ impl Sim {
         }
         let now = self.now;
         let node = &mut self.nodes[i];
-        let events = std::iter::from_fn(|| node.events.try_recv().ok());
-        let handshakes = std::iter::from_fn(|| node.handshakes.try_recv().ok());
-        for mut event in events.chain(handshakes).collect::<Vec<_>>() {
-            if let Some(tamper) = &mut self.tamper {
-                tamper(i, &mut event);
+        // like the control thread, until no events are left: handling one
+        // (or a timeout) may queue more, e.g. flushed packets that are
+        // queued again and ask for a tunnel
+        for round in 0.. {
+            let events = std::iter::from_fn(|| node.events.try_recv().ok());
+            let handshakes = std::iter::from_fn(|| node.handshakes.try_recv().ok());
+            let batch = events.chain(handshakes).collect::<Vec<_>>();
+            if batch.is_empty() && round > 0 {
+                break;
             }
-            node.control.handle_event(event, now);
+            assert!(round < 1000, "node {i}: handling events keeps causing more");
+            for mut event in batch {
+                if let Some(tamper) = &mut self.tamper {
+                    tamper(i, &mut event);
+                }
+                node.control.handle_event(event, now);
+            }
+            if round == 0 {
+                node.control.handle_timeouts(now);
+            }
         }
-        node.control.handle_timeouts(now);
         // every queued packet must still have a tunnel on its way (or be
         // dropped): otherwise its peer is unreachable for good
         let orphaned = node.control.orphaned_pending();

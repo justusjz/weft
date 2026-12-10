@@ -6,7 +6,8 @@
 //! Checked, besides not panicking:
 //! - every packet delivered to TUN comes from the sender's addresses;
 //! - a packet without offloads, that the receive path can't coalesce,
-//!   arrives unchanged (if at all);
+//!   arrives unchanged (if at all), or as correct IPv4 fragments of itself
+//!   if it's too big and may be fragmented;
 //! - every record written to TUN has a virtio-net header and an IP packet;
 //! - no buffers are leaked.
 
@@ -139,6 +140,65 @@ fn ip_len(packet: &[u8]) -> usize {
     match packet[0] >> 4 {
         4 => usize::from(u16::from_be_bytes([packet[2], packet[3]])),
         _ => 40 + usize::from(u16::from_be_bytes([packet[4], packet[5]])),
+    }
+}
+
+/// Check `delivered`, what arrived of IPv4 packet `packet` (whose header
+/// may clear Don't Fragment), as fragments of it: each is a well-formed
+/// IPv4 fragment with a correct header checksum and the packet's addresses,
+/// ID, protocol and TOS, whose data is the packet's data at its offset;
+/// the first keeps the options, the last keeps the packet's More Fragments
+/// flag, and no two overlap. Some may be missing (output buffers run out).
+fn check_ipv4_fragments(packet: &[u8], delivered: &[Vec<u8>], mtu: usize) {
+    let header_len = usize::from(packet[0] & 0x0f) * 4;
+    let field = u16::from_be_bytes([packet[6], packet[7]]);
+    assert_eq!(field & 0x4000, 0, "fragmented a Don't Fragment packet");
+    let (more, offset) = (field & 0x2000 != 0, usize::from(field & 0x1fff) * 8);
+    let data = &packet[header_len..];
+    let mut covered = vec![false; data.len()];
+    for f in delivered {
+        assert!(f.len() >= 20 && f[0] >> 4 == 4, "fragment isn't IPv4");
+        assert!(f.len() <= mtu, "fragment of {} bytes, MTU {mtu}", f.len());
+        let h = usize::from(f[0] & 0x0f) * 4;
+        assert!(h >= 20 && h <= f.len(), "fragment header length {h}");
+        assert_eq!(usize::from(u16::from_be_bytes([f[2], f[3]])), f.len());
+        let sum = f[..h]
+            .chunks(2)
+            .map(|w| u32::from(u16::from_be_bytes([w[0], w[1]])))
+            .sum::<u32>();
+        let sum = (sum & 0xffff) + (sum >> 16);
+        assert_eq!(
+            (sum & 0xffff) + (sum >> 16),
+            0xffff,
+            "bad fragment header checksum"
+        );
+        assert_eq!(f[1], packet[1], "TOS changed");
+        assert_eq!(f[4..6], packet[4..6], "ID changed");
+        assert_eq!(f[9], packet[9], "protocol changed");
+        assert_eq!(f[12..20], packet[12..20], "addresses changed");
+        let ff = u16::from_be_bytes([f[6], f[7]]);
+        assert_eq!(ff & 0x4000, 0, "fragment has Don't Fragment");
+        let at = (usize::from(ff & 0x1fff) * 8)
+            .checked_sub(offset)
+            .expect("fragment before the packet's offset");
+        let part = &f[h..];
+        let end = at + part.len();
+        assert!(end <= data.len(), "fragment past the packet's end");
+        assert_eq!(part, &data[at..end], "fragment data changed");
+        if at == 0 {
+            assert_eq!(
+                f[20..h],
+                packet[20..header_len],
+                "first fragment lost options"
+            );
+        }
+        let mf = ff & 0x2000 != 0;
+        assert_eq!(mf, end < data.len() || more, "wrong More Fragments flag");
+        assert!(end < data.len() || !part.is_empty() || data.is_empty());
+        for c in &mut covered[at..end] {
+            assert!(!*c, "fragments overlap");
+            *c = true;
+        }
     }
 }
 
@@ -296,8 +356,19 @@ pub fn run(data: &[u8]) {
                     // shorter than it aren't sent
                     let len = ip_len(&packet);
                     assert!(delivered.is_empty() || len <= packet.len());
-                    for p in &delivered {
-                        assert_eq!(p[..], packet[..len], "a plain packet changed");
+                    // IPv4 without Don't Fragment that's too big for the
+                    // tunnel arrives in fragments (too big counts the whole
+                    // read, so bytes beyond the IP length can make it one)
+                    let fragmented = packet[0] >> 4 == 4
+                        && packet[6] & 0x40 == 0
+                        && packet.len() > mtu
+                        && delivered.iter().any(|p| p[..] != packet[..len]);
+                    if fragmented {
+                        check_ipv4_fragments(&packet[..len], &delivered, mtu);
+                    } else {
+                        for p in &delivered {
+                            assert_eq!(p[..], packet[..len], "a plain packet changed");
+                        }
                     }
                 }
             }

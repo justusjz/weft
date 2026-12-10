@@ -882,6 +882,111 @@ fn header(message: u8, path: bool, validated: bool) -> Header {
     }
 }
 
+/// Fragments of IPv6 packets (`dataplane::fragment`): split packets come
+/// back whole in order, and through arbitrary orders, losses, duplicates,
+/// tick jumps and garbage on other tunnels, whatever completes is exactly
+/// the packet that was split, never a mix.
+pub fn reassembly(data: &[u8]) {
+    use crate::dataplane::fragment::{self as frag, HEADER_LEN, MAX_PACKET, Outcome, Reassembly};
+    let mut input = data.iter().copied();
+    let mut next = || input.next().unwrap_or(0);
+    // up to four packets, each with its tunnel, ID and fragment size
+    let count = usize::from(next() % 4) + 1;
+    // (tunnel, ID, packet, its fragments)
+    type Split = (u32, u32, Vec<u8>, Vec<Vec<u8>>);
+    let mut packets: Vec<Split> = Vec::new();
+    for p in 0..count {
+        let len = usize::from(u16::from_le_bytes([next(), next()])) % MAX_PACKET + 1;
+        let limit = HEADER_LEN + 1 + usize::from(u16::from_le_bytes([next(), next()])) % 1400;
+        let tunnel = u32::from(next() % 3);
+        let id = u32::from_le_bytes([next(), next(), next(), next()]);
+        let seed = next();
+        if packets
+            .iter()
+            .any(|(t, i, ..)| *t == tunnel && (i & 0xff_ffff) == (id & 0xff_ffff))
+        {
+            continue;
+        }
+        let packet: Vec<u8> = (0..len)
+            .map(|k| (k as u8).wrapping_mul(31).wrapping_add(seed) ^ (p as u8))
+            .collect();
+        let mut buf = vec![0; limit];
+        let mut fragments = Vec::new();
+        frag::split(&packet, id, limit, &mut buf, |f| {
+            assert!(f.len() <= limit && f.len() > HEADER_LEN);
+            fragments.push(f.to_vec());
+        });
+        packets.push((tunnel, id, packet, fragments));
+    }
+    // in order, on a fresh reassembly, each packet completes at its last fragment
+    let mut out = [0u8; MAX_PACKET];
+    let mut fresh = Reassembly::new();
+    for (tunnel, _, packet, fragments) in &packets {
+        for (i, f) in fragments.iter().enumerate() {
+            let parsed = frag::parse(f).expect("split wrote a malformed fragment");
+            assert_eq!(parsed.last, i + 1 == fragments.len());
+            let outcome = fresh.add(*tunnel, &parsed, false, 0, &mut out);
+            if i + 1 < fragments.len() {
+                assert_eq!(outcome, Outcome::Stored);
+            } else {
+                assert_eq!(
+                    outcome,
+                    Outcome::Complete {
+                        len: packet.len(),
+                        ce: false
+                    }
+                );
+                assert_eq!(&out[..packet.len()], &packet[..]);
+            }
+        }
+    }
+    // then everything mixed up on another one
+    let mut r = Reassembly::new();
+    let mut tick = 0u64;
+    let mut ce_sent = vec![false; packets.len()];
+    let mut scratch = vec![0u8; 2 * MAX_PACKET];
+    let mut ops = 0;
+    while ops < 4096 {
+        ops += 1;
+        let Some(op) = input.next() else { break };
+        match op % 6 {
+            0..=2 if !packets.is_empty() => {
+                // one fragment of a packet, maybe with zero padding
+                let a = input.next().unwrap_or(0);
+                let p = usize::from(a) % packets.len();
+                let (tunnel, _, packet, fragments) = &packets[p];
+                let f = &fragments[usize::from(a >> 2) % fragments.len()];
+                let ce = op & 0x80 != 0;
+                ce_sent[p] |= ce;
+                let padding = usize::from(op >> 3 & 7);
+                scratch[..f.len()].copy_from_slice(f);
+                scratch[f.len()..f.len() + padding].fill(0);
+                let parsed = frag::parse(&scratch[..f.len() + padding]).unwrap();
+                if let Outcome::Complete { len, ce } = r.add(*tunnel, &parsed, ce, tick, &mut out) {
+                    assert_eq!(&out[..len], &packet[..], "reassembled a different packet");
+                    assert!(!ce || ce_sent[p], "congestion mark out of nowhere");
+                }
+            }
+            3 => tick += u64::from(input.next().unwrap_or(0) >> 4),
+            4 => tick += u64::from(input.next().unwrap_or(0)) * 1000,
+            _ => {
+                // garbage on tunnels the packets don't use (100..356)
+                let tunnel = 100 + u32::from(input.next().unwrap_or(0));
+                let len = usize::from(input.next().unwrap_or(0)) * 6;
+                let bytes: Vec<u8> = input.by_ref().take(len).collect();
+                if let Some(parsed) = frag::parse(&bytes) {
+                    assert!(parsed.data.len() + HEADER_LEN <= bytes.len());
+                    if let Outcome::Complete { len, .. } =
+                        r.add(tunnel, &parsed, false, tick, &mut out)
+                    {
+                        assert!(len <= MAX_PACKET && len > 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Valid inputs to start the corpora with: (target, input).
 pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
     let ids = identities();
@@ -952,6 +1057,7 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         ("flow", ipv6),
         ("flow", ipv4),
         ("dns", dns_seed()),
+        ("reassembly", vec![1, 0x10, 0x02, 0x00, 0x02, 0, 7, 0, 0, 0, 9, 0, 1, 0, 5, 0, 4, 3, 2, 1, 0, 0x80, 4]),
     ]
 }
 
@@ -970,6 +1076,7 @@ mod tests {
                 "respond" => respond(&input),
                 "handshake" => handshake(&input),
                 "files" => files(&input),
+                "reassembly" => reassembly(&input),
                 _ => panic!("unknown target {target}"),
             }
         }
