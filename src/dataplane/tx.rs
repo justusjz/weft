@@ -2071,7 +2071,7 @@ mod tests {
         let rejecting = crate::dataplane::firewall::Rules {
             outbound: vec![crate::dataplane::firewall::Rule {
                 protocol: crate::dataplane::firewall::Protocol::Tcp,
-                port: Some(443),
+                port: Some(443.into()),
                 peers: crate::dataplane::firewall::Peers::All,
                 local: None,
             }],

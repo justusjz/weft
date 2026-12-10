@@ -542,7 +542,7 @@ Each rule has these keys:
 | Key | Meaning |
 |-----|---------|
 | `proto` | `"tcp"`, `"udp"`, `"icmp"` or `"any"` |
-| `port` | Destination port (TCP and UDP only): ours for inbound rules, the peer's for outbound rules. Absent: all ports |
+| `port` | Destination port (TCP and UDP only): ours for inbound rules, the peer's for outbound rules. A port (`22`) or an inclusive range (`"8000-8999"`). Absent: all ports |
 | `groups` | The rule applies to peers with any of these certificate groups |
 | `cidrs` | The rule applies to peers with any of their addresses in any of these prefixes (IPv4 or IPv6), e.g. `["fd00::/120"]` |
 | `local_cidrs` | Our side's address must be in one of these prefixes: the destination for inbound rules, the source for outbound rules, e.g. `["192.168.1.0/24"]`. Absent: one of this node's own addresses. Prefixes that aren't the node's own are networks behind it, which it then serves (see External Routes) |

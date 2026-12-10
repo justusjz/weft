@@ -2187,7 +2187,7 @@ fn a_node_reaches_a_network_behind_a_gateway() {
 fn tcp_rule(port: u16, peers: Peers) -> Rule {
     Rule {
         protocol: Protocol::Tcp,
-        port: Some(port),
+        port: Some(port.into()),
         peers,
         local: None,
     }
@@ -4317,9 +4317,9 @@ fn handshakes_are_counted() {
 
 #[test]
 fn firewall_rules_count_what_they_let_through() {
-    let rule = |port| Rule {
+    let rule = |port: u16| Rule {
         protocol: Protocol::Tcp,
-        port: Some(port),
+        port: Some(port.into()),
         peers: Peers::All,
         local: None,
     };

@@ -19,7 +19,7 @@ use crate::{
         message::{MAX_ADDRS, is_usable},
     },
     dataplane::aead::AeadAlgorithm,
-    dataplane::firewall::{self, Peers, Rule, Rules},
+    dataplane::firewall::{self, Peers, PortRange, Rule, Rules},
     node::{dns, files},
     util::prefix::{Prefix, to_mapped},
 };
@@ -306,7 +306,9 @@ pub enum Action {
 #[serde(deny_unknown_fields)]
 pub struct FirewallRule {
     pub proto: Protocol,
-    pub port: Option<u16>,
+    /// A port (`22`) or an inclusive range (`"8000-8999"`).
+    #[serde(default, deserialize_with = "port_range")]
+    pub port: Option<PortRange>,
     pub groups: Option<Vec<String>>,
     pub cidrs: Option<Vec<String>>,
     /// Our side's address must be in one of these prefixes (inbound: the
@@ -323,6 +325,52 @@ pub enum Protocol {
     Icmp,
     Tcp,
     Udp,
+}
+
+/// A rule's `port`: an integer, or a string with one (`"22"`) or an
+/// inclusive range (`"8000-8999"`).
+fn port_range<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<PortRange>, D::Error> {
+    struct Visitor;
+    impl serde::de::Visitor<'_> for Visitor {
+        type Value = PortRange;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a port (22) or a range of ports (\"8000-8999\")")
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<PortRange, E> {
+            u16::try_from(v)
+                .map(PortRange::from)
+                .map_err(|_| E::custom(format!("port {v} is not between 0 and 65535")))
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<PortRange, E> {
+            self.visit_i64(i64::try_from(v).unwrap_or(-1))
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<PortRange, E> {
+            let invalid = || {
+                E::custom(format!(
+                    "{v:?} is neither a port (\"22\") nor a range of ports (\"8000-8999\")"
+                ))
+            };
+            let port = |p: &str| {
+                if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(invalid());
+                }
+                p.parse::<u16>().map_err(|_| invalid())
+            };
+            let (first, last) = match v.split_once('-') {
+                Some((first, last)) => (port(first)?, port(last)?),
+                None => (port(v)?, port(v)?),
+            };
+            if first > last {
+                return Err(E::custom(format!("port range {v:?} ends before it starts")));
+            }
+            Ok(PortRange { first, last })
+        }
+    }
+    d.deserialize_any(Visitor).map(Some)
 }
 
 /// An entry in `[hosts]`.
@@ -971,7 +1019,7 @@ groups = ["databases"]
             c.inbound[0],
             FirewallRule {
                 proto: Protocol::Tcp,
-                port: Some(22),
+                port: Some(22.into()),
                 groups: Some(vec!["admins".into()]),
                 cidrs: None,
                 local_cidrs: None,
@@ -988,7 +1036,7 @@ groups = ["databases"]
         } = c.rules();
         assert_eq!(inbound[2].peers, Peers::All);
         assert_eq!(inbound[2].port, None);
-        assert_eq!(outbound[0].port, Some(5432));
+        assert_eq!(outbound[0].port, Some(5432.into()));
         assert_eq!(
             (c.inbound_action, c.outbound_action),
             (Action::Reject, Action::Drop)
@@ -1295,6 +1343,35 @@ not_after = 2027-06-01T12:00:00+02:00
         // port on an icmp rule
         assert!(with("[[inbound]]\nproto = \"icmp\"\nport = 1\ngroups = []").is_err());
         assert!(with("[[inbound]]\nproto = \"sctp\"\ngroups = []").is_err());
+        // ports: integers or strings with one port or a range
+        let port = |port: &str| {
+            with(&format!("[[inbound]]\nproto = \"tcp\"\nport = {port}"))
+                .map(|c| c.inbound.last().unwrap().port.unwrap())
+        };
+        let range = |first, last| PortRange { first, last };
+        assert_eq!(port("22"), Ok(range(22, 22)));
+        assert_eq!(port("\"22\""), Ok(range(22, 22)));
+        assert_eq!(port("\"8000-8999\""), Ok(range(8000, 8999)));
+        assert_eq!(port("\"0-65535\""), Ok(range(0, 65535)));
+        assert_eq!(port("\"5-5\""), Ok(range(5, 5)));
+        for bad in [
+            "65536",
+            "-1",
+            "\"9-8\"",
+            "\"8000-\"",
+            "\"-8999\"",
+            "\" 1-2\"",
+            "\"1 - 2\"",
+            "\"1-2-3\"",
+            "\"+1-2\"",
+            "\"1-65536\"",
+            "\"\"",
+            "1.5",
+            "[1, 2]",
+        ] {
+            assert!(port(bad).is_err(), "{bad}");
+        }
+        assert!(with("[[inbound]]\nproto = \"icmp\"\nport = \"1-2\"").is_err());
         // groups and cidrs in one rule, invalid prefix
         assert!(
             with("[[inbound]]\nproto = \"tcp\"\ngroups = [\"a\"]\ncidrs = [\"fd00::/64\"]")

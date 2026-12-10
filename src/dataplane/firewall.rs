@@ -78,13 +78,46 @@ pub enum Peers {
     Cidrs(Vec<Prefix>),
 }
 
+/// Ports `first` to `last` (inclusive), or a single one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PortRange {
+    pub first: u16,
+    pub last: u16,
+}
+
+impl PortRange {
+    fn contains(self, port: u16) -> bool {
+        (self.first..=self.last).contains(&port)
+    }
+}
+
+impl From<u16> for PortRange {
+    fn from(port: u16) -> PortRange {
+        PortRange {
+            first: port,
+            last: port,
+        }
+    }
+}
+
+/// `22` or `8000-8999`.
+impl std::fmt::Display for PortRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        if self.first == self.last {
+            write!(f, "{}", self.first)
+        } else {
+            write!(f, "{}-{}", self.first, self.last)
+        }
+    }
+}
+
 /// A rule, for either direction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rule {
     pub protocol: Protocol,
-    /// Destination port (TCP and UDP only): ours for inbound rules, the
+    /// Destination ports (TCP and UDP only): ours for inbound rules, the
     /// peer's for outbound rules. `None` for any.
-    pub port: Option<u16>,
+    pub port: Option<PortRange>,
     pub peers: Peers,
     /// Our side's address must be in one of these (inbound: the
     /// destination, outbound: the source). `None`: one of our own
@@ -138,7 +171,7 @@ impl Rules {
         counters: &Arc<RuleCounters>,
     ) -> PeerRules {
         let allow = |rules: &[Rule]| {
-            let mut allow: Vec<(Protocol, Option<u16>, PrefixSet, u16)> = Vec::new();
+            let mut allow: Vec<(Protocol, Option<PortRange>, PrefixSet, u16)> = Vec::new();
             for (slot, rule) in rules.iter().enumerate() {
                 let applies = match &rule.peers {
                     Peers::All => true,
@@ -150,7 +183,7 @@ impl Rules {
                     None => own.clone(),
                 };
                 // the same as an earlier rule: that one counts
-                let same = |(p, port, l, _): &(Protocol, Option<u16>, PrefixSet, u16)| {
+                let same = |(p, port, l, _): &(Protocol, Option<PortRange>, PrefixSet, u16)| {
                     *p == rule.protocol && *port == rule.port && *l == local
                 };
                 if applies && !allow.iter().any(same) {
@@ -347,10 +380,10 @@ impl Drop for RuleHits {
     }
 }
 
-/// Protocol and port pairs a peer's packets may have in one direction, each
+/// Protocol and port range pairs a peer's packets may have in one direction, each
 /// with the addresses our side may have, and the counter slot of the rule.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct AllowList(Vec<(Protocol, Option<u16>, PrefixSet, u16)>);
+struct AllowList(Vec<(Protocol, Option<PortRange>, PrefixSet, u16)>);
 
 /// The rules for one peer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -443,7 +476,7 @@ impl AllowList {
                 .iter()
                 .find(|(p, rule_port, ours, _)| {
                     (*p == Protocol::Any || *p == protocol)
-                        && (rule_port.is_none() || *rule_port == port)
+                        && rule_port.is_none_or(|r| port.is_some_and(|port| r.contains(port)))
                         && ours.contains(local)
                 })
                 .map(|&(.., slot)| Hit::rule(slot))
@@ -1616,7 +1649,7 @@ mod tests {
         let outbound_rules = Rules {
             outbound: vec![Rule {
                 protocol: Protocol::Tcp,
-                port: Some(1),
+                port: Some(1.into()),
                 peers: Peers::All,
                 local: None,
             }],
@@ -1706,7 +1739,7 @@ mod tests {
         let rules = Rules {
             inbound: vec![Rule {
                 protocol: Protocol::Tcp,
-                port: Some(22),
+                port: Some(22.into()),
                 peers: Peers::All,
                 local: None,
             }],
@@ -1761,13 +1794,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn port_ranges() {
+        let rule = |first, last| Rule {
+            protocol: Protocol::Tcp,
+            port: Some(PortRange { first, last }),
+            peers: Peers::All,
+            local: None,
+        };
+        let rules = Rules {
+            inbound: vec![rule(8000, 8999), rule(65535, 65535)],
+            ..Rules::default()
+        }
+        .for_peer(PEER, &[]);
+        for (port, allowed) in [
+            (7999, false),
+            (8000, true),
+            (8500, true),
+            (8999, true),
+            (9000, false),
+            (65534, false),
+            (65535, true),
+        ] {
+            assert_eq!(
+                rules.allows_inbound(&tcp(1000, port), US.into()),
+                allowed,
+                "{port}"
+            );
+        }
+        // each range is its own rule, counted in its own slot
+        assert_eq!(
+            rules.inbound_hit(&tcp(1, 8999), US.into()),
+            Some(Hit::rule(0))
+        );
+        assert_eq!(
+            rules.inbound_hit(&tcp(1, 65535), US.into()),
+            Some(Hit::rule(1))
+        );
+        assert_eq!(rule(8000, 8999).to_string(), "tcp port 8000-8999");
+        assert_eq!(rule(22, 22).to_string(), "tcp port 22");
+    }
+
     fn rules() -> Rules {
         Rules {
             outbound: vec![],
             inbound: vec![
                 Rule {
                     protocol: Protocol::Tcp,
-                    port: Some(22),
+                    port: Some(22.into()),
                     peers: Peers::Groups(vec!["admins".into()]),
                     local: None,
                 },
@@ -1779,7 +1853,7 @@ mod tests {
                 },
                 Rule {
                     protocol: Protocol::Udp,
-                    port: Some(53),
+                    port: Some(53.into()),
                     peers: Peers::Cidrs(vec!["fd00::/127".parse().unwrap()]),
                     local: None,
                 },
@@ -1849,13 +1923,13 @@ mod tests {
             inbound: vec![
                 Rule {
                     protocol: Protocol::Tcp,
-                    port: Some(22),
+                    port: Some(22.into()),
                     peers: Peers::All,
                     local: None,
                 },
                 Rule {
                     protocol: Protocol::Tcp,
-                    port: Some(443),
+                    port: Some(443.into()),
                     peers: Peers::All,
                     local: Some(vec![lan]),
                 },
@@ -1889,7 +1963,7 @@ mod tests {
         let rules = Rules {
             outbound: vec![Rule {
                 protocol: Protocol::Tcp,
-                port: Some(443),
+                port: Some(443.into()),
                 peers: Peers::All,
                 local: Some(vec![lan]),
             }],
@@ -2367,7 +2441,7 @@ mod tests {
             inbound: vec![
                 Rule {
                     protocol: Protocol::Tcp,
-                    port: Some(22),
+                    port: Some(22.into()),
                     peers: Peers::All,
                     local: None,
                 },
@@ -2380,7 +2454,7 @@ mod tests {
             ],
             outbound: vec![Rule {
                 protocol: Protocol::Tcp,
-                port: Some(5432),
+                port: Some(5432.into()),
                 peers: Peers::Groups(vec!["databases".into()]),
                 local: None,
             }],
@@ -2478,13 +2552,13 @@ mod tests {
             Rules {
                 inbound: vec![Rule {
                     protocol: Protocol::Tcp,
-                    port: Some(22),
+                    port: Some(22.into()),
                     peers: Peers::All,
                     local: None,
                 }],
                 outbound: vec![Rule {
                     protocol: Protocol::Tcp,
-                    port: Some(443),
+                    port: Some(443.into()),
                     peers: Peers::All,
                     local: None,
                 }],
