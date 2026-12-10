@@ -11,7 +11,8 @@ use std::{
 };
 
 use windows_sys::Win32::System::Console::{
-    CONSOLE_MODE, ENABLE_ECHO_INPUT, GetConsoleMode, ReadConsoleW, SetConsoleMode,
+    CONSOLE_MODE, ENABLE_ECHO_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode,
+    ReadConsoleW, SetConsoleMode,
 };
 use zeroize::Zeroizing;
 
@@ -126,4 +127,20 @@ impl Drop for HiddenInput {
         // the Enter that ended the line didn't show
         let _ = self.output.write_all(b"\r\n");
     }
+}
+
+/// Turns on escape codes for standard output (Windows 10 and later).
+pub fn escape_codes() -> bool {
+    let stdout = io::stdout();
+    if !io::IsTerminal::is_terminal(&stdout) {
+        return false;
+    }
+    let handle = stdout.as_raw_handle();
+    let mut mode: CONSOLE_MODE = 0;
+    // SAFETY: standard output's handle, and a live value to write to
+    if unsafe { GetConsoleMode(handle, &mut mode) } == 0 {
+        return false;
+    }
+    // SAFETY: standard output's handle, a console
+    unsafe { SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0 }
 }

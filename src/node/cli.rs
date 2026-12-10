@@ -6,7 +6,7 @@
 //! peers pin the certificate's ID.
 
 use std::{
-    io,
+    io::{self, Write as _},
     path::{Path, PathBuf},
 };
 
@@ -176,6 +176,17 @@ enum Command {
         /// The node's answer as JSON (not stable yet: fields may change)
         #[arg(long, global = true)]
         json: bool,
+        /// Show the overview again every SECS seconds (default 2), with
+        /// what each peer receives and sends per second
+        #[arg(
+            long,
+            value_name = "SECS",
+            num_args = 0..=1,
+            default_missing_value = "2",
+            value_parser = clap::value_parser!(u64).range(1..=3600),
+            conflicts_with = "json"
+        )]
+        watch: Option<u64>,
         #[command(subcommand)]
         section: Option<StatusSection>,
     },
@@ -573,6 +584,7 @@ pub fn main() -> io::Result<()> {
         Command::Status {
             node,
             json,
+            watch,
             section,
         } => {
             let api = node.api()?;
@@ -608,22 +620,44 @@ pub fn main() -> io::Result<()> {
                 }
                 _ => {}
             }
-            let response = ask(&Request::Status)?;
-            let status = match response {
-                Response {
-                    ok: true,
-                    status: Some(status),
-                    ..
-                } => status,
-                Response { error: Some(e), .. } => {
-                    return Err(io::Error::other(format!("no status: {e}")));
+            let fetch = || ask(&Request::Status)?.status.ok_or_else(missing);
+            if let Some(secs) = watch {
+                if section.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--watch shows the overview only",
+                    ));
                 }
-                _ => return Err(io::Error::other("no status in the node's answer")),
-            };
+                let clear = crate::sys::terminal::escape_codes();
+                let mut earlier =
+                    None::<(Box<crate::controlplane::status::Status>, std::time::Instant)>;
+                loop {
+                    let status = fetch()?;
+                    let taken = std::time::Instant::now();
+                    let before = earlier.as_ref().map(|(then, at)| status::Earlier {
+                        status: then,
+                        secs: taken.duration_since(*at).as_secs_f64().max(1e-3),
+                    });
+                    let text = status::overview(&status, crate::node::now(), before.as_ref());
+                    let mut out = io::stdout().lock();
+                    if clear {
+                        // To the top left, and clear the screen.
+                        write!(out, "\x1b[H\x1b[2J")?;
+                    } else if earlier.is_some() {
+                        writeln!(out)?;
+                    }
+                    out.write_all(text.as_bytes())?;
+                    out.flush()?;
+                    drop(out);
+                    earlier = Some((status, taken));
+                    std::thread::sleep(std::time::Duration::from_secs(secs));
+                }
+            }
+            let status = fetch()?;
             let now = crate::node::now();
             let text = match section {
                 None if json => json_text(&*status)?,
-                None => status::overview(&status, now),
+                None => status::overview(&status, now, None),
                 Some(StatusSection::Counters) if json => json_text(&status.counters)?,
                 Some(StatusSection::Counters) => status::counters(&status),
                 Some(StatusSection::Firewall) if json => json_text(&status.firewall)?,

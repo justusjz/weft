@@ -38,3 +38,8 @@ impl Drop for HiddenInput {
         let _ = tcsetattr(&self.tty, SetArg::TCSAFLUSH, &self.original);
     }
 }
+
+/// Terminals here understand escape codes.
+pub fn escape_codes() -> bool {
+    std::io::IsTerminal::is_terminal(&std::io::stdout())
+}

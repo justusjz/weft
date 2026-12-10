@@ -658,6 +658,11 @@ everything about one peer: its certificate, the addresses it was last known at, 
 suite, AEAD, whether the tunnel uses the PSK, who started the last handshake, and packets and
 bytes each way, with how long ago the last one came and went.
 
+`weft status --watch` shows the overview every 2 seconds (`--watch 5`: every 5), with what the
+node and each peer received and sent per second since the one before (`RX/S`, `TX/S`, in bits
+per second). The rates come from the counts above: `weft` asks the node every time and
+compares.
+
 `weft status counters` lists the node's counters that aren't 0: on the way in (`receive`, from
 UDP to TUN) and out (`send`, from TUN to UDP), mostly packets dropped and why (`firewall`,
 `auth_failed`, `replayed`, `no_space`, ...), the UDP and TUN devices' failed writes,

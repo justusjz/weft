@@ -3,12 +3,36 @@
 use std::fmt::Write;
 
 use crate::{
-    controlplane::status::{Hostmap, PeerState, PeerStatus, RelayStatus, RuleCounts, Status},
+    controlplane::status::{
+        Hostmap, PeerState, PeerStatus, RelayStatus, RuleCounts, Status, Traffic,
+    },
     node::files::format_time,
 };
 
-/// The overview: the node, then a table with a line per peer.
-pub fn overview(status: &Status, now: u64) -> String {
+/// An earlier snapshot, for `weft status --watch`: rates are what grew
+/// since then.
+pub struct Earlier<'s> {
+    pub status: &'s Status,
+    /// Seconds between the two snapshots.
+    pub secs: f64,
+}
+
+impl Earlier<'_> {
+    /// Received and sent bits per second, from the counts then and now.
+    /// `None` without an earlier count (a peer that was just added).
+    fn rates(&self, then: Option<Traffic>, now: Traffic) -> Option<(String, String)> {
+        let then = then?;
+        let per_sec = |a: u64, b: u64| rate(b.saturating_sub(a) as f64 * 8.0 / self.secs);
+        Some((
+            per_sec(then.received_bytes, now.received_bytes),
+            per_sec(then.sent_bytes, now.sent_bytes),
+        ))
+    }
+}
+
+/// The overview: the node, then a table with a line per peer. With an
+/// earlier snapshot, the rates since then, too.
+pub fn overview(status: &Status, now: u64, earlier: Option<&Earlier>) -> String {
     let mut out = String::new();
     let node = &status.node;
     let _ = writeln!(
@@ -40,9 +64,13 @@ pub fn overview(status: &Status, now: u64) -> String {
         let _ = writeln!(out, "serves as:   {}", roles.join(", "));
     }
     let t = &status.traffic;
+    let total = earlier.and_then(|e| e.rates(Some(e.status.traffic), *t));
+    let (received_rate, sent_rate) = total
+        .map(|(r, s)| (format!(" ({r})"), format!(" ({s})")))
+        .unwrap_or_default();
     let _ = writeln!(
         out,
-        "traffic:     received {}, sent {}",
+        "traffic:     received {}{received_rate}, sent {}{sent_rate}",
         bytes(t.received_bytes),
         bytes(t.sent_bytes)
     );
@@ -64,10 +92,13 @@ pub fn overview(status: &Status, now: u64) -> String {
         out.push_str("\nno peers\n");
         return out;
     }
-    let mut rows =
-        vec![["PEER", "NAME", "STATE", "PATH", "UP", "RECEIVED", "SENT"].map(String::from)];
+    let mut header = vec!["PEER", "NAME", "STATE", "PATH", "UP", "RECEIVED", "SENT"];
+    if earlier.is_some() {
+        header.extend(["RX/S", "TX/S"]);
+    }
+    let mut rows = vec![header.into_iter().map(String::from).collect::<Vec<_>>()];
     for peer in &status.peers {
-        rows.push([
+        let mut row = vec![
             peer.address.clone(),
             with_roles(peer.name.as_deref().unwrap_or("-"), peer),
             state(peer.state).into(),
@@ -75,7 +106,21 @@ pub fn overview(status: &Status, now: u64) -> String {
             peer.up_for.map_or("-".into(), duration),
             peer.traffic.map_or("-".into(), |t| bytes(t.received_bytes)),
             peer.traffic.map_or("-".into(), |t| bytes(t.sent_bytes)),
-        ]);
+        ];
+        if let Some(earlier) = earlier {
+            let then = earlier
+                .status
+                .peers
+                .iter()
+                .find(|p| p.address == peer.address)
+                .and_then(|p| p.traffic);
+            let (received, sent) = peer
+                .traffic
+                .and_then(|now| earlier.rates(then, now))
+                .unwrap_or_else(|| ("-".into(), "-".into()));
+            row.extend([received, sent]);
+        }
+        rows.push(row);
     }
     out.push('\n');
     table(&mut out, &rows);
@@ -461,14 +506,26 @@ fn expiry(unix: u64, now: u64) -> String {
 
 /// Bytes in decimal units, three significant digits.
 fn bytes(n: u64) -> String {
-    const UNITS: [&str; 6] = ["kB", "MB", "GB", "TB", "PB", "EB"];
     if n < 1000 {
         return format!("{n} B");
     }
-    let mut value = n as f64;
+    scaled(n as f64, &["kB", "MB", "GB", "TB", "PB", "EB"])
+}
+
+/// Bits per second, in decimal units.
+fn rate(bits: f64) -> String {
+    if bits < 999.5 {
+        return format!("{bits:.0} bit/s");
+    }
+    scaled(bits, &["kbit/s", "Mbit/s", "Gbit/s", "Tbit/s"])
+}
+
+/// At least 1000, with three significant digits in the largest of
+/// `units` (from 1000 up) that keeps it at least 1.
+fn scaled(n: f64, units: &[&str]) -> String {
+    let mut value = n / 1000.0;
     let mut unit = 0;
-    value /= 1000.0;
-    while value >= 999.5 && unit + 1 < UNITS.len() {
+    while value >= 999.5 && unit + 1 < units.len() {
         value /= 1000.0;
         unit += 1;
     }
@@ -479,7 +536,7 @@ fn bytes(n: u64) -> String {
     } else {
         0
     };
-    format!("{value:.digits$} {}", UNITS[unit])
+    format!("{value:.digits$} {}", units[unit])
 }
 
 fn ago(secs: u64) -> String {
@@ -498,17 +555,19 @@ fn duration(secs: u64) -> String {
 }
 
 /// Left-aligned columns, two spaces apart.
-fn table<const N: usize>(out: &mut String, rows: &[[String; N]]) {
-    let mut widths = [0; N];
+fn table<R: AsRef<[String]>>(out: &mut String, rows: &[R]) {
+    let columns = rows.iter().map(|r| r.as_ref().len()).max().unwrap_or(0);
+    let mut widths = vec![0; columns];
     for row in rows {
-        for (w, cell) in widths.iter_mut().zip(row) {
+        for (w, cell) in widths.iter_mut().zip(row.as_ref()) {
             *w = (*w).max(cell.chars().count());
         }
     }
     for row in rows {
+        let row = row.as_ref();
         let mut line = String::new();
-        for (i, (cell, w)) in row.iter().zip(widths).enumerate() {
-            if i + 1 == N {
+        for (i, (cell, &w)) in row.iter().zip(&widths).enumerate() {
+            if i + 1 == row.len() {
                 line.push_str(cell);
             } else {
                 let _ = write!(line, "{cell:w$}  ");
@@ -620,7 +679,7 @@ mod tests {
     #[test]
     fn overview() {
         assert_eq!(
-            super::overview(&status(), 86_400 * 9),
+            super::overview(&status(), 86_400 * 9, None),
             "\
 weft 1.0.0, up 2h 3m
 node:        alice (fd00::1/64)
@@ -636,6 +695,40 @@ fd00::2  bob        up     203.0.113.5:4242  10m 0s  1.23 MB   999 B
 fd00::9  - (relay)  down   -                 -       -         -
 "
         );
+    }
+
+    #[test]
+    fn rates_while_watching() {
+        let then = status();
+        let mut now = then.clone();
+        now.traffic.received_bytes += 1_000_000;
+        now.peers[0].traffic.as_mut().unwrap().received_bytes += 250_000_000;
+        let mut then = then;
+        // The relay wasn't there before, so has no rates.
+        then.peers.pop();
+        let text = super::overview(
+            &now,
+            86_400 * 9,
+            Some(&Earlier {
+                status: &then,
+                secs: 2.0,
+            }),
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            lines.contains(&"traffic:     received 2.23 MB (4.00 Mbit/s), sent 999 B (0 bit/s)")
+        );
+        assert_eq!(
+            &lines[lines.len() - 3..],
+            [
+                "PEER     NAME       STATE  PATH              UP      RECEIVED  SENT   RX/S         TX/S",
+                "fd00::2  bob        up     203.0.113.5:4242  10m 0s  251 MB    999 B  1.00 Gbit/s  0 bit/s",
+                "fd00::9  - (relay)  down   -                 -       -         -      -            -",
+            ]
+        );
+        assert_eq!(rate(999.4), "999 bit/s");
+        assert_eq!(rate(999.6), "1.00 kbit/s");
+        assert_eq!(rate(12_345_678.0), "12.3 Mbit/s");
     }
 
     #[test]

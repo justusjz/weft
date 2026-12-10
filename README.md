@@ -46,7 +46,7 @@ documentation: [weft.nefario.dev](https://weft.nefario.dev).
 - Reloading the configuration, firewall rules, certificates, CAs and the blocklist on `SIGHUP`
   or with `weft reload` (a local API for root), closing tunnels to peers that aren't trusted
   anymore
-- `weft status`: the node and its peers (state, path, tunnel parameters), also as JSON
+- `weft status`: the node and its peers (state, path, tunnel parameters, traffic and rates with `--watch`), counters, firewall rule hits, hostmaps and relays, also as JSON
 - Hardening: memory locked (no keys in swap) and kept out of core dumps, the CA key encrypted with
   a passphrase, and the running node in a separate process, sandboxed (no capabilities, Landlock
   and seccomp, no file access)

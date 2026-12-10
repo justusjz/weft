@@ -72,6 +72,10 @@ ping_b() { echo "--- $1"; ping -6 -c 5 -i 0.2 -W 1 fd00::2 | grep "packet loss" 
 ping_b "1. pings allowed"
 echo "--- weft status (A)"; "$BIN" status --local-api "$WORK/a.sock"
 echo "--- weft status peer b (A)"; "$BIN" status --config a.toml peer b
+echo "--- weft status --watch 1 (A), the second snapshot, while pinging"
+ping -6 -c 10 -i 0.2 -s 1000 fd00::2 >/dev/null & PING=$!
+timeout 1.5 "$BIN" status --local-api "$WORK/a.sock" --watch 1 | awk '/^weft /{n++} n==2' || true
+wait $PING || true
 echo "--- weft status --json (B): $("$BIN" status --local-api "$WORK/b.sock" --json | grep -c '"state": "up"') peer(s) up"
 config b b fd00::1 10.9.0.1 "" > b.toml
 kill -HUP $WEFT_B; sleep 0.5
