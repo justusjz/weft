@@ -673,6 +673,13 @@ impl Config {
         if self.relays.len() > MAX_ADDRS {
             return Err(format!("at most {MAX_ADDRS} relays can be configured"));
         }
+        if self.am_relay && !self.relays.is_empty() {
+            // nothing relayed travels through a relayed tunnel: a relay
+            // others can only reach through relays relays for nobody
+            return Err(
+                "a relay (am_relay) must be reachable directly: it can't have relays".into(),
+            );
+        }
         if self.lighthouses.is_empty()
             && let Some(relay) = self.relays.iter().find(|r| !self.hosts.contains_key(r))
         {
@@ -1102,6 +1109,9 @@ ca = ["ca.crt"]
             let e = parse(&format!("report_interval = 0\n{extra}")).unwrap_err();
             assert!(e.contains("report_interval other than 0"), "{e}");
         }
+        assert!(parse("am_relay = true").is_ok());
+        let e = parse("am_relay = true\nrelays = [\"fd00::5\"]").unwrap_err();
+        assert!(e.contains("can't have relays"), "{e}");
     }
 
     #[test]

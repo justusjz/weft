@@ -352,7 +352,7 @@ tamper with the traffic could anyway.
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `relays` | none | Addresses of this node's relays, at most 8. Each needs an entry in `[hosts]`, or lighthouses to find it |
-| `am_relay` | `false` | Whether this node relays for nodes that chose it |
+| `am_relay` | `false` | Whether this node relays for nodes that chose it. A relay must be reachable directly, so it can't have `relays` |
 
 A node that may not be reachable directly, even with hole punching (e.g. a mobile device behind
 a carrier NAT), chooses relays. Other nodes then connect to it directly and through its relays
