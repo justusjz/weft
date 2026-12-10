@@ -12,7 +12,7 @@ use std::{io, thread, time::Duration};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    controlplane::status::Status,
+    controlplane::status::{Hostmap, RelayStatus, Status},
     sys::api::{Client, Listener},
 };
 
@@ -23,6 +23,10 @@ pub enum Request {
     Reload,
     /// The node and its peers, for `weft status`.
     Status,
+    /// A lighthouse's records, for `weft status hostmap`.
+    Hostmap,
+    /// A relay's registrations and connections, for `weft status relay`.
+    Relay,
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +38,12 @@ pub struct Response {
     /// The answer to `status`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<Box<Status>>,
+    /// The answer to `hostmap`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostmap: Option<Box<Hostmap>>,
+    /// The answer to `relay`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<Box<RelayStatus>>,
 }
 
 impl Response {
@@ -64,6 +74,28 @@ impl Response {
     pub fn status_of(status: std::io::Result<Status>) -> Response {
         match status {
             Ok(status) => Response::status(status),
+            Err(e) => Response::error(e.to_string()),
+        }
+    }
+
+    pub fn hostmap_of(hostmap: std::io::Result<Hostmap>) -> Response {
+        match hostmap {
+            Ok(hostmap) => Response {
+                ok: true,
+                hostmap: Some(Box::new(hostmap)),
+                ..Response::default()
+            },
+            Err(e) => Response::error(e.to_string()),
+        }
+    }
+
+    pub fn relay_of(relay: std::io::Result<RelayStatus>) -> Response {
+        match relay {
+            Ok(relay) => Response {
+                ok: true,
+                relay: Some(Box::new(relay)),
+                ..Response::default()
+            },
             Err(e) => Response::error(e.to_string()),
         }
     }

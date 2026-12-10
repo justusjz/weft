@@ -4385,3 +4385,49 @@ fn firewall_rules_count_what_they_let_through() {
         (1, 1)
     );
 }
+
+#[test]
+fn hostmap_and_relay_status() {
+    let mut sim = lighthouse_net(|_, _| {});
+    sim.advance(Duration::from_secs(1));
+    let map = sim.nodes[0].control.hostmap(sim.now);
+    assert!(map.lighthouse);
+    let nodes: Vec<&str> = map.nodes.iter().map(|n| n.address.as_str()).collect();
+    assert_eq!(nodes, ["fd00::2", "fd00::3"]);
+    // what A reported, and where it came from (A's NAT)
+    assert!(
+        map.nodes[0]
+            .addresses
+            .contains(&"198.51.100.2:30002".to_string()),
+        "{map:?}"
+    );
+    assert!(map.nodes[0].name.is_some());
+    assert!(map.nodes[0].expires_in > 0);
+    // a node without the role
+    assert!(!sim.nodes[1].control.hostmap(sim.now).lighthouse);
+    assert!(!sim.nodes[1].control.relay_status(sim.now).relay);
+
+    let mut sim = relay_net(|_, _| {});
+    sim.advance(Duration::from_secs(1));
+    sim.handshake_via(1, 2, 0);
+    sim.advance(Duration::from_secs(1));
+    sim.send(1, 2, b"through R");
+    sim.advance(Duration::from_secs(1));
+    let relay = sim.nodes[0].control.relay_status(sim.now);
+    assert!(relay.relay);
+    let registered: Vec<&str> = relay
+        .registered
+        .iter()
+        .map(|r| r.address.as_str())
+        .collect();
+    assert_eq!(registered, ["fd00::2"]);
+    assert_eq!(relay.connections.len(), 1);
+    assert_eq!(
+        (
+            relay.connections[0].from.as_str(),
+            relay.connections[0].to.as_str()
+        ),
+        ("fd00::1", "fd00::2")
+    );
+    assert!(relay.connections[0].idle <= 1);
+}

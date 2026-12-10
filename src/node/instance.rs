@@ -22,7 +22,7 @@ use crate::{
         control::{Command, Control, NetIo, Reload},
         handshake::Identity,
         hosts::{DnsReply, Lookups},
-        status::Status,
+        status::{Hostmap, RelayStatus, Status},
     },
     dataplane::{
         addressing::Addressing,
@@ -602,11 +602,25 @@ impl Node {
     /// Fails if the node has stopped, or the control thread doesn't answer
     /// in time (e.g. busy with a long reload).
     pub fn status(&self) -> io::Result<Status> {
-        let (answer, status) = bounded(1);
+        self.ask(Command::Status)
+    }
+
+    /// A lighthouse's records, from the control thread (see `status`).
+    pub fn hostmap(&self) -> io::Result<Hostmap> {
+        self.ask(Command::Hostmap)
+    }
+
+    /// A relay's registrations and connections (see `status`).
+    pub fn relay(&self) -> io::Result<RelayStatus> {
+        self.ask(Command::Relay)
+    }
+
+    fn ask<T>(&self, command: impl FnOnce(Sender<T>) -> Command) -> io::Result<T> {
+        let (answer, receive) = bounded(1);
         self.commands
-            .send_timeout(Command::Status(answer), STATUS_TIMEOUT)
+            .send_timeout(command(answer), STATUS_TIMEOUT)
             .map_err(|_| io::Error::other("the node has stopped or is busy"))?;
-        status
+        receive
             .recv_timeout(STATUS_TIMEOUT)
             .map_err(|_| io::Error::other("the node didn't answer in time"))
     }

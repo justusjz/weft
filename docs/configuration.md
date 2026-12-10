@@ -679,6 +679,13 @@ connection's next packet in its own direction finds its rule again. Below each d
 packets no rule allowed since the node started (and how many of them were answered, with
 `inbound_action` or `outbound_action = "reject"`).
 
+On a lighthouse, `weft status hostmap` shows every node's latest report: the addresses the
+lighthouse answers queries with (where the node's tunnel is, what it reported, and `[hosts]`),
+its relays, and when the report expires. On a relay, `weft status relay` shows the nodes
+registered with it, when they last did, the connections through it (who sent to whom, and how
+long ago), and the datagrams it forwarded and dropped. Both have requests of their own
+(`{"command":"hostmap"}`, `{"command":"relay"}`), since a large network makes them long.
+
 `--json` prints the node's answer (the local API's `{"command":"status"}`) instead. Its fields
 aren't stable yet: they may still change between releases.
 

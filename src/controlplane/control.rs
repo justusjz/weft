@@ -29,8 +29,9 @@ use crate::{
         pmtu::{self, PathMtu, RoundResult},
         sign::Fingerprint,
         status::{
-            ConntrackCounters, Counters, FirewallStatus, HandshakeCounters, NodeInfo, PeerState,
-            PeerStatus, RuleStatus, Status,
+            ConntrackCounters, Counters, FirewallStatus, HandshakeCounters, Hostmap, HostmapEntry,
+            NodeInfo, PeerState, PeerStatus, Registered, RelayConnection, RelayStatus, RuleStatus,
+            Status,
         },
         token::TokenJar,
         transport::{self, HandshakeTransport, MAX_ENDPOINTS, ReassemblyBudget},
@@ -225,6 +226,9 @@ pub enum Command {
     Shutdown,
     /// Send a snapshot for `weft status`.
     Status(Sender<Status>),
+    /// The same for `weft status hostmap` and `weft status relay`.
+    Hostmap(Sender<Hostmap>),
+    Relay(Sender<RelayStatus>),
 }
 
 /// A node's report, kept by a lighthouse.
@@ -879,6 +883,12 @@ impl<'n, 'a> Control<'n, 'a> {
                     }
                     Ok(Command::Status(answer)) => {
                         let _ = answer.try_send(self.status(Instant::now()));
+                    }
+                    Ok(Command::Hostmap(answer)) => {
+                        let _ = answer.try_send(self.hostmap(Instant::now()));
+                    }
+                    Ok(Command::Relay(answer)) => {
+                        let _ = answer.try_send(self.relay_status(Instant::now()));
                     }
                     // every handle to the node is gone
                     Err(_) => return,
@@ -3236,6 +3246,73 @@ impl<'n, 'a> Control<'n, 'a> {
             implicit_outbound: (&c.implicit[1]).into(),
             earlier_inbound: (&c.earlier[0]).into(),
             earlier_outbound: (&c.earlier[1]).into(),
+        }
+    }
+
+    /// The name in the certificate of `peer`'s tunnel, if there is one.
+    fn peer_name(&self, peer: Ipv6Addr) -> Option<String> {
+        let p = self.peers.get(&peer)?;
+        Some(p.sending()?.peer_certificate.tbs().name.clone())
+    }
+
+    /// The lighthouse's records, for `weft status hostmap`.
+    pub fn hostmap(&self, now: Instant) -> Hostmap {
+        let mut nodes: Vec<(Ipv6Addr, &Record)> =
+            self.records.iter().map(|(&a, r)| (a, r)).collect();
+        nodes.sort_by_key(|&(a, _)| a);
+        Hostmap {
+            lighthouse: self.lighthouse.am_lighthouse,
+            nodes: nodes
+                .into_iter()
+                .map(|(address, record)| HostmapEntry {
+                    address: address.to_canonical().to_string(),
+                    name: self.peer_name(address),
+                    // what queries get: also where the node's tunnel is
+                    addresses: self
+                        .locate(address)
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect(),
+                    relays: record
+                        .relays
+                        .iter()
+                        .map(|r| r.to_canonical().to_string())
+                        .collect(),
+                    expires_in: record.expires.saturating_duration_since(now).as_secs(),
+                })
+                .collect(),
+        }
+    }
+
+    /// The relay's registrations and connections, for `weft status relay`.
+    pub fn relay_status(&self, now: Instant) -> RelayStatus {
+        let mut registered: Vec<(Ipv6Addr, Instant)> =
+            self.registrations.iter().map(|(&a, &t)| (a, t)).collect();
+        registered.sort_by_key(|&(a, _)| a);
+        let second = self.tick(now) / crate::dataplane::firewall::TICKS_PER_SECOND;
+        let mut connections = self.shared.relay.connections();
+        connections.sort();
+        let counters = self.counters();
+        RelayStatus {
+            relay: self.relay.am_relay,
+            registered: registered
+                .into_iter()
+                .map(|(address, at)| Registered {
+                    address: address.to_canonical().to_string(),
+                    name: self.peer_name(address),
+                    registered_ago: now.saturating_duration_since(at).as_secs(),
+                })
+                .collect(),
+            connections: connections
+                .into_iter()
+                .map(|(from, to, seen)| RelayConnection {
+                    from: from.to_canonical().to_string(),
+                    to: to.to_canonical().to_string(),
+                    idle: second.saturating_sub(u64::from(seen)),
+                })
+                .collect(),
+            forwarded: counters.receive.relayed,
+            dropped: counters.receive.relay_dropped,
         }
     }
 

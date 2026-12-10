@@ -179,6 +179,16 @@ impl RelayState {
                 .is_ok()
     }
 
+    /// As a relay: every open connection (opener, target), with the second
+    /// (of the data plane's clock) it was last used, for `weft status`.
+    pub fn connections(&self) -> Vec<(Ipv6Addr, Ipv6Addr, u32)> {
+        self.connections
+            .pin()
+            .iter()
+            .map(|(&(opener, target), c)| (opener, target, c.seen.load(Ordering::Relaxed)))
+            .collect()
+    }
+
     /// As a relay: the nodes with an open connection to or from `node`,
     /// i.e. those that send to it through us.
     pub fn partners(&self, node: Ipv6Addr) -> Vec<Ipv6Addr> {

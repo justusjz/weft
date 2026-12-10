@@ -119,6 +119,8 @@ fn run_node() -> io::Result<()> {
                         }
                     }
                     Request::Status => Response::status_of(node.status()),
+                    Request::Hostmap => Response::hostmap_of(node.hostmap()),
+                    Request::Relay => Response::relay_of(node.relay()),
                 })
             })
             .and_then(|_| {

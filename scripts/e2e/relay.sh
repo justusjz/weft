@@ -100,6 +100,8 @@ S=$!
 sleep 0.5
 inns $A timeout $((SECS + 5)) python3 -I "$DIR/tput.py" client fd00::3 5001 "$SECS" || echo "client failed"
 sleep 0.5
+echo "--- weft status hostmap (L)"; "$BIN" status --config l.toml hostmap
+echo "--- weft status relay (L)"; "$BIN" status --config l.toml relay
 # the bracket keeps these patterns from matching the shell running them
 kill $S $LP $AP $BP 2>/dev/null || true
 pkill -f "[t]put.py server" || true

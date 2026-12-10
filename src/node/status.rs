@@ -3,7 +3,7 @@
 use std::fmt::Write;
 
 use crate::{
-    controlplane::status::{PeerState, PeerStatus, RuleCounts, Status},
+    controlplane::status::{Hostmap, PeerState, PeerStatus, RelayStatus, RuleCounts, Status},
     node::files::format_time,
 };
 
@@ -343,6 +343,66 @@ pub fn firewall(status: &Status) -> String {
     out
 }
 
+/// A lighthouse's records: a line per node.
+pub fn hostmap(hostmap: &Hostmap) -> String {
+    if !hostmap.lighthouse {
+        return "not a lighthouse (am_lighthouse = false)\n".into();
+    }
+    if hostmap.nodes.is_empty() {
+        return "no nodes have reported\n".into();
+    }
+    let mut rows = vec![["NODE", "NAME", "ADDRESSES", "RELAYS", "EXPIRES IN"].map(String::from)];
+    for node in &hostmap.nodes {
+        let list = |items: &[String]| list(items).unwrap_or_else(|| "-".into());
+        rows.push([
+            node.address.clone(),
+            node.name.clone().unwrap_or_else(|| "-".into()),
+            list(&node.addresses),
+            list(&node.relays),
+            duration(node.expires_in),
+        ]);
+    }
+    let mut out = String::new();
+    table(&mut out, &rows);
+    out
+}
+
+/// A relay's registrations and connections.
+pub fn relay(relay: &RelayStatus) -> String {
+    if !relay.relay {
+        return "not a relay (am_relay = false)\n".into();
+    }
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "forwarded {} datagrams, dropped {}",
+        relay.forwarded, relay.dropped
+    );
+    if relay.registered.is_empty() {
+        out.push_str("\nno nodes are registered\n");
+    } else {
+        let mut rows = vec![["REGISTERED", "NAME", "LAST REGISTRATION"].map(String::from)];
+        for node in &relay.registered {
+            rows.push([
+                node.address.clone(),
+                node.name.clone().unwrap_or_else(|| "-".into()),
+                ago(node.registered_ago),
+            ]);
+        }
+        out.push('\n');
+        table(&mut out, &rows);
+    }
+    if !relay.connections.is_empty() {
+        let mut rows = vec![["FROM", "TO", "IDLE"].map(String::from)];
+        for c in &relay.connections {
+            rows.push([c.from.clone(), c.to.clone(), duration(c.idle)]);
+        }
+        out.push('\n');
+        table(&mut out, &rows);
+    }
+    out
+}
+
 /// The peer `wanted` names, by overlay address (any of its addresses) or
 /// certificate name.
 pub fn find<'s>(status: &'s Status, wanted: &str) -> Option<&'s PeerStatus> {
@@ -642,6 +702,68 @@ OUTBOUND                             PACKETS  BYTES    REPLIES  REPLY BYTES
 (no rule needed: no outbound rules)  10       15.0 kB  8        640 B
 (opened before the reload)           0        0 B      0        0 B
 not allowed: 0 packets dropped since the start
+"
+        );
+    }
+
+    #[test]
+    fn hostmap_and_relay() {
+        use crate::controlplane::status::{HostmapEntry, Registered, RelayConnection};
+        assert_eq!(
+            hostmap(&Hostmap::default()),
+            "not a lighthouse (am_lighthouse = false)\n"
+        );
+        let map = Hostmap {
+            lighthouse: true,
+            nodes: vec![
+                HostmapEntry {
+                    address: "fd00::2".into(),
+                    name: Some("bob".into()),
+                    addresses: vec!["203.0.113.5:4242".into(), "10.0.0.2:4242".into()],
+                    relays: vec!["fd00::9".into()],
+                    expires_in: 25,
+                },
+                HostmapEntry {
+                    address: "fd00::3".into(),
+                    addresses: vec!["198.51.100.7:4242".into()],
+                    expires_in: 3,
+                    ..HostmapEntry::default()
+                },
+            ],
+        };
+        assert_eq!(
+            hostmap(&map),
+            "\
+NODE     NAME  ADDRESSES                        RELAYS   EXPIRES IN
+fd00::2  bob   203.0.113.5:4242, 10.0.0.2:4242  fd00::9  25s
+fd00::3  -     198.51.100.7:4242                -        3s
+"
+        );
+        let status = RelayStatus {
+            relay: true,
+            registered: vec![Registered {
+                address: "fd00::3".into(),
+                name: Some("carol".into()),
+                registered_ago: 4,
+            }],
+            connections: vec![RelayConnection {
+                from: "fd00::2".into(),
+                to: "fd00::3".into(),
+                idle: 0,
+            }],
+            forwarded: 1234,
+            dropped: 2,
+        };
+        assert_eq!(
+            relay(&status),
+            "\
+forwarded 1234 datagrams, dropped 2
+
+REGISTERED  NAME   LAST REGISTRATION
+fd00::3     carol  4s ago
+
+FROM     TO       IDLE
+fd00::2  fd00::3  0s
 "
         );
     }

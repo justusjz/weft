@@ -260,3 +260,62 @@ pub struct PeerStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_ago: Option<u64>,
 }
+
+/// A lighthouse's view of the network, for `weft status hostmap`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Hostmap {
+    /// Whether we are a lighthouse (otherwise there are no nodes).
+    pub lighthouse: bool,
+    /// Every node's latest report, ordered by address.
+    pub nodes: Vec<HostmapEntry>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostmapEntry {
+    pub address: String,
+    /// From the node's certificate, if we have a tunnel to it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Where it can be reached, as the lighthouse answers queries: where
+    /// its tunnel to us is, what it reported, and its `[hosts]` entries.
+    pub addresses: Vec<String>,
+    pub relays: Vec<String>,
+    /// Seconds until the report is forgotten without a new one.
+    pub expires_in: u64,
+}
+
+/// A relay's view, for `weft status relay`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RelayStatus {
+    /// Whether we relay for others (otherwise there's nothing below).
+    pub relay: bool,
+    /// The nodes that registered with us, ordered by address.
+    pub registered: Vec<Registered>,
+    /// Who sends to whom through us: (opener, registered target), ordered.
+    pub connections: Vec<RelayConnection>,
+    /// Datagrams forwarded and dropped since the start.
+    pub forwarded: u64,
+    pub dropped: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Registered {
+    pub address: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Seconds since its last registration.
+    pub registered_ago: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RelayConnection {
+    pub from: String,
+    pub to: String,
+    /// Seconds since a datagram went either way.
+    pub idle: u64,
+}

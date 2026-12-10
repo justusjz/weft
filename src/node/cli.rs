@@ -71,6 +71,11 @@ enum StatusSection {
     /// The firewall rules, with what each let through since the last
     /// reload
     Firewall,
+    /// On a lighthouse: every node's report
+    Hostmap,
+    /// On a relay: the nodes registered with it, and who sends to whom
+    /// through it
+    Relay,
 }
 
 #[derive(Subcommand)]
@@ -570,7 +575,40 @@ pub fn main() -> io::Result<()> {
             json,
             section,
         } => {
-            let response = api::request(&node.api()?, &Request::Status)?;
+            let api = node.api()?;
+            let ask = |request: &Request| -> io::Result<Response> {
+                match api::request(&api, request)? {
+                    Response { error: Some(e), .. } => {
+                        Err(io::Error::other(format!("no status: {e}")))
+                    }
+                    response => Ok(response),
+                }
+            };
+            let missing = || io::Error::other("no status in the node's answer");
+            match section {
+                Some(StatusSection::Hostmap) => {
+                    let hostmap = ask(&Request::Hostmap)?.hostmap.ok_or_else(missing)?;
+                    let text = if json {
+                        json_text(&*hostmap)?
+                    } else {
+                        status::hostmap(&hostmap)
+                    };
+                    print!("{text}");
+                    return Ok(());
+                }
+                Some(StatusSection::Relay) => {
+                    let relay = ask(&Request::Relay)?.relay.ok_or_else(missing)?;
+                    let text = if json {
+                        json_text(&*relay)?
+                    } else {
+                        status::relay(&relay)
+                    };
+                    print!("{text}");
+                    return Ok(());
+                }
+                _ => {}
+            }
+            let response = ask(&Request::Status)?;
             let status = match response {
                 Response {
                     ok: true,
@@ -590,6 +628,7 @@ pub fn main() -> io::Result<()> {
                 Some(StatusSection::Counters) => status::counters(&status),
                 Some(StatusSection::Firewall) if json => json_text(&status.firewall)?,
                 Some(StatusSection::Firewall) => status::firewall(&status),
+                Some(StatusSection::Hostmap | StatusSection::Relay) => unreachable!("asked above"),
                 Some(StatusSection::Peer { peer }) => {
                     let found = status::find(&status, &peer).ok_or_else(|| {
                         io::Error::new(io::ErrorKind::NotFound, format!("no peer {peer}"))
