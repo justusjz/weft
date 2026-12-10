@@ -1,6 +1,6 @@
 //! `weft status`: the node's snapshot (`controlplane::status`) as text.
 
-use std::fmt::Write;
+use std::{fmt::Write, net::SocketAddr};
 
 use crate::{
     controlplane::status::{
@@ -62,6 +62,15 @@ pub fn overview(status: &Status, now: u64, earlier: Option<&Earlier>) -> String 
         .collect();
     if !roles.is_empty() {
         let _ = writeln!(out, "serves as:   {}", roles.join(", "));
+    }
+    if let Some(listen) = &node.listen {
+        let _ = writeln!(out, "listen:      {listen}");
+    }
+    if let Some(advertised) = list(&node.advertised) {
+        let _ = writeln!(out, "advertised:  {advertised}");
+    }
+    if let Some(line) = reports(status) {
+        let _ = writeln!(out, "reports:     {line}");
     }
     if let Some(secs) = status.reloaded {
         let _ = writeln!(out, "reloaded:    {}", ago(secs));
@@ -133,6 +142,42 @@ pub fn overview(status: &Status, now: u64, earlier: Option<&Earlier>) -> String 
     out.push('\n');
     table(&mut out, &rows);
     out
+}
+
+/// How our lighthouses answer our Reports: how many acknowledged one
+/// lately (within two intervals), and where they saw us. `None` if we send
+/// none.
+fn reports(status: &Status) -> Option<String> {
+    let interval = status.node.report_interval?;
+    let lighthouses: Vec<&PeerStatus> = status.peers.iter().filter(|p| p.lighthouse).collect();
+    if lighthouses.is_empty() {
+        return None;
+    }
+    let lately = lighthouses
+        .iter()
+        .filter(|p| p.report_acknowledged.is_some_and(|ago| ago <= 2 * interval))
+        .count();
+    let mut line = format!(
+        "acknowledged by {lately} of {} lighthouse{}",
+        lighthouses.len(),
+        if lighthouses.len() == 1 { "" } else { "s" }
+    );
+    let mut seen: Vec<SocketAddr> = lighthouses
+        .iter()
+        .filter_map(|p| p.seen_as.as_deref()?.parse().ok())
+        .collect();
+    seen.sort();
+    seen.dedup();
+    if !seen.is_empty() {
+        let addrs: Vec<String> = seen.iter().map(ToString::to_string).collect();
+        let _ = write!(line, ", seen as {}", addrs.join(", "));
+        // the same address with other ports: a NAT that maps each
+        // destination on its own, which hole punching can't get through
+        if seen.windows(2).any(|w| w[0].ip() == w[1].ip()) {
+            line.push_str(" (the NAT changes our port per destination)");
+        }
+    }
+    Some(line)
 }
 
 /// A peer's connections in conntrack, a line each.
@@ -230,6 +275,16 @@ pub fn peer(peer: &PeerStatus, now: u64) -> String {
     add(
         "tunnels",
         (peer.tunnels > 1).then(|| format!("{} (rekeying)", peer.tunnels)),
+    );
+    add(
+        "report",
+        peer.report_acknowledged.map(|secs| {
+            let seen = peer
+                .seen_as
+                .as_ref()
+                .map_or(String::new(), |a| format!(", seen as {a}"));
+            format!("acknowledged {}{seen}", ago(secs))
+        }),
     );
     add("up", peer.up_for.map(duration));
     let traffic = peer.traffic.unwrap_or_default();
@@ -807,6 +862,40 @@ icmpv6  fd00::1 (id 7)  fd00::2          us         answered     1s    in 29s   
         );
         conntrack.connections.clear();
         assert_eq!(super::conntrack(&conntrack), "0 connections with fd00::2\n");
+    }
+
+    #[test]
+    fn addresses_and_reports() {
+        let mut status = status();
+        status.node.listen = Some("[::]:4242".into());
+        status.node.advertised = vec!["203.0.113.1:4242".into()];
+        status.node.report_interval = Some(10);
+        status.peers[0].lighthouse = true;
+        status.peers[1].lighthouse = true;
+        let text = |status: &Status| super::overview(status, 86_400 * 9, None);
+        assert!(text(&status).contains(
+            "\
+listen:      [::]:4242
+advertised:  203.0.113.1:4242
+reports:     acknowledged by 0 of 2 lighthouses
+"
+        ));
+        status.peers[0].report_acknowledged = Some(3);
+        status.peers[0].seen_as = Some("198.51.100.7:4242".into());
+        status.peers[1].report_acknowledged = Some(25);
+        status.peers[1].seen_as = Some("198.51.100.7:61000".into());
+        assert!(text(&status).contains(
+            "reports:     acknowledged by 1 of 2 lighthouses, seen as 198.51.100.7:4242, \
+             198.51.100.7:61000 (the NAT changes our port per destination)\n"
+        ));
+        let peer = super::peer(&status.peers[0], 0);
+        assert!(
+            peer.contains("report:    acknowledged 3s ago, seen as 198.51.100.7:4242\n"),
+            "{peer}"
+        );
+        // without Reports, no line
+        status.node.report_interval = None;
+        assert!(!text(&status).contains("reports:"));
     }
 
     #[test]

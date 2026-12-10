@@ -269,6 +269,7 @@ impl Prepared {
             fixed_device: self.fixed_device,
             addresses,
             has_dns: self.dns.is_some(),
+            listen: SocketAddr::new(self.config.listen.ip(), self.port),
             commands: commands_tx.clone(),
             events: events_tx.clone(),
             thread: Mutex::new(None),
@@ -520,6 +521,9 @@ pub struct Node {
     addresses: Vec<Prefix>,
     /// Whether there's a DNS client, for host names.
     has_dns: bool,
+    /// Where the UDP sockets are bound (with the port, if `listen` left it
+    /// to the system), for `status`.
+    listen: SocketAddr,
     commands: Sender<Command>,
     events: Sender<Event>,
     thread: Mutex<Option<JoinHandle<io::Result<()>>>>,
@@ -608,7 +612,9 @@ impl Node {
     /// Fails if the node has stopped, or the control thread doesn't answer
     /// in time (e.g. busy with a long reload).
     pub fn status(&self) -> io::Result<Status> {
-        self.ask(Command::Status)
+        let mut status = self.ask(Command::Status)?;
+        status.node.listen = Some(self.listen.to_string());
+        Ok(status)
     }
 
     /// A lighthouse's records, from the control thread (see `status`).

@@ -647,6 +647,13 @@ fd00::2  b          up     10.9.0.2:4242  2h 1m  1.42 GB   25.8 GB
 fd00::9  - (relay)  down   -              -      -         -
 ```
 
+The node's lines include the address its UDP sockets listen on, the `advertise` addresses, and,
+if it sends Reports to lighthouses, how many lighthouses acknowledged one within the last two
+intervals, and the address they saw it come from (its NAT's public address). If they saw the
+same address with different ports, the line says so: such a NAT changes the port for each
+destination, and hole punching can't get through it, so peers behind it need a relay or an open
+port. Older lighthouses don't acknowledge Reports; for them there's nothing to show.
+
 After a reload, a `reloaded` line shows when the last one that worked was; a `reload` line
 shows the last one tried if it failed, and why (the node keeps running with what it had).
 

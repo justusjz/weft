@@ -1073,6 +1073,7 @@ of unknown types are dropped.
 | 5   | `seq`     | uint, at most 2^32 - 1                                                    |
 | 6   | `size`    | uint, at most 2^16 - 1                                                    |
 | 7   | `interval` | uint, seconds, at most 2^32 - 1; optional                               |
+| 8   | `addr`    | bstr, an underlay address like an entry of `addrs` (18 bytes); optional  |
 
 | Type | Message  | Fields             | Direction           |
 |------|----------|--------------------|---------------------|
@@ -1086,6 +1087,7 @@ of unknown types are dropped.
 | 8    | Probe    | `seq` (optional)   | either              |
 | 9    | ProbeAck | `seq`              | either              |
 | 10   | RelayTooBig | `overlay`, `size` | relay → node      |
+| 11   | ReportAck | `addr`            | lighthouse → node   |
 
 A Probe asks the other peer to answer right away: it sends an answer back through the same
 tunnel, along the path the Probe arrived on (to its source address, or through the relay that
@@ -1103,6 +1105,9 @@ prober learns from that that the peer doesn't send ProbeAcks (see Path MTU).
 RelayTooBig tells a node that the relay's tunnel to the node `overlay` takes less than before, or
 less than a datagram the node sent through it; `size` is the largest inner datagram the relay can
 deliver to it (see Path MTU). Nodes from before it drop it as a message of unknown type.
+
+ReportAck is a lighthouse's answer to a Report it kept (see Lighthouses). Nodes from before it
+drop it as a message of unknown type.
 
 A message is malformed (and dropped) if a field its type needs is missing or has the wrong
 encoding. Senders put at most 8 entries into a list; receivers use the first 8, and ignore any
@@ -1139,6 +1144,14 @@ themselves, and forgets it after three intervals without a new one; it takes the
 least 1 s and at most 600 s, and without one (from nodes before `interval`) forgets the Report
 after 90 s. A node that only reaches out to others (e.g. a phone) needn't report at all: it can
 still send Queries, but isn't found by others.
+
+The lighthouse answers every Report with a ReportAck through the same tunnel, with the address the
+Report came from as it sees it in `addr` (the tunnel's endpoint: the address the node's NAT shows),
+or without `addr` if the tunnel is relayed. Nodes only use it to show the lighthouse's reachability
+and their own public address (`weft status`); nothing depends on it, so lighthouses from before it
+(which don't send one) work the same otherwise. There's one ReportAck (at most 24 bytes before
+padding) per Report, only through the tunnel the Report came on. Nodes only accept ReportAcks from their
+lighthouses.
 
 To reach a peer it has no address for, a node sends a Query to all lighthouses (recommended:
 again every second, for up to 5 s). The Query may name any of the peer's addresses (see

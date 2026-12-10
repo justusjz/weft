@@ -4431,6 +4431,13 @@ fn hostmap_and_relay_status() {
     );
     assert!(map.nodes[0].name.is_some());
     assert!(map.nodes[0].expires_in > 0);
+    // A's view: the lighthouse acknowledged its Report, and saw it come
+    // from A's NAT
+    let a = sim.nodes[1].control.status(sim.now);
+    let lighthouse = a.peers.iter().find(|p| p.lighthouse).unwrap();
+    assert!(lighthouse.report_acknowledged.is_some(), "{lighthouse:?}");
+    assert_eq!(lighthouse.seen_as.as_deref(), Some("198.51.100.2:30002"));
+    assert!(a.node.report_interval.is_some());
     // a node without the role
     assert!(!sim.nodes[1].control.hostmap(sim.now).lighthouse);
     assert!(!sim.nodes[1].control.relay_status(sim.now).relay);

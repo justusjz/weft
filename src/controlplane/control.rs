@@ -236,6 +236,13 @@ pub enum Command {
     Relay(Sender<RelayStatus>),
 }
 
+/// A lighthouse's latest answer to our Reports.
+struct ReportAck {
+    at: Instant,
+    /// Where it saw the Report come from.
+    addr: Option<SocketAddr>,
+}
+
 /// A node's report, kept by a lighthouse.
 struct Record {
     addrs: Vec<SocketAddr>,
@@ -705,6 +712,8 @@ pub struct Control<'n, 'a> {
     /// the last one tried, with why.
     reloaded: Option<Instant>,
     reload_failed: Option<(Instant, String)>,
+    /// Our lighthouses' latest answers to our Reports, for `weft status`.
+    report_acks: HashMap<Ipv6Addr, ReportAck>,
     /// The data plane's sinks, for their counters (see `watch_sinks`).
     udp_sinks: Vec<Arc<UdpSinkStats>>,
     tun_sinks: Vec<Arc<TunSinkStats>>,
@@ -777,6 +786,7 @@ impl<'n, 'a> Control<'n, 'a> {
             rules_since: now,
             reloaded: None,
             reload_failed: None,
+            report_acks: HashMap::new(),
             udp_sinks: Vec::new(),
             tun_sinks: Vec::new(),
         };
@@ -3059,6 +3069,17 @@ impl<'n, 'a> Control<'n, 'a> {
                         expires: now + lasts,
                     },
                 );
+                // where the Report came from (each authenticated datagram
+                // moves the tunnel's endpoint there)
+                let addr = self
+                    .shared
+                    .table
+                    .with_id(tunnel, |t| t.endpoint().remote())
+                    .flatten();
+                self.send_message(from, &Message::ReportAck { addr }, now);
+            }
+            Message::ReportAck { addr } if self.is_lighthouse(from) => {
+                self.report_acks.insert(from, ReportAck { at: now, addr });
             }
             Message::Query { overlay } if self.lighthouse.am_lighthouse => {
                 // asked for any of the node's addresses
@@ -3414,6 +3435,18 @@ impl<'n, 'a> Control<'n, 'a> {
                 .valid_until(&self.identity.anchors),
             lighthouse: self.lighthouse.am_lighthouse,
             relay: self.relay.am_relay,
+            listen: None,
+            advertised: self
+                .lighthouse
+                .advertise
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            report_interval: self
+                .reports_to_lighthouses()
+                .then_some(self.lighthouse.report_interval)
+                .flatten()
+                .map(|i| i.as_secs()),
         };
         // our lighthouses and relays even without a tunnel
         let addrs: BTreeSet<Ipv6Addr> = self
@@ -3426,8 +3459,11 @@ impl<'n, 'a> Control<'n, 'a> {
         let peers = addrs
             .into_iter()
             .map(|addr| {
+                let ack = self.report_acks.get(&addr);
                 let mut status = PeerStatus {
                     address: addr.to_canonical().to_string(),
+                    report_acknowledged: ack.map(|a| seconds(a.at)),
+                    seen_as: ack.and_then(|a| a.addr).map(|a| a.to_string()),
                     lighthouse: self.is_lighthouse(addr),
                     relay: self.is_relay(addr),
                     state: if self.unreachable.contains(&addr) {

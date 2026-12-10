@@ -19,6 +19,7 @@ const KEY_NODE: u64 = 4;
 const KEY_SEQ: u64 = 5;
 const KEY_SIZE: u64 = 6;
 const KEY_INTERVAL: u64 = 7;
+const KEY_ADDR: u64 = 8;
 
 const TYPE_REPORT: u64 = 1;
 const TYPE_QUERY: u64 = 2;
@@ -30,6 +31,7 @@ const TYPE_CLOSE: u64 = 7;
 const TYPE_PROBE: u64 = 8;
 const TYPE_PROBE_ACK: u64 = 9;
 const TYPE_RELAY_TOO_BIG: u64 = 10;
+const TYPE_REPORT_ACK: u64 = 11;
 
 /// Encoded size of an underlay address: IPv6 (IPv4 as IPv4-mapped) and
 /// the port in big endian.
@@ -53,6 +55,10 @@ pub enum Message {
         relays: Vec<Ipv6Addr>,
         interval: Option<u32>,
     },
+    /// Lighthouse → node: the answer to a Report, which the lighthouse
+    /// kept. `addr`: where it came from, as the lighthouse sees it (`None`
+    /// if the tunnel is relayed).
+    ReportAck { addr: Option<SocketAddr> },
     /// Node → lighthouse: where can `overlay` be reached?
     Query { overlay: Ipv6Addr },
     /// Lighthouse → node: `overlay` (as queried) belongs to the node `node`
@@ -272,6 +278,12 @@ impl Message {
                 field(KEY_TYPE, TYPE_PROBE_ACK.into());
                 field(KEY_SEQ, u64::from(*seq).into());
             }
+            Message::ReportAck { addr } => {
+                field(KEY_TYPE, TYPE_REPORT_ACK.into());
+                if let Some(addr) = addr {
+                    field(KEY_ADDR, encode_addr(addr));
+                }
+            }
             Message::RelayTooBig { overlay, size } => {
                 field(KEY_TYPE, TYPE_RELAY_TOO_BIG.into());
                 field(KEY_OVERLAY, overlay.octets().to_vec().into());
@@ -335,6 +347,12 @@ impl Message {
                 overlay: decode_overlay(get(KEY_OVERLAY))?,
                 size: get(KEY_SIZE)?.as_uint()?,
             },
+            TYPE_REPORT_ACK => Message::ReportAck {
+                addr: match get(KEY_ADDR) {
+                    Some(addr) => Some(decode_addr(addr)?),
+                    None => None,
+                },
+            },
             _ => return None,
         })
     }
@@ -367,6 +385,13 @@ mod tests {
             relays: vec![],
             interval: None,
         });
+        roundtrip(Message::ReportAck {
+            addr: Some(addrs[0]),
+        });
+        roundtrip(Message::ReportAck {
+            addr: Some(addrs[1]),
+        });
+        roundtrip(Message::ReportAck { addr: None });
         roundtrip(Message::Query {
             overlay: "fd00::7".parse().unwrap(),
         });

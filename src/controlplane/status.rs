@@ -59,6 +59,16 @@ pub struct NodeInfo {
     pub certificate_expires: u64,
     pub lighthouse: bool,
     pub relay: bool,
+    /// The address the UDP sockets are bound to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<String>,
+    /// `advertise`: what our Reports tell the lighthouses besides where
+    /// they come from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub advertised: Vec<String>,
+    /// Whether we send Reports to lighthouses, and every how many seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_interval: Option<u64>,
 }
 
 /// What the firewall rules let through since they were loaded (counted
@@ -239,6 +249,12 @@ pub struct PeerStatus {
     pub lighthouse: bool,
     #[serde(default)]
     pub relay: bool,
+    /// A lighthouse of ours: seconds since it last acknowledged a Report
+    /// (older lighthouses never do), and where it saw it come from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_acknowledged: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen_as: Option<String>,
     /// Where the tunnel we send through goes: the peer's underlay address,
     /// or `relay <overlay address>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
