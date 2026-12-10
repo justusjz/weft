@@ -52,6 +52,7 @@ header nav {
 header nav a { color: var(--muted); text-decoration: none; }
 header nav a:hover { color: var(--accent); }
 header nav a.name { color: var(--fg); font-weight: 700; font-size: 1.15rem; margin-right: auto; }
+header nav a.name img { vertical-align: -0.3rem; margin-right: 0.5rem; }
 
 main { padding-top: 1rem; padding-bottom: 2rem; }
 

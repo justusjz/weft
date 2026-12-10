@@ -5,12 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% if page.url == "/" %}{{ site.title }}: {{ site.description }}{% else %}{{ page.title }} · {{ site.title }}{% endif %}</title>
   <meta name="description" content="{{ page.description | default: site.description }}">
+  <link rel="icon" type="image/svg+xml" href="{{ '/assets/logo.svg' | relative_url }}">
   <link rel="stylesheet" href="{{ '/assets/style.css' | relative_url }}">
 </head>
 <body>
   <header>
     <nav>
-      <a class="name" href="{{ '/' | relative_url }}">Weft</a>
+      <a class="name" href="{{ '/' | relative_url }}"><img src="{{ '/assets/logo.svg' | relative_url }}" alt="" width="24" height="24">Weft</a>
       <a href="{{ '/configuration.html' | relative_url }}">Configuration</a>
       <a href="{{ '/wire-format.html' | relative_url }}">Protocol</a>
       <a href="https://github.com/{{ site.repository }}">GitHub</a>

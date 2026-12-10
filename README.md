@@ -1,4 +1,4 @@
-# Weft
+# <img src="docs/assets/logo.svg" alt="" width="40" height="40" align="top"> Weft
 
 Weft is an overlay network, similar to [Nebula](https://github.com/slackhq/nebula).
 It establishes encrypted and authenticated connections between all peers in the network.
