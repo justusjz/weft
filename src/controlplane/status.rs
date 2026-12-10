@@ -24,6 +24,8 @@ pub struct Status {
     pub traffic: Traffic,
     #[serde(default)]
     pub counters: Counters,
+    #[serde(default)]
+    pub firewall: FirewallStatus,
     /// Every peer we have or want a tunnel with, and our lighthouses and
     /// relays, ordered by address.
     pub peers: Vec<PeerStatus>,
@@ -41,6 +43,63 @@ pub struct NodeInfo {
     pub certificate_expires: u64,
     pub lighthouse: bool,
     pub relay: bool,
+}
+
+/// What the firewall rules let through since they were loaded (counted
+/// anew on every reload): packets and bytes of the IP packets.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FirewallStatus {
+    /// Seconds since the rules were loaded.
+    pub since: u64,
+    pub inbound: Vec<RuleStatus>,
+    pub outbound: Vec<RuleStatus>,
+    /// Whether everything from our own addresses may go out (no outbound
+    /// rules for them).
+    pub open_outbound: bool,
+    pub reject_inbound: bool,
+    pub reject_outbound: bool,
+    /// Without a rule: ICMP errors about our own packets, fragments after
+    /// the first, and outbound with `open_outbound` (with the replies to
+    /// those connections).
+    pub implicit_inbound: RuleCounts,
+    pub implicit_outbound: RuleCounts,
+    /// Replies to connections opened before the last reload (their rule
+    /// may be gone or numbered differently), counted as replies.
+    pub earlier_inbound: RuleCounts,
+    pub earlier_outbound: RuleCounts,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuleStatus {
+    /// The rule as text, e.g. `tcp port 22 groups admins`.
+    pub rule: String,
+    #[serde(flatten)]
+    pub counts: RuleCounts,
+}
+
+/// Packets a rule let through in its direction, and replies to the
+/// connections it allowed (through conntrack, the other way).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuleCounts {
+    pub packets: u64,
+    pub bytes: u64,
+    pub reply_packets: u64,
+    pub reply_bytes: u64,
+}
+
+impl From<&crate::dataplane::firewall::HitCounts> for RuleCounts {
+    fn from(c: &crate::dataplane::firewall::HitCounts) -> RuleCounts {
+        use std::sync::atomic::Ordering::Relaxed;
+        RuleCounts {
+            packets: c.packets.load(Relaxed),
+            bytes: c.bytes.load(Relaxed),
+            reply_packets: c.reply_packets.load(Relaxed),
+            reply_bytes: c.reply_bytes.load(Relaxed),
+        }
+    }
 }
 
 /// The node's counters since the start: mostly drops and their reasons.

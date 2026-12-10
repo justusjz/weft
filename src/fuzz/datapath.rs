@@ -265,6 +265,7 @@ impl Datapath {
             tun_offload: self.tun_offload,
             stats: &mut s.rx,
             received: Default::default(),
+            rule_hits: Default::default(),
         };
         handle_datagram(src, false, &mut datagram, &mut output, &mut gro, &mut ctx);
         ctx.received.flush(ctx.table);
@@ -432,6 +433,7 @@ impl Datapath {
             side: None,
             tick: self.tick,
             stats: &mut s.tx,
+            rule_hits: Default::default(),
         };
         process_tun_message(message, &mut output, &mut ctx);
         if let Some(side) = ctx.side.take() {

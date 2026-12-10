@@ -68,6 +68,9 @@ enum StatusSection {
     /// The data plane's counters (mostly drops and why), conntrack and
     /// handshakes
     Counters,
+    /// The firewall rules, with what each let through since the last
+    /// reload
+    Firewall,
 }
 
 #[derive(Subcommand)]
@@ -585,6 +588,8 @@ pub fn main() -> io::Result<()> {
                 None => status::overview(&status, now),
                 Some(StatusSection::Counters) if json => json_text(&status.counters)?,
                 Some(StatusSection::Counters) => status::counters(&status),
+                Some(StatusSection::Firewall) if json => json_text(&status.firewall)?,
+                Some(StatusSection::Firewall) => status::firewall(&status),
                 Some(StatusSection::Peer { peer }) => {
                     let found = status::find(&status, &peer).ok_or_else(|| {
                         io::Error::new(io::ErrorKind::NotFound, format!("no peer {peer}"))

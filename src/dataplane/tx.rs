@@ -18,7 +18,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use crate::dataplane::addressing::Addressing;
 use crate::dataplane::{
     endpoint::{Endpoint, UdpEndpoint},
-    firewall::{Conntrack, Sides, Verdict, check_outbound},
+    firewall::{Conntrack, RuleHits, Sides, Verdict, outbound_hit},
     fragment,
     icmp::{self, IPV6_MIN_MTU},
     relay::{FORWARD, Hop, seal_for_relay, with_hop},
@@ -192,6 +192,8 @@ pub struct TxContext<'a, 'p> {
     pub scratch: &'a mut [u8],
     pub tick: u64,
     pub stats: &'a mut TxStats,
+    /// What the firewall rules let out.
+    pub rule_hits: RuleHits,
 }
 
 /// Size of `TxContext::scratch`: a superpacket of 64 KiB, plus the headers
@@ -474,6 +476,7 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
     let side = &mut ctx.side;
     let stats = &mut *ctx.stats;
     let scratch = &mut *ctx.scratch;
+    let rule_hits = &mut ctx.rule_hits;
     let packet = &mut message[VIRTIO_NET_HDR_LEN..];
     let addressing = ctx.addressing;
     let routes = addressing.routes();
@@ -484,7 +487,7 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
             ours: addressing,
             theirs: &tunnel.sources(),
         };
-        let verdict = check_outbound(
+        let verdict = outbound_hit(
             packet,
             tunnel.peer_overlay(),
             &sides,
@@ -492,17 +495,24 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
             conntrack,
             tick,
         );
-        if verdict != Verdict::Allow {
-            stats.firewall += 1;
-            // tell the application right away, as if from the destination
-            if verdict == Verdict::Reject && tunnel.may_answer(tick) {
-                let answer = icmp::prohibited(packet);
-                if push_to_tun(side, pool, &answer) {
-                    stats.rejected += 1;
+        let hit = match verdict {
+            Ok(hit) => hit,
+            Err(verdict) => {
+                stats.firewall += 1;
+                // tell the application right away, as if from the
+                // destination
+                if verdict == Verdict::Reject && tunnel.may_answer(tick) {
+                    let answer = icmp::prohibited(packet);
+                    if push_to_tun(side, pool, &answer) {
+                        stats.rejected += 1;
+                    }
                 }
+                return;
             }
-            return;
-        }
+        };
+        // a superpacket's segments each repeat its headers
+        let headers = largest_packet(&hdr, packet).saturating_sub(usize::from(hdr.gso_size));
+        let len = packet.len();
         let sent = with_hop(table, tunnel.endpoint(), |hop| {
             // the largest packet the path takes: smaller than the TUN MTU
             // through a relay, or when path MTU discovery found it smaller
@@ -547,6 +557,8 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
             Some(Some(segments)) => {
                 stats.sent += segments as u64;
                 tunnel.touch_tx(tick, true);
+                let bytes = len + segments.saturating_sub(1) * headers;
+                rule_hits.add(&rules.counters, false, hit, segments as u64, bytes);
             }
             Some(None) => {}
             None => stats.no_relay += 1,
@@ -1235,6 +1247,7 @@ mod tests {
             side: None,
             tick: 3,
             stats: &mut s.stats,
+            rule_hits: Default::default(),
         };
         handle_tun_work(work, &mut ctx);
     }

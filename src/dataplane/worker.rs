@@ -98,6 +98,7 @@ pub fn run<'a>(
                     tun_offload: shared.tun_offload,
                     stats: &mut rx,
                     received: Default::default(),
+                    rule_hits: Default::default(),
                 },
             ),
             Some(MessageMeta::Tun) => handle_tun_work(
@@ -113,6 +114,7 @@ pub fn run<'a>(
                     scratch: &mut scratch,
                     tick,
                     stats: &mut tx,
+                    rule_hits: Default::default(),
                 },
             ),
             None => item.pipeline.complete(item.ticket, None),

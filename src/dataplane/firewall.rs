@@ -20,8 +20,13 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    },
 };
+
+use arrayvec::ArrayVec;
 
 use crate::dataplane::addressing::Addressing;
 use crate::util::prefix::{Prefix, PrefixSet};
@@ -120,9 +125,21 @@ impl Rules {
         groups: &[String],
         own: &PrefixSet,
     ) -> PeerRules {
+        self.counted_for(addresses, groups, own, &Arc::default())
+    }
+
+    /// Like `for_addresses`, with the rules' packets counted in `counters`
+    /// (made for these rules).
+    pub fn counted_for(
+        &self,
+        addresses: &[IpAddr],
+        groups: &[String],
+        own: &PrefixSet,
+        counters: &Arc<RuleCounters>,
+    ) -> PeerRules {
         let allow = |rules: &[Rule]| {
-            let mut allow = Vec::new();
-            for rule in rules {
+            let mut allow: Vec<(Protocol, Option<u16>, PrefixSet, u16)> = Vec::new();
+            for (slot, rule) in rules.iter().enumerate() {
                 let applies = match &rule.peers {
                     Peers::All => true,
                     Peers::Groups(g) => g.iter().any(|g| groups.contains(g)),
@@ -132,9 +149,13 @@ impl Rules {
                     Some(prefixes) => PrefixSet::new(prefixes.iter().copied()),
                     None => own.clone(),
                 };
-                let entry = (rule.protocol, rule.port, local);
-                if applies && !allow.contains(&entry) {
-                    allow.push(entry);
+                // the same as an earlier rule: that one counts
+                let same = |(p, port, l, _): &(Protocol, Option<u16>, PrefixSet, u16)| {
+                    *p == rule.protocol && *port == rule.port && *l == local
+                };
+                if applies && !allow.iter().any(same) {
+                    let slot = u16::try_from(slot).unwrap_or(IMPLICIT).min(EARLIER - 1);
+                    allow.push((rule.protocol, rule.port, local, slot));
                 }
             }
             AllowList(allow)
@@ -147,6 +168,7 @@ impl Rules {
             open_outbound: (!closed).then(|| own.clone()),
             reject_inbound: self.reject_inbound,
             reject_outbound: self.reject_outbound,
+            counters: counters.clone(),
         }
     }
 
@@ -159,10 +181,176 @@ impl Rules {
     }
 }
 
+/// A rule as text, e.g. `tcp port 22 from groups admins`.
+impl std::fmt::Display for Rule {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let protocol = match self.protocol {
+            Protocol::Any => "any",
+            Protocol::Icmp => "icmp",
+            Protocol::Tcp => "tcp",
+            Protocol::Udp => "udp",
+        };
+        write!(f, "{protocol}")?;
+        if let Some(port) = self.port {
+            write!(f, " port {port}")?;
+        }
+        let list = |items: Vec<String>| items.join(", ");
+        match &self.peers {
+            Peers::All => {}
+            Peers::Groups(groups) => write!(f, " groups {}", list(groups.clone()))?,
+            Peers::Cidrs(cidrs) => write!(
+                f,
+                " cidrs {}",
+                list(cidrs.iter().map(|c| c.to_string()).collect())
+            )?,
+        }
+        if let Some(local) = &self.local {
+            let local = list(local.iter().map(|c| c.to_string()).collect());
+            write!(f, " local {local}")?;
+        }
+        Ok(())
+    }
+}
+
+/// The counter slot of what passed without a rule: everything outbound
+/// while there are no outbound rules for our own addresses, ICMP errors
+/// about our own packets, and fragments after the first.
+pub const IMPLICIT: u16 = u16::MAX;
+/// The counter slot of replies to connections opened before the last
+/// reload, whose rule may be gone or numbered differently.
+pub const EARLIER: u16 = u16::MAX - 1;
+
+/// What let a packet through: the rule in counter slot `slot` (an index
+/// into the rules of the direction the connection was opened in, or
+/// `IMPLICIT`, or `EARLIER`), and whether as a reply to a connection that
+/// rule allowed (through conntrack).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hit {
+    pub slot: u16,
+    pub reply: bool,
+}
+
+impl Hit {
+    fn rule(slot: u16) -> Hit {
+        Hit { slot, reply: false }
+    }
+}
+
+/// Packets and bytes (of the IP packets) a rule let through, and of the
+/// replies to the connections it allowed.
+#[derive(Debug, Default)]
+pub struct HitCounts {
+    pub packets: AtomicU64,
+    pub bytes: AtomicU64,
+    pub reply_packets: AtomicU64,
+    pub reply_bytes: AtomicU64,
+}
+
+/// The counters of one configuration's rules (see `Rules::counted_for`),
+/// for `weft status`. A reload brings new ones, with the next `generation`,
+/// which conntrack entries remember (see `EARLIER`).
+#[derive(Debug, Default)]
+pub struct RuleCounters {
+    pub generation: u8,
+    pub inbound: Box<[HitCounts]>,
+    pub outbound: Box<[HitCounts]>,
+    /// Inbound and outbound: see `IMPLICIT` and `EARLIER`.
+    pub implicit: [HitCounts; 2],
+    pub earlier: [HitCounts; 2],
+}
+
+/// Equal only to themselves: each configuration has its own.
+impl PartialEq for RuleCounters {
+    fn eq(&self, other: &RuleCounters) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Eq for RuleCounters {}
+
+impl RuleCounters {
+    pub fn new(rules: &Rules, generation: u8) -> RuleCounters {
+        let slots = |n: usize| (0..n).map(|_| HitCounts::default()).collect();
+        RuleCounters {
+            generation,
+            inbound: slots(rules.inbound.len()),
+            outbound: slots(rules.outbound.len()),
+            ..RuleCounters::default()
+        }
+    }
+
+    /// Count `packets` going in (or out) that `hit` let through.
+    pub fn count(&self, inbound: bool, hit: Hit, packets: u64, bytes: u64) {
+        // a reply counts for the direction its connection was opened in
+        let opened_inbound = inbound != hit.reply;
+        let direction = usize::from(!opened_inbound);
+        let counts = match hit.slot {
+            IMPLICIT => Some(&self.implicit[direction]),
+            EARLIER => Some(&self.earlier[direction]),
+            slot if opened_inbound => self.inbound.get(usize::from(slot)),
+            slot => self.outbound.get(usize::from(slot)),
+        };
+        let Some(counts) = counts else {
+            return;
+        };
+        let (p, b) = if hit.reply {
+            (&counts.reply_packets, &counts.reply_bytes)
+        } else {
+            (&counts.packets, &counts.bytes)
+        };
+        p.fetch_add(packets, Ordering::Relaxed);
+        b.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+/// Packets counted for rules during a work item, added to their
+/// `RuleCounters` when it's done (on drop), or when more rules come up
+/// than it holds: one atomic addition per rule and work item, rather than
+/// per packet.
+#[derive(Default)]
+pub struct RuleHits(ArrayVec<(Arc<RuleCounters>, bool, Hit, u64, u64), 8>);
+
+impl RuleHits {
+    /// Count a packet going in (or out) that `hit` let through.
+    pub fn add(
+        &mut self,
+        counters: &Arc<RuleCounters>,
+        inbound: bool,
+        hit: Hit,
+        packets: u64,
+        bytes: usize,
+    ) {
+        let bytes = bytes as u64;
+        if let Some(entry) = self
+            .0
+            .iter_mut()
+            .find(|e| Arc::ptr_eq(&e.0, counters) && e.1 == inbound && e.2 == hit)
+        {
+            entry.3 += packets;
+            entry.4 += bytes;
+            return;
+        }
+        if self.0.is_full() {
+            let (counters, inbound, hit, packets, bytes) = self.0.remove(0);
+            counters.count(inbound, hit, packets, bytes);
+        }
+        self.0
+            .push((counters.clone(), inbound, hit, packets, bytes));
+    }
+}
+
+impl Drop for RuleHits {
+    fn drop(&mut self) {
+        for (counters, inbound, hit, packets, bytes) in self.0.drain(..) {
+            counters.count(inbound, hit, packets, bytes);
+        }
+    }
+}
+
 /// Protocol and port pairs a peer's packets may have in one direction, each
-/// with the addresses our side may have.
+/// with the addresses our side may have, and the counter slot of the rule.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct AllowList(Vec<(Protocol, Option<u16>, PrefixSet)>);
+struct AllowList(Vec<(Protocol, Option<u16>, PrefixSet, u16)>);
 
 /// The rules for one peer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -175,6 +363,8 @@ pub struct PeerRules {
     open_outbound: Option<PrefixSet>,
     pub reject_inbound: bool,
     pub reject_outbound: bool,
+    /// Where the rules' packets are counted.
+    pub counters: Arc<RuleCounters>,
 }
 
 /// No rules, on a node with any address.
@@ -194,6 +384,7 @@ impl PeerRules {
                 Protocol::Any,
                 None,
                 PrefixSet::new(["::/0".parse().unwrap(), "0.0.0.0/0".parse().unwrap()]),
+                0,
             )]),
             outbound: AllowList::default(),
             open_outbound: Some(PrefixSet::new([
@@ -202,13 +393,19 @@ impl PeerRules {
             ])),
             reject_inbound: false,
             reject_outbound: false,
+            counters: Arc::default(),
         }
     }
 
     /// Whether an inbound packet with this flow, to our address `local`,
     /// passes the rules.
     pub fn allows_inbound(&self, flow: &Flow, local: IpAddr) -> bool {
-        self.inbound.allows(flow, local)
+        self.inbound_hit(flow, local).is_some()
+    }
+
+    /// Which rule lets it through, if any.
+    fn inbound_hit(&self, flow: &Flow, local: IpAddr) -> Option<Hit> {
+        self.inbound.hit(flow, local)
     }
 
     /// Whether everything may go out from our own addresses (there are no
@@ -220,24 +417,36 @@ impl PeerRules {
     /// Whether an outgoing packet with this flow, from our address
     /// `local`, passes the rules.
     pub fn allows_outbound(&self, flow: &Flow, local: IpAddr) -> bool {
-        self.open_outbound
+        self.outbound_hit(flow, local).is_some()
+    }
+
+    fn outbound_hit(&self, flow: &Flow, local: IpAddr) -> Option<Hit> {
+        if self
+            .open_outbound
             .as_ref()
             .is_some_and(|own| own.contains(local))
-            || self.outbound.allows(flow, local)
+        {
+            return Some(Hit::rule(IMPLICIT));
+        }
+        self.outbound.hit(flow, local)
     }
 }
 
 impl AllowList {
     /// Rules match the protocol, the flow's destination port, and our
     /// side's address.
-    fn allows(&self, flow: &Flow, local: IpAddr) -> bool {
+    /// The first rule that matches.
+    fn hit(&self, flow: &Flow, local: IpAddr) -> Option<Hit> {
         let allow = &self.0;
         let matches = |protocol: Protocol, port: Option<u16>| {
-            allow.iter().any(|(p, rule_port, ours)| {
-                (*p == Protocol::Any || *p == protocol)
-                    && (rule_port.is_none() || *rule_port == port)
-                    && ours.contains(local)
-            })
+            allow
+                .iter()
+                .find(|(p, rule_port, ours, _)| {
+                    (*p == Protocol::Any || *p == protocol)
+                        && (rule_port.is_none() || *rule_port == port)
+                        && ours.contains(local)
+                })
+                .map(|&(.., slot)| Hit::rule(slot))
         };
         match *flow {
             Flow::Ports { proto, dst, .. } => {
@@ -249,15 +458,18 @@ impl AllowList {
                 matches(protocol, Some(dst))
             }
             Flow::IcmpEcho { .. } | Flow::IcmpOther => matches(Protocol::Icmp, None),
-            Flow::Other { .. } => allow.iter().any(|(p, port, ours)| {
-                *p == Protocol::Any && port.is_none() && ours.contains(local)
-            }),
+            Flow::Other { .. } => allow
+                .iter()
+                .find(|(p, port, ours, _)| {
+                    *p == Protocol::Any && port.is_none() && ours.contains(local)
+                })
+                .map(|&(.., slot)| Hit::rule(slot)),
             // errors are needed (e.g. Packet Too Big), but only about
             // packets between the same two nodes (see `Flow::IcmpError`);
             // fragments after the first can't be reassembled without it,
             // which was checked
-            Flow::IcmpError { reverse, .. } => reverse,
-            Flow::Fragment => true,
+            Flow::IcmpError { reverse, .. } => reverse.then_some(Hit::rule(IMPLICIT)),
+            Flow::Fragment => Some(Hit::rule(IMPLICIT)),
         }
     }
 }
@@ -615,6 +827,10 @@ struct Entry {
     state: AtomicU8,
     /// Whether the peer opened the connection (counted per peer).
     by_peer: bool,
+    /// The counter slot of the rule that allowed it (see `Hit`), and the
+    /// generation of the rules (see `RuleCounters`).
+    rule: AtomicU16,
+    generation: AtomicU8,
 }
 
 impl Entry {
@@ -706,36 +922,62 @@ impl Conntrack {
     /// An outgoing packet to `peer`: whether it passes. Tracks its
     /// connection if the replies wouldn't pass the inbound rules, and drops
     /// it if the table is full (its replies wouldn't pass).
+    #[cfg(any(test, fuzzing))]
     pub fn outgoing(&self, ends: Ends, flow: &Flow, rules: &PeerRules, tick: u64) -> bool {
-        if rules.allows_outbound(flow, ends.local) {
+        self.outgoing_hit(ends, flow, rules, tick).is_some()
+    }
+
+    /// The same, with what let it through.
+    pub fn outgoing_hit(
+        &self,
+        ends: Ends,
+        flow: &Flow,
+        rules: &PeerRules,
+        tick: u64,
+    ) -> Option<Hit> {
+        if let Some(hit) = rules.outbound_hit(flow, ends.local) {
             if flow
                 .reply()
                 .is_some_and(|r| !rules.allows_inbound(&r, ends.local))
             {
-                return self.track(ends, flow, true, tick);
+                let tracked = self.track(ends, flow, true, tick, hit, &rules.counters);
+                return tracked.then_some(hit);
             }
-            true
+            Some(hit)
         } else {
             // a reply to a connection the peer opened
-            self.answers(ends, flow, true)
+            self.answers(ends, flow, true, &rules.counters)
         }
     }
 
     /// An inbound packet from `peer`: whether it passes. Tracks its
     /// connection if the replies wouldn't pass the outbound rules, and drops
     /// it if the table is full.
+    #[cfg(any(test, fuzzing))]
     pub fn inbound(&self, ends: Ends, flow: &Flow, rules: &PeerRules, tick: u64) -> bool {
-        if rules.allows_inbound(flow, ends.local) {
+        self.inbound_hit(ends, flow, rules, tick).is_some()
+    }
+
+    /// The same, with what let it through.
+    pub fn inbound_hit(
+        &self,
+        ends: Ends,
+        flow: &Flow,
+        rules: &PeerRules,
+        tick: u64,
+    ) -> Option<Hit> {
+        if let Some(hit) = rules.inbound_hit(flow, ends.local) {
             if flow
                 .reply()
                 .is_some_and(|r| !rules.allows_outbound(&r, ends.local))
             {
-                return self.track(ends, flow, false, tick);
+                let tracked = self.track(ends, flow, false, tick, hit, &rules.counters);
+                return tracked.then_some(hit);
             }
-            true
+            Some(hit)
         } else {
             // a reply to a connection we opened
-            self.answers(ends, flow, false)
+            self.answers(ends, flow, false, &rules.counters)
         }
     }
 
@@ -755,23 +997,38 @@ impl Conntrack {
     }
 
     /// Whether a packet in the reply direction belongs to a tracked
-    /// connection; notes what it shows.
-    fn answers(&self, ends: Ends, flow: &Flow, outgoing: bool) -> bool {
-        let Some(key) = Self::conn_key(ends, flow, outgoing) else {
-            return false;
+    /// connection (and to which rule's, see `Hit`); notes what it shows.
+    fn answers(
+        &self,
+        ends: Ends,
+        flow: &Flow,
+        outgoing: bool,
+        counters: &RuleCounters,
+    ) -> Option<Hit> {
+        let key = Self::conn_key(ends, flow, outgoing)?;
+        let map = self.map.pin();
+        let entry = map.get(&key)?;
+        entry.note(key.proto, flow.tcp_flags(), false);
+        let slot = if entry.generation.load(Ordering::Relaxed) == counters.generation {
+            entry.rule.load(Ordering::Relaxed)
+        } else {
+            EARLIER
         };
-        match self.map.pin().get(&key) {
-            Some(entry) => {
-                entry.note(key.proto, flow.tcp_flags(), false);
-                true
-            }
-            None => false,
-        }
+        Some(Hit { slot, reply: true })
     }
 
-    /// Create or refresh the entry for a packet in its opening direction:
-    /// whether it's tracked (false: the table is full).
-    fn track(&self, ends: Ends, flow: &Flow, outgoing: bool, tick: u64) -> bool {
+    /// Create or refresh the entry for a packet in its opening direction,
+    /// which `hit` let through: whether it's tracked (false: the table is
+    /// full).
+    fn track(
+        &self,
+        ends: Ends,
+        flow: &Flow,
+        outgoing: bool,
+        tick: u64,
+        hit: Hit,
+        counters: &RuleCounters,
+    ) -> bool {
         let Some(key) = Self::conn_key(ends, flow, outgoing) else {
             return true;
         };
@@ -783,6 +1040,15 @@ impl Conntrack {
             // don't bounce the cache line between threads
             if entry.seen.load(Ordering::Relaxed) != now {
                 entry.seen.store(now, Ordering::Relaxed);
+            }
+            // after a reload, the rule that allows it now
+            if entry.generation.load(Ordering::Relaxed) != counters.generation
+                || entry.rule.load(Ordering::Relaxed) != hit.slot
+            {
+                entry.rule.store(hit.slot, Ordering::Relaxed);
+                entry
+                    .generation
+                    .store(counters.generation, Ordering::Relaxed);
             }
             // a new connection on the ports of an old one
             if key.proto == NEXT_TCP
@@ -819,6 +1085,8 @@ impl Conntrack {
             seen: AtomicU32::new(now),
             state: AtomicU8::new(0),
             by_peer,
+            rule: AtomicU16::new(hit.slot),
+            generation: AtomicU8::new(counters.generation),
         };
         entry.note(key.proto, flags, true);
         if map.try_insert(key, entry).is_ok() {
@@ -874,9 +1142,11 @@ impl Conntrack {
     }
 }
 
-/// What to do with a packet.
+/// What to do with a packet. The data path only sees the verdicts against
+/// one (see `inbound_hit`); tests compare `Allow` too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
+    #[cfg(any(test, fuzzing))]
     Allow,
     Drop,
     /// Drop, and answer with an ICMP Destination Unreachable.
@@ -898,6 +1168,7 @@ impl Verdict {
 }
 
 /// Check an inbound IP packet from `peer`, whose tunnel connects `sides`.
+#[cfg(any(test, fuzzing))]
 pub fn check_inbound(
     packet: &[u8],
     peer: Ipv6Addr,
@@ -906,6 +1177,22 @@ pub fn check_inbound(
     conntrack: &Conntrack,
     tick: u64,
 ) -> Verdict {
+    match inbound_hit(packet, peer, sides, rules, conntrack, tick) {
+        Ok(_) => Verdict::Allow,
+        Err(verdict) => verdict,
+    }
+}
+
+/// The same, with what let the packet through (see `Hit`), or the verdict
+/// against it.
+pub fn inbound_hit(
+    packet: &[u8],
+    peer: Ipv6Addr,
+    sides: &Sides,
+    rules: &PeerRules,
+    conntrack: &Conntrack,
+    tick: u64,
+) -> Result<Hit, Verdict> {
     let flow = Flow::parse(packet).map(|f| sides.judge(f, true));
     let ends = || {
         let (src, dst) = addresses(packet);
@@ -915,13 +1202,13 @@ pub fn check_inbound(
             remote: src,
         }
     };
-    match &flow {
-        Some(f) if conntrack.inbound(ends(), f, rules, tick) => Verdict::Allow,
-        _ => Verdict::denied(rules.reject_inbound, flow.as_ref()),
-    }
+    flow.as_ref()
+        .and_then(|f| conntrack.inbound_hit(ends(), f, rules, tick))
+        .ok_or_else(|| Verdict::denied(rules.reject_inbound, flow.as_ref()))
 }
 
 /// Check an outgoing IP packet to `peer`, whose tunnel connects `sides`.
+#[cfg(any(test, fuzzing))]
 pub fn check_outbound(
     packet: &[u8],
     peer: Ipv6Addr,
@@ -930,6 +1217,21 @@ pub fn check_outbound(
     conntrack: &Conntrack,
     tick: u64,
 ) -> Verdict {
+    match outbound_hit(packet, peer, sides, rules, conntrack, tick) {
+        Ok(_) => Verdict::Allow,
+        Err(verdict) => verdict,
+    }
+}
+
+/// The same, with what let the packet through.
+pub fn outbound_hit(
+    packet: &[u8],
+    peer: Ipv6Addr,
+    sides: &Sides,
+    rules: &PeerRules,
+    conntrack: &Conntrack,
+    tick: u64,
+) -> Result<Hit, Verdict> {
     let flow = Flow::parse(packet).map(|f| sides.judge(f, false));
     let ends = || {
         let (src, dst) = addresses(packet);
@@ -940,10 +1242,12 @@ pub fn check_outbound(
         }
     };
     match &flow {
-        Some(f) if conntrack.outgoing(ends(), f, rules, tick) => Verdict::Allow,
+        Some(f) => conntrack
+            .outgoing_hit(ends(), f, rules, tick)
+            .ok_or_else(|| Verdict::denied(rules.reject_outbound, flow.as_ref())),
         // only without outbound rules: the kernel's packet, our problem
-        None if rules.open_outbound() => Verdict::Allow,
-        _ => Verdict::denied(rules.reject_outbound, flow.as_ref()),
+        None if rules.open_outbound() => Ok(Hit::rule(IMPLICIT)),
+        None => Err(Verdict::denied(rules.reject_outbound, None)),
     }
 }
 
@@ -1374,7 +1678,8 @@ mod tests {
     impl Conntrack {
         /// Whether an inbound packet answers a tracked connection.
         fn allows(&self, ends: Ends, flow: &Flow) -> bool {
-            self.answers(ends, flow, false)
+            self.answers(ends, flow, false, &RuleCounters::default())
+                .is_some()
         }
     }
 
@@ -1583,6 +1888,197 @@ mod tests {
             }
         ));
         assert_eq!(ct.len(), 2);
+    }
+
+    #[test]
+    fn hits_name_the_rule_and_replies_count_for_it() {
+        let ct = Conntrack::new(100, 100);
+        let rules = outbound_rules();
+        let counters = Arc::new(RuleCounters::new(&rules, 0));
+        let db = rules.counted_for(
+            &[PEER.into()],
+            &["databases".into()],
+            &PrefixSet::new(["::/0".parse().unwrap(), "0.0.0.0/0".parse().unwrap()]),
+            &counters,
+        );
+        let hit = |slot, reply| Some(Hit { slot, reply });
+        // inbound rule 1 (ICMP), which is tracked: the replies go out
+        // through conntrack, and count for it
+        let ping = Flow::IcmpEcho {
+            request: true,
+            id: 1,
+        };
+        let pong = Flow::IcmpEcho {
+            request: false,
+            id: 1,
+        };
+        assert_eq!(ct.inbound_hit(at(PEER), &ping, &db, 0), hit(1, false));
+        assert_eq!(ct.outgoing_hit(at(PEER), &pong, &db, 0), hit(1, true));
+        // our connection to the database (outbound rule 0), and its replies
+        assert_eq!(
+            ct.outgoing_hit(at(PEER), &tcp(40000, 5432), &db, 0),
+            hit(0, false)
+        );
+        assert_eq!(
+            ct.inbound_hit(at(PEER), &tcp(5432, 40000), &db, 0),
+            hit(0, true)
+        );
+        // not allowed
+        assert_eq!(ct.inbound_hit(at(PEER), &tcp(1, 2), &db, 0), None);
+        // errors about our own packets need no rule
+        let error = Flow::IcmpError {
+            reverse: true,
+            quoted: None,
+        };
+        assert_eq!(
+            ct.inbound_hit(at(PEER), &error, &db, 0),
+            hit(IMPLICIT, false)
+        );
+
+        // counted for the direction the connection was opened in
+        counters.count(
+            true,
+            Hit {
+                slot: 1,
+                reply: false,
+            },
+            2,
+            200,
+        );
+        counters.count(
+            false,
+            Hit {
+                slot: 1,
+                reply: true,
+            },
+            1,
+            100,
+        );
+        counters.count(
+            true,
+            Hit {
+                slot: 0,
+                reply: true,
+            },
+            3,
+            300,
+        );
+        let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        let icmp = &counters.inbound[1];
+        assert_eq!(
+            (
+                load(&icmp.packets),
+                load(&icmp.bytes),
+                load(&icmp.reply_packets),
+                load(&icmp.reply_bytes)
+            ),
+            (2, 200, 1, 100)
+        );
+        assert_eq!(load(&counters.outbound[0].reply_bytes), 300);
+
+        // after a reload, the database's replies count as from before it,
+        // until the connection's next packet names its rule again
+        let reloaded = Arc::new(RuleCounters::new(&rules, 1));
+        let db = rules.counted_for(
+            &[PEER.into()],
+            &["databases".into()],
+            &PrefixSet::new(["::/0".parse().unwrap(), "0.0.0.0/0".parse().unwrap()]),
+            &reloaded,
+        );
+        assert_eq!(
+            ct.inbound_hit(at(PEER), &tcp(5432, 40000), &db, 0),
+            hit(EARLIER, true)
+        );
+        ct.outgoing_hit(at(PEER), &tcp(40000, 5432), &db, 0);
+        assert_eq!(
+            ct.inbound_hit(at(PEER), &tcp(5432, 40000), &db, 0),
+            hit(0, true)
+        );
+        // replies to everything we opened while outbound was open count
+        // there
+        let open = Rules::default();
+        let counters = Arc::new(RuleCounters::new(&open, 2));
+        let open = open.counted_for(
+            &[PEER.into()],
+            &[],
+            &PrefixSet::new(["::/0".parse().unwrap(), "0.0.0.0/0".parse().unwrap()]),
+            &counters,
+        );
+        assert_eq!(
+            ct.outgoing_hit(at(PEER), &tcp(40001, 80), &open, 0),
+            hit(IMPLICIT, false)
+        );
+        assert_eq!(
+            ct.inbound_hit(at(PEER), &tcp(80, 40001), &open, 0),
+            hit(IMPLICIT, true)
+        );
+    }
+
+    #[test]
+    fn rule_hits_are_added_up_and_flushed() {
+        let rules = outbound_rules();
+        let a = Arc::new(RuleCounters::new(&rules, 0));
+        let b = Arc::new(RuleCounters::new(&rules, 1));
+        {
+            let mut hits = RuleHits::default();
+            for _ in 0..10 {
+                hits.add(
+                    &a,
+                    true,
+                    Hit {
+                        slot: 0,
+                        reply: false,
+                    },
+                    1,
+                    100,
+                );
+            }
+            hits.add(
+                &b,
+                true,
+                Hit {
+                    slot: 0,
+                    reply: false,
+                },
+                1,
+                50,
+            );
+            // more rules than it holds (8): the oldest goes first
+            for slot in 0..7 {
+                hits.add(
+                    &a,
+                    false,
+                    Hit {
+                        slot: IMPLICIT - 2 - slot,
+                        reply: false,
+                    },
+                    1,
+                    1,
+                );
+            }
+            assert_eq!(a.inbound[0].packets.load(Ordering::Relaxed), 10);
+            assert_eq!(b.inbound[0].packets.load(Ordering::Relaxed), 0);
+        }
+        assert_eq!(b.inbound[0].bytes.load(Ordering::Relaxed), 50);
+        assert_eq!(a.inbound[0].bytes.load(Ordering::Relaxed), 1000);
+    }
+
+    #[test]
+    fn rules_as_text() {
+        let rules = outbound_rules();
+        assert_eq!(rules.inbound[0].to_string(), "tcp port 22");
+        assert_eq!(rules.inbound[1].to_string(), "icmp");
+        assert_eq!(
+            rules.outbound[0].to_string(),
+            "tcp port 5432 groups databases"
+        );
+        let rule = Rule {
+            protocol: Protocol::Any,
+            port: None,
+            peers: Peers::Cidrs(vec!["fd00::/64".parse().unwrap()]),
+            local: Some(vec!["10.1.0.0/16".parse().unwrap()]),
+        };
+        assert_eq!(rule.to_string(), "any cidrs fd00::/64 local 10.1.0.0/16");
     }
 
     #[test]

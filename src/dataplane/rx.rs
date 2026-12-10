@@ -20,7 +20,7 @@ use crate::dataplane::addressing::Addressing;
 use crate::dataplane::segment::set_ipv4_header_checksum;
 use crate::dataplane::{
     endpoint::Endpoint,
-    firewall::{Conntrack, Sides, Verdict, check_inbound},
+    firewall::{Conntrack, RuleHits, Sides, Verdict, inbound_hit},
     fragment::{self, Outcome, Reassembly},
     icmp,
     relay::{
@@ -125,6 +125,8 @@ pub struct RxContext<'a, 'p> {
     pub stats: &'a mut RxStats,
     /// What the tunnels received, until `Received::flush`.
     pub received: Received,
+    /// What the firewall rules let in.
+    pub rule_hits: RuleHits,
 }
 
 /// Datagrams received per tunnel, added to the tunnels' counters once per
@@ -484,20 +486,27 @@ fn deliver_ip(
         ours: ctx.addressing,
         theirs: &tunnel.sources(),
     };
-    let verdict = check_inbound(
+    let rules = tunnel.rules();
+    let verdict = inbound_hit(
         packet,
         tunnel.peer_overlay(),
         &sides,
-        &tunnel.rules(),
+        &rules,
         ctx.conntrack,
         ctx.tick,
     );
-    if verdict != Verdict::Allow {
-        ctx.stats.firewall += 1;
-        if verdict == Verdict::Reject && tunnel.may_answer(ctx.tick) {
-            reject(tunnel, packet, ctx);
+    match verdict {
+        Ok(hit) => {
+            ctx.rule_hits
+                .add(&rules.counters, true, hit, 1, packet.len());
         }
-        return;
+        Err(verdict) => {
+            ctx.stats.firewall += 1;
+            if verdict == Verdict::Reject && tunnel.may_answer(ctx.tick) {
+                reject(tunnel, packet, ctx);
+            }
+            return;
+        }
     }
     match gro.append(output, packet) {
         Ok(()) => ctx.stats.delivered += 1,
@@ -909,6 +918,7 @@ mod tests {
             tun_offload: TunOffload::TcpUdp,
             stats: &mut s.stats,
             received: Default::default(),
+            rule_hits: Default::default(),
         };
         handle_udp_work(work, &mut ctx);
     }

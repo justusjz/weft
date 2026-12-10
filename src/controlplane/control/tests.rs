@@ -17,6 +17,7 @@ use crossbeam_channel::bounded;
 use super::*;
 use crate::controlplane::hosts::Resolved;
 use crate::controlplane::psk::{PSK_LEN, Psk, PskConfig};
+use crate::controlplane::status::RuleCounts;
 use crate::dataplane::addressing::Addressing;
 use crate::dataplane::gro::TunOffload;
 use crate::util::prefix::{Prefix, PrefixSet};
@@ -698,6 +699,7 @@ impl Sim {
             side: None,
             tick,
             stats: &mut node.tx,
+            rule_hits: Default::default(),
         };
         process_tun_message(&mut message, &mut output, &mut ctx);
         if let Some(side) = ctx.side.take() {
@@ -744,6 +746,7 @@ impl Sim {
                     tun_offload: TunOffload::TcpUdp,
                     stats: &mut node.rx,
                     received: Default::default(),
+                    rule_hits: Default::default(),
                 };
                 handle_datagram(src, false, &mut datagram, &mut output, &mut gro, &mut ctx);
                 ctx.received.flush(ctx.table);
@@ -4309,5 +4312,76 @@ fn handshakes_are_counted() {
     assert!(
         b.refused.keys().all(|k| k.starts_with("Certificate(")),
         "{b:?}"
+    );
+}
+
+#[test]
+fn firewall_rules_count_what_they_let_through() {
+    let rule = |port| Rule {
+        protocol: Protocol::Tcp,
+        port: Some(port),
+        peers: Peers::All,
+        local: None,
+    };
+    let mut sim = Sim::pair();
+    // B: SSH in, and outbound only to 9999, so that SSH's replies need
+    // conntrack
+    sim.reload(1, false, |s| {
+        s.rules = Rules {
+            inbound: vec![rule(22)],
+            outbound: vec![rule(9999)],
+            ..Rules::default()
+        }
+    });
+    let ssh = |sim: &mut Sim| {
+        sim.send_tcp(0, 1, (40000, 22), b"hello");
+        sim.advance(Duration::from_secs(1));
+        sim.send_tcp(1, 0, (22, 40000), b"reply");
+        sim.advance(Duration::from_secs(1));
+    };
+    ssh(&mut sim);
+    sim.send_tcp(0, 1, (40000, 23), b"nope");
+    sim.advance(Duration::from_secs(1));
+    let status = sim.nodes[1].control.status(sim.now);
+    let f = &status.firewall;
+    assert_eq!(f.inbound[0].rule, "tcp port 22");
+    // IPv6 and TCP headers, and the payload
+    let len = 40 + 20 + 5;
+    assert_eq!(
+        f.inbound[0].counts,
+        RuleCounts {
+            packets: 1,
+            bytes: len,
+            reply_packets: 1,
+            reply_bytes: len,
+        }
+    );
+    assert_eq!(f.outbound[0].counts, RuleCounts::default());
+    assert!(!f.open_outbound);
+    // (the simulation keeps the receive counters itself)
+    assert_eq!(sim.nodes[1].rx.firewall, 1);
+    // A: out without rules, in through its rule for everything
+    let f = sim.nodes[0].control.status(sim.now).firewall;
+    assert!(f.open_outbound);
+    assert_eq!(f.implicit_outbound.packets, 2);
+    assert_eq!(f.inbound[0].counts.packets, 1);
+
+    // a reload starts over; a reply before the connection's next packet
+    // counts as one to a connection from before it
+    sim.reload(1, false, |_| {});
+    sim.send_tcp(1, 0, (22, 40000), b"reply");
+    sim.advance(Duration::from_secs(1));
+    let f = sim.nodes[1].control.status(sim.now).firewall;
+    assert_eq!(f.since, 1);
+    assert_eq!(f.inbound[0].counts, RuleCounts::default());
+    assert_eq!(f.earlier_inbound.reply_packets, 1);
+    ssh(&mut sim);
+    let f = sim.nodes[1].control.status(sim.now).firewall;
+    assert_eq!(
+        (
+            f.inbound[0].counts.packets,
+            f.inbound[0].counts.reply_packets
+        ),
+        (1, 1)
     );
 }

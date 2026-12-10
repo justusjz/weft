@@ -3,7 +3,7 @@
 use std::fmt::Write;
 
 use crate::{
-    controlplane::status::{PeerState, PeerStatus, Status},
+    controlplane::status::{PeerState, PeerStatus, RuleCounts, Status},
     node::files::format_time,
 };
 
@@ -270,6 +270,79 @@ pub fn counters(status: &Status) -> String {
     out
 }
 
+/// The firewall rules with what they let through, each way, and what was
+/// dropped.
+pub fn firewall(status: &Status) -> String {
+    let f = &status.firewall;
+    let c = &status.counters;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "counted since the rules were loaded, {} ago; replies passed through conntrack",
+        duration(f.since)
+    );
+    let row = |label: &str, counts: &RuleCounts| {
+        [
+            label.to_string(),
+            counts.packets.to_string(),
+            bytes(counts.bytes),
+            counts.reply_packets.to_string(),
+            bytes(counts.reply_bytes),
+        ]
+    };
+    let section = |out: &mut String,
+                   direction: &str,
+                   rules: &[crate::controlplane::status::RuleStatus],
+                   implicit: (&str, &RuleCounts),
+                   earlier: &RuleCounts,
+                   (dropped, rejected): (u64, u64)| {
+        let mut rows =
+            vec![[direction, "PACKETS", "BYTES", "REPLIES", "REPLY BYTES"].map(String::from)];
+        rows.extend(rules.iter().map(|r| row(&r.rule, &r.counts)));
+        rows.push(row(implicit.0, implicit.1));
+        rows.push(row("(opened before the reload)", earlier));
+        out.push('\n');
+        table(out, &rows);
+        let _ = write!(
+            out,
+            "not allowed: {dropped} packets dropped since the start"
+        );
+        if rejected > 0 {
+            let _ = write!(out, ", {rejected} of them answered (rejected)");
+        }
+        out.push('\n');
+    };
+    section(
+        &mut out,
+        "INBOUND",
+        &f.inbound,
+        ("(no rule needed)", &f.implicit_inbound),
+        &f.earlier_inbound,
+        (c.receive.firewall, c.receive.rejected),
+    );
+    let implicit = if f.open_outbound {
+        "(no rule needed: no outbound rules)"
+    } else {
+        "(no rule needed)"
+    };
+    section(
+        &mut out,
+        "OUTBOUND",
+        &f.outbound,
+        (implicit, &f.implicit_outbound),
+        &f.earlier_outbound,
+        (c.send.firewall, c.send.rejected),
+    );
+    if c.conntrack.full > 0 {
+        let _ = writeln!(
+            out,
+            "\nconntrack was full for {} of the dropped packets",
+            c.conntrack.full
+        );
+    }
+    out
+}
+
 /// The peer `wanted` names, by overlay address (any of its addresses) or
 /// certificate name.
 pub fn find<'s>(status: &'s Status, wanted: &str) -> Option<&'s PeerStatus> {
@@ -390,7 +463,9 @@ fn table<const N: usize>(out: &mut String, rows: &[[String; N]]) {
 mod tests {
     use super::*;
     use crate::{
-        controlplane::status::{Counters, HandshakeCounters, NodeInfo, Traffic},
+        controlplane::status::{
+            Counters, FirewallStatus, HandshakeCounters, NodeInfo, RuleStatus, Traffic,
+        },
         dataplane::{rx::RxStats, tx::TxStats},
     };
 
@@ -431,6 +506,26 @@ mod tests {
                     ..HandshakeCounters::default()
                 },
                 ..Counters::default()
+            },
+            firewall: FirewallStatus {
+                since: 90,
+                inbound: vec![RuleStatus {
+                    rule: "icmp".into(),
+                    counts: RuleCounts {
+                        packets: 3,
+                        bytes: 252,
+                        reply_packets: 3,
+                        reply_bytes: 252,
+                    },
+                }],
+                open_outbound: true,
+                implicit_outbound: RuleCounts {
+                    packets: 10,
+                    bytes: 15_000,
+                    reply_packets: 8,
+                    reply_bytes: 640,
+                },
+                ..FirewallStatus::default()
             },
             peers: vec![
                 PeerStatus {
@@ -526,6 +621,27 @@ handshakes:
 handshakes failed:
   no answer  1
 (counters that are 0 are left out)
+"
+        );
+    }
+
+    #[test]
+    fn firewall_rules() {
+        assert_eq!(
+            firewall(&status()),
+            "\
+counted since the rules were loaded, 1m 30s ago; replies passed through conntrack
+
+INBOUND                     PACKETS  BYTES  REPLIES  REPLY BYTES
+icmp                        3        252 B  3        252 B
+(no rule needed)            0        0 B    0        0 B
+(opened before the reload)  0        0 B    0        0 B
+not allowed: 3 packets dropped since the start, 1 of them answered (rejected)
+
+OUTBOUND                             PACKETS  BYTES    REPLIES  REPLY BYTES
+(no rule needed: no outbound rules)  10       15.0 kB  8        640 B
+(opened before the reload)           0        0 B      0        0 B
+not allowed: 0 packets dropped since the start
 "
         );
     }

@@ -29,7 +29,8 @@ use crate::{
         pmtu::{self, PathMtu, RoundResult},
         sign::Fingerprint,
         status::{
-            ConntrackCounters, Counters, HandshakeCounters, NodeInfo, PeerState, PeerStatus, Status,
+            ConntrackCounters, Counters, FirewallStatus, HandshakeCounters, NodeInfo, PeerState,
+            PeerStatus, RuleStatus, Status,
         },
         token::TokenJar,
         transport::{self, HandshakeTransport, MAX_ENDPOINTS, ReassemblyBudget},
@@ -38,7 +39,7 @@ use crate::{
         addressing::Routes,
         aead::{AeadAlgorithm, TAG_LEN},
         endpoint::{Endpoint, UdpEndpoint},
-        firewall::Rules,
+        firewall::{HitCounts, RuleCounters, Rules},
         fragment::Reassembly,
         gro::Coalescer,
         pipeline::Drainer,
@@ -688,6 +689,9 @@ pub struct Control<'n, 'a> {
     /// What all removed tunnels carried.
     retired: Traffic,
     handshake_counters: HandshakeCounters,
+    /// What the rules let through since `rules_since` (the last reload).
+    rule_counters: Arc<RuleCounters>,
+    rules_since: Instant,
     /// The data plane's sinks, for their counters (see `watch_sinks`).
     udp_sinks: Vec<Arc<UdpSinkStats>>,
     tun_sinks: Vec<Arc<TunSinkStats>>,
@@ -713,6 +717,7 @@ impl<'n, 'a> Control<'n, 'a> {
             routes: _,
         } = settings;
 
+        let rule_counters = Arc::new(RuleCounters::new(&rules, 0));
         let control = Control {
             identity,
             shared,
@@ -755,6 +760,8 @@ impl<'n, 'a> Control<'n, 'a> {
             started: now,
             retired: Traffic::default(),
             handshake_counters: HandshakeCounters::default(),
+            rule_counters,
+            rules_since: now,
             udp_sinks: Vec::new(),
             tun_sinks: Vec::new(),
         };
@@ -941,6 +948,10 @@ impl<'n, 'a> Control<'n, 'a> {
             log::info!(networks:% = served; "serving other networks now");
             self.shared.addressing.set_served(served);
         }
+        // counted from scratch: the rules may be others now
+        let generation = self.rule_counters.generation.wrapping_add(1);
+        self.rule_counters = Arc::new(RuleCounters::new(&rules, generation));
+        self.rules_since = now;
         self.rules = rules;
         // existing tunnels keep their lifetime
         self.timers = timers;
@@ -989,10 +1000,11 @@ impl<'n, 'a> Control<'n, 'a> {
                 info.valid_until = certificate.valid_until(&self.identity.anchors);
                 let tbs = certificate.tbs();
                 let addresses: Vec<IpAddr> = tbs.ips().collect();
-                info.tunnel.set_rules(self.rules.for_addresses(
+                info.tunnel.set_rules(self.rules.counted_for(
                     &addresses,
                     &tbs.groups,
                     &self.shared.addressing.own,
+                    &self.rule_counters,
                 ));
                 // and the networks we route through it may have changed
                 let routed = self
@@ -2066,9 +2078,12 @@ impl<'n, 'a> Control<'n, 'a> {
             id: tunnel_id,
             remote_id: TunnelId::from_raw(established.remote_tunnel_id),
             peer_overlay: peer,
-            rules: self
-                .rules
-                .for_addresses(&addresses, &tbs.groups, &self.shared.addressing.own),
+            rules: self.rules.counted_for(
+                &addresses,
+                &tbs.groups,
+                &self.shared.addressing.own,
+                &self.rule_counters,
+            ),
             addresses: addresses.clone(),
             routed: self
                 .shared
@@ -2323,6 +2338,7 @@ impl<'n, 'a> Control<'n, 'a> {
             tun_offload: self.shared.tun_offload,
             stats: &mut self.rx_stats,
             received: Default::default(),
+            rule_hits: Default::default(),
         };
         for mut packet in packets {
             // the ECN mark of early packets isn't kept
@@ -2371,6 +2387,7 @@ impl<'n, 'a> Control<'n, 'a> {
                 scratch: &mut self.tx_scratch,
                 tick,
                 stats: &mut self.tx_stats,
+                rule_hits: Default::default(),
             };
             process_tun_message(&mut buf, &mut output, &mut ctx);
             let side = ctx.side.take();
@@ -3196,6 +3213,32 @@ impl<'n, 'a> Control<'n, 'a> {
         }
     }
 
+    fn firewall_status(&self, now: Instant) -> FirewallStatus {
+        let c = &self.rule_counters;
+        let rules = |rules: &[crate::dataplane::firewall::Rule], counts: &[HitCounts]| {
+            rules
+                .iter()
+                .zip(counts)
+                .map(|(rule, counts)| RuleStatus {
+                    rule: rule.to_string(),
+                    counts: counts.into(),
+                })
+                .collect()
+        };
+        FirewallStatus {
+            since: now.saturating_duration_since(self.rules_since).as_secs(),
+            inbound: rules(&self.rules.inbound, &c.inbound),
+            outbound: rules(&self.rules.outbound, &c.outbound),
+            open_outbound: !self.rules.outbound.iter().any(|r| r.local.is_none()),
+            reject_inbound: self.rules.reject_inbound,
+            reject_outbound: self.rules.reject_outbound,
+            implicit_inbound: (&c.implicit[0]).into(),
+            implicit_outbound: (&c.implicit[1]).into(),
+            earlier_inbound: (&c.earlier[0]).into(),
+            earlier_outbound: (&c.earlier[1]).into(),
+        }
+    }
+
     /// A snapshot of the node and its peers, for `weft status`.
     pub fn status(&self, now: Instant) -> Status {
         let tick = self.tick(now);
@@ -3291,6 +3334,7 @@ impl<'n, 'a> Control<'n, 'a> {
             node,
             traffic: traffic.into(),
             counters: self.counters(),
+            firewall: self.firewall_status(now),
             peers,
         }
     }

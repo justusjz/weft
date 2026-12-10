@@ -669,6 +669,16 @@ from link-local addresses or to multicast addresses (`bad_source`, `not_unicast`
 there, since no peer would take them anyway. The counters count since the node started; the
 workers publish theirs after every batch of packets.
 
+`weft status firewall` shows each rule with the packets and bytes (of the IP packets) it let
+through, and the replies to the connections it allowed, which conntrack lets through the other
+way. Each packet counts for the first rule that allows it. What needs no rule has a line of its
+own: everything outbound while there are no outbound rules (and the replies), ICMP errors about
+our own packets, and fragments after the first. The counts start over on every reload, since
+the rules may have changed; replies to connections opened before it count as such, until the
+connection's next packet in its own direction finds its rule again. Below each direction, the
+packets no rule allowed since the node started (and how many of them were answered, with
+`inbound_action` or `outbound_action = "reject"`).
+
 `--json` prints the node's answer (the local API's `{"command":"status"}`) instead. Its fields
 aren't stable yet: they may still change between releases.
 
