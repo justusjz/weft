@@ -4,6 +4,8 @@
 title: Weft
 description: A post-quantum overlay network
 repository: justusjz/weft
+# for the absolute URLs that link previews need (the same host as in CNAME)
+url: https://weft.nefario.dev
 
 markdown: kramdown
 kramdown:
