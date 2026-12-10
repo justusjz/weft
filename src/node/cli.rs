@@ -193,6 +193,9 @@ enum Command {
         #[command(subcommand)]
         section: Option<StatusSection>,
     },
+    /// Show the version and platform, with the logo on a terminal (for
+    /// scripts: `weft --version`)
+    Version,
     /// INSECURE static-key test mode for benchmarking the data plane
     #[cfg(all(feature = "insecure-test-mode", target_os = "linux"))]
     TestMode(crate::test_mode::Args),
@@ -707,9 +710,98 @@ pub fn main() -> io::Result<()> {
             print!("{text}");
             Ok(())
         }
+        Command::Version => {
+            let style = if !io::IsTerminal::is_terminal(&io::stdout()) {
+                Style::Plain
+            } else if std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+                && sys::terminal::escape_codes()
+            {
+                Style::Color
+            } else {
+                Style::Logo
+            };
+            print!("{}", version(style));
+            Ok(())
+        }
         #[cfg(all(feature = "insecure-test-mode", target_os = "linux"))]
         Command::TestMode(args) => crate::test_mode::run(args),
     }
+}
+
+/// How `weft version` looks.
+#[derive(Clone, Copy, PartialEq)]
+enum Style {
+    /// Lines of text, for pipes and files.
+    Plain,
+    /// The logo beside the text, in two shades for terminals without
+    /// colours (or with `NO_COLOR` set).
+    Logo,
+    /// The logo in its two blues (from the 256-colour palette, which more
+    /// terminals know than 24-bit colours).
+    Color,
+}
+
+/// What `weft version` prints: the logo is the one in docs/assets/logo.svg,
+/// a plain weave of three weft threads (dark) and three warp threads
+/// (light), each two characters wide so that it comes out square.
+fn version(style: Style) -> String {
+    let text = [
+        format!("Weft {}", env!("CARGO_PKG_VERSION")),
+        "A post-quantum overlay network".to_string(),
+        String::new(),
+        format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+        "https://weft.nefario.dev".to_string(),
+    ];
+    if style == Style::Plain {
+        return text
+            .iter()
+            .filter(|l| !l.is_empty())
+            .map(|l| format!("{l}\n"))
+            .collect();
+    }
+    let (weft, warp, reset, bold) = match style {
+        Style::Color => ("\x1b[38;5;25m██", "\x1b[38;5;111m██", "\x1b[0m", "\x1b[1m"),
+        _ => ("██", "░░", "", ""),
+    };
+    let mut out = String::new();
+    for row in 0..7usize {
+        let mut line = String::new();
+        let mut last = "";
+        for column in 0..7usize {
+            // Odd rows are weft threads, odd columns warp threads; where they
+            // cross, the weft is on top when the thread numbers' sum is even.
+            let cell = match (row % 2, column % 2) {
+                (1, 1) if (row / 2 + column / 2) % 2 == 0 => weft,
+                (1, 1) => warp,
+                (1, 0) => weft,
+                (0, 1) => warp,
+                _ => "  ",
+            };
+            // the colour code only where it changes
+            line.push_str(if style == Style::Color && cell == last {
+                "██"
+            } else {
+                cell
+            });
+            last = cell;
+        }
+        let right = match row {
+            1 => format!("{bold}{}{reset}", text[0]),
+            2..=5 => text[row - 1].clone(),
+            _ => String::new(),
+        };
+        if right.is_empty() {
+            out.push_str(line.trim_end());
+            out.push_str(reset);
+        } else {
+            out.push_str(&line);
+            out.push_str(reset);
+            out.push_str("    ");
+            out.push_str(&right);
+        }
+        out.push('\n');
+    }
+    out
 }
 
 /// A CBOR value in diagnostic notation (RFC 8949, section 8), roughly: for
@@ -738,7 +830,27 @@ fn diagnostic(value: &crate::util::cbor::Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Validity, diagnostic, parse_duration, parse_validity};
+    use super::{Style, Validity, diagnostic, parse_duration, parse_validity, version};
+
+    #[test]
+    fn version_styles() {
+        let plain = version(Style::Plain);
+        assert_eq!(plain.lines().count(), 4);
+        assert!(plain.starts_with(&format!("Weft {}\n", env!("CARGO_PKG_VERSION"))));
+        assert!(!plain.contains('█') && !plain.contains('\x1b'));
+        let logo = version(Style::Logo);
+        assert_eq!(logo.lines().count(), 7);
+        assert!(!logo.contains('\x1b'));
+        // the middle weft thread goes under the outer warp threads, over the middle one
+        assert_eq!(logo.lines().nth(3).unwrap(), "██░░██████░░██");
+        assert_eq!(
+            logo.lines().nth(2).unwrap(),
+            "  ░░  ░░  ░░      A post-quantum overlay network"
+        );
+        let color = version(Style::Color);
+        assert_eq!(color.lines().count(), 7);
+        assert!(color.contains("\x1b[38;5;25m"));
+    }
 
     #[test]
     fn diagnostic_notation() {
