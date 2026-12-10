@@ -51,52 +51,54 @@ const OUTER_PACKET_TYPE_HANDSHAKE: u8 = 1;
 const IPV6_HEADER_LEN: usize = 40;
 const IPV4_MIN_HEADER_LEN: usize = 20;
 
-/// Per-worker drop counters. Not shared, so counting costs nothing.
-#[derive(Default, Debug, PartialEq, Eq)]
-pub struct RxStats {
-    pub delivered: u64,
-    pub malformed: u64,
-    pub unknown_tunnel: u64,
-    pub closed: u64,
-    pub replayed: u64,
-    pub auth_failed: u64,
-    /// IP packet with a source address not allowed for its tunnel.
-    pub spoofed: u64,
-    /// IP packet for a destination other than our overlay address.
-    pub wrong_destination: u64,
-    /// Unknown inner packet type, or IPv4 (not routable yet).
-    pub unsupported: u64,
-    pub control_dropped: u64,
-    /// Output buffer pool exhausted or output full.
-    pub no_space: u64,
-    /// Delivered segments merged into a previous one (GRO).
-    pub coalesced: u64,
-    /// Queued for a tunnel that is still being established.
-    pub early: u64,
-    /// Hole punching packets (dropped).
-    pub punches: u64,
-    /// Data packets whose relayed flag doesn't match how they arrived.
-    pub wrong_path: u64,
-    /// Dropped by the firewall.
-    pub firewall: u64,
-    /// Datagrams forwarded as a relay.
-    pub relayed: u64,
-    /// Rejections answered (also counted as `firewall`).
-    pub rejected: u64,
-    /// CE marks passed on to ECN-capable packets.
-    pub ce_marked: u64,
-    /// Packets dropped because they arrived marked CE, but aren't
-    /// ECN-capable.
-    pub ce_dropped: u64,
-    /// Relayed datagrams dropped: we're not a relay for the target, there's
-    /// no tunnel to it, they came from a peer that isn't our relay, or the
-    /// relay named a sender that isn't the peer of the datagram's tunnel.
-    pub relay_dropped: u64,
-    /// As a relay: senders told that a datagram was too big for our tunnel
-    /// to its target (forwarded anyway).
-    pub relay_too_big: u64,
-    /// IPv6 packets reassembled from fragments.
-    pub reassembled: u64,
+crate::util::counters::counters! {
+    /// Per-worker counters for the receive path: plain, so counting costs
+    /// nothing; published after every work item (see `worker::Counters`).
+    pub struct RxStats, shared as SharedRxStats {
+        pub delivered: u64,
+        pub malformed: u64,
+        pub unknown_tunnel: u64,
+        pub closed: u64,
+        pub replayed: u64,
+        pub auth_failed: u64,
+        /// IP packet with a source address not allowed for its tunnel.
+        pub spoofed: u64,
+        /// IP packet for a destination other than our overlay address.
+        pub wrong_destination: u64,
+        /// Unknown inner packet type, or IPv4 (not routable yet).
+        pub unsupported: u64,
+        pub control_dropped: u64,
+        /// Output buffer pool exhausted or output full.
+        pub no_space: u64,
+        /// Delivered segments merged into a previous one (GRO).
+        pub coalesced: u64,
+        /// Queued for a tunnel that is still being established.
+        pub early: u64,
+        /// Hole punching packets (dropped).
+        pub punches: u64,
+        /// Data packets whose relayed flag doesn't match how they arrived.
+        pub wrong_path: u64,
+        /// Dropped by the firewall.
+        pub firewall: u64,
+        /// Datagrams forwarded as a relay.
+        pub relayed: u64,
+        /// Rejections answered (also counted as `firewall`).
+        pub rejected: u64,
+        /// CE marks passed on to ECN-capable packets.
+        pub ce_marked: u64,
+        /// Packets dropped because they arrived marked CE, but aren't
+        /// ECN-capable.
+        pub ce_dropped: u64,
+        /// Relayed datagrams dropped: we're not a relay for the target, there's
+        /// no tunnel to it, they came from a peer that isn't our relay, or the
+        /// relay named a sender that isn't the peer of the datagram's tunnel.
+        pub relay_dropped: u64,
+        /// As a relay: senders told that a datagram was too big for our tunnel
+        /// to its target (forwarded anyway).
+        pub relay_too_big: u64,
+        /// IPv6 packets reassembled from fragments.
+        pub reassembled: u64,
+    }
 }
 
 pub struct RxContext<'a, 'p> {

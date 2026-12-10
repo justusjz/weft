@@ -6,6 +6,7 @@ use std::{
 };
 
 use crossbeam_channel::{Receiver, Sender};
+use crossbeam_utils::CachePadded;
 
 use crate::dataplane::addressing::Addressing;
 use crate::dataplane::{
@@ -15,9 +16,9 @@ use crate::dataplane::{
     pending::PendingTable,
     pipeline::{ControlEvent, MessageMeta, Work},
     relay::RelayState,
-    rx::{RxContext, RxStats, handle_udp_work},
+    rx::{RxContext, RxStats, SharedRxStats, handle_udp_work},
     table::TunnelTable,
-    tx::{FRAGMENT_SCRATCH, TxContext, TxStats, handle_tun_work},
+    tx::{FRAGMENT_SCRATCH, SharedTxStats, TxContext, TxStats, handle_tun_work},
 };
 
 /// Resolution of the coarse timestamps stored in tunnels.
@@ -43,6 +44,21 @@ pub struct Shared<'a> {
     pub tun_offload: TunOffload,
     /// Ticks are counted from here.
     pub epoch: Instant,
+    /// Each worker's counters, by its ID (see `counters`).
+    pub counters: Box<[CachePadded<Counters>]>,
+}
+
+/// A worker's counters, published after every work item: one writer, plain
+/// stores to a cache line of its own (see `util::counters`).
+#[derive(Default, Debug)]
+pub struct Counters {
+    pub rx: SharedRxStats,
+    pub tx: SharedTxStats,
+}
+
+/// Counter slots for `workers` workers.
+pub fn counters(workers: usize) -> Box<[CachePadded<Counters>]> {
+    (0..workers).map(|_| CachePadded::default()).collect()
 }
 
 impl Shared<'_> {
@@ -100,6 +116,10 @@ pub fn run<'a>(
                 },
             ),
             None => item.pipeline.complete(item.ticket, None),
+        }
+        if let Some(slot) = shared.counters.get(id) {
+            slot.rx.publish(&rx);
+            slot.tx.publish(&tx);
         }
         if let Some(interval) = report
             && last_report.elapsed() >= interval

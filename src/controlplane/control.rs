@@ -28,7 +28,9 @@ use crate::{
         packet::{Body, HandshakeId, Header, MIN_FRAGMENT_PAYLOAD, NO_TOKEN, Packet},
         pmtu::{self, PathMtu, RoundResult},
         sign::Fingerprint,
-        status::{NodeInfo, PeerState, PeerStatus, Status},
+        status::{
+            ConntrackCounters, Counters, HandshakeCounters, NodeInfo, PeerState, PeerStatus, Status,
+        },
         token::TokenJar,
         transport::{self, HandshakeTransport, MAX_ENDPOINTS, ReassemblyBudget},
     },
@@ -44,7 +46,7 @@ use crate::{
         relay::{FORWARD, OVERHEAD as RELAY_OVERHEAD, RELAY_HEADER_LEN, push_wrapped},
         rx::{RxContext, RxDrainer, RxStats, handle_datagram},
         table::IdAllocator,
-        tun::TunSink,
+        tun::{TunSink, TunSinkStats},
         tunnel::{
             DataTunnel, DataTunnelParams, OUTER_PACKET_TYPE_DATA, OUTER_PACKET_TYPE_PUNCH,
             OVERHEAD as DATA_OVERHEAD, Traffic, TunnelId,
@@ -53,7 +55,7 @@ use crate::{
             FRAGMENT_SCRATCH, TxContext, TxStats, process_tun_message, seal_payload,
             seal_payload_to,
         },
-        udp::UdpSink,
+        udp::{UdpSink, UdpSinkStats},
         worker::{Shared, TICK},
     },
     util::prefix::to_mapped,
@@ -685,6 +687,10 @@ pub struct Control<'n, 'a> {
     started: Instant,
     /// What all removed tunnels carried.
     retired: Traffic,
+    handshake_counters: HandshakeCounters,
+    /// The data plane's sinks, for their counters (see `watch_sinks`).
+    udp_sinks: Vec<Arc<UdpSinkStats>>,
+    tun_sinks: Vec<Arc<TunSinkStats>>,
 }
 
 impl<'n, 'a> Control<'n, 'a> {
@@ -748,6 +754,9 @@ impl<'n, 'a> Control<'n, 'a> {
             claims: Claims::default(),
             started: now,
             retired: Traffic::default(),
+            handshake_counters: HandshakeCounters::default(),
+            udp_sinks: Vec::new(),
+            tun_sinks: Vec::new(),
         };
         control.update_accepted_relays();
         control
@@ -1151,6 +1160,8 @@ impl<'n, 'a> Control<'n, 'a> {
                         candidates.retain(|c| !c.same_path(&src));
                     }
                 } else {
+                    self.handshake_counters
+                        .fail(format!("rejected: {}", reject_reason_text(reason)));
                     self.fail(&id, Some(src), now);
                 }
             }
@@ -1211,6 +1222,7 @@ impl<'n, 'a> Control<'n, 'a> {
     /// Answer with a `COOKIE` packet: the token for `src`, without keeping
     /// any state.
     fn send_cookie(&mut self, id: HandshakeId, src: Endpoint, now: Instant) {
+        self.handshake_counters.cookies_sent += 1;
         let reply = Packet {
             header: Header {
                 message: 1,
@@ -1391,6 +1403,7 @@ impl<'n, 'a> Control<'n, 'a> {
                             error:? = e;
                             "handshake from an unknown peer failed"
                         );
+                        self.handshake_counters.refuse(format!("{e:?}"));
                         if let Some(reason) = e.reject_reason() {
                             for endpoint in endpoints {
                                 self.send_reject(*id, reason, endpoint, now);
@@ -1431,6 +1444,7 @@ impl<'n, 'a> Control<'n, 'a> {
                             error:? = e;
                             "handshake failed"
                         );
+                        self.handshake_counters.fail(format!("{e:?}"));
                         self.fail(id, Some(endpoint), now);
                     }
                 }
@@ -1464,6 +1478,7 @@ impl<'n, 'a> Control<'n, 'a> {
                             error:? = e;
                             "handshake from an unknown peer failed"
                         );
+                        self.handshake_counters.refuse(format!("{e:?}"));
                         if let Some(tunnel_id) = session.tunnel_id.take() {
                             drop(self.shared.table.take_early(tunnel_id));
                             self.allocator.release(tunnel_id);
@@ -1871,6 +1886,7 @@ impl<'n, 'a> Control<'n, 'a> {
         let id = random_id();
         let max_fragment = self.handshake_fragment(peer, &unique);
         let preferred = self.preferred(peer, &unique);
+        self.handshake_counters.started += 1;
         self.sessions.insert(
             id,
             Session {
@@ -2026,6 +2042,7 @@ impl<'n, 'a> Control<'n, 'a> {
             .sessions
             .get(&handshake_id)
             .is_some_and(|s| s.generation != self.certificate_generation);
+        self.handshake_counters.established += 1;
         let superseded = self.claims.claim(&established.peer, &self.identity.anchors);
         let tbs = established.peer.tbs();
         let peer = tbs.address();
@@ -2898,6 +2915,16 @@ impl<'n, 'a> Control<'n, 'a> {
             };
             self.flush(&id, now);
             if failed {
+                let session = &self.sessions[&id];
+                match session.role {
+                    Role::Initiating { .. } if session.tunnel_id.is_some() => {
+                        self.handshake_counters.fail("no answer");
+                    }
+                    // the tunnel is up, only the acknowledgement of message 3
+                    // is missing (see `fail`)
+                    Role::Initiating { .. } => {}
+                    Role::Responding { .. } => self.handshake_counters.refuse("no message 3"),
+                }
                 self.fail(&id, None, now);
             } else if finished {
                 self.finish(&id);
@@ -3138,6 +3165,37 @@ impl<'n, 'a> Control<'n, 'a> {
         log::debug!(tunnels; "network changed: told the peers");
     }
 
+    /// Show these sinks' counters in `status`.
+    pub fn watch_sinks(&mut self, udp: Vec<Arc<UdpSinkStats>>, tun: Vec<Arc<TunSinkStats>>) {
+        self.udp_sinks = udp;
+        self.tun_sinks = tun;
+    }
+
+    fn counters(&self) -> Counters {
+        let mut receive = self.rx_stats;
+        let mut send = self.tx_stats;
+        for worker in self.shared.counters.iter() {
+            receive += worker.rx.load();
+            send += worker.tx.load();
+        }
+        let load = |a: &std::sync::atomic::AtomicU64| a.load(std::sync::atomic::Ordering::Relaxed);
+        let conntrack = &self.shared.conntrack;
+        Counters {
+            receive,
+            send,
+            udp_sent: self.udp_sinks.iter().map(|s| load(&s.sent_groups)).sum(),
+            udp_errors: self.udp_sinks.iter().map(|s| load(&s.errors)).sum(),
+            tun_written: self.tun_sinks.iter().map(|s| load(&s.written)).sum(),
+            tun_errors: self.tun_sinks.iter().map(|s| load(&s.errors)).sum(),
+            conntrack: ConntrackCounters {
+                entries: conntrack.len() as u64,
+                max: conntrack.max() as u64,
+                full: load(&conntrack.full),
+            },
+            handshakes: self.handshake_counters.clone(),
+        }
+    }
+
     /// A snapshot of the node and its peers, for `weft status`.
     pub fn status(&self, now: Instant) -> Status {
         let tick = self.tick(now);
@@ -3232,6 +3290,7 @@ impl<'n, 'a> Control<'n, 'a> {
             uptime: seconds(self.started),
             node,
             traffic: traffic.into(),
+            counters: self.counters(),
             peers,
         }
     }

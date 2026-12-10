@@ -254,6 +254,12 @@ impl<'n, 'a> TunInput<'n, 'a> {
 /// (see above).
 pub struct TunSink {
     device: Arc<TunDevice>,
+    pub stats: Arc<TunSinkStats>,
+}
+
+/// Counters of a TUN sink: packets written, and failed writes.
+#[derive(Default, Debug)]
+pub struct TunSinkStats {
     pub written: AtomicU64,
     pub errors: AtomicU64,
 }
@@ -262,8 +268,7 @@ impl TunSink {
     pub fn new(device: Arc<TunDevice>) -> TunSink {
         TunSink {
             device,
-            written: AtomicU64::new(0),
-            errors: AtomicU64::new(0),
+            stats: Arc::default(),
         }
     }
 }
@@ -279,7 +284,11 @@ impl Sink for TunSink {
                 };
                 // e.g. the system rejected the packet, or the queue is
                 // full: drop it
-                let counter = if written { &self.written } else { &self.errors };
+                let counter = if written {
+                    &self.stats.written
+                } else {
+                    &self.stats.errors
+                };
                 counter.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -429,7 +438,7 @@ mod tests {
                 .all(|(r, p)| r[VIRTIO_NET_HDR_LEN..] != p[..])
         );
         sink.write(&mut std::iter::once(out));
-        assert_eq!(sink.written.load(Ordering::Relaxed), 4);
+        assert_eq!(sink.stats.written.load(Ordering::Relaxed), 4);
         for p in &packets {
             assert_eq!(&receive(&theirs), p);
         }
@@ -446,7 +455,7 @@ mod tests {
         record[1] = 5; // GSO_UDP_L4
         record[VIRTIO_NET_HDR_LEN..].copy_from_slice(&p);
         sink.write(&mut std::iter::once(out));
-        assert_eq!(sink.errors.load(Ordering::Relaxed), 1);
+        assert_eq!(sink.stats.errors.load(Ordering::Relaxed), 1);
         let mut buf = [0; 16];
         assert_eq!(
             recv(theirs.as_raw_fd(), &mut buf, MsgFlags::MSG_DONTWAIT),

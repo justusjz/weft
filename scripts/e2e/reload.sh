@@ -76,6 +76,7 @@ echo "--- weft status --json (B): $("$BIN" status --local-api "$WORK/b.sock" --j
 config b b fd00::1 10.9.0.1 "" > b.toml
 kill -HUP $WEFT_B; sleep 0.5
 ping_b "2. pings no longer allowed"
+echo "--- weft status counters (B): the firewall's drops"; inb "$BIN" status --local-api "$WORK/b.sock" counters
 config b b2 fd00::1 10.9.0.1 "$ICMP" > b.toml
 echo "--- weft reload --local-api"; "$BIN" reload --local-api "$WORK/b.sock"; sleep 0.5
 ping_b "3. new certificate, pings allowed again"

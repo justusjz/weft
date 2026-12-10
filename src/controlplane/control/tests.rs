@@ -388,6 +388,7 @@ fn make_node_at(cas: &[SigningKey], spec: NodeSpec, start: Instant, now: Instant
         ),
         tun_offload: TunOffload::TcpUdp,
         epoch: start,
+        counters: crate::dataplane::worker::counters(1),
     }));
     let io = TestIo::default();
     let lookups = SentLookups::default();
@@ -4268,4 +4269,45 @@ fn traffic_counts_survive_rekeys() {
     // the node's total still has what the removed tunnels carried
     let total = sim.nodes[0].control.status(sim.now).traffic;
     assert_eq!(total, a);
+}
+
+#[test]
+fn handshakes_are_counted() {
+    let mut sim = Sim::pair();
+    sim.send(0, 1, b"hello");
+    sim.advance(Duration::from_secs(1));
+    let a = sim.nodes[0].control.status(sim.now).counters.handshakes;
+    let b = sim.nodes[1].control.status(sim.now).counters.handshakes;
+    assert_eq!((a.started, a.established), (1, 1));
+    assert_eq!((b.started, b.established), (0, 1));
+    assert!(a.failed.is_empty() && b.refused.is_empty());
+
+    // B is gone: the tunnel goes dead, and the next handshake goes
+    // unanswered
+    sim.off.push(1);
+    for _ in 0..60 {
+        sim.send(0, 1, b"anyone?");
+        sim.advance(Duration::from_secs(1));
+    }
+    let a = sim.nodes[0].control.status(sim.now).counters.handshakes;
+    assert!(a.started >= 2, "{a:?}");
+    assert!(a.failed.get("no answer").is_some_and(|&n| n >= 1), "{a:?}");
+
+    // B doesn't trust A's CA anymore: A's handshakes are rejected
+    let mut sim = Sim::pair_with(|s| s.issuer = 1);
+    sim.reload(1, false, |s| s.trusted = vec![(0, None)]);
+    sim.send(0, 1, b"hello");
+    sim.advance(Duration::from_secs(1));
+    let a = sim.nodes[0].control.status(sim.now).counters.handshakes;
+    let b = sim.nodes[1].control.status(sim.now).counters.handshakes;
+    assert_eq!(
+        a.failed.get("rejected: certificate rejected"),
+        Some(&1),
+        "{a:?}"
+    );
+    assert_eq!(b.refused.keys().count(), 1, "{b:?}");
+    assert!(
+        b.refused.keys().all(|k| k.starts_with("Certificate(")),
+        "{b:?}"
+    );
 }

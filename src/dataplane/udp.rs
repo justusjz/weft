@@ -31,7 +31,10 @@
 use std::{
     io, mem,
     net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -378,7 +381,7 @@ impl<'n, 'a> UdpInput<'n, 'a> {
 }
 
 /// Counters of the UDP sink, shared by all threads that drain into it.
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct UdpSinkStats {
     pub sent_groups: AtomicU64,
     pub errors: AtomicU64,
@@ -391,7 +394,7 @@ pub struct UdpSink {
     /// Whether to use GSO: if the kernel supports it (see `gso_supported`),
     /// until it rejects it once. Without, datagrams are sent individually.
     gso: AtomicBool,
-    pub stats: UdpSinkStats,
+    pub stats: Arc<UdpSinkStats>,
 }
 
 /// One message to send: a run of datagrams to one destination, with
@@ -407,7 +410,7 @@ impl UdpSink {
         UdpSink {
             socket,
             gso: AtomicBool::new(gso),
-            stats: UdpSinkStats::default(),
+            stats: Arc::default(),
         }
     }
 

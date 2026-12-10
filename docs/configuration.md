@@ -658,6 +658,17 @@ everything about one peer: its certificate, the addresses it was last known at, 
 suite, AEAD, whether the tunnel uses the PSK, who started the last handshake, and packets and
 bytes each way, with how long ago the last one came and went.
 
+`weft status counters` lists the node's counters that aren't 0: on the way in (`receive`, from
+UDP to TUN) and out (`send`, from TUN to UDP), mostly packets dropped and why (`firewall`,
+`auth_failed`, `replayed`, `no_space`, ...), the UDP and TUN devices' failed writes,
+conntrack's entries and the packets dropped because it was full, and handshakes: started,
+established, ours that failed (e.g. `no answer`, `rejected: ...`, `TimestampInFuture`) and
+others' that we refused, by reason. The overview shows a `dropped` line when anything was
+dropped, and a `handshakes` line when any of ours failed; packets the kernel sends on its own
+from link-local addresses or to multicast addresses (`bad_source`, `not_unicast`) don't count
+there, since no peer would take them anyway. The counters count since the node started; the
+workers publish theirs after every batch of packets.
+
 `--json` prints the node's answer (the local API's `{"command":"status"}`) instead. Its fields
 aren't stable yet: they may still change between releases.
 

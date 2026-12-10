@@ -341,15 +341,20 @@ impl Prepared {
             .with_broadcasts(addresses),
             tun_offload: devices[0].offload,
             epoch: Instant::now(),
+            counters: worker::counters(config.threads),
         };
 
         // UDP socket i writes received packets to TUN queue i % tun_queues,
         // TUN queue j sends through socket j % udp_sockets
         let mut udp_pipelines = Vec::with_capacity(sockets.len());
+        // for `weft status`
+        let (mut udp_sinks, mut tun_sinks) = (Vec::new(), Vec::new());
         for (i, socket) in sockets.iter().enumerate() {
             let sink = TunSink::new(devices[i % devices.len()].clone());
             // forwarded datagrams leave through the socket they arrived on
             let forward = UdpSink::new(socket.try_clone()?, gso);
+            tun_sinks.push(sink.stats.clone());
+            udp_sinks.push(forward.stats.clone());
             udp_pipelines.push(Pipeline::receiving(
                 RING_CAPACITY,
                 Box::new(sink),
@@ -361,6 +366,8 @@ impl Prepared {
             let sink = UdpSink::new(sockets[j % sockets.len()].try_clone()?, gso);
             // Packet Too Big goes back into the same queue
             let back = TunSink::new(device.clone());
+            udp_sinks.push(sink.stats.clone());
+            tun_sinks.push(back.stats.clone());
             tun_pipelines.push(Pipeline::with_side(
                 RING_CAPACITY,
                 Box::new(sink),
@@ -460,7 +467,7 @@ impl Prepared {
                     }
                 };
                 let io = NetIo::new(sockets[0].try_clone()?, TunSink::new(devices[0].clone()));
-                let control = Control::new(
+                let mut control = Control::new(
                     identity,
                     &shared,
                     Box::new(io),
@@ -468,6 +475,7 @@ impl Prepared {
                     lookups,
                     Instant::now(),
                 );
+                control.watch_sinks(udp_sinks, tun_sinks);
                 thread::Builder::new()
                     .name("control".into())
                     .spawn_scoped(scope, move || {

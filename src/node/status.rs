@@ -46,6 +46,20 @@ pub fn overview(status: &Status, now: u64) -> String {
         bytes(t.received_bytes),
         bytes(t.sent_bytes)
     );
+    let (received, sent) = dropped(status);
+    if received + sent > 0 {
+        let _ = writeln!(
+            out,
+            "dropped:     {received} received, {sent} sent packets (see `weft status counters`)"
+        );
+    }
+    let failed: u64 = status.counters.handshakes.failed.values().sum();
+    if failed > 0 {
+        let _ = writeln!(
+            out,
+            "handshakes:  {failed} failed (see `weft status counters`)"
+        );
+    }
     if status.peers.is_empty() {
         out.push_str("\nno peers\n");
         return out;
@@ -142,6 +156,117 @@ pub fn peer(peer: &PeerStatus, now: u64) -> String {
     for (key, value) in lines {
         let _ = writeln!(out, "{:width$} {value}", format!("{key}:"));
     }
+    out
+}
+
+/// Counters that aren't drops (or only expected ones): left out of the
+/// overview's sum.
+const RECEIVE_NOT_DROPS: &[&str] = &[
+    "delivered",
+    "coalesced",
+    "early",
+    "punches",
+    "relayed",
+    "rejected",
+    "ce_marked",
+    "relay_too_big",
+    "reassembled",
+];
+/// Also left out: what the kernel sends on its own, from link-local
+/// addresses (`bad_source`) and to multicast ones (`not_unicast`), e.g.
+/// router solicitations, which no peer takes anyway.
+const SEND_NOT_DROPS: &[&str] = &[
+    "sent",
+    "pending",
+    "fragmented",
+    "rejected",
+    "bad_source",
+    "not_unicast",
+];
+
+/// A counter struct's fields (sorted by name), from its JSON.
+fn fields(counters: &impl serde::Serialize) -> Vec<(String, u64)> {
+    match serde_json::to_value(counters) {
+        Ok(serde_json::Value::Object(map)) => map
+            .into_iter()
+            .filter_map(|(k, v)| Some((k, v.as_u64()?)))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Packets dropped on the way in and out (see `RECEIVE_NOT_DROPS`).
+fn dropped(status: &Status) -> (u64, u64) {
+    let sum = |counters: Vec<(String, u64)>, not: &[&str]| {
+        counters
+            .iter()
+            .filter(|(k, _)| !not.contains(&k.as_str()))
+            .map(|(_, v)| v)
+            .sum::<u64>()
+    };
+    let c = &status.counters;
+    (
+        sum(fields(&c.receive), RECEIVE_NOT_DROPS) + c.tun_errors,
+        sum(fields(&c.send), SEND_NOT_DROPS) + c.udp_errors,
+    )
+}
+
+/// All counters that aren't 0, by section.
+pub fn counters(status: &Status) -> String {
+    let c = &status.counters;
+    let h = &c.handshakes;
+    let named = |pairs: &[(&str, u64)]| -> Vec<(String, u64)> {
+        pairs.iter().map(|&(k, v)| (k.to_string(), v)).collect()
+    };
+    let sections = [
+        ("receive", fields(&c.receive)),
+        ("send", fields(&c.send)),
+        (
+            "UDP",
+            named(&[("sent", c.udp_sent), ("errors", c.udp_errors)]),
+        ),
+        (
+            "TUN",
+            named(&[("written", c.tun_written), ("errors", c.tun_errors)]),
+        ),
+        (
+            "conntrack",
+            named(&[
+                ("entries", c.conntrack.entries),
+                ("max", c.conntrack.max),
+                ("full", c.conntrack.full),
+            ]),
+        ),
+        (
+            "handshakes",
+            named(&[
+                ("started", h.started),
+                ("established", h.established),
+                ("cookies_sent", h.cookies_sent),
+            ]),
+        ),
+        (
+            "handshakes failed",
+            h.failed.iter().map(|(k, &v)| (k.clone(), v)).collect(),
+        ),
+        (
+            "handshakes refused",
+            h.refused.iter().map(|(k, &v)| (k.clone(), v)).collect(),
+        ),
+    ];
+    let mut out = String::new();
+    for (name, counters) in sections {
+        let shown: Vec<_> = counters.into_iter().filter(|(_, v)| *v != 0).collect();
+        if shown.is_empty() {
+            continue;
+        }
+        let width = shown.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+        let _ = writeln!(out, "{name}:");
+        for (k, v) in shown {
+            let _ = writeln!(out, "  {k:width$}  {v}");
+        }
+    }
+    out.push_str("(counters that are 0 are left out)\n");
     out
 }
 
@@ -264,7 +389,10 @@ fn table<const N: usize>(out: &mut String, rows: &[[String; N]]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::controlplane::status::{NodeInfo, Traffic};
+    use crate::{
+        controlplane::status::{Counters, HandshakeCounters, NodeInfo, Traffic},
+        dataplane::{rx::RxStats, tx::TxStats},
+    };
 
     fn status() -> Status {
         Status {
@@ -282,6 +410,27 @@ mod tests {
                 received_bytes: 1_234_567,
                 sent_bytes: 999,
                 ..Traffic::default()
+            },
+            counters: Counters {
+                receive: RxStats {
+                    delivered: 1000,
+                    firewall: 3,
+                    rejected: 1,
+                    auth_failed: 1,
+                    ..RxStats::default()
+                },
+                send: TxStats {
+                    sent: 3,
+                    not_unicast: 5,
+                    ..TxStats::default()
+                },
+                udp_errors: 2,
+                handshakes: HandshakeCounters {
+                    started: 2,
+                    failed: [("no answer".to_string(), 1)].into(),
+                    ..HandshakeCounters::default()
+                },
+                ..Counters::default()
             },
             peers: vec![
                 PeerStatus {
@@ -324,6 +473,8 @@ certificate: abababababababababababababababababababababababababababababababab
 expires:     1970-01-11 00:00:00 UTC (in 1d 0h)
 serves as:   lighthouse
 traffic:     received 1.23 MB, sent 999 B
+dropped:     4 received, 2 sent packets (see `weft status counters`)
+handshakes:  1 failed (see `weft status counters`)
 
 PEER     NAME       STATE  PATH              UP      RECEIVED  SENT
 fd00::2  bob        up     203.0.113.5:4242  10m 0s  1.23 MB   999 B
@@ -351,6 +502,30 @@ handshake: 30s ago, by us
 up:        10m 0s
 received:  1.23 MB in 1000 packets, the last 1s ago
 sent:      999 B in 3 packets, the last 0s ago
+"
+        );
+    }
+
+    #[test]
+    fn all_counters() {
+        assert_eq!(
+            counters(&status()),
+            "\
+receive:
+  auth_failed  1
+  delivered    1000
+  firewall     3
+  rejected     1
+send:
+  not_unicast  5
+  sent         3
+UDP:
+  errors  2
+handshakes:
+  started  2
+handshakes failed:
+  no answer  1
+(counters that are 0 are left out)
 "
         );
     }

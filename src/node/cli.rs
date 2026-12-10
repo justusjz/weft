@@ -65,6 +65,9 @@ impl NodeArgs {
 enum StatusSection {
     /// Everything about one peer, by name or address
     Peer { peer: String },
+    /// The data plane's counters (mostly drops and why), conntrack and
+    /// handshakes
+    Counters,
 }
 
 #[derive(Subcommand)]
@@ -580,6 +583,8 @@ pub fn main() -> io::Result<()> {
             let text = match section {
                 None if json => json_text(&*status)?,
                 None => status::overview(&status, now),
+                Some(StatusSection::Counters) if json => json_text(&status.counters)?,
+                Some(StatusSection::Counters) => status::counters(&status),
                 Some(StatusSection::Peer { peer }) => {
                     let found = status::find(&status, &peer).ok_or_else(|| {
                         io::Error::new(io::ErrorKind::NotFound, format!("no peer {peer}"))

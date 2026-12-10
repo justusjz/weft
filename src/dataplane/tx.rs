@@ -136,41 +136,42 @@ pub(crate) fn write_send_header(header: &mut [u8], dst: UdpEndpoint, segment_siz
     }
 }
 
-/// Per-worker counters for the send path.
-#[derive(Default, Debug, PartialEq, Eq)]
-pub struct TxStats {
-    /// Datagrams encrypted (one per segment).
-    pub sent: u64,
-    /// Packets queued because there's no tunnel yet.
-    pub pending: u64,
-    /// Packets dropped because the pending queue was full or out of buffers.
-    pub pending_dropped: u64,
-    /// Invalid virtio-net header or IP packet.
-    pub malformed: u64,
-    /// Source address isn't one of ours.
-    pub bad_source: u64,
-    /// Neither IPv4 nor IPv6.
-    pub unsupported: u64,
-    /// To a multicast or broadcast address.
-    pub not_unicast: u64,
-    /// The tunnel is closed or reached its packet limit.
-    pub closed: u64,
-    /// Output buffer pool exhausted or output full.
-    pub no_space: u64,
-    pub control_dropped: u64,
-    /// Dropped by the outbound firewall.
-    pub firewall: u64,
-    /// Relayed tunnel, but no tunnel to its relay.
-    pub no_relay: u64,
-    /// Too large for the tunnel's path (see `Hop::payload_cap`): answered
-    /// with Packet Too Big (ICMPv4: Fragmentation Needed), or dropped if
-    /// it's an IPv4 superpacket that may be fragmented.
-    pub too_big: u64,
-    /// Packets fragmented for the tunnel's path: IPv4 packets into IPv4
-    /// fragments, IPv6 packets (or segments) into fragments of the tunnel.
-    pub fragmented: u64,
-    /// Rejections answered (also counted as `firewall`).
-    pub rejected: u64,
+crate::util::counters::counters! {
+    /// Per-worker counters for the send path, like `RxStats`.
+    pub struct TxStats, shared as SharedTxStats {
+        /// Datagrams encrypted (one per segment).
+        pub sent: u64,
+        /// Packets queued because there's no tunnel yet.
+        pub pending: u64,
+        /// Packets dropped because the pending queue was full or out of buffers.
+        pub pending_dropped: u64,
+        /// Invalid virtio-net header or IP packet.
+        pub malformed: u64,
+        /// Source address isn't one of ours.
+        pub bad_source: u64,
+        /// Neither IPv4 nor IPv6.
+        pub unsupported: u64,
+        /// To a multicast or broadcast address.
+        pub not_unicast: u64,
+        /// The tunnel is closed or reached its packet limit.
+        pub closed: u64,
+        /// Output buffer pool exhausted or output full.
+        pub no_space: u64,
+        pub control_dropped: u64,
+        /// Dropped by the outbound firewall.
+        pub firewall: u64,
+        /// Relayed tunnel, but no tunnel to its relay.
+        pub no_relay: u64,
+        /// Too large for the tunnel's path (see `Hop::payload_cap`): answered
+        /// with Packet Too Big (ICMPv4: Fragmentation Needed), or dropped if
+        /// it's an IPv4 superpacket that may be fragmented.
+        pub too_big: u64,
+        /// Packets fragmented for the tunnel's path: IPv4 packets into IPv4
+        /// fragments, IPv6 packets (or segments) into fragments of the tunnel.
+        pub fragmented: u64,
+        /// Rejections answered (also counted as `firewall`).
+        pub rejected: u64,
+    }
 }
 
 pub struct TxContext<'a, 'p> {

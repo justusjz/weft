@@ -7,7 +7,11 @@
 //! Times are seconds: ages relative to the snapshot (`*_ago`, `uptime`),
 //! expiries as Unix time.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
+
+use crate::dataplane::{rx::RxStats, tx::TxStats};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
@@ -18,6 +22,8 @@ pub struct Status {
     /// Over all tunnels since the start, including removed ones.
     #[serde(default)]
     pub traffic: Traffic,
+    #[serde(default)]
+    pub counters: Counters,
     /// Every peer we have or want a tunnel with, and our lighthouses and
     /// relays, ordered by address.
     pub peers: Vec<PeerStatus>,
@@ -35,6 +41,60 @@ pub struct NodeInfo {
     pub certificate_expires: u64,
     pub lighthouse: bool,
     pub relay: bool,
+}
+
+/// The node's counters since the start: mostly drops and their reasons.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Counters {
+    /// From UDP to TUN, over all workers (and the control thread).
+    pub receive: RxStats,
+    /// From TUN to UDP.
+    pub send: TxStats,
+    /// UDP messages sent (with GSO, several datagrams each), and sends
+    /// that failed (the datagrams are lost, e.g. on ENOBUFS).
+    pub udp_sent: u64,
+    pub udp_errors: u64,
+    /// Packets written to the TUN device, and writes that failed.
+    pub tun_written: u64,
+    pub tun_errors: u64,
+    pub conntrack: ConntrackCounters,
+    pub handshakes: HandshakeCounters,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConntrackCounters {
+    pub entries: u64,
+    pub max: u64,
+    /// Packets dropped because the table (or a peer's share) was full.
+    pub full: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HandshakeCounters {
+    /// Started by us, and tunnels established (either way, rekeys
+    /// included).
+    pub started: u64,
+    pub established: u64,
+    /// Ours that failed, by reason.
+    pub failed: BTreeMap<String, u64>,
+    /// Others' that we turned down or that didn't finish, by reason
+    /// (anyone can send message 1).
+    pub refused: BTreeMap<String, u64>,
+    /// Cookies sent while under load.
+    pub cookies_sent: u64,
+}
+
+impl HandshakeCounters {
+    pub fn fail(&mut self, reason: impl Into<String>) {
+        *self.failed.entry(reason.into()).or_default() += 1;
+    }
+
+    pub fn refuse(&mut self, reason: impl Into<String>) {
+        *self.refused.entry(reason.into()).or_default() += 1;
+    }
 }
 
 /// Datagrams through tunnels: header, encrypted payload with padding, and
