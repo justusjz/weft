@@ -11,7 +11,8 @@
 #    and rekeys, and pings pass; its config also gets a setting that needs
 #    a restart: B warns.
 # 5. B's config is broken: `weft reload` fails with the reason, and B
-#    keeps running with the old one.
+#    keeps running with the old one, and `weft status` shows both the
+#    last reload that worked and this one.
 #
 # Needs no root, only user namespaces:
 #
@@ -94,6 +95,7 @@ echo "this is not TOML" > b.toml
 echo "--- weft reload, broken config"
 "$BIN" reload --local-api "$WORK/b.sock" || echo "(exit status $?)"
 ping_b "5. broken config: the old one stays"
+echo "--- weft status (B): the reloads"; inb "$BIN" status --local-api "$WORK/b.sock" | grep -A3 "^reload"
 
 kill $A $WEFT_B 2>/dev/null || true
 kill $BPID 2>/dev/null || true

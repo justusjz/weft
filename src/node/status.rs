@@ -63,6 +63,14 @@ pub fn overview(status: &Status, now: u64, earlier: Option<&Earlier>) -> String 
     if !roles.is_empty() {
         let _ = writeln!(out, "serves as:   {}", roles.join(", "));
     }
+    if let Some(secs) = status.reloaded {
+        let _ = writeln!(out, "reloaded:    {}", ago(secs));
+    }
+    if let Some(failed) = &status.reload_failed {
+        // errors may span lines (TOML's point at the spot)
+        let error = failed.error.trim_end().replace('\n', "\n             ");
+        let _ = writeln!(out, "reload:      failed {}: {error}", ago(failed.ago));
+    }
     let t = &status.traffic;
     let total = earlier.and_then(|e| e.rates(Some(e.status.traffic), *t));
     let (received_rate, sent_rate) = total
@@ -646,6 +654,8 @@ mod tests {
                 },
                 ..FirewallStatus::default()
             },
+            reloaded: None,
+            reload_failed: None,
             peers: vec![
                 PeerStatus {
                     address: "fd00::2".into(),
@@ -695,6 +705,26 @@ fd00::2  bob        up     203.0.113.5:4242  10m 0s  1.23 MB   999 B
 fd00::9  - (relay)  down   -                 -       -         -
 "
         );
+    }
+
+    #[test]
+    fn reloads() {
+        let mut status = status();
+        status.reloaded = Some(3600);
+        status.reload_failed = Some(crate::controlplane::status::ReloadFailure {
+            ago: 60,
+            error: "TOML parse error at line 1\n  |\n1 | x\n".into(),
+        });
+        let text = super::overview(&status, 86_400 * 9, None);
+        assert!(text.contains(
+            "\
+serves as:   lighthouse
+reloaded:    1h 0m ago
+reload:      failed 1m 0s ago: TOML parse error at line 1
+               |
+             1 | x
+traffic:"
+        ));
     }
 
     #[test]

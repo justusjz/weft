@@ -26,9 +26,25 @@ pub struct Status {
     pub counters: Counters,
     #[serde(default)]
     pub firewall: FirewallStatus,
+    /// Seconds since the last reload that worked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reloaded: Option<u64>,
+    /// The last reload tried, if it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reload_failed: Option<ReloadFailure>,
     /// Every peer we have or want a tunnel with, and our lighthouses and
     /// relays, ordered by address.
     pub peers: Vec<PeerStatus>,
+}
+
+/// A reload that failed: the node runs with what it had before (or, if
+/// only applying the TUN device's settings failed, with the new
+/// configuration but the device's old MTU or routes).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReloadFailure {
+    /// Seconds since.
+    pub ago: u64,
+    pub error: String,
 }
 
 /// The node itself, from its certificate and configuration.

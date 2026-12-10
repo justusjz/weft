@@ -171,6 +171,7 @@ fn serve(link: &Link, node: &Node, answers: &Sender<Result<(), String>>) {
                     return;
                 }
             }
+            ToNode::Reloaded(result) => node.reloaded(result),
             ToNode::ReloadAnswer(result) => {
                 let _ = answers.try_send(result);
             }

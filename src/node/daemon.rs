@@ -229,6 +229,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
             device.apply(wanted)?;
             Ok(level)
         });
+        node.reloaded(reloaded.as_ref().map(|_| ()).map_err(ToString::to_string));
         match reloaded {
             Ok(level) => {
                 logging::set_level(level);

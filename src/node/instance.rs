@@ -598,6 +598,12 @@ impl Node {
             .map_err(|_| io::Error::other("the node has stopped"))
     }
 
+    /// Tell the node how a reload went, whether or not it got as far as
+    /// `reload` (e.g. a broken configuration file), for `weft status`.
+    pub fn reloaded(&self, result: Result<(), String>) {
+        let _ = self.commands.send(Command::Reloaded(result));
+    }
+
     /// A snapshot of the node and its peers, from the control thread.
     /// Fails if the node has stopped, or the control thread doesn't answer
     /// in time (e.g. busy with a long reload).

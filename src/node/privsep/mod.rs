@@ -51,6 +51,9 @@ pub enum ToNode {
     Reload(Box<Loaded>),
     /// The answer to the node's `ReloadRequest`.
     ReloadAnswer(Result<(), String>),
+    /// How a reload went, whoever asked (before the `ReloadAnswer`, if the
+    /// node did): for `weft status`.
+    Reloaded(Result<(), String>),
     /// Stop (send Close to the peers), and exit.
     Stop,
 }
@@ -189,6 +192,7 @@ impl Message for ToNode {
             ),
             ToNode::Reload(loaded) => message("reload", [("loaded", loaded.to_value()?)]),
             ToNode::ReloadAnswer(result) => message("reload_answer", error_field(result)),
+            ToNode::Reloaded(result) => message("reloaded", error_field(result)),
             ToNode::Stop => message("stop", []),
         })
     }
@@ -211,6 +215,7 @@ impl Message for ToNode {
             "reload_answer" => {
                 ToNode::ReloadAnswer(result_from(strict(value, &["type", "error"])?)?)
             }
+            "reloaded" => ToNode::Reloaded(result_from(strict(value, &["type", "error"])?)?),
             "stop" => {
                 strict(value, &["type"])?;
                 ToNode::Stop
@@ -509,6 +514,8 @@ mod tests {
             ToNode::Stop,
             ToNode::ReloadAnswer(Ok(())),
             ToNode::ReloadAnswer(Err("busy".into())),
+            ToNode::Reloaded(Ok(())),
+            ToNode::Reloaded(Err("bad".into())),
             ToNode::Reload(Box::new(loaded())),
         ] {
             let bytes = encode(&message).unwrap();

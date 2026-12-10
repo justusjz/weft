@@ -30,8 +30,8 @@ use crate::{
         sign::Fingerprint,
         status::{
             ConntrackCounters, Counters, FirewallStatus, HandshakeCounters, Hostmap, HostmapEntry,
-            NodeInfo, PeerState, PeerStatus, Registered, RelayConnection, RelayStatus, RuleStatus,
-            Status,
+            NodeInfo, PeerState, PeerStatus, Registered, RelayConnection, RelayStatus,
+            ReloadFailure, RuleStatus, Status,
         },
         token::TokenJar,
         transport::{self, HandshakeTransport, MAX_ENDPOINTS, ReassemblyBudget},
@@ -224,6 +224,9 @@ pub enum Command {
     },
     /// Close all tunnels (telling the peers), then stop.
     Shutdown,
+    /// A reload was tried (whether or not it got as far as `Reload`): for
+    /// `weft status`, with the reason if it failed.
+    Reloaded(Result<(), String>),
     /// Send a snapshot for `weft status`.
     Status(Sender<Status>),
     /// The same for `weft status hostmap` and `weft status relay`.
@@ -696,6 +699,10 @@ pub struct Control<'n, 'a> {
     /// What the rules let through since `rules_since` (the last reload).
     rule_counters: Arc<RuleCounters>,
     rules_since: Instant,
+    /// When the last reload worked, and when the last one failed if it was
+    /// the last one tried, with why.
+    reloaded: Option<Instant>,
+    reload_failed: Option<(Instant, String)>,
     /// The data plane's sinks, for their counters (see `watch_sinks`).
     udp_sinks: Vec<Arc<UdpSinkStats>>,
     tun_sinks: Vec<Arc<TunSinkStats>>,
@@ -766,6 +773,8 @@ impl<'n, 'a> Control<'n, 'a> {
             handshake_counters: HandshakeCounters::default(),
             rule_counters,
             rules_since: now,
+            reloaded: None,
+            reload_failed: None,
             udp_sinks: Vec::new(),
             tun_sinks: Vec::new(),
         };
@@ -880,6 +889,16 @@ impl<'n, 'a> Control<'n, 'a> {
                     Ok(Command::Shutdown) => {
                         self.shutdown(Instant::now());
                         return;
+                    }
+                    Ok(Command::Reloaded(result)) => {
+                        let now = Instant::now();
+                        match result {
+                            Ok(()) => {
+                                self.reloaded = Some(now);
+                                self.reload_failed = None;
+                            }
+                            Err(e) => self.reload_failed = Some((now, e)),
+                        }
                     }
                     Ok(Command::Status(answer)) => {
                         let _ = answer.try_send(self.status(Instant::now()));
@@ -3412,6 +3431,11 @@ impl<'n, 'a> Control<'n, 'a> {
             traffic: traffic.into(),
             counters: self.counters(),
             firewall: self.firewall_status(now),
+            reloaded: self.reloaded.map(seconds),
+            reload_failed: self.reload_failed.as_ref().map(|(at, e)| ReloadFailure {
+                ago: seconds(*at),
+                error: e.clone(),
+            }),
             peers,
         }
     }

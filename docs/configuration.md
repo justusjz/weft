@@ -647,6 +647,9 @@ fd00::2  b          up     10.9.0.2:4242  2h 1m  1.42 GB   25.8 GB
 fd00::9  - (relay)  down   -              -      -         -
 ```
 
+After a reload, a `reloaded` line shows when the last one that worked was; a `reload` line
+shows the last one tried if it failed, and why (the node keeps running with what it had).
+
 A peer is `up` with at least one tunnel, `connecting` while a handshake runs, `unreachable`
 after the last attempt failed, and `down` otherwise. `PATH` is where we send its packets: its
 address, or `relay <address>`. `RECEIVED` and `SENT` count since the peer's tunnels came up

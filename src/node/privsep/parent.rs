@@ -160,6 +160,8 @@ pub fn run(config_path: &Path) -> io::Result<()> {
                             if let Err(e) = &result {
                                 log::error!(error:% = e; "reload failed, keeping the current configuration");
                             }
+                            // whoever asked: the node keeps it for `weft status`
+                            let _ = link.send(&ToNode::Reloaded(result.clone()), &[]);
                             if asked == Asked::Node {
                                 let _ = link.send(&ToNode::ReloadAnswer(result), &[]);
                             }
