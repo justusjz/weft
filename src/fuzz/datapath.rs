@@ -264,8 +264,10 @@ impl Datapath {
             tick: self.tick,
             tun_offload: self.tun_offload,
             stats: &mut s.rx,
+            received: Default::default(),
         };
         handle_datagram(src, false, &mut datagram, &mut output, &mut gro, &mut ctx);
+        ctx.received.flush(ctx.table);
         drop(ctx.forward.take());
         let delivered: Vec<Vec<u8>> = output
             .records()

@@ -39,6 +39,13 @@ pub fn overview(status: &Status, now: u64) -> String {
     if !roles.is_empty() {
         let _ = writeln!(out, "serves as:   {}", roles.join(", "));
     }
+    let t = &status.traffic;
+    let _ = writeln!(
+        out,
+        "traffic:     received {}, sent {}",
+        bytes(t.received_bytes),
+        bytes(t.sent_bytes)
+    );
     if status.peers.is_empty() {
         out.push_str("\nno peers\n");
         return out;
@@ -52,8 +59,8 @@ pub fn overview(status: &Status, now: u64) -> String {
             state(peer.state).into(),
             peer.path.clone().unwrap_or_else(|| "-".into()),
             peer.up_for.map_or("-".into(), duration),
-            peer.received_ago.map_or("-".into(), ago),
-            peer.sent_ago.map_or("-".into(), ago),
+            peer.traffic.map_or("-".into(), |t| bytes(t.received_bytes)),
+            peer.traffic.map_or("-".into(), |t| bytes(t.sent_bytes)),
         ]);
     }
     out.push('\n');
@@ -110,8 +117,26 @@ pub fn peer(peer: &PeerStatus, now: u64) -> String {
         (peer.tunnels > 1).then(|| format!("{} (rekeying)", peer.tunnels)),
     );
     add("up", peer.up_for.map(duration));
-    add("received", peer.received_ago.map(ago));
-    add("sent", peer.sent_ago.map(ago));
+    let traffic = peer.traffic.unwrap_or_default();
+    let direction = |bytes_: u64, packets: u64, last: Option<u64>| {
+        let last = last.map_or(String::new(), |t| format!(", the last {}", ago(t)));
+        format!("{} in {packets} packets{last}", bytes(bytes_))
+    };
+    add(
+        "received",
+        peer.traffic.map(|_| {
+            direction(
+                traffic.received_bytes,
+                traffic.received_packets,
+                peer.received_ago,
+            )
+        }),
+    );
+    add(
+        "sent",
+        peer.traffic
+            .map(|_| direction(traffic.sent_bytes, traffic.sent_packets, peer.sent_ago)),
+    );
     let width = lines.iter().map(|(k, _)| k.len()).max().unwrap_or(0) + 1;
     let mut out = String::new();
     for (key, value) in lines {
@@ -176,6 +201,29 @@ fn expiry(unix: u64, now: u64) -> String {
     }
 }
 
+/// Bytes in decimal units, three significant digits.
+fn bytes(n: u64) -> String {
+    const UNITS: [&str; 6] = ["kB", "MB", "GB", "TB", "PB", "EB"];
+    if n < 1000 {
+        return format!("{n} B");
+    }
+    let mut value = n as f64;
+    let mut unit = 0;
+    value /= 1000.0;
+    while value >= 999.5 && unit + 1 < UNITS.len() {
+        value /= 1000.0;
+        unit += 1;
+    }
+    let digits = if value < 9.995 {
+        2
+    } else if value < 99.95 {
+        1
+    } else {
+        0
+    };
+    format!("{value:.digits$} {}", UNITS[unit])
+}
+
 fn ago(secs: u64) -> String {
     format!("{} ago", duration(secs))
 }
@@ -216,7 +264,7 @@ fn table<const N: usize>(out: &mut String, rows: &[[String; N]]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::controlplane::status::NodeInfo;
+    use crate::controlplane::status::{NodeInfo, Traffic};
 
     fn status() -> Status {
         Status {
@@ -229,6 +277,11 @@ mod tests {
                 certificate_expires: 86_400 * 10,
                 lighthouse: true,
                 ..NodeInfo::default()
+            },
+            traffic: Traffic {
+                received_bytes: 1_234_567,
+                sent_bytes: 999,
+                ..Traffic::default()
             },
             peers: vec![
                 PeerStatus {
@@ -243,6 +296,12 @@ mod tests {
                     handshake_ago: Some(30),
                     initiator: Some(true),
                     tunnels: 1,
+                    traffic: Some(Traffic {
+                        received_packets: 1000,
+                        received_bytes: 1_234_567,
+                        sent_packets: 3,
+                        sent_bytes: 999,
+                    }),
                     ..PeerStatus::default()
                 },
                 PeerStatus {
@@ -264,9 +323,10 @@ node:        alice (fd00::1/64)
 certificate: abababababababababababababababababababababababababababababababab
 expires:     1970-01-11 00:00:00 UTC (in 1d 0h)
 serves as:   lighthouse
+traffic:     received 1.23 MB, sent 999 B
 
 PEER     NAME       STATE  PATH              UP      RECEIVED  SENT
-fd00::2  bob        up     203.0.113.5:4242  10m 0s  1s ago    0s ago
+fd00::2  bob        up     203.0.113.5:4242  10m 0s  1.23 MB   999 B
 fd00::9  - (relay)  down   -                 -       -         -
 "
         );
@@ -289,10 +349,22 @@ addresses: fd00::2/64, 10.0.0.2/24
 path:      203.0.113.5:4242
 handshake: 30s ago, by us
 up:        10m 0s
-received:  1s ago
-sent:      0s ago
+received:  1.23 MB in 1000 packets, the last 1s ago
+sent:      999 B in 3 packets, the last 0s ago
 "
         );
+    }
+
+    #[test]
+    fn byte_counts() {
+        assert_eq!(bytes(0), "0 B");
+        assert_eq!(bytes(999), "999 B");
+        assert_eq!(bytes(1000), "1.00 kB");
+        assert_eq!(bytes(12_345), "12.3 kB");
+        assert_eq!(bytes(999_499), "999 kB");
+        assert_eq!(bytes(999_500), "1.00 MB");
+        assert_eq!(bytes(23_870_000_000), "23.9 GB");
+        assert_eq!(bytes(u64::MAX), "18.4 EB");
     }
 
     #[test]

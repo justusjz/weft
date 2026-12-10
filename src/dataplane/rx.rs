@@ -30,6 +30,7 @@ use crate::dataplane::{
     udp::{ECN_CE, ECN_NOT_ECT},
 };
 
+use arrayvec::ArrayVec;
 use crossbeam_channel::Sender;
 
 use crate::dataplane::{
@@ -120,6 +121,38 @@ pub struct RxContext<'a, 'p> {
     /// Which superpackets the TUN device takes, and so what is coalesced.
     pub tun_offload: TunOffload,
     pub stats: &'a mut RxStats,
+    /// What the tunnels received, until `Received::flush`.
+    pub received: Received,
+}
+
+/// Datagrams received per tunnel, added to the tunnels' counters once per
+/// work item rather than once per datagram (see
+/// `DataTunnel::count_received`). A few tunnels at a time: a relayed
+/// datagram counts for the tunnel to the relay and for the one inside.
+#[derive(Default)]
+pub struct Received(ArrayVec<(TunnelId, u64, u64), 4>);
+
+impl Received {
+    fn add(&mut self, table: &TunnelTable, id: TunnelId, bytes: usize) {
+        if let Some(entry) = self.0.iter_mut().find(|e| e.0 == id) {
+            entry.1 += 1;
+            entry.2 += bytes as u64;
+            return;
+        }
+        if self.0.is_full() {
+            let (id, packets, bytes) = self.0.remove(0);
+            table.with_id(id, |t| t.count_received(packets, bytes));
+        }
+        self.0.push((id, 1, bytes as u64));
+    }
+
+    /// Add everything to the tunnels' counters (a tunnel removed since
+    /// isn't counted anymore).
+    pub fn flush(&mut self, table: &TunnelTable) {
+        for (id, packets, bytes) in self.0.drain(..) {
+            table.with_id(id, |t| t.count_received(packets, bytes));
+        }
+    }
 }
 
 /// Process a work item of UDP messages and complete it in its pipeline.
@@ -153,6 +186,7 @@ pub fn handle_udp_work<'p>(work: Work<'_, 'p>, ctx: &mut RxContext<'_, 'p>) {
         }
     }
     ctx.stats.coalesced += gro.coalesced;
+    ctx.received.flush(ctx.table);
     // return the receive buffers to their pool before waiting in the ring
     drop(messages);
     let forward = ctx.forward.take();
@@ -215,7 +249,9 @@ pub(crate) fn handle_datagram(
             ctx.stats.relay_dropped += 1;
             return Ok(());
         }
+        let len = datagram.len();
         let payload = tunnel.open(datagram)?;
+        ctx.received.add(table, id, len);
         // a Probe asks for an answer along the path it came, but must not
         // move the tunnel there: the path may only work in one direction
         // (see "Path Migration" in docs/wire-format.md). It isn't data
@@ -870,6 +906,7 @@ mod tests {
             tick: 1,
             tun_offload: TunOffload::TcpUdp,
             stats: &mut s.stats,
+            received: Default::default(),
         };
         handle_udp_work(work, &mut ctx);
     }

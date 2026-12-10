@@ -15,6 +15,9 @@ pub struct Status {
     /// Seconds since the node started.
     pub uptime: u64,
     pub node: NodeInfo,
+    /// Over all tunnels since the start, including removed ones.
+    #[serde(default)]
+    pub traffic: Traffic,
     /// Every peer we have or want a tunnel with, and our lighthouses and
     /// relays, ordered by address.
     pub peers: Vec<PeerStatus>,
@@ -32,6 +35,28 @@ pub struct NodeInfo {
     pub certificate_expires: u64,
     pub lighthouse: bool,
     pub relay: bool,
+}
+
+/// Datagrams through tunnels: header, encrypted payload with padding, and
+/// tag, without UDP and IP headers. Keepalives and control messages
+/// count, and a relay's tunnel carries what it relays, too.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Traffic {
+    pub sent_packets: u64,
+    pub sent_bytes: u64,
+    pub received_packets: u64,
+    pub received_bytes: u64,
+}
+
+impl From<crate::dataplane::tunnel::Traffic> for Traffic {
+    fn from(t: crate::dataplane::tunnel::Traffic) -> Traffic {
+        Traffic {
+            sent_packets: t.sent_packets,
+            sent_bytes: t.sent_bytes,
+            received_packets: t.received_packets,
+            received_bytes: t.received_bytes,
+        }
+    }
 }
 
 /// Where a peer's tunnel stands.
@@ -106,6 +131,9 @@ pub struct PeerStatus {
     /// The newest tunnel's handshake.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handshake_ago: Option<u64>,
+    /// Since the peer's tunnels came up (see `up_for`), rekeys included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic: Option<Traffic>,
     /// The last packet of any kind (keepalives included), over all of the
     /// peer's tunnels.
     #[serde(default, skip_serializing_if = "Option::is_none")]

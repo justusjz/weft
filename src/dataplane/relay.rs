@@ -336,6 +336,7 @@ pub fn push_wrapped(
     disable_gso(header);
     datagram[PREFIX..PREFIX + inner.len()].copy_from_slice(inner);
     seal_for_relay(relay, kind, peer, datagram, inner.len(), counter);
+    relay.count_sent(len);
     relay.touch_tx(tick, true);
     true
 }

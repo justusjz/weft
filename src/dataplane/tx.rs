@@ -647,8 +647,10 @@ fn send_via(
         inner[HEADER_LEN..HEADER_LEN + packet.len()].copy_from_slice(packet);
         inner[HEADER_LEN + packet.len()..HEADER_LEN + padded].fill(0);
         tunnel.seal(counter, inner, relay.is_some());
+        tunnel.count_sent(inner_len);
         if let (Some((r, peer)), Some(rc)) = (relay, relay_counter) {
             seal_for_relay(r, FORWARD, peer, datagram, inner_len, rc);
+            r.count_sent(datagram_len);
         }
         return Some(1);
     }
@@ -746,6 +748,7 @@ fn send_via(
         stats.malformed += 1;
         return None;
     }
+    let (mut sent, mut relayed) = (0, 0);
     for (i, slot) in slots.iter_mut().enumerate() {
         let size = sizes[i];
         let padded = padded_len(size, cap);
@@ -757,9 +760,15 @@ fn send_via(
             &mut slot[prefix..prefix + len],
             relay.is_some(),
         );
+        sent += len;
         if let (Some((r, peer)), Some(rc)) = (relay, relay_counter) {
             seal_for_relay(r, FORWARD, peer, slot, len, rc + i as u64);
+            relayed += hop.datagram_len(len);
         }
+    }
+    tunnel.count_sent(sent);
+    if let Some((r, _)) = relay {
+        r.count_sent(relayed);
     }
     drop(slots);
     drop(records);
@@ -830,9 +839,11 @@ pub fn seal_payload_to(
         inner[HEADER_LEN..HEADER_LEN + payload.len()].copy_from_slice(payload);
         inner[HEADER_LEN + payload.len()..HEADER_LEN + padded].fill(0);
         tunnel.seal(counter, inner, matches!(hop, Hop::Relay { .. }));
+        tunnel.count_sent(inner_len);
         if let (Hop::Relay { relay, peer, .. }, Some(rc)) = (&hop, relay_counter) {
             disable_gso(header);
             seal_for_relay(relay, FORWARD, *peer, datagram, inner_len, rc);
+            relay.count_sent(datagram_len);
             relay.touch_tx(tick, true);
         }
         tunnel.touch_tx(tick, data);

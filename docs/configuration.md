@@ -640,17 +640,23 @@ node:        a (fd00::1/64)
 groups:      test
 certificate: e14a92f8435105e56829a0b6933f9a4523138469a923f5ac8bec600e2357db86
 expires:     2027-03-01 00:00:00 UTC (in 80d 13h)
+traffic:     received 1.42 GB, sent 25.8 GB
 
 PEER     NAME       STATE  PATH           UP     RECEIVED  SENT
-fd00::2  b          up     10.9.0.2:4242  2h 1m  0s ago    3s ago
+fd00::2  b          up     10.9.0.2:4242  2h 1m  1.42 GB   25.8 GB
 fd00::9  - (relay)  down   -              -      -         -
 ```
 
 A peer is `up` with at least one tunnel, `connecting` while a handshake runs, `unreachable`
 after the last attempt failed, and `down` otherwise. `PATH` is where we send its packets: its
-address, or `relay <address>`. `weft status peer <name or address>` shows everything about one
-peer: its certificate, the addresses it was last known at, path MTU, KEM suite, AEAD, whether the
-tunnel uses the PSK, and who started the last handshake.
+address, or `relay <address>`. `RECEIVED` and `SENT` count since the peer's tunnels came up
+(rekeys don't reset them); the `traffic` line counts since the node started. Both count the
+tunnels' datagrams without UDP and IP headers, but with Weft's own header, padding and
+authentication tag, and keepalives and control messages: a bit more than the packets inside.
+A relay's line includes what it relays for us. `weft status peer <name or address>` shows
+everything about one peer: its certificate, the addresses it was last known at, path MTU, KEM
+suite, AEAD, whether the tunnel uses the PSK, who started the last handshake, and packets and
+bytes each way, with how long ago the last one came and went.
 
 `--json` prints the node's answer (the local API's `{"command":"status"}`) instead. Its fields
 aren't stable yet: they may still change between releases.

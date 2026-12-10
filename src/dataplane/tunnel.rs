@@ -178,6 +178,8 @@ struct SendState {
     /// Hard limit: counters at or above this are never used, and reaching
     /// it closes the tunnel.
     max_packets: u64,
+    /// Bytes of the datagrams sent (see `Traffic`).
+    bytes: AtomicU64,
 }
 
 struct RecvState {
@@ -185,6 +187,30 @@ struct RecvState {
     replay: ReplayWindow,
     failed: AtomicU64,
     max_failed: u64,
+    /// Datagrams received (authenticated), and their bytes.
+    packets: AtomicU64,
+    bytes: AtomicU64,
+}
+
+/// What a tunnel carried, for `weft status`: its datagrams (header,
+/// encrypted payload with padding, tag; without the UDP and IP headers),
+/// keepalives and control messages included, and for a relay what it
+/// carries for others. Only grows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Traffic {
+    pub sent_packets: u64,
+    pub sent_bytes: u64,
+    pub received_packets: u64,
+    pub received_bytes: u64,
+}
+
+impl std::ops::AddAssign for Traffic {
+    fn add_assign(&mut self, other: Traffic) {
+        self.sent_packets += other.sent_packets;
+        self.sent_bytes += other.sent_bytes;
+        self.received_packets += other.received_packets;
+        self.received_bytes += other.received_bytes;
+    }
 }
 
 pub struct DataTunnel {
@@ -265,12 +291,15 @@ impl DataTunnel {
                 key: algorithm.key(&params.send_key),
                 counter: AtomicU64::new(0),
                 max_packets,
+                bytes: AtomicU64::new(0),
             }),
             recv: CachePadded::new(RecvState {
                 key: algorithm.key(&params.recv_key),
                 replay: ReplayWindow::new(),
                 failed: AtomicU64::new(0),
                 max_failed,
+                packets: AtomicU64::new(0),
+                bytes: AtomicU64::new(0),
             }),
             rx_activity: CachePadded::new(Activity::default()),
             tx_activity: CachePadded::new(Activity::default()),
@@ -396,6 +425,33 @@ impl DataTunnel {
             return None;
         }
         Some(start)
+    }
+
+    /// Count `bytes` of datagrams sent, once per batch: their number is
+    /// what `reserve_counters` handed out.
+    pub fn count_sent(&self, bytes: usize) {
+        self.send.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// Count datagrams received, once per batch (see `rx::Received`).
+    pub fn count_received(&self, packets: u64, bytes: u64) {
+        self.recv.packets.fetch_add(packets, Ordering::Relaxed);
+        self.recv.bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn traffic(&self) -> Traffic {
+        Traffic {
+            // burnt counters (the tunnel closed, the output was full) are
+            // few, and count as sent
+            sent_packets: self
+                .send
+                .counter
+                .load(Ordering::Relaxed)
+                .min(self.send.max_packets),
+            sent_bytes: self.send.bytes.load(Ordering::Relaxed),
+            received_packets: self.recv.packets.load(Ordering::Relaxed),
+            received_bytes: self.recv.bytes.load(Ordering::Relaxed),
+        }
     }
 
     /// Encrypt a data packet in place. `packet` must be laid out as

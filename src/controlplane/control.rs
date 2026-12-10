@@ -47,7 +47,7 @@ use crate::{
         tun::TunSink,
         tunnel::{
             DataTunnel, DataTunnelParams, OUTER_PACKET_TYPE_DATA, OUTER_PACKET_TYPE_PUNCH,
-            OVERHEAD as DATA_OVERHEAD, TunnelId,
+            OVERHEAD as DATA_OVERHEAD, Traffic, TunnelId,
         },
         tx::{
             FRAGMENT_SCRATCH, TxContext, TxStats, process_tun_message, seal_payload,
@@ -476,6 +476,8 @@ struct Peer {
     handshake_fragment: Option<usize>,
     /// Since when the peer has had at least one tunnel.
     up_since: Option<Instant>,
+    /// What its removed tunnels carried since then.
+    retired: Traffic,
 }
 
 impl Peer {
@@ -681,6 +683,8 @@ pub struct Control<'n, 'a> {
     claims: Claims,
     /// When the node started, for `status`.
     started: Instant,
+    /// What all removed tunnels carried.
+    retired: Traffic,
 }
 
 impl<'n, 'a> Control<'n, 'a> {
@@ -743,6 +747,7 @@ impl<'n, 'a> Control<'n, 'a> {
             aliases: HashMap::new(),
             claims: Claims::default(),
             started: now,
+            retired: Traffic::default(),
         };
         control.update_accepted_relays();
         control
@@ -2216,8 +2221,12 @@ impl<'n, 'a> Control<'n, 'a> {
             return;
         };
         let info = p.tunnels.swap_remove(index);
+        let traffic = info.tunnel.traffic();
+        self.retired += traffic;
+        p.retired += traffic;
         if p.tunnels.is_empty() {
             p.up_since = None;
+            p.retired = Traffic::default();
         }
         if let Some(remote) = info.tunnel.endpoint().remote() {
             if self.last_direct.len() >= MAX_LAST_DIRECT && !self.last_direct.contains_key(&peer) {
@@ -2296,6 +2305,7 @@ impl<'n, 'a> Control<'n, 'a> {
             tick: self.tick(now),
             tun_offload: self.shared.tun_offload,
             stats: &mut self.rx_stats,
+            received: Default::default(),
         };
         for mut packet in packets {
             // the ECN mark of early packets isn't kept
@@ -2308,6 +2318,7 @@ impl<'n, 'a> Control<'n, 'a> {
                 &mut ctx,
             );
         }
+        ctx.received.flush(ctx.table);
         // fragments among them: like a pipeline's drainer, with our own
         // reassembly
         let mut drainer = RxDrainer::new(&mut ctx);
@@ -3188,6 +3199,13 @@ impl<'n, 'a> Control<'n, 'a> {
                 status.handshake_ago = p.tunnels.iter().map(|t| seconds(t.established)).min();
                 status.received_ago = p.tunnels.iter().map(|t| ago(t.tunnel.last_rx())).min();
                 status.sent_ago = p.tunnels.iter().map(|t| ago(t.tunnel.last_tx())).min();
+                if !p.tunnels.is_empty() {
+                    let mut traffic = p.retired;
+                    for t in &p.tunnels {
+                        traffic += t.tunnel.traffic();
+                    }
+                    status.traffic = Some(traffic.into());
+                }
                 if let Some(t) = p.sending() {
                     let tbs = t.peer_certificate.tbs();
                     status.name = Some(tbs.name.clone());
@@ -3205,10 +3223,15 @@ impl<'n, 'a> Control<'n, 'a> {
                 status
             })
             .collect();
+        let mut traffic = self.retired;
+        for t in self.peers.values().flat_map(|p| &p.tunnels) {
+            traffic += t.tunnel.traffic();
+        }
         Status {
             version: env!("CARGO_PKG_VERSION").into(),
             uptime: seconds(self.started),
             node,
+            traffic: traffic.into(),
             peers,
         }
     }

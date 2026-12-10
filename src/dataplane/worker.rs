@@ -81,6 +81,7 @@ pub fn run<'a>(
                     tick,
                     tun_offload: shared.tun_offload,
                     stats: &mut rx,
+                    received: Default::default(),
                 },
             ),
             Some(MessageMeta::Tun) => handle_tun_work(

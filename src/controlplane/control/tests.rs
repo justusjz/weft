@@ -742,8 +742,10 @@ impl Sim {
                     tick,
                     tun_offload: TunOffload::TcpUdp,
                     stats: &mut node.rx,
+                    received: Default::default(),
                 };
                 handle_datagram(src, false, &mut datagram, &mut output, &mut gro, &mut ctx);
+                ctx.received.flush(ctx.table);
                 // as the pipeline's drainer would
                 let mut drainer = RxDrainer::new(&mut ctx);
                 let output = drainer.reassemble(&mut node.reassembly, output);
@@ -4190,4 +4192,80 @@ fn status_shows_the_node_and_its_peers() {
         .find(|p| p.address == "fd00::1")
         .unwrap();
     assert_eq!(a.initiator, Some(false));
+}
+
+/// Node `i`'s counts for its tunnels to node `j`, from its status.
+fn traffic(sim: &Sim, i: usize, j: usize) -> crate::controlplane::status::Traffic {
+    let peer = sim.nodes[j].overlay.to_canonical().to_string();
+    let status = sim.nodes[i].control.status(sim.now);
+    status
+        .peers
+        .iter()
+        .find(|p| p.address == peer)
+        .and_then(|p| p.traffic)
+        .expect("a tunnel")
+}
+
+#[test]
+fn both_sides_count_the_same_traffic() {
+    let mut sim = Sim::pair();
+    sim.send(0, 1, &[1; 1000]);
+    sim.advance(Duration::from_secs(1));
+    for _ in 0..10 {
+        sim.send(1, 0, &[2; 100]);
+    }
+    sim.advance(Duration::from_secs(1));
+    let (a, b) = (traffic(&sim, 0, 1), traffic(&sim, 1, 0));
+    assert_eq!(
+        (a.sent_packets, a.sent_bytes),
+        (b.received_packets, b.received_bytes)
+    );
+    assert_eq!(
+        (b.sent_packets, b.sent_bytes),
+        (a.received_packets, a.received_bytes)
+    );
+    assert!(a.sent_packets >= 1 && a.sent_bytes > 1000, "{a:?}");
+    assert!(b.sent_packets >= 10 && b.sent_bytes > 10 * 100, "{b:?}");
+    // the node's total is the one peer's
+    let total = sim.nodes[0].control.status(sim.now).traffic;
+    assert_eq!(total, a);
+}
+
+#[test]
+fn traffic_counts_survive_rekeys() {
+    let mut sim = Sim::pair_with(short_lifetime);
+    steady_traffic(
+        &mut sim,
+        Duration::from_secs(30),
+        Duration::from_millis(250),
+        true,
+    );
+    let before = traffic(&sim, 0, 1);
+    let tunnels = steady_traffic(
+        &mut sim,
+        Duration::from_secs(120),
+        Duration::from_millis(250),
+        true,
+    );
+    assert!(tunnels >= 2, "no rekey");
+    let (a, b) = (traffic(&sim, 0, 1), traffic(&sim, 1, 0));
+    // 480 more packets each way, at least
+    assert!(
+        a.sent_packets >= before.sent_packets + 480,
+        "{before:?} {a:?}"
+    );
+    assert!(
+        a.received_packets >= before.received_packets + 480,
+        "{before:?} {a:?}"
+    );
+    // what A sent arrived, through all the tunnels, except the Closes of
+    // expired tunnels, which cross B's own expiry of them
+    let late = sim.nodes[1].rx.unknown_tunnel + sim.nodes[1].rx.closed;
+    assert!(
+        b.received_packets <= a.sent_packets && a.sent_packets - b.received_packets <= late,
+        "{a:?} {b:?} {late}"
+    );
+    // the node's total still has what the removed tunnels carried
+    let total = sim.nodes[0].control.status(sim.now).traffic;
+    assert_eq!(total, a);
 }
