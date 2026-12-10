@@ -132,5 +132,5 @@ set up a network: create a CA, generate keys, sign certificates and run nodes. F
   external routes, reloading and logs.
 - [Wire Format and Protocol](wire-format.md): the handshake, the algorithms, data packets,
   relays and path MTU discovery, and the reasoning behind them.
-- [Security policy](https://github.com/justusjz/weft/blob/main/SECURITY.md): how to report a
+- [Security policy](SECURITY.md): how to report a
   vulnerability.

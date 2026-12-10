@@ -1,9 +1,10 @@
 # Security Policy
 
 Weft is young: it hasn't had an independent security review yet. Its handshake is proven secure in
-a symbolic Tamarin model (`verification/weft.spthy`), the code that handles what peers send is
-fuzzed, and it has been through several security reviews of our own. Reports are very welcome,
-and so are fixes.
+a symbolic Tamarin model
+([verification/weft.spthy](https://github.com/justusjz/weft/blob/main/verification/weft.spthy)),
+the code that handles what peers send is fuzzed, and it has been through several security reviews
+of our own. Reports are very welcome, and so are fixes.
 
 ## Reporting a vulnerability
 
