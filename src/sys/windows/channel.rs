@@ -59,7 +59,7 @@ pub struct NodeEnd {
 }
 
 /// A new anonymous pipe: its read and write ends, not inherited.
-fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
+pub(super) fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
     let (mut read, mut write) = (ptr::null_mut(), ptr::null_mut());
     // SAFETY: live values to write to; no security attributes (so not
     // inheritable), and room for the messages but the first

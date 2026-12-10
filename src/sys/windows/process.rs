@@ -7,6 +7,11 @@
 //! configuration), no other processes. It gets the network capabilities to
 //! use sockets, and everything else from the parent. A job object ends it
 //! with the parent, and allows it no processes of its own.
+//!
+//! The node gets no console: attached to ours, it could read what's typed
+//! there (an administrator's, typically), change the console's modes, and
+//! send escape sequences to the terminal. Its standard error is a pipe
+//! instead, whose lines we pass on to ours, escaped (`logging::relay`).
 
 use std::{
     ffi::OsStr,
@@ -18,6 +23,7 @@ use std::{
     },
     process::ExitStatus,
     ptr,
+    thread::{self, JoinHandle},
 };
 
 use windows_sys::Win32::{
@@ -40,10 +46,9 @@ use windows_sys::Win32::{
         },
         Memory::{LMEM_FIXED, LocalAlloc},
         Threading::{
-            CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, CreateProcessW,
-            EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, INFINITE,
-            InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-            PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+            CREATE_SUSPENDED, CreateProcessW, DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT,
+            GetCurrentProcess, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
+            LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
             PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
             PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ResumeThread,
             STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
@@ -52,7 +57,8 @@ use windows_sys::Win32::{
     },
 };
 
-use super::channel::{Channel, NodeEnd};
+use super::channel::{Channel, NodeEnd, pipe};
+use crate::node::logging;
 
 /// ERROR_ALREADY_EXISTS as an HRESULT.
 const HRESULT_ALREADY_EXISTS: i32 = 0x8007_00b7_u32 as i32;
@@ -75,6 +81,8 @@ pub struct Child {
     process: OwnedHandle,
     // ends the node when closed (with us, at the latest)
     _job: OwnedHandle,
+    // passes the node's standard error on to ours, until the node ends
+    relay: Option<JoinHandle<()>>,
 }
 
 impl Child {
@@ -95,6 +103,10 @@ impl Child {
         // SAFETY: as above, and a live value to write to
         if unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) } == 0 {
             return Err(io::Error::last_os_error());
+        }
+        // its last lines (an error, typically), before we go on
+        if let Some(relay) = self.relay.take() {
+            let _ = relay.join();
         }
         Ok(ExitStatus::from_raw(code))
     }
@@ -232,8 +244,9 @@ fn inheritable(handle: HANDLE) -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(copy) })
 }
 
-/// Start the node, with `end` as its standard input and output, and our
-/// standard error as its own; `channel` learns its process.
+/// Start the node, with `end` as its standard input and output, and a pipe
+/// as its standard error, relayed to ours (if we have one); `channel`
+/// learns its process.
 pub fn spawn_node(end: NodeEnd, channel: &mut Channel) -> io::Result<Child> {
     let exe = std::env::current_exe()?;
     let (container, capabilities) = sids()?;
@@ -258,10 +271,13 @@ pub fn spawn_node(end: NodeEnd, channel: &mut Channel) -> io::Result<Child> {
     drop(end);
     // SAFETY: no preconditions
     let our_stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
-    let stderr = if our_stderr.is_null() || our_stderr as isize == -1 {
-        None
+    // never our own standard error (a console, possibly): a pipe, whose
+    // other end we read
+    let (relayed, stderr) = if our_stderr.is_null() || our_stderr as isize == -1 {
+        (None, None)
     } else {
-        Some(inheritable(our_stderr)?)
+        let (read, write) = pipe()?;
+        (Some(read), Some(inheritable(write.as_raw_handle())?))
     };
     let mut handles: Vec<HANDLE> = vec![stdin.as_raw_handle(), stdout.as_raw_handle()];
     handles.extend(stderr.as_ref().map(|h| h.as_raw_handle()));
@@ -351,7 +367,8 @@ pub fn spawn_node(end: NodeEnd, channel: &mut Channel) -> io::Result<Child> {
             ptr::null(),
             ptr::null(),
             1,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP,
+            // no console: neither ours nor one of its own
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | DETACHED_PROCESS,
             ptr::null(),
             ptr::null(),
             &startup.StartupInfo,
@@ -379,6 +396,8 @@ pub fn spawn_node(end: NodeEnd, channel: &mut Channel) -> io::Result<Child> {
             OwnedHandle::from_raw_handle(info.hThread),
         )
     };
+    // only the node writes to the pipe now, so that it ends with the node
+    drop(stderr);
     let started = (|| {
         let job = job()?;
         // SAFETY: a job and a process handle of ours
@@ -393,7 +412,27 @@ pub fn spawn_node(end: NodeEnd, channel: &mut Channel) -> io::Result<Child> {
         Ok(job)
     })();
     match started {
-        Ok(job) => Ok(Child { process, _job: job }),
+        Ok(job) => {
+            let relay = relayed
+                .map(|read| {
+                    thread::Builder::new()
+                        .name("node stderr".into())
+                        .spawn(move || logging::relay(std::fs::File::from(read)))
+                })
+                .transpose();
+            match relay {
+                Ok(relay) => Ok(Child {
+                    process,
+                    _job: job,
+                    relay,
+                }),
+                Err(e) => {
+                    // SAFETY: a process handle of ours
+                    unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+                    Err(e)
+                }
+            }
+        }
         Err(e) => {
             // SAFETY: a process handle of ours
             unsafe { TerminateProcess(process.as_raw_handle(), 1) };

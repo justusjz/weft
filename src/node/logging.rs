@@ -131,6 +131,57 @@ fn escape_into(out: &mut String, text: &str) {
     }
 }
 
+/// The longest line `relay` passes on in one piece; longer ones are split.
+#[cfg(any(windows, test))]
+const MAX_RELAYED_LINE: usize = 4096;
+
+/// In the parent: pass the node's standard error (`from`, a pipe) on to
+/// ours, line by line, with control characters escaped, until the node
+/// closes it. The node doesn't get our console or terminal: it could read
+/// what's typed there, or send escape sequences to the terminal.
+#[cfg(windows)]
+pub fn relay(from: impl io::Read) {
+    // one write per line, as the logger does
+    relay_into(from, |line| {
+        let _ = io::stderr().lock().write_all(line);
+    });
+}
+
+#[cfg(any(windows, test))]
+fn relay_into(mut from: impl io::Read, mut write_line: impl FnMut(&[u8])) {
+    let mut pending: Vec<u8> = Vec::with_capacity(MAX_RELAYED_LINE);
+    let mut buffer = [0u8; 4096];
+    let mut pass_on = |bytes: &[u8]| {
+        let mut line = String::with_capacity(bytes.len() + 1);
+        escape_into(&mut line, &String::from_utf8_lossy(bytes));
+        line.push('\n');
+        write_line(line.as_bytes());
+    };
+    loop {
+        let n = match from.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        for &byte in &buffer[..n] {
+            if byte == b'\n' {
+                pass_on(&pending);
+                pending.clear();
+            } else {
+                pending.push(byte);
+                if pending.len() == MAX_RELAYED_LINE {
+                    pass_on(&pending);
+                    pending.clear();
+                }
+            }
+        }
+    }
+    if !pending.is_empty() {
+        pass_on(&pending);
+    }
+}
+
 /// RFC 3339 in UTC, with milliseconds.
 fn timestamp(t: SystemTime) -> String {
     let since = t.duration_since(UNIX_EPOCH).unwrap_or_default();
@@ -194,6 +245,35 @@ mod tests {
             line,
             r#" peer=fd00::2 reason="no answer" empty="" q="a \"b\"\nc" n=3"#
         );
+    }
+
+    fn relayed(input: &[u8]) -> String {
+        let mut out = Vec::new();
+        relay_into(input, |line| out.extend_from_slice(line));
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn relayed_lines_are_escaped() {
+        assert_eq!(relayed(b"a line\nanother\n"), "a line\nanother\n");
+        // escape sequences, a carriage return, a C1 control, bad UTF-8
+        assert_eq!(
+            relayed(b"\x1b]52;c;cHduZWQ=\x07 x\r\n\xc2\x9b2J \xff\n"),
+            "\\u{1b}]52;c;cHduZWQ=\\u{7} x\\u{d}\n\\u{9b}2J \u{fffd}\n"
+        );
+        // the last line, without a newline
+        assert_eq!(relayed(b"a\nlast"), "a\nlast\n");
+        assert_eq!(relayed(b""), "");
+    }
+
+    #[test]
+    fn long_relayed_lines_are_split() {
+        let input = vec![b'x'; MAX_RELAYED_LINE * 2 + 1];
+        let out = relayed(&input);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].len(), MAX_RELAYED_LINE);
+        assert_eq!(lines[2], "x");
     }
 
     #[test]
