@@ -98,7 +98,12 @@ impl Device {
         vec![self.fd.as_fd()]
     }
 
-    pub fn read(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+    /// The reader of the queue: nothing to keep, the kernel has it.
+    pub fn reader(&self) -> Reader {
+        Reader(())
+    }
+
+    pub fn read(&self, _: &mut Reader, buf: &mut [u8]) -> io::Result<Option<usize>> {
         let mut family = [0u8; 4];
         loop {
             let mut slices = [IoSliceMut::new(&mut family), IoSliceMut::new(buf)];
@@ -151,6 +156,9 @@ impl Device {
         }
     }
 }
+
+/// The reader of a queue (see `Device::reader`).
+pub struct Reader(());
 
 impl AsFd for Device {
     fn as_fd(&self) -> BorrowedFd<'_> {

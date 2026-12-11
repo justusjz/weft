@@ -39,6 +39,7 @@ use windows_sys::{
     core::GUID,
 };
 
+pub use super::rings::Reader;
 use super::{
     event::StopEvent,
     ipconfig,
@@ -110,8 +111,13 @@ impl Device {
         self.rings.handles().into()
     }
 
-    pub fn read(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
-        self.rings.read(buf)
+    /// The one reader of the queue (see `Rings::reader`).
+    pub fn reader(&self) -> Reader {
+        self.rings.reader()
+    }
+
+    pub fn read(&self, reader: &mut Reader, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        self.rings.read(reader, buf)
     }
 
     /// Write one packet. If the ring is full, it's dropped, like a write

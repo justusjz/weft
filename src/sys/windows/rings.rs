@@ -13,15 +13,16 @@
 //! receive ring is the other way around. The driver locks the section's
 //! pages when the rings are registered, so they stay valid for it as long
 //! as the device file they were registered on is open, whoever maps them.
+//!
+//! No lock on either side: the send ring has one reader, which owns its
+//! position (`Reader`), and the receive ring's writers reserve and publish
+//! their packets without waiting for each other (`RingWriters`).
 
 use std::{
     io,
     os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
     ptr, slice,
-    sync::{
-        Mutex,
-        atomic::{AtomicI32, AtomicU32, Ordering, fence},
-    },
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering, fence},
 };
 
 use windows_sys::Win32::{
@@ -37,6 +38,7 @@ use windows_sys::Win32::{
 };
 
 use super::event::{StopEvent, new_event};
+use crate::util::ring_writers::RingWriters;
 
 /// The data of each ring (Wintun allows 128 KiB to 64 MiB, a power of
 /// two): about 6000 full-sized packets, like WireGuard's.
@@ -111,16 +113,16 @@ impl Ring {
     }
 
     /// The data at `offset`, `len` bytes, where `offset < CAPACITY` and
-    /// `len <= 4 + MAX_PACKET` (so within the slack).
+    /// `len <= align(4 + MAX_PACKET)` (so within the slack).
     fn data(&self, offset: u32, len: usize) -> *mut u8 {
-        debug_assert!(offset < CAPACITY && len <= 4 + MAX_PACKET);
+        debug_assert!(offset < CAPACITY && len <= align(4 + MAX_PACKET));
         // SAFETY: within the ring, by the above
         unsafe { self.base.add(HEADER + offset as usize) }
     }
 }
 
-/// The rings, mapped in this process: read and written from any thread
-/// (one at a time each way).
+/// The rings, mapped in this process: read by the one `Reader`, written
+/// from any thread.
 pub struct Rings {
     section: OwnedHandle,
     /// Set by the driver when the send ring's tail moved: a packet to read.
@@ -129,17 +131,18 @@ pub struct Rings {
     written: OwnedHandle,
     send: Ring,
     receive: Ring,
-    /// Our next packet in the send ring.
-    head: Mutex<u32>,
-    /// Where our next packet goes in the receive ring.
-    tail: Mutex<u32>,
+    /// Whether the send ring's `Reader` was taken.
+    reader: AtomicBool,
+    /// Where the receive ring's packets go.
+    writers: RingWriters,
     // last: the rings point into it
     _view: View,
 }
 
 // SAFETY: the rings' memory is only accessed through the atomics in their
-// headers and, for the data, under `head` or `tail`, by the protocol only
-// where the driver doesn't; the handles are thread-safe objects
+// headers and, for the data, by the one `Reader` or in space a writer
+// reserved, by the protocol only where the driver doesn't; the handles are
+// thread-safe objects
 unsafe impl Send for Rings {}
 // SAFETY: as above
 unsafe impl Sync for Rings {}
@@ -184,23 +187,39 @@ impl Rings {
             return Err(io::Error::last_os_error());
         }
         let base = view.Value as *mut u8;
-        let rings = Rings {
+        let receive = Ring {
+            // SAFETY: the second ring, inside the view
+            base: unsafe { base.add(RING) },
+        };
+        // where the receive ring is now (new ones: at the start), or
+        // anywhere if the driver closed it (then nothing is written)
+        let tail = receive.tail().load(Ordering::Acquire) & (CAPACITY - 1);
+        Ok(Rings {
             section,
             readable,
             written,
             send: Ring { base },
-            // SAFETY: the second ring, inside the view
-            receive: Ring {
-                base: unsafe { base.add(RING) },
-            },
-            head: Mutex::new(0),
-            tail: Mutex::new(0),
+            receive,
+            reader: AtomicBool::new(false),
+            writers: RingWriters::new(CAPACITY, tail),
             _view: View(view),
-        };
-        // where the rings are now (new ones: at the start)
-        *rings.head.lock().unwrap() = rings.send.head().load(Ordering::Acquire);
-        *rings.tail.lock().unwrap() = rings.receive.tail().load(Ordering::Acquire);
-        Ok(rings)
+        })
+    }
+
+    /// The send ring's one reader, where the ring is now.
+    ///
+    /// # Panics
+    ///
+    /// If it was taken before.
+    pub fn reader(&self) -> Reader {
+        assert!(
+            !self.reader.swap(true, Ordering::Relaxed),
+            "a Wintun ring has one reader"
+        );
+        Reader {
+            head: self.send.head().load(Ordering::Acquire) & (CAPACITY - 1),
+            ring: self.send.base as usize,
+        }
     }
 
     /// The section and the events, to hand the rings to another process.
@@ -249,10 +268,15 @@ impl Rings {
         Ok(())
     }
 
-    /// Read one packet into `buf`: its length (0 if it didn't fit, and was
-    /// dropped), or `None` if there is none right now.
-    pub fn read(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
-        let mut head = self.head.lock().unwrap_or_else(|e| e.into_inner());
+    /// Read one packet into `buf`, with the reader `reader` took: its
+    /// length (0 if it didn't fit, and was dropped), or `None` if there is
+    /// none right now.
+    pub fn read(&self, reader: &mut Reader, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        assert_eq!(
+            reader.ring, self.send.base as usize,
+            "a reader of other rings"
+        );
+        let head = &mut reader.head;
         let tail = self.send.tail().load(Ordering::Acquire);
         if tail >= CAPACITY {
             return Err(gone());
@@ -286,27 +310,29 @@ impl Rings {
         Ok(Some(n))
     }
 
-    /// Write one packet, given in pieces. Dropped if the ring is full, like
-    /// a write to a full TUN queue on Linux.
+    /// Write one packet, given in pieces, from any thread. Dropped if the
+    /// ring is full, like a write to a full TUN queue on Linux.
     pub fn write(&self, pieces: &[&[u8]]) -> bool {
         let len: usize = pieces.iter().map(|p| p.len()).sum();
         if len == 0 || len > MAX_PACKET {
             return false;
         }
         let total = align(4 + len) as u32;
-        let mut tail = self.tail.lock().unwrap_or_else(|e| e.into_inner());
-        let head = self.receive.head().load(Ordering::Acquire);
-        if head >= CAPACITY || *tail >= CAPACITY {
+        // the driver closes a ring by moving its head beyond the capacity
+        if self.receive.head().load(Ordering::Relaxed) >= CAPACITY {
             return false;
         }
-        let space = head.wrapping_sub(*tail).wrapping_sub(4) & (CAPACITY - 1);
-        if total > space {
+        // (masked: if the driver closes the ring now, what we write is
+        // never read, but stays in the ring)
+        let head = || self.receive.head().load(Ordering::Acquire) & (CAPACITY - 1);
+        let Some(reservation) = self.writers.reserve(total, head) else {
             return false;
-        }
-        let at = self.receive.data(*tail, total as usize);
-        // SAFETY: free space in the ring (the driver doesn't read past the
-        // tail), `total` bytes from `at`, within the slack if they pass the
-        // data's end
+        };
+        let at = self.receive.data(reservation.offset, total as usize);
+        // SAFETY: space in the ring reserved for us alone (the driver
+        // doesn't read past the tail, which we don't move past it until
+        // we're done), `total` bytes from `at`, within the slack if they
+        // pass the data's end
         unsafe {
             (at as *mut u32).write_unaligned(len as u32);
             let mut offset = 4;
@@ -315,13 +341,18 @@ impl Rings {
                 offset += piece.len();
             }
         }
-        *tail = (*tail + total) & (CAPACITY - 1);
-        self.receive.tail().store(*tail, Ordering::Release);
-        // the driver checks the tail again after saying it waits
-        fence(Ordering::SeqCst);
-        if self.receive.alertable().load(Ordering::Acquire) != 0 {
-            // SAFETY: a live event
-            unsafe { SetEvent(self.written.as_raw_handle()) };
+        let published = self.writers.done(reservation, |tail| {
+            self.receive.tail().store(tail, Ordering::Release);
+        });
+        // if another writer published our packet, it wakes the driver
+        if published {
+            // the driver checks the tail again after saying it waits: it
+            // sees the tail, or we its "alertable"
+            fence(Ordering::SeqCst);
+            if self.receive.alertable().load(Ordering::Acquire) != 0 {
+                // SAFETY: a live event
+                unsafe { SetEvent(self.written.as_raw_handle()) };
+            }
         }
         true
     }
@@ -335,6 +366,14 @@ impl Rings {
         }
         Ok(())
     }
+}
+
+/// The send ring's one reader (see `Rings::reader`): our position in it.
+pub struct Reader {
+    /// Where our next packet is.
+    head: u32,
+    /// The rings it reads.
+    ring: usize,
 }
 
 fn gone() -> io::Error {
@@ -387,15 +426,16 @@ mod tests {
     fn packets_both_ways_and_across_processes() {
         let rings = Rings::new().unwrap();
         let driver = Driver(&rings);
+        let mut reader = rings.reader();
         let mut buf = [0u8; 2000];
-        assert_eq!(rings.read(&mut buf).unwrap(), None);
+        assert_eq!(rings.read(&mut reader, &mut buf).unwrap(), None);
         driver.send(b"hello");
         driver.send(&[7; 1500]);
-        assert_eq!(rings.read(&mut buf).unwrap(), Some(5));
+        assert_eq!(rings.read(&mut reader, &mut buf).unwrap(), Some(5));
         assert_eq!(&buf[..5], b"hello");
         // too big for the buffer: dropped, read as empty
-        assert_eq!(rings.read(&mut buf[..100]).unwrap(), Some(0));
-        assert_eq!(rings.read(&mut buf).unwrap(), None);
+        assert_eq!(rings.read(&mut reader, &mut buf[..100]).unwrap(), Some(0));
+        assert_eq!(rings.read(&mut reader, &mut buf).unwrap(), None);
 
         assert!(rings.write(&[b"ab", b"c"]));
         assert!(!rings.write(&[]));
@@ -407,8 +447,9 @@ mod tests {
         // first left them
         let [section, readable, written] = rings.handles().map(|h| h.try_clone_to_owned().unwrap());
         let other = Rings::from_handles(section, readable, written).unwrap();
+        let mut other_reader = other.reader();
         driver.send(b"to the other");
-        assert_eq!(other.read(&mut buf).unwrap(), Some(12));
+        assert_eq!(other.read(&mut other_reader, &mut buf).unwrap(), Some(12));
         assert!(other.write(&[b"back"]));
         assert_eq!(driver.receive().unwrap(), b"back");
     }
@@ -429,24 +470,89 @@ mod tests {
             assert_eq!(driver.receive().unwrap().len(), MAX_PACKET);
             assert!(rings.write(&[&packet]));
         }
+        let mut reader = rings.reader();
         let mut buf = vec![0u8; MAX_PACKET];
         for _ in 0..3 * written {
             driver.send(&packet[..1400]);
-            assert_eq!(rings.read(&mut buf).unwrap(), Some(1400));
+            assert_eq!(rings.read(&mut reader, &mut buf).unwrap(), Some(1400));
         }
     }
 
     #[test]
     fn a_corrupt_or_closed_ring() {
         let rings = Rings::new().unwrap();
+        let mut reader = rings.reader();
         let mut buf = [0u8; 100];
         // a size larger than what's there
         // SAFETY: a test, writing where the driver would
         unsafe { (rings.send.data(0, 4) as *mut u32).write_unaligned(1000) };
         rings.send.tail().store(8, Ordering::Release);
-        assert!(rings.read(&mut buf).is_err());
+        assert!(rings.read(&mut reader, &mut buf).is_err());
         // the driver closes a ring by setting its tail beyond the capacity
         rings.send.tail().store(u32::MAX, Ordering::Release);
-        assert!(rings.read(&mut buf).is_err());
+        assert!(rings.read(&mut reader, &mut buf).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "one reader")]
+    fn one_reader() {
+        let rings = Rings::new().unwrap();
+        let _reader = rings.reader();
+        rings.reader();
+    }
+
+    /// Several threads write numbered packets while the driver reads
+    /// them: each arrives whole, in its writer's order; those that didn't
+    /// fit are dropped.
+    #[test]
+    fn writers_at_once() {
+        const WRITERS: u32 = 4;
+        const PACKETS: u32 = 20_000;
+        let rings = Rings::new().unwrap();
+        let driver = Driver(&rings);
+        let finished = AtomicU32::new(0);
+        let written = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            for writer in 0..WRITERS {
+                let (rings, finished, written) = (&rings, &finished, &written);
+                scope.spawn(move || {
+                    for n in 0..PACKETS {
+                        // (writer, n), then filler: 8 to 8 + 4000 bytes
+                        let len = 8 + (n * 31 + writer * 7) as usize % 4000;
+                        let mut packet = vec![(n % 251) as u8; len];
+                        packet[..4].copy_from_slice(&writer.to_le_bytes());
+                        packet[4..8].copy_from_slice(&n.to_le_bytes());
+                        if rings.write(&[&packet[..5], &packet[5..]]) {
+                            written.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    finished.fetch_add(1, Ordering::Release);
+                });
+            }
+            let mut last = [None; WRITERS as usize];
+            let mut received = 0;
+            loop {
+                let done = finished.load(Ordering::Acquire) == WRITERS;
+                let Some(packet) = driver.receive() else {
+                    if done {
+                        break;
+                    }
+                    std::thread::yield_now();
+                    continue;
+                };
+                let writer = u32::from_le_bytes(packet[..4].try_into().unwrap()) as usize;
+                let n = u32::from_le_bytes(packet[4..8].try_into().unwrap());
+                assert_eq!(
+                    packet.len(),
+                    8 + (n * 31 + writer as u32 * 7) as usize % 4000
+                );
+                assert!(packet[8..].iter().all(|&b| b == (n % 251) as u8), "torn");
+                assert!(last[writer].is_none_or(|last| n > last), "out of order");
+                last[writer] = Some(n);
+                received += 1;
+            }
+            assert_eq!(received, written.load(Ordering::Relaxed));
+            assert!(received > 0);
+        });
     }
 }

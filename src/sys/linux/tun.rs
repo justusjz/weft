@@ -46,7 +46,12 @@ impl Device {
         vec![self.as_fd()]
     }
 
-    pub fn read(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+    /// The reader of the queue: nothing to keep, the kernel has it.
+    pub fn reader(&self) -> Reader {
+        Reader(())
+    }
+
+    pub fn read(&self, _: &mut Reader, buf: &mut [u8]) -> io::Result<Option<usize>> {
         loop {
             match nix::unistd::read(self, buf) {
                 Ok(n) => return Ok(Some(n)),
@@ -89,6 +94,9 @@ impl Device {
         }
     }
 }
+
+/// The reader of a queue (see `Device::reader`).
+pub struct Reader(());
 
 impl AsFd for Device {
     fn as_fd(&self) -> BorrowedFd<'_> {

@@ -21,7 +21,7 @@ use std::{
     os::fd::{AsRawFd, OwnedFd},
 };
 
-pub use crate::sys::unix::bsd_tun::{Device, add_route, delete_route, set_mtu};
+pub use crate::sys::unix::bsd_tun::{Device, Reader, add_route, delete_route, set_mtu};
 use crate::{
     sys::{
         tun::Created,

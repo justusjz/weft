@@ -33,7 +33,7 @@ use crate::dataplane::{
     segment::checksum,
     vnet::{VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_LEN, VirtioNetHdr},
 };
-use crate::sys::tun::{self, Device};
+use crate::sys::tun::{self, Device, Reader};
 use crate::util::prefix::Prefix;
 use crate::util::stop::Stop;
 use crate::util::work_queue;
@@ -124,6 +124,8 @@ pub fn create_device(
 /// work items to the work queue, in order through its pipeline.
 pub struct TunInput<'n, 'a> {
     device: Arc<TunDevice>,
+    /// The device's one reader: this thread's.
+    reader: Reader,
     pool: &'a BufferPool,
     pipeline: &'n Pipeline<'a>,
     producer: PipelineProducer<'a>,
@@ -144,6 +146,7 @@ impl<'n, 'a> TunInput<'n, 'a> {
         stop: &'n Stop,
     ) -> TunInput<'n, 'a> {
         TunInput {
+            reader: device.device.reader(),
             device,
             pool,
             pipeline,
@@ -232,7 +235,11 @@ impl<'n, 'a> TunInput<'n, 'a> {
         } else {
             VIRTIO_NET_HDR_LEN
         };
-        let Some(n) = self.device.device.read(&mut buf.spare_mut()[offset..])? else {
+        let Some(n) = self
+            .device
+            .device
+            .read(&mut self.reader, &mut buf.spare_mut()[offset..])?
+        else {
             return Ok(None);
         };
         buf.spare_mut()[..offset].fill(0);

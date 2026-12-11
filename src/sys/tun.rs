@@ -1,10 +1,13 @@
 //! TUN devices: the system calls behind `dataplane::tun`.
 //!
 //! Each backend offers `Device`, one queue of a TUN device, with:
-//! - `read(buf)`: read one packet into `buf` without blocking: its length,
-//!   or `None` if there is none right now
-//! - `write(pieces)`: write one packet, given in pieces (at most 3);
-//!   returns whether it was written (a packet that can't be is dropped)
+//! - `reader()`: the queue's one `Reader`, for the thread that reads it
+//!   (on Windows, its position in the ring; a second one panics)
+//! - `read(reader, buf)`: read one packet into `buf` without blocking: its
+//!   length, or `None` if there is none right now
+//! - `write(pieces)`: write one packet, given in pieces (at most 3), from
+//!   any thread, without waiting for another; returns whether it was
+//!   written (a packet that can't be is dropped)
 //! - `wait_readable(stop)`: wait until a packet may be waiting, or `stop`
 //!   is set
 //!
@@ -19,7 +22,7 @@ use std::io;
 
 use crate::util::prefix::Prefix;
 
-pub use super::imp::tun::Device;
+pub use super::imp::tun::{Device, Reader};
 
 /// A device we created.
 pub struct Created {
