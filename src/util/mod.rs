@@ -5,3 +5,4 @@ pub mod prefix;
 pub mod reorder;
 pub mod replay;
 pub mod stop;
+pub mod work_queue;

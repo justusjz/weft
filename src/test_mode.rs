@@ -37,6 +37,7 @@ use crate::dataplane::{
 use crate::util::{
     prefix::{Prefix, PrefixSet},
     stop::Stop,
+    work_queue,
 };
 
 /// Capacity of every reorder ring, in work items.
@@ -133,7 +134,10 @@ pub fn run(args: Args) -> io::Result<()> {
     let recv_pool = BufferPool::leaked(512 + 64 * inputs, RECV_BUF_SIZE);
     // enough for every ring slot plus one per worker, so outputs never run out
     let output_pool = BufferPool::leaked(inputs * RING_CAPACITY + args.threads, OUTPUT_BUF_SIZE);
-    let (work_tx, work_rx) = bounded(inputs * RING_CAPACITY);
+    // a queue per input: its reorder ring keeps at most RING_CAPACITY
+    // items in flight
+    let (work_txs, work_rx) = work_queue::bounded(RING_CAPACITY, inputs, args.threads);
+    let mut work_txs = work_txs.into_iter();
     let (control_tx, control_rx) = bounded(1024);
     let (handshakes_tx, handshakes_rx) = bounded(1024);
 
@@ -187,7 +191,7 @@ pub fn run(args: Args) -> io::Result<()> {
             recv_pool,
             pipeline,
             producer,
-            work_tx.clone(),
+            work_txs.next().expect("a work queue per input"),
             shared.control.clone(),
             stop,
         );
@@ -204,14 +208,14 @@ pub fn run(args: Args) -> io::Result<()> {
             recv_pool,
             pipeline,
             producer,
-            work_tx.clone(),
+            work_txs.next().expect("a work queue per input"),
             stop,
         );
         thread::Builder::new()
             .name(format!("tun-{j}"))
             .spawn(move || input.run().expect("TUN I/O thread failed"))?;
     }
-    drop(work_tx);
+    drop(work_txs);
 
     let report = args.stats.map(Duration::from_secs);
     for id in 0..args.threads {

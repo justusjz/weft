@@ -55,7 +55,7 @@ cc = "1.13.0"
 
 [lints.rust]
 # cargo-fuzz builds with --cfg fuzzing, which enables the fuzz module
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)", "cfg(loom)"] }
 
 [features]
 # Static-key test mode for benchmarking the data plane before the control
@@ -80,3 +80,8 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.keccak]
 opt-level = 3
+
+# model checking of the work queue's wake-ups: RUSTFLAGS="--cfg loom"
+# cargo test --release --lib work_queue
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7.3"

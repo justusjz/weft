@@ -23,7 +23,6 @@ use std::{
 };
 
 use arrayvec::ArrayVec;
-use crossbeam_channel::Sender;
 
 use crate::dataplane::{
     buffer::BufferPool,
@@ -37,6 +36,7 @@ use crate::dataplane::{
 use crate::sys::tun::{self, Device};
 use crate::util::prefix::Prefix;
 use crate::util::stop::Stop;
+use crate::util::work_queue;
 
 const WORK_ITEM_BYTES: usize = 64 * 1024;
 const BACKOFF: Duration = Duration::from_micros(50);
@@ -127,7 +127,7 @@ pub struct TunInput<'n, 'a> {
     pool: &'a BufferPool,
     pipeline: &'n Pipeline<'a>,
     producer: PipelineProducer<'a>,
-    work: Sender<Work<'n, 'a>>,
+    work: work_queue::Sender<Work<'n, 'a>>,
     stop: &'n Stop,
     /// A packet that didn't fit into the previous work item anymore. The
     /// size of a TUN read is only known after reading it.
@@ -140,7 +140,7 @@ impl<'n, 'a> TunInput<'n, 'a> {
         pool: &'a BufferPool,
         pipeline: &'n Pipeline<'a>,
         producer: PipelineProducer<'a>,
-        work: Sender<Work<'n, 'a>>,
+        work: work_queue::Sender<Work<'n, 'a>>,
         stop: &'n Stop,
     ) -> TunInput<'n, 'a> {
         TunInput {
@@ -335,7 +335,7 @@ mod tests {
         gro::Coalescer,
         segment::{pseudo_header_sum, set_ipv4_header_checksum},
     };
-    use crossbeam_channel::bounded;
+    use crate::util::work_queue::bounded;
     use nix::errno::Errno;
     use nix::sys::socket::{AddressFamily, MsgFlags, SockFlag, SockType, recv, send, socketpair};
     use std::os::fd::{AsRawFd, OwnedFd};
@@ -474,7 +474,8 @@ mod tests {
         }
         let (device, theirs) = plain_device();
         let (pipeline, producer) = Pipeline::leaked(16, Box::new(Discard), None);
-        let (tx, rx) = bounded(16);
+        let (mut txs, rx) = bounded(16, 1, 1);
+        let tx = txs.pop().unwrap();
         let stop = Box::leak(Box::new(Stop::new().unwrap()));
         let mut input = TunInput::new(
             device,

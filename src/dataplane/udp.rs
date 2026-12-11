@@ -56,6 +56,7 @@ use crate::sys::{
     wait::{Readiness, wait},
 };
 use crate::util::stop::Stop;
+use crate::util::work_queue;
 
 /// Messages received per call.
 const RECV_BATCH: usize = 32;
@@ -142,7 +143,7 @@ pub struct UdpInput<'n, 'a> {
     pool: &'a BufferPool,
     pipeline: &'n Pipeline<'a>,
     producer: PipelineProducer<'a>,
-    work: Sender<Work<'n, 'a>>,
+    work: work_queue::Sender<Work<'n, 'a>>,
     control: Sender<ControlEvent>,
     stop: &'n Stop,
     /// For waiting on the socket, once we first do.
@@ -180,7 +181,7 @@ impl<'n, 'a> UdpInput<'n, 'a> {
         pool: &'a BufferPool,
         pipeline: &'n Pipeline<'a>,
         producer: PipelineProducer<'a>,
-        work: Sender<Work<'n, 'a>>,
+        work: work_queue::Sender<Work<'n, 'a>>,
         control: Sender<ControlEvent>,
         stop: &'n Stop,
     ) -> UdpInput<'n, 'a> {
@@ -562,7 +563,7 @@ mod tests {
         tx::SEND_HEADER_LEN,
     };
     use crate::sys::udp::ECN_ECT0;
-    use crossbeam_channel::{Receiver, bounded};
+    use crate::util::work_queue::{Receiver, bounded};
 
     #[test]
     fn address_conversion() {
@@ -611,7 +612,8 @@ mod tests {
             }
         }
         let (pipeline, producer) = Pipeline::leaked(16, Box::new(Discard), None);
-        let (tx, rx) = bounded(16);
+        let (mut txs, rx) = bounded(16, 1, 1);
+        let tx = txs.pop().unwrap();
         let stop = Box::leak(Box::new(Stop::new().unwrap()));
         Loopback {
             input: UdpInput::new(
@@ -620,7 +622,7 @@ mod tests {
                 pipeline,
                 producer,
                 tx,
-                bounded(16).0,
+                crossbeam_channel::bounded(16).0,
                 stop,
             ),
             sink: UdpSink::new(sender, true),
@@ -721,7 +723,7 @@ mod tests {
         while got.len() < expected {
             assert!(lb.input.run_once().unwrap());
             check_arrival(lb, got.len(), expected);
-            while let Ok(work) = lb.work.try_recv() {
+            while let Some(work) = lb.work.try_recv() {
                 for m in work.messages.iter() {
                     let MessageMeta::Udp {
                         src,
@@ -870,7 +872,7 @@ mod tests {
         while total < sent.len() {
             assert!(lb.input.run_once().unwrap());
             check_arrival(&lb, total, sent.len());
-            while let Ok(work) = lb.work.try_recv() {
+            while let Some(work) = lb.work.try_recv() {
                 let bytes: usize = work.messages.iter().map(|m| m.buf.len()).sum();
                 assert!(work.messages.len() == 1 || bytes <= WORK_ITEM_BYTES);
                 total += work.messages.len();

@@ -5,7 +5,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::Sender;
+
+use crate::util::work_queue;
 use crossbeam_utils::CachePadded;
 
 use crate::dataplane::addressing::Addressing;
@@ -71,7 +73,7 @@ impl Shared<'_> {
 /// worker's counters are printed to stderr at that interval.
 pub fn run<'a>(
     id: usize,
-    work: Receiver<Work<'_, 'a>>,
+    work: work_queue::Receiver<Work<'_, 'a>>,
     shared: &Shared<'a>,
     report: Option<Duration>,
 ) {
@@ -80,6 +82,7 @@ pub fn run<'a>(
     // for cutting superpackets into segments before fragmenting them
     let mut scratch = vec![0; FRAGMENT_SCRATCH];
     let mut last_report = Instant::now();
+    let work = work.register();
     for item in work.iter() {
         let tick = shared.tick();
         match item.messages.first().map(|m| &m.meta) {

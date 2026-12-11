@@ -379,7 +379,11 @@ impl Prepared {
         let (tun_pipelines, tun_producers): (Vec<_>, Vec<_>) = tun_pipelines.into_iter().unzip();
 
         // after the pipelines: work items borrow them
-        let (work_tx, work_rx) = bounded(inputs * RING_CAPACITY);
+        // a queue per input: its reorder ring keeps at most RING_CAPACITY
+        // items in flight
+        let (work_txs, work_rx) =
+            crate::util::work_queue::bounded(RING_CAPACITY, inputs, config.threads);
+        let mut work_txs = work_txs.into_iter();
 
         // an I/O thread's error stops the node
         let fail = |what: String, e: io::Error| {
@@ -404,7 +408,7 @@ impl Prepared {
                         &recv_pool,
                         pipeline,
                         producer,
-                        work_tx.clone(),
+                        work_txs.next().expect("a work queue per input"),
                         shared.control.clone(),
                         &stop,
                     );
@@ -427,7 +431,7 @@ impl Prepared {
                         &recv_pool,
                         pipeline,
                         producer,
-                        work_tx.clone(),
+                        work_txs.next().expect("a work queue per input"),
                         &stop,
                     );
                     thread::Builder::new()
@@ -440,7 +444,7 @@ impl Prepared {
                 }
                 // the workers end once the I/O threads have, and with them
                 // every sender of work
-                drop(work_tx);
+                drop(work_txs);
 
                 for id in 0..config.threads {
                     let work_rx = work_rx.clone();
