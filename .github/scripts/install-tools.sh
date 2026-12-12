@@ -3,50 +3,97 @@
 # - cargo-auditable, which embeds the dependency list (from Cargo.lock) in
 #   the binaries, so that scanners and `cargo audit bin` can read it; the
 #   same version as in the Dockerfile, from crates.io with its own lock file
-# - Syft, which turns those lists into SBOMs (see sbom.sh): its release
-#   archive for this platform, checked against the SHA-256 pinned here
-#   (from Syft's published checksums) before anything is unpacked. To
-#   update it, change the version and all three hashes together.
-# Run with bash (also Git Bash on Windows) in a workflow: adds Syft's
-# directory to the job's PATH. With the argument "syft", only Syft.
+# - Syft, which turns those lists into SBOMs (see sbom.sh)
+# - nFPM, which builds the .deb and .rpm packages (see package-linux.sh);
+#   Linux only
+# Syft and nFPM are their release archives for this platform, checked
+# against the SHA-256 pinned here (from their published checksums) before
+# anything is unpacked. To update one, change its version and all its hashes
+# together.
+#
+#   install-tools.sh [tool...]    the tools named (cargo-auditable, syft,
+#                                 nfpm), or cargo-auditable and Syft
+#
+# Run with bash (also Git Bash on Windows) in a workflow: adds the tools'
+# directories to the job's PATH.
 set -euo pipefail
-if [ "${1:-}" != syft ]; then
-    cargo auditable --version >/dev/null 2>&1 || cargo install --locked cargo-auditable@0.7.8
+if [ $# -eq 0 ]; then
+    set -- cargo-auditable syft
 fi
+platform="$(uname -s)-$(uname -m)"
 
-version=1.57.2
-case "$(uname -s)-$(uname -m)" in
-    Linux-x86_64)
-        file="syft_${version}_linux_amd64.tar.gz"
-        sum=ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b ;;
-    Darwin-x86_64)
-        file="syft_${version}_darwin_amd64.tar.gz"
-        sum=73c6100bc43fbcc1c99aed3428d859c6289c4076be7e296dde7e427324c15908 ;;
-    MINGW*-x86_64 | MSYS*-x86_64)
-        file="syft_${version}_windows_amd64.zip"
-        sum=0a10e03ffd124c304fd7e7491262dba2e5f68eb12378b106d7525146675b2e3a ;;
-    *)
-        echo "no pinned Syft for $(uname -s) $(uname -m)" >&2
-        exit 1 ;;
-esac
-dir="${RUNNER_TEMP:-/tmp}/syft-$version"
-if [ ! -x "$dir/syft" ] && [ ! -x "$dir/syft.exe" ]; then
-    mkdir -p "$dir"
-    curl -sSfL -o "$dir/$file" "https://github.com/anchore/syft/releases/download/v$version/$file"
-    if command -v sha256sum >/dev/null; then
-        echo "$sum  $dir/$file" | sha256sum -c -
-    else
-        echo "$sum  $dir/$file" | shasum -a 256 -c -
+# Download $url to $dir/$file, check it against $sum, and unpack $exe from it
+# (unless it is there already), and add $dir to the PATH.
+fetch() {
+    local dir="$1" file="$2" sum="$3" url="$4" exe="$5"
+    if [ ! -x "$dir/$exe" ]; then
+        mkdir -p "$dir"
+        curl -sSfL -o "$dir/$file" "$url"
+        if command -v sha256sum >/dev/null; then
+            echo "$sum  $dir/$file" | sha256sum -c -
+        else
+            echo "$sum  $dir/$file" | shasum -a 256 -c -
+        fi
+        case "$file" in
+            *.zip)
+                # Windows runners have python, not python3
+                python=$(command -v python3 || command -v python)
+                "$python" -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extract(sys.argv[3], sys.argv[2])' "$dir/$file" "$dir" "$exe" ;;
+            *)
+                tar -xzf "$dir/$file" -C "$dir" "$exe" ;;
+        esac
     fi
-    case "$file" in
-        *.zip)
-            # Windows runners have python, not python3
-            python=$(command -v python3 || command -v python)
-            "$python" -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extract("syft.exe", sys.argv[2])' "$dir/$file" "$dir" ;;
+    if [ -n "${GITHUB_PATH:-}" ]; then
+        echo "$dir" >> "$GITHUB_PATH"
+    fi
+}
+
+syft() {
+    local version=1.57.2 file sum exe=syft
+    case "$platform" in
+        Linux-x86_64)
+            file="syft_${version}_linux_amd64.tar.gz"
+            sum=ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b ;;
+        Darwin-x86_64)
+            file="syft_${version}_darwin_amd64.tar.gz"
+            sum=73c6100bc43fbcc1c99aed3428d859c6289c4076be7e296dde7e427324c15908 ;;
+        MINGW*-x86_64 | MSYS*-x86_64)
+            file="syft_${version}_windows_amd64.zip"
+            sum=0a10e03ffd124c304fd7e7491262dba2e5f68eb12378b106d7525146675b2e3a
+            exe=syft.exe ;;
         *)
-            tar -xzf "$dir/$file" -C "$dir" syft ;;
+            echo "no pinned Syft for $platform" >&2
+            exit 1 ;;
     esac
-fi
-if [ -n "${GITHUB_PATH:-}" ]; then
-    echo "$dir" >> "$GITHUB_PATH"
-fi
+    fetch "${RUNNER_TEMP:-/tmp}/syft-$version" "$file" "$sum" \
+        "https://github.com/anchore/syft/releases/download/v$version/$file" "$exe"
+}
+
+nfpm() {
+    local version=2.49.1 file sum
+    case "$platform" in
+        Linux-x86_64)
+            file="nfpm_${version}_Linux_x86_64.tar.gz"
+            sum=381db5efc5b65219f14b91aae0493577191ac399d1108abd5d1387a6ff900dd6 ;;
+        Linux-aarch64)
+            file="nfpm_${version}_Linux_arm64.tar.gz"
+            sum=c28f963b7fca909f4cd26d2b3b0103bd091dcf528850e82bda9beb6ffd610a6d ;;
+        *)
+            echo "no pinned nFPM for $platform" >&2
+            exit 1 ;;
+    esac
+    fetch "${RUNNER_TEMP:-/tmp}/nfpm-$version" "$file" "$sum" \
+        "https://github.com/goreleaser/nfpm/releases/download/v$version/$file" nfpm
+}
+
+for tool in "$@"; do
+    case "$tool" in
+        cargo-auditable)
+            cargo auditable --version >/dev/null 2>&1 || cargo install --locked cargo-auditable@0.7.8 ;;
+        syft) syft ;;
+        nfpm) nfpm ;;
+        *)
+            echo "unknown tool: $tool" >&2
+            exit 1 ;;
+    esac
+done

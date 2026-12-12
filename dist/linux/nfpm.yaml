@@ -1,0 +1,76 @@
+# The .deb and .rpm packages on each release, built with nFPM by
+# .github/scripts/package-linux.sh from the static binary (the one in the
+# Docker image and the tarball). The binary has no dependencies, so the
+# packages have none either, and work on any distribution with systemd.
+#
+# The environment variables are set by package-linux.sh. Times come from
+# SOURCE_DATE_EPOCH (the commit's), so that the packages are reproducible,
+# given the binary.
+#
+# "weft-vpn" as on the AUR (see dist/arch/PKGBUILD), where "weft" is taken.
+name: weft-vpn
+arch: ${WEFT_ARCH}
+platform: linux
+# a pre-release like 1.3.0-rc1 becomes 1.3.0~rc1, which both sort before
+# 1.3.0
+version: ${WEFT_VERSION}
+version_schema: semver
+release: 1
+section: net
+priority: optional
+maintainer: Justus Zorn <84742176+justusjz@users.noreply.github.com>
+description: |-
+  Post-quantum overlay network
+  A mesh VPN with certificates, relays and a firewall.
+homepage: https://github.com/justusjz/weft
+license: Apache-2.0
+
+contents:
+  - src: ${WEFT_BINARY}
+    dst: /usr/bin/weft
+    expand: true
+    file_info:
+      mode: 0755
+  - src: dist/systemd/weft@.service
+    dst: /usr/lib/systemd/system/weft@.service
+    file_info:
+      mode: 0644
+  - src: README.md
+    dst: /usr/share/doc/weft-vpn/README.md
+    file_info:
+      mode: 0644
+  - src: docs/configuration.md
+    dst: /usr/share/doc/weft-vpn/configuration.md
+    file_info:
+      mode: 0644
+  - src: docs/wire-format.md
+    dst: /usr/share/doc/weft-vpn/wire-format.md
+    file_info:
+      mode: 0644
+  # where Debian expects the license
+  - src: LICENSE
+    dst: /usr/share/doc/weft-vpn/copyright
+    packager: deb
+    file_info:
+      mode: 0644
+  # %license in the RPM
+  - src: LICENSE
+    dst: /usr/share/licenses/weft-vpn/LICENSE
+    type: license
+    packager: rpm
+    file_info:
+      mode: 0644
+  # keys live here, one directory per network (see weft@.service); removing
+  # the package leaves it if anything is in it
+  - dst: /etc/weft
+    type: dir
+    file_info:
+      mode: 0700
+
+scripts:
+  postinstall: dist/linux/daemon-reload.sh
+  postremove: dist/linux/daemon-reload.sh
+
+rpm:
+  # instead of the build machine's name
+  buildhost: weft-release

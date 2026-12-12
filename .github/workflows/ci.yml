@@ -24,6 +24,18 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --release --locked
+      # the .deb and .rpm the release attaches (see release.yml), so that they
+      # keep working; the .deb is installed, run and removed again
+      - run: cargo build --release --locked
+      - run: .github/scripts/install-tools.sh nfpm
+      - run: .github/scripts/package-linux.sh 0.0.0-ci target/release/weft amd64
+      - run: |
+          set -eu
+          sudo apt-get install -y ./assets/weft-vpn_*_amd64.deb
+          weft keygen --out "$RUNNER_TEMP/ci"
+          weft print "$RUNNER_TEMP/ci.pub"
+          systemd-analyze verify /usr/lib/systemd/system/weft@.service
+          sudo apt-get remove -y weft-vpn
 
   # Windows: the C code is compiled with clang-cl (LLVM is on the runner),
   # and aws-lc-rs uses its prebuilt assembly objects instead of NASM. Tests

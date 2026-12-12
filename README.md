@@ -72,7 +72,17 @@ cargo build --release --target x86_64-unknown-linux-musl
 The Docker image (see below) is built from the `Dockerfile` the same way.
 
 Each release also has the static binary from that image (x86-64) as
-`weft-1.2.3-x86_64-linux-musl.tar.gz`, along with the macOS, Windows, FreeBSD and Android builds. Releases
+`weft-1.2.3-x86_64-linux-musl.tar.gz`, along with the macOS, Windows, FreeBSD and Android builds.
+The same binary also comes as a Debian/Ubuntu and a Fedora/RHEL package, with the systemd unit
+(`weft@.service`, see `dist/systemd`); they have no dependencies, so they work on any
+distribution with systemd:
+
+```
+sudo apt install ./weft-vpn_1.2.3-1_amd64.deb
+sudo dnf install ./weft-vpn-1.2.3-1.x86_64.rpm
+```
+
+There's no package repository (yet): updates are installed the same way. Releases
 are immutable: once published, their files can't change. `SHA512SUMS` lists every file's
 checksum, each file has a signed build provenance, and each build an SBOM (`.spdx.json`) listing
 the crates in it:

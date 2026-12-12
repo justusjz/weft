@@ -24,6 +24,9 @@
 #
 #   SHA512SUMS                              the SHA-512 of every other file
 #   weft-1.2.3-x86_64-linux-musl.tar.gz    the static binary from the image
+#   weft-vpn_1.2.3-1_amd64.deb             the same binary, with the systemd
+#   weft-vpn-1.2.3-1.x86_64.rpm            unit, as packages (see
+#                                           dist/linux/nfpm.yaml)
 #   weft-1.2.3-macos.tar.gz                a universal binary (Intel and
 #                                           Apple silicon)
 #   weft-1.2.3-windows-x86_64.zip          weft.exe (with Wintun's license,
@@ -163,11 +166,11 @@ jobs:
           # storage records only exist for organization-owned repositories
           create-storage-record: false
 
-  # The binary from the image, as a tarball on the release, and the image's
-  # digest. It is exported from the same Dockerfile; after the image job,
-  # every layer comes from its cache, so this is the very binary in the
-  # image (and was tested by the same jobs). A separate job, so that the
-  # image job can't write releases.
+  # The binary from the image, as a tarball, a .deb and an .rpm on the
+  # release, and the image's digest. It is exported from the same Dockerfile;
+  # after the image job, every layer comes from its cache, so this is the
+  # very binary in the image (and was tested by the same jobs). A separate
+  # job, so that the image job can't write releases.
   binary:
     needs: [image, draft]
     runs-on: ubuntu-latest
@@ -190,8 +193,9 @@ jobs:
           cache-from: type=gha
           provenance: false
           sbom: false
-      # Syft only: the binary has its dependency list from the Dockerfile
-      - run: .github/scripts/install-tools.sh syft
+      # no cargo-auditable: the binary has its dependency list from the
+      # Dockerfile
+      - run: .github/scripts/install-tools.sh syft nfpm
       # Reproducible, given the binary: fixed order, owner and times (the
       # commit's), and no name or time in the gzip header. LICENSE goes along,
       # as the Apache license asks for.
@@ -211,15 +215,23 @@ jobs:
             --mtime="@$(git log -1 --format=%ct)" -cf - "$name" \
             | gzip -9n > "assets/$name.tar.gz"
           .github/scripts/sbom.sh out/weft "assets/$name.spdx.json" "$version"
+          .github/scripts/package-linux.sh "$version" out/weft amd64
           echo "$IMAGE" > "assets/weft-$version-image.txt"
           sha512sum assets/*
           echo "name=$name" >> "$GITHUB_OUTPUT"
+      # the packages contain the same binary, so the same SBOM
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: assets/${{ steps.package.outputs.name }}.tar.gz
+          subject-path: |
+            assets/${{ steps.package.outputs.name }}.tar.gz
+            assets/*.deb
+            assets/*.rpm
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: assets/${{ steps.package.outputs.name }}.tar.gz
+          subject-path: |
+            assets/${{ steps.package.outputs.name }}.tar.gz
+            assets/*.deb
+            assets/*.rpm
           sbom-path: assets/${{ steps.package.outputs.name }}.spdx.json
       # --clobber, so that a re-run replaces the files
       - env:
