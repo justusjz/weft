@@ -1074,7 +1074,7 @@ of unknown types are dropped.
 | 4   | `node`    | bstr, an overlay address (16 bytes); optional, absent means the same as `overlay` |
 | 5   | `seq`     | uint, at most 2^32 - 1                                                    |
 | 6   | `size`    | uint, at most 2^16 - 1                                                    |
-| 7   | `interval` | uint, seconds, at most 2^32 - 1; optional                               |
+| 7   | `interval` | uint, seconds, at most 2^32 - 1                                         |
 | 8   | `addr`    | bstr, an underlay address like an entry of `addrs` (18 bytes); optional  |
 
 | Type | Message  | Fields             | Direction           |
@@ -1140,8 +1140,7 @@ the node can be reached at in addition to the one the lighthouse sees, e.g. port
 (often none), and the seconds until the node's next Report (`interval`). The lighthouse
 attributes the Report to the peer of the tunnel it arrived on, so that nodes can only report for
 themselves, and forgets it after three intervals without a new one; it takes the interval as at
-least 1 s and at most 600 s, and without one (from nodes before `interval`) forgets the Report
-after 90 s. A node that only reaches out to others (e.g. a phone) needn't report at all: it can
+least 1 s and at most 600 s. A node that only reaches out to others (e.g. a phone) needn't report at all: it can
 still send Queries, but isn't found by others.
 
 The lighthouse answers every Report with a ReportAck through the same tunnel, with the address the

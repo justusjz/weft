@@ -48,12 +48,11 @@ pub const MAX_ADDRS: usize = 8;
 pub enum Message {
     /// Node → lighthouse: underlay addresses we can be reached at, in
     /// addition to the one the lighthouse sees, and our relays. `interval`:
-    /// seconds until our next Report, if we say (nodes from before it
-    /// existed don't).
+    /// seconds until our next Report.
     Report {
         addrs: Vec<SocketAddr>,
         relays: Vec<Ipv6Addr>,
-        interval: Option<u32>,
+        interval: u32,
     },
     /// Lighthouse → node: the answer to a Report, which the lighthouse
     /// kept. `addr`: where it came from, as the lighthouse sees it (`None`
@@ -236,9 +235,7 @@ impl Message {
                 if !relays.is_empty() {
                     field(KEY_RELAYS, encode_overlays(relays));
                 }
-                if let Some(interval) = interval {
-                    field(KEY_INTERVAL, u64::from(*interval).into());
-                }
+                field(KEY_INTERVAL, u64::from(*interval).into());
             }
             Message::Query { overlay } => {
                 field(KEY_TYPE, TYPE_QUERY.into());
@@ -306,10 +303,7 @@ impl Message {
             TYPE_REPORT => Message::Report {
                 addrs: decode_addrs(get(KEY_ADDRS))?,
                 relays: decode_overlays(get(KEY_RELAYS))?,
-                interval: match get(KEY_INTERVAL) {
-                    Some(interval) => Some(interval.as_uint()?),
-                    None => None,
-                },
+                interval: get(KEY_INTERVAL)?.as_uint()?,
             },
             TYPE_QUERY => Message::Query {
                 overlay: decode_overlay(get(KEY_OVERLAY))?,
@@ -378,12 +372,12 @@ mod tests {
         roundtrip(Message::Report {
             addrs: addrs.clone(),
             relays: relays.clone(),
-            interval: Some(10),
+            interval: 10,
         });
         roundtrip(Message::Report {
             addrs: vec![],
             relays: vec![],
-            interval: None,
+            interval: 0,
         });
         roundtrip(Message::ReportAck {
             addr: Some(addrs[0]),
@@ -584,6 +578,7 @@ mod tests {
             (0.into(), 1.into()),
             (2.into(), Value::Array(many)),
             (3.into(), Value::Array(relays)),
+            (7.into(), 10.into()),
         ]);
         let Some(Message::Report {
             addrs,
@@ -595,9 +590,10 @@ mod tests {
         };
         assert_eq!(addrs, vec![addr; MAX_ADDRS]);
         assert_eq!(relays.len(), MAX_ADDRS);
-        // from a node that doesn't say its interval
-        assert_eq!(interval, None);
-        // an interval that isn't one
+        assert_eq!(interval, 10);
+        // no interval (as nodes before 0.1.2 sent), or one that isn't one
+        let no_interval = encode_map(vec![(0.into(), 1.into()), (2.into(), Value::Array(vec![]))]);
+        assert_eq!(Message::decode(&no_interval), None);
         for bad in [Value::from("10"), Value::Uint(1 << 32)] {
             let m = encode_map(vec![
                 (0.into(), 1.into()),
@@ -636,7 +632,11 @@ mod tests {
         // encode by hand, since encoding stops at MAX_ADDRS
         for chunk in [&all[..4], &all[4..]] {
             let addrs = Value::Array(chunk.iter().map(encode_addr).collect());
-            let m = encode_map(vec![(0.into(), 1.into()), (2.into(), addrs)]);
+            let m = encode_map(vec![
+                (0.into(), 1.into()),
+                (2.into(), addrs),
+                (7.into(), 10.into()),
+            ]);
             let Some(Message::Report { addrs, .. }) = Message::decode(&m) else {
                 panic!("not decoded");
             };

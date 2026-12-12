@@ -178,9 +178,6 @@ pub const DEFAULT_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 pub const MAX_REPORT_INTERVAL: Duration = Duration::from_secs(600);
 /// A lighthouse keeps a Report for this many of the sender's intervals.
 const REPORTS_UNTIL_EXPIRY: u32 = 3;
-/// ... and for this long if the sender doesn't say its interval (nodes
-/// from before Reports said, which reported every 30 s).
-const UNTIMED_REPORT_EXPIRY: Duration = Duration::from_secs(90);
 
 /// Relay configuration.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2999,14 +2996,9 @@ impl<'n, 'a> Control<'n, 'a> {
                 interval,
             } if self.lighthouse.am_lighthouse => {
                 // a few missed Reports, then the node is gone
-                let lasts = match interval {
-                    Some(interval) => {
-                        let interval = Duration::from_secs(interval.into())
-                            .clamp(Duration::from_secs(1), MAX_REPORT_INTERVAL);
-                        interval * REPORTS_UNTIL_EXPIRY
-                    }
-                    None => UNTIMED_REPORT_EXPIRY,
-                };
+                let lasts = Duration::from_secs(interval.into())
+                    .clamp(Duration::from_secs(1), MAX_REPORT_INTERVAL)
+                    * REPORTS_UNTIL_EXPIRY;
                 self.records.insert(
                     from,
                     Record {
@@ -3703,14 +3695,15 @@ impl<'n, 'a> Control<'n, 'a> {
     }
 
     fn report_to(&mut self, lighthouse: Ipv6Addr, now: Instant) {
+        // only called when we report
+        let Some(interval) = self.lighthouse.report_interval else {
+            return;
+        };
         let report = Message::Report {
             addrs: self.lighthouse.advertise.clone(),
             relays: self.our_relays(),
             // the lighthouse forgets us after a few missed Reports
-            interval: self
-                .lighthouse
-                .report_interval
-                .map(|i| u32::try_from(i.as_secs()).unwrap_or(u32::MAX)),
+            interval: u32::try_from(interval.as_secs()).unwrap_or(u32::MAX),
         };
         self.send_message(lighthouse, &report, now);
     }
