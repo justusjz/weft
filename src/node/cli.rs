@@ -14,7 +14,10 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::{
     controlplane::{
-        cert::{Certificate, MAX_ADDRESSES, NEVER, Tbs, TrustAnchor, valid_addresses},
+        cert::{
+            Certificate, MAX_ADDRESSES, MAX_SEGMENT_NAME, MAX_SEGMENTS, NEVER, Tbs, TrustAnchor,
+            valid_addresses, valid_segments,
+        },
         psk::Psk,
         sign::{self, SigningKey},
     },
@@ -217,6 +220,9 @@ struct CertificateArgs {
     /// Comma-separated groups
     #[arg(long, value_delimiter = ',')]
     groups: Vec<String>,
+    /// Comma-separated segments: broadcast domains, at most 4
+    #[arg(long, value_delimiter = ',')]
+    segments: Vec<String>,
     /// Validity from now: a number with a unit (s, m, h or d), or
     /// several, e.g. 15m, 12h, 1h30m or 365d. For `cert` only, also `forever`
     #[arg(long, value_parser = parse_validity)]
@@ -254,6 +260,21 @@ impl CertificateArgs {
                 format!("a certificate has 1 to {MAX_ADDRESSES} addresses, each address only once"),
             ));
         }
+        let segments: Vec<String> = self
+            .segments
+            .iter()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect();
+        if !valid_segments(&segments) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "a certificate has at most {MAX_SEGMENTS} segments, each only once, \
+                     with names of at most {MAX_SEGMENT_NAME} bytes"
+                ),
+            ));
+        }
         let public_key = files::decode_public_key(&files::read(&self.public_key)?)?;
         let now = now();
         let not_after = match self.valid_for {
@@ -273,6 +294,7 @@ impl CertificateArgs {
                 .filter(|g| !g.is_empty())
                 .cloned()
                 .collect(),
+            segments,
             issued_at: now,
             not_after,
             public_key,
@@ -496,6 +518,9 @@ pub fn main() -> io::Result<()> {
                 let addresses: Vec<String> = tbs.addresses.iter().map(Prefix::to_string).collect();
                 println!("  addresses:   {}", addresses.join(", "));
                 println!("  groups:     {}", tbs.groups.join(", "));
+                if !tbs.segments.is_empty() {
+                    println!("  segments:   {}", tbs.segments.join(", "));
+                }
                 println!("  issued at:  {}", files::format_time(tbs.issued_at));
                 println!("  not after:  {}", files::format_time(tbs.not_after));
                 println!(

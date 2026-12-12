@@ -153,6 +153,7 @@ mod tests {
                 name: "n".into(),
                 addresses: addresses.iter().map(|a| a.parse().unwrap()).collect(),
                 groups: vec![],
+                segments: vec![],
                 issued_at,
                 not_after: issued_at + 1000,
                 public_key: key.public_key().clone(),

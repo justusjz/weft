@@ -32,11 +32,12 @@ pub const CERTIFICATE_CONTEXT: &[u8] = b"weft certificate v1";
 const VERSION: u64 = 1;
 
 /// The TBS fields this version knows; others are ignored (see `RawTbs`).
-const KNOWN_FIELDS: [&str; 8] = [
+const KNOWN_FIELDS: [&str; 9] = [
     "version",
     "name",
     "addresses",
     "groups",
+    "segments",
     "issued_at",
     "not_after",
     "public_key",
@@ -87,6 +88,9 @@ struct RawTbs {
     name: String,
     addresses: Vec<Vec<u8>>,
     groups: Vec<String>,
+    /// Optional: absent means none, and it's left out then, so that
+    /// certificates without segments encode as before.
+    segments: Vec<String>,
     issued_at: u64,
     not_after: u64,
     public_key: RawPublicKey,
@@ -95,7 +99,14 @@ struct RawTbs {
 
 impl RawTbs {
     fn to_value(&self) -> Value<'_> {
-        Value::map([
+        let segments = (!self.segments.is_empty()).then(|| {
+            (
+                "segments",
+                Value::Array(self.segments.iter().map(|s| s.as_str().into()).collect()),
+            )
+        });
+        Value::map(
+            [
             ("version", self.version.into()),
             ("name", self.name.as_str().into()),
             (
@@ -116,7 +127,10 @@ impl RawTbs {
                 ]),
             ),
             ("issuer", self.issuer.as_slice().into()),
-        ])
+            ]
+            .into_iter()
+            .chain(segments),
+        )
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -144,6 +158,14 @@ impl RawTbs {
                 .iter()
                 .map(|g| Some(g.as_text()?.to_owned()))
                 .collect::<Option<_>>()?,
+            segments: match f.get("segments") {
+                None => Vec::new(),
+                Some(s) => s
+                    .as_array()?
+                    .iter()
+                    .map(|s| Some(s.as_text()?.to_owned()))
+                    .collect::<Option<_>>()?,
+            },
             issued_at: f.get("issued_at")?.as_uint()?,
             not_after: f.get("not_after")?.as_uint()?,
             public_key: RawPublicKey {
@@ -177,6 +199,27 @@ pub const NEVER: u64 = u64::MAX;
 /// A certificate has at least one and at most this many addresses.
 pub const MAX_ADDRESSES: usize = 8;
 
+/// A certificate is in at most this many segments.
+pub const MAX_SEGMENTS: usize = 4;
+
+/// A segment's name has at least 1 and at most this many bytes.
+pub const MAX_SEGMENT_NAME: usize = 64;
+
+/// Whether `segments` are valid for a certificate: at most
+/// `MAX_SEGMENTS`, each name 1 to `MAX_SEGMENT_NAME` bytes, and no name
+/// twice.
+pub fn valid_segments(segments: &[String]) -> bool {
+    let distinct = segments
+        .iter()
+        .enumerate()
+        .all(|(i, s)| !segments[..i].contains(s));
+    segments.len() <= MAX_SEGMENTS
+        && segments
+            .iter()
+            .all(|s| (1..=MAX_SEGMENT_NAME).contains(&s.len()))
+        && distinct
+}
+
 /// The contents of a certificate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tbs {
@@ -185,6 +228,8 @@ pub struct Tbs {
     /// network. See `address` for the one that identifies the node.
     pub addresses: Vec<Prefix>,
     pub groups: Vec<String>,
+    /// The broadcast domains the node is in (see `valid_segments`).
+    pub segments: Vec<String>,
     /// Unix seconds. When the certificate was issued: only informational
     /// (for debugging), never checked, so that a peer whose clock is a bit
     /// behind the CA's accepts new certificates.
@@ -237,25 +282,28 @@ pub struct Certificate {
 }
 
 impl Certificate {
-    /// Issue a certificate signed by `ca`. Its addresses must be valid
-    /// (`valid_addresses`).
+    /// Issue a certificate signed by `ca`. Its addresses and segments must
+    /// be valid (`valid_addresses`, `valid_segments`).
     pub fn issue(tbs: Tbs, ca: &SigningKey) -> Certificate {
         Certificate::build(tbs, Some(ca))
     }
 
     /// An unsigned certificate, only valid where its ID is pinned. Its
-    /// addresses must be valid (`valid_addresses`).
+    /// addresses and segments must be valid (`valid_addresses`,
+    /// `valid_segments`).
     pub fn unsigned(tbs: Tbs) -> Certificate {
         Certificate::build(tbs, None)
     }
 
     fn build(tbs: Tbs, ca: Option<&SigningKey>) -> Certificate {
         assert!(valid_addresses(&tbs.addresses));
+        assert!(valid_segments(&tbs.segments));
         let raw = RawTbs {
             version: VERSION,
             name: tbs.name.clone(),
             addresses: tbs.addresses.iter().map(|n| n.to_wire().to_vec()).collect(),
             groups: tbs.groups.clone(),
+            segments: tbs.segments.clone(),
             issued_at: tbs.issued_at,
             not_after: tbs.not_after,
             public_key: RawPublicKey {
@@ -295,6 +343,9 @@ impl Certificate {
             .collect::<Option<Vec<Prefix>>>()
             .filter(|n| valid_addresses(n))
             .ok_or(CertError::Malformed)?;
+        if !valid_segments(&tbs.segments) {
+            return Err(CertError::Malformed);
+        }
         // unsigned: neither an issuer nor a signature; signed: both
         let issuer = match (tbs.issuer.len(), raw.signature.is_empty()) {
             (0, true) => None,
@@ -315,6 +366,7 @@ impl Certificate {
                 name: tbs.name,
                 addresses,
                 groups: tbs.groups,
+                segments: tbs.segments,
                 issued_at: tbs.issued_at,
                 not_after: tbs.not_after,
                 public_key,
@@ -534,6 +586,7 @@ mod tests {
                     .unwrap(),
             ],
             groups: vec!["servers".into(), "ssh".into()],
+            segments: vec![],
             issued_at: NOW - 100,
             not_after: NOW + 100,
             public_key: key.public_key().clone(),
@@ -651,6 +704,7 @@ mod tests {
             name: "x".into(),
             addresses: vec!["fd00::1/64".parse::<Prefix>().unwrap().to_wire().to_vec()],
             groups: vec![],
+            segments: vec![],
             issued_at: 0,
             not_after: 1,
             public_key: RawPublicKey {
@@ -794,6 +848,53 @@ mod tests {
             m.retain(|(k, _)| k.as_text() != Some("groups"))
         });
         assert_eq!(Certificate::decode(&missing), Err(CertError::Malformed));
+    }
+
+    #[test]
+    fn segments() {
+        let ca = SigningKey::generate();
+        let node = SigningKey::generate();
+        let anchors = TrustAnchors::new([anchor(&ca)]);
+        let segment_names = |cert: &Certificate| -> Option<Value<'static>> {
+            let value = Value::decode(&cert.tbs_bytes).unwrap().into_owned();
+            value.fields().unwrap().get("segments").cloned()
+        };
+        // without segments, the field is left out: such certificates encode
+        // as before segments existed
+        let plain = Certificate::issue(tbs(&node), &ca);
+        assert_eq!(segment_names(&plain), None);
+        let with = Tbs {
+            segments: vec!["friends".into(), "printer".into()],
+            ..tbs(&node)
+        };
+        let cert = Certificate::issue(with.clone(), &ca);
+        assert_eq!(
+            segment_names(&cert),
+            Some(Value::Array(vec!["friends".into(), "printer".into()]))
+        );
+        let decoded = Certificate::decode(cert.as_bytes()).unwrap();
+        assert_eq!(decoded.verify(&anchors, NOW), Ok(&with));
+        assert!(decoded.unknown_fields().is_empty());
+        // at most 4, distinct, 1 to 64 bytes each
+        let five: Vec<String> = (0..5).map(|i| i.to_string()).collect();
+        assert!(valid_segments(&five[..4]));
+        assert!(!valid_segments(&five));
+        assert!(!valid_segments(&["a".into(), "a".into()]));
+        assert!(!valid_segments(&["".into()]));
+        assert!(valid_segments(&["x".repeat(64)]));
+        assert!(!valid_segments(&["x".repeat(65)]));
+        for segments in [
+            Value::Array(five.iter().map(|s| s.as_str().into()).collect()),
+            Value::Array(vec!["a".into(), "a".into()]),
+            Value::Array(vec!["".into()]),
+            Value::Array(vec![Value::Uint(1)]),
+            "friends".into(),
+        ] {
+            let bytes = edited(&ca, &node, |m| {
+                m.push(("segments".into(), segments.clone().into_owned()))
+            });
+            assert_eq!(Certificate::decode(&bytes), Err(CertError::Malformed));
+        }
     }
 
     #[test]

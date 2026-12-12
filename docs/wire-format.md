@@ -482,6 +482,7 @@ TBS {
     name: text,                 // human-readable
     addresses: [bstr(17)],       // the node's addresses, see below
     groups: [text],
+    ? segments: [text],         // optional, see Segments
     issued_at: uint,            // Unix seconds, see below
     not_after: uint,            // Unix seconds
     public_key: { algorithm: uint, key: bstr },
@@ -498,6 +499,11 @@ twice. Since IPv4-mapped addresses always mean IPv4, the IPv6 addresses in `::ff
 be used (they must not appear on the wire anyway, RFC 4291). The node is identified by the first
 entry, IPv4 or IPv6; wherever this document speaks of a node's overlay address, it means that
 one.
+
+`segments` lists the broadcast domains the node is in (see Segments): at most 4 names, each
+1 to 64 bytes of UTF-8 and none twice; otherwise the certificate is malformed. It's left out
+when empty, so absent means none. It doesn't restrict anything (it only lets the node take part
+in its segments' multicast), so older peers may ignore it like any unknown field.
 
 A `not_after` of 2^64 − 1 is a time that never comes, so the certificate never expires; nothing
 else treats it specially. Weft only creates such certificates unsigned (see Pinned Certificates):

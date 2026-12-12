@@ -663,6 +663,7 @@ mod tests {
                     .unwrap(),
                 ],
                 groups: vec!["servers".into()],
+                segments: vec![],
                 issued_at: 1_000,
                 not_after: 1_999_999_999,
                 public_key: host.public_key().clone(),
