@@ -21,11 +21,11 @@ decoder rejects as malformed:
 - trailing bytes: a value must span exactly the bytes it is decoded from. The only exception is
   a control message's padding (see Padding), which the AEAD authenticates.
 
-This is CBOR's deterministic encoding (RFC 8949, section 4.2.1), except that map keys may come in
-any order: Weft up to 0.1.6 wrote them in an order of its own, and its certificates and files must
-stay valid. Where a map isn't covered by a signature on its own (the outer map of message 2, and
-message 3), its keys must also be sorted by their encoded bytes (see Extensions). Encoders always
-sort them, i.e. they always write the deterministic encoding.
+This is CBOR's deterministic encoding (RFC 8949, section 4.2.1), and messages (handshake messages,
+including the body of message 2, and control messages) must also have their map keys sorted by
+their encoded bytes; anything else is malformed. Only certificates and files may have their keys
+in any order: Weft up to 0.1.6 wrote them in an order of its own, and they must stay valid.
+Encoders always sort them, i.e. they always write the deterministic encoding.
 
 ## Outer Packet Type
 
@@ -720,10 +720,10 @@ used once confirmed, like the pre-shared key (see Pre-Shared Keys): an older res
 request and confirms nothing. Fields in `Body2` that don't answer a request can only be
 informational: message 3 shows that the initiator received them, not that it understood them. The outer map of message 2 and
 message 3 don't ignore unknown fields: the responder's signature doesn't cover the former, and no
-signature covers the latter. For the same reason, both must use CBOR's deterministic encoding
+signature covers the latter. For the same reason, they depend on CBOR's deterministic encoding
 (RFC 8949, section 4.2.1: the shortest form of every integer and length, definite lengths, and
-map keys sorted by their encoded bytes, i.e. `body` before `signature`); the receiver rejects
-any other encoding as malformed. Otherwise an attacker could re-encode message 2 on the way: the
+map keys sorted by their encoded bytes, i.e. `body` before `signature`), which every message must
+use, and the receiver rejects any other encoding as malformed. Otherwise an attacker could re-encode message 2 on the way: the
 responder's signature still verifies, but the initiator's transcript wouldn't match the
 responder's. Certificates follow the same rule as message 1, with one difference: restrictions need a new
 certificate version (see Certificates).

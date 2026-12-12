@@ -16,9 +16,11 @@
 //!   one side ignores and the other side reads.
 //!
 //! What's left is the deterministic encoding of RFC 8949, section 4.2.1,
-//! except that map keys may come in any order: ciborium, which Weft used
-//! before, wrote them in the order of the fields. `decode_deterministic`
-//! also requires them sorted. Encoding always sorts them.
+//! except that `decode` lets map keys come in any order: ciborium, which
+//! Weft used up to 0.1.6, wrote them in the order of the fields, and
+//! certificates and key files from then are still around. Messages on the
+//! wire (`decode_deterministic`, `decode_padded`) require them sorted too.
+//! Encoding always sorts them.
 //!
 //! Strings are borrowed from the decoded bytes, so decoding copies nothing.
 
@@ -55,7 +57,8 @@ pub enum Value<'a> {
 
 impl<'a> Value<'a> {
     /// Decode exactly one value spanning all of `bytes`. Map keys may come
-    /// in any order.
+    /// in any order: only for data that may have been written by 0.1.6 or
+    /// earlier (certificates, key files), never for messages.
     pub fn decode(bytes: &'a [u8]) -> Option<Value<'a>> {
         let (value, end) = Decoder::new(bytes, false).run()?;
         (end == bytes.len()).then_some(value)
@@ -69,12 +72,12 @@ impl<'a> Value<'a> {
         (end == bytes.len()).then_some(value)
     }
 
-    /// Decode one value followed by nothing but zero bytes: a padded
-    /// payload, decrypted (see "Padding" in docs/wire-format.md). Only for
-    /// data inside a tunnel: the padding is authenticated there, while
-    /// signed or hashed data must use `decode`.
+    /// Decode one value, in the deterministic encoding, followed by nothing
+    /// but zero bytes: a padded payload, decrypted (see "Padding" in
+    /// docs/wire-format.md). Only for data inside a tunnel: the padding is
+    /// authenticated there, while signed or hashed data must not have any.
     pub fn decode_padded(bytes: &'a [u8]) -> Option<Value<'a>> {
-        let (value, end) = Decoder::new(bytes, false).run()?;
+        let (value, end) = Decoder::new(bytes, true).run()?;
         bytes[end..].iter().all(|&b| b == 0).then_some(value)
     }
 

@@ -504,9 +504,10 @@ mod tests {
     }
 
     /// An Answer as nodes up to 0.1.6 encoded it (with ciborium): keys in
-    /// the order they were added, 0, 1, 4, 2, 3. Newer nodes sort them.
+    /// the order they were added, 0, 1, 4, 2, 3. Newer nodes sort them, and
+    /// only accept them sorted (since 0.2.0).
     #[test]
-    fn decodes_the_old_key_order() {
+    fn rejects_the_old_key_order() {
         let old = "a500030150fd0000000000000000000000000000070450fd000000000000000000\
                    00000000000802815200000000000000000000ffffc00002011092038150fd0000\
                    00000000000000000000000005";
@@ -520,12 +521,13 @@ mod tests {
             addrs: vec!["192.0.2.1:4242".parse().unwrap()],
             relays: vec!["fd00::5".parse().unwrap()],
         };
-        assert_eq!(Message::decode(&bytes), Some(message.clone()));
+        assert_eq!(Message::decode(&bytes), None);
         // the same map, sorted
         let encoded = message.encode();
         assert_ne!(encoded[1..], bytes[..]);
         assert_eq!(encoded.len(), 1 + bytes.len());
         assert!(Value::decode_deterministic(&encoded[1..]).is_some());
+        assert_eq!(Message::decode(&encoded[1..]), Some(message));
     }
 
     #[test]

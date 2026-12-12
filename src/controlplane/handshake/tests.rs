@@ -231,7 +231,7 @@ fn responder_rejections() {
 /// Re-encode message 1 with a modification, as an attacker on the path
 /// could.
 fn modify_m1(m1: &[u8], f: impl FnOnce(&mut Message1)) -> Vec<u8> {
-    let mut m: Message1 = decode(m1).unwrap();
+    let mut m: Message1 = decode_deterministic(m1).unwrap();
     f(&mut m);
     encode(&m)
 }
@@ -332,9 +332,9 @@ fn initiator_checks_the_responder() {
     // a man in the middle swaps the ciphertext for its own encapsulation
     let (initiator, m1) = Initiator::start(&a, SUITE, ip("fd00::2"), 1, NOW);
     let (_, m2) = respond(&b, &m1, NOW, allow_all, || Some(2)).unwrap();
-    let mut outer: Message2 = decode(&m2).unwrap();
-    let mut body: Body2 = decode(&outer.body).unwrap();
-    let m1_parsed: Message1 = decode(&m1).unwrap();
+    let mut outer: Message2 = decode_deterministic(&m2).unwrap();
+    let mut body: Body2 = decode_deterministic(&outer.body).unwrap();
+    let m1_parsed: Message1 = decode_deterministic(&m1).unwrap();
     body.ciphertext = SUITE.encapsulate(&m1_parsed.ephemeral_key).unwrap().0;
     outer.body = encode(&body);
     assert_eq!(
@@ -388,15 +388,15 @@ fn messages_use_byte_strings() {
     }
 }
 
-/// `map` (an encoded map of fewer than 23 entries) with `(key, 1)` added at
-/// the end, by hand: also a key it has already.
+/// `map` (encoded) with `(key, 1)` added, keys sorted as in the
+/// deterministic encoding, by hand: also a key it has already.
 fn with_field(map: &[u8], key: Value) -> Vec<u8> {
-    assert!(map[0] >= 0xa0 && map[0] < 0xa0 + 23);
-    let mut out = vec![map[0] + 1];
-    out.extend_from_slice(&map[1..]);
-    key.encode_into(&mut out);
-    out.push(0x01);
-    out
+    let Value::Map(mut pairs) = Value::decode(map).unwrap().into_owned() else {
+        panic!("not a map");
+    };
+    pairs.push((key.into_owned(), Value::Uint(1)));
+    pairs.sort_by_key(|(k, _)| k.encode());
+    Value::Map(pairs).encode_as_is()
 }
 
 /// Message 1 and the body of message 2 ignore unknown text keys, which later
@@ -423,7 +423,7 @@ fn unknown_fields_in_signed_messages_are_ignored() {
 
     // the same for the body of message 2, signed by the responder
     let extend_body = |m1: &[u8], m2: &[u8], sign: bool| {
-        let outer: Message2 = decode(m2).unwrap();
+        let outer: Message2 = decode_deterministic(m2).unwrap();
         let body = with_field(&outer.body, "extension".into());
         let signature = if sign {
             p.b.key.sign(RESPONDER_CONTEXT, &SUITE.hash(&[m1, &body]))
@@ -562,7 +562,7 @@ fn trailing_bytes_are_rejected() {
         let (initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
         let (_, m2) = respond(&p.b, &m1, NOW, allow_all, || Some(2)).unwrap();
         let m2 = if in_body {
-            let mut outer: Message2 = decode(&m2).unwrap();
+            let mut outer: Message2 = decode_deterministic(&m2).unwrap();
             outer.body.push(0);
             encode(&outer)
         } else {
@@ -594,7 +594,7 @@ fn trailing_bytes_are_rejected() {
 fn spliced_transcript_is_rejected() {
     let p = pair();
     let (_, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 11, NOW);
-    let m1_parsed: Message1 = decode(&m1).unwrap();
+    let m1_parsed: Message1 = decode_deterministic(&m1).unwrap();
     let (ciphertext, _) = SUITE.encapsulate(&m1_parsed.ephemeral_key).unwrap();
     let x = encode(&Body2 {
         aead: AeadAlgorithm::ChaCha20Poly1305.id(),
@@ -641,7 +641,7 @@ fn transcript_hash_is_what_the_initiator_signs() {
     let th = SUITE.hash(&[&m1, &m2]);
     assert_eq!(a.transcript_hash, th);
     assert_eq!(b.transcript_hash, th);
-    let m3: Message3 = decode(&m3).unwrap();
+    let m3: Message3 = decode_deterministic(&m3).unwrap();
     let key = p.a.key.public_key();
     assert!(key.verify(INITIATOR_CONTEXT, &th, &m3.signature));
 }
@@ -731,7 +731,8 @@ fn stripped_psk_is_detected() {
     let (initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
     let stripped = modify_m1(&m1, |m| m.psk_id.clear());
     let (_, m2) = respond(&p.b, &stripped, NOW, allow_all, || Some(2)).unwrap();
-    let body: Body2 = decode(&decode::<Message2>(&m2).unwrap().body).unwrap();
+    let body: Body2 =
+        decode_deterministic(&decode_deterministic::<Message2>(&m2).unwrap().body).unwrap();
     assert!(!body.psk);
     assert_eq!(
         initiator.handle_message_2(&p.a, &m2, NOW).err(),
@@ -759,11 +760,16 @@ fn unexpected_psk_is_rejected() {
 fn psk_id_in_message_1() {
     let mut p = pair();
     let (_, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
-    assert!(decode::<Message1>(&m1).unwrap().psk_id.is_empty());
+    assert!(
+        decode_deterministic::<Message1>(&m1)
+            .unwrap()
+            .psk_id
+            .is_empty()
+    );
     p.a.psk = psks(Some(1), &[], true);
     let (_, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
     let id = &p.a.psk.send.as_ref().unwrap().id()[..];
-    assert_eq!(decode::<Message1>(&m1).unwrap().psk_id, id);
+    assert_eq!(decode_deterministic::<Message1>(&m1).unwrap().psk_id, id);
 }
 
 /// The outer maps of messages 2 and 3 aren't signed by themselves, so only
@@ -785,7 +791,7 @@ fn only_the_deterministic_encoding_of_unsigned_maps_is_accepted() {
         [&m[..at], &[0x5a, 0, 0], &m[at + 1..]].concat()
     };
     // message 2: the keys the other way round, or a longer length
-    let outer: Message2 = decode(&m2).unwrap();
+    let outer: Message2 = decode_deterministic(&m2).unwrap();
     let mut reordered = vec![0xa2];
     Value::from("signature").encode_into(&mut reordered);
     Value::from(outer.signature.as_slice()).encode_into(&mut reordered);
@@ -830,12 +836,13 @@ fn in_field_order(map: &[u8], order: &[&str]) -> Vec<u8> {
     out
 }
 
-/// Message 1 and the body of message 2 from nodes up to 0.1.6, with their
-/// keys in field order rather than sorted, still work.
+/// Message 1 and the body of message 2 as nodes up to 0.1.6 wrote them,
+/// with their keys in field order rather than sorted, are rejected: only
+/// the deterministic encoding is accepted (since 0.2.0).
 #[test]
 fn messages_in_the_old_field_order() {
     let p = pair();
-    let (mut initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
+    let (initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
     let old_m1 = in_field_order(
         &m1,
         &[
@@ -851,25 +858,22 @@ fn messages_in_the_old_field_order() {
         ],
     );
     assert_ne!(old_m1, m1);
-    assert!(Value::decode_deterministic(&old_m1).is_none());
-    initiator.message_1 = old_m1.clone();
-    let (responder, m2) = respond(&p.b, &old_m1, NOW, allow_all, || Some(2)).unwrap();
+    assert!(matches!(
+        respond(&p.b, &old_m1, NOW, allow_all, || Some(2)),
+        Err(HandshakeError::Malformed)
+    ));
+    let (_, m2) = respond(&p.b, &m1, NOW, allow_all, || Some(2)).unwrap();
     // the body as an old responder wrote it, signed again
-    let outer: Message2 = decode(&m2).unwrap();
+    let outer: Message2 = decode_deterministic(&m2).unwrap();
     let body = in_field_order(
         &outer.body,
         &["aead", "tunnel_id", "ciphertext", "certificate", "psk"],
     );
     assert_ne!(body, outer.body);
-    let signature =
-        p.b.key
-            .sign(RESPONDER_CONTEXT, &SUITE.hash(&[&old_m1, &body]));
+    let signature = p.b.key.sign(RESPONDER_CONTEXT, &SUITE.hash(&[&m1, &body]));
     let old_m2 = encode(&Message2 { body, signature });
-    let (m3, established) = initiator.handle_message_2(&p.a, &old_m2, NOW).unwrap();
-    assert_eq!(established.remote_tunnel_id, 2);
-    // the responder hashes the message 2 it sent: here, give it the one the
-    // initiator got
-    let mut responder = responder;
-    responder.message_2 = old_m2;
-    assert!(responder.handle_message_3(&m3).is_ok());
+    assert!(matches!(
+        initiator.handle_message_2(&p.a, &old_m2, NOW),
+        Err(HandshakeError::Malformed)
+    ));
 }

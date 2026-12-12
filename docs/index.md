@@ -34,8 +34,8 @@ If you know [Nebula](https://github.com/slackhq/nebula), this is its model.
 
 ## Why Weft
 
-- **Post-quantum, now.** The handshake combines ML-KEM-768 with X25519 for key exchange, and
-  ML-DSA-44 with Ed25519 for signatures. Traffic recorded today stays confidential once quantum
+- **Post-quantum, now.** The handshake combines ML-KEM-1024 with P-384 for key exchange, and
+  ML-DSA-65 with P-384 for signatures. Traffic recorded today stays confidential once quantum
   computers can break elliptic curves ("harvest now, decrypt later"), and authentication holds
   up then, too. Both halves are hybrid: an attacker has to break both algorithms.
 - **Conservative options.** Networks that don't want to rely on structured lattices, on lattices

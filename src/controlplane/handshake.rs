@@ -173,15 +173,10 @@ fn encode<T: Wire>(message: &T) -> Vec<u8> {
     message.to_value().encode()
 }
 
-/// Decode a message that may ignore unknown fields: message 1, or the body
-/// of message 2. Its keys may come in any order.
-fn decode<T: Wire>(bytes: &[u8]) -> Result<T, HandshakeError> {
-    let value = Value::decode(bytes).ok_or(HandshakeError::Malformed)?;
-    T::from_value(&value).ok_or(HandshakeError::Malformed)
-}
-
-/// Decode a strict message: the outer map of message 2, or message 3. Only
-/// the deterministic encoding, so that it can't be re-encoded on the way.
+/// Decode a message: only the deterministic encoding. For the outer map of
+/// message 2 and for message 3, so that they can't be re-encoded on the way;
+/// for message 1 and the body of message 2, so that there's only one
+/// encoding of each.
 fn decode_deterministic<T: Wire>(bytes: &[u8]) -> Result<T, HandshakeError> {
     let value = Value::decode_deterministic(bytes).ok_or(HandshakeError::Malformed)?;
     T::from_value(&value).ok_or(HandshakeError::Malformed)
@@ -384,7 +379,7 @@ impl Initiator {
         // another encoding of the same map would pass the signature check,
         // and fail message 3 at the responder
         let outer: Message2 = decode_deterministic(message_2)?;
-        let body: Body2 = decode(&outer.body)?;
+        let body: Body2 = decode_deterministic(&outer.body)?;
         let peer = verify_certificate(&body.certificate, identity, now)?;
         // we may know the peer by any of its addresses
         if !peer.tbs().has_address(self.peer) {
@@ -468,6 +463,8 @@ pub fn respond(
     allocate: impl FnOnce() -> Option<u32>,
 ) -> Result<(Responder, Vec<u8>), HandshakeError> {
     // check the version first, so that a newer format is reported as such
+    // (even if it encodes differently); then require the deterministic
+    // encoding
     let value = Value::decode(message_1).ok_or(HandshakeError::Malformed)?;
     let version = value
         .as_map()
@@ -475,6 +472,9 @@ pub fn respond(
         .and_then(|(_, v)| v.as_uint::<u64>());
     if version != Some(VERSION) {
         return Err(HandshakeError::UnknownVersion);
+    }
+    if Value::decode_deterministic(message_1).is_none() {
+        return Err(HandshakeError::Malformed);
     }
     let m1 = Message1::from_value(&value).ok_or(HandshakeError::Malformed)?;
     let suite = Suite::from_id(m1.suite)

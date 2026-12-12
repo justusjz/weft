@@ -4,8 +4,8 @@ Weft is an overlay network, similar to [Nebula](https://github.com/slackhq/nebul
 It establishes encrypted and authenticated connections between all peers in the network.
 Trust is established using a central certificate authority, and peers discover each other
 using lighthouses. In contrast to Nebula, Weft uses a custom handshake protocol using
-post-quantum cryptography, both for key encapsulation (ML-KEM-768 + X25519) and signatures
-(ML-DSA-44 + Ed25519). This makes Weft resistant against attacks from quantum computers,
+post-quantum cryptography, both for key encapsulation (ML-KEM-1024 + P-384) and signatures
+(ML-DSA-65 + P-384). This makes Weft resistant against attacks from quantum computers,
 both now (against harvest now, decrypt later) and once they actually exist (to protect
 authentication).
 
