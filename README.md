@@ -22,9 +22,9 @@ documentation: [weft.nefario.dev](https://weft.nefario.dev).
 
 ## Features
 
-- Post-quantum handshake (ML-KEM-768 + X25519, ML-DSA-44 + Ed25519), designed for crypto agility,
+- Post-quantum handshake (ML-KEM-1024 + P-384, ML-DSA-65 + P-384), designed for crypto agility,
   with a reliable transport for its large messages
-- Optional larger and conservative algorithms (ML-KEM-1024 + P-384, ML-DSA-65 + P-384;
+- Optional smaller and conservative algorithms (ML-KEM-768 + X25519, ML-DSA-44 + Ed25519;
   eFrodoKEM-976 + P-384, also with HQC; sntrup1277 + HQC; SLH-DSA + ECDSA-P-384) for networks
   that don't want to rely on cyclotomic lattices, on lattices at all, or on 256-bit elliptic
   curves
@@ -116,7 +116,7 @@ commands keep keys out of core dumps, and lock their memory if they can (as root
 `CAP_IPC_LOCK`), warning otherwise: a CA machine should have no swap, or encrypted swap.
 
 `weft ca` and `weft keygen` take `--algorithm` to choose the signature algorithm: the default
-`mldsa44-ed25519`, the larger `mldsa65-p384`, or the conservative `slhdsa128s-p384` for CAs and
+`mldsa65-p384`, the smaller `mldsa44-ed25519`, or the conservative `slhdsa128s-p384` for CAs and
 `slhdsa128f-p384` for nodes (see [docs/wire-format.md](docs/wire-format.md), "Algorithms"). The KEM suite is chosen in the
 configuration file.
 
