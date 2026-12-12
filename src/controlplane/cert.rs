@@ -107,26 +107,26 @@ impl RawTbs {
         });
         Value::map(
             [
-            ("version", self.version.into()),
-            ("name", self.name.as_str().into()),
-            (
-                "addresses",
-                Value::Array(self.addresses.iter().map(|a| a.as_slice().into()).collect()),
-            ),
-            (
-                "groups",
-                Value::Array(self.groups.iter().map(|g| g.as_str().into()).collect()),
-            ),
-            ("issued_at", self.issued_at.into()),
-            ("not_after", self.not_after.into()),
-            (
-                "public_key",
-                Value::map([
-                    ("algorithm", u64::from(self.public_key.algorithm).into()),
-                    ("key", self.public_key.key.as_slice().into()),
-                ]),
-            ),
-            ("issuer", self.issuer.as_slice().into()),
+                ("version", self.version.into()),
+                ("name", self.name.as_str().into()),
+                (
+                    "addresses",
+                    Value::Array(self.addresses.iter().map(|a| a.as_slice().into()).collect()),
+                ),
+                (
+                    "groups",
+                    Value::Array(self.groups.iter().map(|g| g.as_str().into()).collect()),
+                ),
+                ("issued_at", self.issued_at.into()),
+                ("not_after", self.not_after.into()),
+                (
+                    "public_key",
+                    Value::map([
+                        ("algorithm", u64::from(self.public_key.algorithm).into()),
+                        ("key", self.public_key.key.as_slice().into()),
+                    ]),
+                ),
+                ("issuer", self.issuer.as_slice().into()),
             ]
             .into_iter()
             .chain(segments),

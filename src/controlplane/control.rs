@@ -43,6 +43,7 @@ use crate::{
         firewall::{HitCounts, RuleCounters, Rules},
         fragment::Reassembly,
         gro::Coalescer,
+        multicast::Forward,
         pipeline::Drainer,
         pipeline::{ControlEvent, Output, Sink},
         relay::{FORWARD, OVERHEAD as RELAY_OVERHEAD, RELAY_HEADER_LEN, push_wrapped},
@@ -54,7 +55,7 @@ use crate::{
             OVERHEAD as DATA_OVERHEAD, Traffic, TunnelId,
         },
         tx::{
-            FRAGMENT_SCRATCH, TxContext, TxStats, process_tun_message, seal_payload,
+            FRAGMENT_SCRATCH, TxContext, TxStats, process_tun_message_to, seal_payload,
             seal_payload_to,
         },
         udp::{UdpSink, UdpSinkStats},
@@ -179,6 +180,9 @@ pub const MAX_REPORT_INTERVAL: Duration = Duration::from_secs(600);
 /// A lighthouse keeps a Report for this many of the sender's intervals.
 const REPORTS_UNTIL_EXPIRY: u32 = 3;
 
+mod segments;
+use segments::SegmentState;
+
 /// Relay configuration.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Relays {
@@ -202,6 +206,8 @@ pub struct Settings {
     pub max_ciphertext_len: usize,
     /// The networks behind other nodes.
     pub routes: Routes,
+    /// The configured segments and what they forward.
+    pub segments: Vec<(String, Vec<Forward>)>,
 }
 
 /// A new configuration for `Control::reload`.
@@ -692,6 +698,8 @@ pub struct Control<'n, 'a> {
     /// The data plane's sinks, for their counters (see `watch_sinks`).
     udp_sinks: Vec<Arc<UdpSinkStats>>,
     tun_sinks: Vec<Arc<TunSinkStats>>,
+    /// Our segments, and as a lighthouse, everyone's.
+    segments: SegmentState,
 }
 
 impl<'n, 'a> Control<'n, 'a> {
@@ -712,10 +720,11 @@ impl<'n, 'a> Control<'n, 'a> {
             max_ciphertext_len,
             // in `shared.addressing` from the start
             routes: _,
+            segments,
         } = settings;
 
         let rule_counters = Arc::new(RuleCounters::new(&rules, 0));
-        let control = Control {
+        let mut control = Control {
             identity,
             shared,
             io,
@@ -764,8 +773,10 @@ impl<'n, 'a> Control<'n, 'a> {
             report_acks: HashMap::new(),
             udp_sinks: Vec::new(),
             tun_sinks: Vec::new(),
+            segments: SegmentState::default(),
         };
         control.update_accepted_relays();
+        control.configure_segments(segments);
         control
     }
 
@@ -943,6 +954,7 @@ impl<'n, 'a> Control<'n, 'a> {
             timers,
             max_ciphertext_len,
             routes,
+            segments,
         } = settings;
         let certificate_changed =
             identity.certificate.as_bytes() != self.identity.certificate.as_bytes();
@@ -993,6 +1005,8 @@ impl<'n, 'a> Control<'n, 'a> {
         self.relay = relay;
         self.not_relays.clear();
         self.update_accepted_relays();
+        // also with a new certificate, which may list other segments
+        self.configure_segments(segments);
 
         // handshakes that failed may work now (e.g. with new pins, CAs or
         // PSKs): don't wait for the retry time
@@ -2114,6 +2128,7 @@ impl<'n, 'a> Control<'n, 'a> {
             send_key: established.send_key,
             recv_key: established.recv_key,
             max_ciphertext_len: self.max_ciphertext_len,
+            segments: tbs.segments.clone(),
         }));
         // the handshake counts as activity in both directions
         let tick = self.tick(now);
@@ -2408,7 +2423,7 @@ impl<'n, 'a> Control<'n, 'a> {
                 stats: &mut self.tx_stats,
                 rule_hits: Default::default(),
             };
-            process_tun_message(&mut buf, &mut output, &mut ctx);
+            process_tun_message_to(&mut buf, &mut output, &mut ctx, Some(peer));
             let side = ctx.side.take();
             self.io.send_data(output);
             // Packet Too Big
@@ -3007,6 +3022,7 @@ impl<'n, 'a> Control<'n, 'a> {
                         expires: now + lasts,
                     },
                 );
+                self.index_segments(from);
                 // where the Report came from (each authenticated datagram
                 // moves the tunnel's endpoint there)
                 let addr = self
@@ -3015,6 +3031,12 @@ impl<'n, 'a> Control<'n, 'a> {
                     .with_id(tunnel, |t| t.endpoint().remote())
                     .flatten();
                 self.send_message(from, &Message::ReportAck { addr }, now);
+            }
+            Message::SegmentQuery { segment } if self.lighthouse.am_lighthouse => {
+                self.answer_segment_query(from, segment, now);
+            }
+            Message::SegmentAnswer { segment, members } if self.is_lighthouse(from) => {
+                self.segment_answer(segment, members, now);
             }
             Message::ReportAck { addr } if self.is_lighthouse(from) => {
                 self.report_acks.insert(from, ReportAck { at: now, addr });
@@ -3706,9 +3728,11 @@ impl<'n, 'a> Control<'n, 'a> {
             interval: u32::try_from(interval.as_secs()).unwrap_or(u32::MAX),
         };
         self.send_message(lighthouse, &report, now);
+        self.query_segments(lighthouse, now);
     }
 
     fn lighthouse_timeouts(&mut self, now: Instant) {
+        self.expire_segment_members(now);
         if let Some(interval) = self.lighthouse.report_interval
             && self.reports_to_lighthouses()
             && now >= self.next_report

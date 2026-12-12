@@ -274,6 +274,7 @@ mod tests {
             send_key: Zeroizing::new([0; 32]),
             recv_key: Zeroizing::new([0; 32]),
             max_ciphertext_len: 1400,
+            segments: vec![],
             rules: crate::dataplane::firewall::PeerRules::allow_all(),
         }
     }

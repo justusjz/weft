@@ -1362,6 +1362,28 @@ pub fn outbound_hit(
     }
 }
 
+/// Check a multicast or broadcast packet in a segment (see
+/// `dataplane::multicast`) against the rules only: inbound ones if it
+/// arrived from a peer, outbound ones if we send it. `local` is our address
+/// the rules see: the packet's source when we send it, and our first
+/// address of its family when it arrives, since it's addressed to all of
+/// the segment's members. Never tracked: replies come from the members' own
+/// addresses, so no connection would ever match them, and a rejected packet
+/// isn't answered (it went to everyone).
+pub fn multicast_hit(
+    packet: &[u8],
+    outgoing: bool,
+    local: IpAddr,
+    rules: &PeerRules,
+) -> Option<Hit> {
+    let flow = Flow::parse(packet)?;
+    if outgoing {
+        rules.outbound_hit(&flow, local)
+    } else {
+        rules.inbound_hit(&flow, local)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

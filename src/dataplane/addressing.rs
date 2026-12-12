@@ -5,7 +5,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use arc_swap::ArcSwap;
 
-use crate::util::prefix::{Prefix, PrefixSet};
+use crate::{
+    dataplane::multicast::Segments,
+    util::prefix::{Prefix, PrefixSet},
+};
 
 /// Networks behind other nodes, by gateway, for the packets that aren't
 /// for one of a peer's own addresses.
@@ -58,6 +61,13 @@ pub struct Addressing {
     /// The broadcast addresses of our own IPv4 networks (e.g. 10.0.0.255
     /// for 10.0.0.3/24), which no peer has.
     broadcasts: Vec<Ipv4Addr>,
+    /// Our first IPv4 and IPv6 address: where multicast and broadcast in
+    /// a segment is for, as far as the firewall rules are concerned.
+    first_v4: Option<IpAddr>,
+    first_v6: Option<IpAddr>,
+    /// Our segments and their members. Changes when the lighthouses
+    /// answer, and when the configuration is reloaded.
+    segments: ArcSwap<Segments>,
 }
 
 impl Addressing {
@@ -67,13 +77,24 @@ impl Addressing {
             served: ArcSwap::from_pointee(served),
             routes: ArcSwap::from_pointee(routes),
             broadcasts: Vec::new(),
+            first_v4: None,
+            first_v6: None,
+            segments: ArcSwap::from_pointee(Segments::default()),
         }
     }
 
-    /// With the broadcast addresses of our own networks: `addresses` as
-    /// our certificate has them, with their prefix lengths. /31 and /32
-    /// have none.
-    pub fn with_broadcasts(mut self, addresses: &[Prefix]) -> Addressing {
+    /// With the broadcast addresses of our own networks (/31 and /32 have
+    /// none), and our first address of each family: `addresses` as our
+    /// certificate has them, with their prefix lengths.
+    pub fn with_networks(mut self, addresses: &[Prefix]) -> Addressing {
+        let first = |v4: bool| {
+            addresses
+                .iter()
+                .map(Prefix::addr)
+                .find(|a| a.is_ipv4() == v4)
+        };
+        self.first_v4 = first(true);
+        self.first_v6 = first(false);
         self.broadcasts = addresses
             .iter()
             .filter_map(|prefix| match prefix.addr() {
@@ -110,6 +131,25 @@ impl Addressing {
     pub fn is_local(&self, addr: IpAddr) -> bool {
         // our own addresses, the common case, without touching `served`
         self.own.contains(addr) || self.served.load().contains(addr)
+    }
+
+    /// Our first address of the same family as `addr`: what multicast and
+    /// broadcast to `addr` counts as for the firewall rules.
+    pub fn first_like(&self, addr: IpAddr) -> Option<IpAddr> {
+        if addr.is_ipv4() {
+            self.first_v4
+        } else {
+            self.first_v6
+        }
+    }
+
+    pub fn segments(&self) -> arc_swap::Guard<std::sync::Arc<Segments>> {
+        self.segments.load()
+    }
+
+    /// Control thread only: our segments and their members from now on.
+    pub fn set_segments(&self, segments: Segments) {
+        self.segments.store(segments.into());
     }
 
     pub fn served(&self) -> arc_swap::Guard<std::sync::Arc<PrefixSet>> {
@@ -149,7 +189,7 @@ mod tests {
             .iter()
             .map(|p| p.parse().unwrap())
             .collect();
-        let a = Addressing::own(PrefixSet::default()).with_broadcasts(&addresses);
+        let a = Addressing::own(PrefixSet::default()).with_networks(&addresses);
         for dst in [
             "ff02::1",
             "ff05::1:3",

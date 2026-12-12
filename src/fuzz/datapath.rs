@@ -85,6 +85,7 @@ impl Side {
             send_key: Zeroizing::new([n; KEY_LEN]),
             recv_key: Zeroizing::new([peer; KEY_LEN]),
             max_ciphertext_len: mtu + crate::dataplane::aead::TAG_LEN,
+            segments: vec![],
             rules: PeerRules::allow_all(),
         }));
         table.insert(tunnel.clone());

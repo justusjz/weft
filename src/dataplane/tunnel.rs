@@ -169,6 +169,8 @@ pub struct DataTunnelParams {
     pub max_ciphertext_len: usize,
     /// What the peer may send us.
     pub rules: PeerRules,
+    /// The segments the peer is in (from its certificate).
+    pub segments: Vec<String>,
 }
 
 struct SendState {
@@ -228,6 +230,8 @@ pub struct DataTunnel {
     remote_id: TunnelId,
     peer_overlay: Ipv6Addr,
     addresses: Box<[IpAddr]>,
+    /// The segments the peer is in.
+    segments: Box<[String]>,
     /// The source addresses the peer may send packets from: its own, and
     /// the networks we route through it. Changes when the routes are
     /// reloaded.
@@ -294,6 +298,7 @@ impl DataTunnel {
             peer_overlay: params.peer_overlay,
             sources: ArcSwap::from_pointee(sources(&params.addresses, &params.routed)),
             addresses: params.addresses.into(),
+            segments: params.segments.into(),
             endpoint: ArcSwap::from_pointee(params.endpoint),
             path_limit: AtomicU32::new(0),
             rules: ArcSwap::from_pointee(params.rules),
@@ -378,6 +383,11 @@ impl DataTunnel {
     /// The peer's own addresses.
     pub fn addresses(&self) -> &[IpAddr] {
         &self.addresses
+    }
+
+    /// The segments the peer is in.
+    pub fn segments(&self) -> &[String] {
+        &self.segments
     }
 
     /// What the peer may send packets from: its addresses and the networks
@@ -663,6 +673,7 @@ mod tests {
             send_key: send.clone(),
             recv_key: recv.clone(),
             max_ciphertext_len: 1400,
+            segments: vec![],
             rules: crate::dataplane::firewall::PeerRules::allow_all(),
         };
         (

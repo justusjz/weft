@@ -20,9 +20,10 @@ use crate::dataplane::addressing::Addressing;
 use crate::dataplane::segment::set_ipv4_header_checksum;
 use crate::dataplane::{
     endpoint::Endpoint,
-    firewall::{Conntrack, RuleHits, Sides, Verdict, inbound_hit},
+    firewall::{Conntrack, RuleHits, Sides, Verdict, inbound_hit, multicast_hit},
     fragment::{self, Outcome, Reassembly},
     icmp,
+    multicast::udp_port,
     relay::{
         DELIVER, DELIVER_CE, FORWARD, RELAY_HEADER_LEN, RelayState, parse_payload, push_wrapped,
     },
@@ -480,8 +481,8 @@ fn deliver_ip(
     gro: &mut Coalescer,
     ctx: &mut RxContext,
 ) {
-    let packet = match check_ip(payload, tunnel, ctx.addressing) {
-        Ok(packet) => packet,
+    let (packet, multicast) = match check_ip(payload, tunnel, ctx.addressing) {
+        Ok(checked) => checked,
         Err(IpError::Malformed) => {
             ctx.stats.malformed += 1;
             return;
@@ -511,14 +512,19 @@ fn deliver_ip(
         theirs: &tunnel.sources(),
     };
     let rules = tunnel.rules();
-    let verdict = inbound_hit(
-        packet,
-        tunnel.peer_overlay(),
-        &sides,
-        &rules,
-        ctx.conntrack,
-        ctx.tick,
-    );
+    let verdict = match multicast {
+        // to all of a segment's members: as if to our own address, and
+        // never answered with a rejection
+        Some(local) => multicast_hit(packet, false, local, &rules).ok_or(Verdict::Drop),
+        None => inbound_hit(
+            packet,
+            tunnel.peer_overlay(),
+            &sides,
+            &rules,
+            ctx.conntrack,
+            ctx.tick,
+        ),
+    };
     match verdict {
         Ok(hit) => {
             ctx.rule_hits
@@ -533,9 +539,16 @@ fn deliver_ip(
             return;
         }
     }
+    if multicast.is_some() {
+        // delivered as it is, never merged with others
+        gro.end_superpacket();
+    }
     match gro.append(output, packet) {
         Ok(()) => ctx.stats.delivered += 1,
         Err(_) => ctx.stats.no_space += 1,
+    }
+    if multicast.is_some() {
+        gro.end_superpacket();
     }
 }
 
@@ -569,12 +582,15 @@ fn set_ecn(packet: &mut [u8], ecn: u8) {
 
 /// Validate an IPv4 or IPv6 packet: complete header, consistent length, a
 /// source address allowed for the tunnel, and one of our addresses as the
-/// destination. Returns the packet without any trailing padding.
+/// destination, or a multicast or broadcast destination that one of our
+/// segments forwards and the peer is in (see `dataplane::multicast`).
+/// Returns the packet without any trailing padding, and for multicast and
+/// broadcast, our address it counts as for the firewall rules.
 fn check_ip<'a>(
     payload: &'a mut [u8],
     tunnel: &DataTunnel,
     addressing: &Addressing,
-) -> Result<&'a mut [u8], IpError> {
+) -> Result<(&'a mut [u8], Option<IpAddr>), IpError> {
     let (len, src, dst): (usize, IpAddr, IpAddr) = if payload[0] >> 4 == 4 {
         if payload.len() < IPV4_MIN_HEADER_LEN {
             return Err(IpError::Malformed);
@@ -609,10 +625,17 @@ fn check_ip<'a>(
     if !tunnel.allows_source(src) {
         return Err(IpError::Spoofed);
     }
-    if !addressing.is_local(dst) {
-        return Err(IpError::WrongDestination);
+    if addressing.is_local(dst) {
+        return Ok((packet, None));
     }
-    Ok(packet)
+    if !addressing.is_unicast(dst)
+        && let Some(port) = udp_port(packet)
+        && addressing.segments().accepts(tunnel.segments(), dst, port)
+        && let Some(local) = addressing.first_like(dst)
+    {
+        return Ok((packet, Some(local)));
+    }
+    Err(IpError::WrongDestination)
 }
 
 /// Answer a packet the inbound firewall rejected: an ICMP Destination
@@ -731,6 +754,10 @@ mod tests {
         pipeline::{MAX_MESSAGES, Message, Pipeline, PipelineProducer, Sink},
         tunnel::{DataTunnelParams, HEADER_LEN, OVERHEAD},
     };
+    use crate::dataplane::{
+        firewall::PeerRules,
+        multicast::{Segment, Segments},
+    };
     use crate::util::prefix::{Prefix, PrefixSet};
     use crate::util::reorder::Ticket;
     use crate::{dataplane::tx::SendGroup, sys::udp::ECN_ECT0};
@@ -781,6 +808,7 @@ mod tests {
         handshakes_tx: Sender<ControlEvent>,
         handshakes_rx: Receiver<ControlEvent>,
         stats: RxStats,
+        addressing: &'static Addressing,
     }
 
     fn endpoint() -> Endpoint {
@@ -791,6 +819,11 @@ mod tests {
     }
 
     fn setup() -> Setup {
+        setup_with(&[], crate::dataplane::firewall::PeerRules::allow_all())
+    }
+
+    /// With the peer's certificate listing `segments`, and `rules` for it.
+    fn setup_with(segments: &[&str], rules: crate::dataplane::firewall::PeerRules) -> Setup {
         let k1 = Zeroizing::new([1u8; KEY_LEN]);
         let k2 = Zeroizing::new([2u8; KEY_LEN]);
         let params = |id,
@@ -809,13 +842,16 @@ mod tests {
                 send_key: send.clone(),
                 recv_key: recv.clone(),
                 max_ciphertext_len: 1400,
+                segments: vec![],
                 rules: crate::dataplane::firewall::PeerRules::allow_all(),
             }
         };
         let table = TunnelTable::new();
-        table.insert(Arc::new(DataTunnel::new(params(
-            OUR_ID, PEER_ID, PEER, &k1, &k2,
-        ))));
+        table.insert(Arc::new(DataTunnel::new(DataTunnelParams {
+            segments: segments.iter().map(|s| s.to_string()).collect(),
+            rules,
+            ..params(OUR_ID, PEER_ID, PEER, &k1, &k2)
+        })));
         let peer = DataTunnel::new(params(PEER_ID, OUR_ID, US, &k2, &k1));
         let captured = CaptureSink::default();
         let forwarded = CaptureSink::default();
@@ -841,6 +877,13 @@ mod tests {
             handshakes_tx,
             handshakes_rx,
             stats: RxStats::default(),
+            addressing: Box::leak(Box::new(
+                Addressing::own(PrefixSet::new([Prefix::host(US), Prefix::host(US_V4)]))
+                    .with_networks(&[
+                        Prefix::new(US.into(), 64).unwrap(),
+                        Prefix::new(US_V4.into(), 24).unwrap(),
+                    ]),
+            )),
         }
     }
 
@@ -930,10 +973,7 @@ mod tests {
         let mut ctx = RxContext {
             table: &s.table,
             relay: s.relay,
-            addressing: Box::leak(Box::new(Addressing::own(PrefixSet::new([
-                Prefix::host(US),
-                Prefix::host(US_V4),
-            ])))),
+            addressing: s.addressing,
             forward: None,
             conntrack: Box::leak(Box::new(Conntrack::new(1024, 1024))),
             output_pool: s.output_pool,
@@ -1084,6 +1124,105 @@ mod tests {
         assert!(captured(&s).is_empty());
         assert_eq!(s.stats.wrong_destination, 4);
         assert_eq!(s.stats.delivered, 0);
+    }
+
+    /// UDP from the peer to `dst`:`port`, as an IPv4 packet.
+    fn udp_v4_to(dst: Ipv4Addr, port: u16) -> Vec<u8> {
+        let mut p = vec![0u8; IPV4_MIN_HEADER_LEN + 8 + 5];
+        p[0] = 0x45;
+        let len = p.len() as u16;
+        p[2..4].copy_from_slice(&len.to_be_bytes());
+        p[8] = 64;
+        p[9] = 17;
+        p[12..16].copy_from_slice(&v4(PEER).octets());
+        p[16..20].copy_from_slice(&dst.octets());
+        set_ipv4_header_checksum(&mut p);
+        p[20..22].copy_from_slice(&port.to_be_bytes());
+        p[22..24].copy_from_slice(&port.to_be_bytes());
+        p[24..26].copy_from_slice(&13u16.to_be_bytes());
+        p[28..].copy_from_slice(b"hello");
+        p
+    }
+
+    const LOCALSEND: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 167);
+
+    /// Our segment "friends" forwards LocalSend and the broadcast address.
+    fn friends(s: &Setup) {
+        s.addressing.set_segments(Segments(vec![Segment {
+            name: "friends".into(),
+            forward: vec![
+                "224.0.0.167:53317".parse().unwrap(),
+                "10.42.0.255".parse().unwrap(),
+            ],
+            members: vec![],
+        }]));
+    }
+
+    #[test]
+    fn accepts_multicast_in_shared_segments() {
+        let mut s = setup_with(&["friends"], PeerRules::allow_all());
+        friends(&s);
+        let broadcast = Ipv4Addr::new(10, 42, 0, 255);
+        let d = [
+            seal(&s, &udp_v4_to(LOCALSEND, 53317)),
+            seal(&s, &udp_v4_to(broadcast, 9)),
+            // not forwarded: another port, or address
+            seal(&s, &udp_v4_to(LOCALSEND, 53318)),
+            seal(&s, &udp_v4_to(Ipv4Addr::new(224, 0, 0, 251), 5353)),
+        ];
+        run(&mut s, endpoint(), &d, None);
+        let got = captured(&s);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0][VIRTIO_NET_HDR_LEN + 16..][..4], LOCALSEND.octets());
+        assert_eq!(got[1][VIRTIO_NET_HDR_LEN + 16..][..4], broadcast.octets());
+        assert_eq!(s.stats.delivered, 2);
+        assert_eq!(s.stats.wrong_destination, 2);
+    }
+
+    #[test]
+    fn drops_multicast_from_peers_outside_the_segment() {
+        let mut s = setup_with(&["printer"], PeerRules::allow_all());
+        friends(&s);
+        let d = [seal(&s, &udp_v4_to(LOCALSEND, 53317))];
+        run(&mut s, endpoint(), &d, None);
+        assert!(captured(&s).is_empty());
+        assert_eq!(s.stats.wrong_destination, 1);
+    }
+
+    #[test]
+    fn multicast_counts_as_our_address_for_the_rules() {
+        use crate::dataplane::firewall::{Peers, Rule, Rules};
+        let rules = |port: u16| {
+            Rules {
+                inbound: vec![Rule {
+                    protocol: crate::dataplane::firewall::Protocol::Udp,
+                    port: Some(port.into()),
+                    peers: Peers::All,
+                    local: None,
+                }],
+                reject_inbound: true,
+                ..Rules::default()
+            }
+            .for_addresses(
+                &[PEER.into()],
+                &[],
+                &PrefixSet::new([Prefix::host(US), Prefix::host(US_V4)]),
+            )
+        };
+        let mut s = setup_with(&["friends"], rules(53317));
+        friends(&s);
+        let d = [seal(&s, &udp_v4_to(LOCALSEND, 53317))];
+        run(&mut s, endpoint(), &d, None);
+        assert_eq!(captured(&s).len(), 1);
+        // denied: dropped, never answered with a rejection
+        let mut s = setup_with(&["friends"], rules(80));
+        friends(&s);
+        let d = [seal(&s, &udp_v4_to(LOCALSEND, 53317))];
+        run(&mut s, endpoint(), &d, None);
+        assert!(captured(&s).is_empty());
+        assert_eq!(s.stats.firewall, 1);
+        assert_eq!(s.stats.rejected, 0);
+        assert!(s.forwarded.0.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1486,6 +1625,7 @@ mod tests {
             send_key: Zeroizing::new([5; KEY_LEN]),
             recv_key: Zeroizing::new([6; KEY_LEN]),
             max_ciphertext_len: 1400,
+            segments: vec![],
             rules: crate::dataplane::firewall::PeerRules::allow_all(),
         };
         params.endpoint = "[2001:db8::3]:4242"
@@ -1515,6 +1655,7 @@ mod tests {
             send_key: Zeroizing::new([6; KEY_LEN]),
             recv_key: Zeroizing::new([5; KEY_LEN]),
             max_ciphertext_len: 1400,
+            segments: vec![],
             rules: crate::dataplane::firewall::PeerRules::allow_all(),
         });
         let forwarded = s.forwarded.0.lock().unwrap();
@@ -1549,6 +1690,7 @@ mod tests {
             send_key: Zeroizing::new([send; KEY_LEN]),
             recv_key: Zeroizing::new([recv; KEY_LEN]),
             max_ciphertext_len: 1400,
+            segments: vec![],
             rules: crate::dataplane::firewall::PeerRules::allow_all(),
         };
         let ours = Arc::new(DataTunnel::new(params(21, 23, Q, 5, 6)));

@@ -156,6 +156,7 @@ pub fn run(args: Args) -> io::Result<()> {
         max_ciphertext_len: args.mtu as usize + TAG_LEN,
         // benchmarks: no firewall
         rules: PeerRules::allow_all(),
+        segments: vec![],
     }));
     let table = TunnelTable::new();
     table.insert(tunnel.clone());

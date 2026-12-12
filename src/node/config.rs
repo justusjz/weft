@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     controlplane::{
-        cert::Blocklist,
+        cert::{Blocklist, MAX_SEGMENT_NAME, valid_segments},
         control::{DEFAULT_REPORT_INTERVAL, MAX_REPORT_INTERVAL},
         hosts::{Hosts, Name},
         kem::Suite,
@@ -20,6 +20,7 @@ use crate::{
     },
     dataplane::aead::AeadAlgorithm,
     dataplane::firewall::{self, Peers, PortRange, Rule, Rules},
+    dataplane::multicast::Forward,
     node::{dns, files},
     util::prefix::{Prefix, to_mapped},
 };
@@ -67,6 +68,10 @@ pub struct Config {
     /// Networks behind other nodes, which we route through them.
     #[serde(default)]
     pub routes: Vec<Route>,
+    /// Our segments (broadcast domains, from the certificate) by name: the
+    /// multicast and broadcast destinations each one carries.
+    #[serde(default)]
+    pub segments: BTreeMap<String, SegmentConfig>,
     #[serde(default = "one")]
     pub threads: usize,
     #[serde(default = "one")]
@@ -431,6 +436,23 @@ pub struct Route {
     pub via: Ipv6Addr,
 }
 
+/// A segment: the UDP destinations (multicast or broadcast addresses, with
+/// or without a port) that go to its members, and that its members may
+/// send us.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SegmentConfig {
+    #[serde(default, deserialize_with = "forward")]
+    pub forward: Vec<Forward>,
+}
+
+fn forward<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Forward>, D::Error> {
+    Vec::<String>::deserialize(d)?
+        .iter()
+        .map(|f| f.parse().map_err(D::Error::custom))
+        .collect()
+}
+
 fn prefix<'de, D: Deserializer<'de>>(d: D) -> Result<Prefix, D::Error> {
     String::deserialize(d)?.parse().map_err(D::Error::custom)
 }
@@ -742,6 +764,29 @@ impl Config {
                 }
             }
         }
+        for (name, segment) in &self.segments {
+            if !valid_segments(std::slice::from_ref(name)) {
+                return Err(format!(
+                    "segment {name:?}: names have 1 to {MAX_SEGMENT_NAME} bytes"
+                ));
+            }
+            for (i, f) in segment.forward.iter().enumerate() {
+                // broadcast addresses of our networks are checked against
+                // the certificate at startup
+                let possible = match f.addr {
+                    IpAddr::V4(_) => true,
+                    IpAddr::V6(v6) => v6.is_multicast(),
+                };
+                if !possible {
+                    return Err(format!(
+                        "segment {name:?}: {f} is neither a multicast nor a broadcast address"
+                    ));
+                }
+                if segment.forward[..i].contains(f) {
+                    return Err(format!("segment {name:?} forwards {f} twice"));
+                }
+            }
+        }
         for rule in self.inbound.iter().chain(&self.outbound) {
             if rule.port.is_some() && matches!(rule.proto, Protocol::Any | Protocol::Icmp) {
                 return Err(format!(
@@ -818,6 +863,15 @@ impl Config {
     /// The networks behind other nodes, for the data plane.
     pub fn routes(&self) -> crate::dataplane::addressing::Routes {
         crate::dataplane::addressing::Routes::new(self.routes.iter().map(|r| (r.prefix, r.via)))
+    }
+
+    /// The configured segments and what they forward, for the control
+    /// thread (which keeps those our certificate lists).
+    pub fn segments(&self) -> Vec<(String, Vec<Forward>)> {
+        self.segments
+            .iter()
+            .map(|(name, s)| (name.clone(), s.forward.clone()))
+            .collect()
     }
 
     /// Whether handshakes need a PSK: by default, if we have one.
@@ -1326,6 +1380,49 @@ not_after = 2027-06-01T12:00:00+02:00
             let iso = formatted.trim_end_matches(" UTC").replace(' ', "T") + "Z";
             assert_eq!(t(&iso), Ok(unix), "{formatted}");
         }
+    }
+
+    #[test]
+    fn segments() {
+        let with = |extra: &str| Config::parse(&format!("{EXAMPLE}\n{extra}"));
+        let c = with(
+            r#"
+[segments.friends]
+forward = ["224.0.0.167:53317", "10.42.0.255"]
+
+[segments.printer]
+forward = ["[ff02::fb]:5353"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            c.segments(),
+            [
+                (
+                    "friends".to_string(),
+                    vec![
+                        "224.0.0.167:53317".parse().unwrap(),
+                        "10.42.0.255".parse().unwrap()
+                    ]
+                ),
+                (
+                    "printer".to_string(),
+                    vec!["[ff02::fb]:5353".parse().unwrap()]
+                ),
+            ]
+        );
+        assert!(Config::parse(EXAMPLE).unwrap().segments().is_empty());
+        for wrong in [
+            // IPv6 has no broadcast
+            "[segments.a]\nforward = [\"fd00::ff\"]",
+            "[segments.a]\nforward = [\"224.0.0.1:x\"]",
+            "[segments.a]\nforward = [\"224.0.0.1\", \"224.0.0.1\"]",
+            "[segments.a]\nforwards = []",
+            "[segments.\"\"]\nforward = []",
+        ] {
+            assert!(with(wrong).is_err(), "{wrong}");
+        }
+        assert!(with(&format!("[segments.{}]", "x".repeat(65))).is_err());
     }
 
     #[test]

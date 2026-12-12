@@ -6,6 +6,7 @@ pub mod firewall;
 pub mod fragment;
 pub mod gro;
 pub mod icmp;
+pub mod multicast;
 pub mod pending;
 pub mod pipeline;
 pub mod relay;

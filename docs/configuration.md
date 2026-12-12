@@ -510,6 +510,44 @@ tcpdump -ni enp2s0 icmp                 # requests to the host, and its answers
 - Requests leave masqueraded but no answers come: the host doesn't answer, e.g. because its own
   firewall drops pings.
 
+### Segments
+
+The overlay has no multicast or broadcast, but segments carry what applications need for
+discovery. A segment is a group of at most 32 nodes whose certificates list it
+(`weft sign --segments friends,printer`, at most 4 per certificate). Each node says which
+multicast and broadcast destinations belong to which of its segments; packets to them go to
+every other member of the segment, and are accepted from them:
+
+```toml
+# LocalSend among friends
+[segments.friends]
+forward = ["224.0.0.167:53317"]
+
+# mDNS, only with the printer's segment
+[segments.printer]
+forward = ["224.0.0.251:5353"]
+```
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `[segments.<name>]` | none | A segment of the node's certificate (others are ignored, with a warning) |
+| `forward` | `[]` | UDP destinations of the segment: multicast addresses, `255.255.255.255`, or the broadcast address of one of the node's IPv4 networks, each with a port (`"224.0.0.167:53317"`, `"[ff02::fb]:5353"`) or for any port (`"224.0.0.251"`) |
+
+Segments need lighthouses: the nodes report to them (`report_interval`), and learn the other
+members from them with every Report, so a node that joins learns about the others right away,
+and they learn about it with their next Report. Weft builds tunnels to the members when an
+application first sends to the segment. A node accepts a segment's destinations only from the
+members of segments that forward them in its own configuration: LocalSend announcements from
+the printer's segment don't reach it above.
+
+The firewall rules see segment packets as if they were for the node's own address: to receive
+LocalSend, allow UDP 53317 (the announcements) and TCP 53317 (the transfers) inbound, e.g. for a
+group. If more than 32 nodes of a segment are online at a time, the lighthouses keep the 32 with
+the newest certificates, and log a warning.
+
+Applications must send to the TUN device: on Linux, a multicast route to it helps where they
+leave the choice to the system, e.g. `ip route add 224.0.0.167/32 dev weft0`.
+
 ### Firewall
 
 All rules allow traffic; there are no deny rules.

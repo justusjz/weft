@@ -1081,6 +1081,8 @@ of unknown types are dropped.
 | 6   | `size`    | uint, at most 2^16 - 1                                                    |
 | 7   | `interval` | uint, seconds, at most 2^32 - 1                                         |
 | 8   | `addr`    | bstr, an underlay address like an entry of `addrs` (18 bytes); optional  |
+| 9   | `segment` | text, a segment's name (1 to 64 bytes, as in certificates)               |
+| 10  | `members` | array of bstr, overlay addresses (16 bytes each), at most 32 used        |
 
 | Type | Message  | Fields             | Direction           |
 |------|----------|--------------------|---------------------|
@@ -1095,6 +1097,8 @@ of unknown types are dropped.
 | 9    | ProbeAck | `seq`              | either              |
 | 10   | RelayTooBig | `overlay`, `size` | relay → node      |
 | 11   | ReportAck | `addr`            | lighthouse → node   |
+| 12   | SegmentQuery | `segment`      | node → lighthouse   |
+| 13   | SegmentAnswer | `segment`, `members` | lighthouse → node |
 
 A Probe asks the other peer to answer right away: it sends an answer back through the same
 tunnel, along the path the Probe arrived on (to its source address, or through the relay that
@@ -1113,8 +1117,12 @@ deliver to it (see Path MTU).
 ReportAck is a lighthouse's answer to a Report it kept (see Lighthouses).
 
 A message is malformed (and dropped) if a field its type needs is missing or has the wrong
-encoding. Senders put at most 8 entries into a list; receivers use the first 8, and ignore any
-further entries without looking at them, so that a later version can raise the limit.
+encoding. Senders put at most 8 entries into a list (32 into `members`); receivers use the first
+8 (32), and ignore any further entries without looking at them, so that a later version can raise
+the limit.
+
+SegmentQuery and SegmentAnswer are described in Segments. Nodes from before them drop them as
+messages of unknown type.
 
 ### Closing Tunnels
 
@@ -1211,6 +1219,53 @@ first packet arrives there, since many NATs (Linux among them) otherwise remembe
 inbound packet and give the outgoing one a different port. The lighthouse sends the Punch right
 after the Answer, so both sides start within roughly the difference of their latencies to the
 lighthouse, which is at most their latency to each other.
+
+## Segments
+
+The overlay has no multicast or broadcast of its own: a node drops packets from its TUN device to
+multicast addresses, to 255.255.255.255 and to the broadcast addresses of its own IPv4 networks.
+Segments make up for that where applications need it, e.g. for discovery (LocalSend announces
+itself to 224.0.0.167:53317). A segment is a broadcast domain: the nodes whose certificates list
+it in `segments` (see Certificates), at most 32 at a time. Each node configures, per segment, the
+UDP destinations that belong to it: multicast or broadcast addresses, each with a port or for
+any port. Several segments serve different purposes (e.g. LocalSend among friends, mDNS for a
+printer), so nothing is forwarded to a segment unless the configuration says so.
+
+Sending: a UDP packet from TUN to such a destination goes to each other member of the segments
+that forward it, as it is, through the tunnel to that member. A member without a tunnel gets the
+packet once the tunnel is up (like any packet that waits for one), and no one else gets it twice.
+Only UDP directly after the IP header, unfragmented and not as a superpacket, is forwarded; so
+are no other protocols (e.g. IGMP or MLD), which only make sense on a real link. A packet goes to
+a member only if the member's certificate (which the tunnel carries) lists the segment: a
+lighthouse only suggests members. The outbound firewall rules apply as to any packet from the
+node's address (the packet's source), with the destination's port as the peer's port.
+
+Receiving: a packet from a peer to a multicast or broadcast address is accepted only if a segment
+that both the peer's certificate and our own list forwards that destination in our own
+configuration; so a member of two segments doesn't let the members of one send to what only the
+other forwards. The inbound firewall rules then apply as if the packet were for our own address
+(the first one of its IP version), so that a rule for the port allows it. Neither direction is
+tracked by conntrack (the answers to a multicast packet come from the members' own addresses, so
+no connection would match them), and a packet the rules don't allow is dropped, never answered
+with a rejection: it went to everyone.
+
+Members: a node asks each lighthouse for each of its segments with a SegmentQuery, along with
+every Report (see Lighthouses); a node that doesn't report can't take part in segments. The
+lighthouse answers with a SegmentAnswer only if the asking node's certificate lists the segment.
+The segment's nodes are the asking node and the nodes that report to the lighthouse whose
+certificates list it. If they are more than 32, those with the newest certificates (`issued_at`,
+then the lower overlay address) are in it: every lighthouse that sees the same nodes picks the
+same ones, and renewing the certificates of the nodes that should be in a segment puts them in.
+`members` lists them, without the asking node; it's empty if the asking node isn't one of them.
+More than 32 nodes in a segment at a time is a misconfiguration, which the lighthouse logs (once
+in a while), and the limit is only a backstop against it: it bounds what a node sends per
+multicast packet to 31 copies per segment.
+
+The node merges the answers of all its lighthouses: a node that one lighthouse lists is a member
+until no lighthouse listed it for three Report intervals. It keeps at most 31 members per
+segment; members it already has keep their place. A lighthouse that lists wrong members can make
+the node build tunnels to them (as a wrong Answer can), but can't make it send them anything
+unless their certificates list the segment.
 
 ## Relays
 

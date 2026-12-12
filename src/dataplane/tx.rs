@@ -18,12 +18,13 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use crate::dataplane::addressing::Addressing;
 use crate::dataplane::{
     endpoint::{Endpoint, UdpEndpoint},
-    firewall::{Conntrack, RuleHits, Sides, Verdict, outbound_hit},
+    firewall::{Conntrack, RuleHits, Sides, Verdict, multicast_hit, outbound_hit},
     fragment,
     icmp::{self, IPV6_MIN_MTU},
+    multicast::{MAX_MEMBERS, udp_port},
     relay::{FORWARD, Hop, seal_for_relay, with_hop},
 };
-use crate::util::prefix::to_mapped;
+use crate::{controlplane::cert::MAX_SEGMENTS as MAX_OWN_SEGMENTS, util::prefix::to_mapped};
 
 use arrayvec::ArrayVec;
 use crossbeam_channel::Sender;
@@ -444,6 +445,18 @@ impl Split {
 /// appended to `output`. Also used by the control thread to send queued
 /// packets once their tunnel is up.
 pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut TxContext) {
+    process_tun_message_to(message, output, ctx, None);
+}
+
+/// The same, but multicast and broadcast only go to the segment member
+/// `only` if given: the control thread sends the packets queued for a
+/// member whose tunnel just came up, which the other members already got.
+pub fn process_tun_message_to(
+    message: &mut [u8],
+    output: &mut Output,
+    ctx: &mut TxContext,
+    only: Option<Ipv6Addr>,
+) {
     let Ok(hdr) = VirtioNetHdr::decode(message) else {
         ctx.stats.malformed += 1;
         return;
@@ -464,12 +477,32 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
         ctx.stats.bad_source += 1;
         return;
     }
-    // the overlay has no multicast or broadcast: no peer to look up for
-    // them (Windows sends to ff02::1 on every new adapter, and services to
-    // the broadcast address of an IPv4 network as it comes up)
-    if !ctx.addressing.is_unicast(dst) {
-        ctx.stats.not_unicast += 1;
-        return;
+    // the overlay has no multicast or broadcast, except UDP to what our
+    // segments forward: it goes to each of their members (Windows sends to
+    // ff02::1 on every new adapter, and services to the broadcast address
+    // of an IPv4 network as it comes up: none of that leaves the node)
+    let segments = ctx.addressing.segments();
+    let multicast = !ctx.addressing.is_unicast(dst);
+    let mut names = ArrayVec::<&str, MAX_OWN_SEGMENTS>::new();
+    let mut members = ArrayVec::<Ipv6Addr, { MAX_OWN_SEGMENTS * MAX_MEMBERS }>::new();
+    if multicast {
+        // one packet for every member, never a superpacket
+        let port = (hdr.gso_type == VIRTIO_NET_HDR_GSO_NONE)
+            .then(|| udp_port(&message[VIRTIO_NET_HDR_LEN..]))
+            .flatten();
+        for segment in port.into_iter().flat_map(|p| segments.forwarding(dst, p)) {
+            // the control thread keeps within the limits
+            let _ = names.try_push(&segment.name);
+            for &member in &segment.members {
+                if !members.contains(&member) && only.is_none_or(|o| o == member) {
+                    let _ = members.try_push(member);
+                }
+            }
+        }
+        if names.is_empty() {
+            ctx.stats.not_unicast += 1;
+            return;
+        }
     }
     let (table, conntrack, tick) = (ctx.table, ctx.conntrack, ctx.tick);
     let pool = ctx.output_pool;
@@ -487,14 +520,19 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
             ours: addressing,
             theirs: &tunnel.sources(),
         };
-        let verdict = outbound_hit(
-            packet,
-            tunnel.peer_overlay(),
-            &sides,
-            &rules,
-            conntrack,
-            tick,
-        );
+        let verdict = if multicast {
+            // never answered with a rejection: it went to every member
+            multicast_hit(packet, true, src, &rules).ok_or(Verdict::Drop)
+        } else {
+            outbound_hit(
+                packet,
+                tunnel.peer_overlay(),
+                &sides,
+                &rules,
+                conntrack,
+                tick,
+            )
+        };
         let hit = match verdict {
             Ok(hit) => hit,
             Err(verdict) => {
@@ -565,6 +603,30 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
             None => stats.no_relay += 1,
         }
     };
+    if multicast {
+        // to every member we have a tunnel to, if its certificate (which
+        // the tunnel carries) lists one of the segments: a lighthouse only
+        // suggests members
+        let mut waiting = ArrayVec::<Ipv6Addr, { MAX_OWN_SEGMENTS * MAX_MEMBERS }>::new();
+        for &member in &members {
+            let found = table.with_overlay(&member, |tunnel| {
+                if tunnel
+                    .segments()
+                    .iter()
+                    .any(|s| names.contains(&s.as_str()))
+                {
+                    send(tunnel);
+                }
+            });
+            if found.is_none() && only.is_none() {
+                let _ = waiting.try_push(member);
+            }
+        }
+        for member in waiting {
+            wait_for_tunnel(member, message, ctx);
+        }
+        return;
+    }
     // to one of a peer's own addresses, or else to a network behind a
     // gateway, through the gateway
     let routed = table.with_address(dst, &mut send).or_else(|| {
@@ -576,27 +638,33 @@ pub fn process_tun_message(message: &mut [u8], output: &mut Output, ctx: &mut Tx
         // the control thread finds the peer by any of its addresses; a
         // routed packet waits for its gateway
         let dst = routes.via(dst).unwrap_or_else(|| to_mapped(dst));
-        let result = ctx.pending.enqueue(dst, message);
-        if result.queued {
-            ctx.stats.pending += 1;
-        } else {
-            ctx.stats.pending_dropped += 1;
-        }
-        if result.evicted {
-            ctx.stats.pending_dropped += 1;
-        }
-        // the entry stands for a request the control thread received: if it
-        // can't be sent, remove the entry again, so that the next packet
-        // asks again instead of waiting forever (see pending.rs)
-        if result.new_peer
-            && ctx
-                .control
-                .try_send(ControlEvent::NeedTunnel { overlay: dst })
-                .is_err()
-        {
-            ctx.stats.control_dropped += 1;
-            ctx.pending.abandon(&dst);
-        }
+        wait_for_tunnel(dst, message, ctx);
+    }
+}
+
+/// Queue a TUN message (virtio-net header and packet) for `peer`, which we
+/// have no tunnel to, and ask the control thread for one if it's the first.
+fn wait_for_tunnel(peer: Ipv6Addr, message: &[u8], ctx: &mut TxContext) {
+    let result = ctx.pending.enqueue(peer, message);
+    if result.queued {
+        ctx.stats.pending += 1;
+    } else {
+        ctx.stats.pending_dropped += 1;
+    }
+    if result.evicted {
+        ctx.stats.pending_dropped += 1;
+    }
+    // the entry stands for a request the control thread received: if it
+    // can't be sent, remove the entry again, so that the next packet asks
+    // again instead of waiting forever (see pending.rs)
+    if result.new_peer
+        && ctx
+            .control
+            .try_send(ControlEvent::NeedTunnel { overlay: peer })
+            .is_err()
+    {
+        ctx.stats.control_dropped += 1;
+        ctx.pending.abandon(&peer);
     }
 }
 
@@ -956,6 +1024,7 @@ fn finish_checksum(packet: &mut [u8], start: usize, offset: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dataplane::multicast::{Segment, Segments};
     use crate::dataplane::{
         aead::TAG_LEN,
         tunnel::{PADDING, is_zero},
@@ -1010,6 +1079,7 @@ mod tests {
         control_tx: Sender<ControlEvent>,
         control_rx: Receiver<ControlEvent>,
         stats: TxStats,
+        addressing: &'static Addressing,
     }
 
     fn udp_endpoint() -> UdpEndpoint {
@@ -1041,13 +1111,22 @@ mod tests {
             send_key: Zeroizing::new([send; KEY_LEN]),
             recv_key: Zeroizing::new([recv; KEY_LEN]),
             max_ciphertext_len: 1500,
+            segments: vec![],
             rules: crate::dataplane::firewall::PeerRules::allow_all(),
         }
     }
 
     fn setup() -> Setup {
+        setup_in(&[])
+    }
+
+    /// With the peer's certificate listing `segments`.
+    fn setup_in(segments: &[&str]) -> Setup {
         let table = TunnelTable::new();
-        let ours = Arc::new(DataTunnel::new(tunnel_params(OUR_ID, PEER_ID, PEER, 1, 2)));
+        let ours = Arc::new(DataTunnel::new(DataTunnelParams {
+            segments: segments.iter().map(|s| s.to_string()).collect(),
+            ..tunnel_params(OUR_ID, PEER_ID, PEER, 1, 2)
+        }));
         table.insert(ours.clone());
         table.route(ours);
         let captured = CaptureSink::default();
@@ -1068,6 +1147,10 @@ mod tests {
             control_tx,
             control_rx,
             stats: TxStats::default(),
+            addressing: Box::leak(Box::new(
+                Addressing::own(PrefixSet::new([Prefix::host(US), Prefix::host(US_V4)]))
+                    .with_networks(&[Prefix::new(US_V4.into(), 24).unwrap()]),
+            )),
         }
     }
 
@@ -1240,10 +1323,7 @@ mod tests {
             pending: &s.pending,
             output_pool: s.output_pool,
             control: &s.control_tx,
-            addressing: Box::leak(Box::new(
-                Addressing::own(PrefixSet::new([Prefix::host(US), Prefix::host(US_V4)]))
-                    .with_broadcasts(&[Prefix::new(US_V4.into(), 24).unwrap()]),
-            )),
+            addressing: s.addressing,
             scratch: &mut vec![0; crate::dataplane::tx::FRAGMENT_SCRATCH],
             side: None,
             tick: 3,
@@ -1994,6 +2074,105 @@ mod tests {
         assert_eq!(s.stats.not_unicast, 4);
         assert_eq!(s.stats.pending, 0);
         assert!(s.control_rx.try_recv().is_err());
+    }
+
+    /// UDP from `src` to `dst`:`port`, as an IPv4 packet.
+    fn udp_v4(src: Ipv4Addr, dst: Ipv4Addr, port: u16, payload: &[u8]) -> Vec<u8> {
+        let mut udp = vec![0u8; 8];
+        udp[0..2].copy_from_slice(&port.to_be_bytes());
+        udp[2..4].copy_from_slice(&port.to_be_bytes());
+        udp[4..6].copy_from_slice(&(8 + payload.len() as u16).to_be_bytes());
+        udp.extend_from_slice(payload);
+        ipv4(src, dst, 17, &udp, false)
+    }
+
+    const LOCALSEND: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 167);
+
+    /// Segment "friends" forwards LocalSend, to `members`.
+    fn friends(s: &Setup, members: &[Ipv6Addr]) {
+        s.addressing.set_segments(Segments(vec![Segment {
+            name: "friends".into(),
+            forward: vec!["224.0.0.167:53317".parse().unwrap()],
+            members: members.to_vec(),
+        }]));
+    }
+
+    #[test]
+    fn multicast_goes_to_every_member_in_the_segment() {
+        let mut s = setup_in(&["friends"]);
+        let other: Ipv6Addr = "fd00::3".parse().unwrap();
+        friends(&s, &[PEER, other]);
+        let announce = udp_v4(US_V4, LOCALSEND, 53317, b"hello");
+        let broadcast = udp_v4(US_V4, Ipv4Addr::BROADCAST, 53317, b"x");
+        let other_port = udp_v4(US_V4, LOCALSEND, 53318, b"x");
+        run(
+            &mut s,
+            &[
+                (no_offload(), announce.clone()),
+                (no_offload(), broadcast),
+                (no_offload(), other_port),
+            ],
+        );
+        // to the peer, unchanged
+        let got: Vec<Vec<u8>> = received(&s).into_iter().map(|(_, p)| p).collect();
+        assert_eq!(got, std::slice::from_ref(&announce));
+        assert_eq!(s.stats.not_unicast, 2);
+        // and queued for the member without a tunnel, which is asked for
+        assert_eq!(s.stats.pending, 1);
+        assert_eq!(
+            s.control_rx.try_recv(),
+            Ok(ControlEvent::NeedTunnel { overlay: other })
+        );
+        let queued: Vec<Vec<u8>> = s.pending.take(&other).iter().map(|b| b.to_vec()).collect();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0][VIRTIO_NET_HDR_LEN..], announce[..]);
+    }
+
+    #[test]
+    fn multicast_needs_the_segment_in_the_members_certificate() {
+        // a lighthouse named the peer, but its certificate doesn't list the
+        // segment
+        let mut s = setup_in(&["printer"]);
+        friends(&s, &[PEER]);
+        run(
+            &mut s,
+            &[(no_offload(), udp_v4(US_V4, LOCALSEND, 53317, b"x"))],
+        );
+        assert!(received(&s).is_empty());
+        assert_eq!(s.stats.pending, 0);
+    }
+
+    #[test]
+    fn queued_multicast_goes_only_to_its_member() {
+        let mut s = setup_in(&["friends"]);
+        let other: Ipv6Addr = "fd00::3".parse().unwrap();
+        friends(&s, &[PEER, other]);
+        let announce = udp_v4(US_V4, LOCALSEND, 53317, b"hello");
+        let mut message = [&vnet_header(no_offload())[..], &announce].concat();
+        let send = |s: &mut Setup, message: &mut [u8], only| {
+            let mut output = Output::new(s.output_pool).unwrap();
+            let mut ctx = TxContext {
+                table: &s.table,
+                conntrack: Box::leak(Box::new(Conntrack::new(1024, 1024))),
+                pending: &s.pending,
+                output_pool: s.output_pool,
+                control: &s.control_tx,
+                addressing: s.addressing,
+                scratch: &mut vec![0; crate::dataplane::tx::FRAGMENT_SCRATCH],
+                side: None,
+                tick: 3,
+                stats: &mut s.stats,
+                rule_hits: Default::default(),
+            };
+            process_tun_message_to(message, &mut output, &mut ctx, Some(only));
+            output.records().count()
+        };
+        // queued for `other`: neither sent to the peer again, nor queued
+        // again
+        assert_eq!(send(&mut s, &mut message, other), 0);
+        assert_eq!(s.stats.pending, 0);
+        assert!(s.control_rx.try_recv().is_err());
+        assert_eq!(send(&mut s, &mut message, PEER), 1);
     }
 
     #[test]

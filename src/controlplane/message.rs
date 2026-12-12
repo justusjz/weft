@@ -6,7 +6,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
 use arrayvec::ArrayVec;
 
-use crate::util::cbor::Value;
+use crate::{
+    controlplane::cert::MAX_SEGMENT_NAME, dataplane::multicast::MAX_NODES, util::cbor::Value,
+};
 
 /// The first payload byte of a control message.
 pub const PAYLOAD_TYPE: u8 = 0x10;
@@ -20,6 +22,8 @@ const KEY_SEQ: u64 = 5;
 const KEY_SIZE: u64 = 6;
 const KEY_INTERVAL: u64 = 7;
 const KEY_ADDR: u64 = 8;
+const KEY_SEGMENT: u64 = 9;
+const KEY_MEMBERS: u64 = 10;
 
 const TYPE_REPORT: u64 = 1;
 const TYPE_QUERY: u64 = 2;
@@ -32,6 +36,8 @@ const TYPE_PROBE: u64 = 8;
 const TYPE_PROBE_ACK: u64 = 9;
 const TYPE_RELAY_TOO_BIG: u64 = 10;
 const TYPE_REPORT_ACK: u64 = 11;
+const TYPE_SEGMENT_QUERY: u64 = 12;
+const TYPE_SEGMENT_ANSWER: u64 = 13;
 
 /// Encoded size of an underlay address: IPv6 (IPv4 as IPv4-mapped) and
 /// the port in big endian.
@@ -43,6 +49,12 @@ const ADDR_LEN: usize = 18;
 /// ignore further entries rather than dropping the message, so that a later
 /// version can raise the limit.
 pub const MAX_ADDRS: usize = 8;
+
+/// At most this many members per SegmentAnswer: as many nodes as a
+/// segment has (see `multicast::MAX_NODES`; lighthouses leave out the
+/// asking node, so they send one less). Receivers ignore further entries,
+/// as for the other lists.
+pub const MAX_SEGMENT_MEMBERS: usize = MAX_NODES;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
@@ -92,6 +104,16 @@ pub enum Message {
     /// Relay → node: my tunnel to `overlay` takes at most `size` bytes of
     /// inner datagram (see "Through Relays" in docs/wire-format.md).
     RelayTooBig { overlay: Ipv6Addr, size: u16 },
+    /// Node → lighthouse: who is in `segment` (which my certificate
+    /// lists)?
+    SegmentQuery { segment: String },
+    /// Lighthouse → node: the other members of `segment` (overlay
+    /// addresses), at most `MAX_SEGMENT_MEMBERS`; empty if the node isn't
+    /// one of the segment's members itself.
+    SegmentAnswer {
+        segment: String,
+        members: Vec<Ipv6Addr>,
+    },
 }
 
 /// The longest encoding of a RelayTooBig (see `relay_too_big`).
@@ -286,6 +308,24 @@ impl Message {
                 field(KEY_OVERLAY, overlay.octets().to_vec().into());
                 field(KEY_SIZE, u64::from(*size).into());
             }
+            Message::SegmentQuery { segment } => {
+                field(KEY_TYPE, TYPE_SEGMENT_QUERY.into());
+                field(KEY_SEGMENT, Value::from(segment.clone()));
+            }
+            Message::SegmentAnswer { segment, members } => {
+                field(KEY_TYPE, TYPE_SEGMENT_ANSWER.into());
+                field(KEY_SEGMENT, Value::from(segment.clone()));
+                field(
+                    KEY_MEMBERS,
+                    Value::Array(
+                        members
+                            .iter()
+                            .take(MAX_SEGMENT_MEMBERS)
+                            .map(|m| m.octets().to_vec().into())
+                            .collect(),
+                    ),
+                );
+            }
         }
         let mut out = vec![PAYLOAD_TYPE];
         Value::Map(fields).encode_into(&mut out);
@@ -347,9 +387,30 @@ impl Message {
                     None => None,
                 },
             },
+            TYPE_SEGMENT_QUERY => Message::SegmentQuery {
+                segment: decode_segment(get(KEY_SEGMENT))?,
+            },
+            TYPE_SEGMENT_ANSWER => Message::SegmentAnswer {
+                segment: decode_segment(get(KEY_SEGMENT))?,
+                members: get(KEY_MEMBERS)?
+                    .as_array()?
+                    .iter()
+                    .take(MAX_SEGMENT_MEMBERS)
+                    .map(|v| decode_overlay(Some(v)))
+                    .collect::<Option<_>>()?,
+            },
             _ => return None,
         })
     }
+}
+
+/// A segment's name: text of 1 to `MAX_SEGMENT_NAME` bytes, as in
+/// certificates.
+fn decode_segment(value: Option<&Value>) -> Option<String> {
+    let name = value?.as_text()?;
+    (1..=MAX_SEGMENT_NAME)
+        .contains(&name.len())
+        .then(|| name.to_owned())
 }
 
 #[cfg(test)]
@@ -360,6 +421,35 @@ mod tests {
         let bytes = m.encode();
         assert_eq!(bytes[0], PAYLOAD_TYPE);
         assert_eq!(Message::decode(&bytes[1..]), Some(m));
+    }
+
+    #[test]
+    fn segment_limits() {
+        // further members are ignored, as in the other lists
+        let many: Vec<Ipv6Addr> = (1..=40u16)
+            .map(|i| Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, i))
+            .collect();
+        let mut fields = vec![
+            (Value::from(KEY_TYPE), Value::from(TYPE_SEGMENT_ANSWER)),
+            (Value::from(KEY_SEGMENT), Value::from("friends")),
+            (
+                Value::from(KEY_MEMBERS),
+                Value::Array(many.iter().map(|m| m.octets().to_vec().into()).collect()),
+            ),
+        ];
+        let decoded = Message::decode(&Value::Map(fields.clone()).encode());
+        assert_eq!(
+            decoded,
+            Some(Message::SegmentAnswer {
+                segment: "friends".into(),
+                members: many[..MAX_SEGMENT_MEMBERS].to_vec(),
+            })
+        );
+        // names as in certificates
+        for name in [String::new(), "x".repeat(MAX_SEGMENT_NAME + 1)] {
+            fields[1].1 = Value::from(name);
+            assert_eq!(Message::decode(&Value::Map(fields.clone()).encode()), None);
+        }
     }
 
     #[test]
@@ -411,6 +501,20 @@ mod tests {
         roundtrip(Message::Punch {
             overlay: "fd00::8".parse().unwrap(),
             addrs,
+        });
+        roundtrip(Message::SegmentQuery {
+            segment: "friends".into(),
+        });
+        roundtrip(Message::SegmentAnswer {
+            segment: "friends".into(),
+            members: vec![
+                "fd00::7".parse().unwrap(),
+                "::ffff:10.42.0.8".parse().unwrap(),
+            ],
+        });
+        roundtrip(Message::SegmentAnswer {
+            segment: "friends".into(),
+            members: vec![],
         });
         roundtrip(Message::RelayRegister);
         roundtrip(Message::NotARelay);

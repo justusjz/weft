@@ -339,7 +339,7 @@ impl Prepared {
                 config.rules().served(),
                 config.routes(),
             )
-            .with_broadcasts(addresses),
+            .with_networks(addresses),
             tun_offload: devices[0].offload,
             epoch: Instant::now(),
             counters: worker::counters(config.threads),

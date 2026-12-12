@@ -35,7 +35,7 @@ use crate::{
         pending::PendingTable,
         rx::VIRTIO_NET_HDR_LEN,
         table::TunnelTable,
-        tx::SendGroup,
+        tx::{SendGroup, process_tun_message},
     },
 };
 use zeroize::Zeroizing;
@@ -175,6 +175,9 @@ struct NodeSpec {
     addresses: Vec<&'static str>,
     /// Routes: (prefix, gateway).
     routes: Vec<(&'static str, &'static str)>,
+    /// Segments in the certificate, and what the configuration forwards in
+    /// them (which may be nothing).
+    segments: Vec<(&'static str, Vec<&'static str>)>,
 }
 
 impl NodeSpec {
@@ -243,6 +246,7 @@ fn spec(
         mtu: MTU,
         addresses: vec![],
         routes: vec![],
+        segments: vec![],
     }
 }
 
@@ -270,7 +274,7 @@ fn make_identity(cas: &[SigningKey], spec: &NodeSpec) -> Identity {
         name: spec.overlay.into(),
         addresses: spec.addresses(),
         groups: spec.groups.iter().map(|g| g.to_string()).collect(),
-        segments: vec![],
+        segments: spec.segments.iter().map(|(s, _)| s.to_string()).collect(),
         // later for every certificate, as for a CA issuing them one
         // after another (newer certificates win, see `Claims`)
         issued_at: real_now - 1000 + ISSUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -334,6 +338,14 @@ fn make_settings(spec: &NodeSpec) -> Settings {
         timers: spec.timers.clone(),
         max_ciphertext_len: spec.mtu + TAG_LEN,
         routes: spec_routes(spec),
+        segments: spec
+            .segments
+            .iter()
+            .map(|(name, forward)| {
+                let forward = forward.iter().map(|f| f.parse().unwrap()).collect();
+                (name.to_string(), forward)
+            })
+            .collect(),
     }
 }
 
@@ -387,7 +399,8 @@ fn make_node_at(cas: &[SigningKey], spec: NodeSpec, start: Instant, now: Instant
             PrefixSet::new(spec.addresses().iter().map(|n| Prefix::host(n.addr()))),
             spec.rules.served(),
             spec_routes(&spec),
-        ),
+        )
+        .with_networks(&spec.addresses()),
         tun_offload: TunOffload::TcpUdp,
         epoch: start,
         counters: crate::dataplane::worker::counters(1),
@@ -1590,6 +1603,95 @@ fn lighthouse_introduces_peers() {
         Some(addr("198.51.100.3:30003"))
     );
     assert!(sim.nodes[1].control.lookups.is_empty());
+}
+
+/// UDP from `src` to `dst`:`port` (no checksum).
+fn udp_v4(src: Ipv4Addr, dst: Ipv4Addr, port: u16, payload: &[u8]) -> Vec<u8> {
+    let mut packet = vec![0u8; 28];
+    packet[0] = 0x45;
+    packet[2..4].copy_from_slice(&(28 + payload.len() as u16).to_be_bytes());
+    packet[8] = 1;
+    packet[9] = 17;
+    packet[12..16].copy_from_slice(&src.octets());
+    packet[16..20].copy_from_slice(&dst.octets());
+    packet[20..22].copy_from_slice(&port.to_be_bytes());
+    packet[22..24].copy_from_slice(&port.to_be_bytes());
+    packet[24..26].copy_from_slice(&(8 + payload.len() as u16).to_be_bytes());
+    packet.extend_from_slice(payload);
+    crate::dataplane::segment::set_ipv4_header_checksum(&mut packet);
+    packet
+}
+
+const LOCALSEND: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 167);
+
+/// A and B (nodes 1 and 2) in the segments `a` and `b`, forwarding LocalSend.
+fn segment_net(a: &'static str, b: &'static str) -> Sim {
+    lighthouse_net(|i, spec| {
+        dual_stack(i, spec);
+        let name = ["", a, b][i];
+        if !name.is_empty() {
+            spec.segments = vec![(name, vec!["224.0.0.167:53317"])];
+        }
+    })
+}
+
+/// Node `i`'s segments' members, as its data plane has them.
+fn members(sim: &Sim, i: usize) -> Vec<Ipv6Addr> {
+    let segments = sim.nodes[i].shared.addressing.segments();
+    segments.0.iter().flat_map(|s| s.members.clone()).collect()
+}
+
+#[test]
+fn multicast_reaches_the_segments_members() {
+    let mut sim = segment_net("friends", "friends");
+    // the nodes report, and ask for the segment's members with each Report:
+    // whoever reports first learns about the other with its next one
+    sim.advance(Duration::from_secs(11));
+    assert_eq!(members(&sim, 1), [sim.nodes[2].overlay]);
+    assert_eq!(members(&sim, 2), [sim.nodes[1].overlay]);
+    // A announces itself: B gets it once the tunnel is up
+    let announce = udp_v4(Ipv4Addr::new(10, 42, 0, 2), LOCALSEND, 53317, b"hello");
+    sim.send_packet(1, announce.clone());
+    sim.advance(Duration::from_secs(1));
+    // as sent (the UDP checksum is left partial, see `gro`)
+    let udp_payloads = |sim: &Sim, i| -> Vec<Vec<u8>> {
+        sim.payloads(i).iter().map(|p| p[8..].to_vec()).collect()
+    };
+    assert_eq!(udp_payloads(&sim, 2), [b"hello".to_vec()]);
+    assert_eq!(sim.nodes[2].delivered[0][..26], announce[..26]);
+    // and through the tunnel right away from then on, both ways
+    let answer = udp_v4(Ipv4Addr::new(10, 42, 0, 3), LOCALSEND, 53317, b"me too");
+    sim.send_packet(2, answer);
+    sim.advance(Duration::from_millis(10));
+    assert_eq!(udp_payloads(&sim, 1), [b"me too".to_vec()]);
+    assert_eq!(sim.tunnels(1, 2), 1);
+    // the lighthouse isn't in the segment: it got nothing
+    assert!(sim.nodes[0].delivered.is_empty());
+}
+
+#[test]
+fn multicast_stays_in_its_segment() {
+    let mut sim = segment_net("friends", "printer");
+    sim.advance(Duration::from_secs(11));
+    assert!(members(&sim, 1).is_empty());
+    assert!(members(&sim, 2).is_empty());
+    let announce = udp_v4(Ipv4Addr::new(10, 42, 0, 2), LOCALSEND, 53317, b"hello");
+    sim.send_packet(1, announce);
+    sim.advance(Duration::from_secs(1));
+    assert!(sim.nodes[2].delivered.is_empty());
+    assert_eq!(sim.tunnels(1, 2), 0);
+}
+
+#[test]
+fn members_that_stop_reporting_are_forgotten() {
+    let mut sim = segment_net("friends", "friends");
+    sim.advance(Duration::from_secs(11));
+    assert_eq!(members(&sim, 1), [sim.nodes[2].overlay]);
+    // B stops reporting (e.g. it's gone): the lighthouse leaves it out
+    // after a few missed Reports, and A after a few answers without it
+    sim.nodes[2].control.lighthouse.report_interval = None;
+    sim.advance(Duration::from_secs(120));
+    assert!(members(&sim, 1).is_empty());
 }
 
 /// Nodes with IPv6 and IPv4 addresses: fd00::x and 10.42.0.x.
