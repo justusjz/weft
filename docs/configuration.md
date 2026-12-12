@@ -740,8 +740,7 @@ ones. `log_level` takes effect on reload, too.
 On `SIGTERM` or `SIGINT`, Weft tells every peer it has a tunnel to that the tunnel is closed, then
 exits (after at most a second, even if that doesn't finish). So peers start a new handshake with
 the next packet instead of sending into the old tunnel for 15 s, which matters most for restarts;
-lighthouses and relays forget the node right away. Peers running older versions of Weft ignore the
-message, and find out after 15 s as before.
+lighthouses and relays forget the node right away.
 
 ## NATs and Containers
 

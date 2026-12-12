@@ -568,8 +568,7 @@ in every handshake (several kilobytes with post-quantum signatures): an unsigned
 an empty `issuer` and an empty `signature`. Either both are empty or neither is (and then the
 issuer has 32 bytes); anything else is malformed. An unsigned certificate is only valid where it
 is pinned, and never checked against a CA. Since the issuer is part of the TBS, an unsigned
-certificate never has the same ID as a signed one. Older implementations reject an empty issuer
-as malformed, so they never accept an unsigned certificate.
+certificate never has the same ID as a signed one.
 
 Pinning trusts the certificate, never just its key: a pinned key could certify itself for any
 addresses and groups. So a pinned certificate can't be renewed or changed without every peer
@@ -1103,10 +1102,9 @@ MTU for how Probes are used.
 
 RelayTooBig tells a node that the relay's tunnel to the node `overlay` takes less than before, or
 less than a datagram the node sent through it; `size` is the largest inner datagram the relay can
-deliver to it (see Path MTU). Nodes from before it drop it as a message of unknown type.
+deliver to it (see Path MTU).
 
-ReportAck is a lighthouse's answer to a Report it kept (see Lighthouses). Nodes from before it
-drop it as a message of unknown type.
+ReportAck is a lighthouse's answer to a Report it kept (see Lighthouses).
 
 A message is malformed (and dropped) if a field its type needs is missing or has the wrong
 encoding. Senders put at most 8 entries into a list; receivers use the first 8, and ignore any
@@ -1146,8 +1144,7 @@ still send Queries, but isn't found by others.
 The lighthouse answers every Report with a ReportAck through the same tunnel, with the address the
 Report came from as it sees it in `addr` (the tunnel's endpoint: the address the node's NAT shows),
 or without `addr` if the tunnel is relayed. Nodes only use it to show the lighthouse's reachability
-and their own public address (`weft status`); nothing depends on it, so lighthouses from before it
-(which don't send one) work the same otherwise. There's one ReportAck (at most 24 bytes before
+and their own public address (`weft status`); nothing depends on it. There's one ReportAck (at most 24 bytes before
 padding) per Report, only through the tunnel the Report came on. Nodes only accept ReportAcks from their
 lighthouses.
 
@@ -1233,8 +1230,7 @@ R delivers with `0x23` if the datagram from A arrived marked CE in its outer hea
 with `0x21` otherwise. B treats `0x23` like a CE mark in the outer header of the datagram from R:
 it passes the mark on to the inner packet (or drops it, if that isn't ECN-capable). The low nibble
 is a type, not a set of flags: `0x22` (forward, marked CE) means nothing, since A sends its
-datagrams unmarked, and is invalid like `0x24` to `0x2f`. Older receivers drop `0x23`, which tells
-the endpoints about the congestion just as well, at the cost of a retransmission.
+datagrams unmarked, and is invalid like `0x24` to `0x2f`.
 
 R learns A's address from the tunnel the datagram arrived on. It can't read or change inner data
 packets; inner handshake packets are public anyway. B handles the inner datagram as if it had arrived over UDP, with "A through R"
@@ -1410,10 +1406,6 @@ firewall). Fragments are fragments of IP packets only: not of control messages, 
 datagrams or other fragments. Each tunnel reassembles on its own, so packets aren't reassembled
 across a rekey.
 
-Nodes from before fragments existed drop them as payloads of an invalid type. That loses only
-packets which wouldn't have gotten through anyway, so fragments are sent without asking whether
-the peer understands them.
-
 ### Probing
 
 A node probes the path its tunnel currently uses, with Probes that have a sequence number (see
@@ -1474,8 +1466,7 @@ goes through R; it then lowers that tunnel's limit like a Packet Too Big (to `si
 data packet overhead, at least 512 bytes), and the next round confirms it. The relay tunnel
 authenticates it, and a relay could drop the datagrams anyway. The datagram that showed the leg
 to be smaller is usually lost; from then on, packets that are too large are answered with
-Packet Too Big through the TUN device. Without RelayTooBig (relays from before it), only probing
-finds a smaller second leg.
+Packet Too Big through the TUN device.
 
 ### Handshakes
 
