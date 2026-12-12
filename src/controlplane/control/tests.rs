@@ -3768,10 +3768,6 @@ fn path_limit(sim: &Sim, i: usize, j: usize) -> Option<usize> {
         .flatten()
 }
 
-fn probe_acks(sim: &Sim, i: usize, j: usize) -> ProbeAcks {
-    sim.nodes[i].control.peers[&sim.nodes[j].overlay].pmtu.acks
-}
-
 #[test]
 fn path_mtu_discovery_finds_a_black_hole() {
     let mut sim = Sim::pair();
@@ -3785,7 +3781,6 @@ fn path_mtu_discovery_finds_a_black_hole() {
     for (i, j) in [(0, 1), (1, 0)] {
         let limit = path_limit(&sim, i, j).expect("a limit");
         assert!((1400 - 32 - 16..=1400 - 32).contains(&limit), "{limit}");
-        assert_eq!(probe_acks(&sim, i, j), ProbeAcks::Yes);
     }
     // large packets get Packet Too Big now, small ones go through
     let limit = path_limit(&sim, 0, 1).unwrap();
@@ -3808,55 +3803,11 @@ fn a_path_without_limits_stays_at_the_mtu() {
     sim.send(0, 1, b"hello");
     sim.advance(Duration::from_secs(10));
     assert_eq!(path_limit(&sim, 0, 1), None);
-    assert_eq!(probe_acks(&sim, 0, 1), ProbeAcks::Yes);
     // a packet of the full MTU goes through
     sim.send(0, 1, &vec![9; MTU - 40]);
     sim.advance(Duration::from_millis(100));
     assert!(sim.nodes[0].back.is_empty());
     assert_eq!(sim.payloads(1).last().unwrap(), &vec![9; MTU - 40]);
-}
-
-#[test]
-fn peers_from_before_probe_acks_are_left_alone() {
-    let mut sim = Sim::pair();
-    // B is an old node: it answers Probes with keepalives
-    sim.tamper = Some(Box::new(|i, event| {
-        if let ControlEvent::Probe { seq, .. } = event
-            && i == 1
-        {
-            *seq = None;
-        }
-    }));
-    // and the path drops large datagrams: the unanswered probes must not
-    // be taken for a black hole
-    sim.drop = Some(Box::new(
-        |_, wire, _| matches!(wire, Wire::Data(d) if d.len() > 1200),
-    ));
-    sim.send(0, 1, b"hello");
-    for _ in 0..30 {
-        sim.send(0, 1, b"data");
-        sim.advance(Duration::from_secs(1));
-    }
-    assert_eq!(probe_acks(&sim, 0, 1), ProbeAcks::No);
-    assert_eq!(path_limit(&sim, 0, 1), None);
-    // B itself still probes A, which answers
-    assert_eq!(probe_acks(&sim, 1, 0), ProbeAcks::Yes);
-    // no more Probes from A
-    let probes = Arc::new(Mutex::new(0));
-    let counted = probes.clone();
-    let before = sim.nodes[1].control.peers[&sim.nodes[0].overlay]
-        .tunnels
-        .len();
-    sim.tamper = Some(Box::new(move |i, event| {
-        if let ControlEvent::Probe { .. } = event
-            && i == 1
-        {
-            *counted.lock().unwrap() += 1;
-        }
-    }));
-    sim.advance(Duration::from_secs(60));
-    assert_eq!(*probes.lock().unwrap(), 0);
-    assert!(before > 0);
 }
 
 #[test]
@@ -4145,7 +4096,6 @@ fn path_mtu_discovery_stops_with_the_last_tunnel() {
     sim.send(0, 1, b"back");
     sim.advance(Duration::from_secs(5));
     assert_eq!(sim.tunnels(0, 1), 1);
-    assert_eq!(probe_acks(&sim, 0, 1), ProbeAcks::Yes);
 }
 
 #[test]

@@ -1101,9 +1101,6 @@ moves the endpoint either (see Roaming); the answer moves the prober's endpoint 
 packet. Neither Probes nor ProbeAcks count as data (see Lifecycle). See Path Migration and Path
 MTU for how Probes are used.
 
-Nodes from before `seq` existed ignore it (as any unknown key), and answer with a keepalive; the
-prober learns from that that the peer doesn't send ProbeAcks (see Path MTU).
-
 RelayTooBig tells a node that the relay's tunnel to the node `overlay` takes less than before, or
 less than a datagram the node sent through it; `size` is the largest inner datagram the relay can
 deliver to it (see Path MTU). Nodes from before it drop it as a message of unknown type.
@@ -1480,14 +1477,6 @@ authenticates it, and a relay could drop the datagrams anyway. The datagram that
 to be smaller is usually lost; from then on, packets that are too large are answered with
 Packet Too Big through the TUN device. Without RelayTooBig (relays from before it), only probing
 finds a smaller second leg.
-
-### Older Peers
-
-Nodes from before sequence numbers answer Probes with keepalives. A node that gets no ProbeAck
-for three rounds in a row, while the peer sends other packets, stops probing it, and only Packet
-Too Big lowers the limit towards it, for 10 minutes each time (like the operating system's own
-cache). So nodes can be upgraded one at a time: an upgraded node sends correctly to an older one
-if the path sends Packet Too Big, and to an upgraded one in any case.
 
 ### Handshakes
 

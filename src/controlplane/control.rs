@@ -533,28 +533,9 @@ fn smaller_fragment(size: usize) -> Option<usize> {
 
 /// Paths whose path MTU we remember per peer, the most recent ones.
 const MAX_PMTU_PATHS: usize = 4;
-/// Rounds of Probes in a row that a peer leaves unanswered while it sends
-/// other packets, after which it is taken to be one that doesn't answer
-/// with ProbeAcks (from before they existed).
-const MAX_UNANSWERED_ROUNDS: u32 = 3;
-
-/// Whether a peer answers Probes with sequence numbers.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum ProbeAcks {
-    #[default]
-    Unknown,
-    Yes,
-    /// A node from before ProbeAcks: path MTU discovery only from Packet
-    /// Too Big.
-    No,
-}
-
 /// Path MTU discovery towards one peer (see `pmtu`).
 #[derive(Default)]
 struct PeerPmtu {
-    acks: ProbeAcks,
-    /// Rounds in a row without an answer, though the peer sent something.
-    unanswered: u32,
     /// By path (see `path_key`), the most recently used last.
     paths: Vec<PmtuPath>,
 }
@@ -562,9 +543,6 @@ struct PeerPmtu {
 struct PmtuPath {
     key: Endpoint,
     mtu: PathMtu,
-    /// When the current round started: what the tunnel had received by
-    /// then (`DataTunnel::last_rx`).
-    rx_mark: u64,
 }
 
 impl PeerPmtu {
@@ -2653,12 +2631,8 @@ impl<'n, 'a> Control<'n, 'a> {
     /// path, finish a round that's done, start one that's due, and give the
     /// data plane the limits.
     fn update_pmtu(&mut self, peer: Ipv6Addr, now: Instant) {
-        let Some((endpoint, last_rx, used)) = self.shared.table.with_overlay(&peer, |t| {
-            (
-                t.endpoint(),
-                t.last_rx(),
-                t.last_rx_data().max(t.last_tx_data()),
-            )
+        let Some((endpoint, used)) = self.shared.table.with_overlay(&peer, |t| {
+            (t.endpoint(), t.last_rx_data().max(t.last_tx_data()))
         }) else {
             // no tunnel (anymore): nothing to probe, and nothing may be
             // due; the next tunnel starts over (its path may have changed
@@ -2689,7 +2663,6 @@ impl<'n, 'a> Control<'n, 'a> {
                 pmtu.paths.push(PmtuPath {
                     key,
                     mtu: PathMtu::new(config, max, now),
-                    rx_mark: last_rx,
                 });
             }
         }
@@ -2697,39 +2670,13 @@ impl<'n, 'a> Control<'n, 'a> {
         path.mtu.set_max(max);
         let mut changed = false;
         if path.mtu.round_done(now) {
-            match path.mtu.finish_round(now) {
-                Some((RoundResult::Answered, limit_changed)) => {
-                    pmtu.acks = ProbeAcks::Yes;
-                    pmtu.unanswered = 0;
-                    changed = limit_changed;
-                }
-                Some((RoundResult::Unanswered, _)) => {
-                    // the peer sent something meanwhile (the answer of a
-                    // node from before ProbeAcks is a keepalive), but no
-                    // ProbeAck: count it, unless it ever sent one
-                    if last_rx > path.rx_mark && pmtu.acks == ProbeAcks::Unknown {
-                        pmtu.unanswered += 1;
-                        if pmtu.unanswered >= MAX_UNANSWERED_ROUNDS {
-                            pmtu.acks = ProbeAcks::No;
-                            log::debug!(
-                                peer:% = peer.to_canonical();
-                                "peer doesn't answer path MTU probes (an older version)"
-                            );
-                        }
-                    }
-                }
-                None => {}
+            if let Some((RoundResult::Answered, limit_changed)) = path.mtu.finish_round(now) {
+                changed = limit_changed;
             }
         }
-        let probing = pmtu.acks != ProbeAcks::No;
         let before = path.mtu.limit();
-        let probes = path
-            .mtu
-            .poll(now, probing, active, &mut self.next_probe_seq);
+        let probes = path.mtu.poll(now, active, &mut self.next_probe_seq);
         changed |= path.mtu.limit() != before;
-        if !probes.is_empty() {
-            path.rx_mark = last_rx;
-        }
         if changed {
             log::debug!(
                 peer:% = peer.to_canonical(),
@@ -2937,7 +2884,6 @@ impl<'n, 'a> Control<'n, 'a> {
                 PmtuPath {
                     key,
                     mtu: PathMtu::new(config, max, now),
-                    rx_mark: 0,
                 },
             );
         }

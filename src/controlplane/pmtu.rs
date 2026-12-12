@@ -11,8 +11,7 @@
 //!
 //! Probing happens in rounds: a few Probes of different sizes at once, each
 //! with its own sequence number, plus a small one that tells a path that's
-//! down (or a peer that doesn't answer with ProbeAcks) from one that only
-//! drops large packets. After a round, every size that was acknowledged
+//! down from one that only drops large packets. After a round, every size that was acknowledged
 //! works, and every size that wasn't is taken to be too large; the next
 //! round searches between the largest that worked and the smallest that
 //! didn't, until they are close. Only then the data plane gets the new
@@ -119,8 +118,6 @@ pub struct PathMtu {
     idle: bool,
     /// Rounds that weren't answered in a row: the next one waits longer.
     backoff: Duration,
-    /// Without probing: when a limit from a Packet Too Big stops counting.
-    hint_until: Option<Instant>,
     /// The smoothed round trip time of the small Probes, once measured.
     rtt: Option<Duration>,
 }
@@ -143,7 +140,6 @@ impl PathMtu {
             confirming: false,
             idle: false,
             backoff,
-            hint_until: None,
             rtt: None,
         }
     }
@@ -182,35 +178,14 @@ impl PathMtu {
     pub fn deadline(&self) -> Option<Instant> {
         match &self.round {
             Some(round) => Some(round.deadline),
-            None => self
-                .next_round
-                .filter(|_| !self.idle)
-                .into_iter()
-                .chain(self.hint_until)
-                .min(),
+            None => self.next_round.filter(|_| !self.idle),
         }
     }
 
     /// Start a round if one is due, with sequence numbers from `seq`.
-    /// `probing` says whether the peer answers Probes at all (as far as we
-    /// know), `active` whether the tunnel carried data recently: periodic
+    /// `active` says whether the tunnel carried data recently: periodic
     /// checks only run then. Returns the Probes to send.
-    pub fn poll(&mut self, now: Instant, probing: bool, active: bool, seq: &mut u32) -> Vec<Probe> {
-        if self.hint_until.is_some_and(|t| now >= t) {
-            self.hint_until = None;
-            if !probing {
-                // without probing, a Packet Too Big counts for a while,
-                // like in the kernel's path MTU cache
-                self.limit = None;
-                self.lo = 0;
-                self.hi = self.max + 1;
-            }
-        }
-        if !probing {
-            self.round = None;
-            self.next_round = None;
-            return Vec::new();
-        }
+    pub fn poll(&mut self, now: Instant, active: bool, seq: &mut u32) -> Vec<Probe> {
         if self.round.is_some() || self.next_round.is_none_or(|t| now < t) {
             return Vec::new();
         }
@@ -358,8 +333,6 @@ impl PathMtu {
             // found it
             self.limit = Some(self.lo.max(MIN_PAYLOAD).min(self.max));
             self.searching = false;
-            // probing replaced what a Packet Too Big said
-            self.hint_until = None;
             self.next_round = Some(now + self.config.recheck);
         } else {
             self.searching = true;
@@ -370,7 +343,7 @@ impl PathMtu {
 
     /// A Packet Too Big says the path takes payloads of at most `limit`.
     /// It counts right away if it's below the current limit, and a round
-    /// confirms it; without probing, it counts until `recheck` is over.
+    /// confirms it.
     /// Returns whether the limit changed.
     pub fn hint(&mut self, limit: usize, now: Instant) -> bool {
         let limit = limit.max(MIN_PAYLOAD);
@@ -383,7 +356,6 @@ impl PathMtu {
         // through, the next round tells (and if not, a search below)
         self.hi = limit + 1;
         self.lo = 0;
-        self.hint_until = Some(now + self.config.recheck);
         // the next round confirms it, even if one is under way (which
         // started before the hint, and may not have probed it)
         self.searching = true;
@@ -415,10 +387,10 @@ mod tests {
         let t = now();
         let mut p = PathMtu::new(Config::default(), MAX, t);
         let mut seq = 0;
-        assert!(p.poll(t, true, true, &mut seq).is_empty());
+        assert!(p.poll(t, true, &mut seq).is_empty());
         let first = t + Duration::from_millis(200);
         assert_eq!(p.deadline(), Some(first));
-        assert_eq!(p.poll(first, true, false, &mut seq).len(), 2);
+        assert_eq!(p.poll(first, false, &mut seq).len(), 2);
     }
 
     #[test]
@@ -426,7 +398,7 @@ mod tests {
         let t = now();
         let mut p = fresh(t);
         let mut seq = 0;
-        let probes = p.poll(t, true, true, &mut seq);
+        let probes = p.poll(t, true, &mut seq);
         assert_eq!(p.deadline(), Some(t + Duration::from_secs(1)));
         // only the small one comes back, after 50 ms: the round ends after
         // three round trips
@@ -436,14 +408,14 @@ mod tests {
         assert_eq!(p.deadline(), Some(t + Duration::from_millis(150)));
         let end = t + Duration::from_secs(1);
         p.finish_round(end);
-        p.poll(end, true, true, &mut seq);
+        p.poll(end, true, &mut seq);
         assert_eq!(p.deadline(), Some(end + Duration::from_millis(150)));
         // not shorter than the minimum
         let mut q = fresh(t);
-        let probes = q.poll(t, true, true, &mut seq);
+        let probes = q.poll(t, true, &mut seq);
         q.ack(probes[0].seq, t + Duration::from_millis(1));
         q.finish_round(end);
-        q.poll(end, true, true, &mut seq);
+        q.poll(end, true, &mut seq);
         assert_eq!(q.deadline(), Some(end + Duration::from_millis(100)));
     }
 
@@ -452,14 +424,14 @@ mod tests {
         let t = now();
         let mut p = fresh(t);
         let mut seq = 0;
-        let probes = p.poll(t, true, true, &mut seq);
+        let probes = p.poll(t, true, &mut seq);
         assert!(p.hint(1320, t));
         // the round's large Probe was too large, the small one came back
         p.ack(probes[0].seq, t);
         let t = t + Duration::from_secs(1);
         p.finish_round(t);
         assert_eq!(p.limit(), Some(1320));
-        let probes = p.poll(t, true, true, &mut seq);
+        let probes = p.poll(t, true, &mut seq);
         assert_eq!(probes.iter().map(|p| p.size).collect::<Vec<_>>(), [0, 1320]);
         for probe in probes {
             p.ack(probe.seq, t);
@@ -474,7 +446,7 @@ mod tests {
     fn settle(p: &mut PathMtu, path: usize, mut t: Instant, seq: &mut u32) -> (usize, Instant) {
         let mut rounds = 0;
         loop {
-            let probes = p.poll(t, true, true, seq);
+            let probes = p.poll(t, true, seq);
             if probes.is_empty() {
                 return (rounds, t);
             }
@@ -498,7 +470,7 @@ mod tests {
         let t = now();
         let mut p = fresh(t);
         let mut seq = 0;
-        let probes = p.poll(t, true, false, &mut seq);
+        let probes = p.poll(t, false, &mut seq);
         assert_eq!(
             probes,
             vec![Probe { seq: 0, size: 0 }, Probe { seq: 1, size: MAX }]
@@ -511,8 +483,8 @@ mod tests {
         // nothing until the periodic check, which needs data
         assert_eq!(p.deadline(), Some(t + Duration::from_secs(600)));
         let later = t + Duration::from_secs(600);
-        assert!(p.poll(later, true, false, &mut seq).is_empty());
-        let check = p.poll(later, true, true, &mut seq);
+        assert!(p.poll(later, false, &mut seq).is_empty());
+        let check = p.poll(later, true, &mut seq);
         assert_eq!(check.iter().map(|p| p.size).collect::<Vec<_>>(), [0, MAX]);
     }
 
@@ -537,14 +509,14 @@ mod tests {
         let t = now();
         let mut p = fresh(t);
         let mut seq = 0;
-        let probes = p.poll(t, true, true, &mut seq);
+        let probes = p.poll(t, true, &mut seq);
         p.ack(probes[0].seq, t);
         let t = t + Duration::from_secs(1);
         assert_eq!(p.finish_round(t), Some((RoundResult::Answered, false)));
         // searching, still optimistic
         assert_eq!(p.limit(), None);
         assert_eq!(p.deadline(), Some(t));
-        let probes = p.poll(t, true, true, &mut seq);
+        let probes = p.poll(t, true, &mut seq);
         assert_eq!(probes.len(), 1 + PROBES_PER_ROUND);
         assert!(
             probes[1..]
@@ -560,7 +532,7 @@ mod tests {
         let mut seq = 0;
         let mut at = t;
         for wait in [1, 2, 4, 8] {
-            assert_eq!(p.poll(at, true, true, &mut seq).len(), 2);
+            assert_eq!(p.poll(at, true, &mut seq).len(), 2);
             at += Duration::from_secs(1);
             assert_eq!(p.finish_round(at), Some((RoundResult::Unanswered, false)));
             assert_eq!(p.deadline(), Some(at + Duration::from_secs(wait)));
@@ -580,7 +552,7 @@ mod tests {
         // not above the current limit
         assert!(!p.hint(1400, t));
         // confirmed by a round
-        let probes = p.poll(t, true, false, &mut seq);
+        let probes = p.poll(t, false, &mut seq);
         assert_eq!(probes.iter().map(|p| p.size).collect::<Vec<_>>(), [0, 1360]);
         for probe in probes {
             p.ack(probe.seq, t);
@@ -622,32 +594,15 @@ mod tests {
     }
 
     #[test]
-    fn without_probing_packet_too_big_expires() {
-        let t = now();
-        let mut p = fresh(t);
-        let mut seq = 0;
-        assert!(p.poll(t, false, true, &mut seq).is_empty());
-        assert!(p.hint(1360, t));
-        assert_eq!(p.limit(), Some(1360));
-        let later = t + Duration::from_secs(599);
-        assert!(p.poll(later, false, true, &mut seq).is_empty());
-        assert_eq!(p.limit(), Some(1360));
-        let later = t + Duration::from_secs(600);
-        assert_eq!(p.deadline(), Some(later).min(p.deadline()));
-        p.poll(later, false, true, &mut seq);
-        assert_eq!(p.limit(), None);
-    }
-
-    #[test]
     fn a_lost_probe_below_one_that_got_through_is_ignored() {
         let t = now();
         let mut p = fresh(t);
         let mut seq = 0;
-        let probes = p.poll(t, true, true, &mut seq);
+        let probes = p.poll(t, true, &mut seq);
         p.ack(probes[0].seq, t);
         let t = t + Duration::from_secs(1);
         p.finish_round(t);
-        let probes = p.poll(t, true, true, &mut seq);
+        let probes = p.poll(t, true, &mut seq);
         // all but the smallest sized one arrive
         for probe in probes.iter().filter(|p| p.size != probes[1].size) {
             p.ack(probe.seq, t);
