@@ -35,7 +35,8 @@ proto = "icmp"
 ## Settings
 
 All keys except `listen`, `certificate` and `key` are optional, but something must be trusted:
-`ca`, `trusted`, or both. Top-level keys must come
+`ca`, `trusted`, or both. An enrolled node has `enrollment` instead of `certificate` and `key`
+(see "Enrollment"). Top-level keys must come
 before the first table (`[hosts]`, `[[blocked]]`, `[[inbound]]`, `[[outbound]]`), as usual in
 TOML.
 
@@ -48,6 +49,7 @@ TOML.
 | `key` | (required) | The node's private key |
 | `ca` | none | Trusted CAs |
 | `trusted` | none | IDs of certificates trusted without a CA (see "Without a CA") |
+| `enrollment` | none | The state directory of `weft enroll` (e.g. `"/var/lib/weft"`): the node's certificate, key, CAs, blocklist, lighthouses and relays come from there, and from the enrollment server (see "Enrollment") |
 | `tun_name` | chosen by the kernel | Name of the TUN device |
 | `mtu` | `1420` | MTU of the TUN device: the largest packet sent through any tunnel. 1420 fills a 1500-byte underlay MTU over IPv6 (40 bytes IPv6, 8 UDP, 32 Weft). Paths that take less (e.g. mobile networks) are detected, and get smaller packets automatically (see "Path MTU" in [wire-format.md](wire-format.md)): there's no need to lower it for them |
 | `tunnel_lifetime` | `900` | Seconds a tunnel lives before it's replaced by a new handshake (at least 10) |
@@ -102,8 +104,9 @@ with Landlock (Linux 5.13 or later), it can't open any file, and with seccomp, i
 the system calls it needs while running; any other kills it. Weft refuses to start if the node
 can't enter the sandbox.
 
-The only thing the node can ask of the parent is a reload (for `weft reload`; `weft status` is
-answered by the node alone): the parent then
+The only things the node can ask of the parent are a reload (for `weft reload`; `weft status` is
+answered by the node alone), and for an enrolled node, to store a new key or bundle from the
+enrollment server (which the parent checks itself, see "Enrollment"): the parent then
 reads the configuration and its files again itself, and hands them over. The parent handles the
 stop signals and `SIGHUP`, stops the node, and exits when the node does: with an error if the
 node stopped on its own (e.g. killed by seccomp, which the parent logs as `signal: 31 (SIGSYS)`).
@@ -308,6 +311,53 @@ addresses: a certificate that isn't pinned can't take them over, even a newer on
 An unsigned certificate is only valid where it's pinned, so a node with one doesn't need to trust
 itself. A CA-signed certificate of the node itself must still be valid with its own `ca` or
 `trusted` settings, to catch mistakes at startup.
+
+### Enrollment
+
+Instead of getting certificates and keys to a node yourself, a node can enroll with an enrollment
+server, which signs its certificate and sends it the network's configuration (see
+[enrollment.md](enrollment.md) for the protocol, and [enrollment-server.md](enrollment-server.md)
+for Weft's own server). The admin gives the user an invite, `weft://enroll?server=…`, and the
+user runs:
+
+```
+weft enroll 'weft://enroll?server=https%3A%2F%2Fweft.example.com&ca=sha256:…&code=…'
+```
+
+`weft enroll` shows the server and the CA, generates the node's key (which never leaves the
+machine), and enrolls: with the code in the invite, or by signing in, in a browser, and typing the
+code the server then shows back into the terminal. It stores the key and the server's signed
+bundle in a state directory, `/var/lib/weft` by default (`--state`; on Windows
+`C:\ProgramData\weft`), and the node runs from there:
+
+```toml
+listen = "[::]:4242"
+enrollment = "/var/lib/weft"
+
+[[inbound]]
+proto = "icmp"
+```
+
+The bundle holds the node's certificate, the CAs, blocked certificates and keys, the lighthouses
+and relays, and `[hosts]` entries for them. So an enrolled node can't have `certificate`, `key`,
+`ca`, `[[blocked]]`, `lighthouses` or `relays` of its own; everything else stays in its
+configuration file: firewall rules, `[[routes]]`, `trusted`, `[hosts]` for other peers (merged
+with the bundle's), and the node's own settings. Those are the node's to decide, not the
+server's.
+
+While it runs, the node asks the server for a new bundle about once an hour (the server decides),
+and renews its certificate with a new key at about half its lifetime, then reloads by itself. It
+keeps working with what it has while the server can't be reached: it warns once its bundle has
+expired (bundles are re-signed daily, and expire after a few days), but carries on until its
+certificate expires. If the server says the user has to sign in again, the node says so in its
+log. If the server removed the device, the node deletes its keys and stops with an error.
+
+The node talks to the server over HTTPS (TLS 1.3, preferring the post-quantum key exchange
+X25519MLKEM768), checked against the system's root certificates (`SSL_CERT_FILE` points to others).
+With the sandbox, the node itself connects to the server: Landlock lets it connect over TCP to the
+server's port and nowhere else, and it looks up the server's name itself, like the names in
+`[hosts]` (from the hosts file, then `dns_servers`). The parent checks every bundle against the
+stored one before storing it, so that a compromised node can't change the configuration.
 
 ### Finding Peers
 

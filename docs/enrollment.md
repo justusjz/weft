@@ -8,7 +8,8 @@ devices where that doesn't work, like phones, and for networks that want users t
 of handing out keys.
 
 Every Weft client implements the client side: the `weft` command on all platforms, and the
-Android app. Anyone can implement the server side; Weft includes a small reference server.
+Android app. Anyone can implement the server side; Weft includes a small reference server (see
+[enrollment-server.md](enrollment-server.md)).
 
 Encodings, signature algorithms and certificates are those of [wire-format.md](wire-format.md).
 
