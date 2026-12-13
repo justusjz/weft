@@ -1,0 +1,455 @@
+# Weft Enrollment Protocol
+
+This document specifies an optional protocol through which devices join a Weft network, renew
+their certificates, and receive the network's configuration from a server. Weft doesn't need it:
+certificates, keys, CAs and the rest of the configuration can come from any tooling that writes
+files and calls `weft reload` (see [configuration.md](configuration.md)). The protocol exists for
+devices where that doesn't work, like phones, and for networks that want users to sign in instead
+of handing out keys.
+
+Every Weft client implements the client side: the `weft` command on all platforms, and the
+Android app. Anyone can implement the server side; Weft includes a small reference server.
+
+Encodings, signature algorithms and certificates are those of [wire-format.md](wire-format.md).
+
+## Overview
+
+- **Device:** a Weft node. It generates its own key, which never leaves it, and is identified
+  by it: every request is signed with the key of the device's current certificate.
+- **Server:** holds the network's online CA, which signs certificates and bundles. There's no
+  separate server key: a server that signed something with a key of its own would have that key
+  stored next to the CA's, so it would protect nothing more.
+- **Identity provider:** optional. Servers sign users in however they like (OIDC, SAML,
+  passwords, approval by an admin); the protocol doesn't see it, and the device never talks to
+  the identity provider.
+
+A device enrolls once, with an enrollment code or by signing in. From then on, it fetches its
+configuration regularly, and renews its certificate with a new key at about half its lifetime.
+The server can ask the user to sign in again, and can remove the device.
+
+What the device receives is a **bundle**: the network's part of its configuration, signed by
+the CA. It contains the device's certificate, the CAs, the blocklist, the lighthouses, the
+relays and the underlay addresses of hosts. Everything else (firewall rules, routes, settings
+like `listen` or `tun_name`) stays in the device's local configuration. In particular, routes
+decide which peer is trusted as a gateway for which networks (certificates don't say anything
+about that), and firewall rules protect the device; neither should be up to the server.
+
+## Trust
+
+- **Before enrollment,** the device knows only what the invite says: the server's URL, and
+  usually the fingerprint of the CA. With the fingerprint, it checks that the bundle it receives
+  is signed by that CA. Without it, it trusts whatever CA the server presents over TLS.
+- **After enrollment,** the device keeps the CAs of its bundle. Every later bundle must be signed
+  by one of them, name this device and this server, and have a higher serial number than the
+  current one. So TLS only transports bundles: someone who can intercept TLS can't change which
+  CAs, peers or blocklist entries the device trusts, can't replay an older bundle (e.g. one
+  without a blocklist entry, or with an older certificate), and can't give the device another
+  device's bundle.
+- **Withholding updates** is the one thing an interceptor can still do: it can answer every
+  request with "unchanged". Bundles expire after a few days, and the server issues a new one
+  well before (with a higher serial number, even if nothing changed), so a device whose bundle
+  expired knows that it hasn't been reaching the real server for days, and says so. It keeps
+  using the expired bundle: losing the server must not break the network.
+- **Signing in** relies on TLS and the identity provider. Someone who breaks it gets at most a
+  certificate as that user, for a device of their own; every enrollment raises alerts (see
+  Alerts). Signing in again later is tied to the device's key, so stolen sign-in credentials
+  can't take over an existing device.
+- **The server is a trust anchor.** Its CA signs certificates and bundles, and a bundle decides
+  which CAs a device trusts. Whoever takes over the server controls the network until the CA is
+  rotated and the server rebuilt; protect it accordingly.
+
+Pre-shared keys (see wire-format.md) are never part of a bundle. Over TLS, a PSK would be only
+as secret as TLS's key exchange, which is exactly the kind of algorithm a PSK is a hedge
+against. Networks with a PSK distribute it separately.
+
+## Invites
+
+An invite is a URL, shown as a link or a QR code:
+
+```
+weft://enroll?server=https%3A%2F%2Fweft.example.com&ca=sha256:4f0c…e1&code=…
+```
+
+| Parameter | Meaning |
+|-----------|---------|
+| `server`  | Required: the server's URL, percent-encoded. It must be `https`; clients may accept `http` for loopback addresses, for testing. It may contain a path; requests go below it (see Transport) |
+| `ca`      | Recommended: `sha256:` and the CA's fingerprint (64 hexadecimal digits, as `weft print` shows it), see Algorithms in wire-format.md |
+| `code`    | Optional: a one-time enrollment code, made by an admin or by tooling, which the server already tied to a name, groups and possibly addresses. Without it, the user signs in |
+
+Clients ignore parameters they don't know. They always ask the user before they enroll, showing
+the server's host name: an invite decides which network the device joins.
+
+## Transport
+
+Every request is an HTTPS `POST` of a CBOR message (`Content-Type: application/cbor`) to the
+server's URL (without a trailing slash) with `/v1/` and the request's name appended, e.g.
+`https://weft.example.com/v1/enroll` (or `https://example.com/weft/v1/enroll` for the server
+`https://example.com/weft`). The server answers with status 200 and a CBOR message for every
+answer of the protocol, including errors; any other status, or a body that isn't a valid answer,
+is a transport error, which the client retries later (see Timing).
+
+Messages use CBOR's deterministic encoding, with text keys (see Encoding in wire-format.md).
+Maps that are signed (the request and the bundle) ignore fields they don't know, so later
+versions can add optional ones; the envelopes around them don't. Answers ignore fields they
+don't know. Clients accept answers of up to 1 MiB, servers requests of up to 64 KiB.
+
+Clients use TLS 1.3, offer the hybrid post-quantum key exchange X25519MLKEM768, and check the
+server's certificate against the system's root certificates.
+
+## Requests
+
+```
+SignedRequest {
+    request: bstr,              // CBOR-encoded Request
+    signatures: [bstr],         // see below
+}
+Request {
+    version: 1,
+    type: text,                 // "enroll", "collect", "config", "renew" or "reauth"
+    server: text,               // the server's URL, exactly as in the invite
+    time: uint,                 // Unix seconds
+    nonce: bstr(16),            // random
+    key: { algorithm: uint, key: bstr },   // the device's public key
+    ...                         // the type's fields, below
+}
+```
+
+`signatures` holds the signature of `key` over `request`, with the context
+`"weft enrollment v1 request"` (as described in Algorithms in wire-format.md). A Renew has a
+second signature, of `new_key`, over the same bytes. The context keeps these signatures from
+being valid as anything else signed with the device's key, which also signs handshakes; `server`
+keeps a request from being valid at another server.
+
+The server checks, before anything else:
+
+1. that the message is well-formed, `version` is 1, and `server` is its own URL;
+2. that `time` is within 5 minutes of its own clock (otherwise error `time`, which tells the
+   device the server's time);
+3. that it hasn't seen `nonce` from this key in the last 10 minutes (otherwise error
+   `replayed`); it remembers nonces for 10 minutes;
+4. the signatures.
+
+A retry is a new request, with a new time and nonce.
+
+| Type | Fields | Signed by | Answers |
+|------|--------|-----------|---------|
+| `enroll` | `name: text`, `platform: text`, `? code: text` | the new key | `ok`, `pending` |
+| `collect` | `enrollment: bstr`, `? code: text` | the key that started the enrollment | `ok`, `pending` |
+| `config` | `serial: uint` | the current key | `ok`, `unchanged` |
+| `renew` | `new_key: { algorithm: uint, key: bstr }` | the current key and the new one | `ok` |
+| `reauth` | (none) | the current key | `pending` |
+
+Any request can also be answered with `reauth`, `removed` or `error`, as far as it makes sense
+for it (see Answers).
+
+- **`name`** is how the device would like to be called, e.g. the host name; the server decides
+  the name in the certificate. **`platform`** is one of `linux`, `macos`, `windows`, `freebsd`
+  and `android`, or another lowercase word; servers use it only for display.
+- **`code` in Enroll** is the invite's enrollment code; **`code` in Collect** is the hand-back
+  code the user typed in (see Signing In).
+
+## Answers
+
+```
+Answer {
+    version: 1,
+    status: text,               // see below
+    ...                         // the status's fields
+}
+```
+
+| Status | Fields | Meaning |
+|--------|--------|---------|
+| `ok` | `bundle: bstr` | A new bundle (a SignedBundle, see Bundles) |
+| `unchanged` | (none) | Config only: the device's bundle is the newest |
+| `pending` | `enrollment: bstr`, `? url: text` | The user has to sign in at `url`, then the device sends Collect for `enrollment` with the code. Without `url`: the enrollment waits for approval (see Approval); the device sends Collect without a code later |
+| `reauth` | `url: text` | The user has to sign in again (see Signing In Again). The device sends Reauth when the user wants to, and keeps working until then |
+| `removed` | `bundle: bstr` | The device is no longer part of the network: a bundle with `removed` set |
+| `error` | `error: text`, `? message: text`, `? time: uint`, `? retry_after: uint` | See below |
+
+`enrollment` is an opaque ID of at most 32 bytes. A `url` must have the same scheme, host and
+port as the server's URL, otherwise the client treats the answer as malformed: an interceptor
+must not be able to send the user to a page of its choosing.
+
+The client only acts on `removed` if the bundle is valid (see Bundles); otherwise it treats the
+answer as malformed. An interceptor can't remove a device; all it can do is keep the device from
+reaching the server.
+
+Errors:
+
+| `error` | Meaning | The client |
+|---------|---------|------------|
+| `malformed` | The request was malformed | gives up (a bug) |
+| `time` | `time` was off by more than 5 minutes; `time` holds the server's clock | reports the difference, retries later |
+| `replayed` | The nonce was seen before | retries with a new one |
+| `unknown` | The key isn't a current key of any device, and was never one | Enroll: gives up; else: treats the device as removed by the server, but keeps its configuration until the user removes it, since this answer isn't signed |
+| `code` | The enrollment code is unknown, used or expired; or the hand-back code is wrong (then `message` says how many tries are left) | asks the user |
+| `expired` | The enrollment expired, or was cancelled after too many wrong codes | starts over, if the user wants to |
+| `denied` | The user isn't allowed to enroll (e.g. not in an allowed group) | shows `message` |
+| `busy` | Too many requests | retries after `retry_after` seconds |
+| `internal` | Something went wrong on the server | retries later |
+
+`message` is text for the user, in the server's language. Unknown errors are treated like
+`internal`.
+
+## Bundles
+
+```
+SignedBundle {
+    bundle: bstr,               // CBOR-encoded Bundle
+    signature: bstr,            // the CA's signature, context "weft enrollment v1 bundle"
+}
+Bundle {
+    version: 1,
+    server: text,               // the server's URL, exactly as in the invite
+    device: bstr,               // the device's ID, at most 32 bytes
+    serial: uint,               // increases with every bundle for this device
+    issuer: bstr(32),           // fingerprint of the CA that signed it
+    issued_at: uint,            // Unix seconds
+    expires: uint,              // Unix seconds
+    ? removed: true,            // the device is no longer part of the network
+    certificate: bstr,          // the device's certificate; absent if removed
+    cas: [CA],                  // at least one; absent if removed
+    ? blocked: [Blocked],
+    ? lighthouses: [bstr(16)],  // overlay addresses
+    ? relays: [bstr(16)],       // overlay addresses
+    ? hosts: [Host],
+    renew_after: uint,          // Unix seconds; absent if removed
+    poll_interval: uint,        // seconds; absent if removed
+    ? notices: [Notice],
+}
+CA {
+    algorithm: uint,
+    key: bstr,
+    ? name: text,
+    ? not_after: uint,          // Unix seconds
+}
+Blocked {
+    ? certificate: bstr(32),    // a certificate's ID
+    ? key: bstr(32),            // a key's fingerprint
+    ? not_after: uint,          // only informational, as in the configuration
+}
+Host {
+    address: bstr(16),          // an overlay address
+    endpoints: [text],          // "192.0.2.1:4242", "[2001:db8::1]:4242", "weft.example.org:4242"
+}
+Notice {
+    id: uint,                   // increases with every notice for this device
+    time: uint,                 // Unix seconds
+    text: text,
+}
+```
+
+These are the same things as in the configuration, with the same meaning and limits: the CAs as
+in CA files, blocklist entries with exactly one of `certificate` and `key`, addresses encoded as
+everywhere on the wire (IPv4 as IPv4-mapped), and `endpoints` like the values in `[hosts]`. A
+bundle may contain at most 16 CAs, 8 lighthouses, 8 relays, 64 hosts with at most 8 endpoints
+each, 65,536 blocklist entries and 16 notices; anything else is malformed.
+
+A device accepts a bundle only if:
+
+1. it is well-formed, and `version` is 1;
+2. `issuer` is one of the device's current CAs, and the signature verifies with its key (at
+   enrollment, see Enrollment for which CAs those are);
+3. `server` is the server the device enrolled with, and `device` is the ID of its first bundle
+   (at enrollment, any ID);
+4. `serial` is higher than the current bundle's (at enrollment, any);
+5. unless `removed`: `certificate` is signed by one of the bundle's own CAs, isn't blocked by
+   the bundle's blocklist, and certifies the key the device expects: its current key, or during
+   a renewal, the new one. Its expiry doesn't matter here: a device waiting for its user to sign
+   in again still gets bundles (with new blocklist entries, say) while its certificate runs
+   out.
+
+The device stores the bundle exactly as it received it, so it can check the signature again
+whenever it loads it.
+
+Expiry doesn't make a bundle invalid: a device keeps using a bundle that expired, and reports
+that it did (see Trust). The server issues a new bundle when anything in it changes, and in any
+case before half the time to `expires` has passed; a lifetime of three days is recommended.
+Bundle expiry is independent of the certificate's: the certificate is renewed through Renew, at
+`renew_after`.
+
+`removed` means the server removed the device (or its user). The device stops its node, deletes
+its key, keeps the bundle to show why, and stops polling.
+
+Notices are messages for the user, e.g. "New device *Pixel 9* joined your account". A device
+shows each notice once, i.e. those with an `id` higher than any it has shown. A bundle carries
+the newest notices; the server drops older ones.
+
+## Enrollment
+
+1. The device generates a key pair, with the default signature algorithm unless configured
+   otherwise.
+2. It sends Enroll, signed with the new key.
+3. **With an enrollment code,** the server checks the code (known, unused, not expired) and
+   answers `ok` with the first bundle, or `pending` without a URL if the network requires
+   approval. The code is used up either way.
+4. **Without a code,** the server answers `pending`, with an enrollment ID and a URL that
+   contains no secret. The user signs in (see Signing In); then the device sends Collect with the
+   ID and the hand-back code, signed with the same key, and the server answers `ok` with the
+   first bundle.
+5. The device accepts the first bundle if it is valid (see Bundles), with these CAs:
+   - With `ca` in the invite: the CA with that fingerprint; the bundle must contain it.
+   - Without: the bundle's own CAs.
+
+   The device stores the key, the bundle and the server's URL, and starts its node.
+
+A pending enrollment expires after 30 minutes (error `expired` after that).
+
+The key that started an enrollment is the only one that can complete it: a hand-back code is
+worthless without it.
+
+### Signing In
+
+1. The device opens `url` in the browser: a Custom Tab on Android, the system browser on
+   desktops. Where it can't (no screen, a VM), it shows the URL, and a QR code for another
+   device's browser.
+2. The server signs the user in, however it likes.
+3. The server shows a **hand-back code**: 6 letters from `ACDEFHJKLMNPQRTUVWXY` (20 letters,
+   without ones that are easy to confuse), valid for 10 minutes, only for this enrollment.
+4. The user types the code into the device. Clients accept codes in upper or lower case, ignore
+   spaces and dashes, and only take a code while the user has an enrollment in progress on that
+   device.
+5. After 5 wrong codes, the server cancels the enrollment.
+
+The page that shows the code must say what it is for: "Only enter this code if you just started
+setting up Weft yourself, on *name*", with the platform, and when and from which IP address (and
+roughly where) the enrollment started.
+
+**Why the user types the code.** The server could instead redirect the browser back to the
+device (to `weft://` on Android, to a port on `127.0.0.1` on desktops), but then any program on
+the device could start an enrollment of its own, with a key of its own, open the URL, and
+receive the code. A user who is still signed in at the identity provider might not see anything
+at all, and the program would get a certificate as that user. Typing the code means the user
+decides, and types it into the program they started.
+
+**Why the code goes from the browser to the device.** In the device code flow (RFC 8628), the
+device shows a code that the user types into a web page. An attacker can start an enrollment and
+send a victim "enter ABCDEF at weft.example.com/device": one message that needs no answer. With a
+hand-back code, the victim would have to read the code back to the attacker, against the page's
+explicit warning.
+
+**Why the server hosts the page.** The protocol then doesn't depend on how users sign in; tokens
+from the identity provider stay on the server; the identity provider needs only one redirect
+address, the server's; and devices need no code for any identity provider.
+
+### Approval
+
+A server may require new devices to be approved, by an admin or by another of the user's
+devices. Then it answers Enroll (with a code) or Collect (after signing in) with `pending`
+without a URL, and the device sends Collect without a code every minute, until the answer is
+`ok` or an error. How approval works is up to the server.
+
+## Config Updates
+
+Every `poll_interval` seconds, the device sends Config with its bundle's serial. The server
+answers `unchanged`, or `ok` with a newer bundle, which the device checks (see Bundles), stores,
+and applies like a reload: tunnels to peers that are no longer trusted are closed (see Lifecycle
+in wire-format.md).
+
+## Renewal
+
+1. At `renew_after`, the device generates a new key pair and **stores it** (next to the current
+   key, which it keeps), then sends Renew with the new public key, signed with both keys.
+2. The server checks that the device isn't removed, that `key` is its current key, and, for
+   devices whose user signed in, that the identity provider still accepts the user (see Users).
+   If it doesn't, the answer is `reauth`.
+3. The server issues a certificate for the new key (same name and addresses; groups may change,
+   e.g. following the identity provider), and answers `ok` with a bundle that contains it. From
+   now on, the new key is the device's current key.
+4. The device checks the bundle, stores it, deletes the old key, and reloads its node. Tunnels
+   are rekeyed with the new key right away.
+
+If the answer gets lost, the device sends Renew again, with the same new key: the server answers
+with a bundle that contains the same certificate (or a newer bundle that does). A device must not
+send a Renew with another new key before it has the answer to the first one: since it stored the
+new key before sending, it can always retry with the same one, even after a restart.
+
+Renewal doesn't depend on the certificate: a device whose certificate expired (e.g. a phone that
+was off for weeks) renews like any other, as long as the identity provider still accepts its user.
+The certificate's expiry only limits how long peers accept a certificate whose device stopped
+renewing.
+
+### Why the key changes
+
+Tunnels use ephemeral key exchanges, so the device's key only signs: a stolen key decrypts
+nothing. But the key also renews the certificate. If it stayed the same, a copy of it could renew
+forever, alongside the real device, and nobody would notice. With a new key at every renewal,
+each key renews only once: if the real device and someone else both continue, whoever comes
+second uses a key that was already replaced, and the server notices (see Conflicts). Old copies
+of a key are worthless after the next renewal. This protects against a key copied once, not
+against an attacker who keeps control of the device and takes every new key too.
+
+### Conflicts
+
+The server keeps the fingerprints of every key a device ever had. Any request signed with a key
+that was replaced is a **conflict**, except a retry of the Renew that replaced it: a Renew with
+the same new key, which only the device that made that key can sign. On a conflict, the server removes the device: its certificates
+go on the blocklist, its user and the admin are alerted ("An old key of *laptop* was used: a
+restored backup, or a stolen key"), and every request from it is answered `removed`.
+
+A device restored from a backup is such a conflict, and has to enroll again. Clients keep their
+key out of backups where they can (the Android app turns backups off); the documentation tells
+users of the `weft` command to leave its state directory out of backups, or to expect to enroll
+again after restoring one.
+
+## Users
+
+Devices enrolled by signing in belong to a user. For them, the server checks at every Renew (and
+may check at every Config) whether the identity provider still accepts the user, e.g. for OIDC:
+userinfo with the stored access token, after refreshing it if needed. If it doesn't, the server
+answers `reauth`. How long that takes is up to the identity provider: how long its tokens last,
+and whether it issues refresh tokens.
+
+Devices enrolled with an enrollment code have no user; the server decides how long they may
+renew.
+
+## Signing In Again
+
+1. Renew or Config is answered with `reauth`.
+2. The device keeps working with its current certificate, and tells the user: a notification on
+   Android, `weft status` and the log elsewhere.
+3. When the user wants to, the device sends Reauth; the answer is `pending`, and the user signs
+   in as at enrollment (see Signing In). Collect is signed with the device's current key, and
+   the answer is a bundle. Nothing new is enrolled, and the key stays the same.
+4. If nobody signs in, the device can't renew, and its certificate eventually expires: it says it
+   was signed out.
+
+Signing in again is tied to the device's key: only the device itself can do it. The server
+should check that the same user signed in as before.
+
+## Alerts
+
+Enrolling a device is rare, so every enrollment is worth an alert. Stolen sign-in credentials can
+only be used to enroll a new device, so this is where they show.
+
+- **The user's other devices** get a notice in their next bundles ("New device *Pixel 9* joined
+  your account"). Bundles are signed, so an interceptor can't fake or remove the notice.
+- **Email**, if the server is set up for it, to the address the identity provider gives for the
+  user, if the identity provider says it's verified. That's the only channel for a user's first
+  device.
+- **The admin** sees every enrollment in an audit log, with the enrollment code or sign-in it
+  used.
+
+## Removal and CA Rotation
+
+- **Removing a device** (or a user's devices): the server stops renewing, puts the device's
+  certificates (or keys) on the blocklist of every other device's next bundle, and answers the
+  device's own next request with `removed`. Other devices drop it within their poll interval.
+- **Rotating the CA:** bundles list both CAs for a while, then the server renews every
+  certificate under the new one, as the devices renew, and signs bundles with it. Once every
+  device has a bundle from the new CA, bundles drop the old one.
+
+## Timing
+
+| Value | Recommended |
+|-------|-------------|
+| `poll_interval` | 1 hour; clients treat values below 60 seconds as 60 |
+| Bundle lifetime (`expires` − `issued_at`) | 3 days |
+| `renew_after` | half the certificate's lifetime |
+| Pending enrollment | 30 minutes |
+| Hand-back code | 10 minutes, 5 tries |
+
+Clients add up to 10% random delay to every poll and renewal, so that devices that started
+together don't stay in step. After a transport error or an error answer, they retry after 1
+minute, doubling up to the poll interval (but at most 1 hour), with the same random delay.
