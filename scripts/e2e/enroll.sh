@@ -9,15 +9,36 @@
 #   cargo build --release
 #   unshare -Urn scripts/e2e/enroll.sh target/release/weft
 #
-# With SERVER_NAME set, the server is reached by that name, from a hosts
-# file mounted over /etc/hosts (needs a mount namespace: unshare -Urnm).
+# SCENARIO picks what happens once the device runs:
+#   basic   pings both ways (the default)
+#   renew   certificates live 2 minutes: the device renews twice, with new
+#           keys, and stays reachable
+#   remove  the device is removed on the server: it learns that at its next
+#           poll and stops with an error, its keys deleted
+#
+# With SERVER_NAME set, the server is reached by that name: weft enroll
+# from a hosts file mounted over /etc/hosts, the node through dnsd.py
+# (needs a mount namespace: unshare -Urnm). DEV_SANDBOX=false runs the
+# device without the sandbox.
 set -e
 BIN=$(realpath "$1")
+DIR=$(dirname "$(realpath "$0")")
+SCENARIO=${SCENARIO:-basic}
 WORK=$(mktemp -d)
 cd "$WORK"
+FAILED=
+fail() { echo "FAIL: $*"; FAILED=1; }
+
+case $SCENARIO in
+  basic) CERT_LIFETIME=1d POLL=1h ;;
+  renew) CERT_LIFETIME=2m POLL=1m ;;
+  remove) CERT_LIFETIME=1d POLL=1m ;;
+  *) echo "unknown scenario $SCENARIO"; exit 2 ;;
+esac
 
 HOST=10.9.0.1
 SAN=IP:10.9.0.1
+DNS=
 if [ -n "$SERVER_NAME" ]; then
   printf "127.0.0.1 localhost\n10.9.0.1 %s\n" "$SERVER_NAME" > hosts
   mount --bind hosts /etc/hosts
@@ -27,6 +48,7 @@ if [ -n "$SERVER_NAME" ]; then
   mount --bind nsswitch.conf /etc/nsswitch.conf
   HOST=$SERVER_NAME
   SAN="DNS:$SERVER_NAME,IP:10.9.0.1"
+  DNS='dns_servers = ["10.9.0.1:5353"]'
 fi
 
 # TLS for the server at 10.9.0.1, from a test CA the device trusts
@@ -54,8 +76,8 @@ ca_key = "$WORK/ca.key"
 state = "$WORK/server"
 admin = "$WORK/server.sock"
 networks = ["fd00::/64", "10.42.0.0/24"]
-certificate_lifetime = "${CERT_LIFETIME:-1d}"
-poll_interval = "${POLL:-1h}"
+certificate_lifetime = "$CERT_LIFETIME"
+poll_interval = "$POLL"
 lighthouses = ["fd00::1"]
 # the lighthouse's IPv4 address, which the server doesn't know about
 reserved = ["10.42.0.1"]
@@ -83,6 +105,7 @@ enrollment = "$WORK/dev"
 lock_memory = false
 sandbox = ${DEV_SANDBOX:-true}
 local_api = "$WORK/dev.sock"
+$DNS
 
 [[inbound]]
 proto = "icmp"
@@ -90,6 +113,9 @@ CONF
 
 unshare -n sleep 1000 &
 BPID=$!
+DEV= LH= SERVER= DNSD=
+# also when a step fails (set -e)
+trap 'kill $DEV $LH $SERVER $DNSD $BPID 2>/dev/null || true' EXIT
 sleep 0.2
 inb() { nsenter -t $BPID -n -- "$@"; }
 ip link add va type veth peer name vb
@@ -101,6 +127,10 @@ inb ip addr add 10.9.0.2/24 dev vb; inb ip link set vb up; inb ip link set lo up
 SERVER=$!
 "$BIN" run --config lh.toml 2>lh.log &
 LH=$!
+if [ -n "$SERVER_NAME" ]; then
+  python3 -I "$DIR/dnsd.py" 10.9.0.1 5353 "$WORK/hosts" &
+  DNSD=$!
+fi
 sleep 0.5
 
 INVITE=$("$BIN" server code --config server.toml --name phone --groups staff)
@@ -108,20 +138,62 @@ echo "invite: $INVITE"
 inb "$BIN" enroll "$INVITE" --state "$WORK/dev" --yes
 "$BIN" print "$WORK/dev/bundle" | head -4
 "$BIN" server devices --config server.toml
+if [ -n "$SERVER_NAME" ]; then
+  # from here on, the name only resolves through DNS
+  umount /etc/hosts /etc/nsswitch.conf
+fi
+
+serial() { "$BIN" print "$WORK/dev/bundle" | awk '/serial:/ {print $2}'; }
+pings() {
+  # the device finds the lighthouse through the bundle's hosts
+  inb ping -6 -c 3 -i 0.2 -w 5 fd00::1 >/dev/null || fail "$1: no ping to the lighthouse"
+  ping -6 -c 3 -i 0.2 -w 5 fd00::2 >/dev/null || fail "$1: no ping to the device"
+}
 
 # not through inb: $! has to be the node, not a subshell
 nsenter -t $BPID -n -- "$BIN" run --config dev.toml 2>dev.log &
 DEV=$!
 sleep 1
-# the device finds the lighthouse through the bundle's hosts
-inb ping -6 -c 3 -i 0.2 fd00::1 | tail -2
-ping -6 -c 3 -i 0.2 fd00::2 | tail -2
+pings "after the start"
 
-if [ -n "$EXTRA" ]; then . "$EXTRA"; fi
+case $SCENARIO in
+  renew)
+    KEY=$(cat dev/key)
+    # renewals at half the lifetime (plus up to 5%): after about 1 and 2
+    # minutes
+    for i in $(seq 1 180); do [ "$(serial)" -ge 3 ] && break; sleep 1; done
+    [ "$(serial)" -ge 3 ] || fail "no two renewals (serial $(serial))"
+    [ "$(cat dev/key)" != "$KEY" ] || fail "the key didn't change"
+    [ ! -e dev/new-key ] || fail "a renewal's new key is left"
+    [ "$(grep -c "renewed the certificate" dev.log)" -ge 2 ] || fail "no renewals logged"
+    sleep 1
+    pings "after the renewals"
+    ;;
+  remove)
+    ID=$("$BIN" server devices --config server.toml | awk '{print $1}')
+    "$BIN" server remove --config server.toml "$ID"
+    # the next poll comes within a minute (plus up to 10%)
+    for i in $(seq 1 90); do kill -0 $DEV 2>/dev/null || break; sleep 1; done
+    if kill -0 $DEV 2>/dev/null; then
+      fail "the removed device still runs"
+    else
+      RC=0; wait $DEV || RC=$?
+      [ $RC -ne 0 ] || fail "the removed device exited with 0"
+    fi
+    [ ! -e dev/key ] || fail "the removed device's key is left"
+    "$BIN" print dev/bundle | grep -q removed || fail "the bundle doesn't say removed"
+    grep -q "removed this device" dev.log || fail "the removal isn't logged"
+    ;;
+esac
 
-kill $DEV $LH $SERVER 2>/dev/null || true
+kill $DEV $LH $SERVER $DNSD 2>/dev/null || true
 kill $BPID 2>/dev/null || true
 wait 2>/dev/null || true
 echo "--- server.log"; cat server.log
 echo "--- lh.log"; cat lh.log
 echo "--- dev.log"; cat dev.log
+if [ -n "$FAILED" ]; then
+  echo "--- FAILED ($SCENARIO)"
+  exit 1
+fi
+echo "--- passed ($SCENARIO)"
