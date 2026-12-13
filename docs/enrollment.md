@@ -302,9 +302,8 @@ worthless without it.
 
 ### Signing In
 
-1. The device opens `url` in the browser: a Custom Tab on Android, the system browser on
-   desktops. Where it can't (no screen, a VM), it shows the URL, and a QR code for another
-   device's browser.
+1. The device opens `url` in the system browser, or shows it, for a browser on this device or
+   another one (`weft enroll` and `weft reauth` show it; the Android app does both).
 2. The server signs the user in, however it likes.
 3. The server shows a **hand-back code**: 6 letters from `ACDEFHJKLMNPQRTUVWXY` (20 letters,
    without ones that are easy to confuse), valid for 10 minutes, only for this enrollment.
@@ -409,7 +408,7 @@ renew.
 
 1. Renew or Config is answered with `reauth`.
 2. The device keeps working with its current certificate, and tells the user: a notification on
-   Android, `weft status` and the log elsewhere.
+   Android, the log elsewhere.
 3. When the user wants to, the device sends Reauth; the answer is `pending`, and the user signs
    in as at enrollment (see Signing In). Collect is signed with the device's current key, and
    the answer is a bundle. Nothing new is enrolled, and the key stays the same.

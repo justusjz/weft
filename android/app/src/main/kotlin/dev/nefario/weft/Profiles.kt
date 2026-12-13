@@ -1,8 +1,11 @@
 package dev.nefario.weft
 
 import android.content.Context
+import android.content.Intent
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.security.KeyStore
 import java.util.UUID
@@ -11,40 +14,118 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/** A stored profile: its file's name, and the certificate's name. */
-data class Profile(val id: String, val name: String)
+/** A stored profile: its file's name, the certificate's name, and whether it's enrolled. */
+data class Profile(val id: String, val name: String, val enrolled: Boolean)
+
+/** A notice from an enrollment server. [time]: Unix seconds. */
+data class Notice(val id: Long, val time: Long, val text: String)
 
 /**
  * Profiles, in the app's private storage, encrypted (AES-GCM) with a key in
  * the Android Keystore, which never leaves it: a copy of the files is
  * useless elsewhere. Used by the app and by the VPN service, in separate
  * processes, so everything is read from the files every time.
+ *
+ * An enrolled profile has the local part of its configuration (`$id.bin`)
+ * and the enrollment's state (`$id.state`, holding the key), which only
+ * the VPN service changes (its enrollment threads). Its notices and
+ * whether the user has to sign in again are kept beside them.
  */
-class Profiles(context: Context) {
+class Profiles(private val context: Context) {
     private val dir = File(context.filesDir, "profiles").apply { mkdirs() }
     /** The profile to connect to: the last one chosen (also for always-on VPN). */
     private val selectedFile = File(context.filesDir, "selected")
 
     fun list(): List<Profile> =
         dir.listFiles { f -> f.name.endsWith(".name") }.orEmpty()
-            .map { Profile(it.name.removeSuffix(".name"), it.readText()) }
+            .map {
+                val id = it.name.removeSuffix(".name")
+                Profile(id, it.readText(), File(dir, "$id.state").exists())
+            }
             .sortedBy { it.name.lowercase() }
 
     /** Checks the profile ([Weft.inspect] throws if it's invalid) and stores it. */
     fun add(text: String): Profile {
-        val name = Weft.inspect(text).name
+        val name = Weft.inspect(text, null).name
+        return store(name, text, null)
+    }
+
+    /** Stores a new enrollment's profile, with its [state]. */
+    fun addEnrolled(state: String): Profile {
+        val profile = Weft.defaultProfile()
+        val name = Weft.inspect(profile, state).name
+        return store(name, profile, state)
+    }
+
+    private fun store(name: String, profile: String, state: String?): Profile {
         val id = UUID.randomUUID().toString()
-        File(dir, "$id.bin").writeBytes(encrypt(text.toByteArray()))
+        File(dir, "$id.bin").writeBytes(encrypt(profile.toByteArray()))
+        state?.let { writeState(id, it) }
         File(dir, "$id.name").writeText(name)
         if (selected() == null) select(id)
-        return Profile(id, name)
+        return Profile(id, name, state != null)
     }
 
     fun read(id: String): String = String(decrypt(File(dir, "$id.bin").readBytes()))
 
+    /** An enrolled profile's state; null if it isn't enrolled. */
+    fun state(id: String): String? =
+        File(dir, "$id.state").takeIf { it.exists() }?.let { String(decrypt(it.readBytes())) }
+
+    /** Replaces the state atomically (a new file, renamed over the old one). */
+    fun writeState(id: String, state: String) {
+        val temporary = File(dir, "$id.state.tmp")
+        temporary.outputStream().use {
+            it.write(encrypt(state.toByteArray()))
+            it.fd.sync()
+        }
+        if (!temporary.renameTo(File(dir, "$id.state"))) {
+            throw java.io.IOException("can't replace the enrollment's state")
+        }
+        changed()
+    }
+
+    /** Tells the app (in the other process, too) that a profile's files changed. */
+    private fun changed() {
+        context.sendBroadcast(Intent(State.ACTION_CHANGED).setPackage(context.packageName))
+    }
+
+    /** Whether the enrollment server wants the user to sign in again. */
+    fun reauth(id: String): Boolean = File(dir, "$id.reauth").exists()
+
+    fun setReauth(id: String, needed: Boolean) {
+        val file = File(dir, "$id.reauth")
+        if (needed) file.writeText("") else file.delete()
+        changed()
+    }
+
+    /** The notices, newest first. */
+    fun notices(id: String): List<Notice> {
+        val file = File(dir, "$id.notices").takeIf { it.exists() } ?: return emptyList()
+        val array = runCatching { JSONArray(String(decrypt(file.readBytes()))) }.getOrNull() ?: return emptyList()
+        return (0 until array.length()).map {
+            val o = array.getJSONObject(it)
+            Notice(o.getLong("id"), o.getLong("time"), o.getString("text"))
+        }
+    }
+
+    /** Keeps a notice (the newest [MAX_NOTICES]); false if it was known already. */
+    fun addNotice(id: String, notice: Notice): Boolean {
+        val notices = notices(id)
+        if (notices.any { it.id == notice.id }) return false
+        val array = JSONArray()
+        for (n in (listOf(notice) + notices).take(MAX_NOTICES)) {
+            array.put(JSONObject().put("id", n.id).put("time", n.time).put("text", n.text))
+        }
+        File(dir, "$id.notices").writeBytes(encrypt(array.toString().toByteArray()))
+        changed()
+        return true
+    }
+
     fun delete(id: String) {
-        File(dir, "$id.bin").delete()
-        File(dir, "$id.name").delete()
+        for (suffix in listOf("bin", "state", "state.tmp", "name", "reauth", "notices")) {
+            File(dir, "$id.$suffix").delete()
+        }
         if (selected() == id) selectedFile.delete()
     }
 
@@ -83,5 +164,6 @@ class Profiles(context: Context) {
     private companion object {
         const val KEY_ALIAS = "profiles"
         const val TRANSFORMATION = "AES/GCM/NoPadding"
+        const val MAX_NOTICES = 32
     }
 }

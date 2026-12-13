@@ -764,6 +764,9 @@ suite, AEAD, whether the tunnel uses the PSK, who started the last handshake, pa
 bytes each way, with how long ago the last one came and went, and the packets the firewall
 dropped each way (if any).
 
+An enrolled node's overview also shows its enrollment server, and the notices in its bundle
+(messages from the server, e.g. that a new device joined the user's account), with their times.
+
 `weft status --watch` shows the overview every 2 seconds (`--watch 5`: every 5), with what the
 node and each peer received and sent per second since the one before (`RX/S`, `TX/S`, in bits
 per second). The rates come from the counts above: `weft` asks the node every time and

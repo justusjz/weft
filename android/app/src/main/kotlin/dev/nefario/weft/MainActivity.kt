@@ -2,9 +2,12 @@ package dev.nefario.weft
 
 import android.Manifest
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
@@ -13,19 +16,26 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -33,34 +43,54 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.DateFormat
+import java.util.Date
 
 class MainActivity : ComponentActivity() {
+    /** An invite this activity was opened with (a weft:// link), not yet shown. */
+    private var invite by mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        invite = inviteOf(intent)
         setContent {
             MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
-                App(Profiles(this))
+                App(Profiles(this), invite) { invite = null }
             }
         }
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        inviteOf(intent)?.let { invite = it }
+    }
+
+    private fun inviteOf(intent: Intent?): String? =
+        intent?.takeIf { it.action == Intent.ACTION_VIEW }?.dataString?.takeIf { it.startsWith("weft://") }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun App(profiles: Profiles) {
+private fun App(profiles: Profiles, invite: String?, inviteShown: () -> Unit) {
     val context = LocalContext.current
     var list by remember { mutableStateOf(profiles.list()) }
     var selected by remember { mutableStateOf(profiles.selected()) }
@@ -68,11 +98,25 @@ private fun App(profiles: Profiles) {
     /** A message to show in a dialog, e.g. why an import failed. */
     var message by remember { mutableStateOf<String?>(null) }
     var deleting by remember { mutableStateOf<Profile?>(null) }
+    /** Joining a network: the invite typed or pasted so far. */
+    var joining by remember { mutableStateOf<String?>(null) }
+    var details by remember { mutableStateOf<Profile?>(null) }
+    var signingIn by remember { mutableStateOf<Profile?>(null) }
+    /** Bumped when a profile's files may have changed (notices, signing in). */
+    var changes by remember { mutableStateOf(0) }
+
+    LaunchedEffect(invite) {
+        if (invite != null) {
+            joining = invite
+            inviteShown()
+        }
+    }
 
     DisposableEffect(Unit) {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(c: Context, intent: Intent) {
                 state = State.read(c)
+                changes++
             }
         }
         ContextCompat.registerReceiver(
@@ -100,6 +144,11 @@ private fun App(profiles: Profiles) {
         if (VpnService.prepare(context) == null) connect()
     }
     val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    val askForNotifications = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
 
     Scaffold(topBar = { TopAppBar(title = { Text(stringResource(R.string.app_name)) }) }) { padding ->
         Column(
@@ -107,7 +156,7 @@ private fun App(profiles: Profiles) {
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Text(describe(state), style = MaterialTheme.typography.titleMedium)
-            val active = state is State.Running || state is State.Connecting
+            val active = state is State.Running || state is State.Connecting || state is State.Waiting
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (active) {
                     Button(onClick = { WeftVpnService.disconnect(context) }) {
@@ -115,14 +164,20 @@ private fun App(profiles: Profiles) {
                     }
                 } else {
                     Button(enabled = selected != null, onClick = {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        }
+                        askForNotifications()
                         val ask = VpnService.prepare(context)
                         if (ask != null) permission.launch(ask) else connect()
                     }) {
                         Text(stringResource(R.string.connect))
                     }
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = {
+                    askForNotifications()
+                    joining = ""
+                }) {
+                    Text(stringResource(R.string.join_network))
                 }
                 OutlinedButton(onClick = { import.launch(arrayOf("*/*")) }) {
                     Text(stringResource(R.string.import_profile))
@@ -141,7 +196,23 @@ private fun App(profiles: Profiles) {
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         RadioButton(selected = profile.id == selected, onClick = null)
-                        Text(profile.name, Modifier.weight(1f).padding(start = 8.dp))
+                        Column(Modifier.weight(1f).padding(start = 8.dp)) {
+                            Text(profile.name)
+                            // read again when something changed
+                            val reauth = changes.let { profile.enrolled && profiles.reauth(profile.id) }
+                            if (reauth) {
+                                Text(
+                                    stringResource(R.string.needs_sign_in),
+                                    color = MaterialTheme.colorScheme.error,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                        }
+                        if (profile.enrolled) {
+                            TextButton(onClick = { details = profile }) {
+                                Text(stringResource(R.string.details))
+                            }
+                        }
                         TextButton(onClick = { deleting = profile }) {
                             Text(stringResource(R.string.delete))
                         }
@@ -151,6 +222,26 @@ private fun App(profiles: Profiles) {
         }
     }
 
+    joining?.let {
+        JoinDialog(it, onClose = { joined ->
+            joining = null
+            if (joined != null) {
+                list = profiles.list()
+                selected = profiles.selected()
+                message = context.getString(R.string.enrolled, joined.name)
+            }
+        })
+    }
+    details?.let { profile ->
+        changes.let { DetailsDialog(profiles, profile, onSignIn = { details = null; signingIn = profile }, onClose = { details = null }) }
+    }
+    signingIn?.let { profile ->
+        ReauthDialog(profile, onClose = { done ->
+            signingIn = null
+            changes++
+            if (done) message = context.getString(R.string.signed_in_again)
+        })
+    }
     message?.let {
         AlertDialog(
             onDismissRequest = { message = null },
@@ -176,10 +267,297 @@ private fun App(profiles: Profiles) {
     }
 }
 
+/** Where joining a network is. */
+private sealed interface Join {
+    /** Typing or pasting the invite. */
+    data object Invite : Join
+    /** The user confirms the server and CA, and names the device. */
+    data class Confirm(val info: InviteInfo) : Join
+    /** Asking the server. */
+    data object Busy : Join
+    /** Signing in at [url], then entering the code. */
+    data class SignIn(val handle: Long, val url: String) : Join
+    data class Waiting(val handle: Long) : Join
+}
+
+/** Joining a network with an invite ([initial]); [onClose] gets the new profile, if any. */
+@Composable
+private fun JoinDialog(initial: String, onClose: (Profile?) -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var invite by remember { mutableStateOf(initial) }
+    var step by remember { mutableStateOf<Join>(Join.Invite) }
+    var name by remember { mutableStateOf(Build.MODEL ?: "android") }
+    var code by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    /** The enrollment kept by the library, to cancel when the dialog closes. */
+    var pending by remember { mutableStateOf(0L) }
+
+    LaunchedEffect(Unit) {
+        if (initial.isNotEmpty()) {
+            try {
+                step = Join.Confirm(Weft.readInvite(initial))
+            } catch (e: IllegalArgumentException) {
+                error = context.getString(R.string.invite_invalid, e.message)
+            }
+        }
+    }
+
+    val close = { profile: Profile? ->
+        if (pending != 0L) Weft.cancel(pending)
+        onClose(profile)
+    }
+
+    /** What the server said: done, sign in, wait, or an error. */
+    fun went(progress: Progress, previous: Join) {
+        pending = progress.handle
+        when {
+            progress.state != null -> {
+                pending = 0L
+                val profile = try {
+                    Profiles(context).addEnrolled(progress.state)
+                } catch (e: Exception) {
+                    error = context.getString(R.string.enroll_failed, e.message ?: e.toString())
+                    step = previous
+                    return
+                }
+                onClose(profile)
+            }
+            progress.error != null -> {
+                error = progress.error
+                if (!progress.again) pending = 0L
+                step = if (progress.again) previous else Join.Invite
+            }
+            progress.url != null -> step = Join.SignIn(progress.handle, progress.url)
+            else -> step = Join.Waiting(progress.handle)
+        }
+    }
+
+    fun ask(previous: Join, call: () -> Progress) {
+        step = Join.Busy
+        error = null
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { runCatching(call) }
+            result.fold(
+                { went(it, previous) },
+                {
+                    error = context.getString(R.string.enroll_failed, it.message ?: it.toString())
+                    pending = 0L
+                    step = Join.Invite
+                },
+            )
+        }
+    }
+
+    val current = step
+    if (current is Join.Waiting) {
+        LaunchedEffect(current) {
+            delay(60_000)
+            ask(current) { Weft.collect(current.handle, null) }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = {},
+        title = {
+            Text(stringResource(if (current is Join.Confirm) R.string.join_title else R.string.join_network))
+        },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                when (current) {
+                    Join.Invite -> OutlinedTextField(
+                        invite, { invite = it.trim() },
+                        label = { Text(stringResource(R.string.invite_hint)) },
+                        singleLine = true,
+                    )
+                    is Join.Confirm -> {
+                        Text(stringResource(R.string.join_server, current.info.server))
+                        Text(current.info.ca?.let { stringResource(R.string.join_ca, it) } ?: stringResource(R.string.join_no_ca))
+                        Text(stringResource(R.string.join_warning), style = MaterialTheme.typography.bodySmall)
+                        OutlinedTextField(
+                            name, { name = it },
+                            label = { Text(stringResource(R.string.device_name)) },
+                            singleLine = true,
+                        )
+                    }
+                    Join.Busy -> Text(stringResource(R.string.enrolling))
+                    is Join.SignIn -> SignInFields(current.url, code) { code = it }
+                    is Join.Waiting -> Text(stringResource(R.string.waiting_approval))
+                }
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            }
+        },
+        confirmButton = {
+            when (current) {
+                Join.Invite -> TextButton(onClick = {
+                    try {
+                        step = Join.Confirm(Weft.readInvite(invite))
+                        error = null
+                    } catch (e: IllegalArgumentException) {
+                        error = context.getString(R.string.invite_invalid, e.message)
+                    }
+                }) { Text(stringResource(R.string.submit_code)) }
+                is Join.Confirm -> TextButton(enabled = name.isNotBlank(), onClick = {
+                    val text = invite
+                    val device = name.trim()
+                    ask(current) { Weft.enroll(text, device) }
+                }) { Text(stringResource(R.string.join)) }
+                is Join.SignIn -> TextButton(enabled = code.isNotBlank(), onClick = {
+                    val typed = code
+                    code = ""
+                    ask(current) { Weft.collect(current.handle, typed) }
+                }) { Text(stringResource(R.string.submit_code)) }
+                else -> {}
+            }
+        },
+        dismissButton = { TextButton(onClick = { close(null) }) { Text(stringResource(R.string.cancel)) } },
+    )
+}
+
+/** Signing in at [url], and the field for the code the page shows. */
+@Composable
+private fun SignInFields(url: String, code: String, onCode: (String) -> Unit) {
+    val context = LocalContext.current
+    Text(stringResource(R.string.sign_in_text))
+    SelectionContainer { Text(url, style = MaterialTheme.typography.bodySmall) }
+    Button(onClick = {
+        try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (e: android.content.ActivityNotFoundException) {
+            copy(context, url)
+        }
+    }) { Text(stringResource(R.string.open_sign_in)) }
+    TextButton(onClick = { copy(context, url) }) { Text(stringResource(R.string.copy_link)) }
+    OutlinedTextField(
+        code, onCode,
+        label = { Text(stringResource(R.string.code_hint)) },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Characters),
+    )
+}
+
+private fun copy(context: Context, text: String) {
+    context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newRawUri("", Uri.parse(text)))
+}
+
+/** An enrolled profile: its certificate, and the network's notices. */
+@Composable
+private fun DetailsDialog(profiles: Profiles, profile: Profile, onSignIn: () -> Unit, onClose: () -> Unit) {
+    val summary = remember(profile) { profiles.state(profile.id)?.let { runCatching { Weft.summary(it) }.getOrNull() } }
+    val notices = profiles.notices(profile.id)
+    val none = stringResource(R.string.none)
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text(profile.name) },
+        text = {
+            Column(
+                Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                summary?.let {
+                    Text(stringResource(R.string.details_server, it.server))
+                    if (it.removed) {
+                        Text(stringResource(R.string.details_removed), color = MaterialTheme.colorScheme.error)
+                    } else {
+                        Text(stringResource(R.string.details_addresses, it.addresses.joinToString(", ")))
+                        Text(stringResource(R.string.details_groups, it.groups.joinToString(", ").ifEmpty { none }))
+                        if (it.valid) {
+                            Text(stringResource(R.string.details_expires, time(it.notAfter)))
+                        } else {
+                            Text(stringResource(R.string.details_expired), color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
+                if (profiles.reauth(profile.id)) {
+                    Text(stringResource(R.string.needs_sign_in), color = MaterialTheme.colorScheme.error)
+                }
+                Text(stringResource(R.string.notices), style = MaterialTheme.typography.titleSmall)
+                if (notices.isEmpty()) Text(stringResource(R.string.no_notices))
+                for (notice in notices) {
+                    Text(time(notice.time), style = MaterialTheme.typography.bodySmall)
+                    Text(notice.text)
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onClose) { Text(stringResource(R.string.close)) } },
+        dismissButton = {
+            if (summary?.removed == false) {
+                TextButton(onClick = onSignIn) { Text(stringResource(R.string.sign_in_again)) }
+            }
+        },
+    )
+}
+
+private fun time(unix: Long): String = DateFormat.getDateTimeInstance().format(Date(unix * 1000))
+
+/**
+ * Signing in again to an enrolled profile, through the VPN service, which
+ * owns its enrollment thread. [onClose]: whether it worked.
+ */
+@Composable
+private fun ReauthDialog(profile: Profile, onClose: (Boolean) -> Unit) {
+    val context = LocalContext.current
+    var url by remember { mutableStateOf<String?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(true) }
+    var code by remember { mutableStateOf("") }
+
+    DisposableEffect(profile.id) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, intent: Intent) {
+                if (intent.getStringExtra(WeftVpnService.EXTRA_PROFILE) != profile.id) return
+                busy = false
+                if (intent.getBooleanExtra(WeftVpnService.EXTRA_DONE, false)) {
+                    onClose(true)
+                    return
+                }
+                intent.getStringExtra(WeftVpnService.EXTRA_URL)?.let { url = it }
+                error = intent.getStringExtra(WeftVpnService.EXTRA_ERROR)
+                if (error != null && !intent.getBooleanExtra(WeftVpnService.EXTRA_AGAIN, false)) url = null
+            }
+        }
+        ContextCompat.registerReceiver(
+            context, receiver, IntentFilter(WeftVpnService.ACTION_REAUTH_ANSWER), ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        WeftVpnService.reauth(context, profile.id)
+        onDispose { context.unregisterReceiver(receiver) }
+    }
+
+    AlertDialog(
+        onDismissRequest = {},
+        title = { Text(stringResource(R.string.reauth_title, profile.name)) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val current = url
+                if (busy) Text(stringResource(R.string.enrolling))
+                if (current != null) SignInFields(current, code) { code = it }
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            }
+        },
+        confirmButton = {
+            if (url != null) {
+                TextButton(enabled = code.isNotBlank() && !busy, onClick = {
+                    busy = true
+                    error = null
+                    WeftVpnService.reauthCode(context, profile.id, code)
+                    code = ""
+                }) { Text(stringResource(R.string.submit_code)) }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = {
+                WeftVpnService.reauthCancel(context, profile.id)
+                onClose(false)
+            }) { Text(stringResource(R.string.cancel)) }
+        },
+    )
+}
+
 @Composable
 private fun describe(state: State): String = when (state) {
     State.Stopped -> stringResource(R.string.state_stopped)
     is State.Connecting -> stringResource(R.string.state_connecting, state.profile)
     is State.Running -> stringResource(R.string.state_running, state.profile)
+    is State.Waiting -> stringResource(R.string.state_waiting, state.profile)
     is State.Failed -> stringResource(R.string.state_failed, state.reason)
 }

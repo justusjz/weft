@@ -39,7 +39,7 @@ class WeftTileService : TileService() {
 
     override fun onClick() {
         when (State.read(this)) {
-            is State.Running, is State.Connecting -> WeftVpnService.disconnect(this)
+            is State.Running, is State.Connecting, is State.Waiting -> WeftVpnService.disconnect(this)
             is State.Stopped, is State.Failed -> connect()
         }
     }
@@ -63,12 +63,12 @@ class WeftTileService : TileService() {
         val tile = qsTile ?: return
         val state = State.read(this)
         tile.state = when (state) {
-            is State.Running, is State.Connecting -> Tile.STATE_ACTIVE
+            is State.Running, is State.Connecting, is State.Waiting -> Tile.STATE_ACTIVE
             is State.Stopped, is State.Failed -> Tile.STATE_INACTIVE
         }
         tile.subtitle = when (state) {
             is State.Running -> state.profile
-            is State.Connecting -> getString(R.string.tile_connecting)
+            is State.Connecting, is State.Waiting -> getString(R.string.tile_connecting)
             is State.Failed -> getString(R.string.tile_failed)
             is State.Stopped -> {
                 val profiles = Profiles(this)

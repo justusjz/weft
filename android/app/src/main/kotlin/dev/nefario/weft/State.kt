@@ -13,6 +13,8 @@ sealed interface State {
     data object Stopped : State
     data class Connecting(val profile: String) : State
     data class Running(val profile: String) : State
+    /** An enrolled profile whose certificate expired: waiting for a new one, to connect then. */
+    data class Waiting(val profile: String) : State
     /** Stopped by an error, not by the user. */
     data class Failed(val profile: String, val reason: String) : State
 
@@ -26,6 +28,7 @@ sealed interface State {
             return when (lines.getOrNull(0)) {
                 "connecting" -> Connecting(lines.getOrElse(1) { "" })
                 "running" -> Running(lines.getOrElse(1) { "" })
+                "waiting" -> Waiting(lines.getOrElse(1) { "" })
                 "failed" -> Failed(lines.getOrElse(1) { "" }, lines.drop(2).joinToString("\n"))
                 else -> Stopped
             }
@@ -36,6 +39,7 @@ sealed interface State {
                 Stopped -> "stopped"
                 is Connecting -> "connecting\n${state.profile}"
                 is Running -> "running\n${state.profile}"
+                is Waiting -> "waiting\n${state.profile}"
                 is Failed -> "failed\n${state.profile}\n${state.reason}"
             }
             file(context).writeText(text)

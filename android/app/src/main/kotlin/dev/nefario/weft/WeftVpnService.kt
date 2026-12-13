@@ -25,38 +25,106 @@ import kotlin.concurrent.thread
  * process of its own (see the manifest), so that a crash in it (Weft aborts
  * on bugs) doesn't take the app down. The system starts it for always-on VPN
  * too, with the selected profile.
+ *
+ * It also owns every enrollment thread (see [Weft.event]): a running
+ * node's, and, while the VPN is off, one alone, to wait for a new
+ * certificate before connecting, or to sign in again. Never two for the
+ * same device at once, as both would renew: whatever comes next only starts
+ * once everything before it has ended.
  */
 class WeftVpnService : VpnService() {
-    /** The running node's handle, and its profile's name. Main thread only. */
-    private var running: Pair<Long, String>? = null
+    private data class Running(
+        val handle: Long,
+        val profile: String,
+        val name: String,
+        val iface: Interface,
+        val enrolled: Boolean,
+        var notAfter: Long,
+    )
 
-    /** Tells the running node about network changes. Main thread only. */
+    /** The running node. Main thread only, like everything here. */
+    private var running: Running? = null
+
+    /**
+     * An enrolled profile's enrollment thread alone, while the VPN is off:
+     * waiting for a valid certificate to [connect] with, or signing in again.
+     */
+    private class Alone(val handle: Long, val profile: String, val name: String, var connect: Boolean)
+
+    private var alone: Alone? = null
+
+    /** Nodes and event loops that haven't ended yet. */
+    private var ending = 0
+
+    /** What to do once everything has ended (connect again); nothing: stop. */
+    private var next: (() -> Unit)? = null
+
+    /** The state to show once everything has ended, without [next]. */
+    private var finalState: State = State.Stopped
+
+    /** Tells the running node about network changes. */
     private var watcher: NetworkWatcher? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_DISCONNECT -> disconnect()
+            ACTION_REAUTH -> reauth(intent.getStringExtra(EXTRA_PROFILE) ?: "")
+            ACTION_REAUTH_CANCEL -> handleFor(intent.getStringExtra(EXTRA_PROFILE) ?: "")?.let { endAlone(it) }
+            ACTION_REAUTH_CODE ->
+                reauthCode(intent.getStringExtra(EXTRA_PROFILE) ?: "", intent.getStringExtra(EXTRA_CODE) ?: "")
             // ours, or the system's for always-on VPN (SERVICE_INTERFACE)
             else -> connect(intent?.getStringExtra(EXTRA_PROFILE))
         }
         return START_NOT_STICKY
     }
 
+    private fun idle() = running == null && alone == null && ending == 0
+
     private fun connect(requested: String?) {
         val profiles = Profiles(this)
         val id = requested ?: profiles.selected()
-        var name = profiles.list().find { it.id == id }?.name ?: ""
+        val name = profiles.list().find { it.id == id }?.name ?: ""
         // right away: Android ends a service started in the foreground
         // that doesn't say so within seconds, also one about to fail
-        startForeground(name)
+        startForeground(getString(R.string.connected_to, name))
         if (id == null) {
             fail("", getString(R.string.no_profile))
             return
         }
-        running?.let { (handle, _) -> Weft.stop(handle) }
+        alone?.takeIf { it.profile == id }?.let {
+            // signing in, or waiting: connects once the certificate is valid
+            it.connect = true
+            State.write(this, State.Waiting(name))
+            return
+        }
+        if (!idle()) {
+            next = { connect(id) }
+            stopAll()
+            return
+        }
+        start(profiles, id, name)
+    }
+
+    /** Connects to the profile [id]; nothing else runs. */
+    private fun start(profiles: Profiles, id: String, profileName: String) {
+        var name = profileName
         try {
             val profile = profiles.read(id)
-            val iface = Weft.inspect(profile)
+            val state = profiles.state(id)
+            var notAfter = 0L
+            if (state != null) {
+                val summary = Weft.summary(state)
+                if (summary.removed) {
+                    fail(name, getString(R.string.removed))
+                    return
+                }
+                if (!summary.valid) {
+                    waitForCertificate(id, summary.name, profile, state, connect = true)
+                    return
+                }
+                notAfter = summary.notAfter
+            }
+            val iface = Weft.inspect(profile, state)
             name = iface.name
             State.write(this, State.Connecting(name))
             // before establishing: then, our network is still the underlying one
@@ -80,15 +148,22 @@ class WeftVpnService : VpnService() {
                 builder.addRoute(ip, len)
             }
             val tun = builder.establish() ?: throw IllegalStateException("the VPN isn't allowed (anymore)")
-            val handle = Weft.start(profile, tun.detachFd(), dns)
-            running = handle to name
+            val handle = Weft.start(profile, state, tun.detachFd(), dns)
+            running = Running(handle, id, name, iface, state != null, notAfter)
+            ending += 1
+            if (state != null) {
+                ending += 1
+                EventLoop(this, id, name, handle, onState = { newState(handle, it) }, onEnd = { ended() })
+            }
             watcher?.close()
             watcher = NetworkWatcher(connectivity, handle, Seen.of(network, properties))
             State.write(this, State.Running(name))
+            startForeground(getString(R.string.connected_to, name))
+            val shown = name
             thread(name = "weft-await") {
                 val reason = Weft.await(handle)
                 // back on the main thread, where `running` lives
-                mainExecutor.execute { stopped(handle, name, reason) }
+                mainExecutor.execute { stopped(handle, shown, reason) }
             }
         } catch (e: Exception) {
             Log.e(TAG, "can't connect", e)
@@ -96,31 +171,183 @@ class WeftVpnService : VpnService() {
         }
     }
 
-    private fun disconnect() {
-        val (handle, _) = running ?: run {
-            stopService()
+    /**
+     * Runs the enrollment thread alone, for an enrolled profile whose
+     * certificate expired (it renews it, or the user signs in again), or
+     * to sign in again while the VPN is off. [connect]: once it's valid.
+     */
+    private fun waitForCertificate(id: String, name: String, profile: String, state: String, connect: Boolean): Long {
+        val handle = Weft.startEnrollment(profile, state)
+        val waiting = Alone(handle, id, name, connect)
+        alone = waiting
+        ending += 1
+        EventLoop(this, id, name, handle, onState = { stateAlone(waiting, it) }, onEnd = {
+            if (alone === waiting) alone = null
+            ended()
+        })
+        if (connect) {
+            State.write(this, State.Waiting(name))
+            startForeground(getString(R.string.waiting_for, name))
+        } else {
+            startForeground(getString(R.string.signing_in, name))
+        }
+        return handle
+    }
+
+    /** A new state from the enrollment thread alone. */
+    private fun stateAlone(waiting: Alone, state: String) {
+        val summary = Weft.summary(state)
+        if (summary.removed) {
+            finalState = State.Failed(waiting.name, getString(R.string.removed))
+            Weft.stopEnrollment(waiting.handle)
+        } else if (summary.valid && waiting.connect) {
+            next = { connect(waiting.profile) }
+            Weft.stopEnrollment(waiting.handle)
+        }
+    }
+
+    /** A new state from the running node's enrollment thread (the node took it already, if it could). */
+    private fun newState(handle: Long, state: String) {
+        val current = running?.takeIf { it.handle == handle } ?: return
+        val summary = Weft.summary(state)
+        if (summary.removed) {
+            // the node stops by itself
+            finalState = State.Failed(current.name, getString(R.string.removed))
             return
         }
-        Weft.stop(handle)
+        if (summary.notAfter != current.notAfter) {
+            // a new certificate: signed in again, if that was needed
+            current.notAfter = summary.notAfter
+            Profiles(this).setReauth(current.profile, false)
+            Notifications.signedIn(this)
+        }
+        val iface = runCatching { Weft.inspect(Profiles(this).read(current.profile), state) }.getOrNull()
+        if (iface != current.iface) {
+            Log.i(TAG, "the new certificate needs a new TUN device: connecting again")
+            next = { connect(current.profile) }
+            stopAll()
+        }
+    }
+
+    /** Signs in again (asked by the app): through the running node, or the enrollment thread alone. */
+    private fun reauth(id: String) {
+        val profiles = Profiles(this)
+        val name = profiles.list().find { it.id == id }?.name ?: ""
+        // started in the foreground for this, too
+        running?.let { startForeground(getString(R.string.connected_to, it.name)) }
+            ?: startForeground(getString(R.string.signing_in, name))
+        val handle = handleFor(id) ?: if (idle()) {
+            try {
+                val state = profiles.state(id) ?: throw IllegalStateException(getString(R.string.not_enrolled))
+                waitForCertificate(id, name, profiles.read(id), state, connect = false)
+            } catch (e: Exception) {
+                answer(id, error = e.message ?: e.toString())
+                stopIfIdle()
+                return
+            }
+        } else {
+            answer(id, error = getString(R.string.busy))
+            return
+        }
+        thread(name = "weft-reauth") {
+            val (url, error) = try {
+                Weft.reauth(handle) to null
+            } catch (e: Exception) {
+                null to (e.message ?: e.toString())
+            }
+            mainExecutor.execute {
+                answer(id, url = url, error = error)
+                if (error != null) endAlone(handle)
+            }
+        }
+    }
+
+    private fun reauthCode(id: String, code: String) {
+        val handle = handleFor(id) ?: run {
+            answer(id, error = getString(R.string.reauth_gone))
+            return
+        }
+        thread(name = "weft-reauth") {
+            val progress = Weft.reauthCode(handle, code)
+            mainExecutor.execute {
+                if (progress.error == null) {
+                    Profiles(this).setReauth(id, false)
+                    Notifications.signedIn(this)
+                    endAlone(handle)
+                } else if (!progress.again) {
+                    endAlone(handle)
+                }
+                answer(id, error = progress.error, again = progress.again, done = progress.error == null)
+            }
+        }
+    }
+
+    /** The enrollment thread for profile [id] (the running node's, or alone). */
+    private fun handleFor(id: String): Long? =
+        running?.takeIf { it.profile == id && it.enrolled }?.handle ?: alone?.takeIf { it.profile == id }?.handle
+
+    /** Ends the enrollment thread alone with [handle], unless it waits to connect. */
+    private fun endAlone(handle: Long) {
+        alone?.takeIf { it.handle == handle && !it.connect }?.let { Weft.stopEnrollment(it.handle) }
+    }
+
+    /** Tells the app how signing in again goes (see [ACTION_REAUTH_ANSWER]). */
+    private fun answer(id: String, url: String? = null, error: String? = null, again: Boolean = false, done: Boolean = false) {
+        sendBroadcast(
+            Intent(ACTION_REAUTH_ANSWER).setPackage(packageName)
+                .putExtra(EXTRA_PROFILE, id)
+                .putExtra(EXTRA_URL, url)
+                .putExtra(EXTRA_ERROR, error)
+                .putExtra(EXTRA_AGAIN, again)
+                .putExtra(EXTRA_DONE, done),
+        )
+    }
+
+    private fun stopAll() {
+        running?.let { Weft.stop(it.handle) }
+        alone?.let { Weft.stopEnrollment(it.handle) }
+    }
+
+    private fun disconnect() {
+        next = null
+        finalState = State.Stopped
+        if (idle()) stopIfIdle() else stopAll()
     }
 
     /** The node with [handle] has stopped, by [disconnect] if [reason] is null. */
     private fun stopped(handle: Long, name: String, reason: String?) {
-        if (running?.first != handle) return
-        running = null
-        watcher?.close()
-        watcher = null
-        if (reason == null) {
-            State.write(this, State.Stopped)
-            stopService()
-        } else {
-            fail(name, reason)
+        if (running?.handle == handle) {
+            running = null
+            watcher?.close()
+            watcher = null
         }
+        if (reason != null && next == null) finalState = State.Failed(name, reason)
+        ended()
+    }
+
+    /** A node or event loop has ended. */
+    private fun ended() {
+        ending -= 1
+        stopIfIdle()
+    }
+
+    /** Once everything has ended: what's next, or stop. */
+    private fun stopIfIdle() {
+        if (!idle()) return
+        val action = next
+        next = null
+        if (action != null) {
+            action()
+            return
+        }
+        State.write(this, finalState)
+        finalState = State.Stopped
+        stopService()
     }
 
     private fun fail(name: String, reason: String) {
-        State.write(this, State.Failed(name, reason))
-        stopService()
+        finalState = State.Failed(name, reason)
+        stopIfIdle()
     }
 
     private fun stopService() {
@@ -135,7 +362,7 @@ class WeftVpnService : VpnService() {
 
     override fun onDestroy() {
         watcher?.close()
-        running?.let { (handle, _) -> Weft.stop(handle) }
+        stopAll()
         super.onDestroy()
     }
 
@@ -241,14 +468,14 @@ class WeftVpnService : VpnService() {
         }
     }
 
-    private fun startForeground(name: String) {
+    private fun startForeground(title: String) {
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(
             NotificationChannel(CHANNEL, getString(R.string.channel_vpn), NotificationManager.IMPORTANCE_LOW),
         )
         val notification = Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle(getString(R.string.connected_to, name))
+            .setContentTitle(title)
             .setContentIntent(openApp())
             .setOngoing(true)
             .build()
@@ -268,11 +495,46 @@ class WeftVpnService : VpnService() {
         private const val NOTIFICATION = 1
         const val ACTION_CONNECT = "dev.nefario.weft.CONNECT"
         const val ACTION_DISCONNECT = "dev.nefario.weft.DISCONNECT"
+        const val ACTION_REAUTH = "dev.nefario.weft.REAUTH"
+        const val ACTION_REAUTH_CODE = "dev.nefario.weft.REAUTH_CODE"
+        const val ACTION_REAUTH_CANCEL = "dev.nefario.weft.REAUTH_CANCEL"
+        /**
+         * How signing in again goes, for the app only: [EXTRA_URL] to sign
+         * in at, or [EXTRA_ERROR] ([EXTRA_AGAIN]: another code may be
+         * tried), or [EXTRA_DONE].
+         */
+        const val ACTION_REAUTH_ANSWER = "dev.nefario.weft.REAUTH_ANSWER"
         const val EXTRA_PROFILE = "profile"
+        const val EXTRA_CODE = "code"
+        const val EXTRA_URL = "url"
+        const val EXTRA_ERROR = "error"
+        const val EXTRA_AGAIN = "again"
+        const val EXTRA_DONE = "done"
 
         fun connect(context: Context, profile: String) {
             context.startForegroundService(
                 Intent(context, WeftVpnService::class.java).setAction(ACTION_CONNECT).putExtra(EXTRA_PROFILE, profile),
+            )
+        }
+
+        /** Starts signing in again to the enrolled profile [profile]; answers with [ACTION_REAUTH_ANSWER]. */
+        fun reauth(context: Context, profile: String) {
+            context.startForegroundService(
+                Intent(context, WeftVpnService::class.java).setAction(ACTION_REAUTH).putExtra(EXTRA_PROFILE, profile),
+            )
+        }
+
+        fun reauthCode(context: Context, profile: String, code: String) {
+            context.startService(
+                Intent(context, WeftVpnService::class.java).setAction(ACTION_REAUTH_CODE)
+                    .putExtra(EXTRA_PROFILE, profile).putExtra(EXTRA_CODE, code),
+            )
+        }
+
+        /** The user gave up signing in again. */
+        fun reauthCancel(context: Context, profile: String) {
+            context.startService(
+                Intent(context, WeftVpnService::class.java).setAction(ACTION_REAUTH_CANCEL).putExtra(EXTRA_PROFILE, profile),
             )
         }
 

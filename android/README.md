@@ -29,6 +29,27 @@ on whatever network it's on then.
 Host names in `[hosts]` are resolved with the DNS servers of the network the
 phone is on, unless the profile sets `dns_servers`.
 
+## Joining a network
+
+With an enrollment server (see docs/enrollment-server.md), "Join a network"
+takes an invite (`weft://enroll?...`, pasted, or opened as a link). The app
+shows the server and the CA's fingerprint for the user to confirm, then
+enrolls with the invite's code, or has the user sign in in a browser (on
+the phone or elsewhere) and type in the code the page shows. Any app can
+claim `weft://` links: send invites with codes only to the person they're
+for.
+
+An enrolled profile has no firewall rules (everything outbound, inbound
+only replies); its certificate, CAs, lighthouses and relays come from the
+server. The app keeps the enrollment's state encrypted like profiles, and
+the VPN service owns its enrollment thread: while connected, it polls the
+server, renews the certificate (with a new key) and reloads; the server's
+notices come as notifications and are listed under "Details". A profile
+whose certificate expired while the VPN was off waits for a new one when
+connecting. When the server wants the user to sign in again, a
+notification says so; "Sign in again" under "Details" does it, connected or
+not. A device the server removed stops, and can't connect anymore.
+
 "Block connections without VPN" in Android's VPN settings blocks everything
 that doesn't go through the VPN: with a profile that only routes some
 networks, the phone has no other internet access. Use it only with a full
