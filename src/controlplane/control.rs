@@ -29,9 +29,10 @@ use crate::{
         pmtu::{self, PathMtu, RoundResult},
         sign::Fingerprint,
         status::{
-            Connection, ConntrackCounters, ConntrackStatus, Counters, FirewallStatus,
-            HandshakeCounters, Hostmap, HostmapEntry, NodeInfo, PeerState, PeerStatus, Registered,
-            RelayConnection, RelayStatus, ReloadFailure, RuleStatus, Status,
+            Connection, ConntrackCounters, ConntrackStatus, Counters, EnrollmentStatus,
+            FirewallStatus, HandshakeCounters, Hostmap, HostmapEntry, NodeInfo, PeerState,
+            PeerStatus, Registered, RelayConnection, RelayStatus, ReloadFailure, RuleStatus,
+            Status,
         },
         token::TokenJar,
         transport::{self, HandshakeTransport, MAX_ENDPOINTS, ReassemblyBudget},
@@ -208,6 +209,8 @@ pub struct Settings {
     pub routes: Routes,
     /// The configured segments and what they forward.
     pub segments: Vec<(String, Vec<Forward>)>,
+    /// With an enrollment, for `status`.
+    pub enrollment: Option<EnrollmentStatus>,
 }
 
 /// A new configuration for `Control::reload`.
@@ -700,6 +703,7 @@ pub struct Control<'n, 'a> {
     tun_sinks: Vec<Arc<TunSinkStats>>,
     /// Our segments, and as a lighthouse, everyone's.
     segments: SegmentState,
+    enrollment: Option<EnrollmentStatus>,
 }
 
 impl<'n, 'a> Control<'n, 'a> {
@@ -721,6 +725,7 @@ impl<'n, 'a> Control<'n, 'a> {
             // in `shared.addressing` from the start
             routes: _,
             segments,
+            enrollment,
         } = settings;
 
         let rule_counters = Arc::new(RuleCounters::new(&rules, 0));
@@ -774,6 +779,7 @@ impl<'n, 'a> Control<'n, 'a> {
             udp_sinks: Vec::new(),
             tun_sinks: Vec::new(),
             segments: SegmentState::default(),
+            enrollment,
         };
         control.update_accepted_relays();
         control.configure_segments(segments);
@@ -955,7 +961,9 @@ impl<'n, 'a> Control<'n, 'a> {
             max_ciphertext_len,
             routes,
             segments,
+            enrollment,
         } = settings;
+        self.enrollment = enrollment;
         let certificate_changed =
             identity.certificate.as_bytes() != self.identity.certificate.as_bytes();
         // a new MTU: new tunnels, and path MTU discovery, take it from here
@@ -3493,6 +3501,7 @@ impl<'n, 'a> Control<'n, 'a> {
                 ago: seconds(*at),
                 error: e.clone(),
             }),
+            enrollment: self.enrollment.clone(),
             peers,
         }
     }

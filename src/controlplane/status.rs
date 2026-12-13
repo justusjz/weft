@@ -32,9 +32,31 @@ pub struct Status {
     /// The last reload tried, if it failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reload_failed: Option<ReloadFailure>,
+    /// With an enrollment: its server and the bundle's notices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrollment: Option<EnrollmentStatus>,
     /// Every peer we have or want a tunnel with, and our lighthouses and
     /// relays, ordered by address.
     pub peers: Vec<PeerStatus>,
+}
+
+/// An enrolled node's enrollment, from its bundle.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentStatus {
+    pub server: String,
+    /// When the bundle expires (Unix seconds); the node keeps using it.
+    pub bundle_expires: u64,
+    /// The server's messages for the user, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<NoticeStatus>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoticeStatus {
+    pub id: u64,
+    /// Unix seconds.
+    pub time: u64,
+    pub text: String,
 }
 
 /// A reload that failed: the node runs with what it had before (or, if

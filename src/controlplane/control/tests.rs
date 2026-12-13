@@ -346,6 +346,7 @@ fn make_settings(spec: &NodeSpec) -> Settings {
                 (name.to_string(), forward)
             })
             .collect(),
+        enrollment: None,
     }
 }
 

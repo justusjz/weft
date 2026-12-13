@@ -38,6 +38,8 @@ pub use node::{
     logging::message as log_message,
 };
 pub use util::prefix::Prefix;
+// For the Android app: enrolling, with the state kept by the app.
+pub use enroll::embedded as enrollment;
 
 /// Run the command line interface.
 #[cfg(any(

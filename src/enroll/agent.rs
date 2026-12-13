@@ -18,7 +18,7 @@ use crate::{
     controlplane::sign::SigningKey,
     enroll::{
         client::{Client, Device, Error, Transport, Update},
-        message::{ErrorCode, SignedBundle},
+        message::{ErrorCode, Notice, SignedBundle},
     },
     node::{config::Enrolled, files, now},
 };
@@ -35,6 +35,11 @@ pub trait Store: Send {
     /// for the new key, that's the key from now on; if it's a removal,
     /// the node stops.
     fn bundle(&mut self, bundle: &SignedBundle) -> io::Result<()>;
+    /// A notice the user hasn't seen yet, from a stored bundle.
+    fn notice(&mut self, _notice: &Notice) {}
+    /// The server wants the user to sign in again (said once, until they
+    /// did).
+    fn reauth(&mut self) {}
 }
 
 /// Stores in the enrollment's state directory (see `enroll::state`), then
@@ -272,7 +277,7 @@ impl Agent {
     }
 
     /// A new bundle was stored: adopt it.
-    fn adopt(&mut self, bundle: SignedBundle, now: u64) {
+    fn adopt(&mut self, bundle: SignedBundle, store: &mut impl Store, now: u64) {
         let certified = bundle
             .bundle()
             .network
@@ -289,6 +294,7 @@ impl Agent {
         for notice in &bundle.bundle().notices {
             if notice.id > self.shown {
                 log::warn!(text = notice.text.as_str(); "notice from the enrollment server");
+                store.notice(notice);
                 self.shown = notice.id;
             }
         }
@@ -366,7 +372,7 @@ impl Agent {
                 }
                 self.signing_in = None;
                 self.reauth = false;
-                self.adopt(bundle, now);
+                self.adopt(bundle, store, now);
                 log::info!("signed in again");
                 Ok(Ok(()))
             }
@@ -440,11 +446,12 @@ impl Agent {
                     return Ok(true);
                 }
                 self.reauth = false;
-                self.adopt(bundle, now);
+                self.adopt(bundle, store, now);
             }
             Ok(Update::Reauth) => {
                 if !self.reauth {
                     self.reauth = true;
+                    store.reauth();
                     log::warn!(
                         server = self.bundle.bundle().server.as_str();
                         "sign in again to stay in the network, with weft reauth (the current \

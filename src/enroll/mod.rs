@@ -12,11 +12,14 @@
 //! - `oidc`, `users`: its sign-in with OpenID Connect, and its users.
 //! - `cli`: `weft enroll` and `weft server`.
 //! - `agent`: the enrolled node's thread that polls and renews.
+//! - `embedded`: enrollment for apps that store the state themselves
+//!   (Android).
 
 pub mod agent;
 #[cfg(not(target_os = "android"))]
 pub mod cli;
 pub mod client;
+pub mod embedded;
 #[cfg(not(target_os = "android"))]
 pub mod http;
 pub mod https;

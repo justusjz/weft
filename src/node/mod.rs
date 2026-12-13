@@ -70,6 +70,7 @@ use crate::{
         control::{Lighthouses, Relays, Settings, Timers},
         handshake::Identity,
         psk::{Psk, PskConfig},
+        status::{EnrollmentStatus, NoticeStatus},
     },
     dataplane::aead::TAG_LEN,
     node::{
@@ -261,6 +262,22 @@ fn settings(config: &Config) -> Settings {
         max_ciphertext_len: usize::from(config.mtu) + TAG_LEN,
         routes: config.routes(),
         segments: config.segments(),
+        enrollment: config.enrolled.as_ref().map(|enrolled| {
+            let bundle = enrolled.bundle.bundle();
+            EnrollmentStatus {
+                server: bundle.server.clone(),
+                bundle_expires: bundle.expires,
+                notices: bundle
+                    .notices
+                    .iter()
+                    .map(|n| NoticeStatus {
+                        id: n.id,
+                        time: n.time,
+                        text: n.text.clone(),
+                    })
+                    .collect(),
+            }
+        }),
     }
 }
 

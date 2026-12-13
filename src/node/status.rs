@@ -9,6 +9,14 @@ use crate::{
     node::files::format_time,
 };
 
+/// Text from elsewhere (the enrollment server), without control
+/// characters, which could do things in a terminal.
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 /// An earlier snapshot, for `weft status --watch`: rates are what grew
 /// since then.
 pub struct Earlier<'s> {
@@ -79,6 +87,26 @@ pub fn overview(status: &Status, now: u64, earlier: Option<&Earlier>) -> String 
         // errors may span lines (TOML's point at the spot)
         let error = failed.error.trim_end().replace('\n', "\n             ");
         let _ = writeln!(out, "reload:      failed {}: {error}", ago(failed.ago));
+    }
+    if let Some(enrollment) = &status.enrollment {
+        let _ = writeln!(out, "enrollment:  {}", printable(&enrollment.server));
+        if enrollment.bundle_expires < now {
+            let _ = writeln!(
+                out,
+                "             the network's configuration expired {}: the server hasn't been \
+                 reached for days",
+                format_time(enrollment.bundle_expires)
+            );
+        }
+        for (i, notice) in enrollment.notices.iter().enumerate() {
+            let label = if i == 0 { "notices:" } else { "" };
+            let _ = writeln!(
+                out,
+                "{label:<13}{}  {}",
+                format_time(notice.time),
+                printable(&notice.text)
+            );
+        }
     }
     let t = &status.traffic;
     let total = earlier.and_then(|e| e.rates(Some(e.status.traffic), *t));
@@ -768,6 +796,7 @@ mod tests {
             },
             reloaded: None,
             reload_failed: None,
+            enrollment: None,
             peers: vec![
                 PeerStatus {
                     address: "fd00::2".into(),
@@ -818,6 +847,40 @@ fd00::2  bob        up     203.0.113.5:4242  10m 0s  1.23 MB   999 B
 fd00::9  - (relay)  down   -                 -       -         -
 "
         );
+    }
+
+    #[test]
+    fn enrollment() {
+        use crate::controlplane::status::{EnrollmentStatus, NoticeStatus};
+        let status = Status {
+            enrollment: Some(EnrollmentStatus {
+                server: "https://enroll.example.com".into(),
+                bundle_expires: 86_400 * 8,
+                notices: vec![
+                    NoticeStatus {
+                        id: 1,
+                        time: 86_400,
+                        text: "New device phone joined\x1b[2J".into(),
+                    },
+                    NoticeStatus {
+                        id: 2,
+                        time: 86_400 * 2,
+                        text: "Bye".into(),
+                    },
+                ],
+            }),
+            peers: vec![],
+            ..status()
+        };
+        let text = super::overview(&status, 86_400 * 9, None);
+        assert!(text.contains(
+            "\
+enrollment:  https://enroll.example.com
+             the network's configuration expired 1970-01-09 00:00:00 UTC: the server hasn't been reached for days
+notices:     1970-01-02 00:00:00 UTC  New device phone joined [2J
+             1970-01-03 00:00:00 UTC  Bye
+"
+        ), "{text}");
     }
 
     #[test]
