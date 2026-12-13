@@ -8,11 +8,17 @@
 //! - `state`: an enrolled device's files.
 //! - `https`: the client's transport.
 //! - `http`: the reference server's HTTP (not on Android).
+//! - `reference`: the reference server, `weft server` (not on Android).
+//! - `cli`: `weft enroll` and `weft server`.
 
+#[cfg(not(target_os = "android"))]
+pub mod cli;
 pub mod client;
 #[cfg(not(target_os = "android"))]
 pub mod http;
 pub mod https;
 pub mod message;
+#[cfg(not(target_os = "android"))]
+pub mod reference;
 pub mod server;
 pub mod state;

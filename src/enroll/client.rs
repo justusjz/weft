@@ -46,7 +46,17 @@ impl std::fmt::Display for Error {
                 message: Some(message),
                 ..
             } => write!(f, "{message} ({})", error.name()),
-            Error::Server { error, .. } => write!(f, "the server answered: {}", error.name()),
+            Error::Server { error, .. } => f.write_str(match error {
+                ErrorCode::Malformed => "the server rejected the request as malformed",
+                ErrorCode::Time => "this device's clock is too far off the server's",
+                ErrorCode::Replayed => "the server saw this request before",
+                ErrorCode::Unknown => "the server doesn't know this device",
+                ErrorCode::Code => "the code is unknown, used up or expired",
+                ErrorCode::Expired => "the enrollment expired; start again",
+                ErrorCode::Denied => "the server doesn't allow it",
+                ErrorCode::Busy => "the server is busy; try again later",
+                ErrorCode::Internal => "the server failed",
+            }),
             Error::Bundle(e) => write!(f, "the server sent an invalid bundle: {e:?}"),
         }
     }
@@ -212,19 +222,25 @@ impl<T: Transport> Client<T> {
     }
 
     /// Continue an enrollment: with the hand-back code the user typed in,
-    /// or without one when waiting for approval.
+    /// or without one when waiting for approval. The first bundle (for
+    /// `pending.key`), or None while it still waits for approval.
     pub fn collect(
         &mut self,
-        pending: Pending,
+        pending: &Pending,
         code: Option<&str>,
         now: u64,
-    ) -> Result<Enrollment, Error> {
+    ) -> Result<Option<SignedBundle>, Error> {
         let body = Body::Collect {
             enrollment: pending.enrollment.clone(),
             code: code.map(str::to_owned),
         };
-        let answer = self.send(&pending.invite.server, &pending.key, None, body, now)?;
-        self.enrollment(pending.invite, pending.key, answer, now)
+        match self.send(&pending.invite.server, &pending.key, None, body, now)? {
+            Answer::Ok { bundle } => {
+                first_bundle(&pending.invite, &pending.key, &bundle, now).map(Some)
+            }
+            Answer::Pending { url: None, .. } => Ok(None),
+            _ => Err(Error::Malformed),
+        }
     }
 
     fn enrollment(
@@ -236,18 +252,7 @@ impl<T: Transport> Client<T> {
     ) -> Result<Enrollment, Error> {
         match answer {
             Answer::Ok { bundle } => {
-                let bundle = SignedBundle::decode(&bundle)?;
-                if bundle.bundle().network.is_none() {
-                    return Err(Error::Malformed);
-                }
-                bundle.check(&Expect {
-                    cas: invite.ca.map_or(Signers::Own, Signers::Fingerprint),
-                    server: &invite.server,
-                    device: None,
-                    serial: None,
-                    keys: &[key.public_key()],
-                    now,
-                })?;
+                let bundle = first_bundle(&invite, &key, &bundle, now)?;
                 Ok(Enrollment::Done { key, bundle })
             }
             Answer::Pending { enrollment, url } => {
@@ -347,6 +352,28 @@ impl<T: Transport> Client<T> {
     }
 }
 
+/// Check a device's first bundle, against the invite.
+fn first_bundle(
+    invite: &Invite,
+    key: &SigningKey,
+    bundle: &[u8],
+    now: u64,
+) -> Result<SignedBundle, Error> {
+    let bundle = SignedBundle::decode(bundle)?;
+    if bundle.bundle().network.is_none() {
+        return Err(Error::Malformed);
+    }
+    bundle.check(&Expect {
+        cas: invite.ca.map_or(Signers::Own, Signers::Fingerprint),
+        server: &invite.server,
+        device: None,
+        serial: None,
+        keys: &[key.public_key()],
+        now,
+    })?;
+    Ok(bundle)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,6 +428,7 @@ mod tests {
             url: URL.into(),
             cas: vec![anchor],
             networks: vec!["fd00::/64".parse().unwrap()],
+            reserved: vec![],
             certificate_lifetime: 86400,
             bundle_lifetime: 3 * 86400,
             poll_interval: 3600,
@@ -435,10 +463,11 @@ mod tests {
             let (server, now) = &mut *shared.borrow_mut();
             server.signed_in(&pending.enrollment, user(), *now).unwrap()
         };
-        let Enrollment::Done { key, bundle } = client.collect(pending, Some(&code), 1000).unwrap()
-        else {
-            panic!()
-        };
+        let bundle = client
+            .collect(&pending, Some(&code), 1000)
+            .unwrap()
+            .unwrap();
+        let key = pending.key;
         let device = Device {
             key: &key,
             new_key: None,

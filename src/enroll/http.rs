@@ -344,6 +344,7 @@ mod tests {
             url: url.clone(),
             cas: vec![anchor.clone()],
             networks: vec!["fd00::/64".parse().unwrap()],
+            reserved: vec![],
             certificate_lifetime: 86400,
             bundle_lifetime: 86400,
             poll_interval: 60,

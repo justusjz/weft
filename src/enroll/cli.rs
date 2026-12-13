@@ -1,0 +1,330 @@
+//! The command line of the enrollment protocol: `weft enroll` on devices,
+//! `weft server` for the reference server.
+
+use std::{
+    io::{self, BufRead, IsTerminal, Write},
+    path::PathBuf,
+    thread,
+    time::Duration,
+};
+
+use clap::{Args, Subcommand};
+
+use crate::{
+    controlplane::sign::{self, SigningKey},
+    enroll::{
+        client::{Client, Enrollment, Error},
+        https::{Https, system_roots},
+        message::{ErrorCode, Invite, normalize_handback_code},
+        reference::{self, AdminRequest, DEFAULT_ADMIN},
+        state,
+    },
+    node::{cli::parse_duration, files, now},
+};
+
+/// Where enrolled devices keep their key and bundle by default.
+pub const DEFAULT_STATE: &str = if cfg!(windows) {
+    r"C:\ProgramData\weft"
+} else {
+    "/var/lib/weft"
+};
+
+#[derive(Args)]
+pub struct EnrollArgs {
+    /// The invite: weft://enroll?server=...
+    invite: String,
+    /// Where to keep the key and the network's configuration
+    #[arg(long, default_value = DEFAULT_STATE)]
+    state: PathBuf,
+    /// How this device would like to be called (the server decides);
+    /// default: the host name
+    #[arg(long)]
+    name: Option<String>,
+    /// Signature algorithm of the device's key
+    #[arg(long, default_value = "mldsa65-p384", value_parser = parse_algorithm)]
+    algorithm: u16,
+    /// Don't ask before enrolling
+    #[arg(long)]
+    yes: bool,
+}
+
+fn parse_algorithm(name: &str) -> Result<u16, String> {
+    sign::algorithm_from_name(name).ok_or_else(|| {
+        let known: Vec<_> = sign::ALGORITHMS.iter().map(|(_, n)| *n).collect();
+        format!("expected one of {}", known.join(", "))
+    })
+}
+
+fn platform() -> &'static str {
+    std::env::consts::OS
+}
+
+fn hostname() -> String {
+    let name = if cfg!(target_os = "linux") {
+        std::fs::read_to_string("/proc/sys/kernel/hostname").ok()
+    } else {
+        std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .ok()
+    };
+    name.map(|n| n.trim().to_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "device".into())
+}
+
+fn ask(prompt: &str) -> io::Result<String> {
+    print!("{prompt}");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    if io::stdin().lock().read_line(&mut line)? == 0 {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "no input"));
+    }
+    Ok(line.trim().to_owned())
+}
+
+fn host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    rest.split(['/', '?', '#']).next().unwrap_or(rest)
+}
+
+pub fn enroll(args: EnrollArgs) -> io::Result<()> {
+    let invite = Invite::parse(&args.invite).map_err(io::Error::other)?;
+    if state::exists(&args.state) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "{} already holds an enrollment; remove it first, or use another --state",
+                args.state.display()
+            ),
+        ));
+    }
+    if !args.yes {
+        if !io::stdin().is_terminal() {
+            return Err(io::Error::other(
+                "not asking without a terminal: confirm with --yes",
+            ));
+        }
+        let fingerprint = invite
+            .ca
+            .map_or_else(|| "not given".into(), |ca| crate::enroll::message::hex(&ca));
+        println!("Server: {}\nCA:     {fingerprint}", invite.server);
+        let answer = ask(&format!(
+            "Enroll this device in the network of {}? [y/N] ",
+            host(&invite.server)
+        ))?;
+        if !answer.eq_ignore_ascii_case("y") && !answer.eq_ignore_ascii_case("yes") {
+            return Err(io::Error::other("not enrolled"));
+        }
+    }
+    let name = args.name.unwrap_or_else(hostname);
+    let key =
+        SigningKey::generate_for(args.algorithm).map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let mut client = Client::new(Https::new(&system_roots()?));
+    let failed = |e: Error| io::Error::other(format!("enrollment failed: {e}"));
+    let mut progress = client
+        .enroll(&invite, key, &name, platform(), now())
+        .map_err(failed)?;
+    loop {
+        match progress {
+            Enrollment::Done { key, bundle } => {
+                state::store_enrollment(&args.state, &key, &bundle)?;
+                let network = bundle.bundle().network.as_ref().expect("checked");
+                let tbs = network.certificate.tbs();
+                let addresses: Vec<_> = tbs.addresses.iter().map(ToString::to_string).collect();
+                println!(
+                    "Enrolled as {} ({}), groups: {}.\nIn the configuration: enrollment = \"{}\"",
+                    tbs.name,
+                    addresses.join(", "),
+                    if tbs.groups.is_empty() {
+                        "none".into()
+                    } else {
+                        tbs.groups.join(", ")
+                    },
+                    args.state.display()
+                );
+                return Ok(());
+            }
+            Enrollment::Pending(pending) => {
+                let mut code = None;
+                let mut waiting = false;
+                if let Some(url) = &pending.url {
+                    println!(
+                        "Sign in here, in a browser on this device or any other:\n\n  {url}\n\n\
+                         Then enter the code the page shows."
+                    );
+                }
+                let bundle = loop {
+                    if pending.url.is_some() && code.is_none() && !waiting {
+                        let input = ask("Code: ")?;
+                        let Some(valid) = normalize_handback_code(&input) else {
+                            println!("A code has 6 letters, e.g. ACDEFH.");
+                            continue;
+                        };
+                        code = Some(valid);
+                    }
+                    match client.collect(&pending, code.as_deref(), now()) {
+                        Ok(Some(bundle)) => break bundle,
+                        Ok(None) => {
+                            // approval, by an admin or another device
+                            println!("Waiting for approval...");
+                            waiting = true;
+                            code = None;
+                            thread::sleep(Duration::from_secs(60));
+                        }
+                        Err(Error::Server {
+                            error: ErrorCode::Code,
+                            message,
+                            ..
+                        }) => {
+                            println!("{}", message.unwrap_or_else(|| "Wrong code.".into()));
+                            code = None;
+                        }
+                        Err(e) => return Err(failed(e)),
+                    }
+                };
+                progress = Enrollment::Done {
+                    key: pending.key,
+                    bundle,
+                };
+            }
+        }
+    }
+}
+
+#[derive(Args)]
+pub struct ServerArgs {
+    #[command(subcommand)]
+    command: ServerCommand,
+}
+
+#[derive(Args)]
+struct AdminArgs {
+    /// The server's admin socket (named pipe on Windows), from its
+    /// configuration's `admin`
+    #[arg(long, conflicts_with = "config")]
+    admin: Option<String>,
+    /// The server's configuration file, to read `admin` from
+    #[arg(long)]
+    config: Option<PathBuf>,
+}
+
+impl AdminArgs {
+    fn admin(&self) -> io::Result<String> {
+        Ok(match (&self.admin, &self.config) {
+            (Some(admin), _) => admin.clone(),
+            (None, Some(path)) => reference::ServerConfig::load(path)?.admin,
+            (None, None) => DEFAULT_ADMIN.into(),
+        })
+    }
+}
+
+#[derive(Subcommand)]
+enum ServerCommand {
+    /// Run the reference server
+    Run {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Create an enrollment code: prints an invite with it
+    Code {
+        #[command(flatten)]
+        server: AdminArgs,
+        /// The device's name
+        #[arg(long)]
+        name: String,
+        /// Comma-separated groups
+        #[arg(long, value_delimiter = ',')]
+        groups: Vec<String>,
+        /// Fixed addresses (comma-separated, with prefix lengths); default:
+        /// allocated
+        #[arg(long, value_delimiter = ',')]
+        addresses: Vec<String>,
+        /// How long the code can be used, e.g. 1d
+        #[arg(long, default_value = "7d", value_parser = parse_duration)]
+        valid_for: u64,
+    },
+    /// List the devices
+    Devices {
+        #[command(flatten)]
+        server: AdminArgs,
+    },
+    /// Remove a device, by name or ID: its keys go on every other device's
+    /// blocklist
+    Remove {
+        #[command(flatten)]
+        server: AdminArgs,
+        device: String,
+    },
+}
+
+pub fn server(args: ServerArgs) -> io::Result<()> {
+    match args.command {
+        ServerCommand::Run { config } => reference::run(&config),
+        ServerCommand::Code {
+            server,
+            name,
+            groups,
+            addresses,
+            valid_for,
+        } => {
+            let response = reference::admin(
+                &server.admin()?,
+                &AdminRequest::Code {
+                    name,
+                    groups,
+                    addresses,
+                    valid_for,
+                },
+            )?;
+            println!("{}", response.invite.unwrap_or_default());
+            Ok(())
+        }
+        ServerCommand::Devices { server } => {
+            let response = reference::admin(&server.admin()?, &AdminRequest::Devices)?;
+            for device in response.devices {
+                println!(
+                    "{}  {}{}{}",
+                    device.id,
+                    device.name,
+                    device.user.map(|u| format!("  ({u})")).unwrap_or_default(),
+                    if device.removed { "  removed" } else { "" }
+                );
+            }
+            Ok(())
+        }
+        ServerCommand::Remove { server, device } => {
+            reference::admin(&server.admin()?, &AdminRequest::Remove { device })?;
+            println!("removed");
+            Ok(())
+        }
+    }
+}
+
+/// Show a stored bundle (for `weft print`).
+pub fn describe_bundle(text: &str) -> io::Result<String> {
+    let bundle = state::decode_bundle(text)?;
+    let b = bundle.bundle();
+    let mut out = format!(
+        "bundle\n  server:     {}\n  device:     {}\n  serial:     {}\n  issued:     {}\n  expires:    {}\n",
+        b.server,
+        crate::enroll::message::hex(&b.device),
+        b.serial,
+        files::format_time(b.issued_at),
+        files::format_time(b.expires),
+    );
+    match &b.network {
+        None => out.push_str("  removed\n"),
+        Some(n) => {
+            out.push_str(&format!(
+                "  certificate: {}\n  CAs:        {}\n  blocked:    {}\n  lighthouses: {}\n  relays:     {}\n  renew at:   {}\n",
+                n.certificate.tbs().name,
+                n.cas.len(),
+                n.blocked.len(),
+                n.lighthouses.len(),
+                n.relays.len(),
+                files::format_time(n.renew_after),
+            ));
+        }
+    }
+    Ok(out)
+}

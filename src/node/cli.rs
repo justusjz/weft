@@ -196,6 +196,10 @@ enum Command {
         #[command(subcommand)]
         section: Option<StatusSection>,
     },
+    /// Enroll this device in a network, with an invite from its server
+    Enroll(crate::enroll::cli::EnrollArgs),
+    /// The enrollment protocol's reference server
+    Server(crate::enroll::cli::ServerArgs),
     /// Show the version and platform, with the logo on a terminal (for
     /// scripts: `weft --version`)
     Version,
@@ -322,7 +326,7 @@ fn with_extension(base: &Path, extension: &str) -> PathBuf {
 
 /// Parse a duration like `15m`, `1h30m` or `365d` into seconds: one or
 /// more numbers, each with a unit (s, m, h, d). Zero isn't a validity.
-fn parse_duration(text: &str) -> Result<u64, String> {
+pub fn parse_duration(text: &str) -> Result<u64, String> {
     let invalid = || format!("expected a duration like 900s, 15m, 1h30m or 365d, not {text:?}");
     let mut total: u64 = 0;
     let mut rest = text;
@@ -363,7 +367,7 @@ fn algorithm_name(algorithm: u16) -> String {
 
 /// Load a CA key: encrypted (asking for the passphrase), or unencrypted
 /// with a warning.
-fn load_ca_key(path: &Path, passphrase_file: Option<&Path>) -> io::Result<SigningKey> {
+pub fn load_ca_key(path: &Path, passphrase_file: Option<&Path>) -> io::Result<SigningKey> {
     let text = files::read_secret(path)?;
     if files::is_encrypted_key(&text) {
         let passphrase = passphrase::existing(passphrase_file)?;
@@ -567,10 +571,12 @@ pub fn main() -> io::Result<()> {
                 println!("public key");
                 println!("  algorithm:   {}", algorithm_name(key.algorithm()));
                 println!("  fingerprint: {}", hex(&key.fingerprint()));
+            } else if text.contains(&format!("BEGIN {}-", crate::enroll::state::LABEL_BUNDLE)) {
+                print!("{}", crate::enroll::cli::describe_bundle(&text)?);
             } else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "not a certificate, CA, public key or pre-shared key file",
+                    "not a certificate, CA, public key, bundle or pre-shared key file",
                 ));
             }
             Ok(())
@@ -735,6 +741,8 @@ pub fn main() -> io::Result<()> {
             print!("{text}");
             Ok(())
         }
+        Command::Enroll(args) => crate::enroll::cli::enroll(args),
+        Command::Server(args) => crate::enroll::cli::server(args),
         Command::Version => {
             let style = if !io::IsTerminal::is_terminal(&io::stdout()) {
                 Style::Plain

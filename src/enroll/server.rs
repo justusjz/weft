@@ -48,6 +48,9 @@ pub struct Settings {
     /// Networks to allocate addresses from: every device gets one address
     /// in each, the first one identifying it.
     pub networks: Vec<Prefix>,
+    /// Addresses never allocated (e.g. nodes configured outside the
+    /// server); the lighthouses', relays' and hosts' are skipped anyway.
+    pub reserved: Vec<Prefix>,
     pub certificate_lifetime: u64,
     pub bundle_lifetime: u64,
     pub poll_interval: u64,
@@ -729,7 +732,7 @@ impl<D: Directory> Server<D> {
                              stolen key; removed {name}"
                         ),
                     );
-                    self.remove(id);
+                    self.remove(id, ctx.now);
                 }
                 Err(self.removed(id, ctx))
             }
@@ -886,16 +889,27 @@ impl<D: Directory> Server<D> {
         Some(id)
     }
 
-    /// One free address in each network (never one any device had).
+    /// One free address in each network: never one any device had, nor one
+    /// the settings name.
     fn allocate(&self) -> Option<Vec<Prefix>> {
         self.settings
             .networks
             .iter()
             .map(|network| {
+                let settings = &self.settings;
+                let known = |addr: IpAddr| {
+                    let mapped = crate::util::prefix::to_mapped(addr);
+                    settings.lighthouses.contains(&mapped)
+                        || settings.relays.contains(&mapped)
+                        || settings.hosts.iter().any(|(a, _)| *a == mapped)
+                        || settings.reserved.iter().any(|r| r.contains(addr))
+                };
                 let taken = |addr: IpAddr| {
-                    self.devices
-                        .values()
-                        .any(|d| d.addresses.iter().any(|a| a.addr() == addr))
+                    known(addr)
+                        || self
+                            .devices
+                            .values()
+                            .any(|d| d.addresses.iter().any(|a| a.addr() == addr))
                 };
                 let addr = hosts(*network).find(|&addr| !taken(addr))?;
                 Prefix::new(addr, network.len())
@@ -905,10 +919,14 @@ impl<D: Directory> Server<D> {
     }
 
     /// Remove a device: no more renewals, its keys on everyone's blocklist.
-    pub fn remove(&mut self, id: DeviceId) {
-        if let Some(device) = self.devices.get_mut(&id) {
+    pub fn remove(&mut self, id: DeviceId, now: u64) {
+        if let Some(device) = self.devices.get_mut(&id)
+            && !device.removed
+        {
             device.removed = true;
             self.generation += 1;
+            let name = device.name.clone();
+            self.log(now, format!("removed {name}"));
         }
     }
 
@@ -1076,6 +1094,7 @@ mod tests {
             url: URL.into(),
             cas: vec![anchor.clone()],
             networks: vec!["fd00::/64".parse().unwrap(), "10.0.0.0/24".parse().unwrap()],
+            reserved: vec![],
             certificate_lifetime: 30 * 86400,
             bundle_lifetime: 3 * 86400,
             poll_interval: 3600,
@@ -1171,7 +1190,8 @@ mod tests {
         check(&bundle, &anchor, &key, None);
         let network = bundle.bundle().network.as_ref().unwrap();
         let tbs = network.certificate.tbs();
-        assert_eq!(tbs.addresses[0].to_string(), "fd00::1/64");
+        // fd00::1 is the lighthouse's
+        assert_eq!(tbs.addresses[0].to_string(), "fd00::2/64");
         assert_eq!(tbs.addresses[1].to_string(), "10.0.0.1/24");
         assert_eq!(tbs.groups, ["staff"]);
         assert_eq!(network.lighthouses.len(), 1);
@@ -1181,7 +1201,7 @@ mod tests {
         let second = SigningKey::generate();
         let bundle2 = enroll(&mut server, &second, "alice");
         let tbs2 = bundle2.bundle().network.as_ref().unwrap().certificate.tbs();
-        assert_eq!(tbs2.addresses[0].to_string(), "fd00::2/64");
+        assert_eq!(tbs2.addresses[0].to_string(), "fd00::3/64");
         let Answer::Ok { bundle: update } =
             send(&mut server, &key, None, Body::Config { serial: 1 }, 130)
         else {
