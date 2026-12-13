@@ -1,0 +1,531 @@
+//! The device side of the enrollment protocol (see docs/enrollment.md):
+//! enrolling, polling for bundles, renewing and signing in again. Requests
+//! go through a `Transport` (HTTPS, or in tests the server itself), and
+//! everything that comes back is checked before it's returned. Storing
+//! anything is up to the caller (see `state`), in the order the protocol
+//! needs: a new key before the Renew that announces it.
+
+use crate::{
+    controlplane::sign::{PublicKey, SigningKey},
+    enroll::message::{
+        Answer, Body, BundleError, ErrorCode, Expect, Invite, MessageError, Request, SignedBundle,
+        Signers, request_url, same_origin,
+    },
+};
+
+/// Sends a request and returns the answer's body.
+pub trait Transport {
+    /// `POST` `body` to `url`; the body of an answer with status 200, or a
+    /// description of what went wrong.
+    fn post(&mut self, url: &str, body: &[u8]) -> Result<Vec<u8>, String>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The server couldn't be reached, or didn't answer with the protocol.
+    Transport(String),
+    /// The answer was malformed, or didn't fit the request.
+    Malformed,
+    /// The server answered with an error.
+    Server {
+        error: ErrorCode,
+        message: Option<String>,
+        retry_after: Option<u64>,
+    },
+    /// The bundle didn't pass the device's checks.
+    Bundle(BundleError),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Transport(e) => write!(f, "{e}"),
+            Error::Malformed => f.write_str("the server's answer is malformed"),
+            Error::Server {
+                error,
+                message: Some(message),
+                ..
+            } => write!(f, "{message} ({})", error.name()),
+            Error::Server { error, .. } => write!(f, "the server answered: {}", error.name()),
+            Error::Bundle(e) => write!(f, "the server sent an invalid bundle: {e:?}"),
+        }
+    }
+}
+
+impl From<MessageError> for Error {
+    fn from(_: MessageError) -> Error {
+        Error::Malformed
+    }
+}
+
+impl From<BundleError> for Error {
+    fn from(e: BundleError) -> Error {
+        Error::Bundle(e)
+    }
+}
+
+/// An enrollment that waits for the user to sign in (or for approval).
+pub struct Pending {
+    pub invite: Invite,
+    pub key: SigningKey,
+    pub enrollment: Vec<u8>,
+    /// Where to sign in; None: waiting for approval.
+    pub url: Option<String>,
+}
+
+pub enum Enrollment {
+    Done {
+        key: SigningKey,
+        bundle: SignedBundle,
+    },
+    Pending(Pending),
+}
+
+/// What a request to an enrolled device's server brought.
+#[derive(Debug)]
+pub enum Update {
+    Unchanged,
+    /// A new, checked bundle.
+    Bundle(SignedBundle),
+    /// The user has to sign in again.
+    Reauth,
+    /// The device was removed: a checked bundle that says so.
+    Removed(SignedBundle),
+}
+
+/// An enrolled device, as far as the protocol is concerned.
+pub struct Device<'a> {
+    pub key: &'a SigningKey,
+    /// The new key during a renewal.
+    pub new_key: Option<&'a SigningKey>,
+    pub bundle: &'a SignedBundle,
+}
+
+impl Device<'_> {
+    fn server(&self) -> &str {
+        &self.bundle.bundle().server
+    }
+
+    /// Check a bundle from the server against the current one.
+    fn check(&self, bundle: &[u8], now: u64) -> Result<SignedBundle, Error> {
+        let bundle = SignedBundle::decode(bundle)?;
+        let current = self.bundle.bundle();
+        let cas = current.network.as_ref().map_or(&[][..], |n| &n.cas);
+        let mut keys: Vec<&PublicKey> = vec![self.key.public_key()];
+        keys.extend(self.new_key.map(SigningKey::public_key));
+        bundle.check(&Expect {
+            cas: Signers::These(cas),
+            server: &current.server,
+            device: Some(&current.device),
+            serial: Some(current.serial),
+            keys: &keys,
+            now,
+        })?;
+        Ok(bundle)
+    }
+}
+
+pub struct Client<T> {
+    transport: T,
+    /// Seconds the server's clock is ahead of ours, learned from its `time`
+    /// errors: a device with a wrong clock can still talk to it.
+    offset: i64,
+}
+
+impl<T: Transport> Client<T> {
+    pub fn new(transport: T) -> Client<T> {
+        Client {
+            transport,
+            offset: 0,
+        }
+    }
+
+    /// Send a request, and decode the answer. A `time` error is retried
+    /// once, with the server's time.
+    fn send(
+        &mut self,
+        server: &str,
+        key: &SigningKey,
+        new_key: Option<&SigningKey>,
+        body: Body,
+        now: u64,
+    ) -> Result<Answer, Error> {
+        let url = request_url(server, body.type_name());
+        for attempt in 0..2 {
+            let time = now.saturating_add_signed(self.offset);
+            let request = Request::new(server, time, key.public_key(), body.clone());
+            let bytes = self
+                .transport
+                .post(&url, &request.sign(key, new_key))
+                .map_err(Error::Transport)?;
+            match Answer::decode(&bytes)? {
+                Answer::Error {
+                    error: ErrorCode::Time,
+                    time: Some(server_time),
+                    ..
+                } if attempt == 0 => {
+                    self.offset = i64::try_from(server_time)
+                        .unwrap_or(i64::MAX)
+                        .saturating_sub(i64::try_from(now).unwrap_or(i64::MAX));
+                    log::warn!(offset = self.offset; "the clock differs from the enrollment server's");
+                }
+                Answer::Error {
+                    error,
+                    message,
+                    retry_after,
+                    ..
+                } => {
+                    return Err(Error::Server {
+                        error,
+                        message,
+                        retry_after,
+                    });
+                }
+                answer => return Ok(answer),
+            }
+        }
+        Err(Error::Server {
+            error: ErrorCode::Time,
+            message: None,
+            retry_after: None,
+        })
+    }
+
+    /// Start an enrollment from an invite, with a new key.
+    pub fn enroll(
+        &mut self,
+        invite: &Invite,
+        key: SigningKey,
+        name: &str,
+        platform: &str,
+        now: u64,
+    ) -> Result<Enrollment, Error> {
+        let body = Body::Enroll {
+            name: name.to_owned(),
+            platform: platform.to_owned(),
+            code: invite.code.clone(),
+        };
+        let answer = self.send(&invite.server, &key, None, body, now)?;
+        self.enrollment(invite.clone(), key, answer, now)
+    }
+
+    /// Continue an enrollment: with the hand-back code the user typed in,
+    /// or without one when waiting for approval.
+    pub fn collect(
+        &mut self,
+        pending: Pending,
+        code: Option<&str>,
+        now: u64,
+    ) -> Result<Enrollment, Error> {
+        let body = Body::Collect {
+            enrollment: pending.enrollment.clone(),
+            code: code.map(str::to_owned),
+        };
+        let answer = self.send(&pending.invite.server, &pending.key, None, body, now)?;
+        self.enrollment(pending.invite, pending.key, answer, now)
+    }
+
+    fn enrollment(
+        &mut self,
+        invite: Invite,
+        key: SigningKey,
+        answer: Answer,
+        now: u64,
+    ) -> Result<Enrollment, Error> {
+        match answer {
+            Answer::Ok { bundle } => {
+                let bundle = SignedBundle::decode(&bundle)?;
+                if bundle.bundle().network.is_none() {
+                    return Err(Error::Malformed);
+                }
+                bundle.check(&Expect {
+                    cas: invite.ca.map_or(Signers::Own, Signers::Fingerprint),
+                    server: &invite.server,
+                    device: None,
+                    serial: None,
+                    keys: &[key.public_key()],
+                    now,
+                })?;
+                Ok(Enrollment::Done { key, bundle })
+            }
+            Answer::Pending { enrollment, url } => {
+                if url
+                    .as_ref()
+                    .is_some_and(|u| !same_origin(&invite.server, u))
+                {
+                    return Err(Error::Malformed);
+                }
+                Ok(Enrollment::Pending(Pending {
+                    invite,
+                    key,
+                    enrollment,
+                    url,
+                }))
+            }
+            _ => Err(Error::Malformed),
+        }
+    }
+
+    /// Ask for a newer bundle.
+    pub fn poll(&mut self, device: &Device, now: u64) -> Result<Update, Error> {
+        let body = Body::Config {
+            serial: device.bundle.bundle().serial,
+        };
+        let answer = self.send(device.server(), device.key, None, body, now)?;
+        self.update(device, answer, now)
+    }
+
+    /// Renew the certificate for `device.new_key`, which the caller must
+    /// have stored before.
+    pub fn renew(&mut self, device: &Device, now: u64) -> Result<Update, Error> {
+        let new_key = device.new_key.expect("a renewal needs a new key");
+        let body = Body::Renew {
+            new_key: new_key.public_key().clone(),
+        };
+        let answer = self.send(device.server(), device.key, Some(new_key), body, now)?;
+        let update = self.update(device, answer, now)?;
+        // the certificate must be the new key's
+        if let Update::Bundle(bundle) = &update {
+            let network = bundle.bundle().network.as_ref().ok_or(Error::Malformed)?;
+            if network.certificate.tbs().public_key != *new_key.public_key() {
+                return Err(Error::Bundle(BundleError::WrongKey));
+            }
+        }
+        Ok(update)
+    }
+
+    /// Start signing in again: where the user signs in, and the enrollment
+    /// to finish with `reauth_collect`.
+    pub fn reauth(&mut self, device: &Device, now: u64) -> Result<(Vec<u8>, String), Error> {
+        match self.send(device.server(), device.key, None, Body::Reauth, now)? {
+            Answer::Pending {
+                enrollment,
+                url: Some(url),
+            } if same_origin(device.server(), &url) => Ok((enrollment, url)),
+            _ => Err(Error::Malformed),
+        }
+    }
+
+    /// Finish signing in again with the hand-back code.
+    pub fn reauth_collect(
+        &mut self,
+        device: &Device,
+        enrollment: &[u8],
+        code: &str,
+        now: u64,
+    ) -> Result<Update, Error> {
+        let body = Body::Collect {
+            enrollment: enrollment.to_vec(),
+            code: Some(code.to_owned()),
+        };
+        let answer = self.send(device.server(), device.key, None, body, now)?;
+        self.update(device, answer, now)
+    }
+
+    fn update(&mut self, device: &Device, answer: Answer, now: u64) -> Result<Update, Error> {
+        match answer {
+            Answer::Ok { bundle } => {
+                let bundle = device.check(&bundle, now)?;
+                if bundle.bundle().network.is_none() {
+                    return Err(Error::Malformed);
+                }
+                Ok(Update::Bundle(bundle))
+            }
+            Answer::Unchanged => Ok(Update::Unchanged),
+            Answer::Reauth { url } if same_origin(device.server(), &url) => Ok(Update::Reauth),
+            Answer::Removed { bundle } => {
+                let bundle = device.check(&bundle, now)?;
+                if bundle.bundle().network.is_some() {
+                    return Err(Error::Malformed);
+                }
+                Ok(Update::Removed(bundle))
+            }
+            _ => Err(Error::Malformed),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        controlplane::cert::TrustAnchor,
+        enroll::server::{Check, Context, Directory, Server, Settings, User},
+    };
+    use std::{cell::RefCell, rc::Rc};
+
+    const URL: &str = "https://weft.example.com";
+
+    struct Allow;
+
+    impl Directory for Allow {
+        fn check(&mut self, _user: &str) -> Check {
+            Check::Allowed { groups: vec![] }
+        }
+    }
+
+    type Shared = Rc<RefCell<(Server<Allow>, u64)>>;
+
+    /// The server itself, with its own clock.
+    struct Direct(Shared);
+
+    impl Transport for Direct {
+        fn post(&mut self, url: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+            assert!(url.starts_with(&format!("{URL}/v1/")));
+            let (server, now) = &mut *self.0.borrow_mut();
+            Ok(server.handle(
+                body,
+                &Context {
+                    now: *now,
+                    ip: None,
+                },
+            ))
+        }
+    }
+
+    fn setup(server_clock: u64) -> (Shared, Invite) {
+        let ca = SigningKey::generate();
+        let anchor = TrustAnchor {
+            public_key: ca.public_key().clone(),
+            name: None,
+            not_after: None,
+        };
+        let invite = Invite {
+            server: URL.into(),
+            ca: Some(anchor.public_key.fingerprint()),
+            code: None,
+        };
+        let settings = Settings {
+            url: URL.into(),
+            cas: vec![anchor],
+            networks: vec!["fd00::/64".parse().unwrap()],
+            certificate_lifetime: 86400,
+            bundle_lifetime: 3 * 86400,
+            poll_interval: 3600,
+            lighthouses: vec![],
+            relays: vec![],
+            hosts: vec![],
+            blocked: vec![],
+        };
+        let server = Server::new(settings, ca, Allow);
+        (Rc::new(RefCell::new((server, server_clock))), invite)
+    }
+
+    fn user() -> User {
+        User {
+            id: "alice".into(),
+            display: "alice".into(),
+            groups: vec![],
+        }
+    }
+
+    #[test]
+    fn enroll_poll_and_renew() {
+        let (shared, invite) = setup(1000);
+        let mut client = Client::new(Direct(shared.clone()));
+        let Enrollment::Pending(pending) = client
+            .enroll(&invite, SigningKey::generate(), "laptop", "linux", 1000)
+            .unwrap()
+        else {
+            panic!()
+        };
+        let code = {
+            let (server, now) = &mut *shared.borrow_mut();
+            server.signed_in(&pending.enrollment, user(), *now).unwrap()
+        };
+        let Enrollment::Done { key, bundle } = client.collect(pending, Some(&code), 1000).unwrap()
+        else {
+            panic!()
+        };
+        let device = Device {
+            key: &key,
+            new_key: None,
+            bundle: &bundle,
+        };
+        assert!(matches!(
+            client.poll(&device, 1000).unwrap(),
+            Update::Unchanged
+        ));
+
+        let new_key = SigningKey::generate();
+        let renewing = Device {
+            new_key: Some(&new_key),
+            ..device
+        };
+        let Update::Bundle(renewed) = client.renew(&renewing, 1000).unwrap() else {
+            panic!()
+        };
+        let certificate = &renewed.bundle().network.as_ref().unwrap().certificate;
+        assert_eq!(certificate.tbs().public_key, *new_key.public_key());
+        let device = Device {
+            key: &new_key,
+            new_key: None,
+            bundle: &renewed,
+        };
+        assert!(matches!(
+            client.poll(&device, 1000).unwrap(),
+            Update::Unchanged
+        ));
+    }
+
+    #[test]
+    fn a_wrong_clock_is_corrected() {
+        let (shared, invite) = setup(1_000_000);
+        let mut client = Client::new(Direct(shared));
+        // ten hours behind
+        assert!(matches!(
+            client.enroll(&invite, SigningKey::generate(), "laptop", "linux", 964_000),
+            Ok(Enrollment::Pending(_))
+        ));
+    }
+
+    #[test]
+    fn the_invites_ca_is_checked() {
+        let (shared, mut invite) = setup(1000);
+        let code = {
+            let (server, _) = &mut *shared.borrow_mut();
+            server.create_code(crate::enroll::server::Grant {
+                name: "printer".into(),
+                groups: vec![],
+                addresses: None,
+                expires: 2000,
+            })
+        };
+        invite.ca = Some([1; 32]);
+        invite.code = Some(code);
+        let mut client = Client::new(Direct(shared));
+        assert!(matches!(
+            client.enroll(&invite, SigningKey::generate(), "printer", "linux", 1000),
+            Err(Error::Bundle(BundleError::UnknownIssuer))
+        ));
+    }
+
+    /// An interceptor in front of the server.
+    struct Tamper<F>(Shared, F);
+
+    impl<F: FnMut(Vec<u8>) -> Vec<u8>> Transport for Tamper<F> {
+        fn post(&mut self, url: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+            let answer = Direct(self.0.clone()).post(url, body)?;
+            Ok((self.1)(answer))
+        }
+    }
+
+    #[test]
+    fn foreign_urls_are_rejected() {
+        let (shared, invite) = setup(1000);
+        let mut client = Client::new(Tamper(shared, |answer: Vec<u8>| {
+            match Answer::decode(&answer).unwrap() {
+                Answer::Pending { enrollment, .. } => Answer::Pending {
+                    enrollment,
+                    url: Some("https://evil.example/sign-in".into()),
+                }
+                .encode(),
+                _ => answer,
+            }
+        }));
+        assert!(matches!(
+            client.enroll(&invite, SigningKey::generate(), "laptop", "linux", 1000),
+            Err(Error::Malformed)
+        ));
+    }
+}

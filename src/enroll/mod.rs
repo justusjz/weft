@@ -4,6 +4,10 @@
 //!
 //! - `message`: the messages, their encoding and their checks.
 //! - `server`: the server side, without HTTP.
+//! - `client`: the device side, over any transport.
+//! - `state`: an enrolled device's files.
 
+pub mod client;
 pub mod message;
 pub mod server;
+pub mod state;
