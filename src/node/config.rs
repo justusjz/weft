@@ -387,7 +387,7 @@ pub enum HostAddr {
 }
 
 impl HostAddr {
-    fn parse(text: &str) -> Result<HostAddr, String> {
+    pub fn parse(text: &str) -> Result<HostAddr, String> {
         if let Ok(addr) = text.parse() {
             return Ok(HostAddr::Ip(addr));
         }

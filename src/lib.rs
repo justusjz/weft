@@ -17,6 +17,7 @@
 
 mod controlplane;
 mod dataplane;
+mod enroll;
 mod node;
 mod sys;
 mod util;

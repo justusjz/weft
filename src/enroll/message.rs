@@ -1,0 +1,1634 @@
+//! The enrollment protocol's messages (see docs/enrollment.md): requests,
+//! answers, bundles, invites and hand-back codes.
+//!
+//! Everything is CBOR in the deterministic encoding, with text keys. The
+//! signed maps (`Request`, `Bundle`) ignore fields they don't know; the
+//! envelopes around them (`SignedRequest`, `SignedBundle`) don't. Answers
+//! ignore unknown fields too: nothing in them is trusted.
+
+use std::{borrow::Cow, net::Ipv6Addr};
+
+use aws_lc_rs::rand;
+
+use crate::{
+    controlplane::{
+        cert::{Blocklist, CertError, Certificate, TrustAnchor, TrustAnchors},
+        sign::{Fingerprint, PublicKey, SigningKey},
+    },
+    node::config::HostAddr,
+    util::cbor::{Fields, Value},
+};
+
+pub const REQUEST_CONTEXT: &[u8] = b"weft enrollment v1 request";
+pub const BUNDLE_CONTEXT: &[u8] = b"weft enrollment v1 bundle";
+const VERSION: u64 = 1;
+
+/// Largest request a server accepts, and largest answer a client accepts.
+pub const MAX_REQUEST: usize = 64 * 1024;
+pub const MAX_ANSWER: usize = 1024 * 1024;
+
+/// How far a request's time may be off the server's clock, in seconds.
+pub const MAX_CLOCK_SKEW: u64 = 5 * 60;
+
+/// Limits on IDs and texts that no one but the server reads.
+const MAX_ID: usize = 32;
+const MAX_TEXT: usize = 1024;
+
+/// Bundle limits.
+const MAX_CAS: usize = 16;
+const MAX_ADDRESSES: usize = 8;
+const MAX_HOSTS: usize = 64;
+const MAX_ENDPOINTS: usize = 8;
+const MAX_BLOCKED: usize = 65_536;
+const MAX_NOTICES: usize = 16;
+
+/// The letters of hand-back codes: none that are easily confused (B/8,
+/// G/6, I/1, O/0, S/5, Z/2).
+pub const HANDBACK_ALPHABET: &[u8; 20] = b"ACDEFHJKLMNPQRTUVWXY";
+pub const HANDBACK_LEN: usize = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessageError {
+    Malformed,
+    UnknownVersion,
+    BadSignature,
+}
+
+fn random<const N: usize>() -> [u8; N] {
+    let mut out = [0; N];
+    rand::fill(&mut out).expect("system randomness unavailable");
+    out
+}
+
+fn bounded_text(value: &Value, max: usize) -> Option<String> {
+    value
+        .as_text()
+        .filter(|t| t.len() <= max)
+        .map(str::to_owned)
+}
+
+fn bounded_bytes(value: &Value, max: usize) -> Option<Vec<u8>> {
+    value
+        .as_bytes()
+        .filter(|b| b.len() <= max)
+        .map(<[u8]>::to_vec)
+}
+
+fn fixed<const N: usize>(value: &Value) -> Option<[u8; N]> {
+    value.as_bytes()?.try_into().ok()
+}
+
+fn optional<'v, 'a, T>(
+    f: &Fields<'v, 'a>,
+    name: &str,
+    read: impl FnOnce(&'v Value<'a>) -> Option<T>,
+) -> Option<Option<T>> {
+    match f.get(name) {
+        None => Some(None),
+        Some(v) => read(v).map(Some),
+    }
+}
+
+fn encode_key(key: &PublicKey) -> Value<'_> {
+    Value::map([
+        ("algorithm", u64::from(key.algorithm()).into()),
+        ("key", key.key().into()),
+    ])
+}
+
+fn decode_key(value: &Value) -> Option<PublicKey> {
+    let f = value.fields().filter(|f| f.only(&["algorithm", "key"]))?;
+    PublicKey::new(
+        f.get("algorithm")?.as_uint()?,
+        f.get("key")?.as_bytes()?.to_vec(),
+    )
+    .ok()
+}
+
+/// The `version` of a signed map, checked before anything else, so that a
+/// newer version is reported as such rather than as malformed.
+fn check_version(value: &Value) -> Result<(), MessageError> {
+    let f = value.fields().ok_or(MessageError::Malformed)?;
+    match f.get("version").and_then(Value::as_uint::<u64>) {
+        Some(VERSION) => Ok(()),
+        Some(_) => Err(MessageError::UnknownVersion),
+        None => Err(MessageError::Malformed),
+    }
+}
+
+// Requests
+
+/// What a request asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Body {
+    Enroll {
+        name: String,
+        platform: String,
+        code: Option<String>,
+    },
+    Collect {
+        enrollment: Vec<u8>,
+        code: Option<String>,
+    },
+    Config {
+        serial: u64,
+    },
+    Renew {
+        new_key: PublicKey,
+    },
+    Reauth,
+}
+
+impl Body {
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Body::Enroll { .. } => "enroll",
+            Body::Collect { .. } => "collect",
+            Body::Config { .. } => "config",
+            Body::Renew { .. } => "renew",
+            Body::Reauth => "reauth",
+        }
+    }
+}
+
+/// A request, signed by `key` (and for Renew, also by `new_key`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub server: String,
+    pub time: u64,
+    pub nonce: [u8; 16],
+    pub key: PublicKey,
+    pub body: Body,
+}
+
+impl Request {
+    /// A new request with a random nonce.
+    pub fn new(server: &str, time: u64, key: &PublicKey, body: Body) -> Request {
+        Request {
+            server: server.to_owned(),
+            time,
+            nonce: random(),
+            key: key.clone(),
+            body,
+        }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut fields = vec![
+            ("version", VERSION.into()),
+            ("type", self.body.type_name().into()),
+            ("server", self.server.as_str().into()),
+            ("time", self.time.into()),
+            ("nonce", self.nonce.as_slice().into()),
+            ("key", encode_key(&self.key)),
+        ];
+        match &self.body {
+            Body::Enroll {
+                name,
+                platform,
+                code,
+            } => {
+                fields.push(("name", name.as_str().into()));
+                fields.push(("platform", platform.as_str().into()));
+                if let Some(code) = code {
+                    fields.push(("code", code.as_str().into()));
+                }
+            }
+            Body::Collect { enrollment, code } => {
+                fields.push(("enrollment", enrollment.as_slice().into()));
+                if let Some(code) = code {
+                    fields.push(("code", code.as_str().into()));
+                }
+            }
+            Body::Config { serial } => fields.push(("serial", (*serial).into())),
+            Body::Renew { new_key } => fields.push(("new_key", encode_key(new_key))),
+            Body::Reauth => {}
+        }
+        Value::map(fields).encode()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Request, MessageError> {
+        let value = Value::decode_deterministic(bytes).ok_or(MessageError::Malformed)?;
+        check_version(&value)?;
+        let read = || {
+            let f = value.fields()?;
+            let text = |name| bounded_text(f.get(name)?, MAX_TEXT);
+            let body = match f.get("type")?.as_text()? {
+                "enroll" => Body::Enroll {
+                    name: text("name")?,
+                    platform: text("platform")?,
+                    code: optional(&f, "code", |v| bounded_text(v, MAX_TEXT))?,
+                },
+                "collect" => Body::Collect {
+                    enrollment: bounded_bytes(f.get("enrollment")?, MAX_ID)?,
+                    code: optional(&f, "code", |v| bounded_text(v, MAX_TEXT))?,
+                },
+                "config" => Body::Config {
+                    serial: f.get("serial")?.as_uint()?,
+                },
+                "renew" => Body::Renew {
+                    new_key: decode_key(f.get("new_key")?)?,
+                },
+                "reauth" => Body::Reauth,
+                _ => return None,
+            };
+            Some(Request {
+                server: text("server")?,
+                time: f.get("time")?.as_uint()?,
+                nonce: fixed(f.get("nonce")?)?,
+                key: decode_key(f.get("key")?)?,
+                body,
+            })
+        };
+        read().ok_or(MessageError::Malformed)
+    }
+
+    /// The SignedRequest: signed by `key`, and for Renew also by `new_key`
+    /// (which must then be given, and match).
+    pub fn sign(&self, key: &SigningKey, new_key: Option<&SigningKey>) -> Vec<u8> {
+        assert_eq!(key.public_key(), &self.key);
+        let request = self.encode();
+        let mut signatures = vec![key.sign(REQUEST_CONTEXT, &request)];
+        match (&self.body, new_key) {
+            (Body::Renew { new_key: public }, Some(new_key)) => {
+                assert_eq!(new_key.public_key(), public);
+                signatures.push(new_key.sign(REQUEST_CONTEXT, &request));
+            }
+            (Body::Renew { .. }, None) => panic!("a renewal needs the new key"),
+            (_, None) => {}
+            (_, Some(_)) => panic!("only a renewal is signed by a new key"),
+        }
+        Value::map([
+            ("request", request.into()),
+            (
+                "signatures",
+                Value::Array(signatures.into_iter().map(Value::from).collect()),
+            ),
+        ])
+        .encode()
+    }
+
+    /// Decode a SignedRequest and verify its signatures. The server still
+    /// has to check `server`, `time` and `nonce`.
+    pub fn verify(bytes: &[u8]) -> Result<Request, MessageError> {
+        if bytes.len() > MAX_REQUEST {
+            return Err(MessageError::Malformed);
+        }
+        let value = Value::decode_deterministic(bytes).ok_or(MessageError::Malformed)?;
+        let read = || {
+            let f = value
+                .fields()
+                .filter(|f| f.only(&["request", "signatures"]))?;
+            let signatures = f
+                .get("signatures")?
+                .as_array()?
+                .iter()
+                .map(Value::as_bytes)
+                .collect::<Option<Vec<_>>>()?;
+            Some((f.get("request")?.as_bytes()?, signatures))
+        };
+        let (bytes, signatures) = read().ok_or(MessageError::Malformed)?;
+        let request = Request::decode(bytes)?;
+        let keys: Vec<&PublicKey> = match &request.body {
+            Body::Renew { new_key } => vec![&request.key, new_key],
+            _ => vec![&request.key],
+        };
+        if signatures.len() != keys.len() {
+            return Err(MessageError::Malformed);
+        }
+        // every signature is checked, even after one failed
+        let valid = keys.iter().zip(&signatures).fold(true, |ok, (key, sig)| {
+            key.verify(REQUEST_CONTEXT, bytes, sig) & ok
+        });
+        if valid {
+            Ok(request)
+        } else {
+            Err(MessageError::BadSignature)
+        }
+    }
+}
+
+// Answers
+
+/// The errors of the protocol, by name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorCode {
+    Malformed,
+    Time,
+    Replayed,
+    Unknown,
+    Code,
+    Expired,
+    Denied,
+    Busy,
+    /// Also any error this version doesn't know.
+    Internal,
+}
+
+impl ErrorCode {
+    const ALL: [(ErrorCode, &'static str); 9] = [
+        (ErrorCode::Malformed, "malformed"),
+        (ErrorCode::Time, "time"),
+        (ErrorCode::Replayed, "replayed"),
+        (ErrorCode::Unknown, "unknown"),
+        (ErrorCode::Code, "code"),
+        (ErrorCode::Expired, "expired"),
+        (ErrorCode::Denied, "denied"),
+        (ErrorCode::Busy, "busy"),
+        (ErrorCode::Internal, "internal"),
+    ];
+
+    pub fn name(self) -> &'static str {
+        Self::ALL.iter().find(|(c, _)| *c == self).unwrap().1
+    }
+
+    fn from_name(name: &str) -> ErrorCode {
+        Self::ALL
+            .iter()
+            .find(|(_, n)| *n == name)
+            .map_or(ErrorCode::Internal, |(c, _)| *c)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// A SignedBundle, not checked yet.
+    Ok {
+        bundle: Vec<u8>,
+    },
+    Unchanged,
+    Pending {
+        enrollment: Vec<u8>,
+        url: Option<String>,
+    },
+    Reauth {
+        url: String,
+    },
+    /// A SignedBundle with `removed` set, not checked yet.
+    Removed {
+        bundle: Vec<u8>,
+    },
+    Error {
+        error: ErrorCode,
+        message: Option<String>,
+        time: Option<u64>,
+        retry_after: Option<u64>,
+    },
+}
+
+impl Answer {
+    /// An error answer without details.
+    pub fn error(error: ErrorCode) -> Answer {
+        Answer::Error {
+            error,
+            message: None,
+            time: None,
+            retry_after: None,
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut fields = vec![("version", VERSION.into())];
+        match self {
+            Answer::Ok { bundle } => {
+                fields.push(("status", "ok".into()));
+                fields.push(("bundle", bundle.as_slice().into()));
+            }
+            Answer::Unchanged => fields.push(("status", "unchanged".into())),
+            Answer::Pending { enrollment, url } => {
+                fields.push(("status", "pending".into()));
+                fields.push(("enrollment", enrollment.as_slice().into()));
+                if let Some(url) = url {
+                    fields.push(("url", url.as_str().into()));
+                }
+            }
+            Answer::Reauth { url } => {
+                fields.push(("status", "reauth".into()));
+                fields.push(("url", url.as_str().into()));
+            }
+            Answer::Removed { bundle } => {
+                fields.push(("status", "removed".into()));
+                fields.push(("bundle", bundle.as_slice().into()));
+            }
+            Answer::Error {
+                error,
+                message,
+                time,
+                retry_after,
+            } => {
+                fields.push(("status", "error".into()));
+                fields.push(("error", error.name().into()));
+                if let Some(message) = message {
+                    fields.push(("message", message.as_str().into()));
+                }
+                if let Some(time) = time {
+                    fields.push(("time", (*time).into()));
+                }
+                if let Some(retry_after) = retry_after {
+                    fields.push(("retry_after", (*retry_after).into()));
+                }
+            }
+        }
+        Value::map(fields).encode()
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Answer, MessageError> {
+        if bytes.len() > MAX_ANSWER {
+            return Err(MessageError::Malformed);
+        }
+        let value = Value::decode_deterministic(bytes).ok_or(MessageError::Malformed)?;
+        check_version(&value)?;
+        let read = || {
+            let f = value.fields()?;
+            let bytes = |name| Some(f.get(name)?.as_bytes()?.to_vec());
+            Some(match f.get("status")?.as_text()? {
+                "ok" => Answer::Ok {
+                    bundle: bytes("bundle")?,
+                },
+                "unchanged" => Answer::Unchanged,
+                "pending" => Answer::Pending {
+                    enrollment: bounded_bytes(f.get("enrollment")?, MAX_ID)?,
+                    url: optional(&f, "url", |v| bounded_text(v, MAX_TEXT))?,
+                },
+                "reauth" => Answer::Reauth {
+                    url: bounded_text(f.get("url")?, MAX_TEXT)?,
+                },
+                "removed" => Answer::Removed {
+                    bundle: bytes("bundle")?,
+                },
+                "error" => Answer::Error {
+                    error: ErrorCode::from_name(f.get("error")?.as_text()?),
+                    message: optional(&f, "message", |v| bounded_text(v, MAX_TEXT))?,
+                    time: optional(&f, "time", Value::as_uint)?,
+                    retry_after: optional(&f, "retry_after", Value::as_uint)?,
+                },
+                _ => return None,
+            })
+        };
+        read().ok_or(MessageError::Malformed)
+    }
+}
+
+// Bundles
+
+/// A blocklist entry of a bundle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockedEntry {
+    pub what: Blocked,
+    pub not_after: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blocked {
+    /// A certificate's ID.
+    Certificate(Fingerprint),
+    /// A key's fingerprint.
+    Key(Fingerprint),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub id: u64,
+    pub time: u64,
+    pub text: String,
+}
+
+/// What a bundle says about the network, unless the device was removed.
+#[derive(Clone, Debug)]
+pub struct Network {
+    pub certificate: Certificate,
+    pub cas: Vec<TrustAnchor>,
+    pub blocked: Vec<BlockedEntry>,
+    pub lighthouses: Vec<Ipv6Addr>,
+    pub relays: Vec<Ipv6Addr>,
+    /// Overlay address and endpoints, each valid as in `[hosts]`.
+    pub hosts: Vec<(Ipv6Addr, Vec<String>)>,
+    pub renew_after: u64,
+    pub poll_interval: u64,
+}
+
+impl Network {
+    pub fn blocklist(&self) -> Blocklist {
+        let mut blocklist = Blocklist::default();
+        for entry in &self.blocked {
+            match entry.what {
+                Blocked::Certificate(id) => blocklist.certificates.insert(id),
+                Blocked::Key(fingerprint) => blocklist.keys.insert(fingerprint),
+            };
+        }
+        blocklist
+    }
+}
+
+/// A bundle's contents.
+#[derive(Clone, Debug)]
+pub struct Bundle {
+    pub server: String,
+    pub device: Vec<u8>,
+    pub serial: u64,
+    pub issued_at: u64,
+    pub expires: u64,
+    /// None if the device was removed.
+    pub network: Option<Network>,
+    pub notices: Vec<Notice>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BundleError {
+    Malformed,
+    UnknownVersion,
+    /// Not signed by one of the CAs it has to be signed by.
+    UnknownIssuer,
+    BadSignature,
+    WrongServer,
+    WrongDevice,
+    /// Not newer than the current bundle.
+    OldSerial,
+    /// The certificate isn't signed by the bundle's CAs, or is blocked.
+    Certificate(CertError),
+    /// The certificate is for another key than the device expects.
+    WrongKey,
+}
+
+impl From<MessageError> for BundleError {
+    fn from(e: MessageError) -> BundleError {
+        match e {
+            MessageError::Malformed => BundleError::Malformed,
+            MessageError::UnknownVersion => BundleError::UnknownVersion,
+            MessageError::BadSignature => BundleError::BadSignature,
+        }
+    }
+}
+
+/// What a device expects of a bundle (see "Bundles" in
+/// docs/enrollment.md).
+pub struct Expect<'a> {
+    /// The CAs that may have signed it: the current bundle's, or at
+    /// enrollment the one the invite names (or, without, the bundle's own).
+    pub cas: Signers<'a>,
+    pub server: &'a str,
+    /// The device's ID; None at enrollment.
+    pub device: Option<&'a [u8]>,
+    /// The current bundle's serial; None at enrollment.
+    pub serial: Option<u64>,
+    /// The keys the certificate may be for: the current one, and during a
+    /// renewal the new one.
+    pub keys: &'a [&'a PublicKey],
+    /// The current time, for the signer's expiry.
+    pub now: u64,
+}
+
+pub enum Signers<'a> {
+    These(&'a [TrustAnchor]),
+    /// At enrollment with a CA fingerprint in the invite: that CA, which
+    /// the bundle must contain.
+    Fingerprint(Fingerprint),
+    /// At enrollment without one: any of the bundle's own CAs.
+    Own,
+}
+
+/// A bundle with the CA's signature, as received or issued.
+#[derive(Clone, Debug)]
+pub struct SignedBundle {
+    bytes: Vec<u8>,
+    body: Vec<u8>,
+    signature: Vec<u8>,
+    issuer: Fingerprint,
+    bundle: Bundle,
+}
+
+impl SignedBundle {
+    /// Sign a bundle with `ca`. Its contents must be within the limits.
+    pub fn issue(bundle: Bundle, ca: &SigningKey) -> SignedBundle {
+        let issuer = ca.public_key().fingerprint();
+        let body = encode_bundle(&bundle, &issuer);
+        let signature = ca.sign(BUNDLE_CONTEXT, &body);
+        let bytes = Value::map([
+            ("bundle", body.as_slice().into()),
+            ("signature", signature.as_slice().into()),
+        ])
+        .encode();
+        SignedBundle::decode(&bytes).expect("freshly issued bundle")
+    }
+
+    /// Decode a SignedBundle without checking it.
+    pub fn decode(bytes: &[u8]) -> Result<SignedBundle, BundleError> {
+        let value = Value::decode_deterministic(bytes).ok_or(BundleError::Malformed)?;
+        let read = || {
+            let f = value
+                .fields()
+                .filter(|f| f.only(&["bundle", "signature"]))?;
+            Some((
+                f.get("bundle")?.as_bytes()?.to_vec(),
+                f.get("signature")?.as_bytes()?.to_vec(),
+            ))
+        };
+        let (body, signature) = read().ok_or(BundleError::Malformed)?;
+        let (bundle, issuer) = decode_bundle(&body)?;
+        Ok(SignedBundle {
+            bytes: bytes.to_vec(),
+            body,
+            signature,
+            issuer,
+            bundle,
+        })
+    }
+
+    pub fn bundle(&self) -> &Bundle {
+        &self.bundle
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn issuer(&self) -> &Fingerprint {
+        &self.issuer
+    }
+
+    /// Check the bundle the way a device does before accepting it.
+    pub fn check(&self, expect: &Expect) -> Result<(), BundleError> {
+        let bundle = &self.bundle;
+        let own: Vec<TrustAnchor>;
+        let signers: &[TrustAnchor] = match &expect.cas {
+            Signers::These(cas) => cas,
+            Signers::Fingerprint(fingerprint) => {
+                own = bundle
+                    .network
+                    .iter()
+                    .flat_map(|n| &n.cas)
+                    .filter(|ca| ca.public_key.fingerprint() == *fingerprint)
+                    .cloned()
+                    .collect();
+                &own
+            }
+            Signers::Own => bundle.network.as_ref().map_or(&[], |n| &n.cas),
+        };
+        let candidates: Vec<&TrustAnchor> = signers
+            .iter()
+            .filter(|ca| ca.public_key.fingerprint() == self.issuer)
+            .filter(|ca| ca.not_after.is_none_or(|t| expect.now <= t))
+            .collect();
+        if candidates.is_empty() {
+            return Err(BundleError::UnknownIssuer);
+        }
+        if !candidates.iter().any(|ca| {
+            ca.public_key
+                .verify(BUNDLE_CONTEXT, &self.body, &self.signature)
+        }) {
+            return Err(BundleError::BadSignature);
+        }
+        if bundle.server != expect.server {
+            return Err(BundleError::WrongServer);
+        }
+        if expect.device.is_some_and(|d| d != bundle.device) {
+            return Err(BundleError::WrongDevice);
+        }
+        if expect.serial.is_some_and(|s| bundle.serial <= s) {
+            return Err(BundleError::OldSerial);
+        }
+        if let Some(network) = &bundle.network {
+            // signed by the bundle's own CAs, and not blocked by its
+            // blocklist. Neither the certificate's expiry nor the CAs'
+            // matters: a device whose user has to sign in again still gets
+            // bundles while its certificate runs out. Time 0 is before
+            // every expiry.
+            let anchors =
+                TrustAnchors::new(network.cas.iter().cloned()).with_blocklist(network.blocklist());
+            network
+                .certificate
+                .verify(&anchors, 0)
+                .map_err(BundleError::Certificate)?;
+            let key = &network.certificate.tbs().public_key;
+            if !expect.keys.contains(&key) {
+                return Err(BundleError::WrongKey);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn encode_bundle(bundle: &Bundle, issuer: &Fingerprint) -> Vec<u8> {
+    let addresses = |list: &[Ipv6Addr]| {
+        Value::Array(
+            list.iter()
+                .map(|a| Value::from(a.octets().to_vec()))
+                .collect(),
+        )
+    };
+    let mut fields = vec![
+        ("version", VERSION.into()),
+        ("server", bundle.server.as_str().into()),
+        ("device", bundle.device.as_slice().into()),
+        ("serial", bundle.serial.into()),
+        ("issuer", issuer.as_slice().into()),
+        ("issued_at", bundle.issued_at.into()),
+        ("expires", bundle.expires.into()),
+    ];
+    match &bundle.network {
+        None => fields.push(("removed", true.into())),
+        Some(n) => {
+            fields.push(("certificate", n.certificate.as_bytes().into()));
+            let cas = n.cas.iter().map(|ca| {
+                let mut map = vec![
+                    ("algorithm", u64::from(ca.public_key.algorithm()).into()),
+                    ("key", ca.public_key.key().into()),
+                ];
+                if let Some(name) = &ca.name {
+                    map.push(("name", name.as_str().into()));
+                }
+                if let Some(not_after) = ca.not_after {
+                    map.push(("not_after", not_after.into()));
+                }
+                Value::map(map)
+            });
+            fields.push(("cas", Value::Array(cas.collect())));
+            if !n.blocked.is_empty() {
+                let blocked = n.blocked.iter().map(|entry| {
+                    let mut map = vec![match &entry.what {
+                        Blocked::Certificate(id) => ("certificate", id.as_slice().into()),
+                        Blocked::Key(fingerprint) => ("key", fingerprint.as_slice().into()),
+                    }];
+                    if let Some(not_after) = entry.not_after {
+                        map.push(("not_after", not_after.into()));
+                    }
+                    Value::map(map)
+                });
+                fields.push(("blocked", Value::Array(blocked.collect())));
+            }
+            if !n.lighthouses.is_empty() {
+                fields.push(("lighthouses", addresses(&n.lighthouses)));
+            }
+            if !n.relays.is_empty() {
+                fields.push(("relays", addresses(&n.relays)));
+            }
+            if !n.hosts.is_empty() {
+                let hosts = n.hosts.iter().map(|(address, endpoints)| {
+                    Value::map([
+                        ("address", address.octets().to_vec().into()),
+                        (
+                            "endpoints",
+                            Value::Array(
+                                endpoints.iter().map(|e| Value::from(e.as_str())).collect(),
+                            ),
+                        ),
+                    ])
+                });
+                fields.push(("hosts", Value::Array(hosts.collect())));
+            }
+            fields.push(("renew_after", n.renew_after.into()));
+            fields.push(("poll_interval", n.poll_interval.into()));
+        }
+    }
+    if !bundle.notices.is_empty() {
+        let notices = bundle.notices.iter().map(|notice| {
+            Value::map([
+                ("id", notice.id.into()),
+                ("time", notice.time.into()),
+                ("text", notice.text.as_str().into()),
+            ])
+        });
+        fields.push(("notices", Value::Array(notices.collect())));
+    }
+    Value::map(fields).encode()
+}
+
+/// A list of at most `max` items, each read by `item`. Absent: empty.
+fn list<'v, 'a, T>(
+    f: &Fields<'v, 'a>,
+    name: &str,
+    max: usize,
+    item: impl FnMut(&'v Value<'a>) -> Option<T>,
+) -> Option<Vec<T>> {
+    match f.get(name) {
+        None => Some(Vec::new()),
+        Some(v) => {
+            let items = v.as_array().filter(|items| items.len() <= max)?;
+            items.iter().map(item).collect()
+        }
+    }
+}
+
+fn address(value: &Value) -> Option<Ipv6Addr> {
+    fixed::<16>(value).map(Ipv6Addr::from)
+}
+
+fn decode_bundle(bytes: &[u8]) -> Result<(Bundle, Fingerprint), BundleError> {
+    let value = Value::decode_deterministic(bytes).ok_or(BundleError::Malformed)?;
+    check_version(&value)?;
+    let read = || {
+        let f = value.fields()?;
+        let removed = optional(&f, "removed", |v| v.as_bool().filter(|&b| b))?.is_some();
+        let network = if removed {
+            let present = ["certificate", "cas", "renew_after", "poll_interval"];
+            if present.iter().any(|name| f.get(name).is_some()) {
+                return None;
+            }
+            None
+        } else {
+            Some(decode_network(&f)?)
+        };
+        let notices = list(&f, "notices", MAX_NOTICES, |v| {
+            let n = v.fields()?;
+            Some(Notice {
+                id: n.get("id")?.as_uint()?,
+                time: n.get("time")?.as_uint()?,
+                text: bounded_text(n.get("text")?, MAX_TEXT)?,
+            })
+        })?;
+        let bundle = Bundle {
+            server: bounded_text(f.get("server")?, MAX_TEXT)?,
+            device: bounded_bytes(f.get("device")?, MAX_ID)?,
+            serial: f.get("serial")?.as_uint()?,
+            issued_at: f.get("issued_at")?.as_uint()?,
+            expires: f.get("expires")?.as_uint()?,
+            network,
+            notices,
+        };
+        Some((bundle, fixed(f.get("issuer")?)?))
+    };
+    read().ok_or(BundleError::Malformed)
+}
+
+fn decode_network(f: &Fields) -> Option<Network> {
+    let certificate = Certificate::decode(f.get("certificate")?.as_bytes()?).ok()?;
+    let cas = list(f, "cas", MAX_CAS, |v| {
+        let ca = v.fields()?;
+        Some(TrustAnchor {
+            public_key: PublicKey::new(
+                ca.get("algorithm")?.as_uint()?,
+                ca.get("key")?.as_bytes()?.to_vec(),
+            )
+            .ok()?,
+            name: optional(&ca, "name", |v| bounded_text(v, MAX_TEXT))?,
+            not_after: optional(&ca, "not_after", Value::as_uint)?,
+        })
+    })?;
+    if cas.is_empty() || f.get("cas").is_none() {
+        return None;
+    }
+    let blocked = list(f, "blocked", MAX_BLOCKED, |v| {
+        let b = v.fields()?;
+        let what = match (b.get("certificate"), b.get("key")) {
+            (Some(id), None) => Blocked::Certificate(fixed(id)?),
+            (None, Some(key)) => Blocked::Key(fixed(key)?),
+            _ => return None,
+        };
+        Some(BlockedEntry {
+            what,
+            not_after: optional(&b, "not_after", Value::as_uint)?,
+        })
+    })?;
+    let hosts = list(f, "hosts", MAX_HOSTS, |v| {
+        let h = v.fields()?;
+        let endpoints = list(&h, "endpoints", MAX_ENDPOINTS, |e| {
+            let text = e.as_text()?;
+            HostAddr::parse(text).ok()?;
+            Some(text.to_owned())
+        })?;
+        Some((address(h.get("address")?)?, endpoints))
+    })?;
+    Some(Network {
+        certificate,
+        cas,
+        blocked,
+        lighthouses: list(f, "lighthouses", MAX_ADDRESSES, address)?,
+        relays: list(f, "relays", MAX_ADDRESSES, address)?,
+        hosts,
+        renew_after: f.get("renew_after")?.as_uint()?,
+        poll_interval: f.get("poll_interval")?.as_uint()?,
+    })
+}
+
+// Invites and URLs
+
+/// A URL's scheme, host and port, and the path after them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Url<'a> {
+    https: bool,
+    /// Lowercase; an IPv6 address in brackets.
+    host: String,
+    port: u16,
+    path: &'a str,
+}
+
+fn parse_url(url: &str) -> Option<Url<'_>> {
+    let (https, rest) = if let Some(rest) = url.strip_prefix("https://") {
+        (true, rest)
+    } else {
+        (false, url.strip_prefix("http://")?)
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(end);
+    // no user names, which only serve to mislead
+    if authority.contains('@') || authority.is_empty() {
+        return None;
+    }
+    let (host, port) = match authority.rfind(':') {
+        Some(i) if !authority[i..].contains(']') => {
+            (&authority[..i], authority[i + 1..].parse().ok()?)
+        }
+        _ => (authority, if https { 443 } else { 80 }),
+    };
+    let valid = if let Some(ip) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        ip.parse::<Ipv6Addr>().is_ok()
+    } else {
+        !host.is_empty()
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    };
+    (valid && port != 0).then(|| Url {
+        https,
+        host: host.to_ascii_lowercase(),
+        port,
+        path,
+    })
+}
+
+fn is_loopback(host: &str) -> bool {
+    host == "localhost"
+        || host == "[::1]"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Whether `server` is a valid server URL: `https`, or `http` to a
+/// loopback address (for testing), with no query or fragment.
+pub fn valid_server(server: &str) -> bool {
+    parse_url(server)
+        .is_some_and(|url| (url.https || is_loopback(&url.host)) && !url.path.contains(['?', '#']))
+}
+
+/// The URL of a request of type `name` to `server`.
+pub fn request_url(server: &str, name: &str) -> String {
+    format!("{}/v1/{name}", server.trim_end_matches('/'))
+}
+
+/// Whether `url` (from an answer) has the same scheme, host and port as
+/// `server`: an interceptor must not be able to send the user elsewhere.
+pub fn same_origin(server: &str, url: &str) -> bool {
+    match (parse_url(server), parse_url(url)) {
+        (Some(a), Some(b)) => a.https == b.https && a.host == b.host && a.port == b.port,
+        _ => false,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Invite {
+    pub server: String,
+    pub ca: Option<Fingerprint>,
+    pub code: Option<String>,
+}
+
+impl Invite {
+    /// Parse `weft://enroll?server=…&ca=sha256:…&code=…`.
+    pub fn parse(text: &str) -> Result<Invite, String> {
+        let query = text
+            .trim()
+            .strip_prefix("weft://enroll?")
+            .ok_or("an invite starts with weft://enroll?")?;
+        let mut invite = Invite {
+            server: String::new(),
+            ca: None,
+            code: None,
+        };
+        let mut seen = Vec::new();
+        for pair in query.split('&') {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let value = percent_decode(value).ok_or(format!("invalid encoding of {name}"))?;
+            if seen.contains(&name) {
+                return Err(format!("{name} appears twice"));
+            }
+            seen.push(name);
+            match name {
+                "server" => invite.server = value,
+                "ca" => {
+                    let hex = value
+                        .strip_prefix("sha256:")
+                        .ok_or("ca must be sha256: and the CA's fingerprint")?;
+                    invite.ca = Some(parse_hex(hex).ok_or("ca must be 64 hexadecimal digits")?);
+                }
+                "code" if !value.is_empty() && value.len() <= MAX_TEXT => {
+                    invite.code = Some(value);
+                }
+                "code" => return Err("invalid code".into()),
+                // later versions may add parameters
+                _ => {}
+            }
+        }
+        if !valid_server(&invite.server) {
+            return Err(format!(
+                "invalid server {:?}: it must be an https URL",
+                invite.server
+            ));
+        }
+        Ok(invite)
+    }
+
+    pub fn encode(&self) -> String {
+        let mut text = format!("weft://enroll?server={}", percent_encode(&self.server));
+        if let Some(ca) = &self.ca {
+            text.push_str("&ca=sha256:");
+            text.push_str(&hex(ca));
+        }
+        if let Some(code) = &self.code {
+            text.push_str("&code=");
+            text.push_str(&percent_encode(code));
+        }
+        text
+    }
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn parse_hex(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0; 32];
+    for (byte, pair) in out.iter_mut().zip(text.as_bytes().chunks(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn percent_decode(text: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut bytes = text.bytes();
+    while let Some(b) = bytes.next() {
+        match b {
+            b'%' => {
+                let pair = [bytes.next()?, bytes.next()?];
+                out.push(u8::from_str_radix(std::str::from_utf8(&pair).ok()?, 16).ok()?);
+            }
+            b'+' => out.push(b' '),
+            _ => out.push(b),
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn percent_encode(text: &str) -> Cow<'_, str> {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._~".contains(&b);
+    if text.bytes().all(plain) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() * 3);
+    for b in text.bytes() {
+        if plain(b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    Cow::Owned(out)
+}
+
+// Hand-back codes
+
+/// A new random hand-back code.
+pub fn new_handback_code() -> String {
+    let mut code = String::with_capacity(HANDBACK_LEN);
+    while code.len() < HANDBACK_LEN {
+        // rejection sampling: 240 = 12 * 20, so every letter is equally
+        // likely
+        let [b] = random::<1>();
+        if b < 240 {
+            code.push(char::from(HANDBACK_ALPHABET[usize::from(b) % 20]));
+        }
+    }
+    code
+}
+
+/// A hand-back code as the user typed it, normalized: upper case, without
+/// spaces and dashes. None if it can't be one.
+pub fn normalize_handback_code(input: &str) -> Option<String> {
+    let code: String = input
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    (code.len() == HANDBACK_LEN && code.bytes().all(|b| HANDBACK_ALPHABET.contains(&b)))
+        .then_some(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{controlplane::cert::Tbs, util::prefix::Prefix};
+
+    const SERVER: &str = "https://weft.example.com";
+
+    fn ca() -> (SigningKey, TrustAnchor) {
+        let key = SigningKey::generate();
+        let anchor = TrustAnchor {
+            public_key: key.public_key().clone(),
+            name: Some("test".into()),
+            not_after: None,
+        };
+        (key, anchor)
+    }
+
+    fn certificate(ca: &SigningKey, key: &PublicKey) -> Certificate {
+        Certificate::issue(
+            Tbs {
+                name: "phone".into(),
+                addresses: vec!["fd00::7/64".parse::<Prefix>().unwrap()],
+                groups: vec!["staff".into()],
+                segments: vec![],
+                issued_at: 1000,
+                not_after: 2000,
+                public_key: key.clone(),
+            },
+            ca,
+        )
+    }
+
+    fn bundle(ca: &SigningKey, anchor: &TrustAnchor, key: &PublicKey, serial: u64) -> Bundle {
+        Bundle {
+            server: SERVER.into(),
+            device: vec![1, 2, 3],
+            serial,
+            issued_at: 1000,
+            expires: 5000,
+            network: Some(Network {
+                certificate: certificate(ca, key),
+                cas: vec![anchor.clone()],
+                blocked: vec![BlockedEntry {
+                    what: Blocked::Key([7; 32]),
+                    not_after: Some(3000),
+                }],
+                lighthouses: vec!["fd00::1".parse().unwrap()],
+                relays: vec!["fd00::2".parse().unwrap()],
+                hosts: vec![(
+                    "fd00::1".parse().unwrap(),
+                    vec!["192.0.2.1:4242".into(), "lh.example.org:4242".into()],
+                )],
+                renew_after: 1500,
+                poll_interval: 3600,
+            }),
+            notices: vec![Notice {
+                id: 1,
+                time: 1000,
+                text: "New device joined".into(),
+            }],
+        }
+    }
+
+    fn expect<'a>(cas: &'a [TrustAnchor], keys: &'a [&'a PublicKey]) -> Expect<'a> {
+        Expect {
+            cas: Signers::These(cas),
+            server: SERVER,
+            device: Some(&[1, 2, 3]),
+            serial: Some(4),
+            keys,
+            now: 1000,
+        }
+    }
+
+    #[test]
+    fn requests_roundtrip_and_verify() {
+        let key = SigningKey::generate();
+        let new_key = SigningKey::generate();
+        let bodies = [
+            Body::Enroll {
+                name: "laptop".into(),
+                platform: "linux".into(),
+                code: Some("abc".into()),
+            },
+            Body::Collect {
+                enrollment: vec![9; 16],
+                code: None,
+            },
+            Body::Config { serial: 5 },
+            Body::Renew {
+                new_key: new_key.public_key().clone(),
+            },
+            Body::Reauth,
+        ];
+        for body in bodies {
+            let renew = matches!(body, Body::Renew { .. });
+            let request = Request::new(SERVER, 1234, key.public_key(), body);
+            let signed = request.sign(&key, renew.then_some(&new_key));
+            assert_eq!(Request::verify(&signed), Ok(request));
+        }
+    }
+
+    #[test]
+    fn requests_with_bad_signatures_are_rejected() {
+        let key = SigningKey::generate();
+        let other = SigningKey::generate();
+        let request = Request::new(
+            SERVER,
+            1,
+            key.public_key(),
+            Body::Renew {
+                new_key: other.public_key().clone(),
+            },
+        );
+        // the new key's signature is checked too
+        let signed = request.sign(&key, Some(&other));
+        let value = Value::decode(&signed).unwrap();
+        let f = value.fields().unwrap();
+        let bytes = f.get("request").unwrap().as_bytes().unwrap();
+        let first = f.get("signatures").unwrap().as_array().unwrap()[0].clone();
+        let wrong = key.sign(REQUEST_CONTEXT, bytes);
+        let tampered = Value::map([
+            ("request", bytes.into()),
+            (
+                "signatures",
+                Value::Array(vec![first.clone(), wrong.into()]),
+            ),
+        ])
+        .encode();
+        assert_eq!(Request::verify(&tampered), Err(MessageError::BadSignature));
+        // a renewal needs both signatures
+        let one = Value::map([
+            ("request", bytes.into()),
+            ("signatures", Value::Array(vec![first])),
+        ])
+        .encode();
+        assert_eq!(Request::verify(&one), Err(MessageError::Malformed));
+        // a signature with another context isn't valid
+        let config = Request::new(SERVER, 1, key.public_key(), Body::Config { serial: 1 });
+        let bytes = config.encode();
+        let handshake = key.sign(b"weft handshake v1 initiator", &bytes);
+        let forged = Value::map([
+            ("request", bytes.as_slice().into()),
+            ("signatures", Value::Array(vec![handshake.into()])),
+        ])
+        .encode();
+        assert_eq!(Request::verify(&forged), Err(MessageError::BadSignature));
+    }
+
+    #[test]
+    fn requests_ignore_unknown_fields_but_envelopes_dont() {
+        let key = SigningKey::generate();
+        let request = Request::new(SERVER, 1, key.public_key(), Body::Reauth);
+        let mut value = Value::decode(&request.encode()).unwrap().into_owned();
+        value
+            .as_map_mut()
+            .unwrap()
+            .push(("future".into(), 1u64.into()));
+        let bytes = value.encode();
+        let signature = key.sign(REQUEST_CONTEXT, &bytes);
+        let signed = |extra: bool| {
+            let mut fields = vec![
+                ("request", Value::from(bytes.as_slice())),
+                (
+                    "signatures",
+                    Value::Array(vec![signature.as_slice().into()]),
+                ),
+            ];
+            if extra {
+                fields.push(("future", 1u64.into()));
+            }
+            Value::map(fields).encode()
+        };
+        assert_eq!(Request::verify(&signed(false)), Ok(request));
+        assert_eq!(Request::verify(&signed(true)), Err(MessageError::Malformed));
+    }
+
+    #[test]
+    fn requests_of_other_versions_are_rejected() {
+        let key = SigningKey::generate();
+        let request = Value::map([("version", 2u64.into())]).encode();
+        let signed = Value::map([
+            ("request", request.as_slice().into()),
+            (
+                "signatures",
+                Value::Array(vec![key.sign(REQUEST_CONTEXT, &request).into()]),
+            ),
+        ])
+        .encode();
+        assert_eq!(Request::verify(&signed), Err(MessageError::UnknownVersion));
+    }
+
+    #[test]
+    fn answers_roundtrip() {
+        let answers = [
+            Answer::Ok { bundle: vec![1, 2] },
+            Answer::Unchanged,
+            Answer::Pending {
+                enrollment: vec![3; 16],
+                url: Some(format!("{SERVER}/e/abc")),
+            },
+            Answer::Pending {
+                enrollment: vec![3; 16],
+                url: None,
+            },
+            Answer::Reauth {
+                url: format!("{SERVER}/r"),
+            },
+            Answer::Removed { bundle: vec![4] },
+            Answer::Error {
+                error: ErrorCode::Time,
+                message: Some("clock".into()),
+                time: Some(77),
+                retry_after: Some(5),
+            },
+            Answer::error(ErrorCode::Busy),
+        ];
+        for answer in answers {
+            assert_eq!(Answer::decode(&answer.encode()), Ok(answer));
+        }
+        // unknown errors are internal ones
+        let future = Value::map([
+            ("version", 1u64.into()),
+            ("status", "error".into()),
+            ("error", "future".into()),
+        ])
+        .encode();
+        assert_eq!(
+            Answer::decode(&future),
+            Ok(Answer::error(ErrorCode::Internal))
+        );
+    }
+
+    #[test]
+    fn bundles_roundtrip_and_check() {
+        let (ca_key, anchor) = ca();
+        let key = SigningKey::generate();
+        let issued = SignedBundle::issue(bundle(&ca_key, &anchor, key.public_key(), 5), &ca_key);
+        let decoded = SignedBundle::decode(issued.as_bytes()).unwrap();
+        let network = decoded.bundle().network.as_ref().unwrap();
+        assert_eq!(network.hosts.len(), 1);
+        assert_eq!(network.blocked[0].what, Blocked::Key([7; 32]));
+        assert_eq!(decoded.bundle().notices[0].text, "New device joined");
+        let cas = [anchor.clone()];
+        let keys = [key.public_key()];
+        assert_eq!(decoded.check(&expect(&cas, &keys)), Ok(()));
+
+        // the certificate's expiry doesn't matter (it ended at 2000)
+        let late = Expect {
+            now: 1_000_000,
+            ..expect(&cas, &keys)
+        };
+        assert_eq!(decoded.check(&late), Ok(()));
+    }
+
+    #[test]
+    fn bundles_are_bound_to_server_device_serial_and_key() {
+        let (ca_key, anchor) = ca();
+        let key = SigningKey::generate();
+        let issued = SignedBundle::issue(bundle(&ca_key, &anchor, key.public_key(), 5), &ca_key);
+        let cas = [anchor.clone()];
+        let keys = [key.public_key()];
+        let check = |e: Expect| issued.check(&e);
+        assert_eq!(
+            check(Expect {
+                server: "https://other.example.com",
+                ..expect(&cas, &keys)
+            }),
+            Err(BundleError::WrongServer)
+        );
+        assert_eq!(
+            check(Expect {
+                device: Some(&[9]),
+                ..expect(&cas, &keys)
+            }),
+            Err(BundleError::WrongDevice)
+        );
+        assert_eq!(
+            check(Expect {
+                serial: Some(5),
+                ..expect(&cas, &keys)
+            }),
+            Err(BundleError::OldSerial)
+        );
+        let other = SigningKey::generate();
+        let other_keys = [other.public_key()];
+        assert_eq!(check(expect(&cas, &other_keys)), Err(BundleError::WrongKey));
+    }
+
+    #[test]
+    fn bundles_need_a_known_signer() {
+        let (ca_key, anchor) = ca();
+        let (other_key, other) = ca();
+        let key = SigningKey::generate();
+        let keys = [key.public_key()];
+        let issued = SignedBundle::issue(bundle(&ca_key, &anchor, key.public_key(), 5), &ca_key);
+        let others = [other.clone()];
+        assert_eq!(
+            issued.check(&expect(&others, &keys)),
+            Err(BundleError::UnknownIssuer)
+        );
+        // at enrollment: the invite's CA, which the bundle must contain
+        let enroll = |cas| Expect {
+            cas,
+            device: None,
+            serial: None,
+            ..expect(&others, &keys)
+        };
+        assert_eq!(issued.check(&enroll(Signers::Own)), Ok(()));
+        let fingerprint = anchor.public_key.fingerprint();
+        assert_eq!(
+            issued.check(&enroll(Signers::Fingerprint(fingerprint))),
+            Ok(())
+        );
+        assert_eq!(
+            issued.check(&enroll(Signers::Fingerprint(
+                other.public_key.fingerprint()
+            ))),
+            Err(BundleError::UnknownIssuer)
+        );
+        // signed by a CA with the right fingerprint, but a forged signature
+        let forged = SignedBundle::issue(bundle(&ca_key, &anchor, key.public_key(), 5), &other_key);
+        let mut value = Value::decode(forged.as_bytes()).unwrap().into_owned();
+        let body = encode_bundle(forged.bundle(), &anchor.public_key.fingerprint());
+        let signature = other_key.sign(BUNDLE_CONTEXT, &body);
+        *value.as_map_mut().unwrap() = vec![
+            ("bundle".into(), body.into()),
+            ("signature".into(), signature.into()),
+        ];
+        let forged = SignedBundle::decode(&value.encode()).unwrap();
+        let cas = [anchor.clone()];
+        assert_eq!(
+            forged.check(&expect(&cas, &keys)),
+            Err(BundleError::BadSignature)
+        );
+        // a CA past its expiry signs no bundles
+        let expired = [TrustAnchor {
+            not_after: Some(999),
+            ..anchor.clone()
+        }];
+        assert_eq!(
+            issued.check(&expect(&expired, &keys)),
+            Err(BundleError::UnknownIssuer)
+        );
+    }
+
+    #[test]
+    fn bundles_with_foreign_or_blocked_certificates_are_rejected() {
+        let (ca_key, anchor) = ca();
+        let (other_key, _) = ca();
+        let key = SigningKey::generate();
+        let keys = [key.public_key()];
+        let cas = [anchor.clone()];
+        let mut b = bundle(&ca_key, &anchor, key.public_key(), 5);
+        b.network.as_mut().unwrap().certificate = certificate(&other_key, key.public_key());
+        let issued = SignedBundle::issue(b, &ca_key);
+        assert_eq!(
+            issued.check(&expect(&cas, &keys)),
+            Err(BundleError::Certificate(CertError::UnknownIssuer))
+        );
+        let mut b = bundle(&ca_key, &anchor, key.public_key(), 5);
+        b.network.as_mut().unwrap().blocked.push(BlockedEntry {
+            what: Blocked::Key(key.public_key().fingerprint()),
+            not_after: None,
+        });
+        let issued = SignedBundle::issue(b, &ca_key);
+        assert_eq!(
+            issued.check(&expect(&cas, &keys)),
+            Err(BundleError::Certificate(CertError::Blocked))
+        );
+    }
+
+    #[test]
+    fn removal_bundles() {
+        let (ca_key, anchor) = ca();
+        let key = SigningKey::generate();
+        let mut b = bundle(&ca_key, &anchor, key.public_key(), 6);
+        b.network = None;
+        let issued = SignedBundle::issue(b, &ca_key);
+        assert!(issued.bundle().network.is_none());
+        let cas = [anchor];
+        let keys = [key.public_key()];
+        assert_eq!(issued.check(&expect(&cas, &keys)), Ok(()));
+    }
+
+    #[test]
+    fn malformed_bundles() {
+        let (ca_key, anchor) = ca();
+        let key = SigningKey::generate();
+        let issued = SignedBundle::issue(bundle(&ca_key, &anchor, key.public_key(), 5), &ca_key);
+        let resign = |edit: &dyn Fn(&mut Vec<(Value<'static>, Value<'static>)>)| {
+            let mut value = Value::decode(&issued.body).unwrap().into_owned();
+            edit(value.as_map_mut().unwrap());
+            let body = value.encode();
+            let signature = ca_key.sign(BUNDLE_CONTEXT, &body);
+            let bytes =
+                Value::map([("bundle", body.into()), ("signature", signature.into())]).encode();
+            SignedBundle::decode(&bytes).map(|_| ())
+        };
+        let set = |name: &'static str, v: Value<'static>| {
+            move |m: &mut Vec<(Value<'static>, Value<'static>)>| {
+                m.retain(|(k, _)| k.as_text() != Some(name));
+                m.push((name.into(), v.clone()));
+            }
+        };
+        // unknown fields are fine
+        assert_eq!(resign(&set("future", 1u64.into())), Ok(()));
+        // removed, but with a certificate
+        assert_eq!(
+            resign(&set("removed", true.into())),
+            Err(BundleError::Malformed)
+        );
+        assert_eq!(
+            resign(&set("removed", false.into())),
+            Err(BundleError::Malformed)
+        );
+        assert_eq!(
+            resign(&set("cas", Value::Array(vec![]))),
+            Err(BundleError::Malformed)
+        );
+        assert_eq!(
+            resign(&set("version", 2u64.into())),
+            Err(BundleError::UnknownVersion)
+        );
+        let blocked_both = Value::Array(vec![Value::map([
+            ("certificate", vec![0u8; 32].into()),
+            ("key", vec![0u8; 32].into()),
+        ])]);
+        assert_eq!(
+            resign(&set("blocked", blocked_both)),
+            Err(BundleError::Malformed)
+        );
+        let too_many = Value::Array(vec![Value::from(vec![0u8; 16]); 9]);
+        assert_eq!(
+            resign(&set("lighthouses", too_many)),
+            Err(BundleError::Malformed)
+        );
+        let bad_endpoint = Value::Array(vec![Value::map([
+            ("address", vec![0u8; 16].into()),
+            ("endpoints", Value::Array(vec!["not an endpoint".into()])),
+        ])]);
+        assert_eq!(
+            resign(&set("hosts", bad_endpoint)),
+            Err(BundleError::Malformed)
+        );
+    }
+
+    #[test]
+    fn invites() {
+        let invite = Invite {
+            server: "https://weft.example.com/net".into(),
+            ca: Some([0xab; 32]),
+            code: Some("x y&z".into()),
+        };
+        let text = invite.encode();
+        assert!(text.starts_with("weft://enroll?server=https%3A%2F%2Fweft.example.com%2Fnet"));
+        assert_eq!(Invite::parse(&text), Ok(invite));
+        assert!(Invite::parse("weft://enroll?server=http%3A%2F%2Fweft.example.com").is_err());
+        assert!(Invite::parse("weft://enroll?server=http%3A%2F%2F127.0.0.1%3A8080").is_ok());
+        assert!(Invite::parse("weft://enroll?ca=sha256:00").is_err());
+        assert!(
+            Invite::parse("weft://enroll?server=https%3A%2F%2Fa&server=https%3A%2F%2Fb").is_err()
+        );
+        assert!(Invite::parse("https://weft.example.com").is_err());
+        // unknown parameters are ignored
+        assert!(Invite::parse("weft://enroll?server=https%3A%2F%2Fa.example&x=1").is_ok());
+    }
+
+    #[test]
+    fn urls() {
+        assert!(valid_server("https://weft.example.com"));
+        assert!(valid_server("https://weft.example.com:8443/weft"));
+        assert!(valid_server("http://localhost:8080"));
+        assert!(valid_server("http://[::1]:8080"));
+        assert!(!valid_server("http://weft.example.com"));
+        assert!(!valid_server("https://user@weft.example.com"));
+        assert!(!valid_server("https://weft.example.com/?x"));
+        assert!(!valid_server("ftp://weft.example.com"));
+        assert_eq!(
+            request_url("https://a.example/weft/", "enroll"),
+            "https://a.example/weft/v1/enroll"
+        );
+        assert!(same_origin(
+            "https://Weft.example.com",
+            "https://weft.example.com:443/sign-in?e=1"
+        ));
+        assert!(!same_origin(
+            "https://weft.example.com",
+            "https://weft.example.com.evil.example/"
+        ));
+        assert!(!same_origin(
+            "https://weft.example.com",
+            "https://evil.example@weft.example.com/"
+        ));
+        assert!(!same_origin(
+            "https://weft.example.com",
+            "http://weft.example.com/"
+        ));
+        assert!(!same_origin(
+            "https://weft.example.com",
+            "https://weft.example.com:8443/"
+        ));
+    }
+
+    #[test]
+    fn handback_codes() {
+        for _ in 0..100 {
+            let code = new_handback_code();
+            assert_eq!(normalize_handback_code(&code), Some(code));
+        }
+        assert_eq!(normalize_handback_code(" acd-efh "), Some("ACDEFH".into()));
+        assert_eq!(normalize_handback_code("ACDEF"), None);
+        // O and 0 aren't in the alphabet
+        assert_eq!(normalize_handback_code("ACDEFO"), None);
+    }
+}
