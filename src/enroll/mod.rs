@@ -6,8 +6,13 @@
 //! - `server`: the server side, without HTTP.
 //! - `client`: the device side, over any transport.
 //! - `state`: an enrolled device's files.
+//! - `https`: the client's transport.
+//! - `http`: the reference server's HTTP (not on Android).
 
 pub mod client;
+#[cfg(not(target_os = "android"))]
+pub mod http;
+pub mod https;
 pub mod message;
 pub mod server;
 pub mod state;
