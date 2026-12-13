@@ -304,8 +304,9 @@ mod tests {
     fn read_to(device: &Device, dst: IpAddr) -> Vec<u8> {
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut buf = vec![0u8; 2000];
+        let mut reader = device.reader();
         while Instant::now() < deadline {
-            let Some(n) = device.read(&mut buf).unwrap() else {
+            let Some(n) = device.read(&mut reader, &mut buf).unwrap() else {
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             };
