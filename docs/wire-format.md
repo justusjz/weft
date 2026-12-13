@@ -346,18 +346,28 @@ message 3, the responder once it verified it.
 
 All algorithms are identified by 16-bit numbers, in three separate registries.
 
-KEM suites define the key exchange: an ordered list of component KEMs, and the hash function
-used for transcripts and key derivation. The ephemeral public key is the concatenation of the
+KEM suites define the key exchange: an ordered list of component KEMs, the hash function
+used for transcripts and key derivation, and the key schedule (see Key Schedule). The ephemeral public key is the concatenation of the
 components' public keys, the ciphertext the concatenation of their ciphertexts, both in the
 suite's order; all components have fixed lengths.
 
-| ID | Components                  | Hash    |
-|----|-----------------------------|---------|
-| 1  | ML-KEM-768, X25519          | SHA-256 |
-| 2  | eFrodoKEM-976-SHAKE, P-384  | SHA-384 |
-| 3  | ML-KEM-1024, P-384          | SHA-384 |
-| 4  | eFrodoKEM-976-SHAKE, HQC-192, P-384 | SHA-384 |
-| 5  | sntrup1277, HQC-192, P-384  | SHA-384 |
+| ID | Components                          | Hash    | Key schedule |
+|----|-------------------------------------|---------|--------------|
+| 1  | ML-KEM-768, X25519                  | SHA-256 | concatenated |
+| 2  | eFrodoKEM-976-SHAKE, P-384          | SHA-384 | concatenated |
+| 3  | ML-KEM-1024, P-384                  | SHA-384 | concatenated |
+| 4  | eFrodoKEM-976-SHAKE, HQC-192, P-384 | SHA-384 | concatenated |
+| 5  | sntrup1277, HQC-192, P-384          | SHA-384 | concatenated |
+| 6  | eFrodoKEM-976-SHAKE, P-384          | SHA-384 | XOR          |
+| 7  | ML-KEM-1024, P-384                  | SHA-384 | XOR          |
+| 8  | eFrodoKEM-976-SHAKE, HQC-192, P-384 | SHA-384 | XOR          |
+| 9  | sntrup1277, HQC-192, P-384          | SHA-384 | XOR          |
+
+Suites 6 to 9 (named like suites 2 to 5 with `-v2` appended, e.g. `mlkem1024-p384-v2`) are
+suites 2 to 5 with the XOR key schedule, whose security rests on weaker assumptions (see Key
+Schedule). They will replace suites 2 to 5: first as an option, then as the default in a
+breaking release, once nodes that support them are deployed. Suite 1 has no XOR version, since
+it relies on X25519.
 
 Suite 3 is the default (suite 1 was until version 0.2.0). Defaults (of suites and of signature
 algorithms) only change in a breaking release, after users had the chance to roll out versions
@@ -762,22 +772,47 @@ creates the tunnel. Any failed check aborts the handshake.
 
 ### Key Schedule
 
-With `ss_1 .. ss_n` the components' shared secrets in the suite's order:
+With `ss_1 .. ss_n` the components' shared secrets in the suite's order, `H` the suite's hash,
+and `th = H(msg1, msg2)`, suites 1 to 5 use the concatenated key schedule:
 
 ```
-prk     = HKDF-Extract(salt = "weft v1" [|| psk], ikm = ss_1 || ... || ss_n)
-th      = H(msg1, msg2)
+prk = HKDF-Extract(salt = "weft v1" [|| psk], ikm = ss_1 || ... || ss_n)
+```
+
+and suites 6 to 9 the XOR key schedule, with one HMAC per component, keyed by its shared secret,
+and a one-byte tag (the component's position, from 1, or `0xFF` for the pre-shared key):
+
+```
+prk = HMAC-H(ss_1, 0x01 || th) XOR ... XOR HMAC-H(ss_n, n || th) [XOR HMAC-H(psk, 0xFF || th)]
+```
+
+Both then derive the keys from `prk` with HKDF-Expand (with `H`):
+
+```
 key_I→R = HKDF-Expand(prk, "weft v1 initiator to responder" || th, 32)
 key_R→I = HKDF-Expand(prk, "weft v1 responder to initiator" || th, 32)
 ```
 
 The keys are 32 bytes long, the key size of both AEADs specified here; an AEAD with a different
-key size would use its own.
+key size would use its own. In the XOR key schedule, `prk` has the length of the hash (48 bytes
+for SHA-384), and is used for nothing but these two expansions.
 
-The shared secrets go into Extract, the transcript into Expand. Since the transcript contains all
-public keys and ciphertexts, the keys are bound to them. If `psk` in message 2 is true, the
-pre-shared key is appended to the salt (see Pre-Shared Keys). After deriving the keys, the shared
-secrets and `prk` are deleted.
+The transcript goes into Expand, and in the XOR key schedule also into every HMAC. Since the
+transcript contains all public keys and ciphertexts, the keys are bound to them. If `psk` in
+message 2 is true, the pre-shared key is appended to the salt, or its term XORed into `prk` (see
+Pre-Shared Keys); otherwise that term is left out. After deriving the keys, the shared secrets
+and `prk` are deleted.
+
+The XOR key schedule keeps the keys secret if any one component, or the pre-shared key, is
+secure, assuming only that HMAC is a PRF when keyed by a uniformly random key (the shared secrets
+of KEMs, the pre-shared key, and `prk` for Expand), and the PRF-ODH assumption for HMAC keyed by a
+Diffie-Hellman result. Each term is pseudorandom by itself if its key is, and XORing it with terms
+the attacker knows keeps it so; the distinct tags keep the inputs of the terms apart even if two
+components produced the same secret. CryptoVerif proves this for the whole handshake, with
+forward secrecy and any number of nodes, using no random oracle (see `verification/cryptoverif`).
+The concatenated key schedule needs stronger assumptions for the same claim: with all but one
+component broken, the attacker knows part of HMAC's message, so it needs HMAC to be a split-key
+PRF, or a random oracle.
 
 The transcript hash is what the initiator signs in message 3; message 3 itself isn't part of it.
 It only adds the initiator's signature, which authenticates the initiator (the responder only
@@ -805,9 +840,11 @@ compute either side's keys. It doesn't protect against insiders: every node know
 must be random, never derived from passphrases, since the PSK ID would allow testing guesses
 offline.
 
-The PSK goes into the HMAC key of HKDF-Extract (the salt), the shared secrets into its message.
-The keys stay secret if either the PSK or the KEMs hold, assuming HMAC is a dual PRF (as
-TLS 1.3 does for its key schedule).
+In the concatenated key schedule (suites 1 to 5), the PSK goes into the HMAC key of HKDF-Extract
+(the salt), the shared secrets into its message. The keys stay secret if either the PSK or the
+KEMs hold, assuming HMAC is a dual PRF (as TLS 1.3 does for its key schedule). In the XOR key
+schedule (suites 6 to 9), the PSK's term `HMAC-H(psk, 0xFF || th)` is XORed into `prk`, and the
+keys stay secret if the PSK holds, assuming only that HMAC is a PRF (see Key Schedule).
 
 The PSK ID is the first 8 bytes of SHA-256(`"weft psk id"` || psk). It only identifies the PSK,
 so it is not bound to the suite's hash. An initiator that has a PSK always sends its ID;

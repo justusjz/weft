@@ -3,11 +3,14 @@
 //!
 //! A suite is an ordered list of component KEMs plus a hash. Public keys
 //! and ciphertexts are the concatenations of the components', shared secrets
-//! likewise. The same generic construction is used for every suite: the
-//! shared secrets go into HKDF-Extract, the transcript into HKDF-Expand.
+//! likewise. The same generic construction is used for every suite, in one
+//! of two key schedules: suites 1 to 5 put the concatenated shared secrets
+//! into HKDF-Extract; suites 6 to 9 (the "v2" suites) XOR one HMAC per
+//! component, keyed by its shared secret, over the transcript hash. Both then
+//! derive the data keys with HKDF-Expand over the transcript hash.
 
 use aws_lc_rs::{
-    agreement, digest, hkdf,
+    agreement, digest, hkdf, hmac,
     kem::{AlgorithmId, Ciphertext, DecapsulationKey, EncapsulationKey, ML_KEM_768, ML_KEM_1024},
 };
 use zeroize::Zeroizing;
@@ -23,6 +26,11 @@ const X25519_LEN: usize = 32;
 const P384_LEN: usize = 97;
 
 const SALT: &[u8] = b"weft v1";
+/// The tag of the PSK's term in the XOR key schedule; component `i` (from
+/// 1) uses `i`.
+const PSK_TAG: u8 = 0xff;
+/// The longest hash output of any suite (SHA-384).
+const MAX_HASH_LEN: usize = 48;
 const LABEL_I_TO_R: &[u8] = b"weft v1 initiator to responder";
 const LABEL_R_TO_I: &[u8] = b"weft v1 responder to initiator";
 
@@ -38,6 +46,14 @@ pub enum Suite {
     EFrodo976Hqc192P384,
     /// sntrup1277, HQC-192 and P-384, with SHA-384.
     Sntrup1277Hqc192P384,
+    /// Suite 2 with the XOR key schedule.
+    EFrodo976P384V2,
+    /// Suite 3 with the XOR key schedule.
+    MlKem1024P384V2,
+    /// Suite 4 with the XOR key schedule.
+    EFrodo976Hqc192P384V2,
+    /// Suite 5 with the XOR key schedule.
+    Sntrup1277Hqc192P384V2,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -50,12 +66,16 @@ pub enum KemError {
 
 impl Suite {
     /// All known suites.
-    pub const ALL: [Suite; 5] = [
+    pub const ALL: [Suite; 9] = [
         Suite::MlKem768X25519,
         Suite::EFrodo976P384,
         Suite::MlKem1024P384,
         Suite::EFrodo976Hqc192P384,
         Suite::Sntrup1277Hqc192P384,
+        Suite::EFrodo976P384V2,
+        Suite::MlKem1024P384V2,
+        Suite::EFrodo976Hqc192P384V2,
+        Suite::Sntrup1277Hqc192P384V2,
     ];
 
     /// The suite's name in the configuration and in logs.
@@ -66,6 +86,10 @@ impl Suite {
             Suite::MlKem1024P384 => "mlkem1024-p384",
             Suite::EFrodo976Hqc192P384 => "efrodo976-hqc192-p384",
             Suite::Sntrup1277Hqc192P384 => "sntrup1277-hqc192-p384",
+            Suite::EFrodo976P384V2 => "efrodo976-p384-v2",
+            Suite::MlKem1024P384V2 => "mlkem1024-p384-v2",
+            Suite::EFrodo976Hqc192P384V2 => "efrodo976-hqc192-p384-v2",
+            Suite::Sntrup1277Hqc192P384V2 => "sntrup1277-hqc192-p384-v2",
         }
     }
 
@@ -84,13 +108,34 @@ impl Suite {
             Suite::MlKem1024P384 => 3,
             Suite::EFrodo976Hqc192P384 => 4,
             Suite::Sntrup1277Hqc192P384 => 5,
+            Suite::EFrodo976P384V2 => 6,
+            Suite::MlKem1024P384V2 => 7,
+            Suite::EFrodo976Hqc192P384V2 => 8,
+            Suite::Sntrup1277Hqc192P384V2 => 9,
         }
+    }
+
+    /// The suite with the same components and hash, and the original key
+    /// schedule: a v2 suite differs from it only in the key schedule.
+    fn base(self) -> Suite {
+        match self {
+            Suite::EFrodo976P384V2 => Suite::EFrodo976P384,
+            Suite::MlKem1024P384V2 => Suite::MlKem1024P384,
+            Suite::EFrodo976Hqc192P384V2 => Suite::EFrodo976Hqc192P384,
+            Suite::Sntrup1277Hqc192P384V2 => Suite::Sntrup1277Hqc192P384,
+            other => other,
+        }
+    }
+
+    /// Whether the suite uses the XOR key schedule.
+    fn xor_schedule(self) -> bool {
+        self.base() != self
     }
 
     /// The component KEMs, in the order of their keys, ciphertexts and
     /// shared secrets.
     fn components(self) -> &'static [Component] {
-        match self {
+        match self.base() {
             Suite::MlKem768X25519 => &[Component::MlKem768, Component::X25519],
             Suite::EFrodo976P384 => &[Component::EFrodo976, Component::P384],
             Suite::MlKem1024P384 => &[Component::MlKem1024, Component::P384],
@@ -100,6 +145,7 @@ impl Suite {
             Suite::Sntrup1277Hqc192P384 => {
                 &[Component::Sntrup1277, Component::Hqc192, Component::P384]
             }
+            _ => unreachable!("not a base suite"),
         }
     }
 
@@ -120,7 +166,7 @@ impl Suite {
     }
 
     fn digest(self) -> &'static digest::Algorithm {
-        match self {
+        match self.base() {
             Suite::MlKem768X25519 => &digest::SHA256,
             _ => &digest::SHA384,
         }
@@ -140,9 +186,16 @@ impl Suite {
     }
 
     fn hkdf(self) -> hkdf::Algorithm {
-        match self {
+        match self.base() {
             Suite::MlKem768X25519 => hkdf::HKDF_SHA256,
             _ => hkdf::HKDF_SHA384,
+        }
+    }
+
+    fn hmac(self) -> hmac::Algorithm {
+        match self.base() {
+            Suite::MlKem768X25519 => hmac::HMAC_SHA256,
+            _ => hmac::HMAC_SHA384,
         }
     }
 
@@ -471,17 +524,11 @@ impl SharedSecrets {
     /// Derive the data keys, given the PSK if the handshake used one and the
     /// hash of the full transcript (`H(msg1, msg2)`). Consumes the secrets.
     pub fn derive(self, psk: Option<&[u8; PSK_LEN]>, transcript_hash: &[u8]) -> DataKeys {
-        // salt = "weft v1" [|| psk], in a buffer that is wiped
-        let mut salt = Zeroizing::new([0u8; SALT.len() + PSK_LEN]);
-        salt[..SALT.len()].copy_from_slice(SALT);
-        let salt_len = match psk {
-            Some(psk) => {
-                salt[SALT.len()..].copy_from_slice(psk);
-                salt.len()
-            }
-            None => SALT.len(),
+        let prk = if self.suite.xor_schedule() {
+            self.xor_prk(psk, transcript_hash)
+        } else {
+            self.concat_prk(psk)
         };
-        let prk = hkdf::Salt::new(self.suite.hkdf(), &salt[..salt_len]).extract(&self.secrets);
         let expand = |label: &[u8]| {
             let mut key = Zeroizing::new([0u8; 32]);
             prk.expand(&[label, transcript_hash], KeyLen32)
@@ -493,6 +540,67 @@ impl SharedSecrets {
             initiator_to_responder: expand(LABEL_I_TO_R),
             responder_to_initiator: expand(LABEL_R_TO_I),
         }
+    }
+}
+
+impl SharedSecrets {
+    /// The key schedule of suites 1 to 5:
+    /// `HKDF-Extract(salt = "weft v1" [|| psk], ikm = ss_1 || ... || ss_n)`.
+    fn concat_prk(&self, psk: Option<&[u8; PSK_LEN]>) -> hkdf::Prk {
+        // salt = "weft v1" [|| psk], in a buffer that is wiped
+        let mut salt = Zeroizing::new([0u8; SALT.len() + PSK_LEN]);
+        salt[..SALT.len()].copy_from_slice(SALT);
+        let salt_len = match psk {
+            Some(psk) => {
+                salt[SALT.len()..].copy_from_slice(psk);
+                salt.len()
+            }
+            None => SALT.len(),
+        };
+        hkdf::Salt::new(self.suite.hkdf(), &salt[..salt_len]).extract(&self.secrets)
+    }
+
+    /// The XOR key schedule of the v2 suites, with `H` the suite's hash:
+    ///
+    /// ```text
+    /// K = HMAC_H(ss_1, 1 || th) xor ... xor HMAC_H(ss_n, n || th)
+    ///     [xor HMAC_H(psk, 0xff || th)]
+    /// ```
+    ///
+    /// `K` (of the hash's length) is the pseudorandom key for HKDF-Expand,
+    /// and used for nothing else. The keys stay secret if any one component
+    /// or the PSK is secure, assuming only that HMAC is a PRF (pseudorandom
+    /// keys) or PRF-ODH (Diffie-Hellman results); see
+    /// `verification/cryptoverif`.
+    fn xor_prk(&self, psk: Option<&[u8; PSK_LEN]>, transcript_hash: &[u8]) -> hkdf::Prk {
+        let algorithm = self.suite.hmac();
+        let len = algorithm.digest_algorithm().output_len();
+        debug_assert_eq!(transcript_hash.len(), len);
+        // tag || th, public
+        let mut input = Vec::with_capacity(1 + transcript_hash.len());
+        input.push(0);
+        input.extend_from_slice(transcript_hash);
+        let mut k = Zeroizing::new([0u8; MAX_HASH_LEN]);
+        let mut term = Zeroizing::new([0u8; MAX_HASH_LEN]);
+        let mut add = |key: &[u8], tag: u8| {
+            input[0] = tag;
+            hmac::sign_to_buffer(&hmac::Key::new(algorithm, key), &input, &mut term[..len])
+                .expect("HMAC output buffer has the hash's length");
+            for (k, t) in k[..len].iter_mut().zip(&term[..len]) {
+                *k ^= t;
+            }
+        };
+        let mut rest = &self.secrets[..];
+        for (component, tag) in self.suite.components().iter().zip(1u8..) {
+            let (secret, tail) = rest.split_at(component.secret_len());
+            rest = tail;
+            add(secret, tag);
+        }
+        debug_assert!(rest.is_empty());
+        if let Some(psk) = psk {
+            add(psk, PSK_TAG);
+        }
+        hkdf::Prk::new_less_safe(self.suite.hkdf(), &k[..len])
     }
 }
 
@@ -509,7 +617,7 @@ mod tests {
     use super::*;
     use crate::controlplane::kat::hex;
 
-    const SUITES: [Suite; 5] = Suite::ALL;
+    const SUITES: [Suite; 9] = Suite::ALL;
 
     #[test]
     fn ids() {
@@ -521,8 +629,12 @@ mod tests {
         assert_eq!(Suite::MlKem1024P384.id(), 3);
         assert_eq!(Suite::EFrodo976Hqc192P384.id(), 4);
         assert_eq!(Suite::Sntrup1277Hqc192P384.id(), 5);
+        assert_eq!(Suite::EFrodo976P384V2.id(), 6);
+        assert_eq!(Suite::MlKem1024P384V2.id(), 7);
+        assert_eq!(Suite::EFrodo976Hqc192P384V2.id(), 8);
+        assert_eq!(Suite::Sntrup1277Hqc192P384V2.id(), 9);
         assert_eq!(Suite::from_id(0), None);
-        assert_eq!(Suite::from_id(6), None);
+        assert_eq!(Suite::from_id(10), None);
     }
 
     #[test]
@@ -535,6 +647,16 @@ mod tests {
         assert_eq!(Suite::MlKem1024P384.name(), "mlkem1024-p384");
         assert_eq!(Suite::EFrodo976Hqc192P384.name(), "efrodo976-hqc192-p384");
         assert_eq!(Suite::Sntrup1277Hqc192P384.name(), "sntrup1277-hqc192-p384");
+        assert_eq!(Suite::EFrodo976P384V2.name(), "efrodo976-p384-v2");
+        assert_eq!(Suite::MlKem1024P384V2.name(), "mlkem1024-p384-v2");
+        assert_eq!(
+            Suite::EFrodo976Hqc192P384V2.name(),
+            "efrodo976-hqc192-p384-v2"
+        );
+        assert_eq!(
+            Suite::Sntrup1277Hqc192P384V2.name(),
+            "sntrup1277-hqc192-p384-v2"
+        );
         assert_eq!(Suite::from_name("1"), None);
     }
 
@@ -580,6 +702,16 @@ mod tests {
         assert_eq!(Suite::Sntrup1277Hqc192P384.hash(&[b"x"]).len(), 48);
         assert_eq!(Suite::Sntrup1277Hqc192P384.public_key_len(), 6678);
         assert_eq!(Suite::Sntrup1277Hqc192P384.ciphertext_len(), 10922);
+        // the v2 suites only differ in the key schedule
+        for suite in SUITES {
+            let base = suite.base();
+            assert_eq!(suite.xor_schedule(), base != suite);
+            assert_eq!(suite.components(), base.components());
+            assert_eq!(suite.hash(&[b"x"]), base.hash(&[b"x"]));
+            assert_eq!(suite.public_key_len(), base.public_key_len());
+            assert_eq!(suite.ciphertext_len(), base.ciphertext_len());
+        }
+        assert_eq!(Suite::MlKem1024P384V2.base(), Suite::MlKem1024P384);
     }
 
     #[test]
@@ -609,6 +741,10 @@ mod tests {
             (Suite::MlKem1024P384, 80),
             (Suite::EFrodo976Hqc192P384, 104),
             (Suite::Sntrup1277Hqc192P384, 112),
+            (Suite::EFrodo976P384V2, 72),
+            (Suite::MlKem1024P384V2, 80),
+            (Suite::EFrodo976Hqc192P384V2, 104),
+            (Suite::Sntrup1277Hqc192P384V2, 112),
         ] {
             let (secret, public) = suite.generate();
             let (ciphertext, responder) = suite.encapsulate(&public).unwrap();
@@ -620,7 +756,10 @@ mod tests {
 
     /// Known answers, computed independently with Python's hmac/hashlib:
     /// guard the labels, salt, order and hash of the key schedule, without
-    /// and with a PSK (32 bytes of 9).
+    /// and with a PSK (32 bytes of 9). For the v2 suites, from the formula
+    /// in docs/wire-format.md, with HKDF-Expand written out as the single
+    /// HMAC call it is for 32 bytes:
+    /// `HMAC(K, label || th || 0x01)[..32]`.
     #[test]
     fn key_schedule_known_answer() {
         // (suite, length of each component's secret, PSK, keys)
@@ -631,7 +770,7 @@ mod tests {
             &'static str,
             &'static str,
         );
-        let cases: [Case; 8] = [
+        let cases: [Case; 16] = [
             (
                 Suite::MlKem768X25519,
                 &[32, 32],
@@ -687,6 +826,62 @@ mod tests {
                 None,
                 "3544d514e133e3a9d08e29f871ede4b7606de748bcdabce0976d7f7eeb8b64e9",
                 "88cff9315d5e885572f49bceefd887b34948d827ceaed78c09e9530774d6db06",
+            ),
+            (
+                Suite::EFrodo976P384V2,
+                &[24, 48],
+                None,
+                "2fddcc665c72e5b8304b69c7bc66b597fbabb662e6497a249326605f2e5a52d9",
+                "29af25f34c911554dfdefbb6d720eff337a52b813b62cc03e727a957b56432d0",
+            ),
+            (
+                Suite::EFrodo976P384V2,
+                &[24, 48],
+                Some([9u8; PSK_LEN]),
+                "2a3037da1610c01cc680aecbd616c8a28579a7cb14c7c24c38b4b182ee9e89cf",
+                "88f888d7bb27663ae7b287e52a9881ae429fc3e9e417c1aae5a00f928b47fc8b",
+            ),
+            (
+                Suite::MlKem1024P384V2,
+                &[32, 48],
+                None,
+                "cc69049c7096f2b911a0b7f62dc78fe150ba5e77e6365c72e564c75dd1b6f356",
+                "883f943b0dbc15e15baec66851f800a361f6591b95a2140ad766418c2bc2baa7",
+            ),
+            (
+                Suite::MlKem1024P384V2,
+                &[32, 48],
+                Some([9u8; PSK_LEN]),
+                "4083b18ab4eb7622b1bf5a7a44150d37cf6253e699b870a384f775fc4cb2e3ac",
+                "7ac3455ad17530784e3ec73ac17ab72d95f9b48df4d2a53904d4014d7ea4c354",
+            ),
+            (
+                Suite::EFrodo976Hqc192P384V2,
+                &[24, 32, 48],
+                None,
+                "f9a48de94b620d57b7a7adb5463676b8975de117a8bcda2cb4e284efa8820927",
+                "796377f89cf8dd6b2086e72696292bb6c1465285ed8f0a39e4fcc29c57c13146",
+            ),
+            (
+                Suite::EFrodo976Hqc192P384V2,
+                &[24, 32, 48],
+                Some([9u8; PSK_LEN]),
+                "fac147631ce23924ed1afdc65f4b1be9b9a4c690d2b676bc83cba6683e9a5eee",
+                "0137e4411637876e44da9d2d3938edb264d3bbf5475c8b9a72f42b1fdae50213",
+            ),
+            (
+                Suite::Sntrup1277Hqc192P384V2,
+                &[32, 32, 48],
+                None,
+                "d57c91d006abe5f7da2392fb2f9c4fe994089f2b26fb6171b7a2c8df75c10b26",
+                "6824651429111af74802a37cf16cbee99a2fe9a48948b5e6f7b52262350fd0e3",
+            ),
+            (
+                Suite::Sntrup1277Hqc192P384V2,
+                &[32, 32, 48],
+                Some([9u8; PSK_LEN]),
+                "570bf5d5eca596998cbd22e373f410193d037bcb74c6800aa00f955e67ae270e",
+                "552b66c3059f41aee66a67cf0369649a9b7120983474b21878afa5cfc89c96f7",
             ),
         ];
         for (suite, lengths, psk, i_to_r, r_to_i) in cases {

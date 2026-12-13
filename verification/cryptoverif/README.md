@@ -6,10 +6,9 @@ the Tamarin model in `../weft.spthy`: Tamarin checks the protocol logic in
 more detail (CA, certificates, PSK modes), while these models check the
 computational assumptions behind key secrecy.
 
-**Status:** these models describe the *proposed* key schedule of the new XOR
-suites, not the suites that are implemented today (which use
-`HKDF-Extract("weft v1" [|| psk], ss_1 || ... || ss_n)`). They will be
-updated together with the specification of the new suites.
+These models describe the XOR key schedule of suites 6 to 9 (see "Key
+Schedule" in `docs/wire-format.md`). Suites 1 to 5, which use
+`HKDF-Extract("weft v1" [|| psk], ss_1 || ... || ss_n)`, are not covered.
 
 ## The key schedule
 

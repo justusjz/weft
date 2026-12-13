@@ -126,6 +126,18 @@ fn ultra_conservative() {
     handshake_with(Suite::EFrodo976Hqc192P384, sign::SLHDSA128F_P384);
 }
 
+#[test]
+fn xor_key_schedule() {
+    for suite in [
+        Suite::EFrodo976P384V2,
+        Suite::MlKem1024P384V2,
+        Suite::EFrodo976Hqc192P384V2,
+        Suite::Sntrup1277Hqc192P384V2,
+    ] {
+        handshake_with(suite, sign::MLDSA65_P384);
+    }
+}
+
 /// A full handshake between two nodes whose CA and keys use `algorithm`.
 fn handshake_with(suite: Suite, algorithm: u16) {
     let ca = SigningKey::generate_for(algorithm).unwrap();
@@ -660,9 +672,14 @@ fn psks(send: Option<u8>, accepted: &[u8], require: bool) -> PskConfig {
 /// Run a handshake between A and B with these PSK configurations; returns
 /// whether it used a PSK.
 fn psk_handshake(a: PskConfig, b: PskConfig) -> Result<bool, HandshakeError> {
+    psk_handshake_with(SUITE, a, b)
+}
+
+fn psk_handshake_with(suite: Suite, a: PskConfig, b: PskConfig) -> Result<bool, HandshakeError> {
     let mut p = pair();
     (p.a.psk, p.b.psk) = (a, b);
-    let (initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
+    p.b.accepted_suites = vec![suite];
+    let (initiator, m1) = Initiator::start(&p.a, suite, ip("fd00::2"), 1, NOW);
     let (responder, m2) = respond(&p.b, &m1, NOW, allow_all, || Some(2))?;
     let (m3, a) = initiator.handle_message_2(&p.a, &m2, NOW)?;
     let b = responder.handle_message_3(&m3)?;
@@ -721,6 +738,19 @@ fn psk_negotiation() {
         Err(PskNotUsed)
     );
     assert_eq!(PskNotUsed.reject_reason(), None);
+}
+
+#[test]
+fn psk_with_xor_key_schedule() {
+    let suite = Suite::MlKem1024P384V2;
+    assert_eq!(
+        psk_handshake_with(suite, psks(Some(1), &[], true), psks(Some(1), &[], true)),
+        Ok(true)
+    );
+    assert_eq!(
+        psk_handshake_with(suite, psks(Some(1), &[], false), psks(None, &[], false)),
+        Ok(false)
+    );
 }
 
 #[test]
