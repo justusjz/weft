@@ -18,9 +18,10 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 use super::{Link, Loaded, MAX_TO_PARENT, Start, ToNode, ToParent, TunInfo};
 use crate::{
     dataplane::udp::bind_sockets,
+    enroll::state,
     node::{
         daemon::{DeviceSettings, open_firewall, protect_memory, warn_if_readable},
-        load_identity, logging,
+        files, load_identity, logging, now,
     },
     sys::{
         self,
@@ -38,6 +39,8 @@ const RELOAD_TIMEOUT: Duration = Duration::from_secs(30);
 enum Asked {
     Signal,
     Node,
+    /// The node's enrollment thread stored a new bundle.
+    Enrollment,
 }
 
 /// Run the parent, until the node exits.
@@ -125,6 +128,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
     }
 
     let stopping = AtomicBool::new(false);
+    let removed = AtomicBool::new(false);
     let signals_handle = signals.handle();
     let (reloads_tx, reloads) = bounded::<Asked>(4);
     let (replies_tx, replies) = bounded::<Result<(), String>>(1);
@@ -168,7 +172,17 @@ pub fn run(config_path: &Path) -> io::Result<()> {
                         }
                     })
             });
-        let result = spawned.and_then(|_| serve(link, &reloads_tx, &replies_tx));
+        let enrollment = config.enrollment.as_deref();
+        let result = spawned.and_then(|_| {
+            serve(
+                link,
+                &reloads_tx,
+                &replies_tx,
+                enrollment,
+                stopping,
+                &removed,
+            )
+        });
         // the node is gone (or misbehaved): so are the other threads
         link.close();
         signals_handle.close();
@@ -178,6 +192,11 @@ pub fn run(config_path: &Path) -> io::Result<()> {
     });
     let status = wait(&mut child, result.is_err())?;
     result?;
+    if removed.load(Ordering::Relaxed) {
+        return Err(io::Error::other(
+            "the enrollment server removed this device from the network",
+        ));
+    }
     if !status.success() {
         return Err(io::Error::other(format!("the node stopped: {status}")));
     }
@@ -225,6 +244,9 @@ fn serve(
     link: &Link,
     reloads: &Sender<Asked>,
     replies: &Sender<Result<(), String>>,
+    enrollment: Option<&Path>,
+    stopping: &AtomicBool,
+    removed: &AtomicBool,
 ) -> io::Result<()> {
     loop {
         let Some((message, fds)) = link.recv::<ToParent>(MAX_TO_PARENT)? else {
@@ -245,6 +267,34 @@ fn serve(
                         &ToNode::ReloadAnswer(Err("too many reloads at once".into())),
                         &[],
                     )?;
+                }
+            }
+            ToParent::StoreKey(key) => {
+                let result = match enrollment {
+                    Some(dir) => files::decode_key(files::LABEL_PRIVATE_KEY, &key.0)
+                        .and_then(|key| state::store_new_key(dir, &key)),
+                    None => Err(io::Error::other("not enrolled")),
+                };
+                link.send(&ToNode::Stored(result.map_err(|e| e.to_string())), &[])?;
+            }
+            ToParent::StoreBundle(bytes) => {
+                let result = match enrollment {
+                    // checked again: the node may be compromised
+                    Some(dir) => state::store_checked(dir, &bytes, now()),
+                    None => Err(io::Error::other("not enrolled")),
+                };
+                let gone = matches!(&result, Ok(b) if b.bundle().network.is_none());
+                link.send(
+                    &ToNode::Stored(result.map(|_| ()).map_err(|e| e.to_string())),
+                    &[],
+                )?;
+                if gone {
+                    removed.store(true, Ordering::Relaxed);
+                    stopping.store(true, Ordering::Relaxed);
+                    link.send(&ToNode::Stop, &[])?;
+                } else {
+                    // if the queue is full, a queued reload reads it too
+                    let _ = reloads.try_send(Asked::Enrollment);
                 }
             }
         }

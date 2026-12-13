@@ -169,6 +169,37 @@ pub fn store_new_key(dir: &Path, key: &SigningKey) -> io::Result<()> {
     )
 }
 
+/// Check a bundle from the server (as the client did) against the stored
+/// state, and store it: for the parent of a sandboxed node, which doesn't
+/// trust the node's checks. Returns it.
+pub fn store_checked(dir: &Path, bytes: &[u8], now: u64) -> io::Result<SignedBundle> {
+    let Loaded::Active {
+        key,
+        new_key,
+        bundle: current,
+    } = load(dir)?
+    else {
+        return Err(invalid("the device was removed already".into()));
+    };
+    let bundle = SignedBundle::decode(bytes).map_err(|e| invalid(format!("{e:?}")))?;
+    let current = current.bundle();
+    let cas = current.network.as_ref().map_or(&[][..], |n| &n.cas);
+    let mut keys = vec![key.public_key()];
+    keys.extend(new_key.as_ref().map(SigningKey::public_key));
+    bundle
+        .check(&crate::enroll::message::Expect {
+            cas: Signers::These(cas),
+            server: &current.server,
+            device: Some(&current.device),
+            serial: Some(current.serial),
+            keys: &keys,
+            now,
+        })
+        .map_err(|e| invalid(format!("the new bundle: {e:?}")))?;
+    store_bundle(dir, &bundle)?;
+    Ok(bundle)
+}
+
 /// Store a new bundle (already checked). If its certificate is for the new
 /// key, the renewal is finished: the new key becomes the key. If it's a
 /// removal, the keys are deleted.

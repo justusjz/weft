@@ -96,6 +96,11 @@ impl Agent {
         Agent::new_at(enrolled, now())
     }
 
+    /// The enrollment server's host (an IPv6 address in brackets) and port.
+    pub fn server(&self) -> Option<(String, u16)> {
+        crate::enroll::message::server_host_port(&self.bundle.bundle().server)
+    }
+
     /// The enrollment's state directory.
     pub fn dir(&self) -> &std::path::Path {
         &self.dir
@@ -296,7 +301,7 @@ impl Agent {
                 self.poll_at = now + interval + jitter(interval);
             }
             Ok(Update::Removed(bundle)) => {
-                log::error!("the enrollment server removed this device from the network");
+                // the node stops with an error that says so
                 store.bundle(&bundle)?;
                 return Ok(false);
             }
@@ -398,10 +403,7 @@ mod tests {
         assert!(!store.bundles.is_empty());
         let renewed = store.bundles.last().unwrap();
         let certificate = &renewed.bundle().network.as_ref().unwrap().certificate;
-        assert_eq!(
-            &certificate.tbs().public_key,
-            &store.new_keys[0]
-        );
+        assert_eq!(&certificate.tbs().public_key, &store.new_keys[0]);
         assert_eq!(state.key.public_key(), &store.new_keys[0]);
         assert!(state.new_key.is_none());
 

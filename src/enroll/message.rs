@@ -961,6 +961,11 @@ pub fn valid_server(server: &str) -> bool {
         .is_some_and(|url| (url.https || is_loopback(&url.host)) && !url.path.contains(['?', '#']))
 }
 
+/// The host (an IPv6 address in brackets) and port of `server`.
+pub fn server_host_port(server: &str) -> Option<(String, u16)> {
+    parse_url(server).map(|url| (url.host, url.port))
+}
+
 /// The URL of a request of type `name` to `server`.
 pub fn request_url(server: &str, name: &str) -> String {
     format!("{}/v1/{name}", server.trim_end_matches('/'))

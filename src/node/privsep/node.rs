@@ -7,13 +7,20 @@
 
 use std::{io, thread, time::Duration};
 
-use crossbeam_channel::{Sender, bounded};
+use crossbeam_channel::{Receiver, Sender, bounded};
 
-use super::{Link, MAX_TO_NODE, Start, ToNode, ToParent};
+use super::{Link, MAX_TO_NODE, Secret, Start, ToNode, ToParent};
 use crate::{
+    controlplane::sign::SigningKey,
+    enroll::{
+        agent::{self, Agent, Store},
+        https::{self, Https},
+        message::SignedBundle,
+    },
     node::{
         api::{self, Request, Response},
         daemon::protect_memory,
+        files,
         instance::{Node, Prepared, Tun},
         invalid, logging,
     },
@@ -69,6 +76,13 @@ fn run_node() -> io::Result<()> {
 
     let config = loaded.config()?;
     logging::set_level(config.log_level);
+    // an enrolled node talks to the enrollment server, with the system's
+    // root certificates, read before the sandbox
+    let agent = config.enrolled.as_ref().map(Agent::new).transpose()?;
+    let https = match agent {
+        Some(_) => Some(Https::new(&https::system_roots()?)),
+        None => None,
+    };
     // the parent warned already if memory isn't locked
     protect_memory(config.lock_memory, true)?;
     let (sandbox, lock_memory) = (config.sandbox, config.lock_memory);
@@ -86,7 +100,11 @@ fn run_node() -> io::Result<()> {
     drop(loaded);
     // before any thread starts, so that they all inherit it
     #[cfg(target_os = "linux")]
-    crate::node::sandbox::enter(lock_memory, sandbox == crate::node::config::Sandbox::Log)?;
+    crate::node::sandbox::enter(
+        lock_memory,
+        sandbox == crate::node::config::Sandbox::Log,
+        agent.as_ref().and_then(Agent::server).map(|(_, port)| port),
+    )?;
     #[cfg(target_os = "macos")]
     crate::node::seatbelt::enter()?;
     // never without the sandbox (`check_supported` refuses it before)
@@ -99,6 +117,8 @@ fn run_node() -> io::Result<()> {
 
     let api_handle = api.handle();
     let (answers_tx, answers) = bounded::<Result<(), String>>(1);
+    let (stored_tx, stored) = bounded::<Result<(), String>>(1);
+    let (stop_agent, commands) = bounded(1);
     thread::scope(|scope| {
         let link = &link;
         let node = &node;
@@ -127,18 +147,66 @@ fn run_node() -> io::Result<()> {
             .and_then(|_| {
                 thread::Builder::new()
                     .name("parent".into())
-                    .spawn_scoped(scope, move || serve(link, node, &answers_tx))
+                    .spawn_scoped(scope, move || serve(link, node, &answers_tx, &stored_tx))
+            })
+            .and_then(|_| match agent.zip(https) {
+                Some((agent, https)) => thread::Builder::new()
+                    .name("enroll".into())
+                    .spawn_scoped(scope, move || {
+                        let store = ParentStore { link, stored };
+                        if let Err(e) = agent::run(agent, https, store, &commands) {
+                            log::error!(error:% = e; "enrollment failed");
+                        }
+                    })
+                    .map(|_| ()),
+                None => Ok(()),
             });
         // stopped by the parent, or by an error
         let result = spawned.and_then(|_| node.wait());
         api_handle.close();
+        let _ = stop_agent.send(agent::Command::Stop);
         link.close();
         result
     })
 }
 
+/// Where an enrolled node's thread stores: with the parent, which checks
+/// a bundle again before it stores it, and then reloads.
+struct ParentStore<'a> {
+    link: &'a Link,
+    stored: Receiver<Result<(), String>>,
+}
+
+impl ParentStore<'_> {
+    fn send(&self, message: &ToParent) -> io::Result<()> {
+        // an answer that came too late for an earlier request
+        while self.stored.try_recv().is_ok() {}
+        self.link.send(message, &[])?;
+        match self.stored.recv_timeout(ANSWER_TIMEOUT) {
+            Ok(result) => result.map_err(io::Error::other),
+            Err(_) => Err(io::Error::other("no answer from the parent")),
+        }
+    }
+}
+
+impl Store for ParentStore<'_> {
+    fn new_key(&mut self, key: &SigningKey) -> io::Result<()> {
+        let text = files::encode_key(files::LABEL_PRIVATE_KEY, key);
+        self.send(&ToParent::StoreKey(Secret(text)))
+    }
+
+    fn bundle(&mut self, bundle: &SignedBundle) -> io::Result<()> {
+        self.send(&ToParent::StoreBundle(bundle.as_bytes().to_vec()))
+    }
+}
+
 /// Take the parent's messages until it closes the channel, or says stop.
-fn serve(link: &Link, node: &Node, answers: &Sender<Result<(), String>>) {
+fn serve(
+    link: &Link,
+    node: &Node,
+    answers: &Sender<Result<(), String>>,
+    stored: &Sender<Result<(), String>>,
+) {
     loop {
         let message = match link.recv::<ToNode>(MAX_TO_NODE) {
             Ok(Some((message, _))) => message,
@@ -175,6 +243,9 @@ fn serve(link: &Link, node: &Node, answers: &Sender<Result<(), String>>) {
             ToNode::Reloaded(result) => node.reloaded(result),
             ToNode::ReloadAnswer(result) => {
                 let _ = answers.try_send(result);
+            }
+            ToNode::Stored(result) => {
+                let _ = stored.try_send(result);
             }
             ToNode::Stop => {
                 node.stop();

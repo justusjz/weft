@@ -38,8 +38,9 @@ use crate::util::cbor::{Fields, Value};
 /// The largest message the node takes from the parent: the configuration
 /// and its files, far smaller.
 pub const MAX_TO_NODE: usize = 16 << 20;
-/// The largest message the parent takes from the node.
-pub const MAX_TO_PARENT: usize = 64 << 10;
+/// The largest message the parent takes from the node: a bundle from the
+/// enrollment server (at most 1 MiB, `enroll::message::MAX_ANSWER`).
+pub const MAX_TO_PARENT: usize = 2 << 20;
 
 /// From the parent to the node.
 #[derive(Debug)]
@@ -54,6 +55,8 @@ pub enum ToNode {
     /// How a reload went, whoever asked (before the `ReloadAnswer`, if the
     /// node did): for `weft status`.
     Reloaded(Result<(), String>),
+    /// The answer to `StoreKey` and `StoreBundle`.
+    Stored(Result<(), String>),
     /// Stop (send Close to the peers), and exit.
     Stop,
 }
@@ -68,6 +71,13 @@ pub enum ToParent {
     /// The local API asks for a reload: read the configuration again, and
     /// answer with `ReloadAnswer`.
     ReloadRequest,
+    /// An enrolled node's renewal: store this new key (see
+    /// `enroll::state`), and answer with `Stored`.
+    StoreKey(Secret),
+    /// An enrolled node's new bundle from the enrollment server: check it,
+    /// store it, answer with `Stored`, and reload (or stop the node if it
+    /// says the device was removed).
+    StoreBundle(Vec<u8>),
 }
 
 /// What `ToNode::Start` says besides `Loaded`.
@@ -199,6 +209,7 @@ impl Message for ToNode {
             ToNode::Reload(loaded) => message("reload", [("loaded", loaded.to_value()?)]),
             ToNode::ReloadAnswer(result) => message("reload_answer", error_field(result)),
             ToNode::Reloaded(result) => message("reloaded", error_field(result)),
+            ToNode::Stored(result) => message("stored", error_field(result)),
             ToNode::Stop => message("stop", []),
         })
     }
@@ -222,6 +233,7 @@ impl Message for ToNode {
                 ToNode::ReloadAnswer(result_from(strict(value, &["type", "error"])?)?)
             }
             "reloaded" => ToNode::Reloaded(result_from(strict(value, &["type", "error"])?)?),
+            "stored" => ToNode::Stored(result_from(strict(value, &["type", "error"])?)?),
             "stop" => {
                 strict(value, &["type"])?;
                 ToNode::Stop
@@ -237,6 +249,10 @@ impl Message for ToParent {
             ToParent::Started => message("started", []),
             ToParent::Reloaded(result) => message("reloaded", error_field(result)),
             ToParent::ReloadRequest => message("reload_request", []),
+            ToParent::StoreKey(key) => message("store_key", [("key", key.0.as_str().into())]),
+            ToParent::StoreBundle(bundle) => {
+                message("store_bundle", [("bundle", Value::Bytes(bundle.into()))])
+            }
         })
     }
 
@@ -251,6 +267,14 @@ impl Message for ToParent {
             "reload_request" => {
                 strict(value, &["type"])?;
                 ToParent::ReloadRequest
+            }
+            "store_key" => {
+                let f = strict(value, &["type", "key"])?;
+                ToParent::StoreKey(Secret::from(f.get("key")?)?)
+            }
+            "store_bundle" => {
+                let f = strict(value, &["type", "bundle"])?;
+                ToParent::StoreBundle(f.get("bundle")?.as_bytes()?.to_vec())
             }
             _ => return None,
         })
@@ -468,6 +492,8 @@ mod tests {
             ToParent::Started,
             ToParent::ReloadRequest,
             ToParent::Reloaded(Err("x".into())),
+            ToParent::StoreKey(Secret(Zeroizing::new("key".into()))),
+            ToParent::StoreBundle(vec![1, 2, 3]),
         ] {
             node.send(&message, &[]).unwrap();
             let (got, _) = parent.recv::<ToParent>(MAX_TO_PARENT).unwrap().unwrap();

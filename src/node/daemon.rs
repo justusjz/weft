@@ -7,7 +7,15 @@
 //! With the sandbox, the node runs in a process of its own, started by a
 //! privileged parent (see `privsep`); otherwise in this one.
 
-use std::{io, path::Path, sync::Mutex, thread};
+use std::{
+    io,
+    path::Path,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+};
 
 use super::privsep;
 use super::{
@@ -251,8 +259,10 @@ fn run_node(config_path: &Path) -> io::Result<()> {
             }
         }
     };
+    let removed = AtomicBool::new(false);
     thread::scope(|scope| {
         let reload_now = &reload_now;
+        let removal = &removed;
         let node = &node;
         let spawned = thread::Builder::new()
             .name("signals".into())
@@ -297,6 +307,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
                         dir: agent.dir().to_owned(),
                         apply: |removed| {
                             if removed {
+                                removal.store(true, Ordering::Relaxed);
                                 node.stop();
                                 Ok(())
                             } else {
@@ -317,7 +328,13 @@ fn run_node(config_path: &Path) -> io::Result<()> {
         signals_handle.close();
         api_handle.close();
         let _ = stop_agent.send(agent::Command::Stop);
-        result
+        result?;
+        if removal.load(Ordering::Relaxed) {
+            return Err(io::Error::other(
+                "the enrollment server removed this device from the network",
+            ));
+        }
+        Ok(())
     })
 }
 

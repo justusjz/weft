@@ -20,7 +20,10 @@
 use std::{collections::BTreeMap, io};
 
 use caps::{CapSet, Capability, CapsHashSet};
-use landlock::{ABI, Access, AccessFs, AccessNet, Ruleset, RulesetAttr, RulesetStatus, Scope};
+use landlock::{
+    ABI, Access, AccessFs, AccessNet, NetPort, Ruleset, RulesetAttr, RulesetCreatedAttr,
+    RulesetError, RulesetStatus, Scope,
+};
 use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
     SeccompRule,
@@ -39,21 +42,23 @@ fn error(what: &str, e: impl std::fmt::Display) -> io::Error {
 /// without the capability counts against the memlock limit (seccomp
 /// blocks all explicit locking, so it grants nothing else). With
 /// `log_only`, seccomp logs system calls outside its allowlist instead of
-/// killing the process.
-pub fn enter(keep_ipc_lock: bool, log_only: bool) -> io::Result<()> {
-    landlock()?;
+/// killing the process. With `connect`, an enrolled node may connect over
+/// TCP to that port (its enrollment server's).
+pub fn enter(keep_ipc_lock: bool, log_only: bool, connect: Option<u16>) -> io::Result<()> {
+    landlock(connect)?;
     drop_capabilities(keep_ipc_lock)?;
-    seccomp(log_only)
+    seccomp(log_only, connect.is_some())
 }
 
-fn landlock() -> io::Result<()> {
+fn landlock(connect: Option<u16>) -> io::Result<()> {
     // all file system rights of the newest ABI this crate knows (older
     // kernels enforce what they can), and none granted: the node reads no
     // files, so new rights can only forbid what we don't do. Network rights and
     // scopes are listed explicitly instead: newer ABIs add some that would
     // forbid what we need (ABI 10's ConnectSendUdp covers every datagram
-    // sent to an explicit address). No TCP at all, and no new UDP binds:
-    // our sockets are bound already, and sending on them needs no bind.
+    // sent to an explicit address). No new UDP binds: our sockets are bound
+    // already, and sending on them needs no bind. No TCP, except connecting
+    // to the enrollment server's port (Linux 6.7 and later enforce that).
     let abi = ABI::V10;
     let status = Ruleset::default()
         .handle_access(AccessFs::from_all(abi))
@@ -62,6 +67,12 @@ fn landlock() -> io::Result<()> {
         })
         .and_then(|r| r.scope(Scope::Signal | Scope::AbstractUnixSocket))
         .and_then(|r| r.create())
+        .and_then(|r| {
+            r.add_rules(
+                connect
+                    .map(|port| Ok::<_, RulesetError>(NetPort::new(port, AccessNet::ConnectTcp))),
+            )
+        })
         .and_then(|r| r.restrict_self())
         .map_err(|e| error("Landlock", e))?;
     if status.ruleset == RulesetStatus::NotEnforced {
@@ -214,7 +225,7 @@ const ALLOWED: &[libc::c_long] = &[
     libc::SYS_readlink,
 ];
 
-fn seccomp(log_only: bool) -> io::Result<()> {
+fn seccomp(log_only: bool, tcp: bool) -> io::Result<()> {
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> =
         ALLOWED.iter().map(|&nr| (nr, Vec::new())).collect();
     let prot_exec = libc::PROT_EXEC as u64;
@@ -276,13 +287,16 @@ fn seccomp(log_only: bool) -> io::Result<()> {
     let pid = std::process::id() as u64;
     rules.insert(libc::SYS_tgkill, vec![rule(vec![masked(0, u64::MAX, pid)])]);
     // the local API's clients: who they are
+    let sockopt = |level: libc::c_int, name: libc::c_int| {
+        rule(vec![int_eq(1, level as u64), int_eq(2, name as u64)])
+    };
     rules.insert(
         libc::SYS_getsockopt,
-        vec![rule(vec![
-            int_eq(1, libc::SOL_SOCKET as u64),
-            int_eq(2, libc::SO_PEERCRED as u64),
-        ])],
+        vec![sockopt(libc::SOL_SOCKET, libc::SO_PEERCRED)],
     );
+    if tcp {
+        tcp_rules(&mut rules, sockopt);
+    }
     // opening files only for reading
     let write = (libc::O_ACCMODE | libc::O_CREAT | libc::O_TRUNC) as u64;
     rules.insert(libc::SYS_openat, vec![rule(vec![masked(2, write, 0)])]);
@@ -326,6 +340,43 @@ fn seccomp(log_only: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// An enrolled node's connections to its enrollment server (Landlock limits
+/// them to its port): TCP sockets, connecting with a timeout (non-blocking,
+/// then waiting, then the result) and the socket options the HTTP client
+/// sets.
+fn tcp_rules(
+    rules: &mut BTreeMap<i64, Vec<SeccompRule>>,
+    sockopt: impl Fn(libc::c_int, libc::c_int) -> SeccompRule,
+) {
+    let stream = libc::SOCK_STREAM as u64;
+    rules.insert(
+        libc::SYS_socket,
+        [libc::AF_INET, libc::AF_INET6]
+            .into_iter()
+            .map(|family| rule(vec![int_eq(0, family as u64), masked(1, 0xf, stream)]))
+            .collect(),
+    );
+    rules.insert(libc::SYS_connect, Vec::new());
+    rules.insert(libc::SYS_getsockname, Vec::new());
+    rules.insert(libc::SYS_getpeername, Vec::new());
+    rules.insert(
+        libc::SYS_ioctl,
+        vec![rule(vec![int_eq(1, libc::FIONBIO as u64)])],
+    );
+    rules
+        .get_mut(&libc::SYS_getsockopt)
+        .expect("inserted")
+        .push(sockopt(libc::SOL_SOCKET, libc::SO_ERROR));
+    rules.insert(
+        libc::SYS_setsockopt,
+        vec![
+            sockopt(libc::SOL_SOCKET, libc::SO_RCVTIMEO),
+            sockopt(libc::SOL_SOCKET, libc::SO_SNDTIMEO),
+            sockopt(libc::IPPROTO_TCP, libc::TCP_NODELAY),
+        ],
+    );
+}
+
 /// Turn every "return Trap" of `program` into "return notification".
 fn notify_instead_of_trap(program: &mut BpfProgram) {
     const BPF_RET_K: u16 = (libc::BPF_RET | libc::BPF_K) as u16;
@@ -362,11 +413,11 @@ mod tests {
         // the channel to the parent exists before the sandbox, too
         let (a, b) = crate::sys::channel::Channel::test_pair();
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        landlock().unwrap();
+        landlock(None).unwrap();
         drop_capabilities(false).unwrap();
         assert!(caps::read(None, CapSet::Effective).unwrap().is_empty());
         assert!(caps::read(None, CapSet::Permitted).unwrap().is_empty());
-        seccomp(false).unwrap();
+        seccomp(false, false).unwrap();
         // no file can be read anymore
         let e = fs::read_to_string(dir.join("readable")).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
@@ -411,7 +462,7 @@ mod tests {
             return;
         };
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        enter(false, false).unwrap();
+        enter(false, false, None).unwrap();
         eprintln!("entered");
         let _ = match call.to_str().unwrap() {
             // signal-driven I/O: with F_SETOWN/F_SETSIG, the kernel would
@@ -447,6 +498,45 @@ mod tests {
         }
     }
 
+    /// Runs in a child process: an enrolled node's sandbox, which allows
+    /// connecting to its enrollment server's port, but no other, and no
+    /// other sockets.
+    #[test]
+    fn sandbox_tcp_child() {
+        use std::net::{TcpListener, TcpStream};
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        enter(false, false, Some(port)).unwrap();
+        // what the HTTP client does
+        let timeout = std::time::Duration::from_secs(5);
+        let stream = TcpStream::connect_timeout(&server.local_addr().unwrap(), timeout).unwrap();
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        stream.set_write_timeout(Some(timeout)).unwrap();
+        stream.set_nodelay(true).unwrap();
+        stream.peer_addr().unwrap();
+        stream.local_addr().unwrap();
+        // Landlock refuses other ports (from Linux 6.7)
+        match TcpStream::connect_timeout(&other.local_addr().unwrap(), timeout) {
+            Err(e) => assert_eq!(e.kind(), io::ErrorKind::PermissionDenied),
+            Ok(_) => eprintln!("Landlock doesn't restrict TCP on this kernel"),
+        }
+        eprintln!("checks passed");
+        // a UDP socket is outside the allowlist: killed
+        let _ = std::net::UdpSocket::bind("127.0.0.1:0");
+        std::process::exit(0);
+    }
+
+    #[test]
+    fn sandbox_allows_tcp_to_the_enrollment_server() {
+        let (status, stderr) = run_child("sandbox_tcp_child");
+        assert!(stderr.contains("checks passed"), "{stderr}");
+        assert_eq!(status.signal(), Some(libc::SIGSYS), "{stderr}");
+    }
+
     /// Like `sandbox_child`, in log mode: a forbidden system call is
     /// logged (once per system call) and carried out.
     #[test]
@@ -456,7 +546,7 @@ mod tests {
         };
         let dir = PathBuf::from(dir);
         crate::node::logging::init();
-        enter(false, true).unwrap();
+        enter(false, true, None).unwrap();
         assert!(fs::read_to_string(dir.join("readable")).is_err());
         // outside the allowlist, so logged and carried out, and then
         // Landlock refuses it
