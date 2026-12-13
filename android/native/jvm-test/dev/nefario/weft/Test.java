@@ -16,20 +16,20 @@ public class Test {
         System.loadLibrary("weft_android");
         String profile = Files.readString(Path.of(args[0]));
 
-        Interface i = Weft.inspect(profile);
+        Interface i = Weft.inspect(profile, null);
         check(i.name.equals("phone"), "name " + i.name);
         check(Arrays.equals(i.addresses, new String[] {"fd00::2/64"}), "addresses " + Arrays.toString(i.addresses));
         check(Arrays.equals(i.routes, new String[] {"fd00::/64", "192.168.1.0/24"}), "routes " + Arrays.toString(i.routes));
         check(i.mtu == 1280, "mtu " + i.mtu);
 
         try {
-            Weft.inspect("this is not TOML");
+            Weft.inspect("this is not TOML", null);
             check(false, "a broken profile is rejected");
         } catch (IllegalArgumentException e) {
             check(e.getMessage().contains("TOML"), "a broken profile is rejected: " + e.getMessage());
         }
         try {
-            Weft.start(profile, -1, new String[] {"192.0.2.53"});
+            Weft.start(profile, null, -1, new String[] {"192.0.2.53"});
             check(false, "no TUN device is rejected");
         } catch (java.io.IOException e) {
             check(true, "no TUN device is rejected: " + e.getMessage());
@@ -37,5 +37,84 @@ public class Test {
         Weft.networkChanged(42, new String[] {"192.0.2.53"});
         Weft.stop(42);
         check(Weft.await(42) == null, "unknown handles do nothing");
+        check(Weft.event(42) == null, "unknown enrollment threads have no events");
+        Weft.stored(42, null);
+        Weft.cancel(42);
+
+        if (args.length > 2) {
+            enroll(args[1]);
+            renew(args[2]);
+        }
+    }
+
+    // Enrolling with a code at the reference server, then the enrollment thread.
+    static void enroll(String invite) throws Exception {
+        try {
+            Weft.readInvite("https://example.com");
+            check(false, "a broken invite is rejected");
+        } catch (IllegalArgumentException e) {
+            check(true, "a broken invite is rejected: " + e.getMessage());
+        }
+        InviteInfo info = Weft.readInvite(invite);
+        check(info.server.startsWith("http://127.0.0.1:") && info.ca != null && info.code, "invite " + info.server);
+
+        Progress p = Weft.enroll(invite, "phone");
+        check(p.state != null && p.url == null && p.error == null, "enrolled with the code");
+        Summary s = Weft.summary(p.state);
+        check(s.name.equals("phone") && s.valid && !s.removed, "summary " + s.name + " " + Arrays.toString(s.addresses));
+        check(s.groups.length == 1 && s.groups[0].equals("staff"), "groups " + Arrays.toString(s.groups));
+
+        String profile = Weft.defaultProfile();
+        Interface i = Weft.inspect(profile, p.state);
+        check(i.name.equals("phone") && i.addresses.length == 2, "an enrolled profile " + Arrays.toString(i.addresses));
+        try {
+            Weft.inspect(profile, null);
+            check(false, "an enrolled profile needs its state");
+        } catch (IllegalArgumentException e) {
+            check(true, "an enrolled profile needs its state: " + e.getMessage());
+        }
+
+        try {
+            Weft.enroll(invite, "phone");
+            check(false, "the code is used up");
+        } catch (java.io.IOException e) {
+            check(true, "the code is used up: " + e.getMessage());
+        }
+
+        long handle = Weft.startEnrollment(profile, p.state);
+        try {
+            Weft.reauth(handle);
+            check(false, "a device enrolled with a code can't sign in again");
+        } catch (java.io.IOException e) {
+            check(true, "a device enrolled with a code can't sign in again: " + e.getMessage());
+        }
+        Progress r = Weft.reauthCode(handle, "ACDEFH");
+        check(r.error != null && !r.again, "no code without signing in: " + r.error);
+        Weft.stopEnrollment(handle);
+        check(Weft.event(handle) == null, "the stopped thread ends");
+        check(Weft.event(handle) == null, "and its handle is gone");
+    }
+
+    // The enrollment thread renews: the app gets the state with the new
+    // key, then the one with the new certificate, and stores each.
+    static void renew(String invite) throws Exception {
+        String state = Weft.enroll(invite, "tablet").state;
+        long notAfter = Weft.summary(state).notAfter;
+        long handle = Weft.startEnrollment(Weft.defaultProfile(), state);
+        int stores = 0;
+        long deadline = System.currentTimeMillis() + 240_000;
+        while (Weft.summary(state).notAfter == notAfter) {
+            check(System.currentTimeMillis() < deadline, "renewed in time");
+            Event e = Weft.event(handle);
+            check(e != null && e.kind == 1, "a state to store");
+            state = e.state;
+            stores++;
+            Weft.stored(handle, null);
+        }
+        check(stores == 2, "renewed: the new key, then the certificate (" + stores + " states)");
+        Interface i = Weft.inspect(Weft.defaultProfile(), state);
+        check(i.name.equals("tablet"), "the renewed state works");
+        Weft.stopEnrollment(handle);
+        check(Weft.event(handle) == null, "stopped");
     }
 }

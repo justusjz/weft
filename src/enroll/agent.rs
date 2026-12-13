@@ -115,7 +115,8 @@ pub fn finish_reauth(
 }
 
 /// The local API's answer to the reauth requests, for every mode the node
-/// runs in.
+/// runs in (not on Android, which has no local API).
+#[cfg(not(target_os = "android"))]
 pub fn api_reauth(
     commands: Option<&Sender<Command>>,
     request: crate::node::api::Request,

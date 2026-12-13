@@ -346,11 +346,20 @@ pub fn config(profile: &str, state: &State) -> Result<Config, String> {
 pub enum Event {
     /// Store this state (replacing the old one), then answer: the thread
     /// waits for it.
-    Store(State, Sender<io::Result<()>>),
+    Store(State, Stored),
     /// A notice for the user.
     Notice(Notice),
     /// The user has to sign in again.
     Reauth,
+}
+
+/// The app's answer to `Event::Store`: whether it stored the state.
+pub struct Stored(Sender<io::Result<()>>);
+
+impl Stored {
+    pub fn answer(self, result: io::Result<()>) {
+        let _ = self.0.send(result);
+    }
 }
 
 /// The enrollment thread of an enrolled profile, with or without a node:
@@ -373,7 +382,7 @@ impl EventStore {
     fn store(&mut self, state: State) -> io::Result<()> {
         let (answer, stored) = bounded(1);
         self.events
-            .send(Event::Store(state.clone(), answer))
+            .send(Event::Store(state.clone(), Stored(answer)))
             .map_err(|_| io::Error::other("the app doesn't take the state"))?;
         stored
             .recv()

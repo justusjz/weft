@@ -2,9 +2,22 @@ package dev.nefario.weft;
 
 // What the Kotlin object Weft declares, for testing the bridge on a host JVM.
 public class Weft {
-    public static native Interface inspect(String profile);
-    public static native long start(String profile, int tunFd, String[] dnsServers) throws java.io.IOException;
+    public static native Interface inspect(String profile, String state);
+    public static native long start(String profile, String state, int tunFd, String[] dnsServers) throws java.io.IOException;
     public static native void networkChanged(long handle, String[] dnsServers);
     public static native void stop(long handle);
     public static native String await(long handle);
+
+    public static native InviteInfo readInvite(String invite);
+    public static native Progress enroll(String invite, String name) throws java.io.IOException;
+    public static native Progress collect(long handle, String code) throws java.io.IOException;
+    public static native void cancel(long handle);
+    public static native Summary summary(String state);
+    public static native String defaultProfile();
+    public static native long startEnrollment(String profile, String state);
+    public static native void stopEnrollment(long handle);
+    public static native Event event(long handle);
+    public static native void stored(long handle, String error);
+    public static native String reauth(long handle) throws java.io.IOException;
+    public static native Progress reauthCode(long handle, String code);
 }
