@@ -347,7 +347,10 @@ fn wait_for_certificate(config: &crate::node::config::Config, loaded: Loaded) ->
     if let Err(e) = link.send(&ToNode::Wait(Box::new(loaded)), &[channel::borrow(&api)]) {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(io::Error::new(e.kind(), format!("can't start the node: {e}")));
+        return Err(io::Error::new(
+            e.kind(),
+            format!("can't start the node: {e}"),
+        ));
     }
     // the node has its own copy
     drop(api);
@@ -357,18 +360,19 @@ fn wait_for_certificate(config: &crate::node::config::Config, loaded: Loaded) ->
     let result = thread::scope(|scope| {
         let link = &link;
         let stopping = &stopping;
-        let spawned = thread::Builder::new()
-            .name("signals".into())
-            .spawn_scoped(scope, move || {
-                for signal in signals.forever() {
-                    if let Signal::Stop(name) = signal {
-                        log::info!(signal = name; "stopping");
-                        stopping.store(true, Ordering::Relaxed);
-                        let _ = link.send(&ToNode::Stop, &[]);
-                        return;
+        let spawned =
+            thread::Builder::new()
+                .name("signals".into())
+                .spawn_scoped(scope, move || {
+                    for signal in signals.forever() {
+                        if let Signal::Stop(name) = signal {
+                            log::info!(signal = name; "stopping");
+                            stopping.store(true, Ordering::Relaxed);
+                            let _ = link.send(&ToNode::Stop, &[]);
+                            return;
+                        }
                     }
-                }
-            });
+                });
         let result = spawned.and_then(|_| serve_waiting(link, enrollment));
         link.close();
         signals_handle.close();
@@ -401,12 +405,13 @@ fn serve_waiting(link: &Link, enrollment: Option<&Path>) -> io::Result<Waited> {
             return Err(io::Error::other("the node sent file descriptors"));
         }
         match message {
-            ToParent::ReloadRequest => link.send(
-                &ToNode::ReloadAnswer(Err(crate::node::WAITING.into())),
-                &[],
-            )?,
+            ToParent::ReloadRequest => {
+                link.send(&ToNode::ReloadAnswer(Err(crate::node::WAITING.into())), &[])?
+            }
             ToParent::Started | ToParent::Reloaded(_) => {
-                return Err(io::Error::other("a message the node can't send while waiting"));
+                return Err(io::Error::other(
+                    "a message the node can't send while waiting",
+                ));
             }
             message @ (ToParent::StoreKey(_) | ToParent::StoreBundle(_)) => {
                 let Some(bundle) = store(link, enrollment, message)? else {
