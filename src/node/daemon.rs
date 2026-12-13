@@ -315,7 +315,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
                             }
                         },
                     };
-                    if let Err(e) = agent::run(agent, Https::new(&roots), store, &commands) {
+                    if let Err(e) = agent::run(agent, Https::new(&roots, None), store, &commands) {
                         log::error!(error:% = e; "enrollment failed");
                     }
                 })

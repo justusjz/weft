@@ -3,14 +3,28 @@
 //! X25519MLKEM768, and checking servers against the root certificates it's
 //! given (normally the system's, see `system_roots`).
 
-use std::{io, sync::Arc, time::Duration};
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use ureq::{
     Agent,
+    config::Config,
+    http::Uri,
     tls::{Certificate, RootCerts, TlsConfig, TlsProvider},
+    unversioned::{
+        resolver::{ResolvedSocketAddrs, Resolver},
+        transport::{DefaultConnector, NextTimeout},
+    },
 };
 
-use crate::enroll::{client::Transport, message::MAX_ANSWER};
+use crate::{
+    enroll::{client::Transport, message::MAX_ANSWER},
+    node::dns,
+};
 
 /// How long a request may take, all in all.
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -29,9 +43,42 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(provider)
 }
 
+/// Host names looked up with our DNS client (see `dns::Blocking`), not the
+/// C library's, which the sandbox doesn't allow.
+#[derive(Debug)]
+struct Lookup(dns::Blocking);
+
+impl Resolver for Lookup {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        _config: &Config,
+        _timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let authority = uri.authority().ok_or(ureq::Error::HostNotFound)?;
+        let port = authority.port_u16().unwrap_or(443);
+        let host = authority.host();
+        let literal = host.trim_start_matches('[').trim_end_matches(']');
+        let addresses = match literal.parse::<IpAddr>() {
+            Ok(ip) => vec![ip],
+            Err(_) => self.0.lookup(host).map_err(ureq::Error::Io)?,
+        };
+        let mut resolved = self.empty();
+        for ip in addresses.into_iter().take(16) {
+            resolved.push(SocketAddr::new(ip, port));
+        }
+        if resolved.is_empty() {
+            return Err(ureq::Error::HostNotFound);
+        }
+        Ok(resolved)
+    }
+}
+
 impl Https {
-    /// A transport that trusts these root certificates (DER).
-    pub fn new(roots: &[Vec<u8>]) -> Https {
+    /// A transport that trusts these root certificates (DER). With
+    /// `lookup`, host names are looked up with it (in the sandbox), else
+    /// with the system's resolver.
+    pub fn new(roots: &[Vec<u8>], lookup: Option<dns::Blocking>) -> Https {
         let roots = roots
             .iter()
             .map(|der| Certificate::from_der(der).to_owned())
@@ -41,14 +88,17 @@ impl Https {
             .unversioned_rustls_crypto_provider(provider())
             .root_certs(RootCerts::Specific(Arc::new(roots)))
             .build();
-        let agent = Agent::config_builder()
+        let config = Agent::config_builder()
             .tls_config(tls)
             .timeout_global(Some(TIMEOUT))
             .max_redirects(0)
             .http_status_as_error(false)
             .user_agent(format!("weft/{}", env!("CARGO_PKG_VERSION")))
-            .build()
-            .new_agent();
+            .build();
+        let agent = match lookup {
+            Some(lookup) => Agent::with_parts(config, DefaultConnector::default(), Lookup(lookup)),
+            None => config.new_agent(),
+        };
         Https { agent }
     }
 }

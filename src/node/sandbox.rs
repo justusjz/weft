@@ -359,10 +359,10 @@ fn tcp_rules(
     rules.insert(libc::SYS_connect, Vec::new());
     rules.insert(libc::SYS_getsockname, Vec::new());
     rules.insert(libc::SYS_getpeername, Vec::new());
-    rules.insert(
-        libc::SYS_ioctl,
-        vec![rule(vec![int_eq(1, libc::FIONBIO as u64)])],
-    );
+    // FIONBIO's type differs between the C libraries
+    #[allow(clippy::unnecessary_cast)]
+    let fionbio = libc::FIONBIO as u64;
+    rules.insert(libc::SYS_ioctl, vec![rule(vec![int_eq(1, fionbio)])]);
     rules
         .get_mut(&libc::SYS_getsockopt)
         .expect("inserted")

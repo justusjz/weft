@@ -172,7 +172,8 @@ pub struct SystemInfo {
 impl SystemInfo {
     /// Read them now, if the configuration has host names (else nothing).
     pub fn read(config: &Config) -> io::Result<SystemInfo> {
-        if !config.has_host_names() {
+        let enrollment = config.enrolled.as_ref().is_some_and(|e| e.server_is_name());
+        if !config.has_host_names() && !enrollment {
             return Ok(SystemInfo::default());
         }
         let path = crate::sys::system::hosts_file();
@@ -188,14 +189,30 @@ impl SystemInfo {
     }
 }
 
-/// The DNS client for host names: the configured servers, or the system's,
-/// and the names in the hosts file.
-fn dns_client(config: &Config, system: &SystemInfo) -> io::Result<dns::Client> {
-    let servers = if config.dns_servers.is_empty() {
+/// The DNS servers to ask: the configured ones, or the system's.
+fn dns_servers(config: &Config, system: &SystemInfo) -> Vec<SocketAddr> {
+    if config.dns_servers.is_empty() {
         system.dns_servers.clone()
     } else {
         config.dns_servers.clone()
-    };
+    }
+}
+
+/// The enrollment thread's lookup of its server's name, in the sandbox
+/// (None if the server is given by its address). Without DNS servers, only
+/// the hosts file: the node runs without the enrollment server for a while.
+pub fn enrollment_lookup(config: &Config, system: &SystemInfo) -> Option<dns::Blocking> {
+    config.enrolled.as_ref().filter(|e| e.server_is_name())?;
+    Some(dns::Blocking::new(
+        dns_servers(config, system),
+        dns::parse_hosts(&system.hosts),
+    ))
+}
+
+/// The DNS client for host names: the configured servers, or the system's,
+/// and the names in the hosts file.
+fn dns_client(config: &Config, system: &SystemInfo) -> io::Result<dns::Client> {
+    let servers = dns_servers(config, system);
     if servers.is_empty() {
         return Err(invalid(format!(
             "[hosts] has host names, but there are no DNS servers: set dns_servers, or configure \

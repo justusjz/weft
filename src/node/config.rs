@@ -236,6 +236,16 @@ pub struct Enrolled {
     pub new_key: Option<Zeroizing<String>>,
 }
 
+impl Enrolled {
+    /// Whether the enrollment server is given by a host name (which the
+    /// node looks up itself, see `dns::Blocking`).
+    pub fn server_is_name(&self) -> bool {
+        crate::enroll::message::server_host_port(&self.bundle.bundle().server).is_some_and(
+            |(host, _)| !host.starts_with('[') && host.parse::<std::net::IpAddr>().is_err(),
+        )
+    }
+}
+
 impl fmt::Debug for Enrolled {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Enrolled")

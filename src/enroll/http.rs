@@ -380,7 +380,7 @@ mod tests {
             ca: Some(anchor.public_key.fingerprint()),
             code: Some(code),
         };
-        let mut client = Client::new(Https::new(&[]));
+        let mut client = Client::new(Https::new(&[], None));
         let enrollment = client
             .enroll(
                 &invite,

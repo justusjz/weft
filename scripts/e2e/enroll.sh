@@ -8,17 +8,33 @@
 #
 #   cargo build --release
 #   unshare -Urn scripts/e2e/enroll.sh target/release/weft
+#
+# With SERVER_NAME set, the server is reached by that name, from a hosts
+# file mounted over /etc/hosts (needs a mount namespace: unshare -Urnm).
 set -e
 BIN=$(realpath "$1")
 WORK=$(mktemp -d)
 cd "$WORK"
+
+HOST=10.9.0.1
+SAN=IP:10.9.0.1
+if [ -n "$SERVER_NAME" ]; then
+  printf "127.0.0.1 localhost\n10.9.0.1 %s\n" "$SERVER_NAME" > hosts
+  mount --bind hosts /etc/hosts
+  # weft enroll uses the C library: only the file (systemd-resolved, if
+  # nsswitch.conf asks it, wouldn't see it)
+  echo "hosts: files" > nsswitch.conf
+  mount --bind nsswitch.conf /etc/nsswitch.conf
+  HOST=$SERVER_NAME
+  SAN="DNS:$SERVER_NAME,IP:10.9.0.1"
+fi
 
 # TLS for the server at 10.9.0.1, from a test CA the device trusts
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout tls-ca.key \
   -out tls-ca.pem -days 2 -subj "/CN=e2e TLS CA" 2>/dev/null
 openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout tls.key \
   -out tls.csr -subj "/CN=10.9.0.1" 2>/dev/null
-printf "subjectAltName=IP:10.9.0.1\nbasicConstraints=CA:FALSE\n" > tls.ext
+printf "subjectAltName=%s\nbasicConstraints=CA:FALSE\n" "$SAN" > tls.ext
 openssl x509 -req -in tls.csr -CA tls-ca.pem -CAkey tls-ca.key -CAcreateserial \
   -out tls.pem -days 2 -extfile tls.ext 2>/dev/null
 export SSL_CERT_FILE="$WORK/tls-ca.pem"
@@ -29,7 +45,7 @@ export SSL_CERT_FILE="$WORK/tls-ca.pem"
   --addresses fd00::1/64,10.42.0.1/24 --groups infra >/dev/null 2>&1
 
 cat > server.toml <<CONF
-url = "https://10.9.0.1:8443"
+url = "https://$HOST:8443"
 listen = "10.9.0.1:8443"
 tls_certificate = "$WORK/tls.pem"
 tls_key = "$WORK/tls.key"

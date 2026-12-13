@@ -77,10 +77,14 @@ fn run_node() -> io::Result<()> {
     let config = loaded.config()?;
     logging::set_level(config.log_level);
     // an enrolled node talks to the enrollment server, with the system's
-    // root certificates, read before the sandbox
+    // root certificates, read before the sandbox, and looks up its name
+    // itself
     let agent = config.enrolled.as_ref().map(Agent::new).transpose()?;
     let https = match agent {
-        Some(_) => Some(Https::new(&https::system_roots()?)),
+        Some(_) => Some(Https::new(
+            &https::system_roots()?,
+            crate::node::enrollment_lookup(&config, &loaded.system),
+        )),
         None => None,
     };
     // the parent warned already if memory isn't locked

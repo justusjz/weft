@@ -618,6 +618,138 @@ pub fn receive(sockets: &[Arc<UdpSocket>], replies: &Sender<DnsReply>, stop: &St
     }
 }
 
+/// A blocking lookup, for the one name the enrollment thread needs (its
+/// server's): the hosts file, then the servers in turn, A and AAAA in
+/// parallel, each try waiting [`TRY_TIMEOUT`]. Its sockets are created
+/// before the sandbox.
+#[derive(Debug)]
+pub struct Blocking {
+    hosts: HashMap<String, Vec<IpAddr>>,
+    servers: Vec<SocketAddr>,
+    v4: Option<UdpSocket>,
+    v6: Option<UdpSocket>,
+}
+
+/// How long one receive waits, so that a try ends in time.
+const BLOCKING_POLL: Duration = Duration::from_millis(250);
+
+impl Blocking {
+    pub fn new(servers: Vec<SocketAddr>, hosts: HashMap<String, Vec<IpAddr>>) -> Blocking {
+        let socket = |any: IpAddr| {
+            let needed = servers.iter().any(|s| s.is_ipv4() == any.is_ipv4());
+            needed
+                .then(|| UdpSocket::bind(SocketAddr::new(any, 0)).ok())
+                .flatten()
+                .filter(|s| s.set_read_timeout(Some(BLOCKING_POLL)).is_ok())
+        };
+        Blocking {
+            v4: socket(Ipv4Addr::UNSPECIFIED.into()),
+            v6: socket(Ipv6Addr::UNSPECIFIED.into()),
+            hosts,
+            servers,
+        }
+    }
+
+    /// The addresses of `name`.
+    pub fn lookup(&self, name: &str) -> io::Result<Vec<IpAddr>> {
+        let name = name.to_ascii_lowercase();
+        if let Some(addresses) = self.hosts.get(&name) {
+            return Ok(addresses.clone());
+        }
+        if !is_valid_name(&name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{name}: not a valid host name"),
+            ));
+        }
+        let mut last = io::Error::other(format!(
+            "{name}: not in the hosts file, and there are no DNS servers: set dns_servers, or \
+             configure the system's ({})",
+            crate::sys::system::DNS_SETTINGS
+        ));
+        for server in &self.servers {
+            let socket = if server.is_ipv4() { &self.v4 } else { &self.v6 };
+            let Some(socket) = socket else {
+                continue;
+            };
+            match self.ask(socket, *server, &name) {
+                Ok(addresses) => return Ok(addresses),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(e),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    fn ask(&self, socket: &UdpSocket, server: SocketAddr, name: &str) -> io::Result<Vec<IpAddr>> {
+        let mut pending: Vec<(u16, u16)> = Vec::new();
+        for qtype in [TYPE_A, TYPE_AAAA] {
+            let mut id = [0; 2];
+            SystemRandom::new()
+                .fill(&mut id)
+                .map_err(|_| io::Error::other("no randomness"))?;
+            let id = u16::from_be_bytes(id);
+            socket.send_to(&encode_query(id, name, qtype), server)?;
+            pending.push((id, qtype));
+        }
+        let deadline = Instant::now() + TRY_TIMEOUT;
+        let mut addresses = Vec::new();
+        let mut buf = vec![0; usize::from(UDP_SIZE)];
+        while !pending.is_empty() {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{name}: no answer from {server}"),
+                ));
+            }
+            let len = match socket.recv_from(&mut buf) {
+                Ok((len, from)) if from == server => len,
+                Ok(_) => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let reply = &buf[..len];
+            let mut answered = None;
+            for (i, &(id, qtype)) in pending.iter().enumerate() {
+                match parse_response(reply, id, name, qtype) {
+                    Ok(found) => {
+                        addresses.extend(found);
+                        answered = Some(i);
+                        break;
+                    }
+                    Err(ReplyError::Ignored) => {}
+                    Err(ReplyError::NoSuchName) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!("{name}: no such name"),
+                        ));
+                    }
+                    Err(ReplyError::Failed(e)) => {
+                        return Err(io::Error::other(format!("{name}: {server}: {e}")));
+                    }
+                }
+            }
+            if let Some(i) = answered {
+                pending.remove(i);
+            }
+        }
+        if addresses.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{name}: no addresses"),
+            ));
+        }
+        Ok(addresses)
+    }
+}
+
 #[cfg(test)]
 pub mod tests {
     use std::{net::UdpSocket, thread};
@@ -1021,5 +1153,29 @@ pub mod tests {
         client.set_servers(vec![], Instant::now());
         client.send(3, "lh.example.org", 1).unwrap();
         assert!(drive(&mut client, &replies, 1)[0].result.is_ok());
+    }
+
+    #[test]
+    fn blocking_lookup() {
+        let v4: IpAddr = "192.0.2.1".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        let (refusing, _) = server(None, true);
+        let (answering, _) = server(Some((v4, v6)), false);
+        let (missing, _) = server(None, false);
+        let hosts = parse_hosts("192.0.2.9 fixed.example\n");
+        let lookup = Blocking::new(vec![refusing, answering], hosts.clone());
+        assert_eq!(
+            lookup.lookup("Fixed.Example").unwrap(),
+            ["192.0.2.9".parse::<IpAddr>().unwrap()]
+        );
+        let mut got = lookup.lookup("lh.example.org").unwrap();
+        got.sort();
+        assert_eq!(got, [v4, v6]);
+        // twice: replies of the first are ignored
+        assert_eq!(lookup.lookup("lh.example.org").unwrap().len(), 2);
+        let lookup = Blocking::new(vec![missing], hosts);
+        let e = lookup.lookup("nope.example").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        assert!(lookup.lookup("not a name").is_err());
     }
 }

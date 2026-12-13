@@ -119,7 +119,7 @@ pub fn enroll(args: EnrollArgs) -> io::Result<()> {
     let name = args.name.unwrap_or_else(hostname);
     let key =
         SigningKey::generate_for(args.algorithm).map_err(|e| io::Error::other(format!("{e:?}")))?;
-    let mut client = Client::new(Https::new(&system_roots()?));
+    let mut client = Client::new(Https::new(&system_roots()?, None));
     let failed = |e: Error| io::Error::other(format!("enrollment failed: {e}"));
     let mut progress = client
         .enroll(&invite, key, &name, platform(), now())
