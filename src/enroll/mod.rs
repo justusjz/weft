@@ -10,7 +10,9 @@
 //! - `http`: the reference server's HTTP (not on Android).
 //! - `reference`: the reference server, `weft server` (not on Android).
 //! - `cli`: `weft enroll` and `weft server`.
+//! - `agent`: the enrolled node's thread that polls and renews.
 
+pub mod agent;
 #[cfg(not(target_os = "android"))]
 pub mod cli;
 pub mod client;

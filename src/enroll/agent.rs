@@ -1,0 +1,462 @@
+//! The enrollment thread of an enrolled node: polls the server for new
+//! bundles every `poll_interval`, renews the certificate with a new key at
+//! `renew_after`, and hands what it gets to a `Store`, which stores it and
+//! has the node apply it (with the sandbox, the parent does that; see
+//! `node::privsep`). Everything it hands over has passed the client's
+//! checks; the store may check again.
+//!
+//! Timing (see "Timing" in docs/enrollment.md): up to 10% random delay
+//! on every poll and renewal; after an error, retries after a minute,
+//! doubling up to the poll interval (at most an hour).
+
+use std::{io, time::Duration};
+
+use aws_lc_rs::rand;
+use crossbeam_channel::{Receiver, RecvTimeoutError};
+
+use crate::{
+    controlplane::sign::SigningKey,
+    enroll::{
+        client::{Client, Device, Error, Transport, Update},
+        message::{ErrorCode, SignedBundle},
+    },
+    node::{config::Enrolled, files, now},
+};
+
+const MIN_POLL: u64 = 60;
+const FIRST_RETRY: u64 = 60;
+const MAX_RETRY: u64 = 3600;
+
+/// Where the thread's results go.
+pub trait Store: Send {
+    /// Store a renewal's new key, before it's sent to the server.
+    fn new_key(&mut self, key: &SigningKey) -> io::Result<()>;
+    /// Store a new bundle (checked), and apply it. If its certificate is
+    /// for the new key, that's the key from now on; if it's a removal,
+    /// the node stops.
+    fn bundle(&mut self, bundle: &SignedBundle) -> io::Result<()>;
+}
+
+/// Stores in the enrollment's state directory (see `enroll::state`), then
+/// calls `apply` (with true for a removal).
+pub struct FileStore<F> {
+    pub dir: std::path::PathBuf,
+    pub apply: F,
+}
+
+impl<F: FnMut(bool) -> io::Result<()> + Send> Store for FileStore<F> {
+    fn new_key(&mut self, key: &SigningKey) -> io::Result<()> {
+        crate::enroll::state::store_new_key(&self.dir, key)
+    }
+
+    fn bundle(&mut self, bundle: &SignedBundle) -> io::Result<()> {
+        crate::enroll::state::store_bundle(&self.dir, bundle)?;
+        (self.apply)(bundle.bundle().network.is_none())
+    }
+}
+
+/// Tells the thread to stop.
+pub enum Command {
+    Stop,
+}
+
+/// The thread's state, from an enrolled node's configuration (made before
+/// the node takes it).
+pub struct Agent {
+    dir: std::path::PathBuf,
+    key: SigningKey,
+    new_key: Option<SigningKey>,
+    bundle: SignedBundle,
+    /// When to poll next, and to renew (Unix seconds, with random delay).
+    poll_at: u64,
+    renew_at: u64,
+    /// After an error: seconds until the next try, doubled each time.
+    retry: Option<u64>,
+    /// Notices up to this ID were shown.
+    shown: u64,
+    /// The user has to sign in again (logged once).
+    reauth: bool,
+    /// The bundle's expiry was reported.
+    expired: bool,
+}
+
+/// Up to 10% of `seconds`, at random.
+fn jitter(seconds: u64) -> u64 {
+    let mut bytes = [0; 8];
+    rand::fill(&mut bytes).expect("system randomness unavailable");
+    u64::from_le_bytes(bytes) % (seconds / 10 + 1)
+}
+
+fn decode(text: &str) -> io::Result<SigningKey> {
+    files::decode_key(files::LABEL_PRIVATE_KEY, text)
+}
+
+impl Agent {
+    pub fn new(enrolled: &Enrolled) -> io::Result<Agent> {
+        Agent::new_at(enrolled, now())
+    }
+
+    /// The enrollment's state directory.
+    pub fn dir(&self) -> &std::path::Path {
+        &self.dir
+    }
+
+    fn new_at(enrolled: &Enrolled, now: u64) -> io::Result<Agent> {
+        let mut state = Agent {
+            dir: enrolled.dir.clone(),
+            key: decode(&enrolled.key)?,
+            new_key: enrolled.new_key.as_ref().map(|k| decode(k)).transpose()?,
+            bundle: enrolled.bundle.clone(),
+            poll_at: 0,
+            renew_at: 0,
+            retry: None,
+            shown: enrolled
+                .bundle
+                .bundle()
+                .notices
+                .iter()
+                .map(|n| n.id)
+                .max()
+                .unwrap_or(0),
+            reauth: false,
+            expired: false,
+        };
+        state.schedule(now);
+        // soon after starting, to catch up
+        state.poll_at = now + jitter(10 * MIN_POLL);
+        if state.new_key.is_some() {
+            // a renewal from before a restart: finish it
+            state.renew_at = state.poll_at;
+        }
+        Ok(state)
+    }
+
+    fn poll_interval(&self) -> u64 {
+        self.bundle
+            .bundle()
+            .network
+            .as_ref()
+            .map_or(MAX_RETRY, |n| n.poll_interval)
+            .max(MIN_POLL)
+    }
+
+    /// Plan the next poll and renewal from the current bundle.
+    fn schedule(&mut self, now: u64) {
+        let interval = self.poll_interval();
+        self.poll_at = now + interval + jitter(interval);
+        let network = self.bundle.bundle().network.as_ref();
+        let renew_after = network.map_or(u64::MAX, |n| n.renew_after);
+        let lifetime = network.map_or(0, |n| {
+            let tbs = n.certificate.tbs();
+            tbs.not_after.saturating_sub(tbs.issued_at)
+        });
+        self.renew_at = renew_after.saturating_add(jitter(lifetime / 2));
+    }
+
+    fn device(&self) -> Device<'_> {
+        Device {
+            key: &self.key,
+            new_key: self.new_key.as_ref(),
+            bundle: &self.bundle,
+        }
+    }
+
+    /// When the next request is due.
+    fn next(&self) -> u64 {
+        if self.reauth {
+            // no renewals until the user signed in again
+            return self.poll_at;
+        }
+        self.poll_at.min(self.renew_at)
+    }
+
+    fn failed(&mut self, e: &Error, now: u64) {
+        let retry = match e {
+            Error::Server {
+                error: ErrorCode::Busy,
+                retry_after: Some(after),
+                ..
+            } => *after,
+            _ => self.retry.map_or(FIRST_RETRY, |r| r * 2),
+        }
+        .min(self.poll_interval().min(MAX_RETRY));
+        self.retry = Some(retry);
+        crate::limited!(log::Level::Warn, error:% = e, retry = retry; "enrollment server");
+        let at = now + retry + jitter(retry);
+        self.poll_at = self.poll_at.max(at);
+        self.renew_at = self.renew_at.max(at);
+    }
+
+    /// A new bundle was stored: adopt it.
+    fn adopt(&mut self, bundle: SignedBundle, now: u64) {
+        let certified = bundle
+            .bundle()
+            .network
+            .as_ref()
+            .map(|n| n.certificate.tbs().public_key.clone());
+        if let Some(new_key) = self.new_key.take() {
+            if certified.as_ref() == Some(new_key.public_key()) {
+                self.key = new_key;
+                log::info!("renewed the certificate, with a new key");
+            } else {
+                self.new_key = Some(new_key);
+            }
+        }
+        for notice in &bundle.bundle().notices {
+            if notice.id > self.shown {
+                log::warn!(text = notice.text.as_str(); "notice from the enrollment server");
+                self.shown = notice.id;
+            }
+        }
+        self.bundle = bundle;
+        self.retry = None;
+        self.expired = false;
+        self.schedule(now);
+    }
+}
+
+/// Run until told to stop, or the device was removed.
+pub fn run(
+    mut state: Agent,
+    transport: impl Transport,
+    mut store: impl Store,
+    commands: &Receiver<Command>,
+) -> io::Result<()> {
+    let mut client = Client::new(transport);
+    loop {
+        let wait = state.next().saturating_sub(now());
+        match commands.recv_timeout(Duration::from_secs(wait)) {
+            Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if !state.step(&mut client, &mut store, now())? {
+            return Ok(());
+        }
+    }
+}
+
+impl Agent {
+    /// Do what's due at `now`. False once the device was removed.
+    fn step<T: Transport>(
+        &mut self,
+        client: &mut Client<T>,
+        store: &mut impl Store,
+        now: u64,
+    ) -> io::Result<bool> {
+        if now > self.bundle.bundle().expires && !self.expired {
+            self.expired = true;
+            log::warn!(
+                "the network's configuration expired: the enrollment server hasn't been reached \
+                 for days, or someone keeps it from this device"
+            );
+        }
+        if now < self.next() {
+            return Ok(true);
+        }
+        let result = if now >= self.renew_at && !self.reauth {
+            if self.new_key.is_none() {
+                let algorithm = self.key.public_key().algorithm();
+                let key = SigningKey::generate_for(algorithm).expect("a known algorithm");
+                if let Err(e) = store.new_key(&key) {
+                    log::error!(error:% = e; "can't store the new key, not renewing");
+                    self.failed(&Error::Transport(e.to_string()), now);
+                    return Ok(true);
+                }
+                self.new_key = Some(key);
+            }
+            client.renew(&self.device(), now)
+        } else {
+            client.poll(&self.device(), now)
+        };
+        match result {
+            Ok(Update::Unchanged) => {
+                self.retry = None;
+                let interval = self.poll_interval();
+                self.poll_at = now + interval + jitter(interval);
+            }
+            Ok(Update::Bundle(bundle)) => {
+                if let Err(e) = store.bundle(&bundle) {
+                    log::error!(error:% = e; "can't store the network's new configuration");
+                    self.failed(&Error::Transport(e.to_string()), now);
+                    return Ok(true);
+                }
+                self.reauth = false;
+                self.adopt(bundle, now);
+            }
+            Ok(Update::Reauth) => {
+                if !self.reauth {
+                    self.reauth = true;
+                    log::warn!(
+                        server = self.bundle.bundle().server.as_str();
+                        "sign in again to stay in the network (the current certificate stays \
+                         valid until it expires)"
+                    );
+                }
+                let interval = self.poll_interval();
+                self.poll_at = now + interval + jitter(interval);
+            }
+            Ok(Update::Removed(bundle)) => {
+                log::error!("the enrollment server removed this device from the network");
+                store.bundle(&bundle)?;
+                return Ok(false);
+            }
+            Err(e) => self.failed(&e, now),
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::enroll::{
+        client::{
+            Enrollment,
+            tests::{Direct, Shared, setup, user},
+        },
+        message::Invite,
+    };
+    use std::path::PathBuf;
+
+    #[derive(Default)]
+    struct Memory {
+        new_keys: Vec<crate::controlplane::sign::PublicKey>,
+        bundles: Vec<SignedBundle>,
+    }
+
+    impl Store for &mut Memory {
+        fn new_key(&mut self, key: &SigningKey) -> io::Result<()> {
+            self.new_keys.push(key.public_key().clone());
+            Ok(())
+        }
+
+        fn bundle(&mut self, bundle: &SignedBundle) -> io::Result<()> {
+            self.bundles.push(bundle.clone());
+            Ok(())
+        }
+    }
+
+    fn enroll(shared: &Shared, invite: &Invite, now: u64) -> Enrolled {
+        let mut client = Client::new(Direct(shared.clone()));
+        let Enrollment::Pending(pending) = client
+            .enroll(invite, SigningKey::generate(), "laptop", "linux", now)
+            .unwrap()
+        else {
+            panic!()
+        };
+        let code = {
+            let (server, _) = &mut *shared.borrow_mut();
+            server.signed_in(&pending.enrollment, user(), now).unwrap()
+        };
+        let bundle = client.collect(&pending, Some(&code), now).unwrap().unwrap();
+        Enrolled {
+            dir: PathBuf::new(),
+            bundle,
+            key: files::encode_key(files::LABEL_PRIVATE_KEY, &pending.key),
+            new_key: None,
+        }
+    }
+
+    /// Step through `[from, to)` in minutes, with the server's clock along.
+    fn run_until(
+        state: &mut Agent,
+        client: &mut Client<Direct>,
+        shared: &Shared,
+        store: &mut Memory,
+        from: u64,
+        to: u64,
+    ) -> bool {
+        for now in (from..to).step_by(60) {
+            shared.borrow_mut().1 = now;
+            if !state.step(client, &mut &mut *store, now).unwrap() {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn polls_and_renews() {
+        let start = 1_000_000;
+        let (shared, invite) = setup(start);
+        let enrolled = enroll(&shared, &invite, start);
+        let mut state = Agent::new_at(&enrolled, start).unwrap();
+        let mut client = Client::new(Direct(shared.clone()));
+        let mut store = Memory::default();
+
+        // the certificate lives a day: renewed after half of it
+        let day = 86400;
+        assert!(run_until(
+            &mut state,
+            &mut client,
+            &shared,
+            &mut store,
+            start,
+            start + day
+        ));
+        assert_eq!(store.new_keys.len(), 1);
+        assert!(!store.bundles.is_empty());
+        let renewed = store.bundles.last().unwrap();
+        let certificate = &renewed.bundle().network.as_ref().unwrap().certificate;
+        assert_eq!(
+            &certificate.tbs().public_key,
+            &store.new_keys[0]
+        );
+        assert_eq!(state.key.public_key(), &store.new_keys[0]);
+        assert!(state.new_key.is_none());
+
+        // and keeps renewing
+        assert!(run_until(
+            &mut state,
+            &mut client,
+            &shared,
+            &mut store,
+            start + day,
+            start + 3 * day
+        ));
+        assert!(store.new_keys.len() >= 3);
+        assert!(!state.expired);
+
+        // until removed
+        {
+            let (server, now) = &mut *shared.borrow_mut();
+            let id = *server.devices().next().unwrap().0;
+            server.remove(id, *now);
+        }
+        assert!(!run_until(
+            &mut state,
+            &mut client,
+            &shared,
+            &mut store,
+            start + 3 * day,
+            start + 4 * day
+        ));
+        assert!(store.bundles.last().unwrap().bundle().network.is_none());
+    }
+
+    #[test]
+    fn backs_off_and_reports_expiry() {
+        let start = 1_000_000;
+        let (shared, invite) = setup(start);
+        let enrolled = enroll(&shared, &invite, start);
+        let mut state = Agent::new_at(&enrolled, start).unwrap();
+        struct Down(u32);
+        impl Transport for &mut Down {
+            fn post(&mut self, _: &str, _: &[u8]) -> Result<Vec<u8>, String> {
+                self.0 += 1;
+                Err("down".into())
+            }
+        }
+        let mut down = Down(0);
+        let mut client = Client::new(&mut down);
+        let mut store = Memory::default();
+        for now in (start..start + 4 * 86400).step_by(60) {
+            assert!(state.step(&mut client, &mut &mut store, now).unwrap());
+        }
+        // 1, 2, 4, ... minutes, then hourly (the poll interval)
+        assert!((96..110).contains(&down.0), "{}", down.0);
+        assert!(state.expired);
+        // the renewal's key stays, for the next try
+        assert_eq!(store.new_keys.len(), 1);
+    }
+}

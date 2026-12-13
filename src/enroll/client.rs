@@ -375,7 +375,7 @@ fn first_bundle(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         controlplane::cert::TrustAnchor,
@@ -383,9 +383,9 @@ mod tests {
     };
     use std::{cell::RefCell, rc::Rc};
 
-    const URL: &str = "https://weft.example.com";
+    pub(crate) const URL: &str = "https://weft.example.com";
 
-    struct Allow;
+    pub(crate) struct Allow;
 
     impl Directory for Allow {
         fn check(&mut self, _user: &str) -> Check {
@@ -393,10 +393,10 @@ mod tests {
         }
     }
 
-    type Shared = Rc<RefCell<(Server<Allow>, u64)>>;
+    pub(crate) type Shared = Rc<RefCell<(Server<Allow>, u64)>>;
 
     /// The server itself, with its own clock.
-    struct Direct(Shared);
+    pub(crate) struct Direct(pub(crate) Shared);
 
     impl Transport for Direct {
         fn post(&mut self, url: &str, body: &[u8]) -> Result<Vec<u8>, String> {
@@ -412,7 +412,7 @@ mod tests {
         }
     }
 
-    fn setup(server_clock: u64) -> (Shared, Invite) {
+    pub(crate) fn setup(server_clock: u64) -> (Shared, Invite) {
         let ca = SigningKey::generate();
         let anchor = TrustAnchor {
             public_key: ca.public_key().clone(),
@@ -441,7 +441,7 @@ mod tests {
         (Rc::new(RefCell::new((server, server_clock))), invite)
     }
 
-    fn user() -> User {
+    pub(crate) fn user() -> User {
         User {
             id: "alice".into(),
             display: "alice".into(),

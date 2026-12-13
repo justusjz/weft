@@ -19,6 +19,10 @@ use super::{
     invalid, logging,
 };
 use crate::{
+    enroll::{
+        agent::{self, Agent, FileStore},
+        https::{self, Https},
+    },
     sys::{
         self,
         signals::{Signal, Signals},
@@ -213,6 +217,11 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     // everything from the file system the node needs, now
     config.finish_renewal();
     config.read_files(files::read_secret)?;
+    let agent = config.enrolled.as_ref().map(Agent::new).transpose()?;
+    let roots = match agent {
+        Some(_) => https::system_roots()?,
+        None => Vec::new(),
+    };
     let system = SystemInfo::read(&config)?;
     let prepared = Prepared::new(config, &system, Tun::Create)?;
     let device = DeviceSettings::new(prepared.tun_name().into(), prepared.config());
@@ -279,11 +288,35 @@ fn run_node(config_path: &Path) -> io::Result<()> {
                         })
                     })
             });
+        let (stop_agent, commands) = crossbeam_channel::bounded(1);
+        let spawned = spawned.and_then(|_| match agent {
+            Some(agent) => thread::Builder::new()
+                .name("enroll".into())
+                .spawn_scoped(scope, move || {
+                    let store = FileStore {
+                        dir: agent.dir().to_owned(),
+                        apply: |removed| {
+                            if removed {
+                                node.stop();
+                                Ok(())
+                            } else {
+                                reload_now()
+                            }
+                        },
+                    };
+                    if let Err(e) = agent::run(agent, Https::new(&roots), store, &commands) {
+                        log::error!(error:% = e; "enrollment failed");
+                    }
+                })
+                .map(|_| ()),
+            None => Ok(()),
+        });
         // stopped by a signal, or by an error; either way (or if a thread
-        // didn't start), the signal and API threads are done
+        // didn't start), the other threads are done
         let result = spawned.and_then(|_| node.wait());
         signals_handle.close();
         api_handle.close();
+        let _ = stop_agent.send(agent::Command::Stop);
         result
     })
 }

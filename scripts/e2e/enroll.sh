@@ -65,6 +65,7 @@ cat > dev.toml <<CONF
 listen = "[::]:4242"
 enrollment = "$WORK/dev"
 lock_memory = false
+sandbox = ${DEV_SANDBOX:-true}
 local_api = "$WORK/dev.sock"
 
 [[inbound]]
@@ -92,7 +93,8 @@ inb "$BIN" enroll "$INVITE" --state "$WORK/dev" --yes
 "$BIN" print "$WORK/dev/bundle" | head -4
 "$BIN" server devices --config server.toml
 
-inb "$BIN" run --config dev.toml 2>dev.log &
+# not through inb: $! has to be the node, not a subshell
+nsenter -t $BPID -n -- "$BIN" run --config dev.toml 2>dev.log &
 DEV=$!
 sleep 1
 # the device finds the lighthouse through the bundle's hosts
