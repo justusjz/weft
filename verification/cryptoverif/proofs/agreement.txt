@@ -1,0 +1,6 @@
+proof {
+  remove_assign binder pk; remove_assign binder sk;
+  crypto uf_cma_corrupt(sign) s;
+  simplify;
+  success
+}

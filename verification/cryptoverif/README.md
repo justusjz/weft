@@ -1,0 +1,111 @@
+# CryptoVerif models of the handshake
+
+Computational proofs of the handshake with
+[CryptoVerif](https://bblanchet.github.io/CryptoVerif/) 2.13. They complement
+the Tamarin model in `../weft.spthy`: Tamarin checks the protocol logic in
+more detail (CA, certificates, PSK modes), while these models check the
+computational assumptions behind key secrecy.
+
+**Status:** these models describe the *proposed* key schedule of the new XOR
+suites, not the suites that are implemented today (which use
+`HKDF-Extract("weft v1" [|| psk], ss_1 || ... || ss_n)`). They will be
+updated together with the specification of the new suites.
+
+## The key schedule
+
+```
+th = H(m1, m2)
+K  = HMAC_H(ss_1, 1 || th) xor ... xor HMAC_H(ss_n, n || th) [xor HMAC_H(psk, 0xFF || th)]
+data keys = HKDF-Expand_H(K, label || th)
+```
+
+The models stop at `K`. The data keys are one more use of the HMAC PRF, keyed
+by `K` (for outputs up to the hash length, HKDF-Expand is a single truncated
+HMAC call), so this requires that `K` is used for nothing else.
+
+## What is proved
+
+For each choice of the one component assumed secure (the m4 macro `GOOD`),
+with the secrets of all other components given to the adversary:
+
+| `GOOD` | Assumption | CryptoVerif library |
+|---|---|---|
+| `KEM` | the KEM is IND-CPA, HMAC is a PRF | `pq` (post-quantum sound) |
+| `DH`  | nnPRF-ODH for HMAC keyed by `g^xy` | `default` (classical) |
+| `PSK` | HMAC is a PRF | `pq` (post-quantum sound) |
+
+the following are proved:
+
+- **Key secrecy** of the initiator's and of the responder's key, as
+  real-or-random over all fresh sessions at once, including forward secrecy
+  and key-compromise impersonation.
+- **Injective agreement** in both directions. If an initiator accepts with
+  an uncorrupted peer, that peer ran exactly one session with the same
+  message 1 and body (including its parameter choice). If a responder
+  accepts with an uncorrupted peer, that peer accepted exactly once with the
+  same messages and the same key.
+
+The signatures are assumed EUF-CMA (malleable signatures are allowed), the
+transcript hash collision resistant (a keyed family with a public key), and
+the usual statistical collision bounds hold for fresh exponents, KEM keys and
+ciphertexts. No proof uses a random oracle; the `pq` library contains no
+random oracle, ideal cipher or Diffie-Hellman assumptions (Blanchet and
+Jacomme, CSF 2024).
+
+A suite with several KEMs is covered by `GOOD=KEM`: the secure KEM is the
+modelled one, the others are part of what the adversary knows. A handshake
+without a PSK is covered by the runs in which the PSK is given to the
+adversary, as it can then compute that term itself.
+
+**Freshness.** The adversary may corrupt any principal's signing key at any
+time. A session's key must stay secret if its peer was not corrupted when it
+accepted, or if it is matched (an honest partner session has the same
+message 1 and body). The keys of all other sessions are given to the
+adversary.
+
+One kind of responder session is neither tested nor revealed: the initiator's
+key is corrupted, message 1 comes from an honest initiator, and the session is
+not matched. Claiming it secret would need an IND-1CCA KEM, and it only
+matters if the responder's signing key is compromised as well, in which case
+the adversary can impersonate the responder anyway.
+
+**PSK.** With `GOOD=PSK` the proofs show that an adversary without the PSK
+learns nothing about fresh keys, even with all KEMs and Diffie-Hellman
+broken; these proofs need no signature assumption. The adversary there is an
+outsider: a compromised node of the same network knows the network-wide PSK,
+and against it only the `KEM` and `DH` results apply.
+
+## Models
+
+- `handshake.m4.ocv`: any number of honest principals, each running any
+  number of initiator and responder sessions (including with itself), and
+  any number of adversary-controlled peers.
+- `handshake_two_party.m4.ocv`: one honest initiator identity A and one
+  honest responder identity B. Same properties, simpler games and tighter
+  bounds.
+
+`proofs/` contains the proof scripts that are substituted for `PROOF`. The
+PSK secrecy proofs are found automatically. The scripts refer to some names
+that CryptoVerif generates (e.g. `u_159` in `kem_secret_r.txt`), so changes
+to a model can require adjusting them.
+
+## Not modelled
+
+- Certificates and the CA: identities are the signature public keys.
+- The hybrid signature (ML-DSA and Ed25519): one abstract EUF-CMA scheme.
+- The three HMACs are separate functions, as their keys have different
+  types. In the implementation they are the same `HMAC_H`, and the tags 1,
+  2, ..., `0xFF` keep their inputs distinct.
+- Leakage of ephemeral state, cookies, the data phase and Close.
+
+## Running
+
+Build CryptoVerif 2.13 (it needs OCaml), then:
+
+```
+CRYPTOVERIF_DIR=/path/to/cryptoverif2.13 ./run.sh
+```
+
+This runs all proofs (about 20 seconds) and two sanity checks per model,
+which must fail: with the secrets of every component given to the adversary,
+key secrecy must not be provable.
