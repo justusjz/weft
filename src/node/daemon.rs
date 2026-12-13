@@ -30,6 +30,7 @@ use crate::{
     enroll::{
         agent::{self, Agent, FileStore},
         https::{self, Https},
+        message::SignedBundle,
     },
     sys::{
         self,
@@ -219,12 +220,19 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     protect_memory(config.lock_memory, false)?;
     log::warn!("no sandbox (sandbox = false): only for debugging");
     let mut signals = Signals::new()?;
-    // before the TUN device: a node already listening there fails the
-    // start
-    let api = sys::api::Listener::bind(&config.local_api)?;
     // everything from the file system the node needs, now
     config.finish_renewal();
     config.read_files(files::read_secret)?;
+    // an enrolled node whose certificate expired waits for a new one
+    if crate::node::must_wait(&config) {
+        if !wait_for_certificate(&config)? {
+            return Ok(());
+        }
+        config = reload(config_path)?;
+    }
+    // before the TUN device: a node already listening there fails the
+    // start
+    let api = sys::api::Listener::bind(&config.local_api)?;
     let agent = config.enrolled.as_ref().map(Agent::new).transpose()?;
     let roots = match agent {
         Some(_) => https::system_roots()?,
@@ -305,8 +313,8 @@ fn run_node(config_path: &Path) -> io::Result<()> {
                 .spawn_scoped(scope, move || {
                     let store = FileStore {
                         dir: agent.dir().to_owned(),
-                        apply: |removed| {
-                            if removed {
+                        apply: |bundle: &SignedBundle| {
+                            if bundle.bundle().network.is_none() {
                                 removal.store(true, Ordering::Relaxed);
                                 node.stop();
                                 Ok(())
@@ -336,6 +344,69 @@ fn run_node(config_path: &Path) -> io::Result<()> {
         }
         Ok(())
     })
+}
+
+/// An enrolled node whose certificate expired: only the enrollment thread
+/// and the local API, until a valid certificate is stored. False after a
+/// stop signal.
+fn wait_for_certificate(config: &Config) -> io::Result<bool> {
+    log::warn!("{}", crate::node::WAITING);
+    let enrolled = config.enrolled.as_ref().expect("enrolled, to wait");
+    let agent = Agent::new(enrolled)?;
+    let https = Https::new(&https::system_roots()?, None);
+    let mut signals = Signals::new()?;
+    let api = sys::api::Listener::bind(&config.local_api)?;
+    let (signals_handle, api_handle) = (signals.handle(), api.handle());
+    let (stop_agent, commands) = crossbeam_channel::bounded(2);
+    let (ready, removed) = (AtomicBool::new(false), AtomicBool::new(false));
+    let store = FileStore {
+        dir: agent.dir().to_owned(),
+        apply: |bundle: &SignedBundle| {
+            if bundle.bundle().network.is_none() {
+                removed.store(true, Ordering::Relaxed);
+            } else if crate::enroll::state::certificate_valid(bundle, crate::node::now()) {
+                ready.store(true, Ordering::Relaxed);
+                let _ = stop_agent.try_send(agent::Command::Stop);
+            }
+            Ok(())
+        },
+    };
+    let stop_on_signal = stop_agent.clone();
+    thread::scope(|scope| {
+        let api = &api;
+        let spawned = thread::Builder::new()
+            .name("signals".into())
+            .spawn_scoped(scope, move || {
+                for signal in signals.forever() {
+                    if let Signal::Stop(name) = signal {
+                        log::info!(signal = name; "stopping");
+                        let _ = stop_on_signal.try_send(agent::Command::Stop);
+                        return;
+                    }
+                }
+            })
+            .and_then(|_| {
+                thread::Builder::new()
+                    .name("api".into())
+                    .spawn_scoped(scope, move || {
+                        api::serve(api, |_| Response::error(crate::node::WAITING))
+                    })
+            });
+        let result = spawned.and_then(|_| agent::run(agent, https, store, &commands));
+        signals_handle.close();
+        api_handle.close();
+        result
+    })?;
+    if removed.load(Ordering::Relaxed) {
+        return Err(io::Error::other(
+            "the enrollment server removed this device from the network",
+        ));
+    }
+    let ready = ready.load(Ordering::Relaxed);
+    if ready {
+        log::info!("got a new certificate, starting");
+    }
+    Ok(ready)
 }
 
 /// Read the configuration file again (on SIGHUP or `weft reload`), for

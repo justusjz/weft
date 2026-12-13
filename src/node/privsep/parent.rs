@@ -18,7 +18,7 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 use super::{Link, Loaded, MAX_TO_PARENT, Start, ToNode, ToParent, TunInfo};
 use crate::{
     dataplane::udp::bind_sockets,
-    enroll::state,
+    enroll::{message::SignedBundle, state},
     node::{
         daemon::{DeviceSettings, open_firewall, protect_memory, warn_if_readable},
         files, load_identity, logging, now,
@@ -45,7 +45,7 @@ enum Asked {
 
 /// Run the parent, until the node exits.
 pub fn run(config_path: &Path) -> io::Result<()> {
-    let (loaded, mut config) = Loaded::read(config_path)?;
+    let (loaded, config) = Loaded::read(config_path)?;
     logging::set_level(config.log_level);
     warn_if_readable(config_path, &config);
     // it reads keys, too
@@ -65,7 +65,17 @@ pub fn run(config_path: &Path) -> io::Result<()> {
             MAX_FDS - 1
         )));
     }
+    // first: so that no signal goes unnoticed while switching from waiting
     let mut signals = Signals::new()?;
+    // an enrolled node whose certificate expired waits for a new one
+    let (loaded, mut config) = if crate::node::must_wait(&config) {
+        if !wait_for_certificate(&config, loaded)? {
+            return Ok(());
+        }
+        Loaded::read(config_path)?
+    } else {
+        (loaded, config)
+    };
     // before the TUN device: a node already listening there fails the
     // start
     let api = sys::api::Listener::bind(&config.local_api)?;
@@ -269,26 +279,11 @@ fn serve(
                     )?;
                 }
             }
-            ToParent::StoreKey(key) => {
-                let result = match enrollment {
-                    Some(dir) => files::decode_key(files::LABEL_PRIVATE_KEY, &key.0)
-                        .and_then(|key| state::store_new_key(dir, &key)),
-                    None => Err(io::Error::other("not enrolled")),
+            message @ (ToParent::StoreKey(_) | ToParent::StoreBundle(_)) => {
+                let Some(bundle) = store(link, enrollment, message)? else {
+                    continue;
                 };
-                link.send(&ToNode::Stored(result.map_err(|e| e.to_string())), &[])?;
-            }
-            ToParent::StoreBundle(bytes) => {
-                let result = match enrollment {
-                    // checked again: the node may be compromised
-                    Some(dir) => state::store_checked(dir, &bytes, now()),
-                    None => Err(io::Error::other("not enrolled")),
-                };
-                let gone = matches!(&result, Ok(b) if b.bundle().network.is_none());
-                link.send(
-                    &ToNode::Stored(result.map(|_| ()).map_err(|e| e.to_string())),
-                    &[],
-                )?;
-                if gone {
+                if bundle.bundle().network.is_none() {
                     removed.store(true, Ordering::Relaxed);
                     stopping.store(true, Ordering::Relaxed);
                     link.send(&ToNode::Stop, &[])?;
@@ -296,6 +291,136 @@ fn serve(
                     // if the queue is full, a queued reload reads it too
                     let _ = reloads.try_send(Asked::Enrollment);
                 }
+            }
+        }
+    }
+}
+
+/// Store what an enrolled node's thread sends (a bundle checked again: the
+/// node may be compromised), and answer it. Returns the stored bundle.
+fn store(
+    link: &Link,
+    enrollment: Option<&Path>,
+    message: ToParent,
+) -> io::Result<Option<SignedBundle>> {
+    let Some(dir) = enrollment else {
+        link.send(&ToNode::Stored(Err("not enrolled".into())), &[])?;
+        return Ok(None);
+    };
+    let (result, bundle) = match message {
+        ToParent::StoreKey(key) => (
+            files::decode_key(files::LABEL_PRIVATE_KEY, &key.0)
+                .and_then(|key| state::store_new_key(dir, &key)),
+            None,
+        ),
+        ToParent::StoreBundle(bytes) => match state::store_checked(dir, &bytes, now()) {
+            Ok(bundle) => (Ok(()), Some(bundle)),
+            Err(e) => (Err(e), None),
+        },
+        _ => unreachable!("only StoreKey and StoreBundle"),
+    };
+    link.send(&ToNode::Stored(result.map_err(|e| e.to_string())), &[])?;
+    Ok(bundle)
+}
+
+/// How waiting for a certificate ended (see `wait_for_certificate`).
+enum Waited {
+    /// A bundle with a valid certificate is stored.
+    Ready,
+    Removed,
+    /// The node is gone (after a stop signal, or on its own).
+    Gone,
+}
+
+/// An enrolled node whose certificate expired: run a node that only waits
+/// for a new one (`ToNode::Wait`), with the local API, but no TUN device
+/// or sockets. True once a valid certificate is stored, false after a stop
+/// signal.
+fn wait_for_certificate(config: &crate::node::config::Config, loaded: Loaded) -> io::Result<bool> {
+    log::warn!("{}", crate::node::WAITING);
+    let mut signals = Signals::new()?;
+    let api = sys::api::Listener::bind(&config.local_api)?;
+    let (mut ours, theirs) = Channel::pair()?;
+    let mut child = spawn_node(theirs, &mut ours)
+        .map_err(|e| io::Error::new(e.kind(), format!("can't start the node: {e}")))?;
+    let link = Link::new(ours);
+    if let Err(e) = link.send(&ToNode::Wait(Box::new(loaded)), &[channel::borrow(&api)]) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::new(e.kind(), format!("can't start the node: {e}")));
+    }
+    // the node has its own copy
+    drop(api);
+    let stopping = AtomicBool::new(false);
+    let signals_handle = signals.handle();
+    let enrollment = config.enrollment.as_deref();
+    let result = thread::scope(|scope| {
+        let link = &link;
+        let stopping = &stopping;
+        let spawned = thread::Builder::new()
+            .name("signals".into())
+            .spawn_scoped(scope, move || {
+                for signal in signals.forever() {
+                    if let Signal::Stop(name) = signal {
+                        log::info!(signal = name; "stopping");
+                        stopping.store(true, Ordering::Relaxed);
+                        let _ = link.send(&ToNode::Stop, &[]);
+                        return;
+                    }
+                }
+            });
+        let result = spawned.and_then(|_| serve_waiting(link, enrollment));
+        link.close();
+        signals_handle.close();
+        result
+    });
+    let status = wait(&mut child, result.is_err())?;
+    match result? {
+        Waited::Ready => {
+            log::info!("got a new certificate, starting");
+            Ok(true)
+        }
+        Waited::Removed => Err(io::Error::other(
+            "the enrollment server removed this device from the network",
+        )),
+        Waited::Gone if stopping.load(Ordering::Relaxed) => Ok(false),
+        Waited::Gone => Err(io::Error::other(format!(
+            "the node stopped on its own while waiting: {status}"
+        ))),
+    }
+}
+
+/// The waiting node's messages, until a valid certificate is stored (then
+/// it's told to stop), the device was removed, or the node is gone.
+fn serve_waiting(link: &Link, enrollment: Option<&Path>) -> io::Result<Waited> {
+    loop {
+        let Some((message, fds)) = link.recv::<ToParent>(MAX_TO_PARENT)? else {
+            return Ok(Waited::Gone);
+        };
+        if !fds.is_empty() {
+            return Err(io::Error::other("the node sent file descriptors"));
+        }
+        match message {
+            ToParent::ReloadRequest => link.send(
+                &ToNode::ReloadAnswer(Err(crate::node::WAITING.into())),
+                &[],
+            )?,
+            ToParent::Started | ToParent::Reloaded(_) => {
+                return Err(io::Error::other("a message the node can't send while waiting"));
+            }
+            message @ (ToParent::StoreKey(_) | ToParent::StoreBundle(_)) => {
+                let Some(bundle) = store(link, enrollment, message)? else {
+                    continue;
+                };
+                let waited = if bundle.bundle().network.is_none() {
+                    Waited::Removed
+                } else if state::certificate_valid(&bundle, now()) {
+                    Waited::Ready
+                } else {
+                    continue;
+                };
+                link.send(&ToNode::Stop, &[])?;
+                return Ok(waited);
             }
         }
     }

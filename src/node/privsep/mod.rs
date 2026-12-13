@@ -48,6 +48,11 @@ pub enum ToNode {
     /// Run. The handles come with it: the TUN device's queues, then the
     /// UDP sockets, then the local API's listener.
     Start(Box<Start>),
+    /// Don't run yet: an enrolled node whose certificate expired only runs
+    /// its enrollment thread and the local API (its listener comes with it),
+    /// until the parent stored a bundle with a valid certificate and says
+    /// `Stop`. Then the parent starts a new node.
+    Wait(Box<Loaded>),
     /// The configuration read again: apply it, and answer `Reloaded`.
     Reload(Box<Loaded>),
     /// The answer to the node's `ReloadRequest`.
@@ -206,6 +211,7 @@ impl Message for ToNode {
                     ("sockets", (start.sockets as u64).into()),
                 ],
             ),
+            ToNode::Wait(loaded) => message("wait", [("loaded", loaded.to_value()?)]),
             ToNode::Reload(loaded) => message("reload", [("loaded", loaded.to_value()?)]),
             ToNode::ReloadAnswer(result) => message("reload_answer", error_field(result)),
             ToNode::Reloaded(result) => message("reloaded", error_field(result)),
@@ -224,6 +230,10 @@ impl Message for ToNode {
                     tun: TunInfo::from_value(f.get("tun")?)?,
                     sockets: f.get("sockets")?.as_uint()?,
                 }))
+            }
+            "wait" => {
+                let f = strict(value, &["type", "loaded"])?;
+                ToNode::Wait(Box::new(Loaded::from_value(f.get("loaded")?)?))
             }
             "reload" => {
                 let f = strict(value, &["type", "loaded"])?;

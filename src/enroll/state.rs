@@ -169,6 +169,15 @@ pub fn store_new_key(dir: &Path, key: &SigningKey) -> io::Result<()> {
     )
 }
 
+/// Whether `bundle` has a certificate that hasn't expired at `now`.
+pub fn certificate_valid(bundle: &SignedBundle, now: u64) -> bool {
+    bundle
+        .bundle()
+        .network
+        .as_ref()
+        .is_some_and(|n| n.certificate.tbs().not_after > now)
+}
+
 /// Check a bundle from the server (as the client did) against the stored
 /// state, and store it: for the parent of a sandboxed node, which doesn't
 /// trust the node's checks. Returns it.

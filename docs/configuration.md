@@ -352,6 +352,11 @@ expired (bundles are re-signed daily, and expire after a few days), but carries 
 certificate expires. If the server says the user has to sign in again, the node says so in its
 log. If the server removed the device, the node deletes its keys and stops with an error.
 
+A node whose certificate has expired (e.g. a laptop that was off for weeks) still starts, but
+only waits for a new certificate: it renews (which doesn't need the old certificate to be valid,
+only the sign-in), without TUN device or tunnels, and `weft status` says it's waiting. Once it
+has a valid certificate, it starts as usual.
+
 The node talks to the server over HTTPS (TLS 1.3, preferring the post-quantum key exchange
 X25519MLKEM768), checked against the system's root certificates (`SSL_CERT_FILE` points to others).
 With the sandbox, the node itself connects to the server: Landlock lets it connect over TCP to the

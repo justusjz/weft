@@ -38,20 +38,20 @@ pub trait Store: Send {
 }
 
 /// Stores in the enrollment's state directory (see `enroll::state`), then
-/// calls `apply` (with true for a removal).
+/// calls `apply` with the stored bundle.
 pub struct FileStore<F> {
     pub dir: std::path::PathBuf,
     pub apply: F,
 }
 
-impl<F: FnMut(bool) -> io::Result<()> + Send> Store for FileStore<F> {
+impl<F: FnMut(&SignedBundle) -> io::Result<()> + Send> Store for FileStore<F> {
     fn new_key(&mut self, key: &SigningKey) -> io::Result<()> {
         crate::enroll::state::store_new_key(&self.dir, key)
     }
 
     fn bundle(&mut self, bundle: &SignedBundle) -> io::Result<()> {
         crate::enroll::state::store_bundle(&self.dir, bundle)?;
-        (self.apply)(bundle.bundle().network.is_none())
+        (self.apply)(bundle)
     }
 }
 

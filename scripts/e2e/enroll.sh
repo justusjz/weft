@@ -15,6 +15,9 @@
 #           keys, and stays reachable
 #   remove  the device is removed on the server: it learns that at its next
 #           poll and stops with an error, its keys deleted
+#   expired the device starts only after its certificate (2 minutes) has
+#           expired, with the server down: it waits, and once the server is
+#           back, renews and starts
 #
 # With SERVER_NAME set, the server is reached by that name: weft enroll
 # from a hosts file mounted over /etc/hosts, the node through dnsd.py
@@ -33,6 +36,7 @@ case $SCENARIO in
   basic) CERT_LIFETIME=1d POLL=1h ;;
   renew) CERT_LIFETIME=2m POLL=1m ;;
   remove) CERT_LIFETIME=1d POLL=1m ;;
+  expired) CERT_LIFETIME=2m POLL=1m ;;
   *) echo "unknown scenario $SCENARIO"; exit 2 ;;
 esac
 
@@ -150,10 +154,36 @@ pings() {
   ping -6 -c 3 -i 0.2 -w 5 fd00::2 >/dev/null || fail "$1: no ping to the device"
 }
 
+if [ "$SCENARIO" = expired ]; then
+  echo "waiting for the certificate to expire"
+  sleep 125
+  # the server is down at first: the device has to wait
+  kill $SERVER; wait $SERVER 2>/dev/null || true
+  # and stops cleanly while waiting
+  nsenter -t $BPID -n -- "$BIN" run --config dev.toml 2>dev-first.log &
+  DEV=$!
+  sleep 1
+  kill $DEV
+  RC=0; wait $DEV || RC=$?
+  [ $RC -eq 0 ] || fail "stopping while waiting exited with $RC"
+  grep -q "waiting for a new certificate" dev-first.log || fail "the first start didn't wait"
+  grep -q "stopping" dev-first.log || fail "the first start didn't stop"
+fi
+
 # not through inb: $! has to be the node, not a subshell
 nsenter -t $BPID -n -- "$BIN" run --config dev.toml 2>dev.log &
 DEV=$!
 sleep 1
+if [ "$SCENARIO" = expired ]; then
+  inb "$BIN" status --local-api "$WORK/dev.sock" 2>&1 | grep -q "waiting for a new certificate" ||
+    fail "weft status doesn't say it's waiting"
+  "$BIN" server run --config server.toml 2>>server.log &
+  SERVER=$!
+  # the next try comes a minute later (plus up to 10%), then the node starts
+  for i in $(seq 1 90); do grep -q "tunnel established" dev.log && break; sleep 1; done
+  grep -q "got a new certificate" dev.log || fail "no new certificate while waiting"
+  [ "$(serial)" -ge 2 ] || fail "no renewal (serial $(serial))"
+fi
 pings "after the start"
 
 case $SCENARIO in

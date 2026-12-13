@@ -9,7 +9,7 @@ use std::{io, thread, time::Duration};
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 
-use super::{Link, MAX_TO_NODE, Secret, Start, ToNode, ToParent};
+use super::{Link, Loaded, MAX_TO_NODE, Secret, Start, ToNode, ToParent};
 use crate::{
     controlplane::sign::SigningKey,
     enroll::{
@@ -19,6 +19,7 @@ use crate::{
     },
     node::{
         api::{self, Request, Response},
+        config::Sandbox,
         daemon::protect_memory,
         files,
         instance::{Node, Prepared, Tun},
@@ -52,7 +53,8 @@ fn run_node() -> io::Result<()> {
     let _ = nix::sys::prctl::set_name(c"weft");
     let (start, fds) = match link.recv::<ToNode>(MAX_TO_NODE)? {
         Some((ToNode::Start(start), fds)) => (*start, fds),
-        Some(_) => return Err(invalid("the parent didn't start with Start")),
+        Some((ToNode::Wait(loaded), fds)) => return wait(&link, *loaded, fds),
+        Some(_) => return Err(invalid("the parent didn't start with Start or Wait")),
         None => return Err(invalid("the parent went away")),
     };
     let Start {
@@ -103,19 +105,7 @@ fn run_node() -> io::Result<()> {
     )?;
     drop(loaded);
     // before any thread starts, so that they all inherit it
-    #[cfg(target_os = "linux")]
-    crate::node::sandbox::enter(
-        lock_memory,
-        sandbox == crate::node::config::Sandbox::Log,
-        agent.as_ref().and_then(Agent::server).map(|(_, port)| port),
-    )?;
-    #[cfg(target_os = "macos")]
-    crate::node::seatbelt::enter()?;
-    // never without the sandbox (`check_supported` refuses it before)
-    #[cfg(target_os = "freebsd")]
-    Err::<(), _>(invalid("no sandbox for the node on FreeBSD yet"))?;
-    #[cfg(not(target_os = "linux"))]
-    let _ = (sandbox, lock_memory);
+    enter_sandbox(sandbox, lock_memory, agent.as_ref())?;
     let node = prepared.start()?;
     link.send(&ToParent::Started, &[])?;
 
@@ -172,6 +162,89 @@ fn run_node() -> io::Result<()> {
         link.close();
         result
     })
+}
+
+/// Enter the sandbox, with TCP to the enrollment server for an enrolled
+/// node.
+fn enter_sandbox(sandbox: Sandbox, lock_memory: bool, agent: Option<&Agent>) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    crate::node::sandbox::enter(
+        lock_memory,
+        sandbox == Sandbox::Log,
+        agent.and_then(Agent::server).map(|(_, port)| port),
+    )?;
+    #[cfg(target_os = "macos")]
+    crate::node::seatbelt::enter()?;
+    // never without the sandbox (`check_supported` refuses it before)
+    #[cfg(target_os = "freebsd")]
+    Err::<(), _>(invalid("no sandbox for the node on FreeBSD yet"))?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = (sandbox, lock_memory, agent);
+    Ok(())
+}
+
+/// An enrolled node whose certificate expired (see `ToNode::Wait`): only
+/// the enrollment thread and the local API, in the sandbox, until the
+/// parent says stop (once it stored a valid certificate).
+fn wait(link: &Link, loaded: Loaded, fds: Vec<OwnedHandle>) -> io::Result<()> {
+    let [api]: [OwnedHandle; 1] = fds
+        .try_into()
+        .map_err(|fds: Vec<_>| invalid(format!("{} handles from the parent, for one", fds.len())))?;
+    let api = sys::api::Listener::from_handle(api)?;
+    let config = loaded.config()?;
+    logging::set_level(config.log_level);
+    let enrolled = config
+        .enrolled
+        .as_ref()
+        .ok_or_else(|| invalid("told to wait, but not enrolled"))?;
+    let agent = Agent::new(enrolled)?;
+    let https = Https::new(
+        &https::system_roots()?,
+        crate::node::enrollment_lookup(&config, &loaded.system),
+    );
+    protect_memory(config.lock_memory, true)?;
+    enter_sandbox(config.sandbox, config.lock_memory, Some(&agent))?;
+    drop((config, loaded));
+
+    let api_handle = api.handle();
+    let (stored_tx, stored) = bounded::<Result<(), String>>(1);
+    let (stop_agent, commands) = bounded(1);
+    thread::scope(|scope| {
+        let api = &api;
+        let spawned = thread::Builder::new()
+            .name("api".into())
+            .spawn_scoped(scope, move || {
+                api::serve(api, |_| Response::error(crate::node::WAITING))
+            })
+            .and_then(|_| {
+                thread::Builder::new()
+                    .name("enroll".into())
+                    .spawn_scoped(scope, move || {
+                        let store = ParentStore { link, stored };
+                        if let Err(e) = agent::run(agent, https, store, &commands) {
+                            log::error!(error:% = e; "enrollment failed");
+                        }
+                    })
+            });
+        let result = spawned.and_then(|_| serve_waiting(link, &stored_tx));
+        let _ = stop_agent.send(agent::Command::Stop);
+        api_handle.close();
+        link.close();
+        result
+    })
+}
+
+/// The parent's messages while waiting, until it says stop (or goes away).
+fn serve_waiting(link: &Link, stored: &Sender<Result<(), String>>) -> io::Result<()> {
+    loop {
+        match link.recv::<ToNode>(MAX_TO_NODE)? {
+            None | Some((ToNode::Stop, _)) => return Ok(()),
+            Some((ToNode::Stored(result), _)) => {
+                let _ = stored.try_send(result);
+            }
+            Some(_) => return Err(invalid("a message the parent can't send while waiting")),
+        }
+    }
 }
 
 /// Where an enrolled node's thread stores: with the parent, which checks
@@ -255,7 +328,7 @@ fn serve(
                 node.stop();
                 return;
             }
-            ToNode::Start(_) => {
+            ToNode::Start(_) | ToNode::Wait(_) => {
                 log::error!("the parent sent Start twice, stopping");
                 node.stop();
                 return;

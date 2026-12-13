@@ -189,6 +189,21 @@ impl SystemInfo {
     }
 }
 
+/// Whether an enrolled node's certificate has expired: then it doesn't
+/// start yet, but waits for a new one from the enrollment server (renewed,
+/// or after signing in again), with only its enrollment thread and the
+/// local API running.
+pub fn must_wait(config: &Config) -> bool {
+    config
+        .enrolled
+        .as_ref()
+        .is_some_and(|e| !crate::enroll::state::certificate_valid(&e.bundle, now()))
+}
+
+/// The local API's answer while waiting (see `must_wait`).
+pub const WAITING: &str =
+    "waiting for a new certificate from the enrollment server: this node's has expired";
+
 /// The DNS servers to ask: the configured ones, or the system's.
 fn dns_servers(config: &Config, system: &SystemInfo) -> Vec<SocketAddr> {
     if config.dns_servers.is_empty() {
