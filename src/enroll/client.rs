@@ -73,6 +73,8 @@ pub struct Pending {
     pub url: Option<String>,
 }
 
+// few of them, and short-lived
+#[allow(clippy::large_enum_variant)]
 pub enum Enrollment {
     Done {
         key: SigningKey,

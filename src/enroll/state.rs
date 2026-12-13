@@ -29,6 +29,8 @@ const NEW_KEY: &str = "new-key";
 const BUNDLE: &str = "bundle";
 
 /// What a state directory holds.
+// loaded once
+#[allow(clippy::large_enum_variant)]
 pub enum Loaded {
     /// Enrolled.
     Active {
