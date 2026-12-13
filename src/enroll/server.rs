@@ -1,0 +1,1275 @@
+//! The server side of the enrollment protocol (see docs/enrollment.md),
+//! without HTTP: devices, enrollments, renewals, conflicts and bundles.
+//!
+//! `Server` is a plain state machine, owned by one thread: requests go in
+//! as bytes and answers come out as bytes. Signing users in is up to whoever
+//! runs it (the reference server, with OIDC): it calls `signed_in` once a
+//! user signed in for a pending enrollment, and shows the hand-back code
+//! that returns. Checking a user again at renewal goes through `Directory`.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+};
+
+use aws_lc_rs::rand;
+
+use crate::{
+    controlplane::{
+        cert::{Certificate, Tbs, TrustAnchor, valid_addresses},
+        sign::{Fingerprint, PublicKey, SigningKey},
+    },
+    enroll::message::{
+        Answer, Blocked, BlockedEntry, Body, Bundle, ErrorCode, MAX_CLOCK_SKEW, Network, Notice,
+        Request, SignedBundle, hex, new_handback_code,
+    },
+    util::prefix::Prefix,
+};
+
+/// How long a nonce is remembered (and so, a request can't be replayed),
+/// in seconds: longer than the clock skew allowed in either direction.
+const NONCE_LIFETIME: u64 = 2 * MAX_CLOCK_SKEW;
+/// How long a pending enrollment lasts.
+const PENDING_LIFETIME: u64 = 30 * 60;
+/// How long a hand-back code is valid, and how many tries it gets.
+const HANDBACK_LIFETIME: u64 = 10 * 60;
+const HANDBACK_TRIES: u32 = 5;
+/// Notices a bundle carries at most.
+const MAX_NOTICES: usize = 16;
+/// Longest device name taken from a request.
+const MAX_NAME: usize = 64;
+
+/// What the server hands out, and how.
+pub struct Settings {
+    /// The server's URL, exactly as in invites.
+    pub url: String,
+    /// The CAs every bundle lists; the signing CA must be among them.
+    pub cas: Vec<TrustAnchor>,
+    /// Networks to allocate addresses from: every device gets one address
+    /// in each, the first one identifying it.
+    pub networks: Vec<Prefix>,
+    pub certificate_lifetime: u64,
+    pub bundle_lifetime: u64,
+    pub poll_interval: u64,
+    pub lighthouses: Vec<Ipv6Addr>,
+    pub relays: Vec<Ipv6Addr>,
+    pub hosts: Vec<(Ipv6Addr, Vec<String>)>,
+    /// Blocklist entries besides those of removed devices.
+    pub blocked: Vec<BlockedEntry>,
+}
+
+/// A user, as the sign-in found them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct User {
+    /// Stable: e.g. OIDC's issuer and subject.
+    pub id: String,
+    /// For people: e.g. the email address.
+    pub display: String,
+    pub groups: Vec<String>,
+}
+
+/// Whether a user may still renew.
+pub enum Check {
+    /// Yes, with these groups now.
+    Allowed { groups: Vec<String> },
+    /// Only after signing in again.
+    Reauth,
+}
+
+/// Checks users again, e.g. with the identity provider.
+pub trait Directory {
+    fn check(&mut self, user: &str) -> Check;
+}
+
+/// What an enrollment code gives a device.
+#[derive(Clone, Debug)]
+pub struct Grant {
+    pub name: String,
+    pub groups: Vec<String>,
+    /// Fixed addresses; None: allocated.
+    pub addresses: Option<Vec<Prefix>>,
+    /// Unix seconds.
+    pub expires: u64,
+}
+
+/// Where a request came from.
+pub struct Context {
+    pub now: u64,
+    pub ip: Option<IpAddr>,
+}
+
+/// What the sign-in page shows about a pending enrollment.
+#[derive(Clone, Debug)]
+pub struct PendingInfo {
+    pub name: String,
+    pub platform: String,
+    pub started: u64,
+    pub ip: Option<IpAddr>,
+    /// Signing in again, for this device's user.
+    pub reauth_of: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignInError {
+    /// No such enrollment, or it expired.
+    Unknown,
+    /// Signing in again as another user than the device's.
+    WrongUser,
+}
+
+pub type DeviceId = [u8; 16];
+
+struct Device {
+    name: String,
+    platform: String,
+    user: Option<String>,
+    addresses: Vec<Prefix>,
+    groups: Vec<String>,
+    key: PublicKey,
+    certificate: Certificate,
+    /// Every key the device had, and until when its certificate was valid.
+    keys: Vec<(Fingerprint, u64)>,
+    /// The last renewal: the replaced key, and the new one.
+    renewal: Option<(Fingerprint, Fingerprint)>,
+    bundle: Option<SignedBundle>,
+    /// The network generation of its bundle.
+    generation: u64,
+    /// The bundle needs to be issued again (e.g. a new notice).
+    dirty: bool,
+    notices: Vec<Notice>,
+    next_notice: u64,
+    removed: bool,
+    reauth: bool,
+}
+
+enum Kind {
+    New { name: String, platform: String },
+    Reauth(DeviceId),
+}
+
+struct Pending {
+    kind: Kind,
+    key: PublicKey,
+    started: u64,
+    ip: Option<IpAddr>,
+    sign_in: Option<SignIn>,
+    tries: u32,
+}
+
+struct SignIn {
+    user: User,
+    code: String,
+    expires: u64,
+}
+
+/// Who a key belongs to.
+#[derive(Clone, Copy)]
+enum KeyUse {
+    Current(DeviceId),
+    Replaced(DeviceId),
+}
+
+pub struct Server<D> {
+    settings: Settings,
+    ca: SigningKey,
+    directory: D,
+    devices: BTreeMap<DeviceId, Device>,
+    keys: HashMap<Fingerprint, KeyUse>,
+    pending: HashMap<Vec<u8>, Pending>,
+    codes: HashMap<String, Grant>,
+    nonces: HashMap<(Fingerprint, [u8; 16]), u64>,
+    /// Increases whenever every device needs a new bundle.
+    generation: u64,
+    audit: Vec<(u64, String)>,
+}
+
+fn random<const N: usize>() -> [u8; N] {
+    let mut out = [0; N];
+    rand::fill(&mut out).expect("system randomness unavailable");
+    out
+}
+
+impl<D: Directory> Server<D> {
+    pub fn new(settings: Settings, ca: SigningKey, directory: D) -> Server<D> {
+        let fingerprint = ca.public_key().fingerprint();
+        assert!(
+            settings
+                .cas
+                .iter()
+                .any(|c| c.public_key.fingerprint() == fingerprint),
+            "the signing CA must be among the CAs"
+        );
+        Server {
+            settings,
+            ca,
+            directory,
+            devices: BTreeMap::new(),
+            keys: HashMap::new(),
+            pending: HashMap::new(),
+            codes: HashMap::new(),
+            nonces: HashMap::new(),
+            generation: 0,
+            audit: Vec::new(),
+        }
+    }
+
+    /// The audit log: when, and what.
+    pub fn audit(&self) -> &[(u64, String)] {
+        &self.audit
+    }
+
+    fn log(&mut self, now: u64, text: String) {
+        log::info!(event = text.as_str(); "enrollment server");
+        self.audit.push((now, text));
+    }
+
+    /// A new enrollment code for `grant`.
+    pub fn create_code(&mut self, grant: Grant) -> String {
+        let code = hex(&random::<12>());
+        self.codes.insert(code.clone(), grant);
+        code
+    }
+
+    /// Answer a SignedRequest.
+    pub fn handle(&mut self, bytes: &[u8], ctx: &Context) -> Vec<u8> {
+        self.answer(bytes, ctx).encode()
+    }
+
+    fn answer(&mut self, bytes: &[u8], ctx: &Context) -> Answer {
+        let Ok(request) = Request::verify(bytes) else {
+            return Answer::error(ErrorCode::Malformed);
+        };
+        if request.server != self.settings.url {
+            return Answer::error(ErrorCode::Malformed);
+        }
+        if request.time.abs_diff(ctx.now) > MAX_CLOCK_SKEW {
+            return Answer::Error {
+                error: ErrorCode::Time,
+                message: None,
+                time: Some(ctx.now),
+                retry_after: None,
+            };
+        }
+        self.nonces
+            .retain(|_, seen| ctx.now.saturating_sub(*seen) <= NONCE_LIFETIME);
+        let nonce = (request.key.fingerprint(), request.nonce);
+        if self.nonces.insert(nonce, ctx.now).is_some() {
+            return Answer::error(ErrorCode::Replayed);
+        }
+        self.pending
+            .retain(|_, p| ctx.now.saturating_sub(p.started) <= PENDING_LIFETIME);
+        match &request.body {
+            Body::Enroll {
+                name,
+                platform,
+                code,
+            } => self.enroll(&request, name, platform, code.as_deref(), ctx),
+            Body::Collect { enrollment, code } => {
+                self.collect(&request, enrollment, code.as_deref(), ctx)
+            }
+            Body::Config { serial } => self.config(&request, *serial, ctx),
+            Body::Renew { new_key } => self.renew(&request, new_key, ctx),
+            Body::Reauth => self.reauth(&request, ctx),
+        }
+    }
+
+    fn enroll(
+        &mut self,
+        request: &Request,
+        name: &str,
+        platform: &str,
+        code: Option<&str>,
+        ctx: &Context,
+    ) -> Answer {
+        // a key is only ever used for one device
+        if self.keys.contains_key(&request.key.fingerprint()) {
+            return Answer::error(ErrorCode::Malformed);
+        }
+        let name: String = name.chars().take(MAX_NAME).collect();
+        let platform: String = platform.chars().take(MAX_NAME).collect();
+        if let Some(code) = code {
+            let grant = match self.codes.remove(code) {
+                Some(grant) if ctx.now <= grant.expires => grant,
+                _ => return Answer::error(ErrorCode::Code),
+            };
+            self.log(
+                ctx.now,
+                format!("{} enrolled with an enrollment code", grant.name),
+            );
+            let id = self.create_device(
+                grant.name,
+                platform,
+                None,
+                grant.groups,
+                grant.addresses,
+                request.key.clone(),
+                ctx.now,
+            );
+            return match id {
+                Some(id) => Answer::Ok {
+                    bundle: self.bundle(id, ctx.now).as_bytes().to_vec(),
+                },
+                None => Answer::error(ErrorCode::Internal),
+            };
+        }
+        let id = random::<16>().to_vec();
+        let url = self.sign_in_url(&id);
+        self.pending.insert(
+            id.clone(),
+            Pending {
+                kind: Kind::New { name, platform },
+                key: request.key.clone(),
+                started: ctx.now,
+                ip: ctx.ip,
+                sign_in: None,
+                tries: 0,
+            },
+        );
+        Answer::Pending {
+            enrollment: id,
+            url: Some(url),
+        }
+    }
+
+    fn sign_in_url(&self, enrollment: &[u8]) -> String {
+        format!(
+            "{}/sign-in/{}",
+            self.settings.url.trim_end_matches('/'),
+            hex(enrollment)
+        )
+    }
+
+    /// What the sign-in page shows about a pending enrollment.
+    pub fn pending_info(&self, enrollment: &[u8], now: u64) -> Option<PendingInfo> {
+        let pending = self
+            .pending
+            .get(enrollment)
+            .filter(|p| now.saturating_sub(p.started) <= PENDING_LIFETIME)?;
+        let (name, platform, reauth_of) = match &pending.kind {
+            Kind::New { name, platform } => (name.clone(), platform.clone(), None),
+            Kind::Reauth(id) => {
+                let device = &self.devices[id];
+                (
+                    device.name.clone(),
+                    device.platform.clone(),
+                    device.user.clone(),
+                )
+            }
+        };
+        Some(PendingInfo {
+            name,
+            platform,
+            started: pending.started,
+            ip: pending.ip,
+            reauth_of,
+        })
+    }
+
+    /// A user signed in for a pending enrollment (whoever runs the server
+    /// checked that they may enroll): the hand-back code to show them.
+    pub fn signed_in(
+        &mut self,
+        enrollment: &[u8],
+        user: User,
+        now: u64,
+    ) -> Result<String, SignInError> {
+        let pending = self
+            .pending
+            .get_mut(enrollment)
+            .filter(|p| now.saturating_sub(p.started) <= PENDING_LIFETIME)
+            .ok_or(SignInError::Unknown)?;
+        if let Kind::Reauth(id) = &pending.kind {
+            if self.devices[id].user.as_ref() != Some(&user.id) {
+                return Err(SignInError::WrongUser);
+            }
+        }
+        let code = new_handback_code();
+        pending.sign_in = Some(SignIn {
+            user,
+            code: code.clone(),
+            expires: now + HANDBACK_LIFETIME,
+        });
+        Ok(code)
+    }
+
+    fn collect(
+        &mut self,
+        request: &Request,
+        enrollment: &[u8],
+        code: Option<&str>,
+        ctx: &Context,
+    ) -> Answer {
+        let Some(pending) = self
+            .pending
+            .get_mut(enrollment)
+            .filter(|p| p.key == request.key)
+        else {
+            return Answer::error(ErrorCode::Expired);
+        };
+        let matches = match (&pending.sign_in, code) {
+            (Some(sign_in), Some(code)) => sign_in.code == code && ctx.now <= sign_in.expires,
+            _ => false,
+        };
+        if !matches {
+            pending.tries += 1;
+            if pending.tries >= HANDBACK_TRIES {
+                self.pending.remove(enrollment);
+                return Answer::error(ErrorCode::Expired);
+            }
+            let left = HANDBACK_TRIES - pending.tries;
+            return Answer::Error {
+                error: ErrorCode::Code,
+                message: Some(format!(
+                    "Wrong code: {left} {} left.",
+                    if left == 1 { "try" } else { "tries" }
+                )),
+                time: None,
+                retry_after: None,
+            };
+        }
+        let pending = self.pending.remove(enrollment).unwrap();
+        let user = pending.sign_in.unwrap().user;
+        match pending.kind {
+            Kind::New { name, platform } => {
+                let user_id = user.id.clone();
+                let groups = user.groups.clone();
+                let Some(id) = self.create_device(
+                    name.clone(),
+                    platform.clone(),
+                    Some(user_id.clone()),
+                    groups,
+                    None,
+                    pending.key,
+                    ctx.now,
+                ) else {
+                    return Answer::error(ErrorCode::Internal);
+                };
+                self.log(
+                    ctx.now,
+                    format!("{} enrolled {name} ({platform})", user.display),
+                );
+                self.notify_user(
+                    &user_id,
+                    id,
+                    format!("New device {name} ({platform}) joined your account"),
+                    ctx.now,
+                );
+                Answer::Ok {
+                    bundle: self.bundle(id, ctx.now).as_bytes().to_vec(),
+                }
+            }
+            Kind::Reauth(id) => {
+                let device = self.devices.get_mut(&id).unwrap();
+                if device.removed || device.key != request.key {
+                    return Answer::error(ErrorCode::Expired);
+                }
+                device.reauth = false;
+                device.groups = user.groups;
+                device.dirty = true;
+                let name = device.name.clone();
+                self.log(
+                    ctx.now,
+                    format!("{} signed in again for {name}", user.display),
+                );
+                Answer::Ok {
+                    bundle: self.bundle(id, ctx.now).as_bytes().to_vec(),
+                }
+            }
+        }
+    }
+
+    /// Tell a user's other devices, through their bundles.
+    fn notify_user(&mut self, user: &str, except: DeviceId, text: String, now: u64) {
+        for (id, device) in &mut self.devices {
+            if *id == except || device.removed || device.user.as_deref() != Some(user) {
+                continue;
+            }
+            device.next_notice += 1;
+            device.notices.push(Notice {
+                id: device.next_notice,
+                time: now,
+                text: text.clone(),
+            });
+            let excess = device.notices.len().saturating_sub(MAX_NOTICES);
+            device.notices.drain(..excess);
+            device.dirty = true;
+        }
+    }
+
+    /// The device a request's key belongs to, if it's its current key.
+    /// Otherwise the answer: unknown, or removed (a replaced key).
+    fn current(&mut self, request: &Request, ctx: &Context) -> Result<DeviceId, Answer> {
+        match self.keys.get(&request.key.fingerprint()).copied() {
+            None => Err(Answer::error(ErrorCode::Unknown)),
+            Some(KeyUse::Current(id)) if self.devices[&id].removed => Err(self.removed(id, ctx)),
+            Some(KeyUse::Current(id)) => Ok(id),
+            Some(KeyUse::Replaced(id)) => {
+                // a retry of the renewal that replaced it is fine
+                let device = &self.devices[&id];
+                if let (Body::Renew { new_key }, Some((old, new))) = (&request.body, device.renewal)
+                    && old == request.key.fingerprint()
+                    && new == new_key.fingerprint()
+                    && device.key == *new_key
+                    && !device.removed
+                {
+                    return Err(Answer::Ok {
+                        bundle: self.bundle(id, ctx.now).as_bytes().to_vec(),
+                    });
+                }
+                if !device.removed {
+                    let name = device.name.clone();
+                    self.log(
+                        ctx.now,
+                        format!(
+                            "an old key of {name} was used: a restored backup, or a \
+                             stolen key; removed {name}"
+                        ),
+                    );
+                    self.remove(id);
+                }
+                Err(self.removed(id, ctx))
+            }
+        }
+    }
+
+    fn config(&mut self, request: &Request, serial: u64, ctx: &Context) -> Answer {
+        let id = match self.current(request, ctx) {
+            Ok(id) => id,
+            Err(answer) => return answer,
+        };
+        let device = &self.devices[&id];
+        let current = device.bundle.as_ref().map_or(0, |b| b.bundle().serial);
+        let stale = device.dirty
+            || device.generation != self.generation
+            || device.bundle.as_ref().is_none_or(|b| {
+                let b = b.bundle();
+                ctx.now >= b.issued_at + (b.expires - b.issued_at) / 2
+            });
+        if serial == current && !stale {
+            return Answer::Unchanged;
+        }
+        Answer::Ok {
+            bundle: self.bundle(id, ctx.now).as_bytes().to_vec(),
+        }
+    }
+
+    fn renew(&mut self, request: &Request, new_key: &PublicKey, ctx: &Context) -> Answer {
+        let id = match self.current(request, ctx) {
+            Ok(id) => id,
+            Err(answer) => return answer,
+        };
+        if self.keys.contains_key(&new_key.fingerprint()) {
+            return Answer::error(ErrorCode::Malformed);
+        }
+        if let Some(user) = self.devices[&id].user.clone() {
+            match self.directory.check(&user) {
+                Check::Allowed { groups } => self.devices.get_mut(&id).unwrap().groups = groups,
+                Check::Reauth => {
+                    let device = self.devices.get_mut(&id).unwrap();
+                    if !device.reauth {
+                        device.reauth = true;
+                        let name = device.name.clone();
+                        self.log(ctx.now, format!("{name} has to sign in again"));
+                    }
+                    return Answer::Reauth {
+                        url: self.settings.url.clone(),
+                    };
+                }
+            }
+        }
+        let device = self.devices.get_mut(&id).unwrap();
+        let old = device.key.fingerprint();
+        let certificate = issue(
+            &self.ca,
+            &self.settings,
+            &device.name,
+            &device.addresses,
+            &device.groups,
+            new_key,
+            ctx.now,
+        );
+        device
+            .keys
+            .push((new_key.fingerprint(), certificate.tbs().not_after));
+        device.key = new_key.clone();
+        device.certificate = certificate;
+        device.renewal = Some((old, new_key.fingerprint()));
+        device.dirty = true;
+        self.keys.insert(old, KeyUse::Replaced(id));
+        self.keys.insert(new_key.fingerprint(), KeyUse::Current(id));
+        Answer::Ok {
+            bundle: self.bundle(id, ctx.now).as_bytes().to_vec(),
+        }
+    }
+
+    fn reauth(&mut self, request: &Request, ctx: &Context) -> Answer {
+        let id = match self.current(request, ctx) {
+            Ok(id) => id,
+            Err(answer) => return answer,
+        };
+        if self.devices[&id].user.is_none() {
+            return Answer::error(ErrorCode::Denied);
+        }
+        let enrollment = random::<16>().to_vec();
+        let url = self.sign_in_url(&enrollment);
+        self.pending.insert(
+            enrollment.clone(),
+            Pending {
+                kind: Kind::Reauth(id),
+                key: request.key.clone(),
+                started: ctx.now,
+                ip: ctx.ip,
+                sign_in: None,
+                tries: 0,
+            },
+        );
+        Answer::Pending {
+            enrollment,
+            url: Some(url),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_device(
+        &mut self,
+        name: String,
+        platform: String,
+        user: Option<String>,
+        groups: Vec<String>,
+        addresses: Option<Vec<Prefix>>,
+        key: PublicKey,
+        now: u64,
+    ) -> Option<DeviceId> {
+        let addresses = match addresses {
+            Some(addresses) => addresses,
+            None => self.allocate()?,
+        };
+        if !valid_addresses(&addresses) {
+            return None;
+        }
+        let certificate = issue(
+            &self.ca,
+            &self.settings,
+            &name,
+            &addresses,
+            &groups,
+            &key,
+            now,
+        );
+        let id = random::<16>();
+        self.keys.insert(key.fingerprint(), KeyUse::Current(id));
+        self.devices.insert(
+            id,
+            Device {
+                name,
+                platform,
+                user,
+                addresses,
+                groups,
+                keys: vec![(key.fingerprint(), certificate.tbs().not_after)],
+                key,
+                certificate,
+                renewal: None,
+                bundle: None,
+                generation: self.generation,
+                dirty: true,
+                notices: Vec::new(),
+                next_notice: 0,
+                removed: false,
+                reauth: false,
+            },
+        );
+        Some(id)
+    }
+
+    /// One free address in each network (never one any device had).
+    fn allocate(&self) -> Option<Vec<Prefix>> {
+        self.settings
+            .networks
+            .iter()
+            .map(|network| {
+                let taken = |addr: IpAddr| {
+                    self.devices
+                        .values()
+                        .any(|d| d.addresses.iter().any(|a| a.addr() == addr))
+                };
+                let addr = hosts(*network).find(|&addr| !taken(addr))?;
+                Prefix::new(addr, network.len())
+            })
+            .collect::<Option<Vec<_>>>()
+            .filter(|a| !a.is_empty())
+    }
+
+    /// Remove a device: no more renewals, its keys on everyone's blocklist.
+    pub fn remove(&mut self, id: DeviceId) {
+        if let Some(device) = self.devices.get_mut(&id) {
+            device.removed = true;
+            self.generation += 1;
+        }
+    }
+
+    /// The devices, for the admin: ID, name, user, removed.
+    pub fn devices(&self) -> impl Iterator<Item = (&DeviceId, &str, Option<&str>, bool)> {
+        self.devices
+            .iter()
+            .map(|(id, d)| (id, d.name.as_str(), d.user.as_deref(), d.removed))
+    }
+
+    fn removed(&mut self, id: DeviceId, ctx: &Context) -> Answer {
+        Answer::Removed {
+            bundle: self.bundle(id, ctx.now).as_bytes().to_vec(),
+        }
+    }
+
+    /// The device's bundle: the current one if it's up to date, otherwise
+    /// a new one.
+    fn bundle(&mut self, id: DeviceId, now: u64) -> SignedBundle {
+        let blocked = self.blocklist(now);
+        let generation = self.generation;
+        let device = self.devices.get_mut(&id).unwrap();
+        if let Some(bundle) = &device.bundle {
+            let b = bundle.bundle();
+            let fresh = now < b.issued_at + (b.expires - b.issued_at) / 2;
+            let removal_sent = device.removed && b.network.is_none();
+            if (fresh && !device.dirty && device.generation == generation && !device.removed)
+                || removal_sent
+            {
+                return bundle.clone();
+            }
+        }
+        let serial = device.bundle.as_ref().map_or(1, |b| b.bundle().serial + 1);
+        let network = (!device.removed).then(|| Network {
+            certificate: device.certificate.clone(),
+            cas: self.settings.cas.clone(),
+            blocked,
+            lighthouses: self.settings.lighthouses.clone(),
+            relays: self.settings.relays.clone(),
+            hosts: self.settings.hosts.clone(),
+            renew_after: device.certificate.tbs().issued_at
+                + (device.certificate.tbs().not_after - device.certificate.tbs().issued_at) / 2,
+            poll_interval: self.settings.poll_interval,
+        });
+        let bundle = SignedBundle::issue(
+            Bundle {
+                server: self.settings.url.clone(),
+                device: id.to_vec(),
+                serial,
+                issued_at: now,
+                expires: now + self.settings.bundle_lifetime,
+                network,
+                notices: device.notices.clone(),
+            },
+            &self.ca,
+        );
+        device.bundle = Some(bundle.clone());
+        device.generation = generation;
+        device.dirty = false;
+        bundle
+    }
+
+    /// The configured entries, and the keys of removed devices whose
+    /// certificates haven't expired yet.
+    fn blocklist(&self, now: u64) -> Vec<BlockedEntry> {
+        let mut entries = self.settings.blocked.clone();
+        for device in self.devices.values().filter(|d| d.removed) {
+            for &(fingerprint, not_after) in &device.keys {
+                if not_after >= now {
+                    entries.push(BlockedEntry {
+                        what: Blocked::Key(fingerprint),
+                        not_after: Some(not_after),
+                    });
+                }
+            }
+        }
+        entries
+    }
+}
+
+fn issue(
+    ca: &SigningKey,
+    settings: &Settings,
+    name: &str,
+    addresses: &[Prefix],
+    groups: &[String],
+    key: &PublicKey,
+    now: u64,
+) -> Certificate {
+    Certificate::issue(
+        Tbs {
+            name: name.to_owned(),
+            addresses: addresses.to_vec(),
+            groups: groups.to_vec(),
+            segments: Vec::new(),
+            issued_at: now,
+            not_after: now + settings.certificate_lifetime,
+            public_key: key.clone(),
+        },
+        ca,
+    )
+}
+
+/// The host addresses of a network, in order: neither the network's own
+/// address nor (in IPv4) its broadcast address.
+fn hosts(network: Prefix) -> Box<dyn Iterator<Item = IpAddr>> {
+    let network = network.network();
+    match network.addr() {
+        IpAddr::V4(a) => {
+            let base = a.to_bits();
+            let size = 1u64 << (32 - network.len());
+            Box::new(
+                (1..size.saturating_sub(1))
+                    .map(move |i| IpAddr::V4(Ipv4Addr::from_bits(base + i as u32))),
+            )
+        }
+        IpAddr::V6(a) => {
+            let base = a.to_bits();
+            let size = 1u128.checked_shl(128 - u32::from(network.len()));
+            let last = size.map_or(u128::MAX, |s| s - 1);
+            Box::new((1..=last).map(move |i| IpAddr::V6(Ipv6Addr::from_bits(base + i))))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::enroll::message::{Expect, Signers};
+
+    const URL: &str = "https://weft.example.com";
+
+    /// A directory that answers what the test says.
+    struct Fake(bool);
+
+    impl Directory for Fake {
+        fn check(&mut self, _user: &str) -> Check {
+            if self.0 {
+                Check::Allowed {
+                    groups: vec!["staff".into()],
+                }
+            } else {
+                Check::Reauth
+            }
+        }
+    }
+
+    fn server() -> (Server<Fake>, TrustAnchor) {
+        let ca = SigningKey::generate();
+        let anchor = TrustAnchor {
+            public_key: ca.public_key().clone(),
+            name: Some("net".into()),
+            not_after: None,
+        };
+        let settings = Settings {
+            url: URL.into(),
+            cas: vec![anchor.clone()],
+            networks: vec!["fd00::/64".parse().unwrap(), "10.0.0.0/24".parse().unwrap()],
+            certificate_lifetime: 30 * 86400,
+            bundle_lifetime: 3 * 86400,
+            poll_interval: 3600,
+            lighthouses: vec!["fd00::1".parse().unwrap()],
+            relays: vec![],
+            hosts: vec![("fd00::1".parse().unwrap(), vec!["192.0.2.1:4242".into()])],
+            blocked: vec![],
+        };
+        (Server::new(settings, ca, Fake(true)), anchor)
+    }
+
+    fn ctx(now: u64) -> Context {
+        Context {
+            now,
+            ip: Some("192.0.2.9".parse().unwrap()),
+        }
+    }
+
+    fn send(
+        server: &mut Server<Fake>,
+        key: &SigningKey,
+        new_key: Option<&SigningKey>,
+        body: Body,
+        now: u64,
+    ) -> Answer {
+        let request = Request::new(URL, now, key.public_key(), body);
+        Answer::decode(&server.handle(&request.sign(key, new_key), &ctx(now))).unwrap()
+    }
+
+    fn user(id: &str) -> User {
+        User {
+            id: id.into(),
+            display: format!("{id}@example.com"),
+            groups: vec!["staff".into()],
+        }
+    }
+
+    fn enroll_body() -> Body {
+        Body::Enroll {
+            name: "laptop".into(),
+            platform: "linux".into(),
+            code: None,
+        }
+    }
+
+    /// Enroll by signing in as `user`; the device's first bundle.
+    fn enroll(server: &mut Server<Fake>, key: &SigningKey, user_id: &str) -> SignedBundle {
+        let Answer::Pending {
+            enrollment,
+            url: Some(url),
+        } = send(server, key, None, enroll_body(), 100)
+        else {
+            panic!()
+        };
+        assert!(url.starts_with(URL));
+        let code = server.signed_in(&enrollment, user(user_id), 110).unwrap();
+        let answer = send(
+            server,
+            key,
+            None,
+            Body::Collect {
+                enrollment,
+                code: Some(code),
+            },
+            120,
+        );
+        let Answer::Ok { bundle } = answer else {
+            panic!("{answer:?}")
+        };
+        SignedBundle::decode(&bundle).unwrap()
+    }
+
+    fn check(bundle: &SignedBundle, anchor: &TrustAnchor, key: &SigningKey, serial: Option<u64>) {
+        let cas = [anchor.clone()];
+        let keys = [key.public_key()];
+        bundle
+            .check(&Expect {
+                cas: Signers::These(&cas),
+                server: URL,
+                device: None,
+                serial,
+                keys: &keys,
+                now: 100,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn enrolls_by_signing_in() {
+        let (mut server, anchor) = server();
+        let key = SigningKey::generate();
+        let bundle = enroll(&mut server, &key, "alice");
+        check(&bundle, &anchor, &key, None);
+        let network = bundle.bundle().network.as_ref().unwrap();
+        let tbs = network.certificate.tbs();
+        assert_eq!(tbs.addresses[0].to_string(), "fd00::1/64");
+        assert_eq!(tbs.addresses[1].to_string(), "10.0.0.1/24");
+        assert_eq!(tbs.groups, ["staff"]);
+        assert_eq!(network.lighthouses.len(), 1);
+
+        // the second device gets the next addresses, and the first one a
+        // notice
+        let second = SigningKey::generate();
+        let bundle2 = enroll(&mut server, &second, "alice");
+        let tbs2 = bundle2.bundle().network.as_ref().unwrap().certificate.tbs();
+        assert_eq!(tbs2.addresses[0].to_string(), "fd00::2/64");
+        let Answer::Ok { bundle: update } =
+            send(&mut server, &key, None, Body::Config { serial: 1 }, 130)
+        else {
+            panic!()
+        };
+        let update = SignedBundle::decode(&update).unwrap();
+        assert_eq!(update.bundle().serial, 2);
+        assert!(update.bundle().notices[0].text.contains("laptop (linux)"));
+        // then nothing changes
+        assert_eq!(
+            send(&mut server, &key, None, Body::Config { serial: 2 }, 140),
+            Answer::Unchanged
+        );
+    }
+
+    #[test]
+    fn wrong_handback_codes() {
+        let (mut server, _) = server();
+        let key = SigningKey::generate();
+        let Answer::Pending { enrollment, .. } = send(&mut server, &key, None, enroll_body(), 100)
+        else {
+            panic!()
+        };
+        // before signing in, any code is wrong
+        let collect = |server: &mut Server<Fake>, code: &str, now| {
+            send(
+                server,
+                &key,
+                None,
+                Body::Collect {
+                    enrollment: enrollment.clone(),
+                    code: Some(code.into()),
+                },
+                now,
+            )
+        };
+        assert!(matches!(
+            collect(&mut server, "AAAAAA", 101),
+            Answer::Error {
+                error: ErrorCode::Code,
+                ..
+            }
+        ));
+        let code = server.signed_in(&enrollment, user("bob"), 102).unwrap();
+        // another key can't use the code
+        let thief = SigningKey::generate();
+        let stolen = send(
+            &mut server,
+            &thief,
+            None,
+            Body::Collect {
+                enrollment: enrollment.clone(),
+                code: Some(code.clone()),
+            },
+            103,
+        );
+        assert_eq!(stolen, Answer::error(ErrorCode::Expired));
+        for now in 104..107 {
+            assert!(matches!(
+                collect(&mut server, "AAAAAA", now),
+                Answer::Error {
+                    error: ErrorCode::Code,
+                    ..
+                }
+            ));
+        }
+        // the fifth wrong code cancels the enrollment
+        assert_eq!(
+            collect(&mut server, "AAAAAA", 107),
+            Answer::error(ErrorCode::Expired)
+        );
+        assert_eq!(
+            collect(&mut server, &code, 108),
+            Answer::error(ErrorCode::Expired)
+        );
+    }
+
+    #[test]
+    fn enrolls_with_a_code() {
+        let (mut server, anchor) = server();
+        let code = server.create_code(Grant {
+            name: "printer".into(),
+            groups: vec!["devices".into()],
+            addresses: Some(vec!["fd00::99/64".parse().unwrap()]),
+            expires: 1000,
+        });
+        let key = SigningKey::generate();
+        let body = |code: &str| Body::Enroll {
+            name: "x".into(),
+            platform: "linux".into(),
+            code: Some(code.into()),
+        };
+        let Answer::Ok { bundle } = send(&mut server, &key, None, body(&code), 100) else {
+            panic!()
+        };
+        let bundle = SignedBundle::decode(&bundle).unwrap();
+        check(&bundle, &anchor, &key, None);
+        let tbs = bundle.bundle().network.as_ref().unwrap().certificate.tbs();
+        assert_eq!(tbs.name, "printer");
+        assert_eq!(tbs.addresses[0].to_string(), "fd00::99/64");
+        // used up
+        let other = SigningKey::generate();
+        assert_eq!(
+            send(&mut server, &other, None, body(&code), 101),
+            Answer::error(ErrorCode::Code)
+        );
+    }
+
+    #[test]
+    fn renews_with_a_new_key_and_detects_old_keys() {
+        let (mut server, anchor) = server();
+        let key = SigningKey::generate();
+        enroll(&mut server, &key, "alice");
+        let new_key = SigningKey::generate();
+        let renew = Body::Renew {
+            new_key: new_key.public_key().clone(),
+        };
+        let Answer::Ok { bundle } = send(&mut server, &key, Some(&new_key), renew.clone(), 200)
+        else {
+            panic!()
+        };
+        let bundle = SignedBundle::decode(&bundle).unwrap();
+        check(&bundle, &anchor, &new_key, Some(1));
+        // a retry (the answer got lost) gets the same certificate
+        let Answer::Ok { bundle: again } = send(&mut server, &key, Some(&new_key), renew, 201)
+        else {
+            panic!()
+        };
+        let again = SignedBundle::decode(&again).unwrap();
+        assert_eq!(
+            again.bundle().network.as_ref().unwrap().certificate,
+            bundle.bundle().network.as_ref().unwrap().certificate
+        );
+        // the new key works
+        assert_eq!(
+            send(
+                &mut server,
+                &new_key,
+                None,
+                Body::Config {
+                    serial: bundle.bundle().serial
+                },
+                202
+            ),
+            Answer::Unchanged
+        );
+        // the old key, used for anything else, removes the device
+        let answer = send(&mut server, &key, None, Body::Config { serial: 1 }, 203);
+        let Answer::Removed { bundle: removal } = answer else {
+            panic!("{answer:?}")
+        };
+        let removal = SignedBundle::decode(&removal).unwrap();
+        assert!(removal.bundle().network.is_none());
+        assert!(matches!(
+            send(&mut server, &new_key, None, Body::Config { serial: 2 }, 204),
+            Answer::Removed { .. }
+        ));
+        assert!(server.audit().iter().any(|(_, t)| t.contains("old key")));
+        // and both keys are blocked for everyone else
+        let other = SigningKey::generate();
+        let bundle = enroll(&mut server, &other, "bob");
+        let blocklist = bundle.bundle().network.as_ref().unwrap().blocklist();
+        assert!(blocklist.keys.contains(&key.public_key().fingerprint()));
+        assert!(blocklist.keys.contains(&new_key.public_key().fingerprint()));
+    }
+
+    #[test]
+    fn a_second_new_key_from_the_old_key_is_a_conflict() {
+        let (mut server, _) = server();
+        let key = SigningKey::generate();
+        enroll(&mut server, &key, "alice");
+        let first = SigningKey::generate();
+        let second = SigningKey::generate();
+        let renew = |k: &SigningKey| Body::Renew {
+            new_key: k.public_key().clone(),
+        };
+        assert!(matches!(
+            send(&mut server, &key, Some(&first), renew(&first), 200),
+            Answer::Ok { .. }
+        ));
+        assert!(matches!(
+            send(&mut server, &key, Some(&second), renew(&second), 201),
+            Answer::Removed { .. }
+        ));
+    }
+
+    #[test]
+    fn reauth() {
+        let (mut server, anchor) = server();
+        let key = SigningKey::generate();
+        enroll(&mut server, &key, "alice");
+        server.directory.0 = false;
+        let new_key = SigningKey::generate();
+        let renew = Body::Renew {
+            new_key: new_key.public_key().clone(),
+        };
+        assert_eq!(
+            send(&mut server, &key, Some(&new_key), renew.clone(), 200),
+            Answer::Reauth { url: URL.into() }
+        );
+        let Answer::Pending { enrollment, .. } = send(&mut server, &key, None, Body::Reauth, 201)
+        else {
+            panic!()
+        };
+        assert_eq!(
+            server.signed_in(&enrollment, user("mallory"), 202),
+            Err(SignInError::WrongUser)
+        );
+        let code = server.signed_in(&enrollment, user("alice"), 203).unwrap();
+        let Answer::Ok { bundle } = send(
+            &mut server,
+            &key,
+            None,
+            Body::Collect {
+                enrollment,
+                code: Some(code),
+            },
+            204,
+        ) else {
+            panic!()
+        };
+        check(
+            &SignedBundle::decode(&bundle).unwrap(),
+            &anchor,
+            &key,
+            Some(1),
+        );
+        server.directory.0 = true;
+        assert!(matches!(
+            send(&mut server, &key, Some(&new_key), renew, 205),
+            Answer::Ok { .. }
+        ));
+    }
+
+    #[test]
+    fn replays_clocks_and_servers() {
+        let (mut server, _) = server();
+        let key = SigningKey::generate();
+        let request = Request::new(URL, 100, key.public_key(), enroll_body());
+        let signed = request.sign(&key, None);
+        assert!(matches!(
+            Answer::decode(&server.handle(&signed, &ctx(100))).unwrap(),
+            Answer::Pending { .. }
+        ));
+        assert_eq!(
+            Answer::decode(&server.handle(&signed, &ctx(101))).unwrap(),
+            Answer::error(ErrorCode::Replayed)
+        );
+        let late = Request::new(URL, 100, key.public_key(), enroll_body()).sign(&key, None);
+        assert!(matches!(
+            Answer::decode(&server.handle(&late, &ctx(1000))).unwrap(),
+            Answer::Error {
+                error: ErrorCode::Time,
+                time: Some(1000),
+                ..
+            }
+        ));
+        let elsewhere = Request::new(
+            "https://other.example",
+            100,
+            key.public_key(),
+            enroll_body(),
+        )
+        .sign(&key, None);
+        assert_eq!(
+            Answer::decode(&server.handle(&elsewhere, &ctx(100))).unwrap(),
+            Answer::error(ErrorCode::Malformed)
+        );
+        let unknown = SigningKey::generate();
+        assert_eq!(
+            send(&mut server, &unknown, None, Body::Config { serial: 1 }, 100),
+            Answer::error(ErrorCode::Unknown)
+        );
+    }
+
+    #[test]
+    fn bundles_are_reissued_before_half_their_lifetime() {
+        let (mut server, _) = server();
+        let key = SigningKey::generate();
+        let first = enroll(&mut server, &key, "alice");
+        let later = 120 + 3 * 86400 / 2;
+        let Answer::Ok { bundle } =
+            send(&mut server, &key, None, Body::Config { serial: 1 }, later)
+        else {
+            panic!()
+        };
+        let bundle = SignedBundle::decode(&bundle).unwrap();
+        assert_eq!(bundle.bundle().serial, first.bundle().serial + 1);
+    }
+
+    #[test]
+    fn host_addresses() {
+        let v4: Vec<_> = hosts("10.0.0.0/30".parse().unwrap()).collect();
+        assert_eq!(
+            v4,
+            [
+                "10.0.0.1".parse::<IpAddr>().unwrap(),
+                "10.0.0.2".parse().unwrap()
+            ]
+        );
+        let v6: Vec<_> = hosts("fd00::/127".parse().unwrap()).collect();
+        assert_eq!(v6, ["fd00::1".parse::<IpAddr>().unwrap()]);
+    }
+}

@@ -3,5 +3,7 @@
 //! configuration (a bundle) from a server.
 //!
 //! - `message`: the messages, their encoding and their checks.
+//! - `server`: the server side, without HTTP.
 
 pub mod message;
+pub mod server;
