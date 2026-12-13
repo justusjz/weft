@@ -54,8 +54,8 @@ weft server run --config /etc/weft/server.toml
 | `ca`, `ca_key` | (required) | The CA's certificate and key, from `weft ca` |
 | `passphrase_file` | none | A file with the CA key's passphrase (first line), for an encrypted key |
 | `extra_cas` | none | Further CAs devices trust, e.g. the one of nodes configured by hand |
-| `state` | (required) | The directory for the server's state (`server.state`) and audit log (`audit.log`) |
-| `admin` | `"/run/weft/server.sock"`, on macOS `"/var/run/weft/server.sock"`, on Windows `'\\.\pipe\weft-server'` | The admin socket (named pipe), for `weft server code`, `devices` and `remove` |
+| `state` | (required) | The directory for the server's state (`server.state`), its users with `[oidc]` (`users.state`, with their refresh tokens) and the audit log (`audit.log`) |
+| `admin` | `"/run/weft/server.sock"`, on macOS `"/var/run/weft/server.sock"`, on Windows `'\\.\pipe\weft-server'` | The admin socket (named pipe), for `weft server code`, `invite`, `devices` and `remove` |
 | `networks` | (required) | Prefixes to allocate addresses from: each device gets one address in each, e.g. `["fd00::/64", "10.42.0.0/24"]` |
 | `reserved` | none | Addresses or prefixes never allocated, e.g. those of nodes configured by hand (the addresses of `lighthouses`, `relays` and `[hosts]` are skipped anyway) |
 | `certificate_lifetime` | `"30d"` | How long devices' certificates are valid; they're renewed at about half of it |
@@ -64,6 +64,7 @@ weft server run --config /etc/weft/server.toml
 | `lighthouses`, `relays` | none | The network's lighthouses and relays, for the devices' configuration |
 | `[hosts]` | none | Underlay addresses of the lighthouses and relays, as in a node's `[hosts]` |
 | `[[blocked]]` | none | Blocked certificates and keys, as in a node's `[[blocked]]`; the keys of removed devices are added by the server |
+| `[oidc]` | none | Signing in with an identity provider, see below |
 
 Durations are numbers with `s`, `m`, `h` or `d`, e.g. `90d` or `1h30m`. The configuration is read at startup;
 changes need a restart. Devices get changes with their next bundle.
@@ -78,8 +79,18 @@ prints an invite with a new enrollment code, valid for 7 days (`--valid-for`), f
 `--addresses` gives the device fixed addresses instead of allocated ones. The user runs `weft
 enroll` with it.
 
-Signing in with an identity provider (OIDC) isn't there yet: an invite without a code shows a
-page that says so.
+With `[oidc]` (see below), users can sign in instead:
+
+```
+weft server invite --config /etc/weft/server.toml
+```
+
+prints the invite without a code, the same for everyone. `weft enroll` with it shows a link; the
+user signs in with the identity provider in a browser, and gets a code on the server's page to type
+into `weft enroll`. The page names the device, its platform and address, and the time: so that
+nobody signs in for someone else's device. The device belongs to the user (in `weft server
+devices` and the audit log), and gets the user's groups from the provider (only those in
+`groups`).
 
 ```
 weft server devices --config /etc/weft/server.toml
@@ -92,9 +103,52 @@ deletes its keys and stops; its keys go on every other device's blocklist with t
 The admin commands talk to the running server through the admin socket (`--admin` gives it
 directly, `--config` reads it from the configuration). Only root can use it.
 
+## Signing In With OIDC
+
+```toml
+[oidc]
+issuer = "https://accounts.example.com"
+client_id = "weft"
+client_secret_file = "/etc/weft/oidc.secret"
+allowed_groups = ["staff", "admins"]
+groups = ["staff", "admins"]
+```
+
+Register the server with the provider as a confidential client (the secret sent with HTTP Basic,
+`client_secret_basic`), with the redirect URI `<url>/oidc/callback`, e.g.
+`https://enroll.example.com/oidc/callback`. The server uses the authorization code flow with
+PKCE, and takes the user from the userinfo endpoint, with the access token from the token
+endpoint: it needs no ID token. It reads the provider's discovery document
+(`<issuer>/.well-known/openid-configuration`) at startup, and doesn't start without it. It talks to
+the provider with TLS 1.3 only, trusting the system's roots.
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `issuer` | (required) | The provider's issuer URL, exactly as in its discovery document |
+| `client_id` | (required) | The server's client ID at the provider |
+| `client_secret_file` | (required) | A file with the client secret (first line) |
+| `scopes` | `["openid", "email", "profile", "offline_access"]` | The scopes asked for; `offline_access` gives the refresh token for the checks below |
+| `groups_claim` | `"groups"` | The userinfo claim with the user's groups |
+| `allowed_groups` | none | Who may sign in: members of one of these groups (anyone, if none) |
+| `allowed_domains` | none | Who may sign in: users with a verified email address in one of these domains (anyone, if none) |
+| `groups` | none | The provider's groups that go into certificates, for firewall rules (none, if none) |
+| `check_interval` | `"1h"` | How often each user with a device is checked with the provider (at least a minute) |
+
+Every `check_interval`, the server refreshes each user's token with the provider and reads
+userinfo again: new groups go into the next certificates. If the provider refuses the refresh, or
+the user no longer passes `allowed_groups` and `allowed_domains`, the user's devices have to sign
+in again (`weft reauth` on the device): until then, they get no new certificates and bundles, and
+drop out when their certificate expires. If the provider can't be reached, nothing changes. A
+provider that gives no refresh token can't be checked: then its users stay in until removed.
+
+Some providers, e.g. Microsoft Entra, put groups only into the ID token, not into userinfo: with
+them, `allowed_groups` and `groups` find no groups.
+
+Devices enrolled with a code have no user: they aren't checked, and can't sign in again.
+
 ## State and Audit Log
 
-The server writes `server.state` after every change (atomically: a new file renamed over the old
+The server writes `server.state` (and `users.state`) after every change (atomically: a new file renamed over the old
 one), and appends what happened to `audit.log`: enrollments, sign-ins, removals, and conflicts. Back
 up the state directory with the CA key; without it, devices can't renew, and have to enroll
 again.

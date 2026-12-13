@@ -425,6 +425,19 @@ impl<D: Directory> Server<D> {
         read().ok_or_else(malformed)
     }
 
+    pub fn directory(&self) -> &D {
+        &self.directory
+    }
+
+    pub fn directory_mut(&mut self) -> &mut D {
+        &mut self.directory
+    }
+
+    /// Log `text`, and put it into the audit log.
+    pub fn note(&mut self, now: u64, text: String) {
+        self.log(now, text);
+    }
+
     fn log(&mut self, now: u64, text: String) {
         log::info!(event = text.as_str(); "enrollment server");
         self.audit.push((now, text));
@@ -739,11 +752,37 @@ impl<D: Directory> Server<D> {
         }
     }
 
+    /// Whether the device's user may still be in the network (Config and
+    /// Renew ask): the answer if not. Takes the user's current groups.
+    fn check_user(&mut self, id: DeviceId, ctx: &Context) -> Option<Answer> {
+        let user = self.devices[&id].user.clone()?;
+        match self.directory.check(&user) {
+            Check::Allowed { groups } => {
+                self.devices.get_mut(&id).unwrap().groups = groups;
+                None
+            }
+            Check::Reauth => {
+                let device = self.devices.get_mut(&id).unwrap();
+                if !device.reauth {
+                    device.reauth = true;
+                    let name = device.name.clone();
+                    self.log(ctx.now, format!("{name} has to sign in again"));
+                }
+                Some(Answer::Reauth {
+                    url: self.settings.url.clone(),
+                })
+            }
+        }
+    }
+
     fn config(&mut self, request: &Request, serial: u64, ctx: &Context) -> Answer {
         let id = match self.current(request, ctx) {
             Ok(id) => id,
             Err(answer) => return answer,
         };
+        if let Some(answer) = self.check_user(id, ctx) {
+            return answer;
+        }
         let device = &self.devices[&id];
         let current = device.bundle.as_ref().map_or(0, |b| b.bundle().serial);
         let stale = device.dirty
@@ -768,21 +807,8 @@ impl<D: Directory> Server<D> {
         if self.keys.contains_key(&new_key.fingerprint()) {
             return Answer::error(ErrorCode::Malformed);
         }
-        if let Some(user) = self.devices[&id].user.clone() {
-            match self.directory.check(&user) {
-                Check::Allowed { groups } => self.devices.get_mut(&id).unwrap().groups = groups,
-                Check::Reauth => {
-                    let device = self.devices.get_mut(&id).unwrap();
-                    if !device.reauth {
-                        device.reauth = true;
-                        let name = device.name.clone();
-                        self.log(ctx.now, format!("{name} has to sign in again"));
-                    }
-                    return Answer::Reauth {
-                        url: self.settings.url.clone(),
-                    };
-                }
-            }
+        if let Some(answer) = self.check_user(id, ctx) {
+            return answer;
         }
         let device = self.devices.get_mut(&id).unwrap();
         let old = device.key.fingerprint();
@@ -1400,6 +1426,11 @@ mod tests {
         };
         assert_eq!(
             send(&mut server, &key, Some(&new_key), renew.clone(), 200),
+            Answer::Reauth { url: URL.into() }
+        );
+        // polls are asked too
+        assert_eq!(
+            send(&mut server, &key, None, Body::Config { serial: 1 }, 200),
             Answer::Reauth { url: URL.into() }
         );
         let Answer::Pending { enrollment, .. } = send(&mut server, &key, None, Body::Reauth, 201)

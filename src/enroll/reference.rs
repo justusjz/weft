@@ -8,23 +8,28 @@
 //! clients send it their requests and wait for its answers.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     io::{self, Write},
     net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener},
     path::{Path, PathBuf},
+    sync::Arc,
     thread,
+    time::Duration,
 };
 
-use crossbeam_channel::{Sender, bounded, select, unbounded};
+use crossbeam_channel::{Sender, bounded, never, select, tick, unbounded};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::{
     controlplane::sign::{Fingerprint, SigningKey},
     enroll::{
         http::{self, Job, Response},
         message::{Blocked, BlockedEntry, Invite, hex, parse_hex},
-        server::{Check, Context, Directory, Grant, Server, Settings},
+        oidc::{OidcConfig, Provider, pkce, query_param},
+        server::{Context, Grant, PendingInfo, Server, Settings, SignInError, User},
+        users::{self, Users},
     },
     node::{
         cli::{load_ca_key, parse_duration},
@@ -44,6 +49,14 @@ pub const DEFAULT_ADMIN: &str = if cfg!(windows) {
 };
 
 const STATE_FILE: &str = "server.state";
+/// The users signed in with OIDC, with their refresh tokens.
+const USERS_FILE: &str = "users.state";
+/// Sign-ins in progress at the OIDC provider: at most this many, each for
+/// at most this long (seconds).
+const MAX_SIGN_INS: usize = 1024;
+const SIGN_IN_LIFETIME: u64 = 600;
+/// How often the server looks for users to check with the provider.
+const CHECK_TICK: Duration = Duration::from_secs(60);
 const AUDIT_FILE: &str = "audit.log";
 
 /// The reference server's configuration file.
@@ -100,6 +113,10 @@ pub struct ServerConfig {
     /// Blocked certificates and keys, as in a node's `[[blocked]]`.
     #[serde(default)]
     pub blocked: Vec<crate::node::config::Blocked>,
+    /// Signing users in with OpenID Connect (see `oidc`); without it,
+    /// devices enroll with enrollment codes only.
+    #[serde(default)]
+    pub oidc: Option<OidcConfig>,
 }
 
 fn default_admin() -> String {
@@ -229,16 +246,6 @@ impl ServerConfig {
     }
 }
 
-/// Without OIDC: devices enroll with codes only, so they have no users,
-/// and nobody is ever checked.
-struct NoUsers;
-
-impl Directory for NoUsers {
-    fn check(&mut self, _user: &str) -> Check {
-        Check::Reauth
-    }
-}
-
 /// An admin command, as a line of JSON.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
@@ -253,6 +260,8 @@ pub enum AdminRequest {
         /// Seconds.
         valid_for: u64,
     },
+    /// The invite without a code, for users who sign in (with OIDC).
+    Invite,
     Devices,
     /// Remove a device, by name or ID.
     Remove {
@@ -310,16 +319,33 @@ pub fn run(path: &Path) -> io::Result<()> {
     let (settings, key) = config.settings()?;
     let ca_fingerprint = key.public_key().fingerprint();
     let url = settings.url.clone();
+    let check_interval = match &config.oidc {
+        Some(oidc) => parse_duration(&oidc.check_interval)
+            .map_err(|e| invalid(format!("oidc.check_interval: {e}")))?,
+        None => 3600,
+    };
     fs::create_dir_all(&config.state)?;
-    let mut server = Server::new(settings, key, NoUsers);
+    let mut server = Server::new(settings, key, Users::new(check_interval));
     let state_path = config.state.join(STATE_FILE);
-    match fs::read(&state_path) {
-        Ok(bytes) => server
+    let users_path = config.state.join(USERS_FILE);
+    if let Some(bytes) = read_optional(&state_path)? {
+        server
             .restore(&bytes)
-            .map_err(|e| invalid(format!("{}: {e}", state_path.display())))?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+            .map_err(|e| invalid(format!("{}: {e}", state_path.display())))?;
     }
+    if let Some(bytes) = read_optional(&users_path)? {
+        server
+            .directory_mut()
+            .restore(&bytes)
+            .map_err(|e| invalid(format!("{}: {e}", users_path.display())))?;
+    }
+    let provider = match &config.oidc {
+        Some(oidc) => Some(Arc::new(Provider::discover(
+            oidc,
+            &crate::enroll::https::system_roots()?,
+        )?)),
+        None => None,
+    };
     let tls = match (&config.tls_certificate, &config.tls_key) {
         (Some(certificate), Some(key)) => Some(http::tls_config(
             &files::read(certificate)?,
@@ -335,17 +361,36 @@ pub fn run(path: &Path) -> io::Result<()> {
     log::info!(
         url = url.as_str(),
         listen:% = config.listen,
-        tls = tls.is_some();
+        tls = tls.is_some(),
+        oidc = provider.is_some();
         "enrollment server running"
     );
 
     let (jobs, http_jobs) = unbounded::<Job>();
+    let (sign_in_jobs, sign_in_requests) = unbounded::<SignInJob>();
+    let web = Web {
+        redirect: format!("{}/oidc/callback", url.trim_end_matches('/')),
+        provider: provider.clone(),
+        jobs,
+        sign_ins: sign_in_jobs,
+    };
     let forwarded = config.forwarded;
-    thread::spawn(move || http::serve(listener, tls, forwarded, jobs));
+    thread::spawn(move || http::serve(listener, tls, forwarded, Arc::new(move |r| web.handle(r))));
     let (admin_jobs, admin_requests) = unbounded::<AdminJob>();
     thread::spawn(move || serve_admin(&admin_listener, &admin_jobs));
+    let signs_in = provider.is_some();
+    let (checks, check_jobs) = unbounded();
+    let (results, check_results) = unbounded();
+    let ticks = match provider {
+        Some(provider) => {
+            thread::spawn(move || users::checker(&provider, &check_jobs, &results));
+            tick(CHECK_TICK)
+        }
+        None => never(),
+    };
 
-    let mut saved = server.save();
+    let mut sign_ins = SignIns::default();
+    let mut saved = (server.save(), server.directory().save());
     loop {
         select! {
             recv(http_jobs) -> job => {
@@ -354,20 +399,277 @@ pub fn run(path: &Path) -> io::Result<()> {
             }
             recv(admin_requests) -> job => {
                 let Ok((request, reply)) = job else { break };
-                let _ = reply.send(administer(&mut server, request, &url, ca_fingerprint));
+                let _ = reply.send(administer(&mut server, request, &url, ca_fingerprint, signs_in));
+            }
+            recv(sign_in_requests) -> job => {
+                let Ok(job) = job else { break };
+                sign_ins.handle(&mut server, job, now());
+            }
+            recv(check_results) -> result => {
+                let Ok((user, outcome)) = result else { break };
+                let now = now();
+                if let Some(text) = server.directory_mut().checked(&user, outcome, now) {
+                    server.note(now, text);
+                }
+            }
+            recv(ticks) -> _ => {
+                let active: BTreeSet<String> = server
+                    .devices()
+                    .filter(|(.., removed)| !removed)
+                    .filter_map(|(_, _, user, _)| user.map(str::to_owned))
+                    .collect();
+                for job in server.directory_mut().due(&active, now()) {
+                    let _ = checks.send(job);
+                }
             }
         }
         let audit = server.take_audit();
         if !audit.is_empty() {
             append_audit(&config.state, &audit)?;
         }
-        let state = server.save();
-        if state != saved {
-            write_state(&state_path, &state)?;
-            saved = state;
+        let state = (server.save(), server.directory().save());
+        if state.0 != saved.0 {
+            write_state(&state_path, &state.0)?;
         }
+        if state.1 != saved.1 {
+            write_state(&users_path, &state.1)?;
+        }
+        saved = state;
     }
     Err(io::Error::other("the enrollment server stopped"))
+}
+
+fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+    }
+}
+
+/// What a connection's thread asks the server's thread while signing a
+/// user in with OIDC.
+enum SignInJob {
+    /// The browser goes to the provider for this enrollment, with this
+    /// `state` and PKCE verifier: false if the enrollment is unknown.
+    Begin {
+        enrollment: Vec<u8>,
+        state: String,
+        verifier: Zeroizing<String>,
+        reply: Sender<bool>,
+    },
+    /// The browser came back with `state`: its enrollment and verifier.
+    Take {
+        state: String,
+        reply: Sender<Option<(Vec<u8>, Zeroizing<String>)>>,
+    },
+    /// The provider says who signed in: the hand-back code, and what the
+    /// page says about the enrollment.
+    Done {
+        enrollment: Vec<u8>,
+        user: User,
+        refresh: Option<Zeroizing<String>>,
+        reply: Sender<Result<(String, PendingInfo), SignInError>>,
+    },
+}
+
+/// Sign-ins at the provider, by their `state`: the enrollment, the PKCE
+/// verifier, and when they started.
+#[derive(Default)]
+struct SignIns(HashMap<String, (Vec<u8>, Zeroizing<String>, u64)>);
+
+impl SignIns {
+    fn handle(&mut self, server: &mut Server<Users>, job: SignInJob, now: u64) {
+        self.0
+            .retain(|_, (.., started)| now.saturating_sub(*started) <= SIGN_IN_LIFETIME);
+        match job {
+            SignInJob::Begin {
+                enrollment,
+                state,
+                verifier,
+                reply,
+            } => {
+                let ok =
+                    server.pending_info(&enrollment, now).is_some() && self.0.len() < MAX_SIGN_INS;
+                if ok {
+                    self.0.insert(state, (enrollment, verifier, now));
+                }
+                let _ = reply.send(ok);
+            }
+            SignInJob::Take { state, reply } => {
+                let taken = self
+                    .0
+                    .remove(&state)
+                    .map(|(enrollment, verifier, _)| (enrollment, verifier));
+                let _ = reply.send(taken);
+            }
+            SignInJob::Done {
+                enrollment,
+                user,
+                refresh,
+                reply,
+            } => {
+                let result = server
+                    .pending_info(&enrollment, now)
+                    .ok_or(SignInError::Unknown)
+                    .and_then(|info| {
+                        let code = server.signed_in(&enrollment, user.clone(), now)?;
+                        server.directory_mut().signed_in(&user, refresh, now);
+                        Ok((code, info))
+                    });
+                let _ = reply.send(result);
+            }
+        }
+    }
+}
+
+/// The HTTP side, in the connections' threads: signing in with OIDC talks
+/// to the provider from there; everything else goes to the server's
+/// thread.
+struct Web {
+    /// Where the provider sends the browser back.
+    redirect: String,
+    provider: Option<Arc<Provider>>,
+    jobs: Sender<Job>,
+    sign_ins: Sender<SignInJob>,
+}
+
+/// Ask the server's thread, and wait for its answer.
+fn ask_owner<T>(jobs: &Sender<SignInJob>, job: impl FnOnce(Sender<T>) -> SignInJob) -> Option<T> {
+    let (reply, answer) = bounded(1);
+    jobs.send(job(reply)).ok()?;
+    answer.recv().ok()
+}
+
+fn unknown_enrollment() -> Response {
+    page(
+        404,
+        "Unknown enrollment",
+        "<p>This enrollment doesn't exist, or it expired. Start again on your device.</p>",
+    )
+}
+
+impl Web {
+    fn handle(&self, request: http::Request) -> Response {
+        let path = request.target.split('?').next().unwrap_or_default();
+        let Some(provider) = &self.provider else {
+            return http::ask(&self.jobs, request);
+        };
+        if request.method != "GET" {
+            return http::ask(&self.jobs, request);
+        }
+        if let Some(id) = path.strip_prefix("/sign-in/") {
+            return self.begin(provider, id);
+        }
+        if path == "/oidc/callback" {
+            return self.callback(provider, &request.target);
+        }
+        http::ask(&self.jobs, request)
+    }
+
+    /// Send the browser to the provider.
+    fn begin(&self, provider: &Provider, id: &str) -> Response {
+        let Some(enrollment) = crate::enroll::message::parse_hex_bytes(id) else {
+            return unknown_enrollment();
+        };
+        let mut random = [0; 32];
+        aws_lc_rs::rand::fill(&mut random).expect("system randomness unavailable");
+        let state = hex(&random);
+        let (verifier, challenge) = pkce();
+        let begun = ask_owner(&self.sign_ins, |reply| SignInJob::Begin {
+            enrollment,
+            state: state.clone(),
+            verifier,
+            reply,
+        });
+        if begun != Some(true) {
+            return unknown_enrollment();
+        }
+        Response::redirect(provider.authorize_url(&self.redirect, &state, &challenge))
+    }
+
+    /// The browser is back from the provider: show the hand-back code.
+    fn callback(&self, provider: &Provider, target: &str) -> Response {
+        let failed = |status, text: &str| {
+            page(
+                status,
+                "Signing in failed",
+                &format!("<p>{}</p>", escape(text)),
+            )
+        };
+        if let Some(error) = query_param(target, "error") {
+            let description = query_param(target, "error_description").unwrap_or(error);
+            return failed(400, &format!("The sign-in provider says: {description}"));
+        }
+        let (Some(state), Some(code)) = (query_param(target, "state"), query_param(target, "code"))
+        else {
+            return failed(400, "The sign-in provider sent no code.");
+        };
+        let Some(Some((enrollment, verifier))) =
+            ask_owner(&self.sign_ins, |reply| SignInJob::Take { state, reply })
+        else {
+            return failed(
+                400,
+                "This sign-in is unknown or expired. Start again on your device.",
+            );
+        };
+        let user = provider
+            .exchange(&code, &verifier, &self.redirect)
+            .and_then(|tokens| Ok((provider.userinfo(&tokens.access)?, tokens.refresh)));
+        let (info, refresh) = match user {
+            Ok(user) => user,
+            Err(e) => {
+                log::warn!(error = e.as_str(); "OIDC sign-in failed");
+                return failed(502, "The sign-in provider didn't answer as expected.");
+            }
+        };
+        let user = match provider.admit(&info) {
+            Ok(user) => user,
+            Err(reason) => return failed(403, &format!("You can't join this network: {reason}.")),
+        };
+        let done = ask_owner(&self.sign_ins, |reply| SignInJob::Done {
+            enrollment,
+            user,
+            refresh,
+            reply,
+        });
+        match done {
+            Some(Ok((code, info))) => code_page(&code, &info),
+            Some(Err(SignInError::WrongUser)) => failed(
+                403,
+                "You signed in as another user than the one this device belongs to.",
+            ),
+            _ => unknown_enrollment(),
+        }
+    }
+}
+
+/// The hand-back code, with what it is for.
+fn code_page(code: &str, info: &PendingInfo) -> Response {
+    let what = if info.reauth_of.is_some() {
+        "signing in again"
+    } else {
+        "setting up Weft"
+    };
+    let ip = info
+        .ip
+        .map_or_else(|| "an unknown address".into(), |ip| ip.to_string());
+    page(
+        200,
+        "Your code",
+        &format!(
+            "<p>Enter this code on your device:</p><p class=\"code\">{code}</p>\
+             <p><strong>Only enter it if you just started {what} yourself</strong>, on \
+             <strong>{name}</strong> ({platform}), at {time} from {ip}. If you didn't, close \
+             this page: someone may be trying to get into the network as you.</p>\
+             <p>The code is valid for 10 minutes.</p>",
+            code = escape(code),
+            name = escape(&info.name),
+            platform = escape(&info.platform),
+            time = escape(&files::format_time(info.started)),
+            ip = escape(&ip),
+        ),
+    )
 }
 
 fn write_state(path: &Path, state: &[u8]) -> io::Result<()> {
@@ -422,11 +724,12 @@ fn serve_admin(listener: &Listener, jobs: &Sender<AdminJob>) {
     }
 }
 
-fn administer<D: Directory>(
-    server: &mut Server<D>,
+fn administer(
+    server: &mut Server<Users>,
     request: AdminRequest,
     url: &str,
     ca: Fingerprint,
+    signs_in: bool,
 ) -> AdminResponse {
     match request {
         AdminRequest::Code {
@@ -457,6 +760,23 @@ fn administer<D: Directory>(
                 server: url.to_owned(),
                 ca: Some(ca),
                 code: Some(code),
+            };
+            AdminResponse {
+                ok: true,
+                invite: Some(invite.encode()),
+                ..AdminResponse::default()
+            }
+        }
+        AdminRequest::Invite => {
+            if !signs_in {
+                return AdminResponse::error(
+                    "without [oidc], devices enroll with codes only: use weft server code",
+                );
+            }
+            let invite = Invite {
+                server: url.to_owned(),
+                ca: Some(ca),
+                code: None,
             };
             AdminResponse {
                 ok: true,
@@ -503,7 +823,7 @@ fn administer<D: Directory>(
 }
 
 /// Answer an HTTP request.
-fn route<D: Directory>(server: &mut Server<D>, request: &http::Request) -> Response {
+fn route(server: &mut Server<Users>, request: &http::Request) -> Response {
     let path = request.target.split('?').next().unwrap_or_default();
     if let Some(name) = path.strip_prefix("/v1/") {
         if request.method != "POST" {
@@ -529,12 +849,7 @@ fn route<D: Directory>(server: &mut Server<D>, request: &http::Request) -> Respo
                 "<p>This server doesn't sign users in. Ask your administrator for an \
                  invite with an enrollment code.</p>",
             ),
-            None => page(
-                404,
-                "Unknown enrollment",
-                "<p>This enrollment doesn't exist, or it expired. Start again on your \
-                 device.</p>",
-            ),
+            None => unknown_enrollment(),
         };
     }
     Response::text(404, "not found")

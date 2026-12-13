@@ -1,8 +1,10 @@
 //! A small HTTP/1.1 server for the reference server: one request per
 //! connection (then it closes), over TLS from given certificate files or
 //! plain (behind a reverse proxy, or for tests). Each connection gets a
-//! thread that reads and parses the request; the request then goes to the
-//! thread that owns the server's state, which sends the response back.
+//! thread that reads and parses the request, and answers it with the
+//! handler: usually by sending it to the thread that owns the server's
+//! state (`forward`), which sends the response back; signing in with OIDC
+//! talks to the provider from the connection's thread first.
 
 use std::{
     io::{self, Read, Write},
@@ -71,12 +73,32 @@ impl Response {
 /// A request, and where its response goes.
 pub type Job = (Request, Sender<Response>);
 
-/// Accept connections forever, sending their requests to `jobs`.
+/// Answers a request, in its connection's thread.
+pub type Handler = Arc<dyn Fn(Request) -> Response + Send + Sync>;
+
+/// A handler that sends requests to `jobs`, and waits for the answer.
+#[cfg(test)]
+pub fn forward(jobs: Sender<Job>) -> Handler {
+    Arc::new(move |request| ask(&jobs, request))
+}
+
+/// Send `request` to `jobs`, and wait for the answer.
+pub fn ask(jobs: &Sender<Job>, request: Request) -> Response {
+    let (reply, response) = bounded(1);
+    if jobs.send((request, reply)).is_err() {
+        return Response::text(503, "the server is stopping");
+    }
+    response
+        .recv()
+        .unwrap_or_else(|_| Response::text(500, "internal error"))
+}
+
+/// Accept connections forever, answering their requests with `handler`.
 pub fn serve(
     listener: TcpListener,
     tls: Option<Arc<rustls::ServerConfig>>,
     forwarded: bool,
-    jobs: Sender<Job>,
+    handler: Handler,
 ) -> io::Result<()> {
     let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
@@ -91,9 +113,9 @@ pub fn serve(
             active.fetch_sub(1, Ordering::Relaxed);
             continue;
         }
-        let (tls, jobs, active) = (tls.clone(), jobs.clone(), active.clone());
+        let (tls, handler, active) = (tls.clone(), handler.clone(), active.clone());
         thread::spawn(move || {
-            if let Err(e) = connection(stream, tls, forwarded, &jobs) {
+            if let Err(e) = connection(stream, tls, forwarded, &*handler) {
                 log::debug!(error = e.to_string().as_str(); "HTTP connection failed");
             }
             active.fetch_sub(1, Ordering::Relaxed);
@@ -106,7 +128,7 @@ fn connection(
     stream: TcpStream,
     tls: Option<Arc<rustls::ServerConfig>>,
     forwarded: bool,
-    jobs: &Sender<Job>,
+    handler: &(dyn Fn(Request) -> Response + Send + Sync),
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
@@ -115,13 +137,13 @@ fn connection(
         Some(config) => {
             let connection = rustls::ServerConnection::new(config).map_err(io::Error::other)?;
             let mut stream = rustls::StreamOwned::new(connection, stream);
-            exchange(&mut stream, peer, forwarded, jobs)?;
+            exchange(&mut stream, peer, forwarded, handler)?;
             stream.conn.send_close_notify();
             stream.flush()
         }
         None => {
             let mut stream = stream;
-            exchange(&mut stream, peer, forwarded, jobs)
+            exchange(&mut stream, peer, forwarded, handler)
         }
     }
 }
@@ -130,18 +152,10 @@ fn exchange(
     stream: &mut (impl Read + Write),
     peer: IpAddr,
     forwarded: bool,
-    jobs: &Sender<Job>,
+    handler: &(dyn Fn(Request) -> Response + Send + Sync),
 ) -> io::Result<()> {
     let response = match read_request(stream, peer, forwarded) {
-        Ok(request) => {
-            let (reply, response) = bounded(1);
-            if jobs.send((request, reply)).is_err() {
-                return Ok(());
-            }
-            response
-                .recv()
-                .unwrap_or_else(|_| Response::text(500, "internal error"))
-        }
+        Ok(request) => handler(request),
         Err(Malformed(status)) => Response::text(status, "bad request"),
     };
     write_response(stream, &response)
@@ -361,7 +375,7 @@ mod tests {
             expires: u64::MAX,
         });
         let (jobs, requests) = crossbeam_channel::unbounded::<Job>();
-        thread::spawn(move || serve(listener, None, false, jobs));
+        thread::spawn(move || serve(listener, None, false, forward(jobs)));
         thread::spawn(move || {
             for (request, reply) in requests {
                 let now = crate::node::now();

@@ -15,6 +15,10 @@
 #           keys, and stays reachable
 #   remove  the device is removed on the server: it learns that at its next
 #           poll and stops with an error, its keys deleted
+#   oidc    the device enrolls by signing in, at a fake OIDC provider
+#           (oidc.py; curl plays the browser); then the provider ends the
+#           session, the device is asked to sign in again, and does, with
+#           weft reauth
 #   expired the device starts only after its certificate (2 minutes) has
 #           expired, with the server down: it waits, and once the server is
 #           back, renews and starts
@@ -37,6 +41,7 @@ case $SCENARIO in
   renew) CERT_LIFETIME=2m POLL=1m ;;
   remove) CERT_LIFETIME=1d POLL=1m ;;
   expired) CERT_LIFETIME=2m POLL=1m ;;
+  oidc) CERT_LIFETIME=1d POLL=1m ;;
   *) echo "unknown scenario $SCENARIO"; exit 2 ;;
 esac
 
@@ -89,6 +94,20 @@ reserved = ["10.42.0.1"]
 [hosts]
 "fd00::1" = ["10.9.0.1:4242"]
 CONF
+if [ "$SCENARIO" = oidc ]; then
+  echo "secret-1" > client.secret
+  echo '{"sub": "u-1", "email": "alice@example.com", "email_verified": true, "groups": ["staff", "everyone"]}' > user.json
+  cat >> server.toml <<CONF
+
+[oidc]
+issuer = "http://127.0.0.1:9000"
+client_id = "weft"
+client_secret_file = "$WORK/client.secret"
+allowed_domains = ["example.com"]
+groups = ["staff"]
+check_interval = "1m"
+CONF
+fi
 
 cat > lh.toml <<CONF
 listen = "[::]:4242"
@@ -119,7 +138,7 @@ unshare -n sleep 1000 &
 BPID=$!
 DEV= LH= SERVER= DNSD=
 # also when a step fails (set -e)
-trap 'kill $DEV $LH $SERVER $DNSD $BPID 2>/dev/null || true' EXIT
+trap 'kill $DEV $LH $SERVER $DNSD $IDP $BPID 2>/dev/null || true' EXIT
 sleep 0.2
 inb() { nsenter -t $BPID -n -- "$@"; }
 ip link add va type veth peer name vb
@@ -127,6 +146,12 @@ ip link set vb netns $BPID
 ip addr add 10.9.0.1/24 dev va; ip link set va up; ip link set lo up
 inb ip addr add 10.9.0.2/24 dev vb; inb ip link set vb up; inb ip link set lo up
 
+IDP=
+if [ "$SCENARIO" = oidc ]; then
+  python3 -I "$DIR/oidc.py" 9000 weft secret-1 "$WORK/user.json" "$WORK/revoked" &
+  IDP=$!
+  sleep 0.5
+fi
 "$BIN" server run --config server.toml 2>server.log &
 SERVER=$!
 "$BIN" run --config lh.toml 2>lh.log &
@@ -137,9 +162,34 @@ if [ -n "$SERVER_NAME" ]; then
 fi
 sleep 0.5
 
+# a browser: sign in at the URL in file $1, and enter the code the page
+# shows on file descriptor $2
+browse() {
+  for i in $(seq 1 50); do grep -q "/sign-in/" "$1" && break; sleep 0.1; done
+  URL=$(grep -o "https://[^ ]*/sign-in/[0-9a-f]*" "$1" | head -1)
+  curl -s -L --cacert tls-ca.pem "$URL" > page.html
+  CODE=$(grep -o 'class="code">[A-Z]*' page.html | sed 's/.*>//')
+  [ -n "$CODE" ] || fail "no code on the page: $(cat page.html)"
+  echo "$CODE" >&"$2"
+}
+
 INVITE=$("$BIN" server code --config server.toml --name phone --groups staff)
 echo "invite: $INVITE"
-inb "$BIN" enroll "$INVITE" --state "$WORK/dev" --yes
+if [ "$SCENARIO" = oidc ]; then
+  # signing in instead of the code
+  INVITE=$("$BIN" server invite --config server.toml)
+  echo "invite: $INVITE"
+  mkfifo code.fifo
+  exec 3<>code.fifo
+  nsenter -t $BPID -n -- "$BIN" enroll "$INVITE" --state "$WORK/dev" --name phone --yes \
+    <code.fifo >enroll.out 2>&1 &
+  ENROLL=$!
+  browse enroll.out 3
+  wait $ENROLL || fail "enrolling by signing in: $(cat enroll.out)"
+  grep -q "groups: staff\." enroll.out || fail "not the provider's groups: $(cat enroll.out)"
+else
+  inb "$BIN" enroll "$INVITE" --state "$WORK/dev" --yes
+fi
 "$BIN" print "$WORK/dev/bundle" | head -4
 "$BIN" server devices --config server.toml
 if [ -n "$SERVER_NAME" ]; then
@@ -194,6 +244,27 @@ case $SCENARIO in
     inb script -qec "$BIN reauth --local-api $WORK/dev.sock" /dev/null </dev/null >reauth.out 2>&1 || true
     grep -q "the server doesn't allow it" reauth.out || fail "weft reauth: $(cat reauth.out)"
     ;;
+  oidc)
+    # the provider ends the session: the server's next check finds out,
+    # and the device's next poll is asked to sign in again
+    touch revoked
+    for i in $(seq 1 200); do grep -q "sign in again" dev.log && break; sleep 1; done
+    grep -q "sign in again" dev.log || fail "the device wasn't asked to sign in again"
+    rm revoked
+    mkfifo reauth.fifo
+    exec 4<>reauth.fifo
+    # not through inb: $! has to be script, not a subshell
+    nsenter -t $BPID -n -- script -qec "$BIN reauth --local-api $WORK/dev.sock" /dev/null \
+      <reauth.fifo >reauth.out 2>&1 &
+    REAUTH=$!
+    browse reauth.out 4
+    for i in $(seq 1 30); do grep -q "Signed in again" reauth.out && break; sleep 1; done
+    grep -q "Signed in again" reauth.out || fail "weft reauth: $(cat reauth.out)"
+    kill $REAUTH 2>/dev/null || true
+    grep -q "signed in again" dev.log || fail "the node didn't sign in again"
+    grep -q "signed in again for phone" server/audit.log || fail "not in the audit log"
+    pings "after signing in again"
+    ;;
   renew)
     KEY=$(cat dev/key)
     # renewals at half the lifetime (plus up to 5%): after about 1 and 2
@@ -223,7 +294,7 @@ case $SCENARIO in
     ;;
 esac
 
-kill $DEV $LH $SERVER $DNSD 2>/dev/null || true
+kill $DEV $LH $SERVER $DNSD $IDP 2>/dev/null || true
 kill $BPID 2>/dev/null || true
 wait 2>/dev/null || true
 echo "--- server.log"; cat server.log

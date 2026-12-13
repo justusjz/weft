@@ -285,6 +285,12 @@ enum ServerCommand {
         #[arg(long, default_value = "7d", value_parser = parse_duration)]
         valid_for: u64,
     },
+    /// Print the invite without a code, for users who sign in (with
+    /// [oidc]): the same for everyone
+    Invite {
+        #[command(flatten)]
+        server: AdminArgs,
+    },
     /// List the devices
     Devices {
         #[command(flatten)]
@@ -318,6 +324,11 @@ pub fn server(args: ServerArgs) -> io::Result<()> {
                     valid_for,
                 },
             )?;
+            println!("{}", response.invite.unwrap_or_default());
+            Ok(())
+        }
+        ServerCommand::Invite { server } => {
+            let response = reference::admin(&server.admin()?, &AdminRequest::Invite)?;
             println!("{}", response.invite.unwrap_or_default());
             Ok(())
         }

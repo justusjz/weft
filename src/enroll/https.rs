@@ -74,32 +74,39 @@ impl Resolver for Lookup {
     }
 }
 
+/// An HTTPS client that trusts these root certificates (DER): TLS 1.3
+/// only, no redirects, HTTP errors as answers. With `lookup`, host names
+/// are looked up with it (in the sandbox), else with the system's
+/// resolver. Also the reference server's client for OIDC.
+pub fn agent(roots: &[Vec<u8>], lookup: Option<dns::Blocking>) -> Agent {
+    let roots = roots
+        .iter()
+        .map(|der| Certificate::from_der(der).to_owned())
+        .collect();
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(provider())
+        .root_certs(RootCerts::Specific(Arc::new(roots)))
+        .build();
+    let config = Agent::config_builder()
+        .tls_config(tls)
+        .timeout_global(Some(TIMEOUT))
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .user_agent(format!("weft/{}", env!("CARGO_PKG_VERSION")))
+        .build();
+    match lookup {
+        Some(lookup) => Agent::with_parts(config, DefaultConnector::default(), Lookup(lookup)),
+        None => config.new_agent(),
+    }
+}
+
 impl Https {
-    /// A transport that trusts these root certificates (DER). With
-    /// `lookup`, host names are looked up with it (in the sandbox), else
-    /// with the system's resolver.
+    /// A transport over `agent`'s client (see there).
     pub fn new(roots: &[Vec<u8>], lookup: Option<dns::Blocking>) -> Https {
-        let roots = roots
-            .iter()
-            .map(|der| Certificate::from_der(der).to_owned())
-            .collect();
-        let tls = TlsConfig::builder()
-            .provider(TlsProvider::Rustls)
-            .unversioned_rustls_crypto_provider(provider())
-            .root_certs(RootCerts::Specific(Arc::new(roots)))
-            .build();
-        let config = Agent::config_builder()
-            .tls_config(tls)
-            .timeout_global(Some(TIMEOUT))
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .user_agent(format!("weft/{}", env!("CARGO_PKG_VERSION")))
-            .build();
-        let agent = match lookup {
-            Some(lookup) => Agent::with_parts(config, DefaultConnector::default(), Lookup(lookup)),
-            None => config.new_agent(),
-        };
-        Https { agent }
+        Https {
+            agent: agent(roots, lookup),
+        }
     }
 }
 

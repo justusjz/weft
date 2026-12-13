@@ -961,6 +961,12 @@ pub fn valid_server(server: &str) -> bool {
         .is_some_and(|url| (url.https || is_loopback(&url.host)) && !url.path.contains(['?', '#']))
 }
 
+/// Whether `url` is https, or http to a loopback address (for tests), with
+/// any path and query: for the URLs of an OIDC provider.
+pub fn valid_https(url: &str) -> bool {
+    parse_url(url).is_some_and(|url| url.https || is_loopback(&url.host))
+}
+
 /// The host (an IPv6 address in brackets) and port of `server`.
 pub fn server_host_port(server: &str) -> Option<(String, u16)> {
     parse_url(server).map(|url| (url.host, url.port))
@@ -1065,7 +1071,7 @@ pub fn parse_hex_bytes(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-fn percent_decode(text: &str) -> Option<String> {
+pub fn percent_decode(text: &str) -> Option<String> {
     let mut out = Vec::with_capacity(text.len());
     let mut bytes = text.bytes();
     while let Some(b) = bytes.next() {
@@ -1081,7 +1087,7 @@ fn percent_decode(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn percent_encode(text: &str) -> Cow<'_, str> {
+pub fn percent_encode(text: &str) -> Cow<'_, str> {
     let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._~".contains(&b);
     if text.bytes().all(plain) {
         return Cow::Borrowed(text);
