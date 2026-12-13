@@ -175,6 +175,12 @@ enum Command {
         #[command(flatten)]
         node: NodeArgs,
     },
+    /// Sign in again, for a running enrolled node (when its enrollment
+    /// server asks for it), through its local API
+    Reauth {
+        #[command(flatten)]
+        node: NodeArgs,
+    },
     /// Show the running node and its peers, through its local API
     Status {
         #[command(flatten)]
@@ -607,6 +613,7 @@ pub fn main() -> io::Result<()> {
         }
         Command::Run { config } => crate::node::daemon::run(&config),
         Command::Node => crate::node::privsep::node::run(),
+        Command::Reauth { node } => crate::enroll::cli::reauth(&node.api()?),
         Command::Reload { node } => {
             let response = api::request(&node.api()?, &Request::Reload)?;
             if !response.ok {

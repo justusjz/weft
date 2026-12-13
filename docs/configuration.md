@@ -350,7 +350,9 @@ and renews its certificate with a new key at about half its lifetime, then reloa
 keeps working with what it has while the server can't be reached: it warns once its bundle has
 expired (bundles are re-signed daily, and expire after a few days), but carries on until its
 certificate expires. If the server says the user has to sign in again, the node says so in its
-log. If the server removed the device, the node deletes its keys and stops with an error.
+log, and `weft reauth` does it: it shows where to sign in, and takes the code the page then shows,
+for the running node (through its local API; the node talks to the server). Devices enrolled with
+an enrollment code have no user, and can't sign in again. If the server removed the device, the node deletes its keys and stops with an error.
 
 A node whose certificate has expired (e.g. a laptop that was off for weeks) still starts, but
 only waits for a new certificate: it renews (which doesn't need the old certificate to be valid,

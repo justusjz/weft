@@ -112,7 +112,9 @@ fn run_node() -> io::Result<()> {
     let api_handle = api.handle();
     let (answers_tx, answers) = bounded::<Result<(), String>>(1);
     let (stored_tx, stored) = bounded::<Result<(), String>>(1);
-    let (stop_agent, commands) = bounded(1);
+    let (stop_agent, commands) = bounded(4);
+    // `weft reauth`, through the local API to the enrollment thread
+    let reauth = agent.as_ref().map(|_| stop_agent.clone());
     thread::scope(|scope| {
         let link = &link;
         let node = &node;
@@ -136,6 +138,9 @@ fn run_node() -> io::Result<()> {
                     Request::Hostmap => Response::hostmap_of(node.hostmap()),
                     Request::Relay => Response::relay_of(node.relay()),
                     Request::Conntrack { peer } => Response::conntrack_of(node.conntrack(peer)),
+                    request @ (Request::Reauth | Request::ReauthCode { .. }) => {
+                        agent::api_reauth(reauth.as_ref(), request)
+                    }
                 })
             })
             .and_then(|_| {
@@ -187,9 +192,9 @@ fn enter_sandbox(sandbox: Sandbox, lock_memory: bool, agent: Option<&Agent>) -> 
 /// the enrollment thread and the local API, in the sandbox, until the
 /// parent says stop (once it stored a valid certificate).
 fn wait(link: &Link, loaded: Loaded, fds: Vec<OwnedHandle>) -> io::Result<()> {
-    let [api]: [OwnedHandle; 1] = fds
-        .try_into()
-        .map_err(|fds: Vec<_>| invalid(format!("{} handles from the parent, for one", fds.len())))?;
+    let [api]: [OwnedHandle; 1] = fds.try_into().map_err(|fds: Vec<_>| {
+        invalid(format!("{} handles from the parent, for one", fds.len()))
+    })?;
     let api = sys::api::Listener::from_handle(api)?;
     let config = loaded.config()?;
     logging::set_level(config.log_level);
@@ -208,13 +213,19 @@ fn wait(link: &Link, loaded: Loaded, fds: Vec<OwnedHandle>) -> io::Result<()> {
 
     let api_handle = api.handle();
     let (stored_tx, stored) = bounded::<Result<(), String>>(1);
-    let (stop_agent, commands) = bounded(1);
+    let (stop_agent, commands) = bounded(4);
+    let reauth = stop_agent.clone();
     thread::scope(|scope| {
         let api = &api;
         let spawned = thread::Builder::new()
             .name("api".into())
             .spawn_scoped(scope, move || {
-                api::serve(api, |_| Response::error(crate::node::WAITING))
+                api::serve(api, |request| match request {
+                    request @ (Request::Reauth | Request::ReauthCode { .. }) => {
+                        agent::api_reauth(Some(&reauth), request)
+                    }
+                    _ => Response::error(crate::node::WAITING),
+                })
             })
             .and_then(|_| {
                 thread::Builder::new()

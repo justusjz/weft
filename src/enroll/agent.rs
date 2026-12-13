@@ -12,7 +12,7 @@
 use std::{io, time::Duration};
 
 use aws_lc_rs::rand;
-use crossbeam_channel::{Receiver, RecvTimeoutError};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 
 use crate::{
     controlplane::sign::SigningKey,
@@ -55,9 +55,81 @@ impl<F: FnMut(&SignedBundle) -> io::Result<()> + Send> Store for FileStore<F> {
     }
 }
 
-/// Tells the thread to stop.
+/// What the thread is told: to stop, or (from the local API, `weft reauth`)
+/// to sign in again.
 pub enum Command {
     Stop,
+    /// Start signing in again: answers with where to sign in.
+    Reauth(Sender<Result<String, String>>),
+    /// Finish signing in again with the hand-back code. The error says
+    /// whether another code may be tried.
+    ReauthCode(String, Sender<Result<(), (String, bool)>>),
+}
+
+/// How long the local API waits for the thread's answer: its HTTPS
+/// requests time out after 30 seconds, and so does the command line.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(25);
+
+fn ask<T>(
+    commands: Option<&Sender<Command>>,
+    command: impl FnOnce(Sender<Result<T, String>>) -> Command,
+) -> Result<T, String> {
+    let commands = commands.ok_or("this node isn't enrolled")?;
+    let (reply, answer) = bounded(1);
+    commands
+        .send_timeout(command(reply), ANSWER_TIMEOUT)
+        .map_err(|_| "the enrollment thread doesn't answer")?;
+    answer
+        .recv_timeout(ANSWER_TIMEOUT)
+        .map_err(|_| "no answer from the enrollment server in time".to_string())?
+}
+
+/// For the local API: start signing in again (see `Command::Reauth`).
+pub fn start_reauth(commands: Option<&Sender<Command>>) -> Result<String, String> {
+    ask(commands, Command::Reauth)
+}
+
+/// For the local API: finish signing in again with the code. The error
+/// says whether another code may be tried.
+pub fn finish_reauth(
+    commands: Option<&Sender<Command>>,
+    code: String,
+) -> Result<(), (String, bool)> {
+    let commands = commands.ok_or(("this node isn't enrolled".to_string(), false))?;
+    let (reply, answer) = bounded(1);
+    let gone = |_| ("the enrollment thread doesn't answer".to_string(), false);
+    commands
+        .send_timeout(Command::ReauthCode(code, reply), ANSWER_TIMEOUT)
+        .map_err(gone)?;
+    answer.recv_timeout(ANSWER_TIMEOUT).map_err(|_| {
+        (
+            "no answer from the enrollment server in time".to_string(),
+            false,
+        )
+    })?
+}
+
+/// The local API's answer to the reauth requests, for every mode the node
+/// runs in.
+pub fn api_reauth(
+    commands: Option<&Sender<Command>>,
+    request: crate::node::api::Request,
+) -> crate::node::api::Response {
+    use crate::node::api::{Request, Response};
+    match request {
+        Request::Reauth => match start_reauth(commands) {
+            Ok(url) => Response::url(url),
+            Err(e) => Response::error(e),
+        },
+        Request::ReauthCode { code } => match finish_reauth(commands, code) {
+            Ok(()) => Response::ok(),
+            Err((e, again)) => Response {
+                again,
+                ..Response::error(e)
+            },
+        },
+        _ => Response::error("not a reauth request"),
+    }
 }
 
 /// The thread's state, from an enrolled node's configuration (made before
@@ -78,6 +150,11 @@ pub struct Agent {
     reauth: bool,
     /// The bundle's expiry was reported.
     expired: bool,
+    /// Signing in again, started from the local API: the enrollment to
+    /// finish with the code.
+    signing_in: Option<Vec<u8>>,
+    /// The device was removed (learned while signing in again).
+    removed: bool,
 }
 
 /// Up to 10% of `seconds`, at random.
@@ -124,6 +201,8 @@ impl Agent {
                 .max()
                 .unwrap_or(0),
             reauth: false,
+            signing_in: None,
+            removed: false,
             expired: false,
         };
         state.schedule(now);
@@ -232,6 +311,18 @@ pub fn run(
         let wait = state.next().saturating_sub(now());
         match commands.recv_timeout(Duration::from_secs(wait)) {
             Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            Ok(Command::Reauth(reply)) => {
+                let _ = reply.send(state.start_reauth(&mut client, now()));
+                continue;
+            }
+            Ok(Command::ReauthCode(code, reply)) => {
+                let result = state.finish_reauth(&mut client, &mut store, &code, now())?;
+                let _ = reply.send(result);
+                if state.removed {
+                    return Ok(());
+                }
+                continue;
+            }
             Err(RecvTimeoutError::Timeout) => {}
         }
         if !state.step(&mut client, &mut store, now())? {
@@ -241,6 +332,69 @@ pub fn run(
 }
 
 impl Agent {
+    fn start_reauth<T: Transport>(
+        &mut self,
+        client: &mut Client<T>,
+        now: u64,
+    ) -> Result<String, String> {
+        let (enrollment, url) = client
+            .reauth(&self.device(), now)
+            .map_err(|e| e.to_string())?;
+        self.signing_in = Some(enrollment);
+        Ok(url)
+    }
+
+    /// Finish signing in again. The outer error: storing a removal failed.
+    fn finish_reauth<T: Transport>(
+        &mut self,
+        client: &mut Client<T>,
+        store: &mut impl Store,
+        code: &str,
+        now: u64,
+    ) -> io::Result<Result<(), (String, bool)>> {
+        let Some(enrollment) = self.signing_in.clone() else {
+            return Ok(Err(("start signing in first".into(), false)));
+        };
+        let Some(code) = crate::enroll::message::normalize_handback_code(code) else {
+            return Ok(Err(("a code has 6 letters, e.g. ACDEFH".into(), true)));
+        };
+        match client.reauth_collect(&self.device(), &enrollment, &code, now) {
+            Ok(Update::Bundle(bundle)) => {
+                if let Err(e) = store.bundle(&bundle) {
+                    let e = format!("can't store the new configuration: {e}");
+                    return Ok(Err((e, false)));
+                }
+                self.signing_in = None;
+                self.reauth = false;
+                self.adopt(bundle, now);
+                log::info!("signed in again");
+                Ok(Ok(()))
+            }
+            Ok(Update::Removed(bundle)) => {
+                store.bundle(&bundle)?;
+                self.removed = true;
+                let e = "the enrollment server removed this device".to_string();
+                Ok(Err((e, false)))
+            }
+            Ok(Update::Unchanged | Update::Reauth) => {
+                self.signing_in = None;
+                let e = "the enrollment server didn't take the sign-in".to_string();
+                Ok(Err((e, false)))
+            }
+            Err(
+                e @ Error::Server {
+                    error: ErrorCode::Code,
+                    ..
+                },
+            ) => Ok(Err((e.to_string(), true))),
+            Err(e) => {
+                // e.g. expired or cancelled: start again
+                self.signing_in = None;
+                Ok(Err((e.to_string(), false)))
+            }
+        }
+    }
+
     /// Do what's due at `now`. False once the device was removed.
     fn step<T: Transport>(
         &mut self,
@@ -293,8 +447,8 @@ impl Agent {
                     self.reauth = true;
                     log::warn!(
                         server = self.bundle.bundle().server.as_str();
-                        "sign in again to stay in the network (the current certificate stays \
-                         valid until it expires)"
+                        "sign in again to stay in the network, with weft reauth (the current \
+                         certificate stays valid until it expires)"
                     );
                 }
                 let interval = self.poll_interval();
@@ -434,6 +588,48 @@ mod tests {
             start + 4 * day
         ));
         assert!(store.bundles.last().unwrap().bundle().network.is_none());
+    }
+
+    #[test]
+    fn signs_in_again() {
+        let start = 1_000_000;
+        let (shared, invite) = setup(start);
+        let enrolled = enroll(&shared, &invite, start);
+        let mut state = Agent::new_at(&enrolled, start).unwrap();
+        let mut client = Client::new(Direct(shared.clone()));
+        let mut store = Memory::default();
+        let store = &mut &mut store;
+        // a code before signing in
+        let e = state
+            .finish_reauth(&mut client, store, "ACDEFH", start)
+            .unwrap();
+        assert!(matches!(e, Err((_, false))), "{e:?}");
+
+        state.reauth = true;
+        let url = state.start_reauth(&mut client, start).unwrap();
+        assert!(url.starts_with(crate::enroll::client::tests::URL), "{url}");
+        let code = {
+            let (server, now) = &mut *shared.borrow_mut();
+            let enrollment = state.signing_in.clone().unwrap();
+            server.signed_in(&enrollment, user(), *now).unwrap()
+        };
+        let wrong = if code == "ACDEFH" { "ACDEFJ" } else { "ACDEFH" };
+        let e = state
+            .finish_reauth(&mut client, store, wrong, start)
+            .unwrap();
+        assert!(matches!(e, Err((_, true))), "{e:?}");
+        assert!(store.bundles.is_empty());
+        state
+            .finish_reauth(&mut client, store, &code.to_lowercase(), start)
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.bundles.len(), 1);
+        assert!(!state.reauth);
+        assert!(state.signing_in.is_none());
+        assert_eq!(
+            state.bundle.bundle().serial,
+            store.bundles[0].bundle().serial
+        );
     }
 
     #[test]

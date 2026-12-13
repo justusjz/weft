@@ -87,6 +87,48 @@ fn host(url: &str) -> &str {
     rest.split(['/', '?', '#']).next().unwrap_or(rest)
 }
 
+/// `weft reauth`: sign in again, for the running enrolled node behind the
+/// local API `api`, which talks to the server.
+pub fn reauth(api: &str) -> io::Result<()> {
+    use crate::node::api::{self, Request};
+    if !io::stdin().is_terminal() {
+        return Err(io::Error::other(
+            "signing in needs a terminal, for the code",
+        ));
+    }
+    let response = api::request(api, &Request::Reauth)?;
+    let url = match (response.ok, response.url) {
+        (true, Some(url)) => url,
+        _ => {
+            return Err(io::Error::other(format!(
+                "can't sign in again: {}",
+                response.error.unwrap_or_default()
+            )));
+        }
+    };
+    println!(
+        "Sign in here, in a browser on this device or any other:\n\n  {url}\n\n\
+         Then enter the code the page shows."
+    );
+    loop {
+        let input = ask("Code: ")?;
+        let Some(code) = normalize_handback_code(&input) else {
+            println!("A code has 6 letters, e.g. ACDEFH.");
+            continue;
+        };
+        let response = api::request(api, &Request::ReauthCode { code })?;
+        if response.ok {
+            println!("Signed in again.");
+            return Ok(());
+        }
+        let error = response.error.unwrap_or_default();
+        if !response.again {
+            return Err(io::Error::other(format!("signing in failed: {error}")));
+        }
+        println!("{error}");
+    }
+}
+
 pub fn enroll(args: EnrollArgs) -> io::Result<()> {
     let invite = Invite::parse(&args.invite).map_err(io::Error::other)?;
     if state::exists(&args.state) {

@@ -187,6 +187,13 @@ fi
 pings "after the start"
 
 case $SCENARIO in
+  basic)
+    # weft reauth through the node's local API and its enrollment thread
+    # to the server, which refuses: a device enrolled with a code has no
+    # user to sign in (weft reauth wants a terminal: script)
+    inb script -qec "$BIN reauth --local-api $WORK/dev.sock" /dev/null </dev/null >reauth.out 2>&1 || true
+    grep -q "the server doesn't allow it" reauth.out || fail "weft reauth: $(cat reauth.out)"
+    ;;
   renew)
     KEY=$(cat dev/key)
     # renewals at half the lifetime (plus up to 5%): after about 1 and 2

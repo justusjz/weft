@@ -30,6 +30,11 @@ pub enum Request {
     /// A peer's connections in conntrack, by any of its overlay addresses,
     /// for `weft status conntrack`.
     Conntrack { peer: std::net::IpAddr },
+    /// An enrolled node: start signing in again, for `weft reauth`. The
+    /// answer has the URL to sign in at.
+    Reauth,
+    /// Finish signing in again with the code the server's page showed.
+    ReauthCode { code: String },
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +55,13 @@ pub struct Response {
     /// The answer to `conntrack`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conntrack: Option<Box<ConntrackStatus>>,
+    /// The answer to `reauth`: where to sign in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// After a failed `reauth_code`: another code may be tried (e.g. a
+    /// typo), the sign-in still goes on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
 }
 
 impl Response {
@@ -64,6 +76,14 @@ impl Response {
         Response {
             ok: false,
             error: Some(message.into()),
+            ..Response::default()
+        }
+    }
+
+    pub fn url(url: String) -> Response {
+        Response {
+            ok: true,
+            url: Some(url),
             ..Response::default()
         }
     }

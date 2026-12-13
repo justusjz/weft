@@ -268,6 +268,9 @@ fn run_node(config_path: &Path) -> io::Result<()> {
         }
     };
     let removed = AtomicBool::new(false);
+    let (stop_agent, commands) = crossbeam_channel::bounded(4);
+    // `weft reauth`, through the local API to the enrollment thread
+    let reauth = agent.as_ref().map(|_| stop_agent.clone());
     thread::scope(|scope| {
         let reload_now = &reload_now;
         let removal = &removed;
@@ -303,10 +306,12 @@ fn run_node(config_path: &Path) -> io::Result<()> {
                             Request::Conntrack { peer } => {
                                 Response::conntrack_of(node.conntrack(peer))
                             }
+                            request @ (Request::Reauth | Request::ReauthCode { .. }) => {
+                                agent::api_reauth(reauth.as_ref(), request)
+                            }
                         })
                     })
             });
-        let (stop_agent, commands) = crossbeam_channel::bounded(1);
         let spawned = spawned.and_then(|_| match agent {
             Some(agent) => thread::Builder::new()
                 .name("enroll".into())
@@ -357,7 +362,8 @@ fn wait_for_certificate(config: &Config) -> io::Result<bool> {
     let mut signals = Signals::new()?;
     let api = sys::api::Listener::bind(&config.local_api)?;
     let (signals_handle, api_handle) = (signals.handle(), api.handle());
-    let (stop_agent, commands) = crossbeam_channel::bounded(2);
+    let (stop_agent, commands) = crossbeam_channel::bounded(4);
+    let reauth = stop_agent.clone();
     let (ready, removed) = (AtomicBool::new(false), AtomicBool::new(false));
     let store = FileStore {
         dir: agent.dir().to_owned(),
@@ -389,7 +395,12 @@ fn wait_for_certificate(config: &Config) -> io::Result<bool> {
                 thread::Builder::new()
                     .name("api".into())
                     .spawn_scoped(scope, move || {
-                        api::serve(api, |_| Response::error(crate::node::WAITING))
+                        api::serve(api, |request| match request {
+                            request @ (Request::Reauth | Request::ReauthCode { .. }) => {
+                                agent::api_reauth(Some(&reauth), request)
+                            }
+                            _ => Response::error(crate::node::WAITING),
+                        })
                     })
             });
         let result = spawned.and_then(|_| agent::run(agent, https, store, &commands));
