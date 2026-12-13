@@ -211,6 +211,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     // start
     let api = sys::api::Listener::bind(&config.local_api)?;
     // everything from the file system the node needs, now
+    config.finish_renewal();
     config.read_files(files::read_secret)?;
     let system = SystemInfo::read(&config)?;
     let prepared = Prepared::new(config, &system, Tun::Create)?;
@@ -290,7 +291,9 @@ fn run_node(config_path: &Path) -> io::Result<()> {
 /// Read the configuration file again (on SIGHUP or `weft reload`), for
 /// `Node::reload`.
 fn reload(path: &Path) -> io::Result<Config> {
-    let config = Config::load(path).map_err(invalid)?;
+    let mut config = Config::load(path).map_err(invalid)?;
     warn_if_readable(path, &config);
+    config.finish_renewal();
+    config.read_files(files::read_secret)?;
     Ok(config)
 }

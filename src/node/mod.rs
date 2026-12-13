@@ -93,8 +93,23 @@ fn invalid(msg: impl Into<String>) -> io::Error {
 /// Load our identity: certificate, key, CAs, pins and blocklist. Checks that they fit
 /// together, so that misconfigurations show up at startup.
 fn load_identity(config: &Config) -> io::Result<Identity> {
-    let certificate = decode_certificate(&config.certificate.read()?)?;
-    let key = decode_key(LABEL_PRIVATE_KEY, &config.key.read_secret()?)?;
+    let (certificate, key) = match (&config.certificate, &config.key) {
+        (Some(certificate), Some(key)) if config.enrolled.is_none() => (
+            decode_certificate(&certificate.read()?)?,
+            decode_key(LABEL_PRIVATE_KEY, &key.read_secret()?)?,
+        ),
+        _ => {
+            let enrolled = config
+                .enrolled
+                .as_ref()
+                .ok_or_else(|| invalid("the enrollment's files weren't read"))?;
+            let network = enrolled.bundle.bundle().network.as_ref().expect("applied");
+            (
+                network.certificate.clone(),
+                decode_key(LABEL_PRIVATE_KEY, &enrolled.key)?,
+            )
+        }
+    };
     let anchors = config
         .ca
         .iter()

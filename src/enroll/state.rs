@@ -24,9 +24,11 @@ use crate::{
 
 pub const LABEL_BUNDLE: &str = "WEFT BUNDLE";
 
-const KEY: &str = "key";
-const NEW_KEY: &str = "new-key";
-const BUNDLE: &str = "bundle";
+pub const KEY: &str = "key";
+pub const NEW_KEY: &str = "new-key";
+pub const BUNDLE: &str = "bundle";
+/// All of them, as `read_files` reads them.
+pub const FILES: [&str; 3] = [BUNDLE, KEY, NEW_KEY];
 
 /// What a state directory holds.
 // loaded once

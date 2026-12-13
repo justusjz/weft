@@ -196,6 +196,13 @@ pub fn run(config_path: &Path) -> io::Result<()> {
 fn limit(config_path: &Path, config: &crate::node::config::Config) -> io::Result<()> {
     crate::node::sandbox::limit_parent(config.lock_memory)?;
     let files = config.sources().filter_map(|source| source.path());
+    // a renewal's new key comes and goes
+    let enrollment: Vec<_> = config
+        .enrollment_files()
+        .into_iter()
+        .filter(|f| f.exists())
+        .collect();
+    let files = files.chain(enrollment.iter().map(std::path::PathBuf::as_path));
     for file in std::iter::once(config_path).chain(files) {
         if let Err(e) = std::fs::File::open(file) {
             let hint = if e.kind() == io::ErrorKind::PermissionDenied {

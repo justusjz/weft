@@ -30,8 +30,16 @@ use crate::{
 pub struct Config {
     /// Underlay address to listen on.
     pub listen: SocketAddr,
-    pub certificate: Source,
-    pub key: Source,
+    /// Both required, unless `enrollment` provides them.
+    pub certificate: Option<Source>,
+    pub key: Option<Source>,
+    /// An enrolled device's state directory (see docs/enrollment.md): the
+    /// certificate, key, CAs, blocklist, lighthouses, relays and their
+    /// hosts come from its bundle, not from this file.
+    pub enrollment: Option<PathBuf>,
+    /// The enrollment's files, once read (see `read_files`).
+    #[serde(skip)]
+    pub enrolled: Option<Enrolled>,
     /// Trusted CAs.
     #[serde(default)]
     pub ca: Vec<Source>,
@@ -214,6 +222,26 @@ impl<'de> Deserialize<'de> for Source {
         } else {
             Ok(Source::File(PathBuf::from(text.as_str())))
         }
+    }
+}
+
+/// An enrolled device's files (see `enroll::state`): the bundle, the key,
+/// and during a renewal the new key. The certificate is the bundle's.
+pub struct Enrolled {
+    pub dir: PathBuf,
+    pub bundle: crate::enroll::message::SignedBundle,
+    /// The key the certificate is for.
+    pub key: Zeroizing<String>,
+    /// A renewal's new key, not certified yet.
+    pub new_key: Option<Zeroizing<String>>,
+}
+
+impl fmt::Debug for Enrolled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Enrolled")
+            .field("dir", &self.dir)
+            .field("serial", &self.bundle.bundle().serial)
+            .finish_non_exhaustive()
     }
 }
 
@@ -651,6 +679,10 @@ impl Config {
     pub fn parse(text: &str) -> Result<Config, String> {
         let config: Config = toml::from_str(text).map_err(|e| e.to_string())?;
         config.validate()?;
+        // with an enrollment, the network's part comes with the bundle
+        if config.enrollment.is_none() {
+            config.validate_network()?;
+        }
         Ok(config)
     }
 
@@ -663,10 +695,22 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), String> {
-        if self.ca.is_empty() && self.trusted.is_empty() {
-            return Err(
-                "nothing is trusted: configure a CA (ca) or certificate IDs (trusted)".into(),
-            );
+        if self.enrollment.is_some() {
+            let from_bundle = [
+                ("certificate", self.certificate.is_some()),
+                ("key", self.key.is_some()),
+                ("ca", !self.ca.is_empty()),
+                ("blocked", !self.blocked.is_empty()),
+                ("lighthouses", !self.lighthouses.is_empty()),
+                ("relays", !self.relays.is_empty()),
+            ];
+            if let Some((name, _)) = from_bundle.iter().find(|(_, set)| *set) {
+                return Err(format!(
+                    "{name} comes from the enrollment's bundle: remove it from the configuration"
+                ));
+            }
+        } else if self.certificate.is_none() || self.key.is_none() {
+            return Err("certificate and key are required (or an enrollment)".into());
         }
         for (i, route) in self.routes.iter().enumerate() {
             if self.routes[..i].iter().any(|r| r.prefix == route.prefix) {
@@ -707,21 +751,6 @@ impl Config {
                 MAX_REPORT_INTERVAL.as_secs()
             ));
         }
-        if self.report_interval == 0 && !self.lighthouses.is_empty() {
-            // both only reach the peers through Reports
-            if !self.relays.is_empty() {
-                return Err(
-                    "relays are announced in Reports to the lighthouses: they need a \
-                            report_interval other than 0"
-                        .into(),
-                );
-            }
-            if !self.advertise.is_empty() {
-                return Err("advertise is for Reports to the lighthouses: it needs a \
-                            report_interval other than 0"
-                    .into());
-            }
-        }
         if self.accepted_suites.is_empty() {
             return Err("accepted_suites must not be empty".into());
         }
@@ -739,30 +768,6 @@ impl Config {
             return Err(format!(
                 "{addr} can't be advertised: no node could send to it"
             ));
-        }
-        if self.relays.len() > MAX_ADDRS {
-            return Err(format!("at most {MAX_ADDRS} relays can be configured"));
-        }
-        if self.am_relay && !self.relays.is_empty() {
-            // nothing relayed travels through a relayed tunnel: a relay
-            // others can only reach through relays relays for nobody
-            return Err(
-                "a relay (am_relay) must be reachable directly: it can't have relays".into(),
-            );
-        }
-        if self.lighthouses.is_empty()
-            && let Some(relay) = self.relays.iter().find(|r| !self.hosts.contains_key(r))
-        {
-            return Err(format!(
-                "relay {relay} needs an entry in [hosts], or lighthouses to find it"
-            ));
-        }
-        if !self.am_lighthouse {
-            for lighthouse in &self.lighthouses {
-                if !self.hosts.contains_key(lighthouse) {
-                    return Err(format!("lighthouse {lighthouse} needs an entry in [hosts]"));
-                }
-            }
         }
         for (name, segment) in &self.segments {
             if !valid_segments(std::slice::from_ref(name)) {
@@ -805,10 +810,61 @@ impl Config {
         Ok(())
     }
 
+    /// What depends on the network's part of the configuration, which comes
+    /// from the bundle with an enrollment: checked after applying it.
+    fn validate_network(&self) -> Result<(), String> {
+        if self.ca.is_empty() && self.trusted.is_empty() {
+            return Err(
+                "nothing is trusted: configure a CA (ca) or certificate IDs (trusted)".into(),
+            );
+        }
+        if self.report_interval == 0 && !self.lighthouses.is_empty() {
+            // both only reach the peers through Reports
+            if !self.relays.is_empty() {
+                return Err(
+                    "relays are announced in Reports to the lighthouses: they need a \
+                            report_interval other than 0"
+                        .into(),
+                );
+            }
+            if !self.advertise.is_empty() {
+                return Err("advertise is for Reports to the lighthouses: it needs a \
+                            report_interval other than 0"
+                    .into());
+            }
+        }
+        if self.relays.len() > MAX_ADDRS {
+            return Err(format!("at most {MAX_ADDRS} relays can be configured"));
+        }
+        if self.am_relay && !self.relays.is_empty() {
+            // nothing relayed travels through a relayed tunnel: a relay
+            // others can only reach through relays relays for nobody
+            return Err(
+                "a relay (am_relay) must be reachable directly: it can't have relays".into(),
+            );
+        }
+        if self.lighthouses.is_empty()
+            && let Some(relay) = self.relays.iter().find(|r| !self.hosts.contains_key(r))
+        {
+            return Err(format!(
+                "relay {relay} needs an entry in [hosts], or lighthouses to find it"
+            ));
+        }
+        if !self.am_lighthouse {
+            for lighthouse in &self.lighthouses {
+                if !self.hosts.contains_key(lighthouse) {
+                    return Err(format!("lighthouse {lighthouse} needs an entry in [hosts]"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The certificate, key, CAs and PSKs: where each comes from.
     pub fn sources(&self) -> impl Iterator<Item = &Source> {
-        [&self.certificate, &self.key]
-            .into_iter()
+        self.certificate
+            .iter()
+            .chain(&self.key)
             .chain(&self.ca)
             .chain(&self.psk)
             .chain(&self.accepted_psks)
@@ -822,8 +878,13 @@ impl Config {
         &mut self,
         mut read: impl FnMut(&Path) -> io::Result<Zeroizing<String>>,
     ) -> io::Result<()> {
-        let sources = [&mut self.certificate, &mut self.key]
-            .into_iter()
+        if let Some(dir) = self.enrollment.clone() {
+            self.apply_enrollment(&dir, &mut read)?;
+        }
+        let sources = self
+            .certificate
+            .iter_mut()
+            .chain(&mut self.key)
             .chain(&mut self.ca)
             .chain(&mut self.psk)
             .chain(&mut self.accepted_psks);
@@ -840,8 +901,10 @@ impl Config {
     /// Forget the texts `read_files` read (wiping them), once they're
     /// loaded: what's left refers to the files again.
     pub fn forget_files(&mut self) {
-        let sources = [&mut self.certificate, &mut self.key]
-            .into_iter()
+        let sources = self
+            .certificate
+            .iter_mut()
+            .chain(&mut self.key)
             .chain(&mut self.ca)
             .chain(&mut self.psk)
             .chain(&mut self.accepted_psks);
@@ -852,9 +915,113 @@ impl Config {
         }
     }
 
+    /// With an enrollment: finish a renewal that was interrupted after its
+    /// bundle was stored (see `enroll::state`), so that the key file is
+    /// the certified one. Errors show up when the files are read.
+    pub fn finish_renewal(&self) {
+        if let Some(dir) = &self.enrollment {
+            let _ = crate::enroll::state::load(dir);
+        }
+    }
+
+    /// The files of an enrollment's state directory (see `enroll::state`),
+    /// which `read_files` reads.
+    pub fn enrollment_files(&self) -> Vec<PathBuf> {
+        self.enrollment
+            .iter()
+            .flat_map(|dir| crate::enroll::state::FILES.map(|name| dir.join(name)))
+            .collect()
+    }
+
+    /// Read the enrollment's files, and apply its bundle: the certificate
+    /// and key, and the network's part of the configuration. A missing
+    /// `new-key` is no error (`read` reports it as `NotFound`).
+    fn apply_enrollment(
+        &mut self,
+        dir: &Path,
+        read: &mut impl FnMut(&Path) -> io::Result<Zeroizing<String>>,
+    ) -> io::Result<()> {
+        use crate::enroll::{message::hex, state};
+        let invalid = |e: String| io::Error::new(io::ErrorKind::InvalidData, e);
+        let optional = |result: io::Result<Zeroizing<String>>| match result {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        };
+        let bundle_path = dir.join(state::BUNDLE);
+        let bundle = state::decode_bundle(&read(&bundle_path)?)
+            .map_err(|e| invalid(format!("{}: {e}", bundle_path.display())))?;
+        let Some(network) = bundle.bundle().network.clone() else {
+            return Err(invalid(format!(
+                "{}: the server removed this device from the network",
+                dir.display()
+            )));
+        };
+        let key = optional(read(&dir.join(state::KEY)))?;
+        let new_key = optional(read(&dir.join(state::NEW_KEY)))?;
+        // the key the certificate is for; the other one is a renewal's
+        let certified = &network.certificate.tbs().public_key;
+        let is_certified = |text: &Zeroizing<String>| {
+            crate::node::files::decode_key(crate::node::files::LABEL_PRIVATE_KEY, text)
+                .is_ok_and(|k| k.public_key() == certified)
+        };
+        let (key, new_key) = match (key, new_key) {
+            (Some(key), new_key) if is_certified(&key) => (key, new_key),
+            (_, Some(new_key)) if is_certified(&new_key) => (new_key, None),
+            _ => {
+                return Err(invalid(format!(
+                    "{}: the bundle's certificate isn't for the stored key",
+                    dir.display()
+                )));
+            }
+        };
+        self.ca = network
+            .cas
+            .iter()
+            .map(|ca| Source::Inline(Zeroizing::new(crate::node::files::encode_ca(ca))))
+            .collect();
+        self.blocked = network
+            .blocked
+            .iter()
+            .map(|entry| {
+                let (certificate, key) = match entry.what {
+                    crate::enroll::message::Blocked::Certificate(id) => (Some(hex(&id)), None),
+                    crate::enroll::message::Blocked::Key(f) => (None, Some(hex(&f))),
+                };
+                Blocked {
+                    certificate,
+                    key,
+                    not_after: None,
+                }
+            })
+            .collect();
+        self.lighthouses = network.lighthouses.clone();
+        self.relays = network.relays.clone();
+        for (address, endpoints) in &network.hosts {
+            let entries = self.hosts.entry(*address).or_default();
+            for endpoint in endpoints {
+                // checked when the bundle was decoded
+                let entry = HostAddr::parse(endpoint).map_err(invalid)?;
+                if !entries.contains(&entry) {
+                    entries.push(entry);
+                }
+            }
+        }
+        self.validate_network()
+            .map_err(|e| invalid(format!("{}: {e}", bundle_path.display())))?;
+        self.enrolled = Some(Enrolled {
+            dir: dir.to_path_buf(),
+            bundle,
+            key,
+            new_key,
+        });
+        Ok(())
+    }
+
     /// Whether the configuration itself holds a secret: an inline key or PSK.
     pub fn has_inline_secrets(&self) -> bool {
-        std::iter::once(&self.key)
+        self.key
+            .iter()
             .chain(&self.psk)
             .chain(&self.accepted_psks)
             .any(|s| s.path().is_none())
@@ -1528,8 +1695,8 @@ forward = ["[ff02::fb]:5353"]
              ca = [\"ca.crt\", \"\"\"\n  {pem}\"\"\"]\naccepted_psks = [\"old.psk\"]\n"
         ))
         .unwrap();
-        assert_eq!(c.certificate.read().unwrap(), pem);
-        assert_eq!(c.key, Source::File("a.key".into()));
+        assert_eq!(c.certificate.as_ref().unwrap().read().unwrap(), pem);
+        assert_eq!(c.key, Some(Source::File("a.key".into())));
         assert_eq!(c.ca[0], Source::File("ca.crt".into()));
         assert!(c.ca[1].path().is_none());
         assert_eq!(c.ca[1].describe("CA"), "inline CA");
@@ -1563,16 +1730,19 @@ forward = ["[ff02::fb]:5353"]
             asked,
             ["a.crt", "a.key", "ca.crt", "a.psk"].map(PathBuf::from)
         );
-        assert_eq!(c.key.read_secret().unwrap().as_str(), "text of a.key");
+        assert_eq!(
+            c.key.as_ref().unwrap().read_secret().unwrap().as_str(),
+            "text of a.key"
+        );
         assert_eq!(c.ca[1].read().unwrap(), pem);
         // still files for messages, the sandbox's checks and reloads, and
         // not secrets in the configuration
-        assert_eq!(c.key.path(), Some(Path::new("a.key")));
+        assert_eq!(c.key.as_ref().unwrap().path(), Some(Path::new("a.key")));
         assert_eq!(c.psk.as_ref().unwrap().describe("PSK"), "a.psk");
         assert!(!c.has_inline_secrets());
         assert!(!format!("{c:?}").contains("text of"));
         c.forget_files();
-        assert_eq!(c.key, Source::File("a.key".into()));
+        assert_eq!(c.key, Some(Source::File("a.key".into())));
         assert_eq!(c.ca[1].read().unwrap(), pem);
         // a file that can't be read fails it
         let mut c = Config::parse(

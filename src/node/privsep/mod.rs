@@ -109,6 +109,7 @@ impl Loaded {
         let context = |e: String| invalid(format!("{}: {e}", path.display()));
         let text = files::read_secret(path)?;
         let mut config = Config::parse(&text).map_err(context)?;
+        config.finish_renewal();
         let mut read = Vec::new();
         config.read_files(|file| {
             let text = files::read_secret(file)?;
@@ -132,7 +133,12 @@ impl Loaded {
                 .iter()
                 .find(|(p, _)| p == path)
                 .map(|(_, text)| text.0.clone())
-                .ok_or_else(|| invalid(format!("{}: not sent by the parent", path.display())))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("{}: not sent by the parent", path.display()),
+                    )
+                })
         })?;
         Ok(config)
     }
@@ -553,8 +559,14 @@ mod tests {
     #[test]
     fn config_from_loaded() {
         let config = loaded().config().unwrap();
-        assert_eq!(config.key.read_secret().unwrap().as_str(), "text of a.key");
-        assert_eq!(config.key.path(), Some(Path::new("a.key")));
+        assert_eq!(
+            config.key.as_ref().unwrap().read_secret().unwrap().as_str(),
+            "text of a.key"
+        );
+        assert_eq!(
+            config.key.as_ref().unwrap().path(),
+            Some(Path::new("a.key"))
+        );
         // a file the parent didn't send
         let mut partial = loaded();
         partial.files.pop();
@@ -583,7 +595,10 @@ mod tests {
         // the node gets the same, without the files
         std::fs::remove_dir_all(&dir).unwrap();
         let node = loaded.config().unwrap();
-        assert_eq!(node.key.read_secret().unwrap().as_str(), "text of a.key");
+        assert_eq!(
+            node.key.as_ref().unwrap().read_secret().unwrap().as_str(),
+            "text of a.key"
+        );
         // no host names: nothing from the system
         assert!(loaded.system.hosts.is_empty());
         assert!(Loaded::read(&dir.join("weft.toml")).is_err());
