@@ -23,7 +23,7 @@ use crate::{
         Answer, Blocked, BlockedEntry, Body, Bundle, ErrorCode, MAX_CLOCK_SKEW, Network, Notice,
         Request, SignedBundle, hex, new_handback_code,
     },
-    util::prefix::Prefix,
+    util::{cbor::Value, prefix::Prefix},
 };
 
 /// How long a nonce is remembered (and so, a request can't be replayed),
@@ -216,6 +216,210 @@ impl<D: Directory> Server<D> {
     /// The audit log: when, and what.
     pub fn audit(&self) -> &[(u64, String)] {
         &self.audit
+    }
+
+    /// The audit log's entries since the last call, e.g. to append to a
+    /// file.
+    pub fn take_audit(&mut self) -> Vec<(u64, String)> {
+        std::mem::take(&mut self.audit)
+    }
+
+    /// What has to survive a restart: devices, enrollment codes and the
+    /// network generation. Pending enrollments and nonces don't: an
+    /// enrollment can be started again, and a request replayed after a
+    /// restart can only repeat what it asked for.
+    pub fn save(&self) -> Vec<u8> {
+        fn prefixes(list: &[Prefix]) -> Value<'static> {
+            Value::Array(
+                list.iter()
+                    .map(|p| Value::from(p.to_wire().to_vec()))
+                    .collect(),
+            )
+        }
+        fn texts(list: &[String]) -> Value<'_> {
+            Value::Array(list.iter().map(|t| Value::from(t.as_str())).collect())
+        }
+        let devices = self.devices.iter().map(|(id, d)| {
+            let mut fields = vec![
+                ("id", Value::from(id.as_slice())),
+                ("name", d.name.as_str().into()),
+                ("platform", d.platform.as_str().into()),
+                ("addresses", prefixes(&d.addresses)),
+                ("groups", texts(&d.groups)),
+                ("certificate", d.certificate.as_bytes().into()),
+                (
+                    "keys",
+                    Value::Array(
+                        d.keys
+                            .iter()
+                            .map(|(f, t)| Value::Array(vec![f.as_slice().into(), (*t).into()]))
+                            .collect(),
+                    ),
+                ),
+                ("generation", d.generation.into()),
+                ("dirty", d.dirty.into()),
+                (
+                    "notices",
+                    Value::Array(
+                        d.notices
+                            .iter()
+                            .map(|n| {
+                                Value::Array(vec![
+                                    n.id.into(),
+                                    n.time.into(),
+                                    n.text.as_str().into(),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+                ("next_notice", d.next_notice.into()),
+                ("removed", d.removed.into()),
+                ("reauth", d.reauth.into()),
+            ];
+            if let Some(user) = &d.user {
+                fields.push(("user", user.as_str().into()));
+            }
+            if let Some((old, new)) = &d.renewal {
+                fields.push((
+                    "renewal",
+                    Value::Array(vec![old.as_slice().into(), new.as_slice().into()]),
+                ));
+            }
+            if let Some(bundle) = &d.bundle {
+                fields.push(("bundle", bundle.as_bytes().into()));
+            }
+            Value::map(fields)
+        });
+        let codes = self.codes.iter().map(|(code, g)| {
+            let mut fields = vec![
+                ("code", Value::from(code.as_str())),
+                ("name", g.name.as_str().into()),
+                ("groups", texts(&g.groups)),
+                ("expires", g.expires.into()),
+            ];
+            if let Some(addresses) = &g.addresses {
+                fields.push(("addresses", prefixes(addresses)));
+            }
+            Value::map(fields)
+        });
+        Value::map([
+            ("version", 1u64.into()),
+            ("generation", self.generation.into()),
+            ("devices", Value::Array(devices.collect())),
+            ("codes", Value::Array(codes.collect())),
+        ])
+        .encode()
+    }
+
+    /// Restore what `save` wrote, into a server without devices.
+    pub fn restore(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let malformed = || "the server's state is malformed".to_owned();
+        let value = Value::decode(bytes).ok_or_else(malformed)?;
+        let f = value.fields().ok_or_else(malformed)?;
+        if f.get("version").and_then(Value::as_uint::<u64>) != Some(1) {
+            return Err("the server's state has an unknown version".into());
+        }
+        let prefixes = |v: &Value| -> Option<Vec<Prefix>> {
+            v.as_array()?
+                .iter()
+                .map(|p| Prefix::from_wire(p.as_bytes()?))
+                .collect()
+        };
+        let texts = |v: &Value| -> Option<Vec<String>> {
+            v.as_array()?
+                .iter()
+                .map(|t| t.as_text().map(str::to_owned))
+                .collect()
+        };
+        let fingerprint = |v: &Value| -> Option<Fingerprint> { v.as_bytes()?.try_into().ok() };
+        let mut read = || -> Option<()> {
+            self.generation = f.get("generation")?.as_uint()?;
+            for device in f.get("devices")?.as_array()? {
+                let d = device.fields()?;
+                let id: DeviceId = d.get("id")?.as_bytes()?.try_into().ok()?;
+                let certificate = Certificate::decode(d.get("certificate")?.as_bytes()?).ok()?;
+                let keys = d
+                    .get("keys")?
+                    .as_array()?
+                    .iter()
+                    .map(|k| {
+                        let k = k.as_array()?;
+                        Some((fingerprint(k.first()?)?, k.get(1)?.as_uint()?))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                let renewal = match d.get("renewal") {
+                    None => None,
+                    Some(r) => {
+                        let r = r.as_array()?;
+                        Some((fingerprint(r.first()?)?, fingerprint(r.get(1)?)?))
+                    }
+                };
+                let bundle = match d.get("bundle") {
+                    None => None,
+                    Some(b) => Some(SignedBundle::decode(b.as_bytes()?).ok()?),
+                };
+                let notices = d
+                    .get("notices")?
+                    .as_array()?
+                    .iter()
+                    .map(|n| {
+                        let n = n.as_array()?;
+                        Some(Notice {
+                            id: n.first()?.as_uint()?,
+                            time: n.get(1)?.as_uint()?,
+                            text: n.get(2)?.as_text()?.to_owned(),
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                let key = certificate.tbs().public_key.clone();
+                for (f, _) in &keys {
+                    self.keys.insert(*f, KeyUse::Replaced(id));
+                }
+                self.keys.insert(key.fingerprint(), KeyUse::Current(id));
+                self.devices.insert(
+                    id,
+                    Device {
+                        name: d.get("name")?.as_text()?.to_owned(),
+                        platform: d.get("platform")?.as_text()?.to_owned(),
+                        user: match d.get("user") {
+                            None => None,
+                            Some(u) => Some(u.as_text()?.to_owned()),
+                        },
+                        addresses: prefixes(d.get("addresses")?)?,
+                        groups: texts(d.get("groups")?)?,
+                        key,
+                        certificate,
+                        keys,
+                        renewal,
+                        bundle,
+                        generation: d.get("generation")?.as_uint()?,
+                        dirty: d.get("dirty")?.as_bool()?,
+                        notices,
+                        next_notice: d.get("next_notice")?.as_uint()?,
+                        removed: d.get("removed")?.as_bool()?,
+                        reauth: d.get("reauth")?.as_bool()?,
+                    },
+                );
+            }
+            for code in f.get("codes")?.as_array()? {
+                let c = code.fields()?;
+                self.codes.insert(
+                    c.get("code")?.as_text()?.to_owned(),
+                    Grant {
+                        name: c.get("name")?.as_text()?.to_owned(),
+                        groups: texts(c.get("groups")?)?,
+                        addresses: match c.get("addresses") {
+                            None => None,
+                            Some(a) => Some(prefixes(a)?),
+                        },
+                        expires: c.get("expires")?.as_uint()?,
+                    },
+                );
+            }
+            Some(())
+        };
+        read().ok_or_else(malformed)
     }
 
     fn log(&mut self, now: u64, text: String) {
@@ -853,7 +1057,16 @@ mod tests {
     }
 
     fn server() -> (Server<Fake>, TrustAnchor) {
-        let ca = SigningKey::generate();
+        server_with(SigningKey::generate())
+    }
+
+    impl Server<Fake> {
+        fn ca_copy(&self) -> SigningKey {
+            SigningKey::from_seeds(self.ca.public_key().algorithm(), self.ca.seeds()).unwrap()
+        }
+    }
+
+    fn server_with(ca: SigningKey) -> (Server<Fake>, TrustAnchor) {
         let anchor = TrustAnchor {
             public_key: ca.public_key().clone(),
             name: Some("net".into()),
@@ -1271,5 +1484,39 @@ mod tests {
         );
         let v6: Vec<_> = hosts("fd00::/127".parse().unwrap()).collect();
         assert_eq!(v6, ["fd00::1".parse::<IpAddr>().unwrap()]);
+    }
+
+    #[test]
+    fn save_and_restore() {
+        let (mut server, _) = server();
+        let key = SigningKey::generate();
+        enroll(&mut server, &key, "alice");
+        let new_key = SigningKey::generate();
+        let renew = Body::Renew {
+            new_key: new_key.public_key().clone(),
+        };
+        assert!(matches!(
+            send(&mut server, &key, Some(&new_key), renew.clone(), 200),
+            Answer::Ok { .. }
+        ));
+        server.create_code(Grant {
+            name: "printer".into(),
+            groups: vec![],
+            addresses: Some(vec!["fd00::99/64".parse().unwrap()]),
+            expires: 1000,
+        });
+        let saved = server.save();
+        let (mut restored, _) = server_with(server.ca_copy());
+        restored.restore(&saved).unwrap();
+        assert_eq!(restored.save(), saved);
+        // the retry still works, and the old key is still recognized
+        assert!(matches!(
+            send(&mut restored, &key, Some(&new_key), renew, 201),
+            Answer::Ok { .. }
+        ));
+        assert!(matches!(
+            send(&mut restored, &key, None, Body::Config { serial: 1 }, 202),
+            Answer::Removed { .. }
+        ));
     }
 }
