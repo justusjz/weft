@@ -378,10 +378,10 @@ impl<D: Directory> Server<D> {
             .get_mut(enrollment)
             .filter(|p| now.saturating_sub(p.started) <= PENDING_LIFETIME)
             .ok_or(SignInError::Unknown)?;
-        if let Kind::Reauth(id) = &pending.kind {
-            if self.devices[id].user.as_ref() != Some(&user.id) {
-                return Err(SignInError::WrongUser);
-            }
+        if let Kind::Reauth(id) = &pending.kind
+            && self.devices[id].user.as_ref() != Some(&user.id)
+        {
+            return Err(SignInError::WrongUser);
         }
         let code = new_handback_code();
         pending.sign_in = Some(SignIn {

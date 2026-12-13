@@ -1506,7 +1506,8 @@ mod tests {
         let (ca_key, anchor) = ca();
         let key = SigningKey::generate();
         let issued = SignedBundle::issue(bundle(&ca_key, &anchor, key.public_key(), 5), &ca_key);
-        let resign = |edit: &dyn Fn(&mut Vec<(Value<'static>, Value<'static>)>)| {
+        type Pairs = Vec<(Value<'static>, Value<'static>)>;
+        let resign = |edit: &dyn Fn(&mut Pairs)| {
             let mut value = Value::decode(&issued.body).unwrap().into_owned();
             edit(value.as_map_mut().unwrap());
             let body = value.encode();
@@ -1516,7 +1517,7 @@ mod tests {
             SignedBundle::decode(&bytes).map(|_| ())
         };
         let set = |name: &'static str, v: Value<'static>| {
-            move |m: &mut Vec<(Value<'static>, Value<'static>)>| {
+            move |m: &mut Pairs| {
                 m.retain(|(k, _)| k.as_text() != Some(name));
                 m.push((name.into(), v.clone()));
             }
