@@ -1302,6 +1302,57 @@ fn rejected_handshake_is_abandoned() {
     assert!(sim.payloads(1).is_empty());
 }
 
+/// The initiator processes at most one message 2 per handshake, and so
+/// decapsulates at most once per ephemeral key (docs/wire-format.md,
+/// "Processing"): after a corrupted message 2, the genuine one can't
+/// complete that handshake; a new one, with a new key, does.
+#[test]
+fn one_message_2_per_handshake() {
+    use std::sync::{Arc, Mutex};
+    let mut sim = Sim::pair();
+    // hold back fragment 0 of B's message 2, keeping the first copy
+    let held: Arc<Mutex<Option<Vec<u8>>>> = Default::default();
+    let kept = held.clone();
+    sim.drop = Some(Box::new(move |from, wire, _| {
+        let Wire::Handshake(p) = wire else {
+            return false;
+        };
+        let is_fragment_0 = Packet::parse(p).is_some_and(|p| {
+            p.header.message == 2 && matches!(p.body, Body::Fragment { index: 0, .. })
+        });
+        if from == 1 && is_fragment_0 {
+            kept.lock().unwrap().get_or_insert_with(|| p.clone());
+            return true;
+        }
+        false
+    }));
+    sim.send(0, 1, b"x");
+    sim.advance(Duration::from_millis(100));
+    let genuine = held.lock().unwrap().clone().expect("B sent message 2");
+    assert!(initiating(&sim, 0, 1), "waiting for fragment 0");
+    let src = Endpoint::new(sim.nodes[1].addr, Some(sim.nodes[0].addr.ip()));
+    // a corrupted fragment 0 completes message 2, which fails and ends the
+    // handshake
+    let mut corrupted = genuine.clone();
+    *corrupted.last_mut().unwrap() ^= 1;
+    sim.deliver(0, src, Wire::Handshake(corrupted));
+    assert!(!initiating(&sim, 0, 1), "the failed message 2 ended it");
+    let failed = &sim.nodes[0].control.handshake_counters.failed;
+    assert_eq!(failed.values().sum::<u64>(), 1, "{failed:?}");
+    // the genuine one comes too late: the handshake and its key are gone
+    sim.deliver(0, src, Wire::Handshake(genuine));
+    assert_eq!(sim.tunnels(0, 1), 0);
+    assert_eq!(sim.nodes[0].control.handshake_counters.established, 0);
+    // after the retry delay, the next packet starts a new handshake, with a
+    // new key
+    sim.drop = None;
+    sim.advance(Duration::from_secs(30));
+    sim.send(0, 1, b"y");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.tunnels(0, 1), 1);
+    assert_eq!(sim.payloads(1).last().unwrap(), b"y");
+}
+
 #[test]
 fn handshake_with_the_conservative_suite() {
     // B only accepts suite 2, so a tunnel proves that A initiated with it

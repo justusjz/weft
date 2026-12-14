@@ -63,6 +63,11 @@ modelled one, the others are part of what the adversary knows. A handshake
 without a PSK is covered by the runs in which the PSK is given to the
 adversary, as it can then compute that term itself.
 
+**IND-CPA.** Each initiator session generates its own KEM key pair and
+decapsulates at most once, after verifying the responder's signature; the
+implementation guarantees the same (see "One decapsulation per key" in
+`docs/wire-format.md`). That is what makes IND-CPA sufficient.
+
 **Freshness.** The adversary may corrupt any principal's signing key at any
 time. A session's key must stay secret if its peer was not corrupted when it
 accepted, or if it is matched (an honest partner session has the same

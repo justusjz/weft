@@ -418,10 +418,8 @@ are encoded uncompressed (97 bytes, `0x04 || x || y`), must be valid points on t
 the shared secret is the 48-byte x-coordinate.
 
 eFrodoKEM is the ephemeral variant of FrodoKEM (ISO/IEC 18033-2:2006/Amd 2:2026), without the
-salt. It is only secure if a key pair is used for a single decapsulation: an ephemeral key pair
-must never be reused for another handshake, and is deleted after the handshake. Since the
-initiator only decapsulates a ciphertext after verifying the responder's signature (see
-Processing), an attacker can't obtain decapsulations of ciphertexts it crafted.
+salt. It is only secure if a key pair is used for a single decapsulation, which Weft guarantees
+for every suite (see "One decapsulation per key" in Processing).
 
 Signature algorithms are bound to the public key they belong to; signatures themselves carry no
 algorithm identifier. Composite algorithms concatenate keys and signatures in the order given, and
@@ -769,6 +767,22 @@ The initiator, on message 2:
 
 The responder, on message 3, verifies the initiator's signature, then derives the keys and
 creates the tunnel. Any failed check aborts the handshake.
+
+**One decapsulation per key.** The initiator generates a new ephemeral key pair for every
+handshake, never uses it for another one, and deletes it when the handshake ends. It processes
+at most one message 2 per handshake: the first complete message 2 either completes the handshake
+or aborts it, and either way the ephemeral secret is gone. A later message 2 for the same
+handshake, even a valid one, is ignored; a retry is a new handshake with a new key pair. So each
+ephemeral key is decapsulated at most once, and only for a ciphertext the responder signed
+(step 3).
+
+This is why the XOR key schedule only needs the KEMs to be IND-CPA secure, not IND-CCA. The only
+decapsulation an attacker can obtain under an honest initiator's key is of a ciphertext signed
+with a responder key it controls: its own, or one it compromised. That handshake's keys aren't
+secret from the attacker anyway, and the key pair is never used again, so the decapsulation
+tells it nothing about any other handshake (see `verification/cryptoverif`). The responder
+encapsulates with fresh randomness every time; answering a repeated message 1 more than once only
+means several encapsulations to the same public key, which IND-CPA covers.
 
 ### Key Schedule
 
