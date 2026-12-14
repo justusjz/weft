@@ -86,7 +86,7 @@ run $m two_party_full_kci_psk_secret_r proved pq -                              
 run $m two_party_none_secret_i fails  pq      -                          -D GOOD=NONE -D SECRET_I
 run $m two_party_none_secret_r fails  pq      -                          -D GOOD=NONE -D SECRET_R
 
-# the composite signature (e.g. ML-DSA-87 + ECDSA P-384) is EUF-CMA if either
+# the composite signature (e.g. ML-DSA-65 + ECDSA P-384) is EUF-CMA if either
 # component is
 m=hybrid_signature.m4.ocv
 run $m hybrid_sig_1           proved pq - -D GOOD=1

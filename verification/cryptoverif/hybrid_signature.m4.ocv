@@ -1,6 +1,6 @@
 changequote(<<<,>>>)dnl
 (* Weft's composite signature algorithms (docs/wire-format.md, "Algorithms"),
-   e.g. algorithm 4 = ML-DSA-87 + ECDSA P-384: the public key and the
+   e.g. algorithm 4 = ML-DSA-65 + ECDSA P-384: the public key and the
    signature are the concatenations of the components' keys and signatures,
    every component signs the same message
 

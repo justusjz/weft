@@ -108,7 +108,7 @@ and against it only the `KEM` and `DH` results apply.
 ## The composite signature
 
 `hybrid_signature.m4.ocv` covers the composite signature algorithms (e.g.
-algorithm 4, ML-DSA-87 and ECDSA P-384): every component signs the same
+algorithm 4, ML-DSA-65 and ECDSA P-384): every component signs the same
 message `len(context) || context || algorithm || data`, and a signature is
 only valid if all components verify. The composite is EUF-CMA if either
 component is (`GOOD=1` or `GOOD=2`, the other component's signing key given
