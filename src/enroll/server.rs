@@ -1096,7 +1096,7 @@ fn hosts(network: Prefix) -> Box<dyn Iterator<Item = IpAddr>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::enroll::message::{Expect, Signers};
+    use crate::enroll::message::{Expect, Networks, Signers};
 
     const URL: &str = "https://weft.example.com";
 
@@ -1219,6 +1219,7 @@ mod tests {
                 serial,
                 keys: &keys,
                 now: 100,
+                networks: Networks::Private,
             })
             .unwrap();
     }

@@ -259,7 +259,9 @@ A device accepts a bundle only if:
    the bundle's blocklist, and certifies the key the device expects: its current key, or during
    a renewal, the new one. Its expiry doesn't matter here: a device waiting for its user to sign
    in again still gets bundles (with new blocklist entries, say) while its certificate runs
-   out.
+   out;
+6. unless `removed`: the certificate's networks (see Networks) are private at enrollment, unless
+   the user allowed others, and afterwards the same as the current certificate's.
 
 The device stores the bundle exactly as it received it, so it can check the signature again
 whenever it loads it.
@@ -276,6 +278,27 @@ its key, keeps the bundle to show why, and stops polling.
 Notices are messages for the user, e.g. "New device *Pixel 9* joined your account". A device
 shows each notice once, i.e. those with an `id` higher than any it has shown. A bundle carries
 the newest notices; the server drops older ones.
+
+### Networks
+
+A certificate's networks are the networks of its addresses (each address with the host bits of
+its prefix cleared), e.g. `fd00::/64` for `fd00::5/64`. The device routes them into the tunnel,
+like any node. Routes are the device's own decision, though, not the server's (see Overview):
+otherwise a server whose CA key was stolen could, with a certificate for `0.0.0.0/1` and
+`128.0.0.0/1`, take all of the device's IPv4 traffic. So the device accepts:
+
+- **at enrollment,** only private networks: within `fc00::/7` (unique local IPv6), `10.0.0.0/8`,
+  `172.16.0.0/12`, `192.168.0.0/16` (RFC 1918) or `100.64.0.0/10` (shared, RFC 6598). The user
+  can allow others (`weft enroll --allow-public-networks`) for a network that really uses public
+  addresses. `weft enroll` shows the networks it got;
+- **afterwards,** exactly the networks of the current certificate (as a set: the addresses in
+  them may change, and their order). The server never changes them. If it has to, the device
+  refuses the bundle (and the certificate runs out); the user removes the enrollment and enrolls
+  again, which shows the new networks.
+
+This keeps a server that turns malicious after enrollment from routing anything new into the
+tunnel. A network that is malicious from the start can still claim a private network the device
+also uses locally, e.g. its LAN's.
 
 ## Enrollment
 

@@ -46,6 +46,11 @@ pub struct EnrollArgs {
     /// Don't ask before enrolling
     #[arg(long)]
     yes: bool,
+    /// Accept networks that aren't private (other than unique local IPv6,
+    /// private or shared IPv4). The certificate's networks are routed into
+    /// the tunnel, so this lets the server route other traffic there
+    #[arg(long)]
+    allow_public_networks: bool,
 }
 
 fn parse_algorithm(name: &str) -> Result<u16, String> {
@@ -162,6 +167,7 @@ pub fn enroll(args: EnrollArgs) -> io::Result<()> {
     let key =
         SigningKey::generate_for(args.algorithm).map_err(|e| io::Error::other(format!("{e:?}")))?;
     let mut client = Client::new(Https::new(&system_roots()?, None));
+    client.public_networks = args.allow_public_networks;
     let failed = |e: Error| io::Error::other(format!("enrollment failed: {e}"));
     let mut progress = client
         .enroll(&invite, key, &name, platform(), now())
@@ -174,7 +180,9 @@ pub fn enroll(args: EnrollArgs) -> io::Result<()> {
                 let tbs = network.certificate.tbs();
                 let addresses: Vec<_> = tbs.addresses.iter().map(ToString::to_string).collect();
                 println!(
-                    "Enrolled as {} ({}), groups: {}.\nIn the configuration: enrollment = \"{}\"",
+                    "Enrolled as {} ({}), groups: {}.\nThese networks are routed into the \
+                     tunnel, and stay the same: renewals with others are refused.\nIn the \
+                     configuration: enrollment = \"{}\"",
                     tbs.name,
                     addresses.join(", "),
                     if tbs.groups.is_empty() {

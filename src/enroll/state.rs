@@ -18,7 +18,7 @@ use std::{
 
 use crate::{
     controlplane::sign::SigningKey,
-    enroll::message::{SignedBundle, Signers},
+    enroll::message::{Networks, SignedBundle, Signers, networks},
     node::files::{LABEL_PRIVATE_KEY, decode_key, decode_pem, encode_key, encode_pem, read_secret},
 };
 
@@ -121,6 +121,8 @@ pub fn load(dir: &Path) -> io::Result<Loaded> {
             serial: None,
             keys: &keys,
             now: 0,
+            // checked when it was stored
+            networks: crate::enroll::message::Networks::Any,
         })
         .map_err(|e| invalid(format!("{}: {e:?}", bundle_path.display())))?;
     let key = read_key(dir, KEY)?;
@@ -195,6 +197,10 @@ pub fn store_checked(dir: &Path, bytes: &[u8], now: u64) -> io::Result<SignedBun
     let cas = current.network.as_ref().map_or(&[][..], |n| &n.cas);
     let mut keys = vec![key.public_key()];
     keys.extend(new_key.as_ref().map(SigningKey::public_key));
+    let pinned = current
+        .network
+        .as_ref()
+        .map(|n| networks(n.certificate.tbs()));
     bundle
         .check(&crate::enroll::message::Expect {
             cas: Signers::These(cas),
@@ -203,6 +209,7 @@ pub fn store_checked(dir: &Path, bytes: &[u8], now: u64) -> io::Result<SignedBun
             serial: Some(current.serial),
             keys: &keys,
             now,
+            networks: pinned.as_deref().map_or(Networks::Any, Networks::Same),
         })
         .map_err(|e| invalid(format!("the new bundle: {e:?}")))?;
     store_bundle(dir, &bundle)?;

@@ -8,8 +8,8 @@
 use crate::{
     controlplane::sign::{PublicKey, SigningKey},
     enroll::message::{
-        Answer, Body, BundleError, ErrorCode, Expect, Invite, MessageError, Request, SignedBundle,
-        Signers, request_url, same_origin,
+        Answer, Body, BundleError, ErrorCode, Expect, Invite, MessageError, Networks, Request,
+        SignedBundle, Signers, networks, request_url, same_origin,
     },
 };
 
@@ -57,6 +57,15 @@ impl std::fmt::Display for Error {
                 ErrorCode::Busy => "the server is busy; try again later",
                 ErrorCode::Internal => "the server failed",
             }),
+            Error::Bundle(BundleError::PublicNetwork) => f.write_str(
+                "the certificate's networks aren't all private (unique local IPv6, private or \
+                 shared IPv4), so other traffic would go into the tunnel; enrolling needs your \
+                 permission for that (weft enroll --allow-public-networks)",
+            ),
+            Error::Bundle(BundleError::OtherNetworks) => f.write_str(
+                "the server sent a certificate with other networks than this device's; to \
+                 accept them, remove the enrollment and enroll again",
+            ),
             Error::Bundle(e) => write!(f, "the server sent an invalid bundle: {e:?}"),
         }
     }
@@ -125,6 +134,10 @@ impl Device<'_> {
         let cas = current.network.as_ref().map_or(&[][..], |n| &n.cas);
         let mut keys: Vec<&PublicKey> = vec![self.key.public_key()];
         keys.extend(self.new_key.map(SigningKey::public_key));
+        let pinned = current
+            .network
+            .as_ref()
+            .map(|n| networks(n.certificate.tbs()));
         bundle.check(&Expect {
             cas: Signers::These(cas),
             server: &current.server,
@@ -132,6 +145,7 @@ impl Device<'_> {
             serial: Some(current.serial),
             keys: &keys,
             now,
+            networks: pinned.as_deref().map_or(Networks::Any, Networks::Same),
         })?;
         Ok(bundle)
     }
@@ -142,6 +156,9 @@ pub struct Client<T> {
     /// Seconds the server's clock is ahead of ours, learned from its `time`
     /// errors: a device with a wrong clock can still talk to it.
     offset: i64,
+    /// At enrollment, accept a certificate with networks that aren't
+    /// private (see `Networks`); the user has to allow that.
+    pub public_networks: bool,
 }
 
 impl<T: Transport> Client<T> {
@@ -149,6 +166,16 @@ impl<T: Transport> Client<T> {
         Client {
             transport,
             offset: 0,
+            public_networks: false,
+        }
+    }
+
+    /// What the first certificate's networks may be.
+    fn networks(&self) -> Networks<'static> {
+        if self.public_networks {
+            Networks::Any
+        } else {
+            Networks::Private
         }
     }
 
@@ -236,7 +263,7 @@ impl<T: Transport> Client<T> {
         };
         match self.send(&pending.invite.server, &pending.key, None, body, now)? {
             Answer::Ok { bundle } => {
-                first_bundle(&pending.invite, &pending.key, &bundle, now).map(Some)
+                first_bundle(&pending.invite, &pending.key, &bundle, self.networks(), now).map(Some)
             }
             Answer::Pending { url: None, .. } => Ok(None),
             _ => Err(Error::Malformed),
@@ -252,7 +279,7 @@ impl<T: Transport> Client<T> {
     ) -> Result<Enrollment, Error> {
         match answer {
             Answer::Ok { bundle } => {
-                let bundle = first_bundle(&invite, &key, &bundle, now)?;
+                let bundle = first_bundle(&invite, &key, &bundle, self.networks(), now)?;
                 Ok(Enrollment::Done { key, bundle })
             }
             Answer::Pending { enrollment, url } => {
@@ -357,6 +384,7 @@ fn first_bundle(
     invite: &Invite,
     key: &SigningKey,
     bundle: &[u8],
+    networks: Networks,
     now: u64,
 ) -> Result<SignedBundle, Error> {
     let bundle = SignedBundle::decode(bundle)?;
@@ -370,6 +398,7 @@ fn first_bundle(
         serial: None,
         keys: &[key.public_key()],
         now,
+        networks,
     })?;
     Ok(bundle)
 }

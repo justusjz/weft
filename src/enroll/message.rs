@@ -6,17 +6,23 @@
 //! envelopes around them (`SignedRequest`, `SignedBundle`) don't. Answers
 //! ignore unknown fields too: nothing in them is trusted.
 
-use std::{borrow::Cow, net::Ipv6Addr};
+use std::{
+    borrow::Cow,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+};
 
 use aws_lc_rs::rand;
 
 use crate::{
     controlplane::{
-        cert::{Blocklist, CertError, Certificate, TrustAnchor, TrustAnchors},
+        cert::{Blocklist, CertError, Certificate, Tbs, TrustAnchor, TrustAnchors},
         sign::{Fingerprint, PublicKey, SigningKey},
     },
     node::config::HostAddr,
-    util::cbor::{Fields, Value},
+    util::{
+        cbor::{Fields, Value},
+        prefix::Prefix,
+    },
 };
 
 pub const REQUEST_CONTEXT: &[u8] = b"weft enrollment v1 request";
@@ -548,6 +554,10 @@ pub enum BundleError {
     Certificate(CertError),
     /// The certificate is for another key than the device expects.
     WrongKey,
+    /// The certificate's networks aren't the current certificate's.
+    OtherNetworks,
+    /// At enrollment: a network that isn't private (see `Networks`).
+    PublicNetwork,
 }
 
 impl From<MessageError> for BundleError {
@@ -576,6 +586,44 @@ pub struct Expect<'a> {
     pub keys: &'a [&'a PublicKey],
     /// The current time, for the signer's expiry.
     pub now: u64,
+    pub networks: Networks<'a>,
+}
+
+/// What the networks of the certificate's addresses may be. They become
+/// the device's routes into the tunnel, and routes are the device's own
+/// decision, not the server's (see "Networks" in docs/enrollment.md): the
+/// first certificate's networks must be private, and later ones the same.
+#[derive(Clone, Copy, Debug)]
+pub enum Networks<'a> {
+    /// Exactly these, the current certificate's (`networks`).
+    Same(&'a [Prefix]),
+    /// At enrollment: only private networks (`is_private`).
+    Private,
+    /// Any: at an enrollment where the user allowed public networks, or
+    /// for a stored bundle, checked when it was stored.
+    Any,
+}
+
+/// A certificate's networks: its addresses' networks, sorted, each once.
+pub fn networks(tbs: &Tbs) -> Vec<Prefix> {
+    let mut networks: Vec<Prefix> = tbs.addresses.iter().map(|a| a.network()).collect();
+    networks.sort_by_key(|n| (n.addr(), n.len()));
+    networks.dedup();
+    networks
+}
+
+/// Whether a network is private: within unique local IPv6 addresses
+/// (fc00::/7), or the private (RFC 1918) or shared (RFC 6598) IPv4 ones.
+pub fn is_private(network: Prefix) -> bool {
+    let v4 = |a: [u8; 4], len| Prefix::new(IpAddr::V4(Ipv4Addr::from(a)), len).unwrap();
+    let private = [
+        Prefix::new(IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0)), 7).unwrap(),
+        v4([10, 0, 0, 0], 8),
+        v4([172, 16, 0, 0], 12),
+        v4([192, 168, 0, 0], 16),
+        v4([100, 64, 0, 0], 10),
+    ];
+    private.iter().any(|p| p.covers(network))
 }
 
 pub enum Signers<'a> {
@@ -699,9 +747,18 @@ impl SignedBundle {
                 .certificate
                 .verify(&anchors, 0)
                 .map_err(BundleError::Certificate)?;
-            let key = &network.certificate.tbs().public_key;
-            if !expect.keys.contains(&key) {
+            let tbs = network.certificate.tbs();
+            if !expect.keys.contains(&&tbs.public_key) {
                 return Err(BundleError::WrongKey);
+            }
+            match expect.networks {
+                Networks::Same(current) if networks(tbs) != current => {
+                    return Err(BundleError::OtherNetworks);
+                }
+                Networks::Private if !networks(tbs).into_iter().all(is_private) => {
+                    return Err(BundleError::PublicNetwork);
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -1202,6 +1259,7 @@ mod tests {
             serial: Some(4),
             keys,
             now: 1000,
+            networks: Networks::Any,
         }
     }
 
@@ -1418,6 +1476,93 @@ mod tests {
         let other = SigningKey::generate();
         let other_keys = [other.public_key()];
         assert_eq!(check(expect(&cas, &other_keys)), Err(BundleError::WrongKey));
+    }
+
+    /// The certificate's networks become the device's routes: private at
+    /// enrollment, the same afterwards.
+    #[test]
+    fn bundles_keep_private_networks() {
+        let (ca_key, anchor) = ca();
+        let key = SigningKey::generate();
+        let cas = [anchor.clone()];
+        let keys = [key.public_key()];
+        let with = |addresses: &[&str]| {
+            let mut b = bundle(&ca_key, &anchor, key.public_key(), 5);
+            let network = b.network.as_mut().unwrap();
+            let mut tbs = network.certificate.tbs().clone();
+            tbs.addresses = addresses.iter().map(|a| a.parse().unwrap()).collect();
+            network.certificate = Certificate::issue(tbs, &ca_key);
+            SignedBundle::issue(b, &ca_key)
+        };
+        let check = |issued: &SignedBundle, networks| {
+            issued.check(&Expect {
+                networks,
+                ..expect(&cas, &keys)
+            })
+        };
+        let current = with(&["fd00::7/64", "10.42.0.7/24"]);
+        let pinned = networks(current.bundle().network.as_ref().unwrap().certificate.tbs());
+        assert_eq!(
+            pinned,
+            [
+                "10.42.0.0/24".parse().unwrap(),
+                "fd00::/64".parse().unwrap()
+            ]
+        );
+        assert_eq!(check(&current, Networks::Private), Ok(()));
+        // other addresses in the same networks, in another order
+        let moved = with(&["10.42.0.9/24", "fd00::9/64"]);
+        assert_eq!(check(&moved, Networks::Same(&pinned)), Ok(()));
+        for other in [
+            &["fd00::7/64"][..],
+            &["fd00::7/64", "10.42.0.7/16"],
+            &["fd00::7/64", "10.42.0.7/24", "10.43.0.7/24"],
+            &["fd00::7/1", "10.42.0.7/24"],
+        ] {
+            assert_eq!(
+                check(&with(other), Networks::Same(&pinned)),
+                Err(BundleError::OtherNetworks),
+                "{other:?}"
+            );
+        }
+        for public in [
+            &["fd00::7/64", "8.8.8.8/32"][..],
+            &["fd00::7/6"],
+            &["2001:db8::7/64"],
+            &["10.0.0.7/7"],
+            &["fd00::7/64", "128.0.0.7/1"],
+        ] {
+            let issued = with(public);
+            assert_eq!(
+                check(&issued, Networks::Private),
+                Err(BundleError::PublicNetwork),
+                "{public:?}"
+            );
+            assert_eq!(check(&issued, Networks::Any), Ok(()));
+        }
+        for private in [
+            "fc00::/7",
+            "fdff::1/128",
+            "10.1.2.3/8",
+            "172.31.0.1/12",
+            "192.168.1.1/24",
+            "100.127.0.1/10",
+        ] {
+            assert!(is_private(private.parse().unwrap()), "{private}");
+        }
+        for public in [
+            "fe80::/10",
+            "::/0",
+            "172.32.0.1/16",
+            "100.128.0.1/16",
+            "11.0.0.0/8",
+            "0.0.0.0/0",
+        ] {
+            assert!(
+                !is_private(public.parse::<Prefix>().unwrap().network()),
+                "{public}"
+            );
+        }
     }
 
     #[test]

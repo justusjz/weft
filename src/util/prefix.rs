@@ -95,6 +95,11 @@ impl Prefix {
         }
     }
 
+    /// Whether every address of `other` is in this prefix.
+    pub fn covers(&self, other: Prefix) -> bool {
+        other.len >= self.len && self.contains(other.addr)
+    }
+
     fn contains_v6(&self, prefix: Ipv6Addr, addr: Ipv6Addr) -> bool {
         let mask = u128::MAX
             .checked_shl(128 - u32::from(self.len))
