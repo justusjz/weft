@@ -18,6 +18,13 @@ K  = HMAC_H(ss_1, 1 || th) xor ... xor HMAC_H(ss_n, n || th) [xor HMAC_H(psk, 0x
 data keys = HKDF-Expand_H(K, label || th)
 ```
 
+The three HMACs are separate function symbols in the models, since their
+keys have different types (KEM shared secret, Diffie-Hellman result, PSK).
+CryptoVerif assumes nothing about how such functions relate: the proofs only
+use the assumption on the secure component's function, for its own random
+key, so they also hold when all three are the same `HMAC_H`, as in the
+implementation.
+
 The models stop at `K`. The data keys are one more use of the HMAC PRF, keyed
 by `K` (for outputs up to the hash length, HKDF-Expand is a single truncated
 HMAC call), so this requires that `K` is used for nothing else.
@@ -92,9 +99,10 @@ to a model can require adjusting them.
 
 - Certificates and the CA: identities are the signature public keys.
 - The hybrid signature (ML-DSA and Ed25519): one abstract EUF-CMA scheme.
-- The three HMACs are separate functions, as their keys have different
-  types. In the implementation they are the same `HMAC_H`, and the tags 1,
-  2, ..., `0xFF` keep their inputs distinct.
+- Correlated secrets of different components. The tags 1, 2, ..., `0xFF`
+  in the implementation guard against them (two equal secrets would
+  otherwise give equal terms that cancel); the models' components have
+  independent secrets, so they don't need the tags.
 - Leakage of ephemeral state, cookies, the data phase and Close.
 
 ## Running

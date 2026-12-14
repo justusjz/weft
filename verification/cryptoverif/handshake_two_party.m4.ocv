@@ -27,9 +27,13 @@ changequote(<<<,>>>)dnl
    knows (it can compute that term itself).
 
    H is a keyed collision-resistant hash family (the key is public). The
-   three HMACs are separate functions here, as their keys have different
-   types; in the implementation they are the same HMAC_H, and the distinct
-   tags 1, 2, 0xFF keep the three inputs apart.
+   three HMACs are separate function symbols here, as their keys have
+   different types. CryptoVerif assumes nothing about how they relate; the
+   proofs only use the assumption on the secure component's function, for
+   its own random key. So they also hold when all three are the same
+   HMAC_H, as in the implementation. The tags 1, 2, 0xFF there guard
+   against two components with correlated secrets, which can't occur here
+   (the components' secrets are independent).
 
    Abstractions: one honest initiator identity A and one honest responder
    identity B, the adversary plays all other peers; certificates are the
