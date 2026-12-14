@@ -1,6 +1,6 @@
 #!/bin/sh
 # Runs all CryptoVerif proofs (see README.md). Each run is limited to two
-# minutes; all of them together take about 20 seconds.
+# minutes; all of them together take about a minute.
 #
 # Usage: CRYPTOVERIF_DIR=/path/to/cryptoverif2.13 ./run.sh
 # (the directory with the cryptoverif binary and its libraries, including
@@ -54,18 +54,26 @@ run $m dh_agreement  proved default agreement.txt    -D GOOD=DH  -D AGREEMENT_RU
 run $m none_secret_i fails  pq      -                -D GOOD=NONE -D SECRET_I
 run $m none_secret_r fails  pq      -                -D GOOD=NONE -D SECRET_R
 
-# mutants (see the model): each must make the proof fail. The freshness and
-# matching mutants use the DH proofs, whose scripts don't depend on the game's
-# shape (the definitions are the same for every GOOD); mut_match_i_dh needs
-# the responder's script, as the mutant splits y in two.
-run $m mut_i_nonfresh_dh   fails default dh_secret_i.txt  -D GOOD=DH  -D SECRET_I -D MUT_I_NONFRESH
-run $m mut_r_nonfresh_dh   fails default dh_secret_r.txt  -D GOOD=DH  -D SECRET_R -D MUT_R_NONFRESH
-run $m mut_match_i_dh      fails default dh_secret_r.txt  -D GOOD=DH  -D SECRET_I -D MUT_MATCH_M1
-run $m mut_match_r_dh      fails default dh_secret_r.txt  -D GOOD=DH  -D SECRET_R -D MUT_MATCH_M1
-run $m mut_no_rsig_agr     fails pq      agreement.txt    -D GOOD=KEM -D AGREEMENT_RUN -D MUT_NO_RSIG
-run $m mut_no_rsig_dh_i    fails default dh_secret_i.txt  -D GOOD=DH  -D SECRET_I -D MUT_NO_RSIG
-run $m mut_no_isig_agr     fails pq      agreement.txt    -D GOOD=KEM -D AGREEMENT_RUN -D MUT_NO_ISIG
-run $m mut_no_isig_dh_r    fails default dh_secret_r.txt  -D GOOD=DH  -D SECRET_R -D MUT_NO_ISIG
+# mutants (see the model): each must make the proof fail. The freshness,
+# matching and signature mutants run with HIDE_EXCLUDED (the excluded
+# responder sessions neither tested nor revealed), where the Diffie-Hellman
+# scripts don't depend on the game's shape; mut_baseline_* check that the
+# variant itself is proved. mut_match_i_dh needs the responder's script, as
+# the mutant splits y in two. The partner mutants run on the model itself,
+# with the PSK proofs (found automatically).
+h="-D HIDE_EXCLUDED"
+run $m mut_baseline_dh_i   proved default mut_dh_secret_i.txt -D GOOD=DH -D SECRET_I $h
+run $m mut_baseline_dh_r   proved default mut_dh_secret_r.txt -D GOOD=DH -D SECRET_R $h
+run $m mut_i_nonfresh_dh   fails default mut_dh_secret_i.txt -D GOOD=DH -D SECRET_I $h -D MUT_I_NONFRESH
+run $m mut_r_nonfresh_dh   fails default mut_dh_secret_r.txt -D GOOD=DH -D SECRET_R $h -D MUT_R_NONFRESH
+run $m mut_match_i_dh      fails default mut_dh_secret_r.txt -D GOOD=DH -D SECRET_I $h -D MUT_MATCH_M1
+run $m mut_match_r_dh      fails default mut_dh_secret_r.txt -D GOOD=DH -D SECRET_R $h -D MUT_MATCH_M1
+run $m mut_no_rsig_agr     fails pq      agreement.txt       -D GOOD=KEM -D AGREEMENT_RUN -D MUT_NO_RSIG
+run $m mut_no_rsig_dh_i    fails default mut_dh_secret_i.txt -D GOOD=DH -D SECRET_I $h -D MUT_NO_RSIG
+run $m mut_no_isig_agr     fails pq      agreement.txt       -D GOOD=KEM -D AGREEMENT_RUN -D MUT_NO_ISIG
+run $m mut_no_isig_dh_r    fails default mut_dh_secret_r.txt -D GOOD=DH -D SECRET_R $h -D MUT_NO_ISIG
+run $m mut_partner_i_psk   fails pq      -                   -D GOOD=PSK -D SECRET_I -D MUT_PARTNER_I
+run $m mut_partner_r_psk   fails pq      -                   -D GOOD=PSK -D SECRET_I -D MUT_PARTNER_R
 
 # one initiator identity A, one responder identity B (simpler games, tighter
 # bounds)

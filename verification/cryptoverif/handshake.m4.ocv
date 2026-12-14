@@ -49,22 +49,30 @@ changequote(<<<,>>>)dnl
    could arrange.
 
    Forward secrecy and key-compromise impersonation: the adversary may
-   corrupt any principal's long-term signing key at any time (Ocorrupt). A session's key must stay secret if its peer wasn't
-   corrupted when it accepted, or if it is matched (an honest partner
-   session has the same message 1 and body, i.e. the adversary only
-   relayed): such sessions are fresh. Later corruption of either key, or
+   corrupt any principal's long-term signing key at any time (Ocorrupt).
+   A session's key must stay secret if its peer wasn't corrupted when it
+   accepted, or if it is matched (an honest partner session has the same
+   message 1 and body, i.e. the adversary only relayed): such sessions
+   are fresh. Later corruption of either key, or
    earlier corruption of the node's own key, is allowed. The keys of all
    sessions that aren't fresh are given to the adversary.
 
-   One kind of responder session is neither tested nor revealed: the
-   initiator's key is corrupted, message 1 is an honest initiator's, and
-   the session is not matched when it accepts. Testing it needs a stronger
-   KEM assumption: the initiator may decapsulate once under a responder key
-   the adversary controls (which needs an address collision in reality),
-   so the adversary gets one decapsulation under the key the session
-   encapsulated to. Revealing it needs an order-independent partner rule:
-   the initiator may still accept the same transcript later, and then has
-   the same key. The two-party model tests it with FULL_KCI.
+   Partners: a responder session whose initiator's key was corrupted can
+   accept before the initiator with the same message 1 (the adversary
+   forges message 3 with the stolen key). It isn't matched then, so it
+   isn't fresh, but the initiator may still accept the same transcript
+   later and then has the same key. Revealing is therefore
+   order-independent: the responder's key is only revealed if no
+   initiator has accepted the transcript yet, and an initiator whose
+   responder's key was revealed isn't tested (its key is the revealed
+   one). Every session's key is either tested or revealed.
+
+   Testing those responder sessions instead (message 1 an honest
+   initiator's, not matched) needs a stronger KEM assumption: the
+   initiator may decapsulate once under a responder key the adversary
+   controls (which needs an address collision in reality), so the
+   adversary gets one decapsulation under the key the session
+   encapsulated to. The two-party model tests them with FULL_KCI.
 
    The matching tests are ghost lookups into the partner's state; they
    aren't something the nodes can compute. *)
@@ -163,7 +171,16 @@ define(<<<KR>>>,<<<xor(xor(hmacDH(exp(gx', y), inDH(th')), hmacK(kk', inK(th')))
                       adversary's
      MUT_MATCH_M1:    a session counts as matched by message 1 alone
      MUT_NO_RSIG:     the initiator doesn't verify the responder's signature
-     MUT_NO_ISIG:     the responder doesn't verify the initiator's signature *)
+     MUT_NO_ISIG:     the responder doesn't verify the initiator's signature
+   The freshness, matching and signature mutants run with HIDE_EXCLUDED,
+   where the excluded responder sessions are neither tested nor revealed:
+   there the Diffie-Hellman proofs need no guesses, so their scripts don't
+   depend on the game's shape, and run.sh checks that the variant itself
+   is proved. The partner mutants run without it.
+     MUT_PARTNER_I:   the initiator's key is tested although its
+                      responder's copy was revealed
+     MUT_PARTNER_R:   the responder's key is revealed although an initiator
+                      has accepted the same transcript (and is tested) *)
 define(<<<RSIG_OK>>>,<<<ifdef(<<<MUT_NO_RSIG>>>,<<<true>>>,<<<check(respSigned(m1, bd), certR, sR)>>>)>>>)
 define(<<<ISIG_OK>>>,<<<ifdef(<<<MUT_NO_ISIG>>>,<<<true>>>,<<<check(initSigned(m1', m2'), certI, s3')>>>)>>>)
 define(<<<MATCH_BODY>>>,<<<ifdef(<<<MUT_MATCH_M1>>>,<<<>>>,<<<&& b'[jm, jmh] = bd>>>)>>>)
@@ -225,8 +242,10 @@ process
         (
           (* ghost: matched, i.e. an honest responder session signed this
              body for this message 1 (signatures are malleable, so the
-             signature itself may differ) *)
-          matched: bool <- find jm <= NR, jmh <= NH suchthat defined(m1'[jm, jmh], b'[jm, jmh]) && m1'[jm, jmh] = m1 MATCH_BODY then true else false;
+             signature itself may differ) and got message 1 after this
+             session sent it (m1honest; it contains the fresh g^x, so
+             getting it before only happens with negligible probability) *)
+          matched: bool <- find jm <= NR, jmh <= NH suchthat defined(m1'[jm, jmh], b'[jm, jmh], m1honest[jm, jmh]) && m1honest[jm, jmh] && m1'[jm, jmh] = m1 MATCH_BODY then true else false;
           if defined(corrupted[hp]) && not(matched) then
           (
             (* not fresh: the key is revealed *)
@@ -239,8 +258,19 @@ ifdef(<<<MUT_I_NONFRESH>>>,<<<
           )
           else
           (
-            (* fresh *)
+            (* fresh, unless the partner's key was revealed *)
             I_DERIVE
+ifdef(<<<MUT_PARTNER_I>>>,,<<<ifdef(<<<HIDE_EXCLUDED>>>,,<<<
+            find jr <= NR, jrh <= NH suchthat defined(m1'[jr, jrh], b'[jr, jrh], revealedR[jr, jrh]) && m1'[jr, jrh] = m1 && b'[jr, jrh] = bd then
+            (
+              (* the responder's copy of the key was revealed: not tested *)
+              if defined(corrupted[hp]) then
+                return(s3)
+              else
+                event IAccept(m1, bd);
+                return(s3)
+            )
+            else>>>)>>>)
             if defined(corrupted[hp]) then
               kIh: key <- kI;
               return(s3)
@@ -284,11 +314,27 @@ ifdef(<<<MUT_I_NONFRESH>>>,<<<
           if defined(corrupted[hq]) && not(matchedR) then
           (
             if m1honest then
+            (
               (* message 1 is an honest initiator's, but the initiator's key
-                 was corrupted and the session isn't matched (yet): neither
-                 tested nor revealed (see above; the two-party model tests
-                 it with FULL_KCI) *)
-              return()
+                 was corrupted and the session isn't matched (yet): revealed
+                 with the partner rule (see above; the two-party model
+                 tests it with FULL_KCI) *)
+ifdef(<<<HIDE_EXCLUDED>>>,<<<
+              return()>>>,<<<
+              R_DERIVE
+              return();
+              ORkey() :=
+ifdef(<<<MUT_PARTNER_R>>>,<<<
+                revealedR: bool <- true;
+                return(kR)>>>,<<<
+                (* revealed unless an initiator has accepted this
+                   transcript, which makes its key the same and tested *)
+                find jn' <= NI, jnh' <= NH suchthat defined(m1[jn', jnh'], bd[jn', jnh'], s3[jn', jnh']) && m1[jn', jnh'] = m1' && bd[jn', jnh'] = b' then
+                  yield
+                else
+                  revealedR: bool <- true;
+                  return(kR)>>>)>>>)
+            )
             else
               (* not fresh, the adversary's message 1: the key is revealed *)
               R_DERIVE

@@ -69,35 +69,46 @@ implementation guarantees the same (see "One decapsulation per key" in
 `docs/wire-format.md`). That is what makes IND-CPA sufficient.
 
 **Freshness.** The adversary may corrupt any principal's signing key at any
-time. A session's key must stay secret if its peer was not corrupted when it
-accepted, or if it is matched (an honest partner session has the same
-message 1 and body). The keys of all other sessions are given to the
-adversary.
+time. A session's key must stay secret (it is tested) if its peer was not
+corrupted when it accepted, or if it is matched: an honest partner session
+has the same message 1 and body, and the responder got message 1 after the
+initiator sent it (otherwise it would have guessed the initiator's fresh
+`g^x`). The keys of all other sessions are given to the adversary (they are
+revealed), so every session's key is either tested or revealed.
 
-One kind of responder session is neither tested nor revealed in the main
-runs: the initiator's key is corrupted, message 1 comes from an honest
-initiator, and the session is not matched when it accepts. For the adversary
-to reach it, the honest initiator must also have accepted a message 2 signed
-with a responder key the adversary controls. That key must hold the address
-in message 1, so in reality this needs an address collision with the honest
-responder (see Address Collisions in `docs/wire-format.md`). The initiator
-then decapsulates once for the adversary, under the key pair the session
-encapsulated to, so IND-CPA no longer suffices. In practice the case matters
-little: whoever holds the initiator's signing key can start its own handshake
-with the responder and knows that key.
+**Partners.** A responder session whose initiator's key is corrupted can
+accept first, with message 1 from an honest initiator: the adversary forges
+message 3 with the stolen key. The session isn't matched then, so its key is
+revealed. But the honest initiator may accept the same transcript later, and
+then has the same key. So revealing doesn't depend on the order: the
+responder's key is only revealed if no initiator has accepted the transcript
+yet, and an initiator whose responder's key was revealed isn't tested. This
+is the usual partner rule (a session whose partner's key was revealed isn't
+fresh). Mutants that drop either half must fail.
 
-- **Tested (`FULL_KCI`).** In the two-party model these sessions are also
-  tested, with the KEM assumed IND-CCA2 (all KEMs in the suites claim it;
-  IND-1CCA would suffice, but CryptoVerif's library has no such macro, and a
-  hand-written one would be unchecked). Proved for `GOOD=KEM` and
-  `GOOD=PSK`; `GOOD=DH` is not proved yet (CryptoVerif needs more guidance
-  with nnPRF-ODH, nothing points to an attack). The multi-principal model
-  doesn't test them: the same proof gets stuck there on the responder's
-  principal index.
-- **Not revealed.** Revealing these keys in the main runs would need a partner
-  rule that doesn't depend on the order: the initiator may accept the same
-  transcript after the responder did, and then has the same key, which the
-  main runs test.
+For the Diffie-Hellman proofs, this needs a guess: the initiator of such a
+revealed session may later accept a message 2 from the adversary and use its
+exponent with the adversary's `g^y`, and nnPRF-ODH can't answer that for an
+exponent that is also part of a hidden key. So the scripts guess the tested
+session (and its partner) and apply nnPRF-ODH to their exponents only, which
+loses a factor of the number of sessions in the bound.
+
+**Testing those sessions (`FULL_KCI`).** The revealed responder sessions
+above (initiator's key corrupted, message 1 an honest initiator's, not
+matched) can't be tested under IND-CPA. For the adversary to attack one, the
+honest initiator must have accepted a message 2 signed with a responder key
+the adversary controls. That key must hold the address in message 1, so in
+reality this needs an address collision with the honest responder (see
+Address Collisions in `docs/wire-format.md`). The initiator then decapsulates
+once for the adversary, under the key pair the session encapsulated to. In
+the two-party model these sessions are tested in separate runs, with the KEM
+assumed IND-CCA2 (all KEMs in the suites claim it; IND-1CCA would suffice,
+but CryptoVerif's library has no such macro, and a hand-written one would be
+unchecked). Proved for `GOOD=KEM` and `GOOD=PSK`; `GOOD=DH` and the
+multi-principal model are not proved yet (CryptoVerif gets stuck; nothing
+points to an attack). In practice this matters little: whoever holds the
+initiator's signing key can start its own handshake with the responder and
+knows that key.
 
 **PSK.** With `GOOD=PSK` the proofs show that an adversary without the PSK
 learns nothing about fresh keys, even with all KEMs and Diffie-Hellman
@@ -163,12 +174,16 @@ proved:
 - with the secrets of every component given to the adversary (`GOOD=NONE`),
   key secrecy must not be provable;
 - mutants of the multi-principal model (the `MUT_*` macros) test a key that
-  isn't fresh, count a session as matched by message 1 alone, or drop one of
-  the signature checks. Each must make the affected query fail, so that no
-  proof passes because a branch is unreachable or a check is vacuous. The
-  freshness mutants run with the Diffie-Hellman proofs, whose scripts don't
-  depend on the shape of the game; the definitions they test are the same
-  for every `GOOD`.
+  isn't fresh, count a session as matched by message 1 alone, drop one of
+  the signature checks, or drop either half of the partner rule. Each must
+  make the affected query fail, so that no proof passes because a branch is
+  unreachable or a check is vacuous. The definitions they test are the same
+  for every `GOOD`. The partner mutants run with the PSK proofs, which are
+  found automatically. The others run with Diffie-Hellman proofs, on a
+  variant (`HIDE_EXCLUDED`) where the responder sessions of "Partners" are
+  neither tested nor revealed: there the scripts need no guesses and don't
+  depend on the shape of the game. `mut_baseline_*` check that the variant
+  itself is proved.
 
 A run that ends in an error (e.g. a proof script that no longer matches the
 model) counts as a failure either way.
