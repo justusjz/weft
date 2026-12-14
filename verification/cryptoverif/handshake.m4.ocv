@@ -4,8 +4,8 @@ changequote(<<<,>>>)dnl
 
      1. I -> R: m1 = (params, g^x, pk_kem, cert_I)
      2. R -> I: m2 = (body, sig_R),  body = (rparams, g^y, ct_kem, cert_R),
-                sig_R = sign_R(responder || (m1, body))
-     3. I -> R: sig_I = sign_I(initiator || (m1, m2))
+                sig_R = sign_R(responder || H(m1, body))
+     3. I -> R: sig_I = sign_I(initiator || th)
 
      th = H(m1, m2)
      K  = HMAC(g^xy, 1 || th) xor HMAC(k_kem, 2 || th) xor HMAC(psk, 0xFF || th)
@@ -26,7 +26,8 @@ changequote(<<<,>>>)dnl
    a PSK the PSK term is absent, which is the same as a PSK the adversary
    knows (it can compute that term itself).
 
-   H is a keyed collision-resistant hash family (the key is public). The
+   H is a keyed collision-resistant hash family (the key is public), the
+   same for both signatures and th. The
    three HMACs are separate function symbols here, as their keys have
    different types. CryptoVerif assumes nothing about how they relate; the
    proofs only use the assumption on the secure component's function, for
@@ -96,16 +97,20 @@ fun msg1(bitstring, G, kpkey, spkey): bitstring [data].
 fun body(bitstring, G, kct, spkey): bitstring [data].
 fun msg2(bitstring, signature): bitstring [data].
 
-(* what the two signatures cover, with distinct contexts *)
-fun respSigned(bitstring, bitstring): bitstring [data].
-fun initSigned(bitstring, bitstring): bitstring [data].
-equation forall s1: bitstring, s2: bitstring, s3: bitstring, s4: bitstring;
-  respSigned(s1, s2) <> initSigned(s3, s4).
-
+(* H(a, b), the length-prefixed hash of docs/wire-format.md: a keyed
+   collision-resistant family (the key is public). The responder signs
+   H(msg1, body), the initiator H(msg1, msg2) = th, the transcript hash
+   that also goes into the keys. *)
 type hashkey [large,fixed].
 type transcript [large,fixed].
 proba Phash.
 expand CollisionResistant_hash_2(hashkey, bitstring, bitstring, transcript, tr, tr_oracle, Phash).
+
+(* what the two signatures cover, with distinct contexts *)
+fun respSigned(transcript): bitstring [data].
+fun initSigned(transcript): bitstring [data].
+equation forall t1: transcript, t2: transcript;
+  respSigned(t1) <> initSigned(t2).
 
 (* HMAC inputs: tag || th *)
 type hin [bounded].
@@ -174,8 +179,8 @@ define(<<<KR>>>,<<<xor(xor(hmacDH(exp(gx', y), inDH(th')), hmacK(kk', inK(th')))
                       responder's copy was revealed
      MUT_PARTNER_R:   the responder's key is revealed although an initiator
                       has accepted the same transcript (and is tested) *)
-define(<<<RSIG_OK>>>,<<<ifdef(<<<MUT_NO_RSIG>>>,<<<true>>>,<<<check(respSigned(m1, bd), certR, sR)>>>)>>>)
-define(<<<ISIG_OK>>>,<<<ifdef(<<<MUT_NO_ISIG>>>,<<<true>>>,<<<check(initSigned(m1', m2'), certI, s3')>>>)>>>)
+define(<<<RSIG_OK>>>,<<<ifdef(<<<MUT_NO_RSIG>>>,<<<true>>>,<<<check(respSigned(tr(hk, m1, bd)), certR, sR)>>>)>>>)
+define(<<<ISIG_OK>>>,<<<ifdef(<<<MUT_NO_ISIG>>>,<<<true>>>,<<<check(initSigned(tr(hk, m1', m2')), certI, s3')>>>)>>>)
 define(<<<MATCH_BODY>>>,<<<ifdef(<<<MUT_MATCH_M1>>>,<<<>>>,<<<&& b'[jm, jmh] = bd>>>)>>>)
 define(<<<MATCHR_BODY>>>,<<<ifdef(<<<MUT_MATCH_M1>>>,<<<>>>,<<<&& bd[jn, jnh] = b'>>>)>>>)
 
@@ -204,7 +209,7 @@ define(<<<I_DERIVE>>>,<<<
           let kinjbot(kk: kss) = decap(ct, kskgen(ks)) in
           th <- tr(hk, m1, m2);
           kI: key <- KI;
-          s3: signature <- sign(initSigned(m1, m2), sk);
+          s3: signature <- sign(initSigned(th), sk);
           event IAcceptK(m1, m2, kI);>>>)
 define(<<<R_DERIVE>>>,<<<
           th' <- tr(hk, m1', m2');
@@ -279,7 +284,7 @@ ifdef(<<<MUT_PARTNER_I>>>,,<<<ifdef(<<<HIDE_EXCLUDED>>>,,<<<
           let kinjbot(kk: kss) = decap(ct, kskgen(ks)) in
           th <- tr(hk, m1, m2);
           kI: key <- KI;
-          s3: signature <- sign(initSigned(m1, m2), sk);
+          s3: signature <- sign(initSigned(th), sk);
           return(s3);
           OIkey() := return(kI)
         ))
@@ -293,7 +298,7 @@ ifdef(<<<MUT_PARTNER_I>>>,,<<<ifdef(<<<HIDE_EXCLUDED>>>,,<<<
         eo: keo <- encap(kpk');
         let kpair(kk': kss, ct': kct) = eo in
         b': bitstring <- body(rparams', gy', ct', pk);
-        sR' <- sign(respSigned(m1', b'), sk);
+        sR' <- sign(respSigned(tr(hk, m1', b')), sk);
         m2': bitstring <- msg2(b', sR');
         event RRunning(m1', b');
         return(m2' RLEAKDH RLEAKKEM);

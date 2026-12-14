@@ -51,10 +51,13 @@ the following are proved:
   accepts with an uncorrupted peer, that peer accepted exactly once with the
   same messages and the same key.
 
-The signatures are assumed EUF-CMA (malleable signatures are allowed), the
-transcript hash collision resistant (a keyed family with a public key), and
-the usual statistical collision bounds hold for fresh exponents, KEM keys and
-ciphertexts. No proof uses a random oracle; the `pq` library contains no
+The signatures are assumed EUF-CMA (malleable signatures are allowed), and
+the hash `H` collision resistant (a keyed family with a public key; the
+implementation's unkeyed hash can't be collision resistant in the formal
+sense, so proofs model it this way). As in the implementation, the
+signatures cover hashes: the responder signs `H(m1, body)`, the initiator
+`th`, the same value that goes into the keys. The usual statistical
+collision bounds hold for fresh exponents, KEM keys and ciphertexts. No proof uses a random oracle; the `pq` library contains no
 random oracle, ideal cipher or Diffie-Hellman assumptions (Blanchet and
 Jacomme, CSF 2024).
 
