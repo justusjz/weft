@@ -1,0 +1,64 @@
+changequote(<<<,>>>)dnl
+(* Weft's composite signature algorithms (docs/wire-format.md, "Algorithms"),
+   e.g. algorithm 4 = ML-DSA-87 + ECDSA P-384: the public key and the
+   signature are the concatenations of the components' keys and signatures,
+   every component signs the same message
+
+     M = len(context) || context || algorithm || data
+
+   with the composite's algorithm ID, and a signature is only valid if all
+   components verify.
+
+   Claim: the composite is EUF-CMA if either component is. <<<GOOD>>> (m4)
+   selects the component assumed UF-CMA (1 or 2); the other component's
+   signing key is given to the adversary. Everything is in the default
+   post-quantum-sound library (-lib pq). Two components cover the larger
+   composites too: assume one component is secure and let the other stand
+   for all the rest.
+
+   The adversary gets composite signatures on messages of its choice and
+   wins if a composite signature on another message verifies. Malleable
+   signatures are allowed: a new signature on a message that was signed
+   doesn't count as a forgery, as in the handshake models.
+
+   MUT_ONE_CHECK (a mutant, which must fail): the verifier only checks the
+   component that isn't GOOD.
+
+   Not modelled: component keys used outside the composite. Weft binds every
+   key to one algorithm, and the algorithm ID in M separates the composite's
+   messages from those of a stand-alone component anyway. *)
+
+type keyseed1 [large,fixed]. type pkey1 [bounded]. type skey1 [bounded]. type signature1 [bounded].
+type keyseed2 [large,fixed]. type pkey2 [bounded]. type skey2 [bounded]. type signature2 [bounded].
+proba Psign1. proba Psigncoll1. proba Psign2. proba Psigncoll2.
+expand UF_CMA_proba_signature(keyseed1, pkey1, skey1, bitstring, signature1, skgen1, pkgen1, sign1, check1, Psign1, Psigncoll1).
+expand UF_CMA_proba_signature(keyseed2, pkey2, skey2, bitstring, signature2, skgen2, pkgen2, sign2, check2, Psign2, Psigncoll2).
+
+(* len(context) || context || algorithm || data: injective in the data for
+   a fixed context and algorithm *)
+fun signed(bitstring): bitstring [data].
+
+define(<<<LEAK>>>,<<<ifelse(GOOD,1,<<<s2>>>,<<<s1>>>)>>>)
+define(<<<CHECK>>>,<<<ifdef(<<<MUT_ONE_CHECK>>>,<<<ifelse(GOOD,1,<<<check2(signed(m'), pk2, c2)>>>,<<<check1(signed(m'), pk1, c1)>>>)>>>,<<<check1(signed(m'), pk1, c1) && check2(signed(m'), pk2, c2)>>>)>>>)
+
+param N.
+event forged.
+query event(forged) ==> false.
+
+PROOF
+
+process
+  Ostart() :=
+    s1 <-R keyseed1; pk1: pkey1 <- pkgen1(s1); sk1: skey1 <- skgen1(s1);
+    s2 <-R keyseed2; pk2: pkey2 <- pkgen2(s2); sk2: skey2 <- skgen2(s2);
+    return(pk1, pk2, LEAK);
+  ((foreach i <= N do
+      Osign(m: bitstring) :=
+        return(sign1(signed(m), sk1), sign2(signed(m), sk2)))
+   |
+   (Overify(m': bitstring, c1: signature1, c2: signature2) :=
+      if CHECK then
+      find j <= N suchthat defined(m[j]) && m[j] = m' then
+        yield
+      else
+        event forged))

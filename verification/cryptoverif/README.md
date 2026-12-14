@@ -105,6 +105,18 @@ broken; these proofs need no signature assumption. The adversary there is an
 outsider: a compromised node of the same network knows the network-wide PSK,
 and against it only the `KEM` and `DH` results apply.
 
+## The composite signature
+
+`hybrid_signature.m4.ocv` covers the composite signature algorithms (e.g.
+algorithm 4, ML-DSA-87 and ECDSA P-384): every component signs the same
+message `len(context) || context || algorithm || data`, and a signature is
+only valid if all components verify. The composite is EUF-CMA if either
+component is (`GOOD=1` or `GOOD=2`, the other component's signing key given
+to the adversary), with the secure component's forging probability as the
+bound; proved automatically with the `pq` library. This is the assumption the
+handshake models make about their one abstract signature scheme. A mutant
+that only checks the other component must fail.
+
 ## Models
 
 - `handshake.m4.ocv`: any number of honest principals, each running any
@@ -127,7 +139,8 @@ to a model can require adjusting them.
   certificates can hold the same address (see Address Collisions in
   `docs/wire-format.md`), so this gives the adversary every collision it
   could arrange.
-- The hybrid signature (ML-DSA and Ed25519): one abstract EUF-CMA scheme.
+- The composite signature inside the handshake: one abstract EUF-CMA
+  scheme there, justified by `hybrid_signature.m4.ocv` (see above).
 - Correlated secrets of different components. The tags 1, 2, ..., `0xFF`
   in the implementation guard against them (two equal secrets would
   otherwise give equal terms that cancel); the models' components have
