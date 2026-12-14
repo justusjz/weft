@@ -15,11 +15,11 @@ use clap::{Args, Parser, Subcommand};
 use crate::{
     controlplane::{
         cert::{
-            Certificate, MAX_ADDRESSES, MAX_SEGMENT_NAME, MAX_SEGMENTS, NEVER, Tbs, TrustAnchor,
-            valid_addresses, valid_segments,
+            Certificate, MAX_ADDRESSES, MAX_CERTIFICATE_LEN, MAX_SEGMENT_NAME, MAX_SEGMENTS, NEVER,
+            Tbs, TrustAnchor, valid_addresses, valid_segments,
         },
         psk::Psk,
-        sign::{self, SigningKey},
+        sign::{self, PublicKey, SigningKey},
     },
     node::{
         api::{self, Request, Response},
@@ -486,13 +486,16 @@ pub fn main() -> io::Result<()> {
             let tbs = args.tbs()?;
             protect_memory()?;
             let ca = load_ca_key(&ca_key, passphrase_file.as_deref())?;
+            check_fits(&tbs, Some(ca.public_key()))?;
             let key = hex(&tbs.public_key.fingerprint());
             let crt_path = args.write(&Certificate::issue(tbs, &ca))?;
             println!("wrote {} for key {key}", crt_path.display());
             Ok(())
         }
         Command::Cert { certificate: args } => {
-            let certificate = Certificate::unsigned(args.tbs()?);
+            let tbs = args.tbs()?;
+            check_fits(&tbs, None)?;
+            let certificate = Certificate::unsigned(tbs);
             let crt_path = args.write(&certificate)?;
             println!(
                 "wrote {} for key {}",
@@ -866,6 +869,21 @@ fn diagnostic(value: &crate::util::cbor::Value) -> String {
             )
         ),
     }
+}
+
+/// Refuse contents too large for a certificate (`MAX_CERTIFICATE_LEN`).
+fn check_fits(tbs: &Tbs, ca: Option<&PublicKey>) -> io::Result<()> {
+    if Certificate::fits(tbs, ca) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "the certificate would be larger than {} KiB: fewer or shorter groups, or a shorter \
+             name",
+            MAX_CERTIFICATE_LEN >> 10
+        ),
+    ))
 }
 
 #[cfg(test)]

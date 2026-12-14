@@ -142,6 +142,11 @@ impl PublicKey {
         self.algorithm
     }
 
+    /// The length of this key's signatures.
+    pub fn signature_len(&self) -> usize {
+        lengths(self.algorithm).expect("a known algorithm").1
+    }
+
     pub fn key(&self) -> &[u8] {
         &self.key
     }

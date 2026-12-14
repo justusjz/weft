@@ -98,6 +98,23 @@ struct RawTbs {
 }
 
 impl RawTbs {
+    fn new(tbs: &Tbs, ca: Option<&PublicKey>) -> RawTbs {
+        RawTbs {
+            version: VERSION,
+            name: tbs.name.clone(),
+            addresses: tbs.addresses.iter().map(|n| n.to_wire().to_vec()).collect(),
+            groups: tbs.groups.clone(),
+            segments: tbs.segments.clone(),
+            issued_at: tbs.issued_at,
+            not_after: tbs.not_after,
+            public_key: RawPublicKey {
+                algorithm: tbs.public_key.algorithm(),
+                key: tbs.public_key.key().to_vec(),
+            },
+            issuer: ca.map_or_else(Vec::new, |ca| ca.fingerprint().to_vec()),
+        }
+    }
+
     fn to_value(&self) -> Value<'_> {
         let segments = (!self.segments.is_empty()).then(|| {
             (
@@ -146,9 +163,7 @@ impl RawTbs {
         Some(RawTbs {
             version: f.get("version")?.as_uint()?,
             name: f.get("name")?.as_text()?.to_owned(),
-            addresses: f
-                .get("addresses")?
-                .as_array()?
+            addresses: bounded(f.get("addresses")?, MAX_ADDRESSES)?
                 .iter()
                 .map(|a| Some(a.as_bytes()?.to_vec()))
                 .collect::<Option<_>>()?,
@@ -160,8 +175,7 @@ impl RawTbs {
                 .collect::<Option<_>>()?,
             segments: match f.get("segments") {
                 None => Vec::new(),
-                Some(s) => s
-                    .as_array()?
+                Some(s) => bounded(s, MAX_SEGMENTS)?
                     .iter()
                     .map(|s| Some(s.as_text()?.to_owned()))
                     .collect::<Option<_>>()?,
@@ -196,6 +210,19 @@ pub enum CertError {
 /// that never comes.
 pub const NEVER: u64 = u64::MAX;
 
+/// The longest certificate (its encoding, signature included). Receivers
+/// check this before decoding anything else, so that a peer's certificate
+/// costs little work before its signature is checked. The largest honest
+/// ones are about 20 KB (an SLH-DSA-128f signature by the CA and an
+/// ML-DSA-65 + P-384 key).
+pub const MAX_CERTIFICATE_LEN: usize = 32 << 10;
+
+/// An array of at most `max` items: longer ones are rejected before their
+/// items are decoded.
+fn bounded<'v, 'a>(value: &'v Value<'a>, max: usize) -> Option<&'v [Value<'a>]> {
+    value.as_array().filter(|items| items.len() <= max)
+}
+
 /// A certificate has at least one and at most this many addresses.
 pub const MAX_ADDRESSES: usize = 8;
 
@@ -209,15 +236,15 @@ pub const MAX_SEGMENT_NAME: usize = 64;
 /// `MAX_SEGMENTS`, each name 1 to `MAX_SEGMENT_NAME` bytes, and no name
 /// twice.
 pub fn valid_segments(segments: &[String]) -> bool {
-    let distinct = segments
-        .iter()
-        .enumerate()
-        .all(|(i, s)| !segments[..i].contains(s));
+    // the count first: the check for duplicates is quadratic
     segments.len() <= MAX_SEGMENTS
         && segments
             .iter()
             .all(|s| (1..=MAX_SEGMENT_NAME).contains(&s.len()))
-        && distinct
+        && segments
+            .iter()
+            .enumerate()
+            .all(|(i, s)| !segments[..i].contains(s))
 }
 
 /// The contents of a certificate.
@@ -261,11 +288,13 @@ impl Tbs {
 /// Whether `addresses` are valid for a certificate: at least one, at most
 /// `MAX_ADDRESSES`, and no address twice.
 pub fn valid_addresses(addresses: &[Prefix]) -> bool {
-    let distinct = addresses
-        .iter()
-        .enumerate()
-        .all(|(i, n)| addresses[..i].iter().all(|m| m.addr() != n.addr()));
-    !addresses.is_empty() && addresses.len() <= MAX_ADDRESSES && distinct
+    // the count first: the check for duplicates is quadratic
+    !addresses.is_empty()
+        && addresses.len() <= MAX_ADDRESSES
+        && addresses
+            .iter()
+            .enumerate()
+            .all(|(i, n)| addresses[..i].iter().all(|m| m.addr() != n.addr()))
 }
 
 /// A decoded certificate. Decoding does not check it; use `verify`.
@@ -283,35 +312,38 @@ pub struct Certificate {
 
 impl Certificate {
     /// Issue a certificate signed by `ca`. Its addresses and segments must
-    /// be valid (`valid_addresses`, `valid_segments`).
+    /// be valid (`valid_addresses`, `valid_segments`), and it must fit
+    /// (`fits`).
     pub fn issue(tbs: Tbs, ca: &SigningKey) -> Certificate {
         Certificate::build(tbs, Some(ca))
     }
 
     /// An unsigned certificate, only valid where its ID is pinned. Its
     /// addresses and segments must be valid (`valid_addresses`,
-    /// `valid_segments`).
+    /// `valid_segments`), and it must fit (`fits`).
     pub fn unsigned(tbs: Tbs) -> Certificate {
         Certificate::build(tbs, None)
+    }
+
+    /// Whether a certificate with these contents, signed by `ca` (or
+    /// unsigned), would be at most `MAX_CERTIFICATE_LEN` bytes long, as
+    /// `issue` and `unsigned` require. Its addresses and segments must be
+    /// valid.
+    pub fn fits(tbs: &Tbs, ca: Option<&PublicKey>) -> bool {
+        let raw = RawTbs::new(tbs, ca);
+        let bytes = RawCertificate {
+            tbs: raw.encode(),
+            // signatures have a fixed length per algorithm
+            signature: vec![0; ca.map_or(0, PublicKey::signature_len)],
+        }
+        .encode();
+        bytes.len() <= MAX_CERTIFICATE_LEN
     }
 
     fn build(tbs: Tbs, ca: Option<&SigningKey>) -> Certificate {
         assert!(valid_addresses(&tbs.addresses));
         assert!(valid_segments(&tbs.segments));
-        let raw = RawTbs {
-            version: VERSION,
-            name: tbs.name.clone(),
-            addresses: tbs.addresses.iter().map(|n| n.to_wire().to_vec()).collect(),
-            groups: tbs.groups.clone(),
-            segments: tbs.segments.clone(),
-            issued_at: tbs.issued_at,
-            not_after: tbs.not_after,
-            public_key: RawPublicKey {
-                algorithm: tbs.public_key.algorithm(),
-                key: tbs.public_key.key().to_vec(),
-            },
-            issuer: ca.map_or_else(Vec::new, |ca| ca.public_key().fingerprint().to_vec()),
-        };
+        let raw = RawTbs::new(&tbs, ca.map(SigningKey::public_key));
         let tbs_bytes = raw.encode();
         let signature = ca.map_or_else(Vec::new, |ca| ca.sign(CERTIFICATE_CONTEXT, &tbs_bytes));
         let bytes = RawCertificate {
@@ -319,12 +351,20 @@ impl Certificate {
             signature,
         }
         .encode();
+        assert!(
+            bytes.len() <= MAX_CERTIFICATE_LEN,
+            "certificate too large (check with `fits`)"
+        );
         Certificate::decode(&bytes).expect("freshly issued certificate")
     }
 
     /// Decode a certificate without checking it.
     pub fn decode(bytes: &[u8]) -> Result<Certificate, CertError> {
+        if bytes.len() > MAX_CERTIFICATE_LEN {
+            return Err(CertError::Malformed);
+        }
         let raw = RawCertificate::decode(bytes).ok_or(CertError::Malformed)?;
+
         // the version is checked first, so that a newer format is reported
         // as such rather than as malformed
         let value = Value::decode(&raw.tbs).ok_or(CertError::Malformed)?;
@@ -895,6 +935,90 @@ mod tests {
             });
             assert_eq!(Certificate::decode(&bytes), Err(CertError::Malformed));
         }
+    }
+
+    /// Certificates are at most `MAX_CERTIFICATE_LEN` bytes long; the
+    /// largest honest ones fit easily.
+    #[test]
+    fn size_limit() {
+        use crate::controlplane::sign::{MLDSA65_P384, SLHDSA128F_P384};
+        // the largest signature (by the CA) and the largest key
+        let ca = SigningKey::generate_for(SLHDSA128F_P384).unwrap();
+        let node = SigningKey::generate_for(MLDSA65_P384).unwrap();
+        let largest = Tbs {
+            name: "x".repeat(64),
+            addresses: (1..=MAX_ADDRESSES)
+                .map(|i| format!("fd00::{i}/64").parse().unwrap())
+                .collect(),
+            groups: (0..16).map(|i| format!("group-{i:02}")).collect(),
+            segments: (0..MAX_SEGMENTS)
+                .map(|i| "s".repeat(60) + &i.to_string())
+                .collect(),
+            ..tbs(&node)
+        };
+        assert!(Certificate::fits(&largest, Some(ca.public_key())));
+        let len = Certificate::issue(largest, &ca).as_bytes().len();
+        assert!(len < 21_000, "{len} bytes");
+
+        // `fits` agrees with what `issue` makes: grow the groups until it
+        // doesn't fit any more
+        let ca = SigningKey::generate();
+        let with_groups = |n: usize| Tbs {
+            groups: (0..n).map(|i| format!("{i:0>60}")).collect(),
+            ..tbs(&node)
+        };
+        let mut n = 0;
+        while Certificate::fits(&with_groups(n + 1), Some(ca.public_key())) {
+            n += 1;
+        }
+        let len = Certificate::issue(with_groups(n), &ca).as_bytes().len();
+        assert!(
+            len <= MAX_CERTIFICATE_LEN && len > MAX_CERTIFICATE_LEN - 70,
+            "{len}"
+        );
+        assert!(Certificate::fits(&with_groups(n), None));
+
+        // receivers: an unknown field (otherwise ignored) makes the
+        // certificate just fit, or not
+        let padded = |extra: usize| {
+            edited(&ca, &node, |m| {
+                m.push(("padding".into(), Value::Bytes(vec![0; extra].into())))
+            })
+        };
+        // (the CBOR headers grow with the padding)
+        let mut extra = MAX_CERTIFICATE_LEN - padded(0).len();
+        while padded(extra).len() > MAX_CERTIFICATE_LEN {
+            extra -= 1;
+        }
+        let fitting = padded(extra);
+        assert!(fitting.len() > MAX_CERTIFICATE_LEN - 8, "{}", fitting.len());
+        assert!(Certificate::decode(&fitting).is_ok());
+        let over = padded(extra + 1);
+        assert!(over.len() > MAX_CERTIFICATE_LEN);
+        assert_eq!(Certificate::decode(&over), Err(CertError::Malformed));
+    }
+
+    /// Too many addresses or segments are rejected before they're checked
+    /// for duplicates (quadratic): thousands of distinct names, within the
+    /// size limit, are cheap to reject.
+    #[test]
+    fn long_lists_are_rejected_early() {
+        let ca = SigningKey::generate();
+        let node = SigningKey::generate();
+        let names: Vec<Value<'static>> = (0..6000)
+            .map(|i| Value::Text(format!("{i:03x}").into()))
+            .collect();
+        let bytes = edited(&ca, &node, |m| {
+            m.push(("segments".into(), Value::Array(names.clone())))
+        });
+        assert!(bytes.len() <= MAX_CERTIFICATE_LEN, "{}", bytes.len());
+        assert_eq!(Certificate::decode(&bytes), Err(CertError::Malformed));
+        let segments: Vec<String> = (0..6000).map(|i| format!("{i:03x}")).collect();
+        assert!(!valid_segments(&segments));
+        let addresses: Vec<Prefix> = (1..2000u32)
+            .map(|i| Prefix::new(Ipv6Addr::from(u128::from(i)).into(), 128).unwrap())
+            .collect();
+        assert!(!valid_addresses(&addresses));
     }
 
     #[test]

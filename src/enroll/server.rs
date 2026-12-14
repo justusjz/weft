@@ -16,7 +16,7 @@ use aws_lc_rs::rand;
 
 use crate::{
     controlplane::{
-        cert::{Certificate, Tbs, TrustAnchor, valid_addresses},
+        cert::{Certificate, MAX_CERTIFICATE_LEN, Tbs, TrustAnchor, valid_addresses},
         sign::{Fingerprint, PublicKey, SigningKey},
     },
     enroll::message::{
@@ -810,9 +810,8 @@ impl<D: Directory> Server<D> {
         if let Some(answer) = self.check_user(id, ctx) {
             return answer;
         }
-        let device = self.devices.get_mut(&id).unwrap();
-        let old = device.key.fingerprint();
-        let certificate = issue(
+        let device = &self.devices[&id];
+        let Some(certificate) = issue(
             &self.ca,
             &self.settings,
             &device.name,
@@ -820,7 +819,13 @@ impl<D: Directory> Server<D> {
             &device.groups,
             new_key,
             ctx.now,
-        );
+        ) else {
+            let message = too_large(&device.name);
+            self.log(ctx.now, message);
+            return Answer::error(ErrorCode::Internal);
+        };
+        let device = self.devices.get_mut(&id).unwrap();
+        let old = device.key.fingerprint();
         device
             .keys
             .push((new_key.fingerprint(), certificate.tbs().not_after));
@@ -880,7 +885,7 @@ impl<D: Directory> Server<D> {
         if !valid_addresses(&addresses) {
             return None;
         }
-        let certificate = issue(
+        let Some(certificate) = issue(
             &self.ca,
             &self.settings,
             &name,
@@ -888,7 +893,10 @@ impl<D: Directory> Server<D> {
             &groups,
             &key,
             now,
-        );
+        ) else {
+            self.log(now, too_large(&name));
+            return None;
+        };
         let id = random::<16>();
         self.keys.insert(key.fingerprint(), KeyUse::Current(id));
         self.devices.insert(
@@ -1033,6 +1041,8 @@ impl<D: Directory> Server<D> {
     }
 }
 
+/// A certificate, unless it would be too large (`MAX_CERTIFICATE_LEN`):
+/// with too many groups, say.
 fn issue(
     ca: &SigningKey,
     settings: &Settings,
@@ -1041,18 +1051,23 @@ fn issue(
     groups: &[String],
     key: &PublicKey,
     now: u64,
-) -> Certificate {
-    Certificate::issue(
-        Tbs {
-            name: name.to_owned(),
-            addresses: addresses.to_vec(),
-            groups: groups.to_vec(),
-            segments: Vec::new(),
-            issued_at: now,
-            not_after: now + settings.certificate_lifetime,
-            public_key: key.clone(),
-        },
-        ca,
+) -> Option<Certificate> {
+    let tbs = Tbs {
+        name: name.to_owned(),
+        addresses: addresses.to_vec(),
+        groups: groups.to_vec(),
+        segments: Vec::new(),
+        issued_at: now,
+        not_after: now + settings.certificate_lifetime,
+        public_key: key.clone(),
+    };
+    Certificate::fits(&tbs, Some(ca.public_key())).then(|| Certificate::issue(tbs, ca))
+}
+
+fn too_large(name: &str) -> String {
+    format!(
+        "no certificate for {name}: it would be larger than {} KiB (too many groups?)",
+        MAX_CERTIFICATE_LEN >> 10
     )
 }
 
@@ -1334,6 +1349,31 @@ mod tests {
             send(&mut server, &other, None, body(&code), 101),
             Answer::error(ErrorCode::Code)
         );
+    }
+
+    /// Groups that make the certificate too large: no certificate, and the
+    /// audit log says why.
+    #[test]
+    fn too_large_certificates_are_refused() {
+        let (mut server, _) = server();
+        let code = server.create_code(Grant {
+            name: "printer".into(),
+            groups: (0..3000).map(|i| format!("group-{i:04}")).collect(),
+            addresses: None,
+            expires: 1000,
+        });
+        let body = Body::Enroll {
+            name: "x".into(),
+            platform: "linux".into(),
+            code: Some(code),
+        };
+        let key = SigningKey::generate();
+        assert_eq!(
+            send(&mut server, &key, None, body, 100),
+            Answer::error(ErrorCode::Internal)
+        );
+        let (_, last) = server.audit().last().unwrap();
+        assert!(last.contains("larger than 32 KiB"), "{last}");
     }
 
     #[test]

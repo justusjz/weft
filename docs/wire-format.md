@@ -518,6 +518,15 @@ else treats it specially. Weft only creates such certificates unsigned (see Pinn
 a CA-signed certificate should expire, since that limits how long one that leaked stays usable on
 peers whose blocklist isn't up to date.
 
+A certificate (the encoded `Certificate`, signature included) is at most 32 KiB (32768 bytes)
+long; a longer one is malformed. Receivers check the length before decoding anything else, so a
+peer's certificate costs little work before its signature has been checked (in message 1, that's
+before the responder knows anything about the initiator). The largest honest certificates are
+about 20 KB: an SLH-DSA-128f signature by the CA (17,184 bytes) and an ML-DSA-65 + P-384 key
+(2,049 bytes), plus 8 addresses and a few groups; the rest leaves room for names and groups, which
+have no limits of their own. Issuers (`weft sign`, `weft cert`, the enrollment server) refuse to
+make longer ones.
+
 `issued_at` is when the CA signed the certificate. Peers don't check it against their clock: a
 "not before" check would only reject new certificates on peers whose clock is a little behind the
 CA's, which happens all the time with short-lived certificates (e.g. 15 minutes). It protects
