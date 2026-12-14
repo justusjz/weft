@@ -54,6 +54,19 @@ run $m dh_agreement  proved default agreement.txt    -D GOOD=DH  -D AGREEMENT_RU
 run $m none_secret_i fails  pq      -                -D GOOD=NONE -D SECRET_I
 run $m none_secret_r fails  pq      -                -D GOOD=NONE -D SECRET_R
 
+# mutants (see the model): each must make the proof fail. The freshness and
+# matching mutants use the DH proofs, whose scripts don't depend on the game's
+# shape (the definitions are the same for every GOOD); mut_match_i_dh needs
+# the responder's script, as the mutant splits y in two.
+run $m mut_i_nonfresh_dh   fails default dh_secret_i.txt  -D GOOD=DH  -D SECRET_I -D MUT_I_NONFRESH
+run $m mut_r_nonfresh_dh   fails default dh_secret_r.txt  -D GOOD=DH  -D SECRET_R -D MUT_R_NONFRESH
+run $m mut_match_i_dh      fails default dh_secret_r.txt  -D GOOD=DH  -D SECRET_I -D MUT_MATCH_M1
+run $m mut_match_r_dh      fails default dh_secret_r.txt  -D GOOD=DH  -D SECRET_R -D MUT_MATCH_M1
+run $m mut_no_rsig_agr     fails pq      agreement.txt    -D GOOD=KEM -D AGREEMENT_RUN -D MUT_NO_RSIG
+run $m mut_no_rsig_dh_i    fails default dh_secret_i.txt  -D GOOD=DH  -D SECRET_I -D MUT_NO_RSIG
+run $m mut_no_isig_agr     fails pq      agreement.txt    -D GOOD=KEM -D AGREEMENT_RUN -D MUT_NO_ISIG
+run $m mut_no_isig_dh_r    fails default dh_secret_r.txt  -D GOOD=DH  -D SECRET_R -D MUT_NO_ISIG
+
 # one initiator identity A, one responder identity B (simpler games, tighter
 # bounds)
 m=handshake_two_party.m4.ocv

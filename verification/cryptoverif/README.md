@@ -123,6 +123,18 @@ Build CryptoVerif 2.13 (it needs OCaml), then:
 CRYPTOVERIF_DIR=/path/to/cryptoverif2.13 ./run.sh
 ```
 
-This runs all proofs (about 20 seconds) and two sanity checks per model,
-which must fail: with the secrets of every component given to the adversary,
-key secrecy must not be provable.
+This runs all proofs and checks that some variants of the model can't be
+proved:
+
+- with the secrets of every component given to the adversary (`GOOD=NONE`),
+  key secrecy must not be provable;
+- mutants of the multi-principal model (the `MUT_*` macros) test a key that
+  isn't fresh, count a session as matched by message 1 alone, or drop one of
+  the signature checks. Each must make the affected query fail, so that no
+  proof passes because a branch is unreachable or a check is vacuous. The
+  freshness mutants run with the Diffie-Hellman proofs, whose scripts don't
+  depend on the shape of the game; the definitions they test are the same
+  for every `GOOD`.
+
+A run that ends in an error (e.g. a proof script that no longer matches the
+model) counts as a failure either way.

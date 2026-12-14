@@ -149,6 +149,21 @@ define(<<<PLEAK>>>,<<<ifelse(GOOD,PSK,,<<<, psk>>>)>>>)
 define(<<<KI>>>,<<<xor(xor(hmacDH(exp(gy, x), inDH(th)), hmacK(kk, inK(th))), hmacP(psk, inP(th)))>>>)
 define(<<<KR>>>,<<<xor(xor(hmacDH(exp(gx', y), inDH(th')), hmacK(kk', inK(th'))), hmacP(psk, inP(th')))>>>)
 
+(* Mutants for run.sh, each of which must make a proof fail (so that a proof
+   can't pass because a branch is unreachable or a check is vacuous):
+     MUT_I_NONFRESH:  the initiator's key is tested although its peer was
+                      corrupted and it isn't matched
+     MUT_R_NONFRESH:  the responder's key is tested although the
+                      initiator's key was corrupted and message 1 is the
+                      adversary's
+     MUT_MATCH_M1:    a session counts as matched by message 1 alone
+     MUT_NO_RSIG:     the initiator doesn't verify the responder's signature
+     MUT_NO_ISIG:     the responder doesn't verify the initiator's signature *)
+define(<<<RSIG_OK>>>,<<<ifdef(<<<MUT_NO_RSIG>>>,<<<true>>>,<<<check(respSigned(m1, bd), certR, sR)>>>)>>>)
+define(<<<ISIG_OK>>>,<<<ifdef(<<<MUT_NO_ISIG>>>,<<<true>>>,<<<check(initSigned(m1', m2'), certI, s3')>>>)>>>)
+define(<<<MATCH_BODY>>>,<<<ifdef(<<<MUT_MATCH_M1>>>,<<<>>>,<<<&& b'[jm, jmh] = bd>>>)>>>)
+define(<<<MATCHR_BODY>>>,<<<ifdef(<<<MUT_MATCH_M1>>>,<<<>>>,<<<&& bd[jn, jnh] = b'>>>)>>>)
+
 (* ----------------------------------------------------------------- Queries *)
 
 param NH, NI, NR.
@@ -200,19 +215,22 @@ process
       OI2(m2: bitstring) :=
         let msg2(bd: bitstring, sR: signature) = m2 in
         let body(rparams: bitstring, gy: G, ct: kct, certR: spkey) = bd in
-        if check(respSigned(m1, bd), certR, sR) then
+        if RSIG_OK then
         find hp <= NH suchthat defined(pk[hp]) && pk[hp] = certR then
         (
           (* ghost: matched, i.e. an honest responder session signed this
              body for this message 1 (signatures are malleable, so the
              signature itself may differ) *)
-          matched: bool <- find jm <= NR, jmh <= NH suchthat defined(m1'[jm, jmh], b'[jm, jmh]) && m1'[jm, jmh] = m1 && b'[jm, jmh] = bd then true else false;
+          matched: bool <- find jm <= NR, jmh <= NH suchthat defined(m1'[jm, jmh], b'[jm, jmh]) && m1'[jm, jmh] = m1 MATCH_BODY then true else false;
           if defined(corrupted[hp]) && not(matched) then
           (
             (* not fresh: the key is revealed *)
             I_DERIVE
+ifdef(<<<MUT_I_NONFRESH>>>,<<<
+            kIh: key <- kI;
+            return(s3)>>>,<<<
             return(s3);
-            OIkey() := return(kI)
+            OIkey() := return(kI)>>>)
           )
           else
           (
@@ -251,12 +269,12 @@ process
         event RRunning(m1', b');
         return(m2' RLEAKDH RLEAKKEM);
       OR3(s3': signature) :=
-        if check(initSigned(m1', m2'), certI, s3') then
+        if ISIG_OK then
         find hq <= NH suchthat defined(pk[hq]) && pk[hq] = certI then
         (
           (* ghost: matched, i.e. an honest initiator session accepted this
              message 1 and this body *)
-          matchedR: bool <- find jn <= NI, jnh <= NH suchthat defined(m1[jn, jnh], bd[jn, jnh], s3[jn, jnh]) && m1[jn, jnh] = m1' && bd[jn, jnh] = b' then true else false;
+          matchedR: bool <- find jn <= NI, jnh <= NH suchthat defined(m1[jn, jnh], bd[jn, jnh], s3[jn, jnh]) && m1[jn, jnh] = m1' MATCHR_BODY then true else false;
           if defined(corrupted[hq]) && not(matchedR) then
           (
             if m1honest then
@@ -266,8 +284,11 @@ process
             else
               (* not fresh, the adversary's message 1: the key is revealed *)
               R_DERIVE
+ifdef(<<<MUT_R_NONFRESH>>>,<<<
+              kRh: key <- kR;
+              return()>>>,<<<
               return();
-              ORkey() := return(kR)
+              ORkey() := return(kR)>>>)
           )
           else
           (
