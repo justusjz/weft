@@ -489,24 +489,48 @@ pub(crate) mod tests {
     /// The safety net: a worker that slept through an item (simulated by
     /// pushing behind the queue's back) finds it after `PARK_TIMEOUT`, and
     /// counts it.
+    ///
+    /// Each attempt waits until the worker is asleep, then pushes. On a
+    /// slow machine the worker may still take an item uncounted (its park
+    /// timed out less than `LOST_AFTER` after the push, or it was
+    /// descheduled before parking); then the next attempt tries again.
     #[cfg(not(loom))]
     #[test]
     fn the_safety_net_catches_a_lost_wakeup() {
+        const ATTEMPTS: u32 = 10;
         let (txs, rx) = bounded::<u32>(4, 1, 1);
+        let (results_tx, results) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
-            let worker = scope.spawn(|| {
+            scope.spawn(|| {
                 let worker = rx.register();
-                let item = worker.recv();
-                (item, worker.lost_wakeups())
+                for _ in 0..ATTEMPTS {
+                    let item = worker.recv();
+                    let lost = worker.lost_wakeups();
+                    results_tx.send((item, lost)).unwrap();
+                    if lost > 0 {
+                        break;
+                    }
+                }
             });
-            std::thread::sleep(Duration::from_millis(20));
-            // pushed without the fence and wake-up of `send`
-            let sent = Instant::now();
-            txs[0].shared.queues[0].push((5, sent)).unwrap();
-            let (item, lost) = worker.join().unwrap();
-            assert_eq!(item, Some(5));
-            assert_eq!(lost, 1);
-            assert!(sent.elapsed() >= LOST_AFTER);
+            let shared = &txs[0].shared;
+            for attempt in 0..ATTEMPTS {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while shared.sleeping[0].load(Ordering::Acquire) & 1 == 0 {
+                    assert!(Instant::now() < deadline, "the worker never slept");
+                    std::thread::yield_now();
+                }
+                // pushed without the fence and wake-up of `send`
+                let sent = Instant::now();
+                shared.queues[0].push((attempt, sent)).unwrap();
+                let (item, lost) = results.recv().unwrap();
+                assert_eq!(item, Some(attempt));
+                if lost > 0 {
+                    assert_eq!(lost, 1);
+                    assert!(sent.elapsed() >= LOST_AFTER);
+                    return;
+                }
+            }
+            panic!("the safety net caught none of {ATTEMPTS} lost wake-ups");
         });
     }
 
