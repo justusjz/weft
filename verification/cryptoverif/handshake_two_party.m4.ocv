@@ -58,8 +58,12 @@ changequote(<<<,>>>)dnl
 
    One kind of responder session is neither tested nor revealed: A is
    corrupted, message 1 is an honest initiator's, and the session is not
-   matched. Claiming it secret would need IND-1CCA, and only matters if
-   B's signing key is compromised too.
+   matched when it accepts. With FULL_KCI it is tested, and the KEM is
+   assumed IND-CCA2: A may decapsulate once under a responder key the
+   adversary controls, which gives the adversary one decapsulation under
+   the key the session encapsulated to. Revealing it instead would need an
+   order-independent partner rule, as A may still accept the same
+   transcript later, and then has the same key.
 
    The matching tests are ghost lookups into the partner's state; they
    aren't something the nodes can compute. *)
@@ -84,7 +88,7 @@ type kskey [bounded].
 type kct [bounded].
 type kss [large,fixed].
 type keo [bounded].
-proba Pkemcca. proba Pkemcoll1. proba Pkemcoll2.
+proba Pkemcpa. proba Pkemcca. proba Pkemcoll1. proba Pkemcoll2.
 
 fun msg1(bitstring, G, kpkey, spkey): bitstring [data].
 fun body(bitstring, G, kct, spkey): bitstring [data].
@@ -119,7 +123,7 @@ expand DH_proba_collision(G, Z, g, exp, exp', mult, PCollKey1, PCollKey2).
 type pskey [large,fixed].
 
 ifelse(GOOD,KEM,<<<
-expand IND_CPA_KEM(kseed, kpkey, kskey, kss, kct, keo, kpkgen, kskgen, encap, kpair, decap, kinjbot, Pkemcca, Pkemcoll1, Pkemcoll2).
+ifdef(<<<FULL_KCI>>>,<<<expand IND_CCA2_KEM(kseed, kpkey, kskey, kss, kct, keo, kpkgen, kskgen, encap, kpair, decap, kinjbot, Pkemcca, Pkemcoll1, Pkemcoll2).>>>,<<<expand IND_CPA_KEM(kseed, kpkey, kskey, kss, kct, keo, kpkgen, kskgen, encap, kpair, decap, kinjbot, Pkemcpa, Pkemcoll1, Pkemcoll2).>>>)
 proba Pprf.
 expand PRF(kss, hin, key, hmacK, Pprf).
 >>>,<<<
@@ -258,11 +262,15 @@ process
           if defined(corruptedA) && not(matchedR) then
           (
             if m1honest then
-              (* message 1 is an honest initiator's: the adversary doesn't
-                 know the ephemeral secrets, so the key isn't revealed. Not
-                 claimed secret either (beyond standard freshness; would
-                 need IND-1CCA if B's signing key is compromised too). *)
-              return()
+              (* message 1 is an honest initiator's, but the initiator's key
+                 was corrupted and the session isn't matched (yet): tested
+                 with FULL_KCI (IND-CCA2), otherwise neither tested nor
+                 revealed (see above) *)
+ifdef(<<<FULL_KCI>>>,<<<
+              R_DERIVE
+              kRh: key <- kR;
+              return()>>>,<<<
+              return()>>>)
             else
               (* not fresh, the adversary's message 1: the key is revealed *)
               R_DERIVE

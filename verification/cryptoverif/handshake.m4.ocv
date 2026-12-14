@@ -58,8 +58,13 @@ changequote(<<<,>>>)dnl
 
    One kind of responder session is neither tested nor revealed: the
    initiator's key is corrupted, message 1 is an honest initiator's, and
-   the session is not matched. Claiming it secret would need IND-1CCA, and
-   only matters if the responder's signing key is compromised too.
+   the session is not matched when it accepts. Testing it needs a stronger
+   KEM assumption: the initiator may decapsulate once under a responder key
+   the adversary controls (which needs an address collision in reality),
+   so the adversary gets one decapsulation under the key the session
+   encapsulated to. Revealing it needs an order-independent partner rule:
+   the initiator may still accept the same transcript later, and then has
+   the same key. The two-party model tests it with FULL_KCI.
 
    The matching tests are ghost lookups into the partner's state; they
    aren't something the nodes can compute. *)
@@ -84,7 +89,7 @@ type kskey [bounded].
 type kct [bounded].
 type kss [large,fixed].
 type keo [bounded].
-proba Pkemcca. proba Pkemcoll1. proba Pkemcoll2.
+proba Pkemcpa. proba Pkemcoll1. proba Pkemcoll2.
 
 fun msg1(bitstring, G, kpkey, spkey): bitstring [data].
 fun body(bitstring, G, kct, spkey): bitstring [data].
@@ -119,7 +124,7 @@ expand DH_proba_collision(G, Z, g, exp, exp', mult, PCollKey1, PCollKey2).
 type pskey [large,fixed].
 
 ifelse(GOOD,KEM,<<<
-expand IND_CPA_KEM(kseed, kpkey, kskey, kss, kct, keo, kpkgen, kskgen, encap, kpair, decap, kinjbot, Pkemcca, Pkemcoll1, Pkemcoll2).
+expand IND_CPA_KEM(kseed, kpkey, kskey, kss, kct, keo, kpkgen, kskgen, encap, kpair, decap, kinjbot, Pkemcpa, Pkemcoll1, Pkemcoll2).
 proba Pprf.
 expand PRF(kss, hin, key, hmacK, Pprf).
 >>>,<<<
@@ -278,8 +283,10 @@ ifdef(<<<MUT_I_NONFRESH>>>,<<<
           if defined(corrupted[hq]) && not(matchedR) then
           (
             if m1honest then
-              (* message 1 is an honest initiator's: neither tested nor
-                 revealed (see above) *)
+              (* message 1 is an honest initiator's, but the initiator's key
+                 was corrupted and the session isn't matched (yet): neither
+                 tested nor revealed (see above; the two-party model tests
+                 it with FULL_KCI) *)
               return()
             else
               (* not fresh, the adversary's message 1: the key is revealed *)

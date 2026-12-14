@@ -74,11 +74,30 @@ accepted, or if it is matched (an honest partner session has the same
 message 1 and body). The keys of all other sessions are given to the
 adversary.
 
-One kind of responder session is neither tested nor revealed: the initiator's
-key is corrupted, message 1 comes from an honest initiator, and the session is
-not matched. Claiming it secret would need an IND-1CCA KEM, and it only
-matters if the responder's signing key is compromised as well, in which case
-the adversary can impersonate the responder anyway.
+One kind of responder session is neither tested nor revealed in the main
+runs: the initiator's key is corrupted, message 1 comes from an honest
+initiator, and the session is not matched when it accepts. For the adversary
+to reach it, the honest initiator must also have accepted a message 2 signed
+with a responder key the adversary controls. That key must hold the address
+in message 1, so in reality this needs an address collision with the honest
+responder (see Address Collisions in `docs/wire-format.md`). The initiator
+then decapsulates once for the adversary, under the key pair the session
+encapsulated to, so IND-CPA no longer suffices. In practice the case matters
+little: whoever holds the initiator's signing key can start its own handshake
+with the responder and knows that key.
+
+- **Tested (`FULL_KCI`).** In the two-party model these sessions are also
+  tested, with the KEM assumed IND-CCA2 (all KEMs in the suites claim it;
+  IND-1CCA would suffice, but CryptoVerif's library has no such macro, and a
+  hand-written one would be unchecked). Proved for `GOOD=KEM` and
+  `GOOD=PSK`; `GOOD=DH` is not proved yet (CryptoVerif needs more guidance
+  with nnPRF-ODH, nothing points to an attack). The multi-principal model
+  doesn't test them: the same proof gets stuck there on the responder's
+  principal index.
+- **Not revealed.** Revealing these keys in the main runs would need a partner
+  rule that doesn't depend on the order: the initiator may accept the same
+  transcript after the responder did, and then has the same key, which the
+  main runs test.
 
 **PSK.** With `GOOD=PSK` the proofs show that an adversary without the PSK
 learns nothing about fresh keys, even with all KEMs and Diffie-Hellman
