@@ -94,8 +94,13 @@ fn timed_out() -> io::Error {
 /// the `OVERLAPPED` it gets (returning what the function returned), and
 /// wait for it to finish: the bytes transferred, or `None` if `stop` was
 /// set first. Stopping, a timeout or an error cancel the operation, and
-/// wait for that: the `OVERLAPPED` and any buffer must outlive it.
-fn overlapped(
+/// wait for that, so the `OVERLAPPED` outlives it.
+///
+/// # Safety
+///
+/// `start` may only begin an operation on `pipe` whose buffers stay valid
+/// until this returns (borrowed by the caller, not owned by `start`).
+unsafe fn overlapped(
     pipe: &OwnedHandle,
     done: &OwnedHandle,
     stop: Option<&StopEvent>,
@@ -104,12 +109,16 @@ fn overlapped(
 ) -> io::Result<Option<u32>> {
     let pipe = pipe.as_raw_handle() as HANDLE;
     let done = done.as_raw_handle() as HANDLE;
-    // SAFETY: all-zero is a valid OVERLAPPED (plain data)
-    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-    overlapped.hEvent = done;
+    let mut overlapped = OVERLAPPED {
+        hEvent: done,
+        ..Default::default()
+    };
+    // the system may write to it until the operation is over: from here on
+    // only through this pointer, never a reference
+    let overlapped = &raw mut overlapped;
     // SAFETY: a live event object
     unsafe { ResetEvent(done) };
-    if start(&mut overlapped) == FALSE {
+    if start(overlapped) == FALSE {
         // SAFETY: no preconditions
         let error = unsafe { GetLastError() };
         if error != ERROR_IO_PENDING {
@@ -130,9 +139,9 @@ fn overlapped(
             // SAFETY: our pending operation; waiting for its end keeps
             // `overlapped` and the buffers alive until then
             unsafe {
-                CancelIoEx(pipe, &overlapped);
+                CancelIoEx(pipe, overlapped);
                 let mut ignored = 0;
-                GetOverlappedResult(pipe, &overlapped, &mut ignored, TRUE);
+                GetOverlappedResult(pipe, overlapped, &mut ignored, TRUE);
             }
             return match woken {
                 WAIT_TIMEOUT => Err(timed_out()),
@@ -143,7 +152,7 @@ fn overlapped(
     }
     let mut transferred = 0;
     // SAFETY: the operation has finished
-    if unsafe { GetOverlappedResult(pipe, &overlapped, &mut transferred, FALSE) } == FALSE {
+    if unsafe { GetOverlappedResult(pipe, overlapped, &mut transferred, FALSE) } == FALSE {
         return Err(io::Error::last_os_error());
     }
     Ok(Some(transferred))
@@ -168,10 +177,13 @@ fn read(
     let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
     let raw = pipe.as_raw_handle() as HANDLE;
     let data = buf.as_mut_ptr();
-    // SAFETY: `buf` outlives the operation (see `overlapped`)
-    overlapped(pipe, done, stop, Some(left(deadline)?), |o| unsafe {
-        ReadFile(raw, data, len, ptr::null_mut(), o)
-    })
+    let timeout = left(deadline)?;
+    // SAFETY: `buf`, borrowed for this call, outlives the operation
+    unsafe {
+        overlapped(pipe, done, stop, Some(timeout), |o| {
+            ReadFile(raw, data, len, ptr::null_mut(), o)
+        })
+    }
 }
 
 fn write(
@@ -184,10 +196,13 @@ fn write(
     let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
     let raw = pipe.as_raw_handle() as HANDLE;
     let data = buf.as_ptr();
-    // SAFETY: `buf` outlives the operation (see `overlapped`)
-    overlapped(pipe, done, stop, Some(left(deadline)?), |o| unsafe {
-        WriteFile(raw, data, len, ptr::null_mut(), o)
-    })
+    let timeout = left(deadline)?;
+    // SAFETY: `buf`, borrowed for this call, outlives the operation
+    unsafe {
+        overlapped(pipe, done, stop, Some(timeout), |o| {
+            WriteFile(raw, data, len, ptr::null_mut(), o)
+        })
+    }
 }
 
 fn stopping() -> io::Error {
@@ -256,11 +271,12 @@ impl Listener {
     pub fn accept(&self) -> io::Result<Option<Connection<'_>>> {
         let pipe = self.pipe.as_raw_handle() as HANDLE;
         loop {
-            // SAFETY: our pipe; the OVERLAPPED outlives the operation
-            let connected =
-                overlapped(&self.pipe, &self.done, Some(&self.stop), None, |o| unsafe {
+            // SAFETY: our pipe, and no buffers
+            let connected = unsafe {
+                overlapped(&self.pipe, &self.done, Some(&self.stop), None, |o| {
                     ConnectNamedPipe(pipe, o)
-                });
+                })
+            };
             return match connected {
                 Ok(None) => Ok(None),
                 Ok(Some(_)) => Ok(Some(Connection { listener: self })),

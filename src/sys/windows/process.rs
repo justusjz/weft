@@ -155,15 +155,14 @@ fn sids() -> io::Result<(Sids, Sids)> {
         if hr != 0 {
             return Err(io::Error::from_raw_os_error(hr));
         }
-        // the derived SID is freed with FreeSid; copy it into one freed
-        // with LocalFree, like the others
-        sid = local_copy(sid)?;
     } else if hr != 0 {
         return Err(io::Error::other(format!(
             "can't register the node's AppContainer (HRESULT {hr:#x})"
         )));
     }
-    container.0.push(sid);
+    // both the registered and the derived SID are freed with FreeSid; copy
+    // it into one freed with LocalFree, like the others
+    container.0.push(local_copy(sid)?);
     let mut capabilities = Sids(Vec::new());
     for text in NETWORK_CAPABILITIES {
         let mut sid: PSID = ptr::null_mut();
@@ -205,8 +204,9 @@ fn sids() -> io::Result<(Sids, Sids)> {
     Ok((container, capabilities))
 }
 
-/// `sid` (from `DeriveAppContainerSidFromAppContainerName`, freed here
-/// with `FreeSid`) as a copy allocated with `LocalAlloc`.
+/// `sid` (from `CreateAppContainerProfile` or
+/// `DeriveAppContainerSidFromAppContainerName`, freed here with `FreeSid`)
+/// as a copy allocated with `LocalAlloc`.
 fn local_copy(sid: PSID) -> io::Result<PSID> {
     // SAFETY: a valid SID
     let len = unsafe { GetLengthSid(sid) };

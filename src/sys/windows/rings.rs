@@ -21,8 +21,8 @@
 use std::{
     io,
     os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
-    ptr, slice,
-    sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering, fence},
+    ptr,
+    sync::atomic::{AtomicBool, AtomicU32, Ordering, fence},
 };
 
 use windows_sys::Win32::{
@@ -85,39 +85,82 @@ impl Drop for View {
     }
 }
 
-/// One ring in the section.
+/// One ring in the section. Its memory is only ever reached through the
+/// header's atomics and `copy_out`/`copy_in`, which check their bounds
+/// themselves: what the driver (or anyone else mapping the section) puts
+/// in the ring is never trusted, only copied, and checked in safe code.
 struct Ring {
     base: *mut u8,
 }
 
 impl Ring {
-    fn header(&self, offset: usize) -> &AtomicU32 {
+    /// The header's field at `OFFSET` (head 0, tail 4, alertable 8).
+    fn header<const OFFSET: usize>(&self) -> &AtomicU32 {
+        const { assert!(OFFSET.is_multiple_of(4) && OFFSET + 4 <= HEADER) };
         // SAFETY: the header's fields are 4-byte aligned (the view is page
-        // aligned, a ring's size a multiple of 4) and inside the view,
-        // which lives as long as `self`; the driver accesses them
+        // aligned, a ring's size a multiple of 4, `OFFSET` too) and inside
+        // the view, which lives as long as `self`; the driver accesses them
         // atomically too
-        unsafe { &*(self.base.add(offset) as *const AtomicU32) }
+        unsafe { &*(self.base.add(OFFSET) as *const AtomicU32) }
     }
 
     fn head(&self) -> &AtomicU32 {
-        self.header(0)
+        self.header::<0>()
     }
 
     fn tail(&self) -> &AtomicU32 {
-        self.header(4)
+        self.header::<4>()
     }
 
-    fn alertable(&self) -> &AtomicI32 {
-        // SAFETY: as in `header`
-        unsafe { &*(self.base.add(8) as *const AtomicI32) }
+    /// Whether the driver waits for the event (a LONG, only ever compared
+    /// with 0).
+    fn alertable(&self) -> &AtomicU32 {
+        self.header::<8>()
     }
 
-    /// The data at `offset`, `len` bytes, where `offset < CAPACITY` and
-    /// `len <= align(4 + MAX_PACKET)` (so within the slack).
-    fn data(&self, offset: u32, len: usize) -> *mut u8 {
-        debug_assert!(offset < CAPACITY && len <= align(4 + MAX_PACKET));
-        // SAFETY: within the ring, by the above
-        unsafe { self.base.add(HEADER + offset as usize) }
+    /// Copy from the data at `offset` into `to`, which must stay within the
+    /// data and the slack after it.
+    ///
+    /// # Panics
+    ///
+    /// If it doesn't.
+    fn copy_out(&self, offset: u32, to: &mut [u8]) {
+        assert!(offset as usize + to.len() <= CAPACITY as usize + SLACK);
+        // SAFETY: within the ring (checked above), which lives as long as
+        // `self`; a copy of raw bytes, so whatever the driver wrote there
+        // is a valid value, and no reference to the shared memory is made
+        unsafe {
+            ptr::copy_nonoverlapping(
+                self.base.add(HEADER + offset as usize),
+                to.as_mut_ptr(),
+                to.len(),
+            )
+        }
+    }
+
+    /// Copy `from` into the data at `offset`, which must stay within the
+    /// data and the slack after it.
+    ///
+    /// # Panics
+    ///
+    /// If it doesn't.
+    fn copy_in(&self, offset: u32, from: &[u8]) {
+        assert!(offset as usize + from.len() <= CAPACITY as usize + SLACK);
+        // SAFETY: as in `copy_out`
+        unsafe {
+            ptr::copy_nonoverlapping(
+                from.as_ptr(),
+                self.base.add(HEADER + offset as usize),
+                from.len(),
+            )
+        }
+    }
+
+    /// A packet's size, at `offset`.
+    fn size_at(&self, offset: u32) -> usize {
+        let mut size = [0; 4];
+        self.copy_out(offset, &mut size);
+        u32::from_le_bytes(size) as usize
     }
 }
 
@@ -193,7 +236,7 @@ impl Rings {
         };
         // where the receive ring is now (new ones: at the start), or
         // anywhere if the driver closed it (then nothing is written)
-        let tail = receive.tail().load(Ordering::Acquire) & (CAPACITY - 1);
+        let tail = position(receive.tail().load(Ordering::Acquire));
         Ok(Rings {
             section,
             readable,
@@ -217,7 +260,7 @@ impl Rings {
             "a Wintun ring has one reader"
         );
         Reader {
-            head: self.send.head().load(Ordering::Acquire) & (CAPACITY - 1),
+            head: position(self.send.head().load(Ordering::Acquire)),
             ring: self.send.base as usize,
         }
     }
@@ -281,26 +324,26 @@ impl Rings {
         if tail >= CAPACITY {
             return Err(gone());
         }
+        if !tail.is_multiple_of(4) {
+            return Err(corrupt());
+        }
         if *head == tail {
             return Ok(None);
         }
+        // between our head and the driver's tail, which the driver doesn't
+        // write until we move the head past it
         let content = tail.wrapping_sub(*head) & (CAPACITY - 1);
         if content < 4 {
             return Err(corrupt());
         }
-        // SAFETY: between our head and the driver's tail, which the driver
-        // doesn't write until we move the head past it
-        let size = unsafe { (self.send.data(*head, 4) as *const u32).read_unaligned() } as usize;
+        let size = self.send.size_at(*head);
         let total = align(4 + size);
         if size > MAX_PACKET || total > content as usize {
             return Err(corrupt());
         }
         let n = if size <= buf.len() {
-            // SAFETY: as above, `size` bytes after the size, within the
-            // slack if they pass the data's end
-            let packet =
-                unsafe { slice::from_raw_parts(self.send.data(*head, total).add(4), size) };
-            buf[..size].copy_from_slice(packet);
+            // (within the slack if it passes the data's end)
+            self.send.copy_out(*head + 4, &mut buf[..size]);
             size
         } else {
             0
@@ -328,18 +371,15 @@ impl Rings {
         let Some(reservation) = self.writers.reserve(total, head) else {
             return false;
         };
-        let at = self.receive.data(reservation.offset, total as usize);
-        // SAFETY: space in the ring reserved for us alone (the driver
-        // doesn't read past the tail, which we don't move past it until
-        // we're done), `total` bytes from `at`, within the slack if they
-        // pass the data's end
-        unsafe {
-            (at as *mut u32).write_unaligned(len as u32);
-            let mut offset = 4;
-            for piece in pieces {
-                ptr::copy_nonoverlapping(piece.as_ptr(), at.add(offset), piece.len());
-                offset += piece.len();
-            }
+        // space in the ring reserved for us alone (the driver doesn't read
+        // past the tail, which we don't move past it until we're done),
+        // within the slack if it passes the data's end
+        let mut at = reservation.offset;
+        self.receive.copy_in(at, &(len as u32).to_le_bytes());
+        at += 4;
+        for piece in pieces {
+            self.receive.copy_in(at, piece);
+            at += piece.len() as u32;
         }
         let published = self.writers.done(reservation, |tail| {
             self.receive.tail().store(tail, Ordering::Release);
@@ -376,6 +416,12 @@ pub struct Reader {
     ring: usize,
 }
 
+/// A position in a ring's data from its header: a corrupt one (beyond the
+/// data, or not aligned) is pulled into the data, where it's merely wrong.
+fn position(value: u32) -> u32 {
+    value & (CAPACITY - 1) & !3
+}
+
 fn gone() -> io::Error {
     io::Error::other("the Wintun adapter went away")
 }
@@ -396,12 +442,8 @@ mod tests {
         fn send(&self, packet: &[u8]) {
             let ring = &self.0.send;
             let tail = ring.tail().load(Ordering::Acquire);
-            let at = ring.data(tail, align(4 + packet.len()));
-            // SAFETY: free space, in a test
-            unsafe {
-                (at as *mut u32).write_unaligned(packet.len() as u32);
-                ptr::copy_nonoverlapping(packet.as_ptr(), at.add(4), packet.len());
-            }
+            ring.copy_in(tail, &(packet.len() as u32).to_le_bytes());
+            ring.copy_in(tail + 4, packet);
             let tail = (tail + align(4 + packet.len()) as u32) & (CAPACITY - 1);
             ring.tail().store(tail, Ordering::Release);
         }
@@ -412,11 +454,9 @@ mod tests {
             if head == ring.tail().load(Ordering::Acquire) {
                 return None;
             }
-            // SAFETY: a packet we wrote, in a test
-            let size = unsafe { (ring.data(head, 4) as *const u32).read_unaligned() } as usize;
-            let packet =
-                unsafe { slice::from_raw_parts(ring.data(head, 4 + size).add(4), size) }.to_vec();
-            let head = (head + align(4 + size) as u32) & (CAPACITY - 1);
+            let mut packet = vec![0; ring.size_at(head)];
+            ring.copy_out(head + 4, &mut packet);
+            let head = (head + align(4 + packet.len()) as u32) & (CAPACITY - 1);
             ring.head().store(head, Ordering::Release);
             Some(packet)
         }
@@ -484,9 +524,11 @@ mod tests {
         let mut reader = rings.reader();
         let mut buf = [0u8; 100];
         // a size larger than what's there
-        // SAFETY: a test, writing where the driver would
-        unsafe { (rings.send.data(0, 4) as *mut u32).write_unaligned(1000) };
+        rings.send.copy_in(0, &1000u32.to_le_bytes());
         rings.send.tail().store(8, Ordering::Release);
+        assert!(rings.read(&mut reader, &mut buf).is_err());
+        // a tail that isn't aligned
+        rings.send.tail().store(6, Ordering::Release);
         assert!(rings.read(&mut reader, &mut buf).is_err());
         // the driver closes a ring by setting its tail beyond the capacity
         rings.send.tail().store(u32::MAX, Ordering::Release);
