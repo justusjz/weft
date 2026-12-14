@@ -67,13 +67,6 @@ changequote(<<<,>>>)dnl
    responder's key was revealed isn't tested (its key is the revealed
    one). Every session's key is either tested or revealed.
 
-   Testing those responder sessions instead (message 1 an honest
-   initiator's, not matched) needs a stronger KEM assumption: the
-   initiator may decapsulate once under a responder key the adversary
-   controls (which needs an address collision in reality), so the
-   adversary gets one decapsulation under the key the session
-   encapsulated to. The two-party model tests them with FULL_KCI.
-
    The matching tests are ghost lookups into the partner's state; they
    aren't something the nodes can compute. *)
 
@@ -317,8 +310,7 @@ ifdef(<<<MUT_PARTNER_I>>>,,<<<ifdef(<<<HIDE_EXCLUDED>>>,,<<<
             (
               (* message 1 is an honest initiator's, but the initiator's key
                  was corrupted and the session isn't matched (yet): revealed
-                 with the partner rule (see above; the two-party model
-                 tests it with FULL_KCI) *)
+                 with the partner rule (see above) *)
 ifdef(<<<HIDE_EXCLUDED>>>,<<<
               return()>>>,<<<
               R_DERIVE

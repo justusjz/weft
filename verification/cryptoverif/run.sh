@@ -40,7 +40,6 @@ run() { # model name expect lib proof-file m4-defines...
     fi
 }
 
-# NH principals in both roles
 m=handshake.m4.ocv
 run $m kem_secret_i  proved pq      kem_secret_i.txt -D GOOD=KEM -D SECRET_I
 run $m kem_secret_r  proved pq      kem_secret_r.txt -D GOOD=KEM -D SECRET_R
@@ -74,25 +73,6 @@ run $m mut_no_isig_agr     fails pq      agreement.txt       -D GOOD=KEM -D AGRE
 run $m mut_no_isig_dh_r    fails default mut_dh_secret_r.txt -D GOOD=DH -D SECRET_R $h -D MUT_NO_ISIG
 run $m mut_partner_i_psk   fails pq      -                   -D GOOD=PSK -D SECRET_I -D MUT_PARTNER_I
 run $m mut_partner_r_psk   fails pq      -                   -D GOOD=PSK -D SECRET_I -D MUT_PARTNER_R
-
-# one initiator identity A, one responder identity B (simpler games, tighter
-# bounds)
-m=handshake_two_party.m4.ocv
-run $m two_party_kem_secret_i  proved pq      two_party_kem_secret_i.txt -D GOOD=KEM -D SECRET_I
-run $m two_party_kem_secret_r  proved pq      two_party_kem_secret_r.txt -D GOOD=KEM -D SECRET_R
-run $m two_party_kem_agreement proved pq      two_party_agreement.txt    -D GOOD=KEM -D AGREEMENT_RUN
-run $m two_party_psk_secret_i  proved pq      -                          -D GOOD=PSK -D SECRET_I
-run $m two_party_psk_secret_r  proved pq      -                          -D GOOD=PSK -D SECRET_R
-run $m two_party_psk_agreement proved pq      two_party_agreement.txt    -D GOOD=PSK -D AGREEMENT_RUN
-run $m two_party_dh_secret_i   proved default two_party_dh_secret_i.txt  -D GOOD=DH  -D SECRET_I
-run $m two_party_dh_secret_r   proved default two_party_dh_secret_r.txt  -D GOOD=DH  -D SECRET_R
-run $m two_party_dh_agreement  proved default two_party_agreement.txt    -D GOOD=DH  -D AGREEMENT_RUN
-# the responder session that is excluded above (initiator's key corrupted,
-# honest message 1, not matched) is tested too, with the KEM assumed IND-CCA2
-run $m two_party_full_kci_kem_secret_r proved pq two_party_full_kci_kem_secret_r.txt -D GOOD=KEM -D SECRET_R -D FULL_KCI
-run $m two_party_full_kci_psk_secret_r proved pq -                                    -D GOOD=PSK -D SECRET_R -D FULL_KCI
-run $m two_party_none_secret_i fails  pq      -                          -D GOOD=NONE -D SECRET_I
-run $m two_party_none_secret_r fails  pq      -                          -D GOOD=NONE -D SECRET_R
 
 # the composite signature (e.g. ML-DSA-65 + ECDSA P-384) is EUF-CMA if either
 # component is

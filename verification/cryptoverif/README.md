@@ -93,22 +93,19 @@ exponent that is also part of a hidden key. So the scripts guess the tested
 session (and its partner) and apply nnPRF-ODH to their exponents only, which
 loses a factor of the number of sessions in the bound.
 
-**Testing those sessions (`FULL_KCI`).** The revealed responder sessions
-above (initiator's key corrupted, message 1 an honest initiator's, not
-matched) can't be tested under IND-CPA. For the adversary to attack one, the
-honest initiator must have accepted a message 2 signed with a responder key
-the adversary controls. That key must hold the address in message 1, so in
-reality this needs an address collision with the honest responder (see
-Address Collisions in `docs/wire-format.md`). The initiator then decapsulates
-once for the adversary, under the key pair the session encapsulated to. In
-the two-party model these sessions are tested in separate runs, with the KEM
-assumed IND-CCA2 (all KEMs in the suites claim it; IND-1CCA would suffice,
-but CryptoVerif's library has no such macro, and a hand-written one would be
-unchecked). Proved for `GOOD=KEM` and `GOOD=PSK`; `GOOD=DH` and the
-multi-principal model are not proved yet (CryptoVerif gets stuck; nothing
-points to an attack). In practice this matters little: whoever holds the
-initiator's signing key can start its own handshake with the responder and
-knows that key.
+**Not claimed.** Those revealed responder sessions (initiator's key
+corrupted, message 1 an honest initiator's, not matched) aren't claimed to be
+secret. For the adversary to attack one, it holds the initiator's signing key
+anyway, so it could just run its own handshake with the responder. Testing
+them would be an eCK-style property (a session stays secure as long as the
+peer's long-term key and its ephemeral key aren't both compromised), which
+Weft doesn't aim for. Leaked ephemeral keys aren't modelled; as only they
+enter the key, they would give that session's key away (unless the PSK is
+secret). Testing them would also need IND-CCA2 instead of IND-CPA: the
+initiator may decapsulate once under a responder key the adversary controls
+(with an address collision, see Address Collisions in `docs/wire-format.md`).
+Commit b1428f1 has proofs of it for `GOOD=KEM` and `GOOD=PSK` in an earlier
+two-party model.
 
 **PSK.** With `GOOD=PSK` the proofs show that an adversary without the PSK
 learns nothing about fresh keys, even with all KEMs and Diffie-Hellman
@@ -128,14 +125,13 @@ bound; proved automatically with the `pq` library. This is the assumption the
 handshake models make about their one abstract signature scheme. A mutant
 that only checks the other component must fail.
 
-## Models
+## Model
 
-- `handshake.m4.ocv`: any number of honest principals, each running any
-  number of initiator and responder sessions (including with itself), and
-  any number of adversary-controlled peers.
-- `handshake_two_party.m4.ocv`: one honest initiator identity A and one
-  honest responder identity B. Same properties, simpler games and tighter
-  bounds.
+`handshake.m4.ocv` has any number of honest principals, each running any
+number of initiator and responder sessions (including with itself), and any
+number of adversary-controlled peers. Sessions between different honest
+principals, a principal talking to itself, and responder signatures offered
+as initiator signatures are all covered.
 
 `proofs/` contains the proof scripts that are substituted for `PROOF`. The
 PSK secrecy proofs are found automatically. The scripts use the models' own
@@ -173,7 +169,7 @@ proved:
 
 - with the secrets of every component given to the adversary (`GOOD=NONE`),
   key secrecy must not be provable;
-- mutants of the multi-principal model (the `MUT_*` macros) test a key that
+- mutants of the handshake model (the `MUT_*` macros) test a key that
   isn't fresh, count a session as matched by message 1 alone, drop one of
   the signature checks, or drop either half of the partner rule. Each must
   make the affected query fail, so that no proof passes because a branch is
