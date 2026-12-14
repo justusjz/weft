@@ -1128,7 +1128,7 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "weft"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "argon2",
@@ -1164,7 +1164,7 @@ dependencies = [
 
 [[package]]
 name = "weft-android"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "jni",
  "log",
