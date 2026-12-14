@@ -56,14 +56,20 @@ changequote(<<<,>>>)dnl
    earlier corruption of the node's own key, is allowed. The keys of all
    sessions that aren't fresh are given to the adversary.
 
-   One kind of responder session is neither tested nor revealed: A is
-   corrupted, message 1 is an honest initiator's, and the session is not
-   matched when it accepts. With FULL_KCI it is tested, and the KEM is
+   Partners: a responder session whose peer A was corrupted can accept
+   before the initiator with the same message 1 (the adversary forges
+   message 3 with A's key). It isn't matched then, so it isn't fresh, but
+   A may still accept the same transcript later and then has the same key.
+   Revealing is therefore order-independent: the responder's key is only
+   revealed if no initiator has accepted the transcript yet, and an
+   initiator whose responder's key was revealed isn't tested (its key is
+   the revealed one). Every session's key is either tested or revealed.
+
+   With FULL_KCI those responder sessions (A corrupted, message 1 an
+   honest initiator's, not matched) are tested instead, and the KEM is
    assumed IND-CCA2: A may decapsulate once under a responder key the
    adversary controls, which gives the adversary one decapsulation under
-   the key the session encapsulated to. Revealing it instead would need an
-   order-independent partner rule, as A may still accept the same
-   transcript later, and then has the same key.
+   the key the session encapsulated to.
 
    The matching tests are ghost lookups into the partner's state; they
    aren't something the nodes can compute. *)
@@ -217,8 +223,10 @@ process
         (
           (* ghost: matched, i.e. an honest responder session signed this
              body for this message 1 (signatures are malleable, so the
-             signature itself may differ) *)
-          matched: bool <- find jm <= NR suchthat defined(m1'[jm], b'[jm]) && m1'[jm] = m1 && b'[jm] = bd then true else false;
+             signature itself may differ) and got message 1 after A sent
+             it (m1honest; it contains A's fresh g^x, so getting it before
+             only happens with negligible probability) *)
+          matched: bool <- find jm <= NR suchthat defined(m1'[jm], b'[jm], m1honest[jm]) && m1honest[jm] && m1'[jm] = m1 && b'[jm] = bd then true else false;
           if defined(corruptedB) && not(matched) then
           (
             (* not fresh: the key is revealed *)
@@ -228,8 +236,19 @@ process
           )
           else
           (
-            (* fresh *)
+            (* fresh, unless the partner's key was revealed *)
             I_DERIVE
+ifdef(<<<FULL_KCI>>>,,<<<
+            find jr <= NR suchthat defined(m1'[jr], b'[jr], revealedR[jr]) && m1'[jr] = m1 && b'[jr] = bd then
+            (
+              (* the responder's copy of the key was revealed: not tested *)
+              if defined(corruptedB) then
+                return(s3)
+              else
+                event IAccept(m1, bd);
+                return(s3)
+            )
+            else>>>)
             if defined(corruptedB) then
               kIh: key <- kI;
               return(s3)
@@ -265,13 +284,22 @@ process
             if m1honest then
               (* message 1 is an honest initiator's, but the initiator's key
                  was corrupted and the session isn't matched (yet): tested
-                 with FULL_KCI (IND-CCA2), otherwise neither tested nor
-                 revealed (see above) *)
+                 with FULL_KCI (IND-CCA2), otherwise revealed with the
+                 partner rule (see above) *)
 ifdef(<<<FULL_KCI>>>,<<<
               R_DERIVE
               kRh: key <- kR;
               return()>>>,<<<
-              return()>>>)
+              R_DERIVE
+              return();
+              ORkey() :=
+                (* revealed unless the initiator has accepted this
+                   transcript, which makes its key the same and tested *)
+                find jn <= NI suchthat defined(m1[jn], bd[jn], s3[jn]) && m1[jn] = m1' && bd[jn] = b' then
+                  yield
+                else
+                  revealedR: bool <- true;
+                  return(kR)>>>)
             else
               (* not fresh, the adversary's message 1: the key is revealed *)
               R_DERIVE
