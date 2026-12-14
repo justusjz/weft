@@ -267,7 +267,8 @@ ifdef(<<<MUT_I_NONFRESH>>>,<<<
         (* ghost: whether message 1 comes from an honest initiator session *)
         m1honest: bool <- find jo <= NI, joh <= NH suchthat defined(m1[jo, joh]) && m1[jo, joh] = m1' then true else false;
         y <-R Z; gy': G <- exp(g, y);
-        let kpair(kk': kss, ct': kct) = encap(kpk') in
+        eo: keo <- encap(kpk');
+        let kpair(kk': kss, ct': kct) = eo in
         b': bitstring <- body(rparams', gy', ct', pk);
         sR' <- sign(respSigned(m1', b'), sk);
         m2': bitstring <- msg2(b', sR');

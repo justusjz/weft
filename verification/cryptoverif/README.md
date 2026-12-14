@@ -127,9 +127,11 @@ that only checks the other component must fail.
   bounds.
 
 `proofs/` contains the proof scripts that are substituted for `PROOF`. The
-PSK secrecy proofs are found automatically. The scripts refer to some names
-that CryptoVerif generates (e.g. `u_159` in `kem_secret_r.txt`), so changes
-to a model can require adjusting them.
+PSK secrecy proofs are found automatically. The scripts use the models' own
+names where they can (e.g. `eo`, the result of the encapsulation, and `hp_1`,
+the responder's principal). Some names can only come from CryptoVerif, such
+as the copies `ks_4` that `guess` and `SArename` create, so changes to a model
+can still require adjusting the scripts.
 
 ## Not modelled
 

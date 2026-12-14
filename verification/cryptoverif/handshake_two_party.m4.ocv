@@ -246,7 +246,8 @@ process
         (* ghost: whether message 1 comes from an honest initiator session *)
         m1honest: bool <- find jo <= NI suchthat defined(m1[jo]) && m1[jo] = m1' then true else false;
         y <-R Z; gy': G <- exp(g, y);
-        let kpair(kk': kss, ct': kct) = encap(kpk') in
+        eo: keo <- encap(kpk');
+        let kpair(kk': kss, ct': kct) = eo in
         b': bitstring <- body(rparams', gy', ct', pkB);
         sR' <- sign(respSigned(m1', b'), skB);
         m2': bitstring <- msg2(b', sR');
