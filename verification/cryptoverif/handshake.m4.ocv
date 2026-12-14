@@ -40,6 +40,14 @@ changequote(<<<,>>>)dnl
    all other peers; certificates are the signature public keys (the CA
    layer is in the Tamarin model).
 
+   The initiator accepts any responder certificate. The real one only
+   accepts a certificate that holds the address it wants to reach
+   (`responder` in message 1, which the responder checks as well), but
+   several certificates can hold the same address (see Address Collisions
+   in docs/wire-format.md), so the peer's key is only fixed by message 2.
+   Leaving the address check out gives the adversary every collision it
+   could arrange.
+
    Forward secrecy and key-compromise impersonation: the adversary may
    corrupt any principal's long-term signing key at any time (Ocorrupt). A session's key must stay secret if its peer wasn't
    corrupted when it accepted, or if it is matched (an honest partner
@@ -184,7 +192,7 @@ process
     s <-R skeyseed; pk: spkey <- spkgen(s); sk: sskey <- sskgen(s);
     return(pk);
   ((foreach iI <= NI do
-      OI1(params: bitstring, peer: spkey) :=
+      OI1(params: bitstring) :=
         x <-R Z; gx: G <- exp(g, x);
         ks <-R kseed; kpk: kpkey <- kpkgen(ks);
         m1: bitstring <- msg1(params, gx, kpk, pk);
@@ -192,9 +200,8 @@ process
       OI2(m2: bitstring) :=
         let msg2(bd: bitstring, sR: signature) = m2 in
         let body(rparams: bitstring, gy: G, ct: kct, certR: spkey) = bd in
-        if certR = peer then
         if check(respSigned(m1, bd), certR, sR) then
-        find hp <= NH suchthat defined(pk[hp]) && pk[hp] = peer then
+        find hp <= NH suchthat defined(pk[hp]) && pk[hp] = certR then
         (
           (* ghost: matched, i.e. an honest responder session signed this
              body for this message 1 (signatures are malleable, so the

@@ -6,7 +6,7 @@
 # (the directory with the cryptoverif binary and its libraries, including
 # pq.ocvl). Generated models and CryptoVerif's output go to out/.
 #
-# Expects "RESULT Proved" for every proof and "Could not prove" for the
+# Expects "All queries proved" for every proof and "Could not prove" for the
 # sanity runs, where every component's secrets are given to the adversary.
 set -u
 cd "$(dirname "$0")"
@@ -24,7 +24,7 @@ run() { # model name expect lib proof-file m4-defines...
         "out/$name.ocv" > "out/$name.out" 2>&1
     if [ "$expect" = proved ]; then
         if grep -q "^RESULT Could not" "out/$name.out" ||
-            ! grep -q "^RESULT Proved" "out/$name.out"; then
+            ! grep -q "^All queries proved" "out/$name.out"; then
             echo "FAIL  $name"
             fail=1
         else

@@ -103,6 +103,11 @@ to a model can require adjusting them.
 ## Not modelled
 
 - Certificates and the CA: identities are the signature public keys.
+- The address check: the initiator accepts any responder certificate, not
+  only one that holds the address in message 1 (`responder`). Several
+  certificates can hold the same address (see Address Collisions in
+  `docs/wire-format.md`), so this gives the adversary every collision it
+  could arrange.
 - The hybrid signature (ML-DSA and Ed25519): one abstract EUF-CMA scheme.
 - Correlated secrets of different components. The tags 1, 2, ..., `0xFF`
   in the implementation guard against them (two equal secrets would
