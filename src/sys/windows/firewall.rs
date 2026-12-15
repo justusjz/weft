@@ -10,6 +10,8 @@
 //! - the adapter's network category, through the Network List Manager (a
 //!   COM interface), once Windows has identified the adapter's network.
 
+#![allow(unsafe_code)]
+
 use std::{ffi::c_void, io, ptr, sync::OnceLock, thread, time::Duration};
 
 use windows_sys::{

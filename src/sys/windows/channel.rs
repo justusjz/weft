@@ -10,6 +10,8 @@
 //! handles from the node: a value from it would name one of the parent's
 //! own handles, and closing that would close something else.
 
+#![allow(unsafe_code)]
+
 use std::{
     fs::File,
     io::{self, Read, Write},

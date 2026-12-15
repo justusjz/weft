@@ -13,6 +13,8 @@
 //!   and keeps it open until the DLL is loaded, by its full path
 //! - the DLL's own dependencies are only searched for in System32
 
+#![allow(unsafe_code)]
+
 use std::{
     ffi::{OsStr, c_void},
     fs::{File, OpenOptions},

@@ -15,6 +15,8 @@
 //! every length checked; anything malformed is reported as a dropped
 //! message rather than trusted.
 
+#![allow(unsafe_code)]
+
 use std::{
     io, mem,
     net::{Ipv4Addr, Ipv6Addr, SocketAddrV6, UdpSocket},

@@ -2,6 +2,8 @@
 //! socket. Sockets keep their mode: the data plane's stay blocking, so
 //! that a send waits for room in the socket's buffer, as on Linux.
 
+#![allow(unsafe_code)]
+
 use std::{io, net::UdpSocket, os::windows::io::AsRawSocket, time::Duration};
 
 use arrayvec::ArrayVec;

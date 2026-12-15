@@ -6,6 +6,8 @@
 //!   waiting with `WSAPoll` (which only takes sockets). libuv and Python's
 //!   asyncio wake up `select`/`WSAPoll` on Windows the same way.
 
+#![allow(unsafe_code)]
+
 use std::{
     io,
     net::{Ipv4Addr, UdpSocket},

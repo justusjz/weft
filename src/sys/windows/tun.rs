@@ -9,6 +9,8 @@
 //! profile). Wintun removes the adapter when we close it, or when the
 //! process ends.
 
+#![allow(unsafe_code)]
+
 use std::{
     ffi::{OsStr, OsString},
     io,

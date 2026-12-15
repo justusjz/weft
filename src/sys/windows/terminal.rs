@@ -3,6 +3,8 @@
 //! gives the same bytes as on other systems, whatever the console's code
 //! page.
 
+#![allow(unsafe_code)]
+
 use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Write},

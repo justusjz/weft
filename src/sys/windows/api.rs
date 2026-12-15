@@ -7,6 +7,8 @@
 //! do), serves one client after another. All I/O is overlapped, to wait for
 //! it together with the stop event, and with a timeout.
 
+#![allow(unsafe_code)]
+
 use std::{
     ffi::OsStr,
     io::{self, Read, Write},

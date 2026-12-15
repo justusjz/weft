@@ -2,6 +2,8 @@
 //! the IP Helper API (like `ip addr add`, `ip route add`/`del` and `ip link
 //! set mtu` on Linux).
 
+#![allow(unsafe_code)]
+
 use std::{
     io,
     net::IpAddr,

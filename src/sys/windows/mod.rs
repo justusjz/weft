@@ -5,8 +5,6 @@
 //! TUN devices are Wintun adapters, with rings of our own (see `wintun`,
 //! `rings` and `tun`).
 
-#![allow(unsafe_code)]
-
 pub mod api;
 pub mod channel;
 pub mod event;

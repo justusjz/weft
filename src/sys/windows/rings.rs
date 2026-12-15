@@ -18,6 +18,8 @@
 //! position (`Reader`), and the receive ring's writers reserve and publish
 //! their packets without waiting for each other (`RingWriters`).
 
+#![allow(unsafe_code)]
+
 use std::{
     io,
     os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},

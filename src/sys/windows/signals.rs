@@ -6,6 +6,8 @@
 //! (or after about five seconds), so the handler waits until the node has
 //! stopped (`Handle::close`), to let it tell its peers.
 
+#![allow(unsafe_code)]
+
 use std::{
     io,
     sync::{Condvar, Mutex, OnceLock},

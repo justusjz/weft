@@ -13,6 +13,8 @@
 //! send escape sequences to the terminal. Its standard error is a pipe
 //! instead, whose lines we pass on to ours, escaped (`logging::relay`).
 
+#![allow(unsafe_code)]
+
 use std::{
     ffi::OsStr,
     io, mem,
