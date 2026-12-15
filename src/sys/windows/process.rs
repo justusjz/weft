@@ -37,7 +37,6 @@ use windows_sys::Win32::{
         PSID, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
     },
     System::{
-        Console::{GetStdHandle, STD_ERROR_HANDLE},
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
             JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -269,8 +268,7 @@ pub fn spawn_node(end: NodeEnd, channel: &mut Channel) -> io::Result<Child> {
     let stdin = inheritable(end.stdin.as_raw_handle())?;
     let stdout = inheritable(end.stdout.as_raw_handle())?;
     drop(end);
-    // SAFETY: no preconditions
-    let our_stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+    let our_stderr = std::io::stderr().as_raw_handle();
     // never our own standard error (a console, possibly): a pipe, whose
     // other end we read
     let (relayed, stderr) = if our_stderr.is_null() || our_stderr as isize == -1 {
@@ -342,9 +340,7 @@ pub fn spawn_node(end: NodeEnd, channel: &mut Channel) -> io::Result<Child> {
         handles.as_ptr() as _,
         handles.len() * mem::size_of::<HANDLE>(),
     )?;
-
-    // SAFETY: plain data, for which all-zero is valid
-    let mut startup: STARTUPINFOEXW = unsafe { mem::zeroed() };
+    let mut startup: STARTUPINFOEXW = Default::default();
     startup.StartupInfo.cb = mem::size_of::<STARTUPINFOEXW>() as u32;
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     startup.StartupInfo.hStdInput = stdin.as_raw_handle();
@@ -355,8 +351,7 @@ pub fn spawn_node(end: NodeEnd, channel: &mut Channel) -> io::Result<Child> {
     startup.lpAttributeList = list.0;
     let application: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
     let mut command_line = wide(&format!("\"{}\" node", exe.display()));
-    // SAFETY: plain data, for which all-zero is valid
-    let mut info: PROCESS_INFORMATION = unsafe { mem::zeroed() };
+    let mut info: PROCESS_INFORMATION = Default::default();
     // SAFETY: zero-terminated strings (the command line writable), the
     // extended startup info with a live attribute list, and a live value to
     // write to; the handles in the list are inheritable
@@ -450,8 +445,7 @@ fn job() -> io::Result<OwnedHandle> {
     }
     // SAFETY: a new handle that nothing else owns
     let job = unsafe { OwnedHandle::from_raw_handle(job) };
-    // SAFETY: plain data, for which all-zero is valid
-    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { mem::zeroed() };
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = Default::default();
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
         | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;

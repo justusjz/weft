@@ -11,7 +11,8 @@
 //! own handles, and closing that would close something else.
 
 use std::{
-    io,
+    fs::File,
+    io::{self, Read, Write},
     net::UdpSocket,
     os::windows::io::{
         AsHandle, AsRawHandle, AsRawSocket, FromRawHandle, FromRawSocket, IntoRawHandle, RawHandle,
@@ -27,12 +28,8 @@ use windows_sys::Win32::{
         DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_BROKEN_PIPE, ERROR_NO_DATA, HANDLE,
     },
     Networking::WinSock::{WSADATA, WSAStartup},
-    Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType, ReadFile, WriteFile},
-    System::{
-        Console::{GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
-        Pipes::CreatePipe,
-        Threading::GetCurrentProcess,
-    },
+    Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType},
+    System::{Pipes::CreatePipe, Threading::GetCurrentProcess},
 };
 use zeroize::Zeroizing;
 
@@ -45,9 +42,9 @@ pub type Received = (Zeroizing<Vec<u8>>, Vec<OwnedHandle>);
 
 /// One end of the channel.
 pub struct Channel {
-    read: OwnedHandle,
+    read: File,
     /// Gone once closed.
-    write: Mutex<Option<OwnedHandle>>,
+    write: Mutex<Option<File>>,
     /// The node's process, on the parent's end: where handles go.
     peer: Option<OwnedHandle>,
 }
@@ -75,28 +72,6 @@ pub(super) fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
     })
 }
 
-/// Duplicate one of our handles, in this process.
-fn duplicate(handle: RawHandle) -> io::Result<OwnedHandle> {
-    let mut copy = ptr::null_mut();
-    // SAFETY: the current process's pseudo-handle, and a handle of ours
-    let ok = unsafe {
-        DuplicateHandle(
-            GetCurrentProcess(),
-            handle as HANDLE,
-            GetCurrentProcess(),
-            &mut copy,
-            0,
-            0,
-            DUPLICATE_SAME_ACCESS,
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: a new handle that nothing else owns
-    Ok(unsafe { OwnedHandle::from_raw_handle(copy) })
-}
-
 fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
@@ -108,8 +83,8 @@ impl Channel {
         let (node_reads, parent_writes) = pipe()?;
         let (parent_reads, node_writes) = pipe()?;
         let ours = Channel {
-            read: parent_reads,
-            write: Mutex::new(Some(parent_writes)),
+            read: parent_reads.into(),
+            write: Mutex::new(Some(parent_writes.into())),
             peer: None,
         };
         let theirs = NodeEnd {
@@ -123,8 +98,8 @@ impl Channel {
     #[cfg(test)]
     pub fn node(end: NodeEnd) -> Channel {
         Channel {
-            read: end.stdin,
-            write: Mutex::new(Some(end.stdout)),
+            read: end.stdin.into(),
+            write: Mutex::new(Some(end.stdout.into())),
             peer: None,
         }
     }
@@ -133,21 +108,20 @@ impl Channel {
     /// put it). Fails unless they're pipes, i.e. if someone runs the node
     /// mode by hand.
     pub fn from_stdio() -> io::Result<Channel> {
-        let std = |which| {
-            // SAFETY: no preconditions
-            let handle = unsafe { GetStdHandle(which) };
+        let std = |handle: BorrowedHandle| {
+            let raw = handle.as_raw_handle();
             // SAFETY: GetFileType takes any handle value
-            if handle.is_null() || unsafe { GetFileType(handle) } != FILE_TYPE_PIPE {
+            if raw.is_null() || unsafe { GetFileType(raw as HANDLE) } != FILE_TYPE_PIPE {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "the node mode is only for Weft itself to start",
                 ));
             }
-            duplicate(handle)
+            Ok(File::from(handle.try_clone_to_owned()?))
         };
         Ok(Channel {
-            read: std(STD_INPUT_HANDLE)?,
-            write: Mutex::new(Some(std(STD_OUTPUT_HANDLE)?)),
+            read: std(io::stdin().as_handle())?,
+            write: Mutex::new(Some(std(io::stdout().as_handle())?)),
             peer: None,
         })
     }
@@ -162,8 +136,9 @@ impl Channel {
     /// For tests: send handles to this process, as to a node.
     #[cfg(test)]
     fn local_peer() -> OwnedHandle {
-        // SAFETY: the pseudo-handle of the current process
-        duplicate(unsafe { GetCurrentProcess() }).unwrap()
+        // SAFETY: the pseudo-handle of the current process, always valid
+        let process = unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess()) };
+        process.try_clone_to_owned().unwrap()
     }
 
     /// A parent's and a node's end, both in this process, the parent's
@@ -261,62 +236,35 @@ impl Channel {
     }
 }
 
-fn write_all(handle: &OwnedHandle, mut bytes: &[u8]) -> io::Result<()> {
-    while !bytes.is_empty() {
-        let mut written = 0u32;
-        let chunk = bytes.len().min(u32::MAX as usize) as u32;
-        // SAFETY: a pipe's write end, and `chunk` readable bytes
-        let ok = unsafe {
-            WriteFile(
-                handle.as_raw_handle() as HANDLE,
-                bytes.as_ptr(),
-                chunk,
-                &mut written,
-                ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        bytes = &bytes[written as usize..];
-    }
-    Ok(())
+fn write_all(mut pipe: &File, bytes: &[u8]) -> io::Result<()> {
+    pipe.write_all(bytes)
 }
 
 /// Fill `buf` from the pipe. Returns `false` if it was closed before the
 /// first byte and `eof_ok`; closed later is an error.
-fn read_exact(handle: &OwnedHandle, buf: &mut [u8], eof_ok: bool) -> io::Result<bool> {
+fn read_exact(mut pipe: &File, buf: &mut [u8], eof_ok: bool) -> io::Result<bool> {
     let mut got = 0;
     while got < buf.len() {
-        let mut n = 0u32;
-        let want = (buf.len() - got).min(u32::MAX as usize) as u32;
-        // SAFETY: a pipe's read end, and `want` writable bytes
-        let ok = unsafe {
-            ReadFile(
-                handle.as_raw_handle() as HANDLE,
-                buf[got..].as_mut_ptr(),
-                want,
-                &mut n,
-                ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            let e = io::Error::last_os_error();
-            let closed = [ERROR_BROKEN_PIPE, ERROR_NO_DATA]
-                .iter()
-                .any(|&code| e.raw_os_error() == Some(code as i32));
-            if !closed {
-                return Err(e);
+        let n = match pipe.read(&mut buf[got..]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                let closed = [ERROR_BROKEN_PIPE, ERROR_NO_DATA]
+                    .iter()
+                    .any(|&code| e.raw_os_error() == Some(code as i32));
+                if !closed {
+                    return Err(e);
+                }
+                0
             }
-            n = 0;
-        }
+        };
         if n == 0 {
             if got == 0 && eof_ok {
                 return Ok(false);
             }
             return Err(invalid("the channel closed within a message"));
         }
-        got += n as usize;
+        got += n;
     }
     Ok(true)
 }
@@ -333,8 +281,7 @@ pub fn socket(handle: OwnedHandle) -> UdpSocket {
     // it only when it creates one itself
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
-        // SAFETY: plain data, for which all-zero is valid
-        let mut data: WSADATA = unsafe { std::mem::zeroed() };
+        let mut data = WSADATA::default();
         // SAFETY: a live value to write to; balanced by the process's end
         unsafe { WSAStartup(0x0202, &mut data) };
     });

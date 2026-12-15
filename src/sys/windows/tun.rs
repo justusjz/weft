@@ -10,9 +10,13 @@
 //! process ends.
 
 use std::{
-    ffi::OsStr,
-    io, mem,
-    os::windows::io::{BorrowedHandle, FromRawHandle, OwnedHandle},
+    ffi::{OsStr, OsString},
+    io,
+    os::windows::{
+        ffi::OsStringExt,
+        fs::OpenOptionsExt,
+        io::{BorrowedHandle, OwnedHandle},
+    },
     ptr,
 };
 
@@ -26,14 +30,9 @@ use windows_sys::{
             SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW,
             SetupDiOpenDevRegKey,
         },
-        Foundation::{
-            ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GENERIC_READ, GENERIC_WRITE, GetLastError,
-            INVALID_HANDLE_VALUE,
-        },
+        Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, INVALID_HANDLE_VALUE},
         NetworkManagement::Ndis::NET_LUID_LH,
-        Storage::FileSystem::{
-            CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-        },
+        Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE},
         System::Registry::{KEY_READ, RegCloseKey, RegQueryValueExW},
     },
     core::GUID,
@@ -171,8 +170,7 @@ fn open_device(guid: &GUID) -> io::Result<OwnedHandle> {
     }
     let set = Set(set);
     for index in 0.. {
-        // SAFETY: plain data, for which all-zero is valid
-        let mut info: SP_DEVINFO_DATA = unsafe { mem::zeroed() };
+        let mut info: SP_DEVINFO_DATA = Default::default();
         info.cbSize = size_of::<SP_DEVINFO_DATA>() as u32;
         // SAFETY: a live list, and a live value to fill in
         if unsafe { SetupDiEnumDeviceInfo(set.0, index, &mut info) } == 0 {
@@ -253,28 +251,15 @@ fn open_device(guid: &GUID) -> io::Result<OwnedHandle> {
                 "can't get the Wintun adapter's device interface",
             ));
         }
-        // the first of the zero-terminated paths, zero-terminated
-        let end = list.iter().position(|&c| c == 0).unwrap_or(list.len() - 1);
-        list.truncate(end);
-        list.push(0);
-        // SAFETY: a zero-terminated path; no security attributes or
-        // template, both optional
-        let device = unsafe {
-            CreateFileW(
-                list.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                ptr::null(),
-                OPEN_EXISTING,
-                0,
-                ptr::null_mut(),
-            )
-        };
-        if device == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: a new handle that nothing else owns
-        return Ok(unsafe { OwnedHandle::from_raw_handle(device) });
+        // the first of the zero-terminated paths
+        let end = list.iter().position(|&c| c == 0).unwrap_or(list.len());
+        let path = OsString::from_wide(&list[..end]);
+        let device = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(path)?;
+        return Ok(device.into());
     }
     Err(io::Error::other(format!(
         "the Wintun adapter {want} wasn't found"
@@ -295,8 +280,7 @@ pub(super) fn adapter_guid(name: &str) -> GUID {
 /// The LUID of the adapter named `name`.
 pub(super) fn luid(name: &str) -> io::Result<NET_LUID_LH> {
     let alias = wide(OsStr::new(name));
-    // SAFETY: a plain C union of integers, for which all-zero is valid
-    let mut luid: NET_LUID_LH = unsafe { std::mem::zeroed() };
+    let mut luid: NET_LUID_LH = Default::default();
     // SAFETY: a zero-terminated string, and a live value to write to
     let error = unsafe {
         windows_sys::Win32::NetworkManagement::IpHelper::ConvertInterfaceAliasToLuid(
@@ -347,16 +331,16 @@ pub fn create(
     let handle =
         unsafe { (wintun.create_adapter)(wide_name.as_ptr(), tunnel_type.as_ptr(), &guid) };
     if handle.is_null() {
-        // SAFETY: no preconditions
-        let error = unsafe { GetLastError() };
-        if error == ERROR_ACCESS_DENIED {
+        let error = io::Error::last_os_error();
+        let is = |code: u32| error.raw_os_error() == Some(code as i32);
+        if is(ERROR_ACCESS_DENIED) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "creating the TUN adapter needs Administrator rights",
             ));
         }
         // Wintun reports it as an HRESULT
-        if error == ERROR_ALREADY_EXISTS || error == HRESULT_ALREADY_EXISTS {
+        if is(ERROR_ALREADY_EXISTS) || is(HRESULT_ALREADY_EXISTS) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!(
@@ -365,11 +349,10 @@ pub fn create(
                 ),
             ));
         }
-        return Err(io::Error::from_raw_os_error(error as i32));
+        return Err(error);
     }
     let adapter = Adapter { wintun, handle };
-    // SAFETY: a plain C union of integers, for which all-zero is valid
-    let mut luid: NET_LUID_LH = unsafe { std::mem::zeroed() };
+    let mut luid: NET_LUID_LH = Default::default();
     // SAFETY: a live adapter, and a live value to write to
     unsafe { (wintun.get_adapter_luid)(adapter.handle, &mut luid) };
     ipconfig::set_mtu(luid, mtu)?;

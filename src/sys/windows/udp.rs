@@ -24,7 +24,7 @@ use std::{
 };
 
 use arrayvec::ArrayVec;
-use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+use socket2::{Domain, MsgHdr, Protocol, SockAddr, SockRef, Socket, Type};
 use windows_sys::{
     Win32::Networking::WinSock::{
         IP_DONTFRAGMENT, IP_ECN, IP_MTU_DISCOVER, IP_PKTINFO, IP_PMTUDISC_PROBE, IP_RECVECN,
@@ -33,8 +33,7 @@ use windows_sys::{
         SIO_GET_EXTENSION_FUNCTION_POINTER, SIO_UDP_CONNRESET, SIO_UDP_NETRESET, SOCKADDR, SOCKET,
         SOCKET_ERROR, UDP_COALESCED_INFO, UDP_RECV_MAX_COALESCED_SIZE, UDP_SEND_MSG_SIZE, WSABUF,
         WSAECONNRESET, WSAEHOSTUNREACH, WSAEINVAL, WSAEMSGSIZE, WSAENETDOWN, WSAENETRESET,
-        WSAENETUNREACH, WSAEOPNOTSUPP, WSAGetLastError, WSAID_WSARECVMSG, WSAIoctl, WSAMSG,
-        WSASendMsg, getsockopt, setsockopt,
+        WSAENETUNREACH, WSAEOPNOTSUPP, WSAID_WSARECVMSG, WSAIoctl, WSAMSG, getsockopt, setsockopt,
     },
     core::GUID,
 };
@@ -63,8 +62,8 @@ const CMSG_HEADER: usize = 16;
 struct Name([u8; 32]);
 
 fn wsa_error() -> io::Error {
-    // SAFETY: no preconditions
-    io::Error::from_raw_os_error(unsafe { WSAGetLastError() })
+    // (WSAGetLastError is GetLastError)
+    io::Error::last_os_error()
 }
 
 fn raw(socket: &impl AsRawSocket) -> SOCKET {
@@ -434,7 +433,6 @@ pub fn send_batch(socket: &UdpSocket, msgs: &[SendMsg]) -> io::Result<usize> {
 }
 
 fn send_one(socket: &UdpSocket, msg: &SendMsg) -> io::Result<()> {
-    let mut name = write_name(msg.dst);
     let mut cmsgs = ArrayVec::<u8, { mem::size_of::<ControlBuffer>() }>::new();
     if let Some(size) = msg.segment_size {
         push_control(
@@ -469,39 +467,21 @@ fn send_one(socket: &UdpSocket, msg: &SendMsg) -> io::Result<()> {
     };
     push_control(&mut cmsgs, level, kind, &ecn.to_ne_bytes());
     // aligned for WSACMSGHDR
-    let mut control = ControlBuffer::default();
-    for (word, chunk) in control.iter_mut().zip(cmsgs.chunks(8)) {
-        let mut bytes = [0u8; 8];
-        bytes[..chunk.len()].copy_from_slice(chunk);
-        *word = u64::from_ne_bytes(bytes);
-    }
-    let mut data = WSABUF {
-        len: u32::try_from(msg.data.len())
-            .map_err(|_| io::Error::from_raw_os_error(WSAEMSGSIZE))?,
-        // the system only reads from it
-        buf: msg.data.as_ptr().cast_mut(),
-    };
-    let wsamsg = WSAMSG {
-        name: name.0.as_mut_ptr().cast::<SOCKADDR>(),
-        namelen: SOCKADDR_IN6_LEN as i32,
-        lpBuffers: &mut data,
-        dwBufferCount: 1,
-        Control: WSABUF {
-            len: cmsgs.len() as u32,
-            buf: control.as_mut_ptr().cast(),
-        },
-        dwFlags: 0,
-    };
-    let mut sent = 0u32;
-    // SAFETY: `wsamsg` points to live buffers of the given sizes (name,
-    // data, control), which outlive the call; the system doesn't write to
-    // the data; no overlapped I/O
-    let result = unsafe { WSASendMsg(raw(socket), &wsamsg, 0, &mut sent, ptr::null_mut(), None) };
-    if result == SOCKET_ERROR {
-        return Err(wsa_error());
-    }
+    let mut control = AlignedControl([0; mem::size_of::<ControlBuffer>()]);
+    control.0[..cmsgs.len()].copy_from_slice(&cmsgs);
+    let name = SockAddr::from(msg.dst);
+    let data = [io::IoSlice::new(msg.data)];
+    let header = MsgHdr::new()
+        .with_addr(&name)
+        .with_buffers(&data)
+        .with_control(&control.0[..cmsgs.len()]);
+    SockRef::from(socket).sendmsg(&header, 0)?;
     Ok(())
 }
+
+/// Control messages to send, as bytes aligned for `WSACMSGHDR`.
+#[repr(C, align(8))]
+struct AlignedControl([u8; mem::size_of::<ControlBuffer>()]);
 
 /// Windows queues no errors: there are never any to read.
 pub fn recv_errors(

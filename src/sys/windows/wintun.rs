@@ -30,7 +30,7 @@ use std::{
 use aws_lc_rs::digest::{SHA256, digest};
 use windows_sys::{
     Win32::{
-        Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HLOCAL, HMODULE, LocalFree},
+        Foundation::{ERROR_ALREADY_EXISTS, HLOCAL, HMODULE, LocalFree},
         NetworkManagement::Ndis::NET_LUID_LH,
         Security::{
             Authorization::{
@@ -138,11 +138,10 @@ fn secure_directory(dir: &Path) -> io::Result<()> {
     let (created, error) = with_sddl(DIRECTORY_SDDL, |attributes| {
         // SAFETY: a zero-terminated path, and live attributes
         let created = unsafe { CreateDirectoryW(path.as_ptr(), attributes) } != 0;
-        // SAFETY: no preconditions
-        (created, unsafe { GetLastError() })
+        (created, io::Error::last_os_error())
     })?;
-    if !created && error != ERROR_ALREADY_EXISTS {
-        return Err(io::Error::from_raw_os_error(error as i32));
+    if !created && error.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
+        return Err(error);
     }
     // checked even if we just created it: someone may have been faster
     let handle = OpenOptions::new()

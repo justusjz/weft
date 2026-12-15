@@ -41,7 +41,8 @@ pub struct Signals(Receiver<Option<Signal>>);
 
 pub struct Handle;
 
-unsafe extern "system" fn handler(event: u32) -> i32 {
+/// (A safe function: a safe `fn` coerces to the unsafe one Windows takes.)
+extern "system" fn handler(event: u32) -> i32 {
     let (name, wait) = match event {
         CTRL_C_EVENT => ("Ctrl-C", false),
         CTRL_BREAK_EVENT => ("Ctrl-Break", false),
@@ -106,7 +107,7 @@ impl Handle {
 /// off and shutting down, after which Windows ends every process on the
 /// console once its handler returns, it waits for the parent to stop the
 /// node (which then exits by itself).
-unsafe extern "system" fn node_handler(event: u32) -> i32 {
+extern "system" fn node_handler(event: u32) -> i32 {
     if matches!(
         event,
         CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT

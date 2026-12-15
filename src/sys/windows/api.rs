@@ -10,7 +10,10 @@
 use std::{
     ffi::OsStr,
     io::{self, Read, Write},
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    os::windows::{
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
     ptr,
     sync::Arc,
     time::{Duration, Instant},
@@ -19,12 +22,12 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{
         ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING,
-        ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, FALSE, GENERIC_READ, GENERIC_WRITE,
-        GetLastError, HANDLE, INVALID_HANDLE_VALUE, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, FALSE, HANDLE, INVALID_HANDLE_VALUE,
+        TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
-        PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
+        FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, ReadFile,
+        SECURITY_IDENTIFICATION, WriteFile,
     },
     System::{
         IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
@@ -119,10 +122,9 @@ unsafe fn overlapped(
     // SAFETY: a live event object
     unsafe { ResetEvent(done) };
     if start(overlapped) == FALSE {
-        // SAFETY: no preconditions
-        let error = unsafe { GetLastError() };
-        if error != ERROR_IO_PENDING {
-            return Err(os_error(error));
+        let error = io::Error::last_os_error();
+        if !is(&error, ERROR_IO_PENDING) {
+            return Err(error);
         }
         let mut handles = vec![done];
         if let Some(stop) = stop {
@@ -368,28 +370,25 @@ impl Client {
         let deadline = Instant::now() + CLIENT_TIMEOUT;
         let wide_name = wide(OsStr::new(name));
         loop {
-            // SAFETY: a zero-terminated name. Identification only: a pipe
-            // that isn't Weft's can't act as us
-            let pipe = unsafe {
-                CreateFileW(
-                    wide_name.as_ptr(),
-                    GENERIC_READ | GENERIC_WRITE,
-                    0,
-                    ptr::null(),
-                    OPEN_EXISTING,
-                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-                    ptr::null_mut(),
-                )
+            // identification only: a pipe that isn't Weft's can't act as
+            // us (std adds SECURITY_SQOS_PRESENT)
+            let opened = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_OVERLAPPED)
+                .security_qos_flags(SECURITY_IDENTIFICATION)
+                .open(name);
+            let e = match opened {
+                Ok(pipe) => {
+                    return Ok(Client {
+                        pipe: pipe.into(),
+                        done: new_event(true)?,
+                        deadline,
+                    });
+                }
+                Err(e) => e,
             };
-            if pipe != INVALID_HANDLE_VALUE {
-                return Ok(Client {
-                    // SAFETY: a new handle that nothing else owns
-                    pipe: unsafe { OwnedHandle::from_raw_handle(pipe) },
-                    done: new_event(true)?,
-                    deadline,
-                });
-            }
-            let e = io::Error::last_os_error();
             // the node is busy with another client
             if is(&e, ERROR_PIPE_BUSY) {
                 let ms = u32::try_from(left(deadline)?.as_millis()).unwrap_or(INFINITE - 1);

@@ -6,7 +6,7 @@ use std::{io, net::UdpSocket, os::windows::io::AsRawSocket, time::Duration};
 
 use arrayvec::ArrayVec;
 use windows_sys::Win32::Networking::WinSock::{
-    POLLRDNORM, SOCKET, SOCKET_ERROR, WSAGetLastError, WSAPOLLFD, WSAPoll,
+    POLLRDNORM, SOCKET, SOCKET_ERROR, WSAPOLLFD, WSAPoll,
 };
 
 use super::event::StopEvent;
@@ -67,8 +67,8 @@ pub fn readable(socket: &UdpSocket) -> io::Result<bool> {
 fn poll(fds: &mut [WSAPOLLFD], timeout: i32) -> io::Result<()> {
     // SAFETY: live structs for live sockets, as many as passed
     if unsafe { WSAPoll(fds.as_mut_ptr(), fds.len() as u32, timeout) } == SOCKET_ERROR {
-        // SAFETY: no preconditions
-        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+        // (WSAGetLastError is GetLastError)
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }

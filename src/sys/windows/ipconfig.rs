@@ -3,7 +3,7 @@
 //! set mtu` on Linux).
 
 use std::{
-    io, mem,
+    io,
     net::IpAddr,
     thread,
     time::{Duration, Instant},
@@ -43,8 +43,7 @@ fn family(ip: IpAddr) -> ADDRESS_FAMILY {
 }
 
 fn sockaddr(ip: IpAddr) -> SOCKADDR_INET {
-    // SAFETY: a plain C union of integers, for which all-zero is valid
-    let mut addr: SOCKADDR_INET = unsafe { mem::zeroed() };
+    let mut addr: SOCKADDR_INET = Default::default();
     match ip {
         IpAddr::V4(v4) => {
             addr.Ipv4.sin_family = AF_INET;
@@ -62,8 +61,7 @@ fn sockaddr(ip: IpAddr) -> SOCKADDR_INET {
 /// Add one of our addresses, with its on-link prefix (which also routes
 /// that network to the adapter). Already there is fine.
 pub fn add_address(luid: NET_LUID_LH, address: Prefix) -> io::Result<()> {
-    // SAFETY: a plain C struct, which Initialize then fills in
-    let mut row: MIB_UNICASTIPADDRESS_ROW = unsafe { mem::zeroed() };
+    let mut row: MIB_UNICASTIPADDRESS_ROW = Default::default();
     // SAFETY: a live row
     unsafe { InitializeUnicastIpAddressEntry(&mut row) };
     row.InterfaceLuid = luid;
@@ -80,8 +78,7 @@ pub fn add_address(luid: NET_LUID_LH, address: Prefix) -> io::Result<()> {
 
 /// The route to `prefix` through the adapter (on-link: no next hop).
 fn route_row(luid: NET_LUID_LH, prefix: Prefix) -> MIB_IPFORWARD_ROW2 {
-    // SAFETY: a plain C struct, which Initialize then fills in
-    let mut row: MIB_IPFORWARD_ROW2 = unsafe { mem::zeroed() };
+    let mut row: MIB_IPFORWARD_ROW2 = Default::default();
     // SAFETY: a live row
     unsafe { InitializeIpForwardEntry(&mut row) };
     row.InterfaceLuid = luid;
@@ -117,8 +114,7 @@ pub fn delete_route(luid: NET_LUID_LH, prefix: Prefix) -> io::Result<()> {
 /// interfaces to appear.
 pub fn set_mtu(luid: NET_LUID_LH, mtu: u16) -> io::Result<()> {
     for family in [AF_INET6, AF_INET] {
-        // SAFETY: a plain C struct, which Initialize then fills in
-        let mut row: MIB_IPINTERFACE_ROW = unsafe { mem::zeroed() };
+        let mut row: MIB_IPINTERFACE_ROW = Default::default();
         // SAFETY: a live row
         unsafe { InitializeIpInterfaceEntry(&mut row) };
         row.Family = family;
