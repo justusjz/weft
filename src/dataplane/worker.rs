@@ -102,6 +102,7 @@ pub fn run<'a>(
                     stats: &mut rx,
                     received: Default::default(),
                     rule_hits: Default::default(),
+                    peer: Default::default(),
                 },
             ),
             Some(MessageMeta::Tun) => handle_tun_work(

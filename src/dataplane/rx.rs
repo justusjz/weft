@@ -17,6 +17,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use crate::controlplane::message::{is_probe_ack, probe_seq, relay_too_big};
 
 use crate::dataplane::addressing::Addressing;
+use crate::dataplane::firewall::PeerRules;
+use crate::util::prefix::PrefixSet;
 use crate::dataplane::segment::set_ipv4_header_checksum;
 use crate::dataplane::{
     endpoint::Endpoint,
@@ -128,6 +130,46 @@ pub struct RxContext<'a, 'p> {
     pub received: Received,
     /// What the firewall rules let in.
     pub rule_hits: RuleHits,
+    /// The sources and rules of the tunnel the last packet came through.
+    pub peer: PeerCache,
+}
+
+/// A tunnel's sources and firewall rules, loaded once per work item and
+/// tunnel rather than once per packet: each load of an `ArcSwap` writes to
+/// a debt slot and clears it again. A reload that changes them takes effect
+/// from the next work item on, microseconds later.
+///
+/// The tunnel's endpoint isn't kept here: every packet is checked against
+/// the current one (roaming), which another worker may change any time.
+#[derive(Default)]
+pub struct PeerCache(Option<Peer>);
+
+struct Peer {
+    /// The tunnel's ID and address: a tunnel replaced in the meantime
+    /// (same ID, new tunnel) is never taken for the old one.
+    key: (TunnelId, usize),
+    sources: arc_swap::Guard<std::sync::Arc<PrefixSet>>,
+    rules: arc_swap::Guard<std::sync::Arc<PeerRules>>,
+}
+
+impl PeerCache {
+    /// The tunnel's sources and rules: kept ones if they're the tunnel's,
+    /// else loaded. Give them back with `put`.
+    fn take(&mut self, tunnel: &DataTunnel) -> Peer {
+        let key = (tunnel.id(), std::ptr::from_ref(tunnel).addr());
+        match self.0.take() {
+            Some(peer) if peer.key == key => peer,
+            _ => Peer {
+                key,
+                sources: tunnel.sources(),
+                rules: tunnel.rules(),
+            },
+        }
+    }
+
+    fn put(&mut self, peer: Peer) {
+        self.0 = Some(peer);
+    }
 }
 
 /// Datagrams received per tunnel, added to the tunnels' counters once per
@@ -481,7 +523,22 @@ fn deliver_ip(
     gro: &mut Coalescer,
     ctx: &mut RxContext,
 ) {
-    let (packet, multicast) = match check_ip(payload, tunnel, ctx.addressing) {
+    let peer = ctx.peer.take(tunnel);
+    deliver_checked(tunnel, &peer, payload, ce, output, gro, ctx);
+    ctx.peer.put(peer);
+}
+
+fn deliver_checked(
+    tunnel: &DataTunnel,
+    peer: &Peer,
+    payload: &mut [u8],
+    ce: bool,
+    output: &mut Output,
+    gro: &mut Coalescer,
+    ctx: &mut RxContext,
+) {
+    let checked = check_ip(payload, tunnel, &peer.sources, ctx.addressing);
+    let (packet, multicast) = match checked {
         Ok(checked) => checked,
         Err(IpError::Malformed) => {
             ctx.stats.malformed += 1;
@@ -509,18 +566,18 @@ fn deliver_ip(
     }
     let sides = Sides {
         ours: ctx.addressing,
-        theirs: &tunnel.sources(),
+        theirs: &peer.sources,
     };
-    let rules = tunnel.rules();
+    let rules = &peer.rules;
     let verdict = match multicast {
         // to all of a segment's members: as if to our own address, and
         // never answered with a rejection
-        Some(local) => multicast_hit(packet, false, local, &rules).ok_or(Verdict::Drop),
+        Some(local) => multicast_hit(packet, false, local, rules).ok_or(Verdict::Drop),
         None => inbound_hit(
             packet,
             tunnel.peer_overlay(),
             &sides,
-            &rules,
+            rules,
             ctx.conntrack,
             ctx.tick,
         ),
@@ -589,6 +646,7 @@ fn set_ecn(packet: &mut [u8], ecn: u8) {
 fn check_ip<'a>(
     payload: &'a mut [u8],
     tunnel: &DataTunnel,
+    sources: &PrefixSet,
     addressing: &Addressing,
 ) -> Result<(&'a mut [u8], Option<IpAddr>), IpError> {
     let (len, src, dst): (usize, IpAddr, IpAddr) = if payload[0] >> 4 == 4 {
@@ -622,7 +680,7 @@ fn check_ip<'a>(
     if !is_zero(padding) {
         return Err(IpError::Malformed);
     }
-    if !tunnel.allows_source(src) {
+    if !sources.contains(src) {
         return Err(IpError::Spoofed);
     }
     if addressing.is_local(dst) {
@@ -984,6 +1042,7 @@ mod tests {
             stats: &mut s.stats,
             received: Default::default(),
             rule_hits: Default::default(),
+            peer: Default::default(),
         };
         handle_udp_work(work, &mut ctx);
     }

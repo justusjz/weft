@@ -396,11 +396,6 @@ impl DataTunnel {
         self.sources.load()
     }
 
-    /// Whether the peer may send packets from `src`.
-    pub fn allows_source(&self, src: IpAddr) -> bool {
-        self.sources.load().contains(src)
-    }
-
     /// Control thread only: the networks we route through the peer from
     /// now on (after a reload).
     pub fn set_routed(&self, routed: &[Prefix]) {

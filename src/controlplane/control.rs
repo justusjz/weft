@@ -2381,6 +2381,7 @@ impl<'n, 'a> Control<'n, 'a> {
             stats: &mut self.rx_stats,
             received: Default::default(),
             rule_hits: Default::default(),
+            peer: Default::default(),
         };
         for mut packet in packets {
             // the ECN mark of early packets isn't kept
