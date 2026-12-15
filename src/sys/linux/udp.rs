@@ -111,6 +111,19 @@ pub fn reports_earlier_send(err: &io::Error) -> bool {
     )
 }
 
+const NO_NAME: libc::sockaddr_in6 = libc::sockaddr_in6 {
+    sin6_family: 0,
+    sin6_port: 0,
+    sin6_flowinfo: 0,
+    sin6_addr: libc::in6_addr { s6_addr: [0; 16] },
+    sin6_scope_id: 0,
+};
+
+const NO_IOVEC: libc::iovec = libc::iovec {
+    iov_base: std::ptr::null_mut(),
+    iov_len: 0,
+};
+
 /// Receive a batch (see `sys::udp`), with `recvmmsg`.
 pub fn recv_batch(
     socket: &UdpSocket,
@@ -135,14 +148,14 @@ fn recv_with<T>(
     socket: &UdpSocket,
     bufs: &mut [&mut [u8]],
     flags: libc::c_int,
-    parse: fn(&libc::mmsghdr, &libc::sockaddr_in6) -> Option<T>,
+    parse: fn(&libc::mmsghdr, &libc::sockaddr_in6, &[u8]) -> Option<T>,
 ) -> io::Result<ArrayVec<Option<T>, MAX_BATCH>> {
     assert!(bufs.len() <= MAX_BATCH, "too many buffers");
     let count = bufs.len();
-    // SAFETY: these are plain C structs of integers and pointers, for which
-    // all-zero is a valid value
-    let mut names: [libc::sockaddr_in6; MAX_BATCH] = unsafe { mem::zeroed() };
-    let mut iovs: [libc::iovec; MAX_BATCH] = unsafe { mem::zeroed() };
+    let mut names = [NO_NAME; MAX_BATCH];
+    let mut iovs = [NO_IOVEC; MAX_BATCH];
+    // SAFETY: a plain C struct of integers and pointers (with private
+    // padding on musl, so no literal), for which all-zero is valid
     let mut msgs: [libc::mmsghdr; MAX_BATCH] = unsafe { mem::zeroed() };
     let mut controls = [ControlBuffer::default(); MAX_BATCH];
     for (i, buf) in bufs.iter_mut().enumerate() {
@@ -156,7 +169,7 @@ fn recv_with<T>(
         hdr.msg_iov = &raw mut iovs[i];
         hdr.msg_iovlen = 1;
         hdr.msg_control = controls[i].as_mut_ptr().cast();
-        hdr.msg_controllen = mem::size_of::<ControlBuffer>() as _;
+        hdr.msg_controllen = ControlBuffer::LEN as _;
     }
     let n = loop {
         // SAFETY: the first `count` headers point to live buffers of the
@@ -183,11 +196,21 @@ fn recv_with<T>(
     Ok(msgs[..n]
         .iter()
         .zip(&names)
-        .map(|(msg, name)| parse(msg, name))
+        .zip(&controls)
+        .map(|((msg, name), control)| {
+            // msg_controllen is a usize with glibc, but a u32 with musl
+            #[allow(clippy::unnecessary_cast)]
+            let control = control.received(msg.msg_hdr.msg_controllen as usize);
+            parse(msg, name, control)
+        })
         .collect())
 }
 
-fn queued_error(msg: &libc::mmsghdr, name: &libc::sockaddr_in6) -> Option<QueuedError> {
+fn queued_error(
+    msg: &libc::mmsghdr,
+    name: &libc::sockaddr_in6,
+    control: &[u8],
+) -> Option<QueuedError> {
     let hdr = &msg.msg_hdr;
     // the quoted datagram may well be cut off; the error isn't
     if hdr.msg_flags & libc::MSG_CTRUNC != 0
@@ -196,7 +219,7 @@ fn queued_error(msg: &libc::mmsghdr, name: &libc::sockaddr_in6) -> Option<Queued
     {
         return None;
     }
-    let data = control_messages(hdr).find_map(|(level, kind, data)| {
+    let data = control_messages(control).find_map(|(level, kind, data)| {
         let error = (level, kind) == (libc::IPPROTO_IPV6, libc::IPV6_RECVERR)
             || (level, kind) == (libc::IPPROTO_IP, libc::IP_RECVERR);
         error.then_some(data)
@@ -262,7 +285,7 @@ fn set_path_mtu_options(socket: &impl AsRawFd) -> io::Result<()> {
     Ok(())
 }
 
-fn received(msg: &libc::mmsghdr, name: &libc::sockaddr_in6) -> Option<RecvMeta> {
+fn received(msg: &libc::mmsghdr, name: &libc::sockaddr_in6, control: &[u8]) -> Option<RecvMeta> {
     let hdr = &msg.msg_hdr;
     if hdr.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0
         || hdr.msg_namelen as usize != mem::size_of::<libc::sockaddr_in6>()
@@ -282,7 +305,7 @@ fn received(msg: &libc::mmsghdr, name: &libc::sockaddr_in6) -> Option<RecvMeta> 
         local: None,
         ecn: 0,
     };
-    for (level, kind, data) in control_messages(hdr) {
+    for (level, kind, data) in control_messages(control) {
         match (level, kind) {
             (libc::SOL_UDP, libc::UDP_GRO) => {
                 meta.segment_size = usize::try_from(read_int(data)?).ok();
@@ -312,9 +335,9 @@ pub fn send_batch(socket: &UdpSocket, msgs: &[SendMsg]) -> io::Result<usize> {
         !msgs.is_empty() && msgs.len() <= MAX_BATCH,
         "invalid batch size"
     );
-    // SAFETY: plain C structs, for which all-zero is a valid value
-    let mut names: [libc::sockaddr_in6; MAX_BATCH] = unsafe { mem::zeroed() };
-    let mut iovs: [libc::iovec; MAX_BATCH] = unsafe { mem::zeroed() };
+    let mut names = [NO_NAME; MAX_BATCH];
+    let mut iovs = [NO_IOVEC; MAX_BATCH];
+    // SAFETY: as in `recv_with`
     let mut hdrs: [libc::mmsghdr; MAX_BATCH] = unsafe { mem::zeroed() };
     let mut controls = [ControlBuffer::default(); MAX_BATCH];
     for (i, msg) in msgs.iter().enumerate() {
@@ -342,7 +365,9 @@ pub fn send_batch(socket: &UdpSocket, msgs: &[SendMsg]) -> io::Result<usize> {
             info.extend(0u32.to_ne_bytes());
             cmsgs.push((libc::IPPROTO_IPV6, libc::IPV6_PKTINFO, info));
         }
-        write_control(hdr, &mut controls[i], &cmsgs);
+        let len = write_control(&mut controls[i], &cmsgs);
+        hdr.msg_control = controls[i].to_send(len);
+        hdr.msg_controllen = len as _;
     }
     loop {
         // SAFETY: the first `msgs.len()` headers point to live buffers of

@@ -62,10 +62,7 @@ fn install(filter: &BpfProgram) -> io::Result<OwnedFd> {
             .map_err(|_| io::Error::other("seccomp filter too long"))?,
         filter: instructions.as_mut_ptr(),
     };
-    // SAFETY: plain integer arguments
-    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    nix::sys::prctl::set_no_new_privs()?;
     // SAFETY: `program` points to `instructions`, both live for the call;
     // the kernel only copies them
     let fd = unsafe {

@@ -253,7 +253,7 @@ fn recv_one(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<Option<RecvMeta>> 
     hdr.msg_iov = &raw mut iov;
     hdr.msg_iovlen = 1;
     hdr.msg_control = control.as_mut_ptr().cast();
-    hdr.msg_controllen = mem::size_of::<ControlBuffer>() as libc::socklen_t;
+    hdr.msg_controllen = ControlBuffer::LEN as libc::socklen_t;
     let n = loop {
         // SAFETY: `hdr` points to live buffers of the given sizes (name, the
         // iovec into `buf`, control), which outlive the call
@@ -266,13 +266,23 @@ fn recv_one(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<Option<RecvMeta>> 
             return Err(err);
         }
     };
-    // SAFETY: the system wrote an address of `msg_namelen` bytes (at most
-    // the storage's size) into the storage
-    let src = unsafe { SockAddr::new(name, hdr.msg_namelen) }.as_socket();
-    Ok(src.and_then(|src| received(&hdr, src, n.min(buf.len()))))
+    // (never more than the storage, whatever the system says)
+    let name_len = hdr
+        .msg_namelen
+        .min(mem::size_of::<libc::sockaddr_storage>() as _);
+    // SAFETY: the system wrote an address of `msg_namelen` bytes into the
+    // storage, at most its size
+    let src = unsafe { SockAddr::new(name, name_len) }.as_socket();
+    let control = control.received(hdr.msg_controllen as usize);
+    Ok(src.and_then(|src| received(&hdr, control, src, n.min(buf.len()))))
 }
 
-fn received(hdr: &libc::msghdr, src: std::net::SocketAddr, len: usize) -> Option<RecvMeta> {
+fn received(
+    hdr: &libc::msghdr,
+    control: &[u8],
+    src: std::net::SocketAddr,
+    len: usize,
+) -> Option<RecvMeta> {
     if hdr.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
         return None;
     }
@@ -289,7 +299,7 @@ fn received(hdr: &libc::msghdr, src: std::net::SocketAddr, len: usize) -> Option
         local: None,
         ecn: 0,
     };
-    for (level, kind, data) in control_messages(hdr) {
+    for (level, kind, data) in control_messages(control) {
         match (level, kind) {
             // in6_pktinfo: the address, then the interface index
             (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) => {
@@ -391,7 +401,9 @@ fn send_one(socket: &UdpSocket, ipv4: bool, msg: &SendMsg) -> io::Result<()> {
         (Some(_), true) => unreachable!("IPv4 sockets are FreeBSD's"),
     }
     let mut control = ControlBuffer::default();
-    write_control(&mut hdr, &mut control, &cmsgs);
+    let len = write_control(&mut control, &cmsgs);
+    hdr.msg_control = control.to_send(len);
+    hdr.msg_controllen = len as _;
     loop {
         // SAFETY: `hdr` points to live buffers of the given sizes (name, the
         // iovec into `msg.data`, control), which outlive the call; the
