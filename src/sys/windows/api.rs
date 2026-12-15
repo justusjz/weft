@@ -14,7 +14,7 @@ use std::{
     io::{self, Read, Write},
     os::windows::{
         fs::OpenOptionsExt,
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
     },
     ptr,
     sync::Arc,
@@ -25,7 +25,7 @@ use windows_sys::Win32::{
     Foundation::{
         ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING,
         ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, FALSE, HANDLE, INVALID_HANDLE_VALUE,
-        TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        TRUE,
     },
     Storage::FileSystem::{
         FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, ReadFile,
@@ -37,12 +37,12 @@ use windows_sys::Win32::{
             ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
             PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
         },
-        Threading::{INFINITE, ResetEvent, WaitForMultipleObjects},
+        Threading::INFINITE,
     },
 };
 
 use super::{
-    event::{StopEvent, new_event},
+    event::{Event, StopEvent, wait_any},
     wintun::{wide, with_sddl},
 };
 use crate::sys::api::{CLIENT_TIMEOUT, TIMEOUT, exchange};
@@ -60,7 +60,7 @@ const BUFFER: u32 = 4096;
 pub struct Listener {
     pipe: OwnedHandle,
     /// The pipe's I/O completion event (manual-reset).
-    done: OwnedHandle,
+    done: Event,
     stop: Arc<StopEvent>,
 }
 
@@ -79,7 +79,7 @@ pub struct Connection<'a> {
 
 pub struct Client {
     pipe: OwnedHandle,
-    done: OwnedHandle,
+    done: Event,
     deadline: Instant,
 }
 
@@ -107,39 +107,29 @@ fn timed_out() -> io::Error {
 /// until this returns (borrowed by the caller, not owned by `start`).
 unsafe fn overlapped(
     pipe: &OwnedHandle,
-    done: &OwnedHandle,
+    done: &Event,
     stop: Option<&StopEvent>,
     timeout: Option<Duration>,
     start: impl FnOnce(*mut OVERLAPPED) -> i32,
 ) -> io::Result<Option<u32>> {
     let pipe = pipe.as_raw_handle() as HANDLE;
-    let done = done.as_raw_handle() as HANDLE;
     let mut overlapped = OVERLAPPED {
-        hEvent: done,
+        hEvent: done.as_handle().as_raw_handle(),
         ..Default::default()
     };
     // the system may write to it until the operation is over: from here on
     // only through this pointer, never a reference
     let overlapped = &raw mut overlapped;
-    // SAFETY: a live event object
-    unsafe { ResetEvent(done) };
+    done.reset();
     if start(overlapped) == FALSE {
         let error = io::Error::last_os_error();
         if !is(&error, ERROR_IO_PENDING) {
             return Err(error);
         }
-        let mut handles = vec![done];
-        if let Some(stop) = stop {
-            handles.push(stop.as_raw_handle() as HANDLE);
-        }
-        let ms = timeout.map_or(INFINITE, |t| {
-            u32::try_from(t.as_millis()).unwrap_or(INFINITE - 1)
-        });
-        // SAFETY: live event objects
-        let woken =
-            unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), FALSE, ms) };
-        if woken != WAIT_OBJECT_0 {
-            let error = io::Error::last_os_error();
+        let mut handles = vec![done.as_handle()];
+        handles.extend(stop.map(|stop| stop.handle()));
+        let woken = wait_any(&handles, timeout);
+        if !matches!(woken, Ok(Some(0))) {
             // SAFETY: our pending operation; waiting for its end keeps
             // `overlapped` and the buffers alive until then
             unsafe {
@@ -148,9 +138,10 @@ unsafe fn overlapped(
                 GetOverlappedResult(pipe, overlapped, &mut ignored, TRUE);
             }
             return match woken {
-                WAIT_TIMEOUT => Err(timed_out()),
-                w if w == WAIT_OBJECT_0 + 1 => Ok(None),
-                _ => Err(error),
+                Ok(None) => Err(timed_out()),
+                // stopped
+                Ok(Some(_)) => Ok(None),
+                Err(e) => Err(e),
             };
         }
     }
@@ -173,7 +164,7 @@ fn left(deadline: Instant) -> io::Result<Duration> {
 
 fn read(
     pipe: &OwnedHandle,
-    done: &OwnedHandle,
+    done: &Event,
     stop: Option<&StopEvent>,
     deadline: Instant,
     buf: &mut [u8],
@@ -192,7 +183,7 @@ fn read(
 
 fn write(
     pipe: &OwnedHandle,
-    done: &OwnedHandle,
+    done: &Event,
     stop: Option<&StopEvent>,
     deadline: Instant,
     buf: &[u8],
@@ -253,7 +244,7 @@ impl Listener {
         Ok(Listener {
             // SAFETY: a new handle that nothing else owns
             pipe: unsafe { OwnedHandle::from_raw_handle(pipe) },
-            done: new_event(true)?,
+            done: Event::new(true)?,
             stop: Arc::new(StopEvent::new()?),
         })
     }
@@ -263,7 +254,7 @@ impl Listener {
     pub fn from_handle(pipe: OwnedHandle) -> io::Result<Listener> {
         Ok(Listener {
             pipe,
-            done: new_event(true)?,
+            done: Event::new(true)?,
             stop: Arc::new(StopEvent::new()?),
         })
     }
@@ -385,7 +376,7 @@ impl Client {
                 Ok(pipe) => {
                     return Ok(Client {
                         pipe: pipe.into(),
-                        done: new_event(true)?,
+                        done: Event::new(true)?,
                         deadline,
                     });
                 }

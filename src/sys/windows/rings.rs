@@ -28,18 +28,17 @@ use std::{
 };
 
 use windows_sys::Win32::{
-    Foundation::{INVALID_HANDLE_VALUE, WAIT_FAILED},
+    Foundation::INVALID_HANDLE_VALUE,
     System::{
         IO::DeviceIoControl,
         Memory::{
             CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
             PAGE_READWRITE, UnmapViewOfFile,
         },
-        Threading::{INFINITE, SetEvent, WaitForMultipleObjects},
     },
 };
 
-use super::event::{StopEvent, new_event};
+use super::event::{Event, StopEvent, wait_any};
 use crate::util::ring_writers::RingWriters;
 
 /// The data of each ring (Wintun allows 128 KiB to 64 MiB, a power of
@@ -171,9 +170,9 @@ impl Ring {
 pub struct Rings {
     section: OwnedHandle,
     /// Set by the driver when the send ring's tail moved: a packet to read.
-    readable: OwnedHandle,
+    readable: Event,
     /// Set by us when the receive ring's tail moved and the driver waits.
-    written: OwnedHandle,
+    written: Event,
     send: Ring,
     receive: Ring,
     /// Whether the send ring's `Reader` was taken.
@@ -214,7 +213,11 @@ impl Rings {
         // SAFETY: a new handle that nothing else owns
         let section = unsafe { OwnedHandle::from_raw_handle(section) };
         // auto-reset, as Wintun creates them
-        Rings::from_handles(section, new_event(false)?, new_event(false)?)
+        Rings::from_handles(
+            section,
+            Event::new(false)?.into(),
+            Event::new(false)?.into(),
+        )
     }
 
     /// Rings someone else created and registered (the privileged parent),
@@ -241,8 +244,8 @@ impl Rings {
         let tail = position(receive.tail().load(Ordering::Acquire));
         Ok(Rings {
             section,
-            readable,
-            written,
+            readable: readable.into(),
+            written: written.into(),
             send: Ring { base },
             receive,
             reader: AtomicBool::new(false),
@@ -284,12 +287,12 @@ impl Rings {
             send: RingDescriptor {
                 size: RING as u32,
                 ring: self.send.base,
-                tail_moved: self.readable.as_raw_handle(),
+                tail_moved: self.readable.as_handle().as_raw_handle(),
             },
             receive: RingDescriptor {
                 size: RING as u32,
                 ring: self.receive.base,
-                tail_moved: self.written.as_raw_handle(),
+                tail_moved: self.written.as_handle().as_raw_handle(),
             },
         };
         let mut returned = 0u32;
@@ -392,8 +395,7 @@ impl Rings {
             // sees the tail, or we its "alertable"
             fence(Ordering::SeqCst);
             if self.receive.alertable().load(Ordering::Acquire) != 0 {
-                // SAFETY: a live event
-                unsafe { SetEvent(self.written.as_raw_handle()) };
+                self.written.set();
             }
         }
         true
@@ -401,11 +403,7 @@ impl Rings {
 
     /// Wait until a packet may be waiting, or `stop` is set.
     pub fn wait_readable(&self, stop: &StopEvent) -> io::Result<()> {
-        let handles = [self.readable.as_raw_handle(), stop.as_raw_handle()];
-        // SAFETY: live event handles
-        if unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) } == WAIT_FAILED {
-            return Err(io::Error::last_os_error());
-        }
+        wait_any(&[self.readable.as_handle(), stop.handle()], None)?;
         Ok(())
     }
 }

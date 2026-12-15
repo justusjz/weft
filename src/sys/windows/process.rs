@@ -20,7 +20,7 @@ use std::{
     io, mem,
     os::windows::{
         ffi::OsStrExt,
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
         process::ExitStatusExt,
     },
     process::ExitStatus,
@@ -29,9 +29,7 @@ use std::{
 };
 
 use windows_sys::Win32::{
-    Foundation::{
-        DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED, HANDLE, LocalFree, WAIT_FAILED,
-    },
+    Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED, HANDLE, LocalFree},
     Security::{
         Authorization::ConvertStringSidToSidW,
         CopySid, DeriveCapabilitySidsFromName, FreeSid, GetLengthSid,
@@ -48,12 +46,11 @@ use windows_sys::Win32::{
         Memory::{LMEM_FIXED, LocalAlloc},
         Threading::{
             CREATE_SUSPENDED, CreateProcessW, DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT,
-            GetCurrentProcess, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
+            GetCurrentProcess, GetExitCodeProcess, InitializeProcThreadAttributeList,
             LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
             PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
             PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ResumeThread,
             STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
-            WaitForSingleObject,
         },
     },
 };
@@ -96,10 +93,7 @@ impl Child {
     }
 
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
-        // SAFETY: a process handle of ours
-        if unsafe { WaitForSingleObject(self.process.as_raw_handle(), INFINITE) } == WAIT_FAILED {
-            return Err(io::Error::last_os_error());
-        }
+        super::event::wait_any(&[self.process.as_handle()], None)?;
         let mut code = 0u32;
         // SAFETY: as above, and a live value to write to
         if unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) } == 0 {

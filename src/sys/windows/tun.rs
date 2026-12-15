@@ -172,8 +172,10 @@ fn open_device(guid: &GUID) -> io::Result<OwnedHandle> {
     }
     let set = Set(set);
     for index in 0.. {
-        let mut info: SP_DEVINFO_DATA = Default::default();
-        info.cbSize = size_of::<SP_DEVINFO_DATA>() as u32;
+        let mut info = SP_DEVINFO_DATA {
+            cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
+            ..Default::default()
+        };
         // SAFETY: a live list, and a live value to fill in
         if unsafe { SetupDiEnumDeviceInfo(set.0, index, &mut info) } == 0 {
             break;
