@@ -103,6 +103,7 @@ pub fn run<'a>(
                     received: Default::default(),
                     rule_hits: Default::default(),
                     peer: Default::default(),
+                    inbound_run: Default::default(),
                 },
             ),
             Some(MessageMeta::Tun) => handle_tun_work(

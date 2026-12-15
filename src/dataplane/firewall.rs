@@ -1295,7 +1295,8 @@ pub fn check_inbound(
 }
 
 /// The same, with what let the packet through (see `Hit`), or the verdict
-/// against it.
+/// against it. (The data path uses `inbound_hit_in_run`.)
+#[cfg(any(test, fuzzing))]
 pub fn inbound_hit(
     packet: &[u8],
     peer: Ipv6Addr,
@@ -1305,6 +1306,17 @@ pub fn inbound_hit(
     tick: u64,
 ) -> Result<Hit, Verdict> {
     let flow = Flow::parse(packet).map(|f| sides.judge(f, true));
+    inbound_verdict(packet, flow, peer, rules, conntrack, tick)
+}
+
+fn inbound_verdict(
+    packet: &[u8],
+    flow: Option<Flow>,
+    peer: Ipv6Addr,
+    rules: &PeerRules,
+    conntrack: &Conntrack,
+    tick: u64,
+) -> Result<Hit, Verdict> {
     let ends = || {
         let (src, dst) = addresses(packet);
         Ends {
@@ -1316,6 +1328,79 @@ pub fn inbound_hit(
     flow.as_ref()
         .and_then(|f| conntrack.inbound_hit(ends(), f, rules, tick))
         .ok_or_else(|| Verdict::denied(rules.reject_inbound, flow.as_ref()))
+}
+
+/// The last inbound packet a work item let through, for the packets of
+/// the same flow after it: the segments of a superpacket arrive one after
+/// another, and each would make the same decision, with the same effects
+/// on conntrack, as the first. That holds for TCP and UDP packets of the
+/// same rules, peer, addresses and ports, within one work item (the same
+/// tick), as long as no TCP flag changes the connection's state: SYN, FIN
+/// and RST are always decided anew, and so is anything else (ICMP,
+/// fragments, other protocols).
+///
+/// Only packets let through are remembered: a dropped one may have counted
+/// something (a full conntrack table), which must count for every packet.
+/// A connection that expires during the run lets the rest of the run
+/// through, like a packet already past the check.
+#[derive(Default)]
+pub struct InboundRun(Option<(RunKey, Hit)>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RunKey {
+    /// The rules' address: the caller keeps them for the work item.
+    rules: usize,
+    peer: Ipv6Addr,
+    src: IpAddr,
+    dst: IpAddr,
+    proto: u8,
+    src_port: u16,
+    dst_port: u16,
+}
+
+/// `inbound_hit`, remembering what it let through in `run` for the next
+/// packets of the same flow (see `InboundRun`).
+pub fn inbound_hit_in_run(
+    packet: &[u8],
+    peer: Ipv6Addr,
+    sides: &Sides,
+    rules: &PeerRules,
+    conntrack: &Conntrack,
+    tick: u64,
+    run: &mut InboundRun,
+) -> Result<Hit, Verdict> {
+    let flow = Flow::parse(packet).map(|f| sides.judge(f, true));
+    let key = match flow {
+        Some(Flow::Ports {
+            proto,
+            src,
+            dst,
+            flags,
+        }) if flags & (TCP_SYN | TCP_FIN | TCP_RST) == 0 => {
+            let (src_addr, dst_addr) = addresses(packet);
+            Some(RunKey {
+                rules: std::ptr::from_ref(rules).addr(),
+                peer,
+                src: src_addr,
+                dst: dst_addr,
+                proto,
+                src_port: src,
+                dst_port: dst,
+            })
+        }
+        _ => None,
+    };
+    if let (Some(key), Some((last, hit))) = (key, run.0)
+        && key == last
+    {
+        return Ok(hit);
+    }
+    let verdict = inbound_verdict(packet, flow, peer, rules, conntrack, tick);
+    run.0 = match (key, verdict) {
+        (Some(key), Ok(hit)) => Some((key, hit)),
+        _ => None,
+    };
+    verdict
 }
 
 /// Check an outgoing IP packet to `peer`, whose tunnel connects `sides`.
@@ -2565,6 +2650,73 @@ mod tests {
         let rules = rules().for_peer(PEER, &["admins".into()]);
         assert!(ct.inbound(at(PEER), &tcp(50000, 22), &rules, 0));
         assert_eq!(ct.len(), 0);
+    }
+
+    /// The segments of a superpacket share the first one's decision
+    /// (`InboundRun`). Seen by letting conntrack forget the connection
+    /// during the run: the rest of the run still passes, but flags that
+    /// change a connection, other flows, other rules and a new run are
+    /// decided anew.
+    #[test]
+    fn a_run_of_one_flow_shares_its_decision() {
+        let ct = Conntrack::new(100, 100);
+        // nothing may come in but replies
+        let rules = PeerRules::default();
+        let segment = |src: u16, dst: u16, flags: u8| {
+            let mut rest = ports(src, dst);
+            rest[13] = flags;
+            packet(NEXT_TCP, &rest)
+        };
+        let check = |packet: &[u8], rules: &PeerRules, run: &mut InboundRun| {
+            inbound_hit_in_run(packet, PEER, &sides(), rules, &ct, 0, run)
+        };
+        let connect = || {
+            assert_eq!(
+                check_outbound(&segment(40000, 80, TCP_SYN), PEER, &sides(), &rules, &ct, 0),
+                Verdict::Allow
+            );
+        };
+        let forget = || assert_eq!(ct.expire(100_000), vec![]);
+        let reply = Ok(Hit {
+            slot: IMPLICIT,
+            reply: true,
+        });
+        let ack = segment(80, 40000, TCP_ACK);
+
+        connect();
+        let mut run = InboundRun::default();
+        assert_eq!(check(&ack, &rules, &mut run), reply);
+        forget();
+        assert_eq!(check(&ack, &rules, &mut run), reply);
+        // a new run (work item) asks conntrack again
+        assert_eq!(
+            check(&ack, &rules, &mut InboundRun::default()),
+            Err(Verdict::Drop)
+        );
+        // so do other ports, and other rules
+        assert_eq!(check(&segment(81, 40000, TCP_ACK), &rules, &mut run), Err(Verdict::Drop));
+        connect();
+        assert_eq!(check(&ack, &rules, &mut run), reply);
+        forget();
+        let same = PeerRules::default();
+        assert_eq!(check(&ack, &same, &mut run), Err(Verdict::Drop));
+
+        // a FIN (or SYN, RST) is decided anew, and ends the run
+        for flags in [TCP_FIN | TCP_ACK, TCP_SYN, TCP_RST] {
+            connect();
+            let mut run = InboundRun::default();
+            assert_eq!(check(&ack, &rules, &mut run), reply);
+            forget();
+            assert_eq!(check(&segment(80, 40000, flags), &rules, &mut run), Err(Verdict::Drop));
+            assert_eq!(check(&ack, &rules, &mut run), Err(Verdict::Drop));
+        }
+
+        // what was dropped isn't remembered: the next packet is decided
+        // anew (here: passes, as the connection is back)
+        let mut run = InboundRun::default();
+        assert_eq!(check(&ack, &rules, &mut run), Err(Verdict::Drop));
+        connect();
+        assert_eq!(check(&ack, &rules, &mut run), reply);
     }
 
     #[test]

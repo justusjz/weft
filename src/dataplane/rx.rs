@@ -22,7 +22,7 @@ use crate::util::prefix::PrefixSet;
 use crate::dataplane::segment::set_ipv4_header_checksum;
 use crate::dataplane::{
     endpoint::Endpoint,
-    firewall::{Conntrack, RuleHits, Sides, Verdict, inbound_hit, multicast_hit},
+    firewall::{Conntrack, InboundRun, RuleHits, Sides, Verdict, inbound_hit_in_run, multicast_hit},
     fragment::{self, Outcome, Reassembly},
     icmp,
     multicast::udp_port,
@@ -132,6 +132,8 @@ pub struct RxContext<'a, 'p> {
     pub rule_hits: RuleHits,
     /// The sources and rules of the tunnel the last packet came through.
     pub peer: PeerCache,
+    /// The firewall's last decision, for the next packets of its flow.
+    pub inbound_run: InboundRun,
 }
 
 /// A tunnel's sources and firewall rules, loaded once per work item and
@@ -573,13 +575,14 @@ fn deliver_checked(
         // to all of a segment's members: as if to our own address, and
         // never answered with a rejection
         Some(local) => multicast_hit(packet, false, local, rules).ok_or(Verdict::Drop),
-        None => inbound_hit(
+        None => inbound_hit_in_run(
             packet,
             tunnel.peer_overlay(),
             &sides,
             rules,
             ctx.conntrack,
             ctx.tick,
+            &mut ctx.inbound_run,
         ),
     };
     match verdict {
@@ -1043,6 +1046,7 @@ mod tests {
             received: Default::default(),
             rule_hits: Default::default(),
             peer: Default::default(),
+            inbound_run: Default::default(),
         };
         handle_udp_work(work, &mut ctx);
     }

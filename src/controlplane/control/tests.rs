@@ -763,6 +763,7 @@ impl Sim {
                     received: Default::default(),
                     rule_hits: Default::default(),
                     peer: Default::default(),
+                    inbound_run: Default::default(),
                 };
                 handle_datagram(src, false, &mut datagram, &mut output, &mut gro, &mut ctx);
                 ctx.received.flush(ctx.table);
