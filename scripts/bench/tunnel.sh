@@ -6,7 +6,7 @@
 # kernel.perf_event_paranoid=-1, to see kernel samples too):
 #
 #   cargo build --release --features insecure-test-mode
-#   unshare -Urn scripts/bench/tunnel.sh target/release/weft THREADS SECONDS PERF OUT
+#   unshare -Urn scripts/bench/tunnel.sh target/release/weft THREADS SECONDS PERF OUT [EXTRA_ARGS]
 #   python3 -I scripts/bench/cpu.py OUT SECONDS
 #   perf report -i OUT/b.perf --no-children --sort dso,sym --stdio -g none \
 #     | python3 -I scripts/bench/perf_categories.py
@@ -14,10 +14,11 @@
 # For readable profiles, build with frame pointers and line tables:
 #   RUSTFLAGS="-C force-frame-pointers=yes" CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
 #
-# Test mode uses ChaCha20-Poly1305. Both instances, sender and receiver
-# share this machine's cores, so many threads measure the machine as well.
+# EXTRA_ARGS go to both instances, e.g. "--aead aes-256-gcm" (test mode's
+# default is ChaCha20-Poly1305). Both instances, sender and receiver share
+# this machine's cores, so many threads measure the machine as well.
 set -e
-BIN=$(realpath "$1"); THREADS=${2:-1}; SECS=${3:-5}; PERF=${4:-0}; OUT=${5:-$(mktemp -d)}
+BIN=$(realpath "$1"); THREADS=${2:-1}; SECS=${3:-5}; PERF=${4:-0}; OUT=${5:-$(mktemp -d)}; EXTRA=${6:-}
 DIR=$(dirname "$(realpath "$0")")
 mkdir -p "$OUT"
 BLAST="$DIR/../../target/bench/blast"
@@ -34,7 +35,7 @@ ip addr add 10.9.0.1/24 dev va; ip link set va up; ip link set lo up
 nsenter -t $BPID -n -- ip addr add 10.9.0.2/24 dev vb
 nsenter -t $BPID -n -- ip link set vb up
 nsenter -t $BPID -n -- ip link set lo up
-COMMON="--insecure-static-key test --threads $THREADS"
+COMMON="--insecure-static-key test --threads $THREADS $EXTRA"
 "$BIN" test-mode --overlay fd00::1 --peer fd00::2 --peer-endpoint 10.9.0.2:4242 $COMMON 2>"$OUT/a.log" &
 A=$!
 # exec, so that $B and $S are the processes themselves, to measure and kill

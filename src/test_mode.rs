@@ -83,6 +83,17 @@ pub struct Args {
     /// Print worker counters every this many seconds.
     #[arg(long)]
     stats: Option<u64>,
+    /// The tunnel's AEAD: chacha20-poly1305 or aes-256-gcm. Both sides
+    /// must use the same.
+    #[arg(long, default_value = "chacha20-poly1305", value_parser = parse_aead)]
+    aead: AeadAlgorithm,
+}
+
+fn parse_aead(name: &str) -> Result<AeadAlgorithm, String> {
+    AeadAlgorithm::from_name(name).ok_or_else(|| {
+        let names: Vec<_> = AeadAlgorithm::ALL.iter().map(|a| a.name()).collect();
+        format!("unknown AEAD {name:?} (known: {})", names.join(", "))
+    })
 }
 
 /// Derive the key for packets sent from `from` to `to`.
@@ -150,7 +161,7 @@ pub fn run(args: Args) -> io::Result<()> {
         addresses: vec![args.peer.into()],
         routed: vec![],
         endpoint: args.peer_endpoint.into(),
-        algorithm: AeadAlgorithm::ChaCha20Poly1305,
+        algorithm: args.aead,
         send_key: derive_key(&args.insecure_static_key, args.overlay, args.peer),
         recv_key: derive_key(&args.insecure_static_key, args.peer, args.overlay),
         max_ciphertext_len: args.mtu as usize + TAG_LEN,
