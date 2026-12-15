@@ -35,7 +35,7 @@ use arrayvec::ArrayVec;
 use crossbeam_channel::Sender;
 
 use crate::dataplane::{
-    buffer::BufferPool,
+    buffer::{self, BufferPool},
     gro::{Coalescer, TunOffload},
     pipeline::{ControlEvent, Drainer, MessageMeta, Output, Work},
     table::TunnelTable,
@@ -217,7 +217,7 @@ pub fn handle_udp_work<'p>(work: Work<'_, 'p>, ctx: &mut RxContext<'_, 'p>) {
     ctx.stats.coalesced += gro.coalesced;
     ctx.received.flush(ctx.table);
     // return the receive buffers to their pool before waiting in the ring
-    drop(messages);
+    buffer::recycle(messages.into_iter().map(|m| m.buf));
     let forward = ctx.forward.take();
     pipeline.complete_drained(ticket, Some(output), forward, &mut RxDrainer::new(ctx));
 }

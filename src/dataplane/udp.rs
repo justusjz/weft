@@ -248,16 +248,19 @@ impl<'n, 'a> UdpInput<'n, 'a> {
     }
 
     fn refill(&mut self) {
-        for slot in self.bufs.iter_mut() {
-            while slot.is_none() {
-                *slot = self.pool.get();
-                if slot.is_none() {
-                    if self.stop.is_stopped() {
-                        return;
-                    }
-                    thread::sleep(BACKOFF);
-                }
+        loop {
+            let missing = self.bufs.iter().filter(|b| b.is_none()).count();
+            if missing == 0 {
+                return;
             }
+            let mut fresh = self.pool.get_many::<RECV_BATCH>(missing).into_iter();
+            for slot in self.bufs.iter_mut().filter(|b| b.is_none()) {
+                *slot = fresh.next();
+            }
+            if self.bufs.iter().all(Option::is_some) || self.stop.is_stopped() {
+                return;
+            }
+            thread::sleep(BACKOFF);
         }
     }
 

@@ -25,7 +25,7 @@ use std::{
 use arrayvec::ArrayVec;
 
 use crate::dataplane::{
-    buffer::BufferPool,
+    buffer::{Buffer, BufferPool},
     gro::TunOffload,
     pipeline::{
         MAX_MESSAGES, Message, MessageMeta, Output, Pipeline, PipelineProducer, Sink, Work,
@@ -134,7 +134,13 @@ pub struct TunInput<'n, 'a> {
     /// A packet that didn't fit into the previous work item anymore. The
     /// size of a TUN read is only known after reading it.
     carry: Option<Message<'a>>,
+    /// Buffers taken from the pool for the next reads, many at once: the
+    /// next one last.
+    spare: ArrayVec<Buffer<'a>, SPARE_BUFFERS>,
 }
+
+/// How many buffers a TUN input takes from its pool at once.
+const SPARE_BUFFERS: usize = 16;
 
 impl<'n, 'a> TunInput<'n, 'a> {
     pub fn new(
@@ -154,6 +160,7 @@ impl<'n, 'a> TunInput<'n, 'a> {
             work,
             stop,
             carry: None,
+            spare: ArrayVec::new(),
         }
     }
 
@@ -223,10 +230,17 @@ impl<'n, 'a> TunInput<'n, 'a> {
     /// (or we're stopped while waiting for a buffer).
     fn read(&mut self) -> io::Result<Option<Message<'a>>> {
         let mut buf = loop {
-            match self.pool.get() {
-                Some(buf) => break buf,
-                None if self.stop.is_stopped() => return Ok(None),
-                None => thread::sleep(BACKOFF),
+            if let Some(buf) = self.spare.pop() {
+                break buf;
+            }
+            // the pool's top buffer last, to be used first
+            self.spare = self.pool.get_many(SPARE_BUFFERS);
+            self.spare.reverse();
+            if self.spare.is_empty() {
+                if self.stop.is_stopped() {
+                    return Ok(None);
+                }
+                thread::sleep(BACKOFF);
             }
         };
         // without headers, put a zeroed one in front (see above)
@@ -240,6 +254,9 @@ impl<'n, 'a> TunInput<'n, 'a> {
             .device
             .read(&mut self.reader, &mut buf.spare_mut()[offset..])?
         else {
+            // nothing read: keep it for the next read (there's room, it
+            // came from here)
+            self.spare.push(buf);
             return Ok(None);
         };
         buf.spare_mut()[..offset].fill(0);

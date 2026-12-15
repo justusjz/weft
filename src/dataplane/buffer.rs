@@ -9,6 +9,12 @@
 //! stops reading until buffers come back, leaving it to the kernel to buffer
 //! or drop packets.
 //!
+//! The free buffers are a lock-free LIFO stack (`util::lifo`): the buffer
+//! returned last is reused first, so the buffers in use stay few and warm
+//! in caches and the TLB, and the pool's untouched buffers stay untouched
+//! (see `BufferPool::new`). `get_many` and `recycle` take and return many
+//! buffers with one atomic operation.
+//!
 //! Buffers refer to their pool by plain reference instead of reference
 //! counting, which would make every buffer handover touch a shared counter.
 //! The node owns its pools and runs its threads scoped to them
@@ -17,7 +23,9 @@
 
 use std::ops::{Deref, DerefMut};
 
-use crossbeam_queue::ArrayQueue;
+use arrayvec::ArrayVec;
+
+use crate::util::lifo::{Stack, Token};
 
 /// Size of a receive buffer: one UDP message (a GRO superpacket can be up
 /// to 64 KiB) or one TUN read (virtio-net header plus up to 64 KiB packet).
@@ -27,23 +35,19 @@ pub const RECV_BUF_SIZE: usize = 64 * 1024 + 64;
 pub const OUTPUT_BUF_SIZE: usize = 80 * 1024;
 
 pub struct BufferPool {
-    free: ArrayQueue<Box<[u8]>>,
+    free: Stack<Box<[u8]>>,
     buf_size: usize,
 }
 
 impl BufferPool {
     /// Allocate a pool of `count` buffers of `buf_size` bytes each.
     pub fn new(count: usize, buf_size: usize) -> BufferPool {
-        let pool = BufferPool {
-            free: ArrayQueue::new(count.max(1)),
-            buf_size,
-        };
-        for _ in 0..count {
+        BufferPool {
             // zeroed allocations of this size are usually backed by lazily
             // mapped zero pages, so unused buffers cost little memory
-            let _ = pool.free.push(vec![0u8; buf_size].into_boxed_slice());
+            free: Stack::new((0..count).map(|_| vec![0u8; buf_size].into_boxed_slice())),
+            buf_size,
         }
-        pool
     }
 
     /// A pool that lives for the rest of the process, for tests.
@@ -54,12 +58,26 @@ impl BufferPool {
 
     /// Take an empty buffer from the pool, or `None` if all are in use.
     pub fn get(&self) -> Option<Buffer<'_>> {
-        let data = self.free.pop()?;
-        Some(Buffer {
-            data: Some(data),
+        let (token, data) = self.free.pop()?;
+        Some(self.buffer(token, data))
+    }
+
+    /// Take up to `max` (at most `N`) empty buffers from the pool at once,
+    /// fewer if there aren't as many.
+    pub fn get_many<const N: usize>(&self, max: usize) -> ArrayVec<Buffer<'_>, N> {
+        self.free
+            .pop_many::<N>(max)
+            .into_iter()
+            .map(|(token, data)| self.buffer(token, data))
+            .collect()
+    }
+
+    fn buffer(&self, token: Token, data: Box<[u8]>) -> Buffer<'_> {
+        Buffer {
+            data: Some((token, data)),
             len: 0,
             pool: self,
-        })
+        }
     }
 
     /// The size of every buffer in this pool.
@@ -74,23 +92,38 @@ impl BufferPool {
     }
 }
 
+/// Return buffers to their pools, each run of buffers of the same pool at
+/// once (dropping them returns them one by one).
+pub fn recycle<'p>(buffers: impl IntoIterator<Item = Buffer<'p>>) {
+    let mut buffers = buffers.into_iter().peekable();
+    while let Some(first) = buffers.next() {
+        let pool = first.pool;
+        let run = std::iter::once(first)
+            .chain(std::iter::from_fn(|| {
+                buffers.next_if(|b| std::ptr::eq(b.pool, pool))
+            }))
+            .filter_map(|mut b| b.data.take());
+        pool.free.push_many(run);
+    }
+}
+
 /// A buffer from a `BufferPool`. Dereferences to its contents (`len`
 /// bytes); `spare_mut` exposes the whole capacity for receiving into.
 /// Returned to the pool on drop.
 pub struct Buffer<'p> {
-    /// Always `Some` until dropped.
-    data: Option<Box<[u8]>>,
+    /// Always `Some` until dropped (or recycled).
+    data: Option<(Token, Box<[u8]>)>,
     len: usize,
     pool: &'p BufferPool,
 }
 
 impl Buffer<'_> {
     fn data(&self) -> &[u8] {
-        self.data.as_deref().unwrap()
+        &self.data.as_ref().unwrap().1
     }
 
     fn data_mut(&mut self) -> &mut [u8] {
-        self.data.as_deref_mut().unwrap()
+        &mut self.data.as_mut().unwrap().1
     }
 
     pub fn capacity(&self) -> usize {
@@ -128,9 +161,8 @@ impl DerefMut for Buffer<'_> {
 
 impl Drop for Buffer<'_> {
     fn drop(&mut self) {
-        if let Some(data) = self.data.take() {
-            // can't fail: the queue has room for every buffer of the pool
-            let _ = self.pool.free.push(data);
+        if let Some((token, data)) = self.data.take() {
+            self.pool.free.push(token, data);
         }
     }
 }
@@ -208,5 +240,25 @@ mod tests {
             drop(tx);
         });
         assert_eq!(pool.available(), COUNT);
+    }
+
+    #[test]
+    fn many_at_once_and_last_in_first_out() {
+        let a = BufferPool::leaked(4, 16);
+        let b = BufferPool::leaked(2, 16);
+        let mut taken = a.get_many::<8>(8);
+        assert_eq!(taken.len(), 4);
+        assert_eq!(a.available(), 0);
+        let ptrs: Vec<*const u8> = taken.iter_mut().map(|t| t.spare_mut().as_ptr()).collect();
+        taken.extend(b.get_many::<1>(1));
+        // runs [a0, a1, a2], [b0], [a3]: a3 ends up on top, then a0
+        let a3 = taken.remove(3);
+        taken.push(a3);
+        recycle(taken);
+        assert_eq!((a.available(), b.available()), (2 + 2, 2));
+        let mut first = a.get().unwrap();
+        let mut second = a.get().unwrap();
+        assert_eq!(first.spare_mut().as_ptr(), ptrs[3]);
+        assert_eq!(second.spare_mut().as_ptr(), ptrs[0]);
     }
 }

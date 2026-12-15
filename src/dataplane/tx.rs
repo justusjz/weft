@@ -30,7 +30,7 @@ use arrayvec::ArrayVec;
 use crossbeam_channel::Sender;
 
 use crate::dataplane::{
-    buffer::BufferPool,
+    buffer::{self, BufferPool},
     pending::PendingTable,
     pipeline::{ControlEvent, MessageMeta, Output, Work},
     rx::VIRTIO_NET_HDR_LEN,
@@ -218,7 +218,7 @@ pub fn handle_tun_work<'p>(work: Work<'_, 'p>, ctx: &mut TxContext<'_, 'p>) {
         debug_assert!(matches!(message.meta, MessageMeta::Tun));
         process_tun_message(&mut message.buf, &mut output, ctx);
     }
-    drop(messages);
+    buffer::recycle(messages.into_iter().map(|m| m.buf));
     pipeline.complete_with_side(ticket, Some(output), ctx.side.take());
 }
 
