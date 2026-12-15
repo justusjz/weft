@@ -4,13 +4,14 @@
 //! sleeping receivers under a mutex), and not for another sender's
 //! half-done push either.
 //!
-//! Every sender (I/O thread) has a `crossbeam_queue::ArrayQueue` of its
-//! own. There, a pop can wait (spinning) for a push that has claimed its
-//! slot but not yet written the item, a copy of about 3 KiB; with a
-//! single sender per queue, that holds up only the sender's own items,
-//! which its preemption holds up anyway. (And a push can wait for a pop
-//! in progress, but only when the queue is full.) Workers take items from
-//! all queues, round robin.
+//! Every sender (I/O thread) has a queue of its own (`util::spmc`), into
+//! which it writes an item before publishing it, so a worker never finds a
+//! half-written item to wait for. (`crossbeam_queue::ArrayQueue`, used
+//! before, has its pop spin on a push that claimed its slot but hasn't yet
+//! written the item, about 3 KiB: a preempted sender then held up every
+//! worker that came by, not just its own items.) A sender can only be held
+//! up by a worker reading the slot it wants to write next, i.e. when its
+//! queue is full. Workers take items from all queues, round robin.
 //!
 //! A worker that finds every queue empty spins briefly, then goes to
 //! sleep: it sets its bit in `sleeping`, looks at the queues once more,
@@ -22,8 +23,9 @@
 //! before the park isn't lost either: the park then returns at once.
 //!
 //! The model in `tests::loom` checks this with every interleaving, on a
-//! stand-in queue with `ArrayQueue`'s guarantees (release on push, acquire
-//! on pop, nothing on an empty pop):
+//! stand-in queue with the guarantees of `util::spmc` (release on push,
+//! acquire on pop, nothing on an empty pop), which has models of its own:
+//! with the real queues, the model takes too long to check.
 //!
 //! ```text
 //! RUSTFLAGS="--cfg loom" cargo test --release --lib work_queue
@@ -57,9 +59,12 @@ use std::{
 };
 
 #[cfg(not(loom))]
-type Slots<T> = crossbeam_queue::ArrayQueue<T>;
+use super::spmc;
 #[cfg(loom)]
-type Slots<T> = tests::loom::Slots<T>;
+use tests::loom as spmc;
+
+/// A sender's queue: items, with when they were sent.
+type Queue<T> = Arc<spmc::Queue<(T, Instant)>>;
 
 /// The longest a worker sleeps without being woken.
 const PARK_TIMEOUT: Duration = Duration::from_millis(100);
@@ -72,7 +77,7 @@ const FULL_BACKOFF: Duration = Duration::from_micros(50);
 
 struct Shared<T> {
     /// Every sender's items, with when they were sent.
-    queues: Box<[Slots<(T, Instant)>]>,
+    queues: Box<[Queue<T>]>,
     /// One bit per worker: set while it sleeps, until it's claimed.
     sleeping: Box<[AtomicU64]>,
     /// The workers' threads, by index, set when they register.
@@ -89,7 +94,7 @@ struct Shared<T> {
 /// Sends items to the workers, through a queue of its own: one per thread.
 pub struct Sender<T> {
     shared: Arc<Shared<T>>,
-    queue: usize,
+    queue: spmc::Producer<(T, Instant)>,
 }
 
 /// The receiving end, before a worker thread registers with it
@@ -124,8 +129,10 @@ pub fn bounded<T>(
     senders: usize,
     workers: usize,
 ) -> (Vec<Sender<T>>, Receiver<T>) {
+    let (producers, queues): (Vec<_>, Vec<_>) =
+        (0..senders).map(|_| spmc::bounded(capacity)).unzip();
     let shared = Arc::new(Shared {
-        queues: (0..senders).map(|_| Slots::new(capacity)).collect(),
+        queues: queues.into(),
         sleeping: (0..workers.div_ceil(64))
             .map(|_| AtomicU64::new(0))
             .collect(),
@@ -136,7 +143,8 @@ pub fn bounded<T>(
         closed: AtomicBool::new(false),
         lost_wakeups: AtomicU64::new(0),
     });
-    let senders = (0..senders)
+    let senders = producers
+        .into_iter()
         .map(|queue| Sender {
             shared: shared.clone(),
             queue,
@@ -203,14 +211,14 @@ impl<T> Shared<T> {
 impl<T> Sender<T> {
     /// Send an item, and wake a worker if all are asleep. If the queue is
     /// full, wait for room.
-    pub fn send(&self, item: T) -> Result<(), SendError<T>> {
+    pub fn send(&mut self, item: T) -> Result<(), SendError<T>> {
         let s = &*self.shared;
         let mut stamped = (item, Instant::now());
         loop {
             if s.receivers.load(Ordering::Acquire) == 0 {
                 return Err(SendError(stamped.0));
             }
-            match s.queues[self.queue].push(stamped) {
+            match self.queue.push(stamped) {
                 Ok(()) => break,
                 Err(back) => {
                     stamped = back;
@@ -398,7 +406,7 @@ pub(crate) mod tests {
                 })
                 .collect();
             drop(rx);
-            for (s, tx) in txs.into_iter().enumerate() {
+            for (s, mut tx) in txs.into_iter().enumerate() {
                 scope.spawn(move || {
                     for i in 0..items {
                         tx.send(s * items + i).unwrap();
@@ -453,7 +461,7 @@ pub(crate) mod tests {
     #[test]
     fn workers_end_when_the_senders_do() {
         let (mut txs, rx) = bounded::<u32>(4, 2, 2);
-        let tx = txs.pop().unwrap();
+        let mut tx = txs.pop().unwrap();
         // a sender that never sends doesn't keep the workers either
         drop(txs);
         std::thread::scope(|scope| {
@@ -472,7 +480,7 @@ pub(crate) mod tests {
     #[cfg(not(loom))]
     #[test]
     fn no_receivers_give_the_item_back() {
-        let (txs, rx) = bounded::<u32>(4, 1, 1);
+        let (mut txs, rx) = bounded::<u32>(4, 1, 1);
         drop(rx);
         assert_eq!(txs[0].send(7).unwrap_err().into_inner(), 7);
     }
@@ -498,7 +506,7 @@ pub(crate) mod tests {
     #[test]
     fn the_safety_net_catches_a_lost_wakeup() {
         const ATTEMPTS: u32 = 10;
-        let (txs, rx) = bounded::<u32>(4, 1, 1);
+        let (mut txs, rx) = bounded::<u32>(4, 1, 1);
         let (results_tx, results) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -512,7 +520,8 @@ pub(crate) mod tests {
                     }
                 }
             });
-            let shared = &txs[0].shared;
+            let tx = &mut txs[0];
+            let shared = tx.shared.clone();
             for attempt in 0..ATTEMPTS {
                 let deadline = Instant::now() + Duration::from_secs(10);
                 while shared.sleeping[0].load(Ordering::Acquire) & 1 == 0 {
@@ -521,7 +530,7 @@ pub(crate) mod tests {
                 }
                 // pushed without the fence and wake-up of `send`
                 let sent = Instant::now();
-                shared.queues[0].push((attempt, sent)).unwrap();
+                tx.queue.push((attempt, sent)).unwrap();
                 let (item, lost) = results.recv().unwrap();
                 assert_eq!(item, Some(attempt));
                 if lost > 0 {
@@ -534,40 +543,59 @@ pub(crate) mod tests {
         });
     }
 
-    /// The model checked by loom, and the stand-in for `ArrayQueue`.
+    /// The model checked by loom, and the stand-in for `util::spmc`.
     #[cfg(loom)]
     pub(crate) mod loom {
         use std::sync::Mutex;
 
-        use loom::sync::atomic::AtomicUsize;
+        use loom::sync::{Arc, atomic::AtomicUsize};
         use std::sync::atomic::Ordering;
-
-        use super::super::bounded;
 
         const EMPTY: usize = 0;
         const WRITING: usize = 1;
         const FULL: usize = 2;
         const TAKING: usize = 3;
 
-        /// A bounded queue (not FIFO) with `ArrayQueue`'s guarantees and
+        /// A bounded queue (not FIFO) with `util::spmc`'s guarantees and
         /// no more: a push releases its item, a pop acquires it, an empty
         /// pop synchronizes with nothing. Loom sees only the states; the
         /// items are in std mutexes, which loom doesn't see (it runs one
         /// thread at a time), so they add no synchronization to the model.
-        pub struct Slots<T> {
+        pub struct Queue<T> {
             slots: Box<[(AtomicUsize, Mutex<Option<T>>)]>,
         }
 
-        impl<T> Slots<T> {
-            pub fn new(capacity: usize) -> Slots<T> {
-                Slots {
+        /// `util::spmc::bounded`'s interface.
+        pub fn bounded<T>(capacity: usize) -> (Producer<T>, Arc<Queue<T>>) {
+            let queue = Arc::new(Queue::new(capacity));
+            (
+                Producer {
+                    queue: queue.clone(),
+                },
+                queue,
+            )
+        }
+
+        pub struct Producer<T> {
+            queue: Arc<Queue<T>>,
+        }
+
+        impl<T> Producer<T> {
+            pub fn push(&mut self, item: T) -> Result<(), T> {
+                self.queue.push(item)
+            }
+        }
+
+        impl<T> Queue<T> {
+            fn new(capacity: usize) -> Queue<T> {
+                Queue {
                     slots: (0..capacity)
                         .map(|_| (AtomicUsize::new(EMPTY), Mutex::new(None)))
                         .collect(),
                 }
             }
 
-            pub fn push(&self, item: T) -> Result<(), T> {
+            fn push(&self, item: T) -> Result<(), T> {
                 for (state, value) in self.slots.iter() {
                     if state
                         .compare_exchange(EMPTY, WRITING, Ordering::Acquire, Ordering::Relaxed)
@@ -605,7 +633,7 @@ pub(crate) mod tests {
             let mut builder = loom::model::Builder::new();
             builder.preemption_bound = Some(3);
             builder.check(move || {
-                let (mut txs, rx) = bounded::<usize>(capacity, senders, workers);
+                let (mut txs, rx) = super::super::bounded::<usize>(capacity, senders, workers);
                 let (arrived_tx, arrived) = loom::sync::mpsc::channel();
                 let handles: Vec<_> = (0..workers)
                     .map(|_| {
@@ -621,11 +649,11 @@ pub(crate) mod tests {
                 drop(rx);
                 // the first sender is this thread, which keeps the queues
                 // open until everything arrived
-                let tx = txs.remove(0);
+                let mut tx = txs.remove(0);
                 let sending: Vec<_> = txs
                     .into_iter()
                     .enumerate()
-                    .map(|(s, tx)| {
+                    .map(|(s, mut tx)| {
                         loom::thread::spawn(move || {
                             for i in 0..items {
                                 tx.send((s + 1) * items + i).unwrap();
