@@ -37,7 +37,7 @@ def main():
             types[name][0] += (user - user0) / TICKS / secs * 100
             types[name][1] += (sys_ - sys0) / TICKS / secs * 100
             types[name][2] += 1
-        label = "A (sender)" if i == 0 else "B (receiver)"
+        label = "A (client)" if i == 0 else "B (server)"
         print(
             f"{label}: "
             + ", ".join(

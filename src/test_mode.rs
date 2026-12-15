@@ -25,7 +25,7 @@ use crate::dataplane::addressing::Addressing;
 use crate::dataplane::{
     aead::{AeadAlgorithm, KEY_LEN, TAG_LEN},
     buffer::{BufferPool, OUTPUT_BUF_SIZE, RECV_BUF_SIZE},
-    firewall::{Conntrack, PeerRules},
+    firewall::{Conntrack, PeerRules, Rules},
     pending::PendingTable,
     pipeline::Pipeline,
     table::TunnelTable,
@@ -87,6 +87,11 @@ pub struct Args {
     /// must use the same.
     #[arg(long, default_value = "chacha20-poly1305", value_parser = parse_aead)]
     aead: AeadAlgorithm,
+    /// The firewall: allow-all, or no-rules (like a node without rules:
+    /// nothing comes in but the replies to our connections, which takes
+    /// conntrack).
+    #[arg(long, default_value = "allow-all", value_parser = ["allow-all", "no-rules"])]
+    firewall: String,
 }
 
 fn parse_aead(name: &str) -> Result<AeadAlgorithm, String> {
@@ -165,8 +170,14 @@ pub fn run(args: Args) -> io::Result<()> {
         send_key: derive_key(&args.insecure_static_key, args.overlay, args.peer),
         recv_key: derive_key(&args.insecure_static_key, args.peer, args.overlay),
         max_ciphertext_len: args.mtu as usize + TAG_LEN,
-        // benchmarks: no firewall
-        rules: PeerRules::allow_all(),
+        rules: match args.firewall.as_str() {
+            "no-rules" => Rules::default().for_addresses(
+                &[args.peer.into()],
+                &[],
+                &PrefixSet::new([Prefix::host(args.overlay)]),
+            ),
+            _ => PeerRules::allow_all(),
+        },
         segments: vec![],
     }));
     let table = TunnelTable::new();
@@ -176,7 +187,8 @@ pub fn run(args: Args) -> io::Result<()> {
     let shared: &'static Shared = Box::leak(Box::new(Shared {
         table,
         relay: Default::default(),
-        conntrack: Conntrack::new(0, 0),
+        // as large as a node's (with no-rules, our connections are tracked)
+        conntrack: Conntrack::new(65_536, 4_096),
         pending: PendingTable::new(
             BufferPool::leaked(PENDING_BUFFERS, RECV_BUF_SIZE),
             PENDING_PER_PEER,

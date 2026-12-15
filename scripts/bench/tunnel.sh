@@ -15,8 +15,14 @@
 #   RUSTFLAGS="-C force-frame-pointers=yes" CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
 #
 # EXTRA_ARGS go to both instances, e.g. "--aead aes-256-gcm" (test mode's
-# default is ChaCha20-Poly1305). Both instances, sender and receiver share
-# this machine's cores, so many threads measure the machine as well.
+# default is ChaCha20-Poly1305); A_ARGS and B_ARGS from the environment to
+# one of them each. MODE=receive makes A's client pull from B's server
+# instead of sending to it, e.g. to have A's replies pass by conntrack:
+#
+#   MODE=receive A_ARGS="--firewall no-rules" unshare -Urn scripts/bench/tunnel.sh ...
+#
+# Both instances, client and server share this machine's cores, so many
+# threads measure the machine as well.
 set -e
 BIN=$(realpath "$1"); THREADS=${2:-1}; SECS=${3:-5}; PERF=${4:-0}; OUT=${5:-$(mktemp -d)}; EXTRA=${6:-}
 DIR=$(dirname "$(realpath "$0")")
@@ -36,16 +42,17 @@ nsenter -t $BPID -n -- ip addr add 10.9.0.2/24 dev vb
 nsenter -t $BPID -n -- ip link set vb up
 nsenter -t $BPID -n -- ip link set lo up
 COMMON="--insecure-static-key test --threads $THREADS $EXTRA"
-"$BIN" test-mode --overlay fd00::1 --peer fd00::2 --peer-endpoint 10.9.0.2:4242 $COMMON 2>"$OUT/a.log" &
+MODE=${MODE:-send}
+"$BIN" test-mode --overlay fd00::1 --peer fd00::2 --peer-endpoint 10.9.0.2:4242 $COMMON ${A_ARGS:-} 2>"$OUT/a.log" &
 A=$!
 # exec, so that $B and $S are the processes themselves, to measure and kill
-( exec nsenter -t $BPID -n -- "$BIN" test-mode --overlay fd00::2 --peer fd00::1 --peer-endpoint 10.9.0.1:4242 $COMMON 2>"$OUT/b.log" ) &
+( exec nsenter -t $BPID -n -- "$BIN" test-mode --overlay fd00::2 --peer fd00::1 --peer-endpoint 10.9.0.1:4242 $COMMON ${B_ARGS:-} 2>"$OUT/b.log" ) &
 B=$!
 sleep 1
 ( exec nsenter -t $BPID -n -- "$BLAST" server 5001 >"$OUT/server.log" ) &
 S=$!
 sleep 0.3
-"$BLAST" client fd00::2 5001 $((SECS + 2)) >"$OUT/client.log" &
+"$BLAST" client fd00::2 5001 $((SECS + 2)) "$MODE" >"$OUT/client.log" &
 C=$!
 # measure after a second of warm-up
 sleep 1
