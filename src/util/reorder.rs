@@ -37,14 +37,35 @@
 
 #![allow(unsafe_code)]
 
+// (`std`'s Arc even in the model: it's part of the interface)
 use std::{
-    cell::UnsafeCell,
     mem::MaybeUninit,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
 };
+
+#[cfg(loom)]
+use loom::{
+    cell::UnsafeCell,
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, fence},
+};
+#[cfg(not(loom))]
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, fence};
+
+/// `std`'s `UnsafeCell` with the interface of loom's, which checks every
+/// access of the model in `tests::loom` against the others.
+#[cfg(not(loom))]
+struct UnsafeCell<T>(std::cell::UnsafeCell<T>);
+
+#[cfg(not(loom))]
+impl<T> UnsafeCell<T> {
+    fn new(value: T) -> UnsafeCell<T> {
+        UnsafeCell(std::cell::UnsafeCell::new(value))
+    }
+
+    fn with_mut<R>(&self, f: impl FnOnce(*mut T) -> R) -> R {
+        f(self.0.get())
+    }
+}
 
 const EMPTY: u8 = 0;
 const READY: u8 = 1;
@@ -85,7 +106,8 @@ pub struct Ticket {
 }
 
 /// Source of ring IDs (an address could be reused after a ring is dropped).
-static NEXT_RING_ID: AtomicU64 = AtomicU64::new(0);
+/// Not part of the ring's synchronization, so `std`'s even in the model.
+static NEXT_RING_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The producer side of a ring. There is exactly one per ring, owned by the
 /// I/O thread of the corresponding input queue.
@@ -155,16 +177,18 @@ impl<T, S> ReorderRing<T, S> {
         assert_eq!(slot.state.load(Ordering::Relaxed), EMPTY, "slot in use");
         // SAFETY: we hold the unique ticket for this slot, and it is EMPTY,
         // so nobody else accesses the value.
-        unsafe { (*slot.value.get()).write(item) };
-        // SeqCst pairs with the SeqCst in `draining` handover below: either
-        // our CAS on `draining` succeeds, or the current drainer's re-check
-        // after releasing `draining` observes this READY.
-        slot.state.store(READY, Ordering::SeqCst);
+        slot.value.with_mut(|value| unsafe { (*value).write(item) });
+        // Release: the drainer that sees READY sees the value. The fence
+        // pairs with the drainer's after releasing `draining` (below):
+        // either our CAS on `draining` succeeds, or the current drainer's
+        // re-check after releasing it observes this READY.
+        slot.state.store(READY, Ordering::Release);
+        fence(Ordering::SeqCst);
 
         loop {
             if self
                 .draining
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
                 .is_err()
             {
                 // the current drainer will pick up our item
@@ -179,12 +203,14 @@ impl<T, S> ReorderRing<T, S> {
                 // and it lives only as long as this call of `emit`: `emit`
                 // can't keep it, and a `complete` from within `emit` can't
                 // get `draining` to make another one.
-                let state = unsafe { &mut *self.drain_state.get() };
-                emit(&mut drain, state);
+                self.drain_state
+                    .with_mut(|state| emit(&mut drain, unsafe { &mut *state }));
             }
-            self.draining.store(false, Ordering::SeqCst);
+            self.draining.store(false, Ordering::Release);
             // a completer may have made the head ready after our last check
-            // but before we released `draining`, and then given up
+            // but before we released `draining`, and then given up (the
+            // fence pairs with the completer's, see above)
+            fence(Ordering::SeqCst);
             if !self.head_ready() {
                 return;
             }
@@ -193,16 +219,18 @@ impl<T, S> ReorderRing<T, S> {
 
     fn head_ready(&self) -> bool {
         let head = self.head.load(Ordering::Relaxed);
-        self.slot(head).state.load(Ordering::SeqCst) == READY
+        self.slot(head).state.load(Ordering::Acquire) == READY
     }
 }
 
 impl<T, S> Drop for ReorderRing<T, S> {
     fn drop(&mut self) {
-        for slot in self.slots.iter_mut() {
-            if *slot.state.get_mut() == READY {
-                // SAFETY: READY means the value is initialized
-                unsafe { slot.value.get_mut().assume_init_drop() };
+        for slot in self.slots.iter() {
+            if slot.state.load(Ordering::Relaxed) == READY {
+                // SAFETY: READY means the value is initialized, and with
+                // `&mut self`, nobody else accesses it
+                slot.value
+                    .with_mut(|value| unsafe { (*value).assume_init_drop() });
             }
         }
     }
@@ -221,11 +249,13 @@ impl<T, S> Iterator for Drain<'_, T, S> {
             // only the drainer modifies head, so Relaxed is fine for reading it
             let head = self.ring.head.load(Ordering::Relaxed);
             let slot = self.ring.slot(head);
-            if slot.state.load(Ordering::SeqCst) != READY {
+            if slot.state.load(Ordering::Acquire) != READY {
                 return None;
             }
             // SAFETY: READY means initialized, and only the drainer reads it
-            let item = unsafe { (*slot.value.get()).assume_init_read() };
+            let item = slot
+                .value
+                .with_mut(|value| unsafe { (*value).assume_init_read() });
             slot.state.store(EMPTY, Ordering::Relaxed);
             // Release: the producer may reuse this slot once it observes the
             // new head, which must happen after we took the value out
@@ -256,7 +286,7 @@ impl<T, S> Producer<T, S> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
     use std::sync::Mutex;
@@ -487,5 +517,108 @@ mod tests {
 
         let expected: Vec<u64> = (0..ITEMS).filter(|v| v % 7 != 3).collect();
         assert_eq!(*out.lock().unwrap(), expected);
+    }
+}
+
+/// Every interleaving of a few completers (with a preemption bound), with
+/// loom checking each access to the slots' values and the drainer's state
+/// against the others:
+///
+/// RUSTFLAGS="--cfg loom" cargo test --release --lib reorder
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use super::*;
+    use loom::{sync::atomic::AtomicUsize, thread};
+
+    /// Records what the drainers emit, in its state: checks the order, and
+    /// counts in `emitted` (for the end).
+    fn emit(
+        emitted: &AtomicUsize,
+    ) -> impl FnMut(&mut Drain<'_, u64, Vec<u64>>, &mut Vec<u64>) + '_ {
+        move |drain, state| {
+            for item in drain {
+                assert_eq!(item, state.len() as u64, "out of order");
+                state.push(item);
+                emitted.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn model(f: impl Fn() + Sync + Send + 'static) {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(f);
+    }
+
+    /// `items` tickets, each completed on its own thread (`None` for the
+    /// odd ones' drops, which are emitted as nothing but still in order).
+    #[test]
+    fn completers_at_once() {
+        model(|| {
+            let (ring, mut producer) = ReorderRing::with_state(4, Vec::new());
+            let emitted = Arc::new(AtomicUsize::new(0));
+            let threads: Vec<_> = (0..3u64)
+                .map(|i| {
+                    let ticket = producer.reserve().unwrap();
+                    let (ring, emitted) = (ring.clone(), emitted.clone());
+                    thread::spawn(move || ring.complete(ticket, Some(i), emit(&emitted)))
+                })
+                .collect();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            assert_eq!(emitted.load(Ordering::Relaxed), 3, "not all emitted");
+        });
+    }
+
+    /// A ring of one slot, reused: the second ticket is only handed out
+    /// once the first was drained, on another thread, and the second
+    /// value's write must not race with the first's read.
+    #[test]
+    fn a_slot_is_reused() {
+        model(|| {
+            let (ring, mut producer) = ReorderRing::with_state(1, Vec::new());
+            let emitted = Arc::new(AtomicUsize::new(0));
+            let first = producer.reserve().unwrap();
+            let thread = {
+                let (ring, emitted) = (ring.clone(), emitted.clone());
+                thread::spawn(move || ring.complete(first, Some(0), emit(&emitted)))
+            };
+            let second = loop {
+                match producer.reserve() {
+                    Some(ticket) => break ticket,
+                    None => thread::yield_now(),
+                }
+            };
+            ring.complete(second, Some(1), emit(&emitted));
+            thread.join().unwrap();
+            assert_eq!(emitted.load(Ordering::Relaxed), 2, "not all emitted");
+        });
+    }
+
+    /// A dropped item between two others, and an item left in the ring
+    /// when it's dropped (which `Drop` must free, after the threads).
+    #[test]
+    fn drops_and_leftovers() {
+        model(|| {
+            let (ring, mut producer) = ReorderRing::with_state(4, Vec::new());
+            let emitted = Arc::new(AtomicUsize::new(0));
+            let tickets: Vec<_> = (0..3).map(|_| producer.reserve().unwrap()).collect();
+            let [a, b, c] = <[Ticket; 3]>::try_from(tickets).unwrap();
+            let thread = {
+                let (ring, emitted) = (ring.clone(), emitted.clone());
+                thread::spawn(move || ring.complete(c, Some(1), emit(&emitted)))
+            };
+            ring.complete(b, None, emit(&emitted));
+            ring.complete(a, Some(0), emit(&emitted));
+            thread.join().unwrap();
+            assert_eq!(emitted.load(Ordering::Relaxed), 2, "not all emitted");
+            // a value left behind: ticket 3 completed, never drained
+            // (ticket 4 isn't), so Drop frees it
+            let _stuck = producer.reserve().unwrap();
+            let left = producer.reserve().unwrap();
+            ring.complete(left, Some(4), |_, _| {});
+            std::mem::forget(_stuck);
+        });
     }
 }
