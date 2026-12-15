@@ -118,9 +118,8 @@ pub fn generate() -> (SecretKey, Vec<u8>) {
 pub fn encapsulate(
     public_key: &[u8],
 ) -> Result<(Vec<u8>, Zeroizing<[u8; SHARED_SECRET_LEN]>), Invalid> {
-    if public_key.len() != PUBLIC_KEY_LEN {
-        return Err(Invalid);
-    }
+    // (the size, by type, for the C code)
+    let public_key: &[u8; PUBLIC_KEY_LEN] = public_key.try_into().map_err(|_| Invalid)?;
     let mut ciphertext = vec![0u8; CIPHERTEXT_LEN];
     let mut secret = Zeroizing::new([0u8; SHARED_SECRET_LEN]);
     // SAFETY: the buffers have the sizes the C code expects
@@ -150,9 +149,7 @@ fn decapsulate_with(
     secret_key: &SecretKey,
     ciphertext: &[u8],
 ) -> Result<Zeroizing<[u8; SHARED_SECRET_LEN]>, Invalid> {
-    if ciphertext.len() != CIPHERTEXT_LEN {
-        return Err(Invalid);
-    }
+    let ciphertext: &[u8; CIPHERTEXT_LEN] = ciphertext.try_into().map_err(|_| Invalid)?;
     let mut secret = Zeroizing::new([0u8; SHARED_SECRET_LEN]);
     // SAFETY: the buffers have the sizes the C code expects
     // (CRYPTO_BYTES, CRYPTO_CIPHERTEXTBYTES, CRYPTO_SECRETKEYBYTES)

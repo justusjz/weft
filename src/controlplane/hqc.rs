@@ -98,9 +98,9 @@ impl Build {
         self,
         public_key: &[u8],
     ) -> Result<(Vec<u8>, Zeroizing<[u8; SHARED_SECRET_LEN]>), Invalid> {
-        if public_key.len() != PUBLIC_KEY_LEN
-            || public_key[PUBLIC_KEY_PADDING_BYTE] & PADDING_MASK != 0
-        {
+        // (the size, by type, for the C code)
+        let public_key: &[u8; PUBLIC_KEY_LEN] = public_key.try_into().map_err(|_| Invalid)?;
+        if public_key[PUBLIC_KEY_PADDING_BYTE] & PADDING_MASK != 0 {
             return Err(Invalid);
         }
         let mut ciphertext = vec![0u8; CIPHERTEXT_LEN];
@@ -128,9 +128,8 @@ impl Build {
         secret_key: &SecretKey,
         ciphertext: &[u8],
     ) -> Result<Zeroizing<[u8; SHARED_SECRET_LEN]>, Invalid> {
-        if ciphertext.len() != CIPHERTEXT_LEN
-            || ciphertext[CIPHERTEXT_PADDING_BYTE] & PADDING_MASK != 0
-        {
+        let ciphertext: &[u8; CIPHERTEXT_LEN] = ciphertext.try_into().map_err(|_| Invalid)?;
+        if ciphertext[CIPHERTEXT_PADDING_BYTE] & PADDING_MASK != 0 {
             return Err(Invalid);
         }
         let mut secret = Zeroizing::new([0u8; SHARED_SECRET_LEN]);
