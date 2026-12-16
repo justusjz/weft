@@ -629,12 +629,11 @@ impl Harness {
                 }
                 let kind = r.u8();
                 let arg = r.u8();
-                let blocked = self.sim.nodes[self.node(arg)]
+                let blocked = *self.sim.nodes[self.node(arg)]
                     .control
                     .identity
                     .certificate
-                    .id()
-                    .clone();
+                    .id();
                 let unix = self.sim.nodes[i].control.unix(now);
                 self.modified[i] = true;
                 self.sim.reload(i, false, |s| match kind % 8 {
@@ -649,7 +648,7 @@ impl Harness {
                         };
                     }
                     3 => {
-                        s.psk = (arg % 3 != 0).then_some(arg % 3);
+                        s.psk = (!arg.is_multiple_of(3)).then_some(arg % 3);
                         s.accepted_psks = if arg & 4 != 0 { vec![1, 2] } else { vec![] };
                         s.require_psk = arg & 8 != 0;
                     }
@@ -718,7 +717,7 @@ impl Harness {
             },
             1 => Message::Query {
                 overlay: self.overlay(r.u8()),
-                connect: r.u8() % 2 == 0,
+                connect: r.u8().is_multiple_of(2),
             },
             2 => Message::Answer {
                 overlay: self.overlay(r.u8()),
@@ -730,7 +729,7 @@ impl Harness {
                 overlay: self.overlay(r.u8()),
                 addrs: addrs(r, self),
                 relays: overlays(r, self),
-                connect: r.u8() % 2 == 0,
+                connect: r.u8().is_multiple_of(2),
             },
             4 => Message::RelayRegister,
             5 => Message::NotARelay,
