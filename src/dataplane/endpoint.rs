@@ -5,6 +5,7 @@
 use std::{
     fmt,
     net::{IpAddr, Ipv6Addr, SocketAddr},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 /// A peer's UDP address, and which of our addresses its packets arrive at.
@@ -39,6 +40,17 @@ impl From<SocketAddr> for UdpEndpoint {
 /// never comes to mean another connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct StreamId(pub u64);
+
+/// Hands out `StreamId`s, to the WebSocket thread (accepted connections)
+/// and the control thread (connections it asks for).
+#[derive(Default, Debug)]
+pub struct StreamIds(AtomicU64);
+
+impl StreamIds {
+    pub fn next(&self) -> StreamId {
+        StreamId(self.0.fetch_add(1, Ordering::Relaxed))
+    }
+}
 
 impl fmt::Display for StreamId {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {

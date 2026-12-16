@@ -1130,6 +1130,8 @@ impl<'n, 'a> Control<'n, 'a> {
                 self.handle_handshake_packet(src, &packet, now)
             }
             ControlEvent::NeedTunnel { overlay } => self.need_tunnel(overlay, now),
+            // its paths are dropped once WebSocket paths are used (next step)
+            ControlEvent::StreamClosed { .. } => {}
             ControlEvent::Message { tunnel, message } => {
                 self.handle_message_event(TunnelId::from_raw(tunnel), &message, now)
             }

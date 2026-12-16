@@ -19,6 +19,7 @@ pub mod eventfd;
 pub mod process;
 #[cfg(not(target_os = "android"))]
 pub mod signals;
+pub mod stream;
 pub mod system;
 #[cfg(not(target_os = "android"))]
 pub mod terminal;

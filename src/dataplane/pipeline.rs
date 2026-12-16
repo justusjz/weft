@@ -8,7 +8,7 @@
 //! a reorder ring, plus the sink its drainer writes to. Results from the
 //! UDP input go to TUN and vice versa.
 
-use crate::dataplane::endpoint::{Direct, Endpoint};
+use crate::dataplane::endpoint::{Direct, Endpoint, StreamId};
 use std::{
     net::{Ipv6Addr, SocketAddr},
     sync::Arc,
@@ -83,6 +83,8 @@ pub enum ControlEvent {
         quote: Vec<u8>,
         local: bool,
     },
+    /// A WebSocket connection closed: it's no path anymore.
+    StreamClosed { id: StreamId },
     /// Packets for this overlay address are waiting in the pending table,
     /// but there is no tunnel yet. Sent once per new pending entry.
     NeedTunnel { overlay: Ipv6Addr },
@@ -480,9 +482,9 @@ impl<'a> Pipeline<'a> {
                     _ => Some(main),
                 }
             });
-            self.sink.write(&mut mains, main_streams.as_deref_mut());
+            self.sink.write(&mut mains, main_streams);
             if let (Some(side), Some(sink)) = (drainer.side(), &self.side) {
-                sink.write(&mut std::iter::once(side), side_streams.as_deref_mut());
+                sink.write(&mut std::iter::once(side), side_streams);
             }
         });
     }
