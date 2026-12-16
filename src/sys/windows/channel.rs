@@ -482,7 +482,10 @@ mod tests {
         other.send_to(b"hello", address).unwrap();
         let mut buffer = [0; 16];
         let (len, from) = theirs.recv_from(&mut buffer).unwrap();
-        assert_eq!((&buffer[..len], from), (&b"hello"[..], other.local_addr().unwrap()));
+        assert_eq!(
+            (&buffer[..len], from),
+            (&b"hello"[..], other.local_addr().unwrap())
+        );
         // a description that isn't one
         let mut bad = vec![0, 0, 0, 1, 0, 0, 0, 1, KIND_SOCKET];
         bad.extend_from_slice(&[0; PROTOCOL_INFO_LEN]);

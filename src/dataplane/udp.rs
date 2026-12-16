@@ -339,10 +339,7 @@ impl<'n, 'a> UdpInput<'n, 'a> {
                 },
             });
         }
-        if !messages.is_empty() && !self.send_work(messages) {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(messages.is_empty() || self.send_work(messages))
     }
 
     /// Wait until the socket is readable, or we're stopped. Errors that

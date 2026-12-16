@@ -30,7 +30,7 @@ impl ControlBuffer {
 
     /// For `msg_control` when sending `len` bytes of control messages:
     /// null if there are none (FreeBSD refuses a buffer of 0 bytes).
-    pub fn to_send(&mut self, len: usize) -> *mut libc::c_void {
+    pub fn send_ptr(&mut self, len: usize) -> *mut libc::c_void {
         if len == 0 {
             std::ptr::null_mut()
         } else {
@@ -211,8 +211,8 @@ mod tests {
         let mut buffer = ControlBuffer::default();
         let len = write_control(&mut buffer, &[]);
         assert_eq!(len, 0);
-        assert!(buffer.to_send(len).is_null());
+        assert!(buffer.send_ptr(len).is_null());
         let len = write_control(&mut buffer, &[(1, 2, bytes(&[3]))]);
-        assert!(!buffer.to_send(len).is_null());
+        assert!(!buffer.send_ptr(len).is_null());
     }
 }

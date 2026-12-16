@@ -24,7 +24,7 @@ use std::sync::atomic::Ordering;
 const SLOT_BITS: u64 = 64;
 /// Total replay window size in packets. Must be a multiple of `SLOT_BITS`.
 const WINDOW_SIZE: u64 = 4096;
-const _: () = assert!(WINDOW_SIZE % SLOT_BITS == 0);
+const _: () = assert!(WINDOW_SIZE.is_multiple_of(SLOT_BITS));
 /// The number of slots the replay window has.
 const SLOTS: usize = (WINDOW_SIZE / SLOT_BITS) as usize;
 

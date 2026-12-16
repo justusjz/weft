@@ -366,7 +366,7 @@ pub fn send_batch(socket: &UdpSocket, msgs: &[SendMsg]) -> io::Result<usize> {
             cmsgs.push((libc::IPPROTO_IPV6, libc::IPV6_PKTINFO, info));
         }
         let len = write_control(&mut controls[i], &cmsgs);
-        hdr.msg_control = controls[i].to_send(len);
+        hdr.msg_control = controls[i].send_ptr(len);
         hdr.msg_controllen = len as _;
     }
     loop {

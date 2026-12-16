@@ -1019,11 +1019,11 @@ fn finish_checksum(packet: &mut [u8], start: usize, offset: usize) -> bool {
     let initial = u16::from_be_bytes([packet[at], packet[at + 1]]);
     packet[at..at + 2].fill(0);
     let mut sum = u64::from(initial);
-    let mut chunks = packet[start..].chunks_exact(2);
-    for pair in &mut chunks {
-        sum += u64::from(u16::from_be_bytes([pair[0], pair[1]]));
+    let (pairs, rest) = packet[start..].as_chunks::<2>();
+    for &pair in pairs {
+        sum += u64::from(u16::from_be_bytes(pair));
     }
-    if let [last] = chunks.remainder() {
+    if let [last] = rest {
         sum += u64::from(*last) << 8;
     }
     while sum > 0xffff {
@@ -1200,11 +1200,11 @@ mod tests {
 
     /// Ones' complement sum, for building and verifying checksums.
     fn sum16(data: &[u8], mut sum: u64) -> u64 {
-        let mut chunks = data.chunks_exact(2);
-        for pair in &mut chunks {
-            sum += u64::from(u16::from_be_bytes([pair[0], pair[1]]));
+        let (pairs, rest) = data.as_chunks::<2>();
+        for &pair in pairs {
+            sum += u64::from(u16::from_be_bytes(pair));
         }
-        if let [last] = chunks.remainder() {
+        if let [last] = rest {
             sum += u64::from(*last) << 8;
         }
         sum

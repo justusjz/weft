@@ -34,6 +34,8 @@ impl Prefix {
         self.addr
     }
 
+    // the prefix length, not a collection's: no `is_empty`
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> u8 {
         self.len
     }

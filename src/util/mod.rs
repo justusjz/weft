@@ -5,9 +5,9 @@ pub mod log_limit;
 pub mod prefix;
 pub mod reorder;
 pub mod replay;
-pub mod spmc;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod ring_writers;
+pub mod spmc;
 pub mod stop;
 pub mod work_queue;
 // used by the WebSocket paths, which are being built (branch websocket)

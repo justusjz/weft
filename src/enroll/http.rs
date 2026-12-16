@@ -36,7 +36,6 @@ pub struct Request {
     /// The client's address: the connection's, or with `forwarded`, the
     /// last one in `X-Forwarded-For`.
     pub ip: IpAddr,
-    pub content_type: Option<String>,
 }
 
 #[derive(Debug)]
@@ -220,7 +219,6 @@ fn read_request(
                     target: parsed.path.unwrap_or_default().to_owned(),
                     body: Vec::new(),
                     ip,
-                    content_type: header("content-type").map(str::to_owned),
                 };
                 let mut body = buffer[head..].to_vec();
                 if body.len() > length {

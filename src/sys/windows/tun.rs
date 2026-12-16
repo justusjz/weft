@@ -183,7 +183,7 @@ fn open_device(guid: &GUID) -> io::Result<OwnedHandle> {
         // SAFETY: a live list and device
         let key =
             unsafe { SetupDiOpenDevRegKey(set.0, &info, DICS_FLAG_GLOBAL, 0, DIREG_DRV, KEY_READ) };
-        if key == INVALID_HANDLE_VALUE as _ {
+        if std::ptr::eq(key, INVALID_HANDLE_VALUE as _) {
             continue;
         }
         let mut value = [0u16; 64];

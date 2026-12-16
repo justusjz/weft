@@ -488,6 +488,8 @@ fn random_id() -> [u8; 8] {
     }
 }
 
+// one per handshake in flight: boxing the initiator would save little
+#[allow(clippy::large_enum_variant)]
 enum Role {
     Initiating {
         initiator: Option<Initiator>,
@@ -3062,10 +3064,10 @@ impl<'n, 'a> Control<'n, 'a> {
         let path = pmtu.paths.last_mut().unwrap();
         path.mtu.set_max(max);
         let mut changed = false;
-        if path.mtu.round_done(now) {
-            if let Some((RoundResult::Answered, limit_changed)) = path.mtu.finish_round(now) {
-                changed = limit_changed;
-            }
+        if path.mtu.round_done(now)
+            && let Some((RoundResult::Answered, limit_changed)) = path.mtu.finish_round(now)
+        {
+            changed = limit_changed;
         }
         let before = path.mtu.limit();
         let probes = path.mtu.poll(now, active, &mut self.next_probe_seq);
@@ -3934,10 +3936,10 @@ impl<'n, 'a> Control<'n, 'a> {
                 addrs.push(addr);
             }
         };
-        if let Some(endpoint) = self.shared.table.with_overlay(&overlay, |t| t.endpoint()) {
-            if let Some(remote) = endpoint.remote() {
-                add(remote);
-            }
+        if let Some(endpoint) = self.shared.table.with_overlay(&overlay, |t| t.endpoint())
+            && let Some(remote) = endpoint.remote()
+        {
+            add(remote);
         }
         for &addr in self
             .records
@@ -4352,12 +4354,12 @@ impl<'n, 'a> Control<'n, 'a> {
                 }
 
                 // keepalive: data received, but we've been silent
-                if t.last_rx_data() > t.last_tx() && tick >= t.last_tx() + keepalive {
-                    if let Some(mut output) = Output::new(self.shared.output_pool)
-                        && seal_payload(&self.shared.table, &t, &[], &mut output, tick)
-                    {
-                        self.io.send_data(output);
-                    }
+                if t.last_rx_data() > t.last_tx()
+                    && tick >= t.last_tx() + keepalive
+                    && let Some(mut output) = Output::new(self.shared.output_pool)
+                    && seal_payload(&self.shared.table, &t, &[], &mut output, tick)
+                {
+                    self.io.send_data(output);
                 }
 
                 // rekey: the initiator, shortly before the end, if used;

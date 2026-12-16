@@ -385,11 +385,11 @@ mod tests {
     }
 
     fn sum16(data: &[u8], mut sum: u64) -> u64 {
-        let mut chunks = data.chunks_exact(2);
-        for pair in &mut chunks {
-            sum += u64::from(u16::from_be_bytes([pair[0], pair[1]]));
+        let (pairs, rest) = data.as_chunks::<2>();
+        for &pair in pairs {
+            sum += u64::from(u16::from_be_bytes(pair));
         }
-        if let [last] = chunks.remainder() {
+        if let [last] = rest {
             sum += u64::from(*last) << 8;
         }
         sum
@@ -409,7 +409,7 @@ mod tests {
             t[2..4].copy_from_slice(&2000u16.to_be_bytes());
             t[4..8].copy_from_slice(&self.seq.to_be_bytes());
             t[8..12].copy_from_slice(&77u32.to_be_bytes());
-            t[12] = ((20 + self.options.len()) / 4 << 4) as u8;
+            t[12] = (((20 + self.options.len()) / 4) << 4) as u8;
             t[13] = self.flags;
             t[14..16].copy_from_slice(&500u16.to_be_bytes());
             t.extend_from_slice(&self.options);

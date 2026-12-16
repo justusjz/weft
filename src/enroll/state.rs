@@ -41,8 +41,8 @@ pub enum Loaded {
         new_key: Option<SigningKey>,
         bundle: SignedBundle,
     },
-    /// The server removed the device: the bundle that said so.
-    Removed(SignedBundle),
+    /// The server removed the device (the stored bundle says so).
+    Removed,
 }
 
 fn invalid(msg: String) -> io::Error {
@@ -108,7 +108,7 @@ pub fn load(dir: &Path) -> io::Result<Loaded> {
     let bundle =
         decode_bundle(&text).map_err(|e| invalid(format!("{}: {e}", bundle_path.display())))?;
     let Some(network) = &bundle.bundle().network else {
-        return Ok(Loaded::Removed(bundle));
+        return Ok(Loaded::Removed);
     };
     // the stored bundle must still pass the checks it passed when stored
     let certified = &network.certificate.tbs().public_key;
@@ -362,7 +362,7 @@ mod tests {
         assert!(!path(&dir, NEW_KEY).exists());
 
         store_bundle(&dir, &bundle(&ca, &newer, 4, true)).unwrap();
-        assert!(matches!(load(&dir).unwrap(), Loaded::Removed(_)));
+        assert!(matches!(load(&dir).unwrap(), Loaded::Removed));
         assert!(!path(&dir, KEY).exists());
         fs::remove_dir_all(&dir).unwrap();
     }

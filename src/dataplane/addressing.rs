@@ -120,7 +120,7 @@ impl Addressing {
     }
 
     /// Only our own addresses: no routes, nothing served.
-    #[cfg_attr(fuzzing, allow(dead_code))]
+    #[cfg(any(test, all(feature = "insecure-test-mode", target_os = "linux")))]
     pub fn own(own: PrefixSet) -> Addressing {
         Addressing::new(own, PrefixSet::default(), Routes::default())
     }

@@ -168,7 +168,7 @@ impl<'a> Packet<'a> {
         }
     }
 
-    pub fn to_vec(&self) -> Vec<u8> {
+    pub fn to_vec(self) -> Vec<u8> {
         let mut out = Vec::with_capacity(MAX_PACKET_LEN);
         self.encode(&mut out);
         out

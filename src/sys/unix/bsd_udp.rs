@@ -402,7 +402,7 @@ fn send_one(socket: &UdpSocket, ipv4: bool, msg: &SendMsg) -> io::Result<()> {
     }
     let mut control = ControlBuffer::default();
     let len = write_control(&mut control, &cmsgs);
-    hdr.msg_control = control.to_send(len);
+    hdr.msg_control = control.send_ptr(len);
     hdr.msg_controllen = len as _;
     loop {
         // SAFETY: `hdr` points to live buffers of the given sizes (name, the

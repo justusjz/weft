@@ -217,6 +217,7 @@ impl<D: Directory> Server<D> {
     }
 
     /// The audit log: when, and what.
+    #[cfg(test)]
     pub fn audit(&self) -> &[(u64, String)] {
         &self.audit
     }

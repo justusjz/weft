@@ -17,7 +17,7 @@ const ICMPV4_DESTINATION_UNREACHABLE: u8 = 3;
 const ICMPV4_FRAGMENTATION_NEEDED: u8 = 4;
 const ICMPV4_ADMINISTRATIVELY_PROHIBITED: u8 = 13;
 
-use crate::dataplane::segment::checksum;
+use crate::dataplane::segment::{checksum, pseudo_header_sum};
 
 const IPV6_HEADER_LEN: usize = 40;
 const IPV4_HEADER_LEN: usize = 20;
@@ -114,17 +114,9 @@ fn error(original: &[u8], kind: u8, code: u8, field: u32) -> Vec<u8> {
     icmp[4..8].copy_from_slice(&field.to_be_bytes());
     icmp[ICMP_HEADER_LEN..].copy_from_slice(&original[..quoted]);
     // checksum over the pseudo-header and the ICMP message
-    let mut sum: u64 = packet[8..40]
-        .chunks_exact(2)
-        .chain(packet[IPV6_HEADER_LEN..].chunks(2))
-        .map(|w| u64::from(u16::from_be_bytes([w[0], *w.get(1).unwrap_or(&0)])))
-        .sum();
-    sum += icmp_len as u64 + u64::from(NEXT_ICMPV6);
-    while sum > 0xffff {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    packet[IPV6_HEADER_LEN + 2..IPV6_HEADER_LEN + 4]
-        .copy_from_slice(&(!(sum as u16)).to_be_bytes());
+    let pseudo = pseudo_header_sum(&packet, NEXT_ICMPV6, icmp_len);
+    let sum = checksum(&packet[IPV6_HEADER_LEN..], pseudo.into());
+    packet[IPV6_HEADER_LEN + 2..IPV6_HEADER_LEN + 4].copy_from_slice(&sum.to_be_bytes());
     packet
 }
 
@@ -141,16 +133,8 @@ mod tests {
     }
 
     fn checksum_valid(packet: &[u8]) -> bool {
-        let mut sum: u64 = packet[8..40]
-            .chunks_exact(2)
-            .chain(packet[40..].chunks(2))
-            .map(|w| u64::from(u16::from_be_bytes([w[0], *w.get(1).unwrap_or(&0)])))
-            .sum();
-        sum += (packet.len() - 40) as u64 + 58;
-        while sum > 0xffff {
-            sum = (sum & 0xffff) + (sum >> 16);
-        }
-        sum == 0xffff
+        let pseudo = pseudo_header_sum(packet, 58, packet.len() - 40);
+        checksum(&packet[40..], pseudo.into()) == 0
     }
 
     #[test]

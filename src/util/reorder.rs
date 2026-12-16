@@ -94,6 +94,7 @@ pub struct ReorderRing<T, S = ()> {
 // `draining`) after observing READY. The drain state is only accessed by the
 // drainer, too. Values and the state move between threads, so T, S: Send.
 unsafe impl<T: Send, S: Send> Send for ReorderRing<T, S> {}
+// SAFETY: as for Send
 unsafe impl<T: Send, S: Send> Sync for ReorderRing<T, S> {}
 
 /// A reserved position in a ring. Must be passed to `complete` exactly once.

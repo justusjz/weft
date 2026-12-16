@@ -2694,7 +2694,10 @@ mod tests {
             Err(Verdict::Drop)
         );
         // so do other ports, and other rules
-        assert_eq!(check(&segment(81, 40000, TCP_ACK), &rules, &mut run), Err(Verdict::Drop));
+        assert_eq!(
+            check(&segment(81, 40000, TCP_ACK), &rules, &mut run),
+            Err(Verdict::Drop)
+        );
         connect();
         assert_eq!(check(&ack, &rules, &mut run), reply);
         forget();
@@ -2707,7 +2710,10 @@ mod tests {
             let mut run = InboundRun::default();
             assert_eq!(check(&ack, &rules, &mut run), reply);
             forget();
-            assert_eq!(check(&segment(80, 40000, flags), &rules, &mut run), Err(Verdict::Drop));
+            assert_eq!(
+                check(&segment(80, 40000, flags), &rules, &mut run),
+                Err(Verdict::Drop)
+            );
             assert_eq!(check(&ack, &rules, &mut run), Err(Verdict::Drop));
         }
 

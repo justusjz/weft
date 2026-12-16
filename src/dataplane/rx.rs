@@ -354,7 +354,8 @@ pub(crate) fn handle_datagram(
         if tunnel.endpoint() != src {
             tunnel.set_endpoint(src);
         }
-        Ok(deliver(tunnel, payload, ce, output, gro, ctx))
+        deliver(tunnel, payload, ce, output, gro, ctx);
+        Ok(())
     });
     match result {
         // the tunnel may still be in the making: the initiator sends right
@@ -1358,8 +1359,10 @@ mod tests {
     fn ipv4_checksum_valid(p: &[u8]) -> bool {
         let header_len = usize::from(p[0] & 0x0f) * 4;
         let mut sum: u32 = p[..header_len]
-            .chunks_exact(2)
-            .map(|w| u32::from(u16::from_be_bytes([w[0], w[1]])))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&w| u32::from(u16::from_be_bytes(w)))
             .sum();
         while sum > 0xffff {
             sum = (sum & 0xffff) + (sum >> 16);

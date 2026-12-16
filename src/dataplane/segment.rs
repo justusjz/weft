@@ -121,8 +121,8 @@ pub fn set_ipv4_header_checksum(packet: &mut [u8]) {
     let header_len = usize::from(packet[0] & 0x0f) * 4;
     packet[10..12].fill(0);
     let mut sum: u32 = 0;
-    for pair in packet[..header_len].chunks_exact(2) {
-        sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+    for &pair in packet[..header_len].as_chunks::<2>().0 {
+        sum += u32::from(u16::from_be_bytes(pair));
     }
     while sum > 0xffff {
         sum = (sum & 0xffff) + (sum >> 16);
@@ -152,8 +152,8 @@ pub fn pseudo_header_sum(packet: &[u8], proto: u8, l4_len: usize) -> u16 {
         &packet[8..40]
     };
     let mut sum: u64 = 0;
-    for pair in addresses.chunks_exact(2) {
-        sum += u64::from(u16::from_be_bytes([pair[0], pair[1]]));
+    for &pair in addresses.as_chunks::<2>().0 {
+        sum += u64::from(u16::from_be_bytes(pair));
     }
     sum += l4_len as u64;
     sum += u64::from(proto);
@@ -165,11 +165,11 @@ pub fn pseudo_header_sum(packet: &[u8], proto: u8, l4_len: usize) -> u16 {
 
 /// The Internet checksum of `data`, with `sum` added (e.g. a pseudo-header).
 pub fn checksum(data: &[u8], mut sum: u64) -> u16 {
-    let mut chunks = data.chunks_exact(2);
-    for pair in &mut chunks {
-        sum += u64::from(u16::from_be_bytes([pair[0], pair[1]]));
+    let (pairs, rest) = data.as_chunks::<2>();
+    for &pair in pairs {
+        sum += u64::from(u16::from_be_bytes(pair));
     }
-    if let [last] = chunks.remainder() {
+    if let [last] = rest {
         sum += u64::from(*last) << 8;
     }
     while sum > 0xffff {
