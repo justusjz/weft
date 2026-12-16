@@ -1533,8 +1533,9 @@ connection in place of the address. A connection never carries the `RELAYED` fla
 direct path to the lighthouse or relay.
 
 A node sends a WebSocket Ping if it sent nothing through a connection for a while (recommended:
-20 s), since proxies close idle connections, and closes connections that no tunnel or handshake
-has used for a while (recommended: 30 s). A lighthouse or relay limits how many connections it
+20 s), since proxies close idle connections, and closes connections that carried no datagram
+either way for a while (recommended: 60 s, longer than the interval of RelayRegister, which keeps
+a quiet tunnel to a relay in use). A lighthouse or relay limits how many connections it
 keeps (recommended: 4096), and closes those that complete no handshake within a while
 (recommended: 10 s, like an HTTP request that takes too long).
 

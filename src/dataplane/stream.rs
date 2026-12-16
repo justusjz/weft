@@ -13,6 +13,9 @@
 //! pipeline, which hold their `StreamSender` in the pipeline's drain state,
 //! and the control thread.
 //!
+//! The control thread also sends the thread commands (open a connection,
+//! close one) through a queue of its own, the same way.
+//!
 //! Waking: the thread announces that it's about to wait (`sleeping`), looks
 //! at the queues once more, and waits for its doorbell among its sockets.
 //! A sender pushes its output, then rings the doorbell if the thread
@@ -31,10 +34,43 @@ use std::{
     },
 };
 
-use crate::{dataplane::pipeline::Output, util::spmc};
+use crate::{
+    dataplane::{endpoint::StreamId, pipeline::Output, websocket::client::Target},
+    util::spmc,
+};
 
 /// Outputs a sender may have waiting.
 pub const QUEUE_CAPACITY: usize = 16;
+/// Commands the control thread may have waiting.
+const COMMAND_CAPACITY: usize = 64;
+
+/// What the control thread asks of the WebSocket thread.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StreamCommand {
+    /// Open connection `id` (numbered by the control thread, from the
+    /// shared `StreamIds`).
+    Connect { id: StreamId, target: Target },
+    /// Close connection `id`.
+    Close { id: StreamId },
+}
+
+/// The control thread's end for commands.
+pub struct CommandSender {
+    producer: spmc::Producer<StreamCommand>,
+    doorbell: Arc<Doorbell>,
+}
+
+impl CommandSender {
+    /// Send `command`. Returns `false` if the queue is full (the thread
+    /// is stuck, or the control thread sends far too much).
+    pub fn send(&mut self, command: StreamCommand) -> bool {
+        let sent = self.producer.push(command).is_ok();
+        if sent {
+            self.doorbell.ring();
+        }
+        sent
+    }
+}
 
 /// Wakes the thread while it waits.
 pub struct Doorbell {
@@ -111,6 +147,7 @@ impl<'a> StreamSender<'a> {
 /// The thread's end: all senders' queues.
 pub struct StreamReceiver<'a> {
     queues: Vec<Arc<spmc::Queue<Output<'a>>>>,
+    commands: Arc<spmc::Queue<StreamCommand>>,
     /// Where `try_recv` looks first, round robin.
     next: usize,
     pub doorbell: Arc<Doorbell>,
@@ -129,10 +166,18 @@ impl<'a> StreamReceiver<'a> {
         }
         None
     }
+
+    /// The control thread's next command.
+    pub fn command(&self) -> Option<StreamCommand> {
+        self.commands.pop()
+    }
 }
 
-/// `senders` senders and the receiver.
-pub fn channel<'a>(senders: usize) -> io::Result<(Vec<StreamSender<'a>>, StreamReceiver<'a>)> {
+/// `senders` senders, the control thread's command sender, and the
+/// receiver.
+pub fn channel<'a>(
+    senders: usize,
+) -> io::Result<(Vec<StreamSender<'a>>, CommandSender, StreamReceiver<'a>)> {
     let doorbell = Arc::new(Doorbell::new()?);
     let stats = Arc::new(StreamStats::default());
     let (producers, queues) = (0..senders)
@@ -146,13 +191,19 @@ pub fn channel<'a>(senders: usize) -> io::Result<(Vec<StreamSender<'a>>, StreamR
             stats: stats.clone(),
         })
         .collect();
+    let (producer, commands) = spmc::bounded(COMMAND_CAPACITY);
+    let command_sender = CommandSender {
+        producer,
+        doorbell: doorbell.clone(),
+    };
     let receiver = StreamReceiver {
         queues,
+        commands,
         next: 0,
         doorbell,
         stats,
     };
-    Ok((senders, receiver))
+    Ok((senders, command_sender, receiver))
 }
 
 #[cfg(test)]
@@ -163,7 +214,7 @@ mod tests {
     #[test]
     fn outputs_arrive_round_robin_and_full_queues_drop() {
         let pool = BufferPool::leaked(64, 64);
-        let (mut senders, mut receiver) = channel(2).unwrap();
+        let (mut senders, _, mut receiver) = channel(2).unwrap();
         let output = |byte: u8| {
             let mut out = Output::new(pool).unwrap();
             out.push(1).unwrap()[0] = byte;

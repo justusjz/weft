@@ -22,7 +22,6 @@ pub mod tx;
 pub mod udp;
 pub mod vnet;
 // not started by the node yet (branch websocket)
-#[cfg(unix)]
 #[allow(dead_code)]
 pub mod websocket;
 pub mod worker;

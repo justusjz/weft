@@ -19,8 +19,9 @@ httparse = "1.10.1"
 log = { version = "0.4.35", features = ["kv", "std"] }
 papaya = "0.2.5"
 portable-atomic = "1.15.0"
-# HTTPS for the enrollment protocol (src/enroll), TLS 1.3 on aws-lc-rs
-rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
+# HTTPS for the enrollment protocol (src/enroll), TLS 1.3 on aws-lc-rs;
+# TLS 1.2 too for WebSocket paths, through TLS-intercepting firewalls
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum", "tls12"] }
 serde = { version = "1.0.230", features = ["derive"] }
 slh-dsa = { version = "0.2.0", features = ["zeroize"] }
 toml = "1.2.3"

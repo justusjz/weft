@@ -846,7 +846,7 @@ mod tests {
             record[SEND_HEADER_LEN..].copy_from_slice(b"hello");
             out
         };
-        let (mut senders, mut receiver) = stream::channel(1).unwrap();
+        let (mut senders, _, mut receiver) = stream::channel(1).unwrap();
         lb.sink
             .write(&mut std::iter::once(mixed()), Some(&mut senders[0]));
         assert_eq!(receive_datagrams(&mut lb, sent.len()).len(), 2);
