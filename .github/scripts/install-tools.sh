@@ -6,13 +6,15 @@
 # - Syft, which turns those lists into SBOMs (see sbom.sh)
 # - nFPM, which builds the .deb and .rpm packages (see package-linux.sh);
 #   Linux only
-# Syft and nFPM are their release archives for this platform, checked
-# against the SHA-256 pinned here (from their published checksums) before
-# anything is unpacked. To update one, change its version and all its hashes
-# together.
+# - regctl, which pushes the Docker image's multi-architecture index by
+#   digest (see image-index.sh); Linux only
+# Syft, nFPM and regctl are their release files for this platform (archives,
+# or regctl's plain binary), checked against the SHA-256 pinned here (from
+# their published checksums) before anything is unpacked or run. To update
+# one, change its version and all its hashes together.
 #
 #   install-tools.sh [tool...]    the tools named (cargo-auditable, syft,
-#                                 nfpm), or cargo-auditable and Syft
+#                                 nfpm, regctl), or cargo-auditable and Syft
 #
 # Run with bash (also Git Bash on Windows) in a workflow: adds the tools'
 # directories to the job's PATH.
@@ -23,7 +25,8 @@ fi
 platform="$(uname -s)-$(uname -m)"
 
 # Download $url to $dir/$file, check it against $sum, and unpack $exe from it
-# (unless it is there already), and add $dir to the PATH.
+# (unless it is there already; if $file is $exe, it is the binary itself),
+# and add $dir to the PATH.
 fetch() {
     local dir="$1" file="$2" sum="$3" url="$4" exe="$5"
     if [ ! -x "$dir/$exe" ]; then
@@ -35,6 +38,8 @@ fetch() {
             echo "$sum  $dir/$file" | shasum -a 256 -c -
         fi
         case "$file" in
+            "$exe")
+                chmod 755 "$dir/$exe" ;;
             *.zip)
                 # Windows runners have python, not python3
                 python=$(command -v python3 || command -v python)
@@ -54,6 +59,9 @@ syft() {
         Linux-x86_64)
             file="syft_${version}_linux_amd64.tar.gz"
             sum=ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b ;;
+        Linux-aarch64)
+            file="syft_${version}_linux_arm64.tar.gz"
+            sum=8efe605309c98798e1ee0cffdcf8c05ca26819b4cd44c0b03650f1e963e9bdb6 ;;
         Darwin-x86_64)
             file="syft_${version}_darwin_amd64.tar.gz"
             sum=73c6100bc43fbcc1c99aed3428d859c6289c4076be7e296dde7e427324c15908 ;;
@@ -86,12 +94,33 @@ nfpm() {
         "https://github.com/goreleaser/nfpm/releases/download/v$version/$file" nfpm
 }
 
+# no checksum file: the hashes are the release assets' digests GitHub lists
+regctl() {
+    local version=v0.12.0 file sum
+    case "$platform" in
+        Linux-x86_64)
+            file=regctl-linux-amd64
+            sum=5d29de7d03b04b50e03d7504bf57430d0d0cb434ffa126989b09960f1b0180e4 ;;
+        Linux-aarch64)
+            file=regctl-linux-arm64
+            sum=e9fff169d2e659241f04d385306d1c2bf057d2e0de607367c9f7506c9787014d ;;
+        *)
+            echo "no pinned regctl for $platform" >&2
+            exit 1 ;;
+    esac
+    fetch "${RUNNER_TEMP:-/tmp}/regctl-$version" "$file" "$sum" \
+        "https://github.com/regclient/regclient/releases/download/$version/$file" "$file"
+    # the name the scripts call it by
+    ln -sf "$file" "${RUNNER_TEMP:-/tmp}/regctl-$version/regctl"
+}
+
 for tool in "$@"; do
     case "$tool" in
         cargo-auditable)
             cargo auditable --version >/dev/null 2>&1 || cargo install --locked cargo-auditable@0.7.8 ;;
         syft) syft ;;
         nfpm) nfpm ;;
+        regctl) regctl ;;
         *)
             echo "unknown tool: $tool" >&2
             exit 1 ;;

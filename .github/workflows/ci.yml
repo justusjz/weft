@@ -37,6 +37,38 @@ jobs:
           systemd-analyze verify /usr/lib/systemd/system/weft@.service
           sudo apt-get remove -y weft-vpn
 
+  # The same on arm64, on GitHub's native runners: the release's Linux binary
+  # and image are built for it too. AArch64 orders memory more weakly than
+  # x86, which the lock-free queues and the replay window rely on being
+  # right, and it has a different set of system calls for the seccomp
+  # filter; so also two real nodes, sandboxed, with handshakes and traffic.
+  test-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      # Ubuntu's AppArmor forbids unprivileged user namespaces by default;
+      # the e2e scripts need them (but no root)
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: unshare -Urn scripts/e2e/nodes.sh target/release/weft
+      - run: .github/scripts/install-tools.sh nfpm
+      - run: .github/scripts/package-linux.sh 0.0.0-ci target/release/weft arm64
+      - run: |
+          set -eu
+          sudo apt-get install -y ./assets/weft-vpn_*_arm64.deb
+          weft keygen --out "$RUNNER_TEMP/ci"
+          weft print "$RUNNER_TEMP/ci.pub"
+          systemd-analyze verify /usr/lib/systemd/system/weft@.service
+          sudo apt-get remove -y weft-vpn
+
   # Windows: the C code is compiled with clang-cl (LLVM is on the runner),
   # and aws-lc-rs uses its prebuilt assembly objects instead of NASM. Tests
   # that need TUN devices or the data plane's UDP sockets don't run here yet.

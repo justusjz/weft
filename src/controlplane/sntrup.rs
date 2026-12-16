@@ -188,6 +188,8 @@ mod tests {
     use crate::controlplane::kat::{NistDrbg, hex, set_test_rng, sha256, unhex};
 
     fn builds() -> Vec<Build> {
+        // only x86-64 has a second build
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut builds = vec![Build::Portable];
         #[cfg(target_arch = "x86_64")]
         if Build::best() == Build::Avx2 {

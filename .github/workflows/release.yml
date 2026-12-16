@@ -67,8 +67,13 @@ permissions:
   contents: read
 
 jobs:
+  # on both architectures the Linux binary and image are built for (the
+  # arm64 runners are GitHub's native ones, no emulation)
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -116,12 +121,21 @@ jobs:
           case "$TAG" in *-*) prerelease="--prerelease" ;; esac
           gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes "" $prerelease
 
-  # The image is pushed by its digest only: publishing the release gives it
-  # its version tags and :latest (see publish.yml), so that nothing points
-  # to it before.
+  # The image, for each architecture on a runner of its own (natively, not
+  # emulated), pushed by its digest only: the image-index job merges them
+  # into one multi-architecture image, and publishing the release gives
+  # that its version tags and :latest (see publish.yml), so that nothing
+  # points to it before.
   image:
     needs: [test, deny]
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       packages: write
@@ -129,8 +143,6 @@ jobs:
       # storing it
       id-token: write
       attestations: write
-    outputs:
-      digest: ${{ steps.push.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -152,10 +164,11 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
+          platforms: linux/${{ matrix.arch }}
           outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=image-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=image-${{ matrix.arch }}
           provenance: mode=max
           sbom: true
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
@@ -165,15 +178,80 @@ jobs:
           push-to-registry: true
           # storage records only exist for organization-owned repositories
           create-storage-record: false
+      # for the image-index job (a matrix job's outputs would overwrite each
+      # other)
+      - env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir digests
+          echo "$DIGEST" > "digests/$ARCH"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-digest-${{ matrix.arch }}
+          path: digests/${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 1
+
+  # The multi-architecture image: an index of the image job's builds, pushed
+  # by digest (see image-index.sh), and attested like them. This is the
+  # image the release names (weft-1.2.3-image.txt, written by the checksums
+  # job) and publishing tags.
+  image-index:
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      digest: ${{ steps.index.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-digest-*
+          path: digests
+          merge-multiple: true
+      - run: .github/scripts/install-tools.sh regctl
+      - env:
+          ACTOR: ${{ github.actor }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s\n' "$TOKEN" | regctl registry login ghcr.io -u "$ACTOR" --pass-stdin
+      - id: index
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+        run: |
+          set -eu
+          digest=$(.github/scripts/image-index.sh "$IMAGE" "$(cat digests/amd64)" "$(cat digests/arm64)")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository }}
+          subject-digest: ${{ steps.index.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
 
   # The binary from the image, as a tarball, a .deb and an .rpm on the
-  # release, and the image's digest. It is exported from the same Dockerfile;
+  # release, for each architecture. It is exported from the same Dockerfile;
   # after the image job, every layer comes from its cache, so this is the
   # very binary in the image (and was tested by the same jobs). A separate
   # job, so that the image job can't write releases.
   binary:
     needs: [image, draft]
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            machine: x86_64
+            runner: ubuntu-latest
+          - arch: arm64
+            machine: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     permissions:
       # for uploading to the release
       contents: write
@@ -189,8 +267,9 @@ jobs:
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
+          platforms: linux/${{ matrix.arch }}
           outputs: type=local,dest=out
-          cache-from: type=gha
+          cache-from: type=gha,scope=image-${{ matrix.arch }}
           provenance: false
           sbom: false
       # no cargo-auditable: the binary has its dependency list from the
@@ -202,11 +281,12 @@ jobs:
       - id: package
         env:
           TAG: ${{ github.ref_name }}
-          IMAGE: ghcr.io/${{ github.repository }}@${{ needs.image.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
+          MACHINE: ${{ matrix.machine }}
         run: |
           set -eu
           version="${TAG#v}"
-          name="weft-$version-x86_64-linux-musl"
+          name="weft-$version-$MACHINE-linux-musl"
           mkdir "assets" "$name"
           cp out/weft LICENSE README.md "$name/"
           chmod 755 "$name/weft"
@@ -215,8 +295,7 @@ jobs:
             --mtime="@$(git log -1 --format=%ct)" -cf - "$name" \
             | gzip -9n > "assets/$name.tar.gz"
           .github/scripts/sbom.sh out/weft "assets/$name.spdx.json" "$version"
-          .github/scripts/package-linux.sh "$version" out/weft amd64
-          echo "$IMAGE" > "assets/weft-$version-image.txt"
+          .github/scripts/package-linux.sh "$version" out/weft "$ARCH"
           sha512sum assets/*
           echo "name=$name" >> "$GITHUB_OUTPUT"
       # the packages contain the same binary, so the same SBOM
@@ -491,9 +570,10 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: gh release upload "$TAG" --clobber assets/*
 
-  # SHA512SUMS, over all the draft's files, once they're all there.
+  # The image's digest (weft-1.2.3-image.txt), and SHA512SUMS, over all the
+  # draft's files, once they're all there.
   checksums:
-    needs: [binary, macos, windows, freebsd, android]
+    needs: [image-index, binary, macos, windows, freebsd, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -502,8 +582,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
+          IMAGE: ghcr.io/${{ github.repository }}@${{ needs.image-index.outputs.digest }}
         run: |
           set -eu
+          version="${TAG#v}"
+          if ! printf '%s\n' "$IMAGE" | grep -qxE "ghcr.io/$GH_REPO@sha256:[0-9a-f]{64}"; then
+            echo "no image digest: $IMAGE" >&2
+            exit 1
+          fi
+          echo "$IMAGE" > "weft-$version-image.txt"
+          gh release upload "$TAG" --clobber "weft-$version-image.txt"
           mkdir assets
           gh release download "$TAG" --dir assets
           cd assets

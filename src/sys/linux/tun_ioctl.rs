@@ -63,7 +63,9 @@ pub fn open_queue(name: Option<&str>, multi_queue: bool) -> io::Result<(OwnedFd,
     if unsafe { libc::ioctl(fd.as_raw_fd(), libc::TUNSETIFF, &mut req) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    // the kernel wrote the device's name back, NUL terminated
+    // the kernel wrote the device's name back, NUL terminated (c_char is i8
+    // on x86-64, u8 on AArch64)
+    #[allow(clippy::unnecessary_cast)]
     let name: Vec<u8> = req.ifr_name.iter().map(|&c| c as u8).collect();
     let name = CStr::from_bytes_until_nul(&name)
         .ok()

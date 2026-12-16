@@ -63,7 +63,8 @@ and protocol in [docs/wire-format.md](docs/wire-format.md).
 
 Weft needs a current stable Rust and a C compiler (for aws-lc and the vendored post-quantum code
 in `vendor/`). For a static binary, build for
-musl (with rustup: `rustup target add x86_64-unknown-linux-musl`):
+musl (with rustup: `rustup target add x86_64-unknown-linux-musl`, or `aarch64-unknown-linux-musl`
+on arm64):
 
 ```
 cargo build --release --target x86_64-unknown-linux-musl
@@ -71,15 +72,16 @@ cargo build --release --target x86_64-unknown-linux-musl
 
 The Docker image (see below) is built from the `Dockerfile` the same way.
 
-Each release also has the static binary from that image (x86-64) as
-`weft-1.2.3-x86_64-linux-musl.tar.gz`, along with the macOS, Windows, FreeBSD and Android builds.
+Each release also has the static binary from that image as `weft-1.2.3-x86_64-linux-musl.tar.gz`
+(x86-64) and `weft-1.2.3-aarch64-linux-musl.tar.gz` (arm64), along with the macOS, Windows,
+FreeBSD and Android builds.
 The same binary also comes as a Debian/Ubuntu and a Fedora/RHEL package, with the systemd unit
 (`weft@.service`, see `dist/systemd`); they have no dependencies, so they work on any
 distribution with systemd:
 
 ```
-sudo apt install ./weft-vpn_1.2.3-1_amd64.deb
-sudo dnf install ./weft-vpn-1.2.3-1.x86_64.rpm
+sudo apt install ./weft-vpn_1.2.3-1_amd64.deb      # arm64: weft-vpn_1.2.3-1_arm64.deb
+sudo dnf install ./weft-vpn-1.2.3-1.x86_64.rpm     # arm64: weft-vpn-1.2.3-1.aarch64.rpm
 ```
 
 There's no package repository (yet): updates are installed the same way. Releases
@@ -146,8 +148,8 @@ sandbox (Landlock and seccomp). See [docs/configuration.md](docs/configuration.m
 
 ## Docker
 
-Each release (a tag `v1.2.3`) publishes an image with just the static binary as
-`ghcr.io/justusjz/weft:1.2.3` (also `:1.2` and `:latest`, except for pre-releases). The image
+Each release (a tag `v1.2.3`) publishes an image with just the static binary, for x86-64 and arm64,
+as `ghcr.io/justusjz/weft:1.2.3` (also `:1.2` and `:latest`, except for pre-releases). The image
 expects the configuration in `/etc/weft/config.toml`, and needs the TUN device:
 
 ```

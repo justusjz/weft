@@ -1,5 +1,6 @@
-# Publishing a release (see release.yml) gives its Docker image, which the
-# release workflow pushed by digest only, its tags: :1.2.3, :1.2 and :latest,
+# Publishing a release (see release.yml) gives its Docker image (the
+# multi-architecture index), which the release workflow pushed by digest
+# only, its tags: :1.2.3, :1.2 and :latest,
 # or for a pre-release (v1.3.0-rc1) only its version. The image is the one
 # the release names (weft-1.2.3-image.txt), and only if its build provenance
 # says this repository's release workflow built it from the release's tag.
@@ -58,5 +59,7 @@ jobs:
           if [ "$PRERELEASE" != true ]; then
             tags="$tags -t $IMAGE:${version%.*} -t $IMAGE:latest"
           fi
+          # one source, an index: copied as it is, so the tags name the
+          # attested digest
           docker buildx imagetools create $tags "$REF"
           docker buildx imagetools inspect "$IMAGE:$version"
