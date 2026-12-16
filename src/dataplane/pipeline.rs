@@ -385,7 +385,7 @@ pub struct Pipeline<'a> {
 impl<'a> Pipeline<'a> {
     /// A pipeline that lives for the rest of the process, for tests; it
     /// reassembles fragments, like a receive pipeline.
-    #[cfg(any(test, fuzzing, feature = "insecure-test-mode"))]
+    #[cfg(any(test, feature = "insecure-test-mode"))]
     pub fn leaked(
         capacity: usize,
         sink: Box<dyn Sink<'a>>,

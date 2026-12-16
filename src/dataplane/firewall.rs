@@ -955,7 +955,7 @@ impl Conntrack {
     /// An outgoing packet to `peer`: whether it passes. Tracks its
     /// connection if the replies wouldn't pass the inbound rules, and drops
     /// it if the table is full (its replies wouldn't pass).
-    #[cfg(any(test, fuzzing))]
+    #[cfg(test)]
     pub fn outgoing(&self, ends: Ends, flow: &Flow, rules: &PeerRules, tick: u64) -> bool {
         self.outgoing_hit(ends, flow, rules, tick).is_some()
     }
@@ -986,7 +986,7 @@ impl Conntrack {
     /// An inbound packet from `peer`: whether it passes. Tracks its
     /// connection if the replies wouldn't pass the outbound rules, and drops
     /// it if the table is full.
-    #[cfg(any(test, fuzzing))]
+    #[cfg(test)]
     pub fn inbound(&self, ends: Ends, flow: &Flow, rules: &PeerRules, tick: u64) -> bool {
         self.inbound_hit(ends, flow, rules, tick).is_some()
     }
@@ -1257,7 +1257,7 @@ impl Conntrack {
 /// one (see `inbound_hit`); tests compare `Allow` too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
-    #[cfg(any(test, fuzzing))]
+    #[cfg(test)]
     Allow,
     Drop,
     /// Drop, and answer with an ICMP Destination Unreachable.
@@ -1279,7 +1279,7 @@ impl Verdict {
 }
 
 /// Check an inbound IP packet from `peer`, whose tunnel connects `sides`.
-#[cfg(any(test, fuzzing))]
+#[cfg(test)]
 pub fn check_inbound(
     packet: &[u8],
     peer: Ipv6Addr,
@@ -1296,7 +1296,7 @@ pub fn check_inbound(
 
 /// The same, with what let the packet through (see `Hit`), or the verdict
 /// against it. (The data path uses `inbound_hit_in_run`.)
-#[cfg(any(test, fuzzing))]
+#[cfg(test)]
 pub fn inbound_hit(
     packet: &[u8],
     peer: Ipv6Addr,
@@ -1404,7 +1404,7 @@ pub fn inbound_hit_in_run(
 }
 
 /// Check an outgoing IP packet to `peer`, whose tunnel connects `sides`.
-#[cfg(any(test, fuzzing))]
+#[cfg(test)]
 pub fn check_outbound(
     packet: &[u8],
     peer: Ipv6Addr,

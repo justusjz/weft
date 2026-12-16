@@ -15,8 +15,10 @@ use std::{collections::HashSet, net::Ipv4Addr, sync::Mutex};
 use crossbeam_channel::bounded;
 
 use super::*;
+#[cfg(test)]
 use crate::controlplane::hosts::Resolved;
 use crate::controlplane::psk::{PSK_LEN, Psk, PskConfig};
+#[cfg(test)]
 use crate::controlplane::status::RuleCounts;
 use crate::dataplane::addressing::Addressing;
 use crate::dataplane::gro::TunOffload;
