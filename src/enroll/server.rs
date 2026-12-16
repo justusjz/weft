@@ -20,8 +20,9 @@ use crate::{
         sign::{Fingerprint, PublicKey, SigningKey},
     },
     enroll::message::{
-        Answer, Blocked, BlockedEntry, Body, Bundle, ErrorCode, MAX_CLOCK_SKEW, Network, Notice,
-        Request, SignedBundle, hex, new_handback_code,
+        Answer, Blocked, BlockedEntry, Body, Bundle, ErrorCode, MAX_ADDRESSES, MAX_BLOCKED,
+        MAX_BUNDLE, MAX_CAS, MAX_CLOCK_SKEW, MAX_ENDPOINTS, MAX_HOSTS, Network, Notice, Request,
+        SignedBundle, hex, new_handback_code,
     },
     util::{cbor::Value, prefix::Prefix},
 };
@@ -59,6 +60,31 @@ pub struct Settings {
     pub hosts: Vec<(Ipv6Addr, Vec<String>)>,
     /// Blocklist entries besides those of removed devices.
     pub blocked: Vec<BlockedEntry>,
+}
+
+impl Settings {
+    /// Whether the lists fit into bundles (devices reject longer ones).
+    /// Their total size is only known per bundle: the server refuses to
+    /// issue bundles beyond `MAX_BUNDLE`.
+    pub fn check(&self) -> Result<(), String> {
+        let lists = [
+            ("cas", self.cas.len(), MAX_CAS),
+            ("lighthouses", self.lighthouses.len(), MAX_ADDRESSES),
+            ("relays", self.relays.len(), MAX_ADDRESSES),
+            ("hosts", self.hosts.len(), MAX_HOSTS),
+            ("blocked", self.blocked.len(), MAX_BLOCKED),
+        ];
+        let endpoints = self.hosts.iter().map(|(_, e)| e.len()).max().unwrap_or(0);
+        let lists = lists
+            .into_iter()
+            .chain([("endpoints of a host", endpoints, MAX_ENDPOINTS)]);
+        for (name, len, max) in lists {
+            if len > max {
+                return Err(format!("{name}: {len} entries, at most {max}"));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A user, as the sign-in found them.
@@ -184,6 +210,8 @@ pub struct Server<D> {
     /// Increases whenever every device needs a new bundle.
     generation: u64,
     audit: Vec<(u64, String)>,
+    /// The last bundle couldn't be issued (beyond the limits): logged.
+    too_large: bool,
 }
 
 fn random<const N: usize>() -> [u8; N] {
@@ -213,6 +241,7 @@ impl<D: Directory> Server<D> {
             nonces: HashMap::new(),
             generation: 0,
             audit: Vec::new(),
+            too_large: false,
         }
     }
 
@@ -527,9 +556,7 @@ impl<D: Directory> Server<D> {
                 ctx.now,
             );
             return match id {
-                Some(id) => Answer::Ok {
-                    bundle: self.bundle(id, ctx.now).as_bytes().to_vec(),
-                },
+                Some(id) => self.ok(id, ctx.now),
                 None => Answer::error(ErrorCode::Internal),
             };
         }
@@ -675,9 +702,7 @@ impl<D: Directory> Server<D> {
                     format!("New device {name} ({platform}) joined your account"),
                     ctx.now,
                 );
-                Answer::Ok {
-                    bundle: self.bundle(id, ctx.now).as_bytes().to_vec(),
-                }
+                self.ok(id, ctx.now)
             }
             Kind::Reauth(id) => {
                 let device = self.devices.get_mut(&id).unwrap();
@@ -692,9 +717,7 @@ impl<D: Directory> Server<D> {
                     ctx.now,
                     format!("{} signed in again for {name}", user.display),
                 );
-                Answer::Ok {
-                    bundle: self.bundle(id, ctx.now).as_bytes().to_vec(),
-                }
+                self.ok(id, ctx.now)
             }
         }
     }
@@ -733,9 +756,7 @@ impl<D: Directory> Server<D> {
                     && device.key == *new_key
                     && !device.removed
                 {
-                    return Err(Answer::Ok {
-                        bundle: self.bundle(id, ctx.now).as_bytes().to_vec(),
-                    });
+                    return Err(self.ok(id, ctx.now));
                 }
                 if !device.removed {
                     let name = device.name.clone();
@@ -795,9 +816,7 @@ impl<D: Directory> Server<D> {
         if serial == current && !stale {
             return Answer::Unchanged;
         }
-        Answer::Ok {
-            bundle: self.bundle(id, ctx.now).as_bytes().to_vec(),
-        }
+        self.ok(id, ctx.now)
     }
 
     fn renew(&mut self, request: &Request, new_key: &PublicKey, ctx: &Context) -> Answer {
@@ -836,9 +855,7 @@ impl<D: Directory> Server<D> {
         device.dirty = true;
         self.keys.insert(old, KeyUse::Replaced(id));
         self.keys.insert(new_key.fingerprint(), KeyUse::Current(id));
-        Answer::Ok {
-            bundle: self.bundle(id, ctx.now).as_bytes().to_vec(),
-        }
+        self.ok(id, ctx.now)
     }
 
     fn reauth(&mut self, request: &Request, ctx: &Context) -> Answer {
@@ -973,14 +990,28 @@ impl<D: Directory> Server<D> {
     }
 
     fn removed(&mut self, id: DeviceId, ctx: &Context) -> Answer {
-        Answer::Removed {
-            bundle: self.bundle(id, ctx.now).as_bytes().to_vec(),
+        match self.bundle(id, ctx.now) {
+            Some(bundle) => Answer::Removed {
+                bundle: bundle.as_bytes().to_vec(),
+            },
+            None => Answer::error(ErrorCode::Internal),
+        }
+    }
+
+    /// An answer with the device's bundle, Internal if it can't be issued.
+    fn ok(&mut self, id: DeviceId, now: u64) -> Answer {
+        match self.bundle(id, now) {
+            Some(bundle) => Answer::Ok {
+                bundle: bundle.as_bytes().to_vec(),
+            },
+            None => Answer::error(ErrorCode::Internal),
         }
     }
 
     /// The device's bundle: the current one if it's up to date, otherwise
-    /// a new one.
-    fn bundle(&mut self, id: DeviceId, now: u64) -> SignedBundle {
+    /// a new one. None if it would be beyond the limits devices accept
+    /// (logged once until a bundle can be issued again).
+    fn bundle(&mut self, id: DeviceId, now: u64) -> Option<SignedBundle> {
         let blocked = self.blocklist(now);
         let generation = self.generation;
         let device = self.devices.get_mut(&id).unwrap();
@@ -991,7 +1022,7 @@ impl<D: Directory> Server<D> {
             if (fresh && !device.dirty && device.generation == generation && !device.removed)
                 || removal_sent
             {
-                return bundle.clone();
+                return Some(bundle.clone());
             }
         }
         let serial = device.bundle.as_ref().map_or(1, |b| b.bundle().serial + 1);
@@ -1018,10 +1049,30 @@ impl<D: Directory> Server<D> {
             },
             &self.ca,
         );
+        let bundle = match bundle {
+            Ok(bundle) => bundle,
+            Err(_) => {
+                if !self.too_large {
+                    self.too_large = true;
+                    let blocked = self.blocklist(now).len();
+                    self.log(
+                        now,
+                        format!(
+                            "bundles can't be issued: larger than {} KiB or beyond the \
+                             limits ({blocked} blocklist entries)",
+                            MAX_BUNDLE >> 10
+                        ),
+                    );
+                }
+                return None;
+            }
+        };
+        self.too_large = false;
+        let device = self.devices.get_mut(&id).unwrap();
         device.bundle = Some(bundle.clone());
         device.generation = generation;
         device.dirty = false;
-        bundle
+        Some(bundle)
     }
 
     /// The configured entries, and the keys of removed devices whose
@@ -1376,6 +1427,59 @@ mod tests {
         );
         let (_, last) = server.audit().last().unwrap();
         assert!(last.contains("larger than 32 KiB"), "{last}");
+    }
+
+    #[test]
+    fn settings_beyond_the_list_limits_are_refused() {
+        let (mut server, _) = server();
+        assert_eq!(server.settings.check(), Ok(()));
+        server.settings.lighthouses = vec!["fd00::1".parse().unwrap(); MAX_ADDRESSES + 1];
+        assert_eq!(
+            server.settings.check(),
+            Err("lighthouses: 9 entries, at most 8".into())
+        );
+        server.settings.lighthouses.clear();
+        server.settings.hosts[0].1 = vec!["192.0.2.1:4242".into(); MAX_ENDPOINTS + 1];
+        assert!(
+            server
+                .settings
+                .check()
+                .unwrap_err()
+                .starts_with("endpoints of a host")
+        );
+    }
+
+    /// A blocklist beyond what bundles can carry (the keys of removed
+    /// devices, say) makes the server answer Internal, logged once, and
+    /// never panic; bundles come back once it shrinks.
+    #[test]
+    fn bundles_beyond_the_limits_are_refused() {
+        let (mut server, _) = server();
+        let key = SigningKey::generate();
+        enroll(&mut server, &key, "alice");
+        let entries = (0..30_000u32).map(|i| {
+            let mut fingerprint = [0; 32];
+            fingerprint[..4].copy_from_slice(&i.to_be_bytes());
+            BlockedEntry {
+                what: Blocked::Key(fingerprint),
+                not_after: Some(u64::MAX / 2),
+            }
+        });
+        server.settings.blocked.extend(entries);
+        server.generation += 1;
+        let logged = server.audit().len();
+        for serial in [1, 1] {
+            assert_eq!(
+                send(&mut server, &key, None, Body::Config { serial }, 130),
+                Answer::error(ErrorCode::Internal)
+            );
+        }
+        assert_eq!(server.audit().len(), logged + 1);
+        let (_, last) = server.audit().last().unwrap();
+        assert!(last.contains("30000 blocklist entries"), "{last}");
+        server.settings.blocked.truncate(10);
+        let answer = send(&mut server, &key, None, Body::Config { serial: 1 }, 140);
+        assert!(matches!(answer, Answer::Ok { .. }), "{answer:?}");
     }
 
     #[test]

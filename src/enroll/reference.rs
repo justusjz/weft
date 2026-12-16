@@ -250,6 +250,7 @@ impl ServerConfig {
             hosts,
             blocked,
         };
+        settings.check().map_err(invalid)?;
         Ok((settings, key))
     }
 }

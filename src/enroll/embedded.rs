@@ -511,6 +511,7 @@ mod tests {
             },
             ca,
         )
+        .unwrap()
     }
 
     #[test]

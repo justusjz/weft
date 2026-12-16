@@ -288,6 +288,7 @@ mod tests {
             },
             ca,
         )
+        .unwrap()
     }
 
     fn dir() -> PathBuf {

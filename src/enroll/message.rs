@@ -32,6 +32,9 @@ const VERSION: u64 = 1;
 /// Largest request a server accepts, and largest answer a client accepts.
 pub const MAX_REQUEST: usize = 64 * 1024;
 pub const MAX_ANSWER: usize = 1024 * 1024;
+/// Largest signed bundle the server issues: an answer around it stays
+/// within `MAX_ANSWER`.
+pub const MAX_BUNDLE: usize = MAX_ANSWER - 1024;
 
 /// How far a request's time may be off the server's clock, in seconds.
 pub const MAX_CLOCK_SKEW: u64 = 5 * 60;
@@ -41,11 +44,11 @@ const MAX_ID: usize = 32;
 const MAX_TEXT: usize = 1024;
 
 /// Bundle limits.
-const MAX_CAS: usize = 16;
-const MAX_ADDRESSES: usize = 8;
-const MAX_HOSTS: usize = 64;
-const MAX_ENDPOINTS: usize = 8;
-const MAX_BLOCKED: usize = 65_536;
+pub const MAX_CAS: usize = 16;
+pub const MAX_ADDRESSES: usize = 8;
+pub const MAX_HOSTS: usize = 64;
+pub const MAX_ENDPOINTS: usize = 8;
+pub const MAX_BLOCKED: usize = 65_536;
 const MAX_NOTICES: usize = 16;
 
 /// The letters of hand-back codes: none that are easily confused (B/8,
@@ -561,6 +564,9 @@ pub enum BundleError {
     OtherNetworks,
     /// At enrollment: a network that isn't private (see `Networks`).
     PublicNetwork,
+    /// When issuing: larger than `MAX_BUNDLE`, or beyond the lists'
+    /// limits (too many blocked keys, say).
+    TooLarge,
 }
 
 impl From<MessageError> for BundleError {
@@ -649,8 +655,9 @@ pub struct SignedBundle {
 }
 
 impl SignedBundle {
-    /// Sign a bundle with `ca`. Its contents must be within the limits.
-    pub fn issue(bundle: Bundle, ca: &SigningKey) -> SignedBundle {
+    /// Sign a bundle with `ca`, unless it's beyond the limits devices
+    /// accept (`TooLarge`).
+    pub fn issue(bundle: Bundle, ca: &SigningKey) -> Result<SignedBundle, BundleError> {
         let issuer = ca.public_key().fingerprint();
         let body = encode_bundle(&bundle, &issuer);
         let signature = ca.sign(BUNDLE_CONTEXT, &body);
@@ -659,7 +666,10 @@ impl SignedBundle {
             ("signature", signature.as_slice().into()),
         ])
         .encode();
-        SignedBundle::decode(&bytes).expect("freshly issued bundle")
+        if bytes.len() > MAX_BUNDLE {
+            return Err(BundleError::TooLarge);
+        }
+        SignedBundle::decode(&bytes).map_err(|_| BundleError::TooLarge)
     }
 
     /// Decode a SignedBundle without checking it.
@@ -1440,7 +1450,8 @@ mod tests {
     fn bundles_roundtrip_and_check() {
         let (ca_key, anchor) = ca();
         let key = SigningKey::generate();
-        let issued = SignedBundle::issue(bundle(&ca_key, &anchor, key.public_key(), 5), &ca_key);
+        let issued =
+            SignedBundle::issue(bundle(&ca_key, &anchor, key.public_key(), 5), &ca_key).unwrap();
         let decoded = SignedBundle::decode(issued.as_bytes()).unwrap();
         let network = decoded.bundle().network.as_ref().unwrap();
         assert_eq!(network.hosts.len(), 1);
@@ -1474,7 +1485,7 @@ mod tests {
             ],
         )];
         b.network.as_mut().unwrap().hosts = hosts;
-        let issued = SignedBundle::issue(b, &ca_key);
+        let issued = SignedBundle::issue(b, &ca_key).unwrap();
         let network = issued.bundle().network.as_ref().unwrap();
         // the URL comes last
         assert_eq!(
@@ -1501,7 +1512,8 @@ mod tests {
     fn bundles_are_bound_to_server_device_serial_and_key() {
         let (ca_key, anchor) = ca();
         let key = SigningKey::generate();
-        let issued = SignedBundle::issue(bundle(&ca_key, &anchor, key.public_key(), 5), &ca_key);
+        let issued =
+            SignedBundle::issue(bundle(&ca_key, &anchor, key.public_key(), 5), &ca_key).unwrap();
         let cas = [anchor.clone()];
         let keys = [key.public_key()];
         let check = |e: Expect| issued.check(&e);
@@ -1545,7 +1557,7 @@ mod tests {
             let mut tbs = network.certificate.tbs().clone();
             tbs.addresses = addresses.iter().map(|a| a.parse().unwrap()).collect();
             network.certificate = Certificate::issue(tbs, &ca_key);
-            SignedBundle::issue(b, &ca_key)
+            SignedBundle::issue(b, &ca_key).unwrap()
         };
         let check = |issued: &SignedBundle, networks| {
             issued.check(&Expect {
@@ -1624,7 +1636,8 @@ mod tests {
         let (other_key, other) = ca();
         let key = SigningKey::generate();
         let keys = [key.public_key()];
-        let issued = SignedBundle::issue(bundle(&ca_key, &anchor, key.public_key(), 5), &ca_key);
+        let issued =
+            SignedBundle::issue(bundle(&ca_key, &anchor, key.public_key(), 5), &ca_key).unwrap();
         let others = [other.clone()];
         assert_eq!(
             issued.check(&expect(&others, &keys)),
@@ -1650,7 +1663,8 @@ mod tests {
             Err(BundleError::UnknownIssuer)
         );
         // signed by a CA with the right fingerprint, but a forged signature
-        let forged = SignedBundle::issue(bundle(&ca_key, &anchor, key.public_key(), 5), &other_key);
+        let forged =
+            SignedBundle::issue(bundle(&ca_key, &anchor, key.public_key(), 5), &other_key).unwrap();
         let mut value = Value::decode(forged.as_bytes()).unwrap().into_owned();
         let body = encode_bundle(forged.bundle(), &anchor.public_key.fingerprint());
         let signature = other_key.sign(BUNDLE_CONTEXT, &body);
@@ -1684,7 +1698,7 @@ mod tests {
         let cas = [anchor.clone()];
         let mut b = bundle(&ca_key, &anchor, key.public_key(), 5);
         b.network.as_mut().unwrap().certificate = certificate(&other_key, key.public_key());
-        let issued = SignedBundle::issue(b, &ca_key);
+        let issued = SignedBundle::issue(b, &ca_key).unwrap();
         assert_eq!(
             issued.check(&expect(&cas, &keys)),
             Err(BundleError::Certificate(CertError::UnknownIssuer))
@@ -1694,7 +1708,7 @@ mod tests {
             what: Blocked::Key(key.public_key().fingerprint()),
             not_after: None,
         });
-        let issued = SignedBundle::issue(b, &ca_key);
+        let issued = SignedBundle::issue(b, &ca_key).unwrap();
         assert_eq!(
             issued.check(&expect(&cas, &keys)),
             Err(BundleError::Certificate(CertError::Blocked))
@@ -1707,7 +1721,7 @@ mod tests {
         let key = SigningKey::generate();
         let mut b = bundle(&ca_key, &anchor, key.public_key(), 6);
         b.network = None;
-        let issued = SignedBundle::issue(b, &ca_key);
+        let issued = SignedBundle::issue(b, &ca_key).unwrap();
         assert!(issued.bundle().network.is_none());
         let cas = [anchor];
         let keys = [key.public_key()];
@@ -1718,7 +1732,8 @@ mod tests {
     fn malformed_bundles() {
         let (ca_key, anchor) = ca();
         let key = SigningKey::generate();
-        let issued = SignedBundle::issue(bundle(&ca_key, &anchor, key.public_key(), 5), &ca_key);
+        let issued =
+            SignedBundle::issue(bundle(&ca_key, &anchor, key.public_key(), 5), &ca_key).unwrap();
         type Pairs = Vec<(Value<'static>, Value<'static>)>;
         let resign = |edit: &dyn Fn(&mut Pairs)| {
             let mut value = Value::decode(&issued.body).unwrap().into_owned();
