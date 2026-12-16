@@ -18,9 +18,15 @@ so the proofs follow the code, not a description of it.
 - `weft.pvl` models by hand what the extraction leaves out (it replaces the
   extracted `missingdecl.pvl`): signatures, the KEM, the key schedule,
   certificates, the CBOR encoding, PSK lookups and the caller's callbacks.
-- `analysis.pv` has the roles (processes that call the extracted functions
-  and exchange their messages over the public channel) and the queries.
-- `check.sh` runs ProVerif and compares the verdicts with the expected ones.
+- `roles.pvl` has the roles: processes that call the extracted functions
+  and exchange their messages over the public channel. Whether a node
+  sends, accepts or requires the PSK are parameters of its roles.
+- `core.pv` has the core properties, without a PSK; `psk.pv` the PSK
+  properties, with nodes that run every combination of sending, accepting
+  and requiring the PSK. They are separate since following the PSK
+  branches of the code makes every query slower.
+- `check.sh` runs ProVerif on both and compares the verdicts with the
+  expected ones.
   `split.py` puts the extracted type declarations first, since `weft.pvl`
   uses them and the extracted functions use `weft.pvl`.
 - `mutants.py` removes checks from `handshake.rs`, extracts again, and
@@ -54,11 +60,31 @@ can reveal any honest node's signing key at any time:
   Tamarin model's `malleable_transcript`.
 - Both roles can complete.
 
+With the PSK (`psk.pv`, and one PSK the attacker can reveal):
+
+- **PSK agreement:** the initiator's choice of using the PSK is the honest
+  responder's, and the responder's injective agreement (with the keys)
+  holds for every policy.
+- **PSK secrecy:** with the PSK, a node's keys are secret unless the PSK was
+  revealed, without any assumption about signatures (every signing key may
+  be revealed) or the attacker's certificates.
+- **PSK required:** a node that requires the PSK never accepts without it.
+- **Expected attack:** an initiator that sends the PSK but doesn't require
+  it can be made to go without it by an attacker who can sign as the
+  responder, and then loses its keys although the PSK stays secret (the
+  Tamarin model's `psk_downgrade_without_signatures`).
+- Both roles can complete with the PSK.
+
+These are the properties of the Tamarin model's PSK lemmas; the core
+properties above (secrecy under the signatures, agreement on what was
+signed) are checked without the PSK.
+
 The mutants each make the affected queries fail: no check of the responder's
 signature (the initiator's secrecy and agreement, and the AEAD), no check of
 the initiator's signature (the responder's secrecy and agreement), no check
 that the responder's certificate holds the requested address (as for the
-responder's signature).
+responder's signature), and an initiator that ignores that it requires the
+PSK (PSK required).
 
 ## Abstractions
 
@@ -74,14 +100,16 @@ responder's signature).
   which are distinct constructors.
 - Every suite and AEAD is accepted, and the responder's AEAD is a function
   of the offer (as in Tamarin).
-- No PSK (`analysis.pv` gives every node an empty PSK configuration), and
-  the clock checks are left undecided, so they never reject.
+- One network PSK, which a node sends, accepts or requires according to
+  its role's parameters (the Tamarin model has any number of PSKs, and
+  chooses the policy per handshake too). The clock checks are left
+  undecided, so they never reject.
 - The caller's policy allows every certificate and allocates a fresh tunnel
   ID.
 
-So this model covers less than the Tamarin model: no PSK modes, several
-CAs or keys per address, insiders with certificates for honest addresses,
-or leaked ephemeral keys. What it adds is the link to the code.
+So this model covers less than the Tamarin model: no several CAs or keys
+per address, insiders with certificates for honest addresses, several
+PSKs, or leaked ephemeral keys. What it adds is the link to the code.
 
 ## Limitations
 
@@ -92,8 +120,9 @@ or leaked ephemeral keys. What it adds is the link to the code.
   result, as `respond_with` does with its policy).
 - Inherent impls are named by their position in the file (`Impl_1` is
   `Initiator`, `Impl_2` is `Responder`); moving code around can change the
-  names `analysis.pv` uses.
-- `weft.pvl` and `analysis.pv` are trusted, as a hand-written model is.
+  names `roles.pvl` uses.
+- `weft.pvl`, `roles.pvl` and the queries are trusted, as a hand-written
+  model is.
 - hax's ProVerif backend is experimental, and hax pins an older nightly
   Rust: `src/lib.rs` enables a few since-stabilized library features under
   `cfg(hax)` for it.
@@ -112,5 +141,6 @@ HAX_DIR=/path/to/hax verification/hax/mutants.py
 ```
 
 The extraction takes about a minute (it builds the crate with hax's
-toolchain), ProVerif about twenty seconds; the mutants take a few minutes, as
-each one is extracted again in a temporary worktree.
+toolchain), ProVerif about a minute and a half for both analyses
+(`ANALYSES=core` runs one); the mutants take about seven minutes, as each
+one is extracted again in a temporary worktree.

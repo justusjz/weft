@@ -1,0 +1,59 @@
+(* The PSK properties (see README.md): nodes run every combination of
+   sending, accepting and requiring the PSK, and the attacker can reveal
+   it. Run by check.sh after roles.pvl; the expected verdicts are in
+   check.sh, in this order. All queries are in one declaration, so that
+   ProVerif saturates once. *)
+
+query a: bitstring, b: bitstring, th: bitstring, k1: bitstring, k2: bitstring,
+      u: bitstring, m1: bitstring, m2: bitstring, body: bitstring, i: time, j: time;
+  (* PSK agreement: the initiator's PSK choice is the honest responder's. *)
+  event(IPsk(a, b, m1, body, u))@i ==>
+      event(RPsk(b, a, m1, body, u)) || (event(Reveal(b))@j && j < i);
+
+  (* Injective agreement: when the responder accepts, the initiator at the
+     address in its certificate accepted the same handshake, with the same
+     keys and the same PSK choice (Tamarin's
+     psk_agreement_responder), and only one responder session accepted
+     it. *)
+  inj-event(RAccept(b, a, th, k1, k2, u))@i ==>
+      inj-event(IAccept(a, b, th, k1, k2, u)) || (event(Reveal(a))@j && j < i);
+
+  (* With the PSK, a node's keys are secret unless the PSK was revealed: no
+     assumption about signatures (any signing key may be revealed) or the
+     attacker's certificates. *)
+  event(IAccept(a, b, th, k1, k2, True())) && attacker(k1) ==> event(RevealPsk());
+  event(IAccept(a, b, th, k1, k2, True())) && attacker(k2) ==> event(RevealPsk());
+  event(RAccept(a, b, th, k1, k2, True())) && attacker(k1) ==> event(RevealPsk());
+  event(RAccept(a, b, th, k1, k2, True())) && attacker(k2) ==> event(RevealPsk());
+
+  (* A node that requires the PSK never accepts without it (expected: true,
+     the event is unreachable). *)
+  event(PskNotUsed(a));
+
+  (* Expected false: an initiator that sends the PSK but doesn't require it
+     can be made to go without it by an attacker who can sign as the
+     responder, and then loses its keys although the PSK stays secret (the
+     Tamarin model's psk_downgrade_without_signatures). *)
+  event(PskDropped(a, b, k1)) && attacker(k1) ==> event(RevealPsk());
+
+  (* Both roles can complete with the PSK (expected: false). *)
+  event(IAccept(a, b, th, k1, k2, True()));
+  event(RAccept(a, b, th, k1, k2, True())).
+
+(* a role for each policy; a node that requires the PSK without sending or
+   accepting it never completes a handshake, so it is left out *)
+let Node =
+  new addr: bitstring;
+  new sk: bitstring;
+  out(c, addr);
+  ( !Initiator(addr, sk, True(), True())
+  | !Initiator(addr, sk, True(), False())
+  | !Initiator(addr, sk, False(), False())
+  | !Responder(addr, sk, True(), True())
+  | !Responder(addr, sk, True(), False())
+  | !Responder(addr, sk, False(), False())
+  | (event Reveal(addr); out(c, sk)) ).
+
+process
+  out(c, spk(ca));
+  ( !Node | !Insider | (event RevealPsk(); out(c, psk)) )

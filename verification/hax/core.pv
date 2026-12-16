@@ -1,0 +1,52 @@
+(* The core properties, without a PSK (see README.md). Run by check.sh
+   after roles.pvl; the expected verdicts are in check.sh, in this order.
+   All queries are in one declaration, so that ProVerif saturates once. *)
+
+(* Secrecy with forward secrecy: a node's keys (both directions) are secret
+   unless its peer's key was revealed before the node accepted. *)
+query a: bitstring, b: bitstring, th: bitstring, k1: bitstring, k2: bitstring,
+      u: bitstring, m1: bitstring, m2: bitstring, body: bitstring, i: time, j: time;
+  event(IAccept(a, b, th, k1, k2, u))@i && attacker(k1) ==> event(Reveal(b))@j && j < i;
+  event(IAccept(a, b, th, k1, k2, u))@i && attacker(k2) ==> event(Reveal(b))@j && j < i;
+  event(RAccept(a, b, th, k1, k2, u))@i && attacker(k1) ==> event(Reveal(b))@j && j < i;
+  event(RAccept(a, b, th, k1, k2, u))@i && attacker(k2) ==> event(Reveal(b))@j && j < i;
+
+  (* Agreement: when the initiator accepts, the responder at the address it
+     asked for ran the handshake with it, on everything it signed: message 1
+     and the body of message 2. *)
+  event(IAcceptSigned(a, b, m1, body))@i ==>
+      event(RRunning(b, a, m1, body)) || (event(Reveal(b))@j && j < i);
+
+  (* Injective agreement: when the responder accepts, the initiator at the
+     address in its certificate accepted the same handshake, with the same
+     keys and the same PSK choice, and only one responder session accepted
+     it. *)
+  inj-event(RAccept(b, a, th, k1, k2, u))@i ==>
+      inj-event(IAccept(a, b, th, k1, k2, u)) || (event(Reveal(a))@j && j < i);
+
+  (* No AEAD downgrade: the initiator accepts the AEAD the responder chooses
+     from the initiator's own offer. *)
+  event(Downgrade(a, b))@i ==> event(Reveal(b))@j && j < i;
+
+  (* Expected false: the initiator may accept a message 2 that the responder
+     didn't send, with the signature re-encoded (so th differs, and the
+     responder rejects message 3), as in the Tamarin model's
+     malleable_transcript. *)
+  event(IAcceptMessages(a, b, m1, m2))@i ==>
+      event(RSent(b, a, m1, m2)) || (event(Reveal(b))@j && j < i);
+
+  (* Both roles can complete (expected: false). *)
+  event(IAccept(a, b, th, k1, k2, u));
+  event(RAccept(a, b, th, k1, k2, u)).
+
+let Node =
+  new addr: bitstring;
+  new sk: bitstring;
+  out(c, addr);
+  ( !Initiator(addr, sk, False(), False())
+  | !Responder(addr, sk, False(), False())
+  | (event Reveal(addr); out(c, sk)) ).
+
+process
+  out(c, spk(ca));
+  ( !Node | !Insider )

@@ -1,0 +1,108 @@
+(* The roles for the handshake core extracted from
+   src/controlplane/handshake.rs, shared by core.pv and psk.pv: processes
+   that call the extracted functions (Initiator::start and
+   handle_message_2, respond_with, Responder::handle_message_3) and exchange
+   their messages over the public channel c. See README.md.
+
+   Honest nodes have a signing key, a certificate from the one CA for their
+   address, and trust that CA. The attacker controls the network, makes
+   honest nodes start handshakes with any address, gets certificates for
+   its own keys (for its own address), and can reveal any honest node's
+   signing key at any time. There is one network PSK; whether a node sends,
+   accepts or requires it are parameters of its roles. *)
+
+free ca: bitstring [private].
+free psk: bitstring [private].
+const evil_addr: bitstring.
+const suite, aeads, accepted_suites: bitstring.
+
+(* own address, peer address, th, initiator->responder key, responder->initiator
+   key, whether the keys depend on the PSK *)
+event IAccept(bitstring, bitstring, bitstring, bitstring, bitstring, bitstring).
+event RAccept(bitstring, bitstring, bitstring, bitstring, bitstring, bitstring).
+(* own address, peer address, message 1, body of message 2 (what the
+   responder signs) *)
+event IAcceptSigned(bitstring, bitstring, bitstring, bitstring).
+event RRunning(bitstring, bitstring, bitstring, bitstring).
+(* own address, peer address, message 1, message 2 *)
+event IAcceptMessages(bitstring, bitstring, bitstring, bitstring).
+event RSent(bitstring, bitstring, bitstring, bitstring).
+(* own address, peer address, message 1, body, whether the PSK is used *)
+event IPsk(bitstring, bitstring, bitstring, bitstring, bitstring).
+event RPsk(bitstring, bitstring, bitstring, bitstring, bitstring).
+(* the initiator accepted an AEAD other than the responder's choice from
+   its own offer *)
+event Downgrade(bitstring, bitstring).
+(* a node that requires the PSK accepted without it *)
+event PskNotUsed(bitstring).
+(* own address, peer address, initiator->responder key: an initiator that
+   sent the PSK accepted without it *)
+event PskDropped(bitstring, bitstring, bitstring).
+(* the signing key of this address is known to the attacker *)
+event Reveal(bitstring).
+(* the PSK is known to the attacker *)
+event RevealPsk().
+
+letfun node_identity(addr: bitstring, sk: bitstring, psk_config: bitstring) =
+  weft__controlplane__handshake__Identity__Identity(
+    ca_certify(ca, addr, spk(sk)), sk, spk(ca), suite, accepted_suites, aeads,
+    psk_config).
+
+(* send_psk, require: whether the initiator sends the PSK and requires it *)
+let Initiator(addr: bitstring, sk: bitstring, send_psk: bitstring, require: bitstring) =
+  in(c, (peer: bitstring, tunnel_id: bitstring, ts: bitstring, now: bitstring));
+  let send = if send_psk = True() then Some(mkpsk(psk)) else None() in
+  let identity = node_identity(addr, sk,
+    weft__controlplane__psk__PskConfig__PskConfig(send, nopsk, require)) in
+  let rust_primitives__hax__Tuple2__Tuple2(st, m1) =
+    weft__controlplane__handshake__Impl_1__start(identity, suite, peer, tunnel_id, ts) in
+  out(c, m1);
+  in(c, m2: bitstring);
+  let rust_primitives__hax__Tuple2__Tuple2(m3, est) =
+    weft__controlplane__handshake__Impl_1__handle_message_2(st, identity, m2, now) in
+  let body = weft__controlplane__handshake__Message2__Message2__body(m2) in
+  let aead = weft__controlplane__handshake__Established__Established__aead(est) in
+  let offered = weft__controlplane__handshake__Initiator__Initiator__offered(st) in
+  let used = weft__controlplane__handshake__Established__Established__psk(est) in
+  let k1 = weft__controlplane__handshake__Established__Established__send_key(est) in
+  ( (if aead <> pick(offered) then event Downgrade(addr, peer))
+  | (if require = True() && used <> True() then event PskNotUsed(addr))
+  | (if send_psk = True() && used = False() then event PskDropped(addr, peer, k1))
+  | ( event IAcceptSigned(addr, peer, m1, body);
+      event IAcceptMessages(addr, peer, m1, m2);
+      event IPsk(addr, peer, m1, body, used);
+      event IAccept(addr, peer,
+        weft__controlplane__handshake__Established__Established__transcript_hash(est),
+        k1, weft__controlplane__handshake__Established__Established__recv_key(est), used);
+      out(c, m3) ) ).
+
+(* accept_psk, require: whether the responder accepts the PSK and requires it *)
+let Responder(addr: bitstring, sk: bitstring, accept_psk: bitstring, require: bitstring) =
+  in(c, (m1: bitstring, now: bitstring, policy: bitstring));
+  let accepted = if accept_psk = True() then mkpsk(psk) else nopsk in
+  let identity = node_identity(addr, sk,
+    weft__controlplane__psk__PskConfig__PskConfig(None(), accepted, require)) in
+  (* `policy` is a `&mut` argument: hax returns it with the result *)
+  let rust_primitives__hax__Tuple2__Tuple2(policy_1,
+        rust_primitives__hax__Tuple2__Tuple2(st, m2)) =
+    weft__controlplane__handshake__respond_with(identity, m1, now, policy) in
+  let mkcert(peer_addr, peer_pk, s) = weft__controlplane__handshake__Impl_2__peer(st) in
+  let body = weft__controlplane__handshake__Message2__Message2__body(m2) in
+  event RRunning(addr, peer_addr, m1, body);
+  event RSent(addr, peer_addr, m1, m2);
+  event RPsk(addr, peer_addr, m1, body, weft__controlplane__handshake__Body2__Body2__psk(body));
+  out(c, m2);
+  in(c, m3: bitstring);
+  let est = weft__controlplane__handshake__Impl_2__handle_message_3(st, m3) in
+  let used = weft__controlplane__handshake__Established__Established__psk(est) in
+  ( (if require = True() && used <> True() then event PskNotUsed(addr))
+  | event RAccept(addr, peer_addr,
+      weft__controlplane__handshake__Established__Established__transcript_hash(est),
+      weft__controlplane__handshake__Established__Established__recv_key(est),
+      weft__controlplane__handshake__Established__Established__send_key(est), used) ).
+
+(* the attacker's own keys, certified for its own address *)
+let Insider =
+  event Reveal(evil_addr);
+  in(c, pk: bitstring);
+  out(c, ca_certify(ca, evil_addr, pk)).

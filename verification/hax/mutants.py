@@ -21,12 +21,16 @@ HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 CORE = "src/controlplane/handshake.rs"
 
-# name -> (text to remove, replacement, expected verdicts of check.sh, in the
-# order of analysis.pv's queries: secrecy (initiator: both keys, responder:
-# both keys), agreement (initiator, responder), no AEAD downgrade, agreement
-# on all of message 2 (false: malleable signatures), reachability (I, R))
+# name -> (text to remove, replacement, {analysis: expected verdicts of
+# check.sh}). The verdicts are in the order of the analysis's queries (see
+# check.sh); core.pv: secrecy (initiator: both keys, responder: both keys),
+# agreement (initiator, responder), no AEAD downgrade, agreement on all of
+# message 2 (false: malleable signatures), reachability (I, R); psk.pv: PSK
+# agreement (I, R), secrecy with the PSK (I: both keys, R: both keys), PSK
+# required, PSK downgrade without signatures (false), reachability (I, R).
+CORE_VERDICTS = "true true true true true true true false false false"
 MUTANTS = {
-    "original": (None, None, "true true true true true true true false false false"),
+    "original": (None, None, {"core": CORE_VERDICTS}),
     "initiator_no_signature_check": (
         """        if !peer
             .tbs()
@@ -37,7 +41,7 @@ MUTANTS = {
         }
 """,
         "        let _ = (&signed, &outer.signature);\n",
-        "false false true true false true false false false false",
+        {"core": "false false true true false true false false false false"},
     ),
     "responder_no_signature_check": (
         """        if !self
@@ -50,7 +54,7 @@ MUTANTS = {
         }
 """,
         "        let _ = &m3.signature;\n",
-        "true true false false true false true false false false",
+        {"core": "true true false false true false true false false false"},
     ),
     "initiator_no_address_check": (
         """        if !peer.tbs().has_address(self.peer) {
@@ -58,12 +62,19 @@ MUTANTS = {
         }
 """,
         "",
-        "false false true true false true false false false false",
+        {"core": "false false true true false true false false false false"},
+    ),
+    "initiator_ignores_required_psk": (
+        """            (false, _) if self.require_psk => return Err(HandshakeError::PskNotUsed),
+""",
+        "",
+        {"psk": "true true true true true true false false false false"},
     ),
 }
 
 
 def run(name, old, new, expected):
+    """expected: {analysis: verdicts}"""
     tree = ROOT / "target" / "hax" / "mutants" / name
     out = ROOT / "target" / "hax" / "mutants" / f"{name}-proverif"
     if tree.exists():
@@ -89,12 +100,14 @@ def run(name, old, new, expected):
                                  cwd=tree, env=env, capture_output=True, text=True)
         if extract.returncode != 0:
             return f"FAIL  {name}: extraction failed\n{extract.stderr[-2000:]}"
-        check = subprocess.run([str(HERE / "check.sh"), str(out)], cwd=HERE,
-                               env=dict(os.environ, EXPECTED=expected),
+        env = dict(os.environ, ANALYSES=" ".join(expected))
+        for analysis, verdicts in expected.items():
+            env[f"EXPECTED_{analysis}"] = verdicts
+        check = subprocess.run([str(HERE / "check.sh"), str(out)], cwd=HERE, env=env,
                                capture_output=True, text=True)
         if check.returncode != 0:
             return f"FAIL  {name}\n{check.stdout}{check.stderr}"
-        return f"ok    {name} ({expected})"
+        return f"ok    {name} ({'; '.join(f'{a}: {v}' for a, v in expected.items())})"
     finally:
         subprocess.run(["git", "worktree", "remove", "--force", str(tree)], cwd=ROOT)
         shutil.rmtree(out, ignore_errors=True)
