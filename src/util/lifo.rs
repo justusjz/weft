@@ -127,7 +127,11 @@ impl<T> Stack<T> {
             .collect();
         assert!(nodes.len() < NIL as usize, "too many values for a stack");
         for (i, node) in nodes.iter().enumerate() {
-            let next = if i + 1 < nodes.len() { i as u32 + 1 } else { NIL };
+            let next = if i + 1 < nodes.len() {
+                i as u32 + 1
+            } else {
+                NIL
+            };
             node.next.store(next, Ordering::Relaxed);
         }
         let id = NEXT_STACK_ID
@@ -271,7 +275,8 @@ impl<T> Drop for Stack<T> {
             // SAFETY: the node is on the stack, so its value is
             // initialized, and with `&mut self`, nobody else accesses it.
             // (Popped values are their owners' to drop.)
-            n.value.with_mut(|value| unsafe { (*value).assume_init_drop() });
+            n.value
+                .with_mut(|value| unsafe { (*value).assume_init_drop() });
             node = n.next.load(Ordering::Relaxed);
         }
     }
@@ -306,7 +311,10 @@ mod tests {
     fn many_at_once() {
         let stack = Stack::new(0..10);
         let taken = stack.pop_many::<4>(4);
-        assert_eq!(taken.iter().map(|(_, v)| *v).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        assert_eq!(
+            taken.iter().map(|(_, v)| *v).collect::<Vec<_>>(),
+            [0, 1, 2, 3]
+        );
         assert_eq!(stack.len(), 6);
         // pushed back in another order: the first on top
         let mut taken: Vec<_> = taken.into_iter().collect();
@@ -358,7 +366,8 @@ mod tests {
             for t in 0..6 {
                 let (stack, held) = (&stack, &held);
                 s.spawn(move || {
-                    for round in 0..50_000 {
+                    // (far fewer under Miri, which interprets every step)
+                    for round in 0..if cfg!(miri) { 200 } else { 50_000 } {
                         let taken: Vec<_> = if (t + round) % 3 == 0 {
                             stack.pop().into_iter().collect()
                         } else {

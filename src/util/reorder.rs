@@ -444,7 +444,8 @@ mod tests {
     /// drainer's updates, whichever thread made them.
     #[test]
     fn concurrent_completion_preserves_order() {
-        const ITEMS: u64 = 200_000;
+        // (far fewer under Miri, which interprets every step)
+        const ITEMS: u64 = if cfg!(miri) { 500 } else { 200_000 };
         const WORKERS: usize = 8;
         let (ring, mut producer) = ReorderRing::<u64, u64>::with_state(256, 0);
         let (tx, rx) = std::sync::mpsc::sync_channel::<(Ticket, u64)>(64);

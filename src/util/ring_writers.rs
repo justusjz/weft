@@ -264,7 +264,8 @@ mod tests {
     fn many_writers_and_a_consumer() {
         const CAPACITY: u32 = 4096;
         const WRITERS: u32 = 4;
-        const PACKETS: u32 = 50_000;
+        // (far fewer under Miri, which interprets every step)
+        const PACKETS: u32 = if cfg!(miri) { 200 } else { 50_000 };
         struct Ring {
             writers: RingWriters,
             words: Vec<AtomicU32>,

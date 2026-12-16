@@ -216,7 +216,10 @@ mod tests {
         assert_eq!(p.push(4), Err(4));
         assert_eq!(q.pop(), Some(0));
         p.push(4).unwrap();
-        assert_eq!((1..5).map(|_| q.pop().unwrap()).collect::<Vec<_>>(), [1, 2, 3, 4]);
+        assert_eq!(
+            (1..5).map(|_| q.pop().unwrap()).collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
         assert_eq!(q.pop(), None);
         assert!(q.is_empty());
     }
@@ -239,7 +242,8 @@ mod tests {
     /// and the producer wrapping around the queue many times.
     #[test]
     fn many_consumers() {
-        const ITEMS: usize = 200_000;
+        // (far fewer under Miri, which interprets every step)
+        const ITEMS: usize = if cfg!(miri) { 500 } else { 200_000 };
         const CONSUMERS: usize = 6;
         let (mut p, q) = bounded::<Box<usize>>(8);
         let seen: Vec<_> = (0..ITEMS).map(|_| AtomicBool::new(false)).collect();

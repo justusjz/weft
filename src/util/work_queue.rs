@@ -387,6 +387,8 @@ pub(crate) mod tests {
     /// and the workers end when the senders do.
     #[cfg(not(loom))]
     fn stress(senders: usize, workers: usize, items: usize, capacity: usize, pause_every: usize) {
+        // (far fewer under Miri, which interprets every step)
+        let items = if cfg!(miri) { items.min(100) } else { items };
         let (txs, rx) = bounded::<usize>(capacity, senders, workers);
         let seen: Vec<_> = (0..senders * items)
             .map(|_| std::sync::atomic::AtomicBool::new(false))
@@ -424,7 +426,12 @@ pub(crate) mod tests {
                 .unwrap()
         });
         assert!(seen.iter().all(|s| s.load(Ordering::Relaxed)));
-        assert_eq!(lost, 0);
+        // (not under Miri: its threads take turns, on a virtual clock, so a
+        // claimed worker may not run for "50 ms" while another one's
+        // timeout takes the item; lost wake-ups are loom's to find)
+        if !cfg!(miri) {
+            assert_eq!(lost, 0);
+        }
     }
 
     #[cfg(not(loom))]
