@@ -14,7 +14,10 @@ use std::{
     },
 };
 
-pub use std::os::fd::{BorrowedFd as BorrowedHandle, OwnedFd as OwnedHandle};
+pub use std::os::fd::OwnedFd as OwnedHandle;
+
+/// Something to send along with a message: any descriptor.
+pub type Passed<'a> = BorrowedFd<'a>;
 use std::os::fd::{BorrowedFd, OwnedFd};
 
 use nix::{

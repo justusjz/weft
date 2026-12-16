@@ -25,7 +25,7 @@ use crate::{
     },
     sys::{
         self,
-        channel::{self, BorrowedHandle, Channel, MAX_FDS},
+        channel::{self, Channel, MAX_FDS, Passed},
         process::{Child, spawn_node},
         signals::{Signal, Signals},
     },
@@ -111,10 +111,13 @@ pub fn run(config_path: &Path) -> io::Result<()> {
         },
         sockets: sockets.len(),
     }));
-    let fds: Vec<BorrowedHandle> = tun
+    // a conversion only on Windows
+    #[allow(clippy::useless_conversion)]
+    let fds: Vec<Passed> = tun
         .queues
         .iter()
         .flat_map(|queue| queue.handles())
+        .map(Passed::from)
         .chain(sockets.iter().map(channel::borrow_socket))
         .chain([channel::borrow(&api)])
         .collect();
@@ -129,7 +132,13 @@ pub fn run(config_path: &Path) -> io::Result<()> {
     // the node has its own copies; the device's queues stay open here, so
     // that the device lives as long as we do
     drop(fds);
-    drop((start, sockets, api));
+    drop((start, api));
+    // on Windows, the node takes a socket over only when it uses it, and
+    // ours must stay open until then (see `sys::channel`)
+    #[cfg(not(windows))]
+    drop(sockets);
+    #[cfg(windows)]
+    let _sockets = sockets;
     #[cfg(target_os = "linux")]
     if let Err(e) = limit(config_path, &config) {
         let _ = child.kill();

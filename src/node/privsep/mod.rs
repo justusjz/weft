@@ -32,7 +32,7 @@ use std::{
 use zeroize::Zeroizing;
 
 use super::{SystemInfo, config::Config, files, invalid};
-use crate::sys::channel::{BorrowedHandle, Channel, OwnedHandle};
+use crate::sys::channel::{Channel, OwnedHandle, Passed};
 use crate::util::cbor::{Fields, Value};
 
 /// The largest message the node takes from the parent: the configuration
@@ -423,7 +423,7 @@ impl Link {
     }
 
     /// Send a message, with `fds`.
-    pub fn send<T: Message>(&self, message: &T, fds: &[BorrowedHandle]) -> io::Result<()> {
+    pub fn send<T: Message>(&self, message: &T, fds: &[Passed]) -> io::Result<()> {
         let bytes = encode(message)?;
         let _one = self.sending.lock().unwrap_or_else(|e| e.into_inner());
         self.channel.send(&bytes, fds)

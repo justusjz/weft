@@ -1,14 +1,19 @@
 //! The channel between the privileged parent and the node on Windows: two
 //! anonymous pipes, the node's ends its standard input and output. A
 //! message is a header (its length, and how many handles come with it,
-//! each 4 bytes big-endian), the handles' values (8 bytes each), and the
-//! message.
+//! each 4 bytes big-endian), the handles, and the message. Each handle is
+//! a byte saying what it is, and then either its value (8 bytes) or a
+//! socket's `WSAPROTOCOL_INFOW`.
 //!
 //! Handles can't travel through a pipe: the parent duplicates them into
 //! the node's process (`DuplicateHandle`, which needs a handle to it, see
-//! `set_peer`) and sends their values there. The parent never takes
-//! handles from the node: a value from it would name one of the parent's
-//! own handles, and closing that would close something else.
+//! `set_peer`) and sends their values there. Sockets go the way Winsock
+//! supports (`DuplicateHandle` isn't, for them): `WSADuplicateSocketW` for
+//! the node's process, whose description the node turns into its socket
+//! with `WSASocketW`. The parent keeps its own until the node ends, since
+//! the node may only take it over later. The parent never takes handles
+//! from the node: a value from it would name one of the parent's own
+//! handles, and closing that would close something else.
 
 #![allow(unsafe_code)]
 
@@ -17,23 +22,50 @@ use std::{
     io::{self, Read, Write},
     net::UdpSocket,
     os::windows::io::{
-        AsHandle, AsRawHandle, AsRawSocket, FromRawHandle, FromRawSocket, IntoRawHandle, RawHandle,
-        RawSocket,
+        AsHandle, AsRawHandle, AsRawSocket, AsSocket, BorrowedSocket, FromRawHandle, FromRawSocket,
+        IntoRawHandle, RawHandle, RawSocket,
     },
     ptr,
     sync::{Mutex, Once},
 };
 
-pub use std::os::windows::io::{BorrowedHandle, OwnedHandle};
+use std::os::windows::io::BorrowedHandle;
+pub use std::os::windows::io::OwnedHandle;
 use windows_sys::Win32::{
     Foundation::{
         DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_BROKEN_PIPE, ERROR_NO_DATA, HANDLE,
     },
-    Networking::WinSock::{WSADATA, WSAStartup},
+    Networking::WinSock::{
+        FROM_PROTOCOL_INFO, INVALID_SOCKET, SOCKET, WSA_FLAG_NO_HANDLE_INHERIT,
+        WSA_FLAG_OVERLAPPED, WSADATA, WSADuplicateSocketW, WSAPROTOCOL_INFOW, WSASocketW,
+        WSAStartup,
+    },
     Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType},
-    System::{Pipes::CreatePipe, Threading::GetCurrentProcess},
+    System::{
+        Pipes::CreatePipe,
+        Threading::{GetCurrentProcess, GetProcessId},
+    },
 };
 use zeroize::Zeroizing;
+
+/// Something to send along with a message: a handle, or a socket (which
+/// travels differently, see the module).
+#[derive(Clone, Copy)]
+pub enum Passed<'a> {
+    Handle(BorrowedHandle<'a>),
+    Socket(BorrowedSocket<'a>),
+}
+
+impl<'a> From<BorrowedHandle<'a>> for Passed<'a> {
+    fn from(handle: BorrowedHandle<'a>) -> Passed<'a> {
+        Passed::Handle(handle)
+    }
+}
+
+/// What a handle in a message is.
+const KIND_HANDLE: u8 = 0;
+const KIND_SOCKET: u8 = 1;
+const PROTOCOL_INFO_LEN: usize = size_of::<WSAPROTOCOL_INFOW>();
 
 /// The most handles a message carries: the TUN device's (three), UDP
 /// sockets and the local API's pipe, each far fewer.
@@ -154,18 +186,27 @@ impl Channel {
 
     /// Send one message, with `handles` (at most `MAX_FDS`), which needs
     /// the peer (see `set_peer`).
-    pub fn send(&self, message: &[u8], handles: &[BorrowedHandle]) -> io::Result<()> {
+    pub fn send(&self, message: &[u8], handles: &[Passed]) -> io::Result<()> {
         assert!(handles.len() <= MAX_FDS);
         let len = u32::try_from(message.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "message too long"))?;
-        let mut header = Vec::with_capacity(8 + 8 * handles.len());
+        let mut header = Vec::with_capacity(8 + 9 * handles.len());
         header.extend_from_slice(&len.to_be_bytes());
         header.extend_from_slice(&(handles.len() as u32).to_be_bytes());
         if !handles.is_empty() {
             let peer = self.peer.as_ref().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::Unsupported, "no process to send handles to")
             })?;
-            for handle in handles {
+            for passed in handles {
+                let handle = match passed {
+                    Passed::Handle(handle) => handle,
+                    Passed::Socket(socket) => {
+                        header.push(KIND_SOCKET);
+                        header.extend_from_slice(&duplicate_socket(*socket, peer)?);
+                        continue;
+                    }
+                };
+                header.push(KIND_HANDLE);
                 let mut theirs = ptr::null_mut();
                 // SAFETY: our handle, and the peer's process, which a
                 // handle of ours names
@@ -213,17 +254,27 @@ impl Channel {
         if len > max {
             return Err(invalid(format!("a message of {len} bytes (at most {max})")));
         }
-        let mut values = vec![0u8; 8 * count];
-        read_exact(&self.read, &mut values, false)?;
-        let handles = values
-            .chunks_exact(8)
-            .map(|v| {
-                let value = u64::from_be_bytes(v.try_into().unwrap()) as usize as RawHandle;
-                // SAFETY: the parent duplicated these into our process for
-                // us, and nothing else owns them
-                unsafe { OwnedHandle::from_raw_handle(value) }
-            })
-            .collect();
+        let mut handles = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut kind = [0u8];
+            read_exact(&self.read, &mut kind, false)?;
+            match kind[0] {
+                KIND_HANDLE => {
+                    let mut value = [0u8; 8];
+                    read_exact(&self.read, &mut value, false)?;
+                    let value = u64::from_be_bytes(value) as usize as RawHandle;
+                    // SAFETY: the parent duplicated it into our process for
+                    // us, and nothing else owns it
+                    handles.push(unsafe { OwnedHandle::from_raw_handle(value) });
+                }
+                KIND_SOCKET => {
+                    let mut info = [0u8; PROTOCOL_INFO_LEN];
+                    read_exact(&self.read, &mut info, false)?;
+                    handles.push(take_socket(&info)?);
+                }
+                _ => return Err(invalid("an unknown kind of handle")),
+            }
+        }
         // exactly the message's size, so that it's never copied by growing
         let mut message = Zeroizing::new(vec![0u8; len]);
         read_exact(&self.read, &mut message, false)?;
@@ -271,29 +322,93 @@ fn read_exact(mut pipe: &File, buf: &mut [u8], eof_ok: bool) -> io::Result<bool>
     Ok(true)
 }
 
-/// A socket, as a handle to send.
-pub fn borrow_socket(socket: &UdpSocket) -> BorrowedHandle<'_> {
-    // SAFETY: a socket is a handle, valid as long as `socket`
-    unsafe { BorrowedHandle::borrow_raw(socket.as_raw_socket() as RawHandle) }
-}
-
-/// A socket received as a handle.
-pub fn socket(handle: OwnedHandle) -> UdpSocket {
-    // Winsock must be started before a socket of ours is used; std starts
-    // it only when it creates one itself
+/// Winsock must be started before a socket is used that std didn't create
+/// (std starts it only when it creates one itself).
+fn start_winsock() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
         let mut data = WSADATA::default();
         // SAFETY: a live value to write to; balanced by the process's end
         unsafe { WSAStartup(0x0202, &mut data) };
     });
-    // SAFETY: a socket handle the parent sent, which nothing else owns
+}
+
+/// `socket` for the process `peer`: its `WSAPROTOCOL_INFOW`, as bytes.
+fn duplicate_socket(
+    socket: BorrowedSocket,
+    peer: &OwnedHandle,
+) -> io::Result<[u8; PROTOCOL_INFO_LEN]> {
+    // SAFETY: a process handle of ours
+    let pid = unsafe { GetProcessId(peer.as_raw_handle() as HANDLE) };
+    if pid == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut info = WSAPROTOCOL_INFOW::default();
+    // SAFETY: a live socket, and a live value to write to
+    if unsafe { WSADuplicateSocketW(socket.as_raw_socket() as SOCKET, pid, &mut info) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut bytes = [0u8; PROTOCOL_INFO_LEN];
+    // SAFETY: plain integers and arrays of them, without padding (4-byte
+    // fields throughout), copied as bytes
+    unsafe {
+        ptr::copy_nonoverlapping(
+            (&raw const info).cast::<u8>(),
+            bytes.as_mut_ptr(),
+            PROTOCOL_INFO_LEN,
+        )
+    };
+    Ok(bytes)
+}
+
+/// The socket the parent described (see `duplicate_socket`), as a handle.
+fn take_socket(bytes: &[u8; PROTOCOL_INFO_LEN]) -> io::Result<OwnedHandle> {
+    start_winsock();
+    let mut info = WSAPROTOCOL_INFOW::default();
+    // SAFETY: plain integers and arrays of them, for which any bytes are
+    // valid, copied in whole
+    unsafe {
+        ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            (&raw mut info).cast::<u8>(),
+            PROTOCOL_INFO_LEN,
+        )
+    };
+    // SAFETY: a live description; not inherited by any process we start
+    let socket = unsafe {
+        WSASocketW(
+            FROM_PROTOCOL_INFO,
+            FROM_PROTOCOL_INFO,
+            FROM_PROTOCOL_INFO,
+            &info,
+            0,
+            WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
+        )
+    };
+    if socket == INVALID_SOCKET {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a new socket that nothing else owns (a socket is a handle,
+    // and `socket` turns it back into one)
+    Ok(unsafe { OwnedHandle::from_raw_handle(socket as RawHandle) })
+}
+
+/// A socket, to send.
+pub fn borrow_socket(socket: &UdpSocket) -> Passed<'_> {
+    Passed::Socket(socket.as_socket())
+}
+
+/// A socket received as a handle.
+pub fn socket(handle: OwnedHandle) -> UdpSocket {
+    start_winsock();
+    // SAFETY: a socket the parent sent (see `take_socket`), which nothing
+    // else owns
     unsafe { UdpSocket::from_raw_socket(handle.into_raw_handle() as RawSocket) }
 }
 
 /// Anything with a handle, as one to send.
-pub fn borrow<T: AsHandle>(value: &T) -> BorrowedHandle<'_> {
-    value.as_handle()
+pub fn borrow<T: AsHandle>(value: &T) -> Passed<'_> {
+    Passed::Handle(value.as_handle())
 }
 
 #[cfg(test)]
@@ -312,7 +427,7 @@ mod tests {
         file.write_all(b"passed").unwrap();
         drop(file);
         let file = File::open(&path).unwrap();
-        parent.send(b"first", &[file.as_handle()]).unwrap();
+        parent.send(b"first", &[borrow(&file)]).unwrap();
         parent.send(b"", &[]).unwrap();
         let big = vec![7u8; 300_000];
         let sender = thread::spawn(move || {
@@ -331,7 +446,7 @@ mod tests {
         assert_eq!(message.len(), 300_000);
         let parent = sender.join().unwrap();
 
-        // the parent refuses handles from the node
+        // the parent refuses handles from the node (whatever follows)
         let header = [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 4];
         write_all(node.write.lock().unwrap().as_ref().unwrap(), &header).unwrap();
         assert!(parent.recv(10).is_err());
@@ -344,6 +459,35 @@ mod tests {
         assert!(parent.recv(10).unwrap().is_none());
         // too big
         parent.send(&[0; 11], &[]).unwrap();
+        assert!(node.recv(10).is_err());
+    }
+
+    #[test]
+    fn sockets_and_handles_together() {
+        let (parent, node) = Channel::test_pair();
+        let ours = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (event, _) = Channel::pair().unwrap();
+        parent
+            .send(b"x", &[borrow_socket(&ours), borrow(&event.read)])
+            .unwrap();
+        let (_, handles) = node.recv(10).unwrap().unwrap();
+        let mut handles = handles.into_iter();
+        let theirs = socket(handles.next().unwrap());
+        assert!(handles.next().is_some());
+        // the same socket, which works as one
+        let address = ours.local_addr().unwrap();
+        assert_eq!(theirs.local_addr().unwrap(), address);
+        drop(ours);
+        let other = UdpSocket::bind("127.0.0.1:0").unwrap();
+        other.send_to(b"hello", address).unwrap();
+        let mut buffer = [0; 16];
+        let (len, from) = theirs.recv_from(&mut buffer).unwrap();
+        assert_eq!((&buffer[..len], from), (&b"hello"[..], other.local_addr().unwrap()));
+        // a description that isn't one
+        let mut bad = vec![0, 0, 0, 1, 0, 0, 0, 1, KIND_SOCKET];
+        bad.extend_from_slice(&[0; PROTOCOL_INFO_LEN]);
+        bad.push(0);
+        write_all(parent.write.lock().unwrap().as_ref().unwrap(), &bad).unwrap();
         assert!(node.recv(10).is_err());
     }
 }

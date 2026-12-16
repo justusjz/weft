@@ -4,8 +4,10 @@
 //! messages say is `node::privsep`'s business.
 //!
 //! Each backend offers:
-//! - `OwnedHandle`, `BorrowedHandle`: what handles are here (`OwnedFd`
-//!   and `BorrowedFd` on Unix)
+//! - `OwnedHandle`: a handle received (`OwnedFd` on Unix); `Passed`: one
+//!   to send, from `borrow`, `borrow_socket` or a borrowed handle (`From`);
+//!   `BorrowedFd` on Unix, while on Windows sockets travel differently from
+//!   other handles
 //! - `Channel::pair()`: the parent's end, and the node's (`NodeEnd`), for
 //!   `sys::process::spawn_node` to give the node as its standard input
 //!   (and output, on Windows)
@@ -20,9 +22,11 @@
 //! - `channel.close()`: stop sending, so that the other end's `recv`
 //!   returns `None`; ours does too (on Windows once the other end closes in
 //!   turn, which both sides do)
-//! - `borrow(value)`, `borrow_socket(socket)`: something to send as a
-//!   handle; `socket(handle)`: a UDP socket received as one
+//! - `borrow(value)`, `borrow_socket(socket)`: something to send;
+//!   `socket(handle)`: a UDP socket received as a handle (on Windows, the
+//!   sender keeps its own copy until the node ends: the node may take the
+//!   socket over only once it uses it)
 
 pub use super::imp::channel::{
-    BorrowedHandle, Channel, MAX_FDS, OwnedHandle, borrow, borrow_socket, socket,
+    Channel, MAX_FDS, OwnedHandle, Passed, borrow, borrow_socket, socket,
 };
