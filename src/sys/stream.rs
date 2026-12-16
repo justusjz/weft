@@ -9,4 +9,7 @@
 //! - `limit_unsent(socket, bytes)`: keep what the kernel queues for sending
 //!   but hasn't sent small, where the system can
 
+#[cfg(windows)]
+pub use super::imp::stream::{PollEntry, entry, limit_unsent, readable, wait, writable};
+#[cfg(unix)]
 pub use super::unix::stream::{PollEntry, entry, limit_unsent, readable, wait, writable};

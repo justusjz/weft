@@ -11,7 +11,9 @@
 use std::{
     io,
     net::{Ipv4Addr, UdpSocket},
-    os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
+    os::windows::io::{
+        AsHandle, AsRawHandle, AsSocket, BorrowedHandle, BorrowedSocket, FromRawHandle, OwnedHandle,
+    },
     ptr,
     time::Duration,
 };
@@ -51,6 +53,13 @@ impl StopEvent {
     /// Readable once set.
     pub fn waker(&self) -> &UdpSocket {
         &self.waker
+    }
+}
+
+/// For `WSAPoll`: the socket that is readable once set.
+impl AsSocket for StopEvent {
+    fn as_socket(&self) -> BorrowedSocket<'_> {
+        self.waker.as_socket()
     }
 }
 

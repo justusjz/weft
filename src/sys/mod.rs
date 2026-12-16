@@ -39,8 +39,6 @@ pub mod memory;
 pub mod process;
 #[cfg(not(target_os = "android"))]
 pub mod signals;
-// for now on Unix only (the WebSocket client comes to Windows later)
-#[cfg(unix)]
 pub mod stream;
 pub mod system;
 #[cfg(not(target_os = "android"))]

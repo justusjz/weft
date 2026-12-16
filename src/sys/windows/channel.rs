@@ -394,7 +394,7 @@ fn take_socket(bytes: &[u8; PROTOCOL_INFO_LEN]) -> io::Result<OwnedHandle> {
 }
 
 /// A socket, to send.
-pub fn borrow_socket(socket: &UdpSocket) -> Passed<'_> {
+pub fn borrow_socket(socket: &impl AsSocket) -> Passed<'_> {
     Passed::Socket(socket.as_socket())
 }
 

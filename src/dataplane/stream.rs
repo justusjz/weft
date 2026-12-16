@@ -25,8 +25,11 @@
 //! other sockets; it only costs a system call when the thread actually
 //! sleeps. Not UDP over loopback: a firewall that blocks UDP may block that
 //! too, and such networks are where WebSocket connections are used.
-//! Elsewhere (no WebSocket thread there yet), it is a loopback UDP socket
-//! connected to itself.
+//! On Windows, which has no such pairs that `WSAPoll` takes, it is a
+//! loopback UDP socket connected to itself, as the stop event's socket
+//! (see `sys::windows::event`), which the thread waits for anyway: Windows
+//! firewalls generally leave loopback alone, and if one doesn't, stopping
+//! breaks as well.
 
 use std::{
     io,

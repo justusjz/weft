@@ -213,15 +213,7 @@ impl Prepared {
                 config.websocket_listen.map(websocket::bind).transpose()?,
             ),
         };
-        // the WebSocket thread runs on Unix only, so far
-        let doorbell = if cfg!(unix) && config.uses_websocket() {
-            Some(Doorbell::new()?)
-        } else {
-            if config.uses_websocket() {
-                log::warn!("WebSocket connections aren't supported on this system yet");
-            }
-            None
-        };
+        let doorbell = config.uses_websocket().then(Doorbell::new).transpose()?;
         let port = sockets[0].local_addr()?.port();
         let gso = gso_supported(&sockets[0]);
         if !gso {
@@ -528,9 +520,7 @@ impl Prepared {
                             }
                         })?;
                 }
-                #[cfg_attr(not(unix), allow(unused_mut))]
                 let mut websocket_stats = None;
-                #[cfg(unix)]
                 if let Some(((receiver, pipeline), producer)) = stream_receiver
                     .zip(websocket_pipeline.as_ref())
                     .zip(websocket_producer)
@@ -560,8 +550,6 @@ impl Prepared {
                             }
                         })?;
                 }
-                #[cfg(not(unix))]
-                let _ = (stream_receiver, websocket_listener, websocket_producer);
                 // the workers end once the I/O threads have, and with them
                 // every sender of work
                 drop(work_txs);

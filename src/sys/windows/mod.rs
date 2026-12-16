@@ -14,6 +14,7 @@ pub mod memory;
 pub mod process;
 mod rings;
 pub mod signals;
+pub mod stream;
 pub mod system;
 pub mod terminal;
 pub mod tun;

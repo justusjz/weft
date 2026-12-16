@@ -122,7 +122,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
         .flat_map(|queue| queue.handles())
         .map(Passed::from)
         .chain(sockets.iter().map(channel::borrow_socket))
-        .chain(websocket.iter().map(channel::borrow))
+        .chain(websocket.iter().map(channel::borrow_socket))
         .chain([channel::borrow(&api)])
         .collect();
     if let Err(e) = link.send(&start, &fds) {

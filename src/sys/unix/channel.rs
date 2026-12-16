@@ -197,7 +197,7 @@ impl AsFd for Channel {
 }
 
 /// A socket, as a handle to send.
-pub fn borrow_socket(socket: &UdpSocket) -> BorrowedFd<'_> {
+pub fn borrow_socket(socket: &impl AsFd) -> BorrowedFd<'_> {
     socket.as_fd()
 }
 

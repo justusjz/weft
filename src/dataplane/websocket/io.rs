@@ -413,6 +413,7 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
             match socket.connect(&addr.into()) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                #[cfg(unix)]
                 Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
                 Err(e) => return Err(e),
             }
