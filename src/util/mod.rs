@@ -10,3 +10,6 @@ pub mod spmc;
 pub mod ring_writers;
 pub mod stop;
 pub mod work_queue;
+// used by the WebSocket paths, which are being built (branch websocket)
+#[allow(dead_code)]
+pub mod websocket;
