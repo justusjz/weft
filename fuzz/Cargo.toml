@@ -124,3 +124,10 @@ path = "fuzz_targets/reassembly.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "websocket"
+path = "fuzz_targets/websocket.rs"
+test = false
+doc = false
+bench = false

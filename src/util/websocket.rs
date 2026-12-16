@@ -175,6 +175,12 @@ impl Decoder {
         self.buf.extend_from_slice(data);
     }
 
+    /// How many received bytes the decoder holds that no event used yet.
+    #[cfg(any(fuzzing, test))]
+    pub fn pending(&self) -> usize {
+        self.buf.len() - self.start
+    }
+
     /// The next event, `None` if more bytes are needed. After an error,
     /// every call returns that error again.
     pub fn next(&mut self) -> Result<Option<Event<'_>>, Error> {
@@ -270,13 +276,15 @@ impl Decoder {
         if control && len > MAX_CONTROL as u64 {
             return Err(Error("control frame too large"));
         }
-        // at most MAX_MESSAGE, so the casts below don't truncate
+        // `len` comes from the peer: check it alone first, so that the sum
+        // can't wrap. Afterwards at most MAX_MESSAGE, so the casts below
+        // don't truncate and `at + len` doesn't overflow.
         let so_far = if opcode == OP_CONTINUATION {
             self.message.len() as u64
         } else {
             0
         };
-        if so_far + len > MAX_MESSAGE as u64 {
+        if len > MAX_MESSAGE as u64 || so_far + len > MAX_MESSAGE as u64 {
             return Err(Error("message too large"));
         }
         let len = len as usize;
@@ -478,6 +486,19 @@ mod tests {
             ),
             "message too large"
         );
+
+        // lengths that wrap when added to what was received so far
+        let mut wrapping = vec![0x02, 0x81, 0, 0, 0, 0, 0xaa];
+        wrapping.extend([0x80, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+        wrapping.extend([0, 0, 0, 0]);
+        assert_eq!(error(Role::Server, &wrapping), "message too large");
+        let mut wrapping = vec![0x02, 0x01, 0xaa, 0x80, 0x7f];
+        wrapping.extend([0xff; 8]);
+        assert_eq!(error(Role::Client, &wrapping), "message too large");
+        // just below the wrap
+        let mut wrapping = vec![0x02, 0x01, 0xaa, 0x80, 0x7f, 0xff, 0xff, 0xff];
+        wrapping.extend([0xff, 0xff, 0xff, 0xff, 0xfe]);
+        assert_eq!(error(Role::Client, &wrapping), "message too large");
 
         // an error sticks
         let mut d = Decoder::new(Role::Client);

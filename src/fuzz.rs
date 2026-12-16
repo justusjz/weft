@@ -384,6 +384,73 @@ pub fn files(data: &[u8]) {
     }
 }
 
+/// The WebSocket frame decoder, which reads bytes from anyone who can
+/// connect. The first byte picks the role and the chunk size the rest
+/// arrives in. Whatever arrives in chunks gives the same events as all at
+/// once; messages and control payloads stay within their limits, and what
+/// the decoder holds back after asking for more bytes is less than one
+/// frame. Messages encoded again decode to themselves.
+pub fn websocket(data: &[u8]) {
+    use crate::util::websocket::{self as ws, Decoder, Event, Role};
+    let Some((&first, data)) = data.split_first() else {
+        return;
+    };
+    let role = if first & 1 == 0 {
+        Role::Client
+    } else {
+        Role::Server
+    };
+    let chunk = usize::from(first >> 1) + 1;
+    #[derive(Debug, PartialEq, Eq)]
+    enum Owned {
+        Message(Vec<u8>),
+        Ping(Vec<u8>),
+        Close,
+    }
+    let run = |chunk: usize| {
+        let mut d = Decoder::new(role);
+        let mut events = Vec::new();
+        for part in data.chunks(chunk) {
+            d.feed(part);
+            loop {
+                match d.next() {
+                    Ok(Some(Event::Message(m))) => {
+                        assert!(m.len() <= ws::MAX_MESSAGE);
+                        events.push(Owned::Message(m.to_vec()));
+                    }
+                    Ok(Some(Event::Ping(p))) => {
+                        assert!(p.len() <= 125);
+                        events.push(Owned::Ping(p.to_vec()));
+                    }
+                    Ok(Some(Event::Close)) => events.push(Owned::Close),
+                    Ok(None) => {
+                        assert!(d.pending() < ws::MAX_HEADER + ws::MAX_MESSAGE);
+                        break;
+                    }
+                    Err(e) => return (events, Some(e)),
+                }
+            }
+        }
+        (events, None)
+    };
+    let whole = run(data.len().max(1));
+    assert_eq!(run(chunk), whole);
+    for event in &whole.0 {
+        if let Owned::Message(m) = event {
+            let (mask, peer) = match role {
+                Role::Client => (None, Role::Client),
+                Role::Server => (Some([1, 2, 3, 4]), Role::Server),
+            };
+            let mut encoded = Vec::new();
+            ws::encode_binary(&mut encoded, m, mask);
+            let mut d = Decoder::new(peer);
+            d.feed(&encoded);
+            assert_eq!(d.next(), Ok(Some(Event::Message(m))));
+            assert_eq!(d.next(), Ok(None));
+        }
+    }
+}
+
 /// The receive path's coalescing (GRO) against the send path's
 /// segmentation: segments of a TCP or UDP flow (and other packets in
 /// between) are merged into superpackets, which `segment::split` cuts
@@ -1059,8 +1126,24 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         ("flow", ipv6),
         ("flow", ipv4),
         ("dns", dns_seed()),
+        ("websocket", websocket_seed()),
         ("reassembly", vec![1, 0x10, 0x02, 0x00, 0x02, 0, 7, 0, 0, 0, 9, 0, 1, 0, 5, 0, 4, 3, 2, 1, 0, 0x80, 4]),
     ]
+}
+
+/// A server's view: a fragmented message with a Ping between its frames,
+/// a single-frame message and a Close, arriving three bytes at a time.
+fn websocket_seed() -> Vec<u8> {
+    use crate::util::websocket as ws;
+    let key = Some([0x37, 0xfa, 0x21, 0x3d]);
+    let mut data = vec![(2 << 1) | 1];
+    data.extend([0x02, 0x83, 0x37, 0xfa, 0x21, 0x3d]);
+    data.extend([b'a' ^ 0x37, b'b' ^ 0xfa, b'c' ^ 0x21]);
+    ws::encode_ping(&mut data, key);
+    data.extend([0x80, 0x82, 0x37, 0xfa, 0x21, 0x3d, b'd' ^ 0x37, b'e' ^ 0xfa]);
+    ws::encode_binary(&mut data, &[7; 300], key);
+    ws::encode_close(&mut data, key);
+    data
 }
 
 #[cfg(test)]
@@ -1079,6 +1162,7 @@ mod tests {
                 "handshake" => handshake(&input),
                 "files" => files(&input),
                 "reassembly" => reassembly(&input),
+                "websocket" => websocket(&input),
                 _ => panic!("unknown target {target}"),
             }
         }
@@ -1087,6 +1171,18 @@ mod tests {
             dns::parse_response(&dns_seed(), 0x1234, DNS_NAME, 1),
             Ok(vec!["192.0.2.1".parse().unwrap()])
         );
+        // the WebSocket seed decodes without an error, to the end
+        let seed = websocket_seed();
+        let mut d = crate::util::websocket::Decoder::new(crate::util::websocket::Role::Server);
+        d.feed(&seed[1..]);
+        let mut events = 0;
+        while let Some(event) = d.next().unwrap() {
+            events += 1;
+            if event == crate::util::websocket::Event::Close {
+                break;
+            }
+        }
+        assert_eq!((events, d.pending()), (4, 0));
         // the seeds pass the checks: message 1 gets an answer
         let (_, message_1) = Initiator::start(
             &identities().initiator,
