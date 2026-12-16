@@ -5,6 +5,12 @@
 //! finally into the parameters of an established tunnel. Carrying messages
 //! (`transport`), allocating tunnel IDs and installing tunnels are up to the
 //! caller.
+//!
+//! `verification/hax` extracts the processing of the messages into a
+//! ProVerif model. Its translation doesn't handle closures or the CBOR
+//! code, so the protocol functions do without closures, and what the model
+//! replaces by hand lives in separate items: the encoding (`wire`), the
+//! list helpers below, and the caller's callbacks (`ResponderPolicy`).
 
 use std::{net::Ipv6Addr, sync::Arc};
 
@@ -68,119 +74,127 @@ struct Message3 {
     signature: Vec<u8>,
 }
 
-/// A message (or the body of message 2) and its CBOR map.
-trait Wire: Sized {
-    fn to_value(&self) -> Value<'_>;
-    /// `None` if a field is missing or has the wrong type, or (for the
-    /// strict maps) there are unknown fields.
-    fn from_value(value: &Value) -> Option<Self>;
+/// The CBOR encoding of the messages (modelled by hand in
+/// verification/hax: an injective encoding and its inverse).
+mod wire {
+    use super::*;
+
+    /// A message (or the body of message 2) and its CBOR map.
+    pub(super) trait Wire: Sized {
+        fn to_value(&self) -> Value<'_>;
+        /// `None` if a field is missing or has the wrong type, or (for the
+        /// strict maps) there are unknown fields.
+        fn from_value(value: &Value) -> Option<Self>;
+    }
+
+    impl Wire for Message1 {
+        fn to_value(&self) -> Value<'_> {
+            Value::map([
+                ("version", self.version.into()),
+                ("suite", u64::from(self.suite).into()),
+                (
+                    "aeads",
+                    Value::Array(self.aeads.iter().map(|&a| u64::from(a).into()).collect()),
+                ),
+                ("timestamp", self.timestamp.into()),
+                ("tunnel_id", u64::from(self.tunnel_id).into()),
+                ("responder", self.responder.as_slice().into()),
+                ("psk_id", self.psk_id.as_slice().into()),
+                ("ephemeral_key", self.ephemeral_key.as_slice().into()),
+                ("certificate", self.certificate.as_slice().into()),
+            ])
+        }
+
+        fn from_value(value: &Value) -> Option<Message1> {
+            let f = value.fields()?;
+            Some(Message1 {
+                version: f.get("version")?.as_uint()?,
+                suite: f.get("suite")?.as_uint()?,
+                aeads: f
+                    .get("aeads")?
+                    .as_array()?
+                    .iter()
+                    .map(Value::as_uint)
+                    .collect::<Option<_>>()?,
+                timestamp: f.get("timestamp")?.as_uint()?,
+                tunnel_id: f.get("tunnel_id")?.as_uint()?,
+                responder: f.get("responder")?.as_bytes()?.to_vec(),
+                psk_id: f.get("psk_id")?.as_bytes()?.to_vec(),
+                ephemeral_key: f.get("ephemeral_key")?.as_bytes()?.to_vec(),
+                certificate: f.get("certificate")?.as_bytes()?.to_vec(),
+            })
+        }
+    }
+
+    impl Wire for Message2 {
+        fn to_value(&self) -> Value<'_> {
+            Value::map([
+                ("body", self.body.as_slice().into()),
+                ("signature", self.signature.as_slice().into()),
+            ])
+        }
+
+        fn from_value(value: &Value) -> Option<Message2> {
+            let f = value.fields().filter(|f| f.only(&["body", "signature"]))?;
+            Some(Message2 {
+                body: f.get("body")?.as_bytes()?.to_vec(),
+                signature: f.get("signature")?.as_bytes()?.to_vec(),
+            })
+        }
+    }
+
+    impl Wire for Body2 {
+        fn to_value(&self) -> Value<'_> {
+            Value::map([
+                ("aead", u64::from(self.aead).into()),
+                ("tunnel_id", u64::from(self.tunnel_id).into()),
+                ("ciphertext", self.ciphertext.as_slice().into()),
+                ("certificate", self.certificate.as_slice().into()),
+                ("psk", self.psk.into()),
+            ])
+        }
+
+        fn from_value(value: &Value) -> Option<Body2> {
+            let f = value.fields()?;
+            Some(Body2 {
+                aead: f.get("aead")?.as_uint()?,
+                tunnel_id: f.get("tunnel_id")?.as_uint()?,
+                ciphertext: f.get("ciphertext")?.as_bytes()?.to_vec(),
+                certificate: f.get("certificate")?.as_bytes()?.to_vec(),
+                psk: f.get("psk")?.as_bool()?,
+            })
+        }
+    }
+
+    impl Wire for Message3 {
+        fn to_value(&self) -> Value<'_> {
+            Value::map([("signature", self.signature.as_slice().into())])
+        }
+
+        fn from_value(value: &Value) -> Option<Message3> {
+            let f = value.fields().filter(|f| f.only(&["signature"]))?;
+            Some(Message3 {
+                signature: f.get("signature")?.as_bytes()?.to_vec(),
+            })
+        }
+    }
+
+    /// The deterministic encoding (see `cbor`).
+    pub(super) fn encode<T: Wire>(message: &T) -> Vec<u8> {
+        message.to_value().encode()
+    }
+
+    /// Decode a message: only the deterministic encoding. For the outer map of
+    /// message 2 and for message 3, so that they can't be re-encoded on the way;
+    /// for message 1 and the body of message 2, so that there's only one
+    /// encoding of each.
+    pub(super) fn decode_deterministic<T: Wire>(bytes: &[u8]) -> Result<T, HandshakeError> {
+        let value = Value::decode_deterministic(bytes).ok_or(HandshakeError::Malformed)?;
+        T::from_value(&value).ok_or(HandshakeError::Malformed)
+    }
 }
 
-impl Wire for Message1 {
-    fn to_value(&self) -> Value<'_> {
-        Value::map([
-            ("version", self.version.into()),
-            ("suite", u64::from(self.suite).into()),
-            (
-                "aeads",
-                Value::Array(self.aeads.iter().map(|&a| u64::from(a).into()).collect()),
-            ),
-            ("timestamp", self.timestamp.into()),
-            ("tunnel_id", u64::from(self.tunnel_id).into()),
-            ("responder", self.responder.as_slice().into()),
-            ("psk_id", self.psk_id.as_slice().into()),
-            ("ephemeral_key", self.ephemeral_key.as_slice().into()),
-            ("certificate", self.certificate.as_slice().into()),
-        ])
-    }
-
-    fn from_value(value: &Value) -> Option<Message1> {
-        let f = value.fields()?;
-        Some(Message1 {
-            version: f.get("version")?.as_uint()?,
-            suite: f.get("suite")?.as_uint()?,
-            aeads: f
-                .get("aeads")?
-                .as_array()?
-                .iter()
-                .map(Value::as_uint)
-                .collect::<Option<_>>()?,
-            timestamp: f.get("timestamp")?.as_uint()?,
-            tunnel_id: f.get("tunnel_id")?.as_uint()?,
-            responder: f.get("responder")?.as_bytes()?.to_vec(),
-            psk_id: f.get("psk_id")?.as_bytes()?.to_vec(),
-            ephemeral_key: f.get("ephemeral_key")?.as_bytes()?.to_vec(),
-            certificate: f.get("certificate")?.as_bytes()?.to_vec(),
-        })
-    }
-}
-
-impl Wire for Message2 {
-    fn to_value(&self) -> Value<'_> {
-        Value::map([
-            ("body", self.body.as_slice().into()),
-            ("signature", self.signature.as_slice().into()),
-        ])
-    }
-
-    fn from_value(value: &Value) -> Option<Message2> {
-        let f = value.fields().filter(|f| f.only(&["body", "signature"]))?;
-        Some(Message2 {
-            body: f.get("body")?.as_bytes()?.to_vec(),
-            signature: f.get("signature")?.as_bytes()?.to_vec(),
-        })
-    }
-}
-
-impl Wire for Body2 {
-    fn to_value(&self) -> Value<'_> {
-        Value::map([
-            ("aead", u64::from(self.aead).into()),
-            ("tunnel_id", u64::from(self.tunnel_id).into()),
-            ("ciphertext", self.ciphertext.as_slice().into()),
-            ("certificate", self.certificate.as_slice().into()),
-            ("psk", self.psk.into()),
-        ])
-    }
-
-    fn from_value(value: &Value) -> Option<Body2> {
-        let f = value.fields()?;
-        Some(Body2 {
-            aead: f.get("aead")?.as_uint()?,
-            tunnel_id: f.get("tunnel_id")?.as_uint()?,
-            ciphertext: f.get("ciphertext")?.as_bytes()?.to_vec(),
-            certificate: f.get("certificate")?.as_bytes()?.to_vec(),
-            psk: f.get("psk")?.as_bool()?,
-        })
-    }
-}
-
-impl Wire for Message3 {
-    fn to_value(&self) -> Value<'_> {
-        Value::map([("signature", self.signature.as_slice().into())])
-    }
-
-    fn from_value(value: &Value) -> Option<Message3> {
-        let f = value.fields().filter(|f| f.only(&["signature"]))?;
-        Some(Message3 {
-            signature: f.get("signature")?.as_bytes()?.to_vec(),
-        })
-    }
-}
-
-/// The deterministic encoding (see `cbor`).
-fn encode<T: Wire>(message: &T) -> Vec<u8> {
-    message.to_value().encode()
-}
-
-/// Decode a message: only the deterministic encoding. For the outer map of
-/// message 2 and for message 3, so that they can't be re-encoded on the way;
-/// for message 1 and the body of message 2, so that there's only one
-/// encoding of each.
-fn decode_deterministic<T: Wire>(bytes: &[u8]) -> Result<T, HandshakeError> {
-    let value = Value::decode_deterministic(bytes).ok_or(HandshakeError::Malformed)?;
-    T::from_value(&value).ok_or(HandshakeError::Malformed)
-}
+use wire::{decode_deterministic, encode};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum HandshakeError {
@@ -255,6 +269,35 @@ impl HandshakeError {
             _ => None,
         }
     }
+}
+
+/// The AEAD identifiers to offer, in order of preference.
+fn aead_ids(aeads: &[AeadAlgorithm]) -> Vec<u16> {
+    aeads.iter().map(|a| a.id()).collect()
+}
+
+/// The initiator's most preferred AEAD that we accept.
+fn choose_aead(offered: &[u16], accepted: &[AeadAlgorithm]) -> Option<AeadAlgorithm> {
+    offered
+        .iter()
+        .filter_map(|&id| AeadAlgorithm::from_id(id))
+        .find(|a| accepted.contains(a))
+}
+
+/// An overlay address (16 bytes).
+fn address(bytes: &[u8]) -> Option<Ipv6Addr> {
+    <[u8; 16]>::try_from(bytes).ok().map(Ipv6Addr::from)
+}
+
+/// The version field of message 1, checked first so that a newer format
+/// is reported as such (even if it encodes differently).
+fn message_version(message_1: &[u8]) -> Result<u64, HandshakeError> {
+    let value = Value::decode(message_1).ok_or(HandshakeError::Malformed)?;
+    value
+        .as_map()
+        .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some("version")))
+        .and_then(|(_, v)| v.as_uint::<u64>())
+        .ok_or(HandshakeError::UnknownVersion)
 }
 
 /// Our own identity and trust configuration.
@@ -335,8 +378,18 @@ impl Initiator {
         timestamp: u64,
     ) -> (Initiator, Vec<u8>) {
         let (secret, ephemeral_key) = suite.generate();
-        let offered: Vec<u16> = identity.aeads.iter().map(|a| a.id()).collect();
-        let psk = identity.psk.send.as_ref().map(Psk::duplicate);
+        let offered = aead_ids(&identity.aeads);
+        // no closures or function values in the protocol core (see the
+        // module docs)
+        #[allow(clippy::manual_map)]
+        let psk = match &identity.psk.send {
+            Some(psk) => Some(psk.duplicate()),
+            None => None,
+        };
+        let psk_id = match &psk {
+            Some(psk) => psk.id().to_vec(),
+            None => Vec::new(),
+        };
         let message_1 = encode(&Message1 {
             version: VERSION,
             suite: suite.id(),
@@ -344,7 +397,7 @@ impl Initiator {
             timestamp,
             tunnel_id: local_tunnel_id,
             responder: peer.octets().to_vec(),
-            psk_id: psk.as_ref().map_or(Vec::new(), |p| p.id().to_vec()),
+            psk_id,
             ephemeral_key,
             certificate: identity.certificate.as_bytes().to_vec(),
         });
@@ -385,9 +438,10 @@ impl Initiator {
         if !peer.tbs().has_address(self.peer) {
             return Err(HandshakeError::WrongPeer);
         }
-        let aead = AeadAlgorithm::from_id(body.aead)
-            .filter(|_| self.offered.contains(&body.aead))
-            .ok_or(HandshakeError::NoCommonAead)?;
+        let aead = match AeadAlgorithm::from_id(body.aead) {
+            Some(aead) if self.offered.contains(&body.aead) => aead,
+            _ => return Err(HandshakeError::NoCommonAead),
+        };
         let psk = match (body.psk, &self.psk) {
             (true, None) => return Err(HandshakeError::UnexpectedPsk),
             (true, Some(psk)) => Some(psk.key()),
@@ -462,29 +516,72 @@ pub fn respond(
     allow: impl FnOnce(&Certificate) -> bool,
     allocate: impl FnOnce() -> Option<u32>,
 ) -> Result<(Responder, Vec<u8>), HandshakeError> {
+    respond_with(
+        identity,
+        message_1,
+        now,
+        &mut Callbacks {
+            allow: Some(allow),
+            allocate: Some(allocate),
+        },
+    )
+}
+
+/// The caller's part in `respond`.
+trait ResponderPolicy {
+    /// Whether the peer's certificate may connect (see `respond`).
+    fn allow(&mut self, peer: &Certificate) -> bool;
+    /// Our tunnel ID.
+    fn allocate(&mut self) -> Option<u32>;
+}
+
+/// `ResponderPolicy` for the closures given to `respond`.
+mod callbacks {
+    use super::*;
+
+    pub(super) struct Callbacks<A, B> {
+        pub(super) allow: Option<A>,
+        pub(super) allocate: Option<B>,
+    }
+
+    impl<A: FnOnce(&Certificate) -> bool, B: FnOnce() -> Option<u32>> ResponderPolicy
+        for Callbacks<A, B>
+    {
+        fn allow(&mut self, peer: &Certificate) -> bool {
+            self.allow.take().is_some_and(|allow| allow(peer))
+        }
+
+        fn allocate(&mut self) -> Option<u32> {
+            self.allocate.take().and_then(|allocate| allocate())
+        }
+    }
+}
+
+use callbacks::Callbacks;
+
+/// `respond`, with the caller's part as a trait.
+fn respond_with(
+    identity: &Identity,
+    message_1: &[u8],
+    now: u64,
+    policy: &mut impl ResponderPolicy,
+) -> Result<(Responder, Vec<u8>), HandshakeError> {
     // check the version first, so that a newer format is reported as such
     // (even if it encodes differently); then require the deterministic
     // encoding
-    let value = Value::decode(message_1).ok_or(HandshakeError::Malformed)?;
-    let version = value
-        .as_map()
-        .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some("version")))
-        .and_then(|(_, v)| v.as_uint::<u64>());
-    if version != Some(VERSION) {
+    if message_version(message_1)? != VERSION {
         return Err(HandshakeError::UnknownVersion);
     }
-    if Value::decode_deterministic(message_1).is_none() {
-        return Err(HandshakeError::Malformed);
-    }
-    let m1 = Message1::from_value(&value).ok_or(HandshakeError::Malformed)?;
-    let suite = Suite::from_id(m1.suite)
-        .filter(|s| identity.accepted_suites.contains(s))
-        .ok_or(HandshakeError::SuiteNotAccepted)?;
+    let m1: Message1 = decode_deterministic(message_1)?;
+    let suite = match Suite::from_id(m1.suite) {
+        Some(suite) if identity.accepted_suites.contains(&suite) => suite,
+        _ => return Err(HandshakeError::SuiteNotAccepted),
+    };
     // the cheap checks come before any expensive work
     // any of our addresses, since the initiator may know us by any of them
-    let requested = <[u8; 16]>::try_from(m1.responder.as_slice()).map(Ipv6Addr::from);
-    if !requested.is_ok_and(|r| identity.certificate.tbs().has_address(r)) {
-        return Err(HandshakeError::NotRequestedPeer);
+    match address(&m1.responder) {
+        Some(requested) if identity.certificate.tbs().has_address(requested) => {}
+        _ => return Err(HandshakeError::NotRequestedPeer),
     }
     if m1.timestamp > now.saturating_add(MAX_CLOCK_AHEAD) {
         return Err(HandshakeError::TimestampInFuture);
@@ -497,22 +594,20 @@ pub fn respond(
         _ => None,
     };
     let peer = Certificate::decode(&m1.certificate).map_err(HandshakeError::Certificate)?;
-    if !allow(&peer) {
+    if !policy.allow(&peer) {
         return Err(HandshakeError::PeerNotAllowed);
     }
     peer.verify(&identity.anchors, now)
         .map_err(HandshakeError::Certificate)?;
     // the initiator's most preferred AEAD that we accept
-    let aead = m1
-        .aeads
-        .iter()
-        .filter_map(|&id| AeadAlgorithm::from_id(id))
-        .find(|a| identity.aeads.contains(a))
-        .ok_or(HandshakeError::NoCommonAead)?;
+    let aead = match choose_aead(&m1.aeads, &identity.aeads) {
+        Some(aead) => aead,
+        None => return Err(HandshakeError::NoCommonAead),
+    };
     let (ciphertext, secrets) = suite
         .encapsulate(&m1.ephemeral_key)
         .map_err(HandshakeError::Kem)?;
-    let local_tunnel_id = allocate().ok_or(HandshakeError::NoTunnelId)?;
+    let local_tunnel_id = policy.allocate().ok_or(HandshakeError::NoTunnelId)?;
     let body = encode(&Body2 {
         aead: aead.id(),
         tunnel_id: local_tunnel_id,
@@ -559,9 +654,12 @@ impl Responder {
         {
             return Err(HandshakeError::BadSignature);
         }
-        let keys = self
-            .secrets
-            .derive(self.psk.as_ref().map(Psk::key), &transcript_hash);
+        #[allow(clippy::manual_map)] // see the module docs
+        let psk = match &self.psk {
+            Some(psk) => Some(psk.key()),
+            None => None,
+        };
+        let keys = self.secrets.derive(psk, &transcript_hash);
         Ok(Established {
             peer: self.peer,
             local_tunnel_id: self.local_tunnel_id,
