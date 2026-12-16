@@ -9,6 +9,7 @@ fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=vendor");
     println!("cargo::rerun-if-env-changed=WEFT_VALGRIND");
+    println!("cargo::rerun-if-env-changed=WEFT_SANITIZE");
     println!("cargo::rustc-check-cfg=cfg(weft_valgrind)");
     frodo();
     hqc();
@@ -38,6 +39,15 @@ fn c_build() -> cc::Build {
     .any(|v| env::var_os(v).is_some());
     if msvc() && !named {
         build.compiler("clang-cl");
+    }
+    // WEFT_SANITIZE (see scripts/sanitize.sh, with clang): AddressSanitizer,
+    // whose runtime Rust's -Zsanitizer=address links, and
+    // UndefinedBehaviorSanitizer as traps, which need no runtime at all
+    if env::var_os("WEFT_SANITIZE").is_some() {
+        build
+            .flag("-fsanitize=address,undefined")
+            .flag("-fsanitize-trap=undefined")
+            .flag("-fno-omit-frame-pointer");
     }
     build
 }
@@ -356,6 +366,13 @@ fn ntruprime_build(dir: &Path, valgrind: bool) -> cc::Build {
     }
     gnu_flag(&mut build, "-fwrapv");
     gnu_flag(&mut build, "-fvisibility=hidden");
+    // its AVX2 code stores through unaligned integer pointers (e.g.
+    // crypto_encode/1277x7879/avx/encode.c), undefined in C but meant for
+    // x86-64, where it's an unaligned store; not ours to change (see
+    // vendor/README.md), so the sanitizers don't check alignment here
+    if env::var_os("WEFT_SANITIZE").is_some() {
+        build.flag("-fno-sanitize=alignment");
+    }
     build
         .opt_level(2)
         // -Wall like libntruprime; not -Wextra, which only finds the unused

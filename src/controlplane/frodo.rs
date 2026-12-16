@@ -352,6 +352,10 @@ mod tests {
                     } else {
                         symbol
                     };
+                    // (AddressSanitizer's own, with WEFT_SANITIZE)
+                    if symbol.contains("_asan_") {
+                        continue;
+                    }
                     assert!(symbol.starts_with("weft_"), "{name}: {symbol}");
                 }
             }
