@@ -1008,6 +1008,7 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
     );
     let message = Message::Query {
         overlay: "fd00::2".parse().unwrap(),
+        connect: false,
     }
     .encode();
     let mut ipv6 = vec![0u8; 48];

@@ -4898,3 +4898,93 @@ fn websocket_host_names_are_resolved_first() {
     assert_eq!(sim.tunnels(1, 0), 1);
     assert!(matches!(path(&sim, 1, 0), Some(Endpoint::Stream(_))));
 }
+
+// --- reverse connects --------------------------------------------------------
+
+#[test]
+fn reverse_connect_through_the_relay() {
+    let mut sim = websocket_net(|_, _| {});
+    sim.advance(Duration::from_secs(6));
+    assert!(matches!(path(&sim, 1, 0), Some(Endpoint::Stream(_))));
+    assert!(sim.nodes[1].control.reverse_connects());
+    assert!(!sim.nodes[2].control.reverse_connects());
+    // A can't send UDP: it asks B, through the lighthouse, to connect
+    sim.send(1, 2, b"from behind the firewall");
+    sim.advance(Duration::from_secs(2));
+    assert_eq!(sim.payloads(2), [b"from behind the firewall".to_vec()]);
+    assert!(path(&sim, 1, 2).is_some_and(|e| e.is_relayed()));
+    // B started the handshake, A answered through its relay
+    let initiator = |i: usize, j: usize| {
+        sim.nodes[i].control.peers[&sim.nodes[j].overlay]
+            .tunnels
+            .iter()
+            .any(|t| t.initiator)
+    };
+    assert!(initiator(2, 1) && !initiator(1, 2));
+    assert!(sim.nodes[1].control.lookups.is_empty());
+    sim.send(2, 1, b"reply");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(1), [b"reply".to_vec()]);
+}
+
+#[test]
+fn reverse_connects_give_up() {
+    let mut sim = websocket_net(|_, _| {});
+    sim.advance(Duration::from_secs(6));
+    // B is gone, but the lighthouse still knows it
+    sim.off.push(2);
+    sim.send(1, 2, b"anyone there?");
+    sim.advance(Duration::from_secs(5));
+    assert!(sim.nodes[1].control.lookups[&sim.nodes[2].overlay].waiting);
+    sim.advance(Duration::from_secs(6));
+    assert!(sim.nodes[1].control.lookups.is_empty());
+    assert!(
+        sim.nodes[1]
+            .control
+            .unreachable
+            .contains(&sim.nodes[2].overlay)
+    );
+}
+
+#[test]
+fn reverse_connects_are_limited() {
+    let mut sim = websocket_net(|_, _| {});
+    sim.advance(Duration::from_secs(6));
+    let (a, b) = (sim.nodes[1].overlay, &mut sim.nodes[2]);
+    let now = sim.now;
+    let punch = |overlay| Message::Punch {
+        overlay,
+        addrs: vec![],
+        relays: vec!["fd00::1".parse().unwrap()],
+        connect: true,
+    };
+    // once per requester in a while
+    b.control
+        .reverse_connect(a, vec![], vec!["fd00::1".parse().unwrap()], now);
+    let started = b.control.handshake_counters.started;
+    b.control
+        .reverse_connect(a, vec![], vec!["fd00::1".parse().unwrap()], now);
+    assert_eq!(b.control.handshake_counters.started, started);
+    // and for a few requesters at once
+    for n in 0..2 * MAX_REVERSE_CONNECTS as u16 {
+        let requester = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 1, n);
+        if let Message::Punch { addrs, relays, .. } = punch(requester) {
+            b.control.reverse_connect(requester, addrs, relays, now);
+        }
+    }
+    assert_eq!(b.control.reverse_connects.len(), MAX_REVERSE_CONNECTS);
+}
+
+#[test]
+fn no_reverse_connects_over_udp() {
+    // with UDP, a node connects itself, and the Query has no `connect`
+    let mut sim = websocket_net(|_, _| {});
+    sim.udp_off.clear();
+    sim.advance(Duration::from_secs(2));
+    assert!(matches!(path(&sim, 1, 0), Some(Endpoint::Udp(_))));
+    assert!(!sim.nodes[1].control.reverse_connects());
+    sim.send(1, 2, b"direct");
+    sim.advance(Duration::from_secs(2));
+    assert_eq!(sim.payloads(2), [b"direct".to_vec()]);
+    assert!(sim.nodes[2].control.reverse_connects.is_empty());
+}

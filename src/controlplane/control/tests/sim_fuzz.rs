@@ -718,6 +718,7 @@ impl Harness {
             },
             1 => Message::Query {
                 overlay: self.overlay(r.u8()),
+                connect: r.u8() % 2 == 0,
             },
             2 => Message::Answer {
                 overlay: self.overlay(r.u8()),
@@ -728,6 +729,8 @@ impl Harness {
             3 => Message::Punch {
                 overlay: self.overlay(r.u8()),
                 addrs: addrs(r, self),
+                relays: overlays(r, self),
+                connect: r.u8() % 2 == 0,
             },
             4 => Message::RelayRegister,
             5 => Message::NotARelay,

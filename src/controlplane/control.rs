@@ -360,7 +360,18 @@ struct Lookup {
     relayed: bool,
     /// Lighthouses that answered they don't know the peer.
     unknown_to: BTreeSet<Ipv6Addr>,
+    /// A reverse connect: a lighthouse answered, and we wait (until
+    /// `deadline`) for the peer to connect to us (see `reverse_connects`).
+    waiting: bool,
 }
+
+/// How long a reverse connect waits for the peer (see "Reverse Connects"
+/// in docs/wire-format.md), and how long a peer doesn't connect again to
+/// the same requester.
+const REVERSE_CONNECT_WAIT: Duration = Duration::from_secs(10);
+/// The most reverse connects a peer runs at once; further Punches with
+/// `connect` only punch.
+const MAX_REVERSE_CONNECTS: usize = 16;
 
 fn ticks(d: Duration) -> u64 {
     (d.as_nanos() / TICK.as_nanos()) as u64
@@ -771,6 +782,8 @@ pub struct Control<'n, 'a> {
     /// Node: lookups in progress.
     lookups: HashMap<Ipv6Addr, Lookup>,
     punches: Vec<Punch>,
+    /// Requesters we connected to for their reverse connects, and when.
+    reverse_connects: HashMap<Ipv6Addr, Instant>,
     next_report: Instant,
     /// Counts our certificate's changes on reloads. A handshake keeps the
     /// certificate it started with, so one that was running during a
@@ -875,6 +888,7 @@ impl<'n, 'a> Control<'n, 'a> {
             records: HashMap::new(),
             lookups: HashMap::new(),
             punches: Vec::new(),
+            reverse_connects: HashMap::new(),
             // connect to the lighthouses right away
             next_report: now,
             timers,
@@ -1885,6 +1899,7 @@ impl<'n, 'a> Control<'n, 'a> {
                         next_query: now,
                         relayed,
                         unknown_to: BTreeSet::new(),
+                        waiting: false,
                     },
                 );
                 self.query(peer, now);
@@ -2525,6 +2540,8 @@ impl<'n, 'a> Control<'n, 'a> {
             "tunnel established"
         );
         self.unreachable.remove(&peer);
+        // e.g. a reverse connect waiting for the peer: here it is
+        self.lookups.remove(&peer);
         self.update_route(peer);
         self.cap_tunnels(peer, now);
         if !superseded.is_empty() {
@@ -2547,7 +2564,8 @@ impl<'n, 'a> Control<'n, 'a> {
             }
             let waiting: Vec<Ipv6Addr> = self.lookups.keys().copied().collect();
             for overlay in waiting {
-                self.send_message(peer, &Message::Query { overlay }, now);
+                let connect = self.reverse_connects();
+                self.send_message(peer, &Message::Query { overlay, connect }, now);
             }
         }
         if outdated {
@@ -2875,7 +2893,11 @@ impl<'n, 'a> Control<'n, 'a> {
                 // a lighthouse itself is no node to ask lighthouses for
                 if self.uses_lighthouses() && !self.is_lighthouse(peer) {
                     for lighthouse in self.lighthouse.lighthouses.clone() {
-                        self.send_message(lighthouse, &Message::Query { overlay: peer }, now);
+                        let query = Message::Query {
+                            overlay: peer,
+                            connect: false,
+                        };
+                        self.send_message(lighthouse, &query, now);
                     }
                 }
                 self.probe_addrs(peer, addrs, now);
@@ -3401,12 +3423,13 @@ impl<'n, 'a> Control<'n, 'a> {
             Message::ReportAck { addr } if self.is_lighthouse(from) => {
                 self.report_acks.insert(from, ReportAck { at: now, addr });
             }
-            Message::Query { overlay } if self.lighthouse.am_lighthouse => {
+            Message::Query { overlay, connect } if self.lighthouse.am_lighthouse => {
                 // asked for any of the node's addresses
                 let node = self.resolve(overlay);
                 let addrs = self.locate(node);
                 let relays = self.relays_of(node);
                 let direct = !addrs.is_empty();
+                let known = direct || !relays.is_empty();
                 let answer = Message::Answer {
                     overlay,
                     node,
@@ -3415,17 +3438,23 @@ impl<'n, 'a> Control<'n, 'a> {
                 };
                 self.send_message(from, &answer, now);
                 // the requester's handshake is on its way: let the target
-                // open its NAT for it
-                if direct && node != self.shared.our_overlay {
+                // open its NAT for it; or, with `connect`, the requester
+                // can't reach it: have the target connect (see "Reverse
+                // Connects")
+                if ((direct && !connect) || (known && connect)) && node != self.shared.our_overlay {
                     let addrs = self.locate(from);
-                    self.send_message(
-                        node,
-                        &Message::Punch {
-                            overlay: from,
-                            addrs,
-                        },
-                        now,
-                    );
+                    let relays = if connect {
+                        self.relays_of(from)
+                    } else {
+                        Vec::new()
+                    };
+                    let punch = Message::Punch {
+                        overlay: from,
+                        addrs,
+                        relays,
+                        connect,
+                    };
+                    self.send_message(node, &punch, now);
                 }
             }
             Message::Answer {
@@ -3458,7 +3487,12 @@ impl<'n, 'a> Control<'n, 'a> {
             Message::RelayTooBig { overlay, size } => {
                 self.relay_too_big(from, overlay, size.into(), now);
             }
-            Message::Punch { overlay, addrs } if self.is_lighthouse(from) => {
+            Message::Punch {
+                overlay,
+                addrs,
+                relays,
+                connect,
+            } if self.is_lighthouse(from) => {
                 // with a tunnel, only a relayed one: the requester looks for
                 // a direct path, and authenticated Probes open our NAT as
                 // well as PUNCH packets (see "Hole Punching")
@@ -3467,7 +3501,12 @@ impl<'n, 'a> Control<'n, 'a> {
                     .table
                     .with_overlay(&overlay, |t| is_indirect(&t.endpoint()))
                 {
-                    None => self.punch(addrs, now),
+                    None => {
+                        if connect {
+                            self.reverse_connect(overlay, addrs.clone(), relays, now);
+                        }
+                        self.punch(addrs, now);
+                    }
                     Some(true) => {
                         // our own rounds come later: the requester's Query
                         // just did what a round would
@@ -3920,8 +3959,12 @@ impl<'n, 'a> Control<'n, 'a> {
         if let Some(lookup) = self.lookups.get_mut(&overlay) {
             lookup.next_query = now + self.timers.query_retry;
         }
+        // only for a peer we'd reach through its relays: a relay is only
+        // reached directly (see `need_tunnel_via`)
+        let connect =
+            self.reverse_connects() && self.lookups.get(&overlay).is_some_and(|l| l.relayed);
         for lighthouse in self.lighthouse.lighthouses.clone() {
-            if !self.send_message(lighthouse, &Message::Query { overlay }, now) {
+            if !self.send_message(lighthouse, &Message::Query { overlay, connect }, now) {
                 self.need_tunnel(lighthouse, now);
             }
         }
@@ -3948,6 +3991,7 @@ impl<'n, 'a> Control<'n, 'a> {
                 .or_insert(lookup);
         }
         let overlay = node;
+        let reverse = self.reverse_connects() && !self.connecting(overlay);
         let Some(lookup) = self.lookups.get_mut(&overlay) else {
             // not a lookup: a probing round asked for fresh addresses
             if self
@@ -3968,12 +4012,24 @@ impl<'n, 'a> Control<'n, 'a> {
         // own (see `need_tunnel_via`): an answer with only relays is no
         // better than none
         let relays = if lookup.relayed { relays } else { Vec::new() };
+        if lookup.waiting {
+            // another lighthouse's answer: the peer is on its way
+            return;
+        }
         if addrs.is_empty() && relays.is_empty() {
             lookup.unknown_to.insert(lighthouse);
             if lookup.unknown_to.len() == self.lighthouse.lighthouses.len() {
                 self.lookups.remove(&overlay);
                 self.unreachable(overlay, "unknown to the lighthouses");
             }
+            return;
+        }
+        if lookup.relayed && reverse {
+            // we can't reach the peer: the lighthouse asked it to connect to
+            // us, which takes the queued packets once the tunnel is up
+            lookup.waiting = true;
+            lookup.deadline = now + REVERSE_CONNECT_WAIT;
+            lookup.next_query = lookup.deadline;
             return;
         }
         self.lookups.remove(&overlay);
@@ -3986,6 +4042,64 @@ impl<'n, 'a> Control<'n, 'a> {
             return;
         }
         self.connect(overlay, addrs, relays, now);
+    }
+
+    /// Whether we ask peers to connect to us rather than connecting to
+    /// them (see "Reverse Connects" in docs/wire-format.md): while all of
+    /// our tunnels to lighthouses use WebSocket connections, so that we
+    /// most likely can't send UDP at all.
+    fn reverse_connects(&self) -> bool {
+        let mut any = false;
+        for &lighthouse in &self.lighthouse.lighthouses {
+            let lighthouse = self.resolve(lighthouse);
+            let stream = self
+                .shared
+                .table
+                .with_overlay(&lighthouse, |t| matches!(t.endpoint(), Endpoint::Stream(_)));
+            match stream {
+                Some(true) => any = true,
+                Some(false) => return false,
+                None => {}
+            }
+        }
+        any
+    }
+
+    /// A lighthouse asks us to connect to `requester`, which can't reach
+    /// us, at `addrs` and through `relays` (its relays): as if we had asked
+    /// for it and got them as the answer. Once per requester in
+    /// `REVERSE_CONNECT_WAIT`, for at most `MAX_REVERSE_CONNECTS` at once.
+    fn reverse_connect(
+        &mut self,
+        requester: Ipv6Addr,
+        addrs: Vec<SocketAddr>,
+        relays: Vec<Ipv6Addr>,
+        now: Instant,
+    ) {
+        if requester == self.shared.our_overlay || self.connecting(requester) {
+            return;
+        }
+        if self
+            .peers
+            .get(&requester)
+            .is_some_and(|p| !p.initiating.is_empty())
+        {
+            return;
+        }
+        // those that ended (handshakes included) don't count anymore
+        let peers = &self.peers;
+        self.reverse_connects.retain(|peer, &mut at| {
+            now < at + REVERSE_CONNECT_WAIT
+                || peers.get(peer).is_some_and(|p| !p.initiating.is_empty())
+        });
+        if self.reverse_connects.contains_key(&requester)
+            || self.reverse_connects.len() >= MAX_REVERSE_CONNECTS
+        {
+            return;
+        }
+        self.reverse_connects.insert(requester, now);
+        log::debug!(peer:% = requester.to_canonical(); "connecting to a peer that asked for it");
+        self.connect(requester, addrs, relays, now);
     }
 
     /// Lighthouse: the relays a node reported, by their overlay addresses
@@ -4128,15 +4242,20 @@ impl<'n, 'a> Control<'n, 'a> {
                 }
             }
         }
-        let expired: Vec<Ipv6Addr> = self
+        let expired: Vec<(Ipv6Addr, bool)> = self
             .lookups
             .iter()
             .filter(|(_, l)| now >= l.deadline)
-            .map(|(&o, _)| o)
+            .map(|(&o, l)| (o, l.waiting))
             .collect();
-        for overlay in expired {
+        for (overlay, waiting) in expired {
             self.lookups.remove(&overlay);
-            self.unreachable(overlay, "no answer from the lighthouses");
+            let reason = if waiting {
+                "asked it to connect, but it didn't"
+            } else {
+                "no answer from the lighthouses"
+            };
+            self.unreachable(overlay, reason);
         }
         let retry: Vec<Ipv6Addr> = self
             .lookups

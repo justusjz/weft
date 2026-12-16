@@ -24,6 +24,7 @@ const KEY_INTERVAL: u64 = 7;
 const KEY_ADDR: u64 = 8;
 const KEY_SEGMENT: u64 = 9;
 const KEY_MEMBERS: u64 = 10;
+const KEY_CONNECT: u64 = 11;
 
 const TYPE_REPORT: u64 = 1;
 const TYPE_QUERY: u64 = 2;
@@ -70,8 +71,10 @@ pub enum Message {
     /// kept. `addr`: where it came from, as the lighthouse sees it (`None`
     /// if the tunnel is relayed).
     ReportAck { addr: Option<SocketAddr> },
-    /// Node → lighthouse: where can `overlay` be reached?
-    Query { overlay: Ipv6Addr },
+    /// Node → lighthouse: where can `overlay` be reached? With `connect`,
+    /// the node can't send UDP: have `overlay` connect to it (see "Reverse
+    /// Connects" in docs/wire-format.md).
+    Query { overlay: Ipv6Addr, connect: bool },
     /// Lighthouse → node: `overlay` (as queried) belongs to the node `node`
     /// (its overlay address), which can be reached at `addrs` and through
     /// `relays` (both empty if unknown).
@@ -82,10 +85,14 @@ pub enum Message {
         relays: Vec<Ipv6Addr>,
     },
     /// Lighthouse → node: `overlay` at `addrs` is about to contact you;
-    /// send it a few packets so that your NAT lets its handshake in.
+    /// send it a few packets so that your NAT lets its handshake in. With
+    /// `connect`, it can't: connect to it yourself, at `addrs` and through
+    /// `relays` (its relays).
     Punch {
         overlay: Ipv6Addr,
         addrs: Vec<SocketAddr>,
+        relays: Vec<Ipv6Addr>,
+        connect: bool,
     },
     /// Node → relay: I use you as my relay; forward datagrams to me.
     RelayRegister,
@@ -259,9 +266,12 @@ impl Message {
                 }
                 field(KEY_INTERVAL, u64::from(*interval).into());
             }
-            Message::Query { overlay } => {
+            Message::Query { overlay, connect } => {
                 field(KEY_TYPE, TYPE_QUERY.into());
                 field(KEY_OVERLAY, overlay.octets().to_vec().into());
+                if *connect {
+                    field(KEY_CONNECT, true.into());
+                }
             }
             Message::Answer {
                 overlay,
@@ -279,10 +289,21 @@ impl Message {
                     field(KEY_RELAYS, encode_overlays(relays));
                 }
             }
-            Message::Punch { overlay, addrs } => {
+            Message::Punch {
+                overlay,
+                addrs,
+                relays,
+                connect,
+            } => {
                 field(KEY_TYPE, TYPE_PUNCH.into());
                 field(KEY_OVERLAY, overlay.octets().to_vec().into());
                 field(KEY_ADDRS, encode_addrs(addrs));
+                if !relays.is_empty() {
+                    field(KEY_RELAYS, encode_overlays(relays));
+                }
+                if *connect {
+                    field(KEY_CONNECT, true.into());
+                }
             }
             Message::RelayRegister => field(KEY_TYPE, TYPE_RELAY_REGISTER.into()),
             Message::NotARelay => field(KEY_TYPE, TYPE_NOT_A_RELAY.into()),
@@ -347,6 +368,7 @@ impl Message {
             },
             TYPE_QUERY => Message::Query {
                 overlay: decode_overlay(get(KEY_OVERLAY))?,
+                connect: decode_connect(get(KEY_CONNECT))?,
             },
             TYPE_ANSWER => {
                 let overlay = decode_overlay(get(KEY_OVERLAY))?;
@@ -364,6 +386,8 @@ impl Message {
             TYPE_PUNCH => Message::Punch {
                 overlay: decode_overlay(get(KEY_OVERLAY))?,
                 addrs: decode_addrs(get(KEY_ADDRS))?,
+                relays: decode_overlays(get(KEY_RELAYS))?,
+                connect: decode_connect(get(KEY_CONNECT))?,
             },
             TYPE_RELAY_REGISTER => Message::RelayRegister,
             TYPE_NOT_A_RELAY => Message::NotARelay,
@@ -401,6 +425,14 @@ impl Message {
             },
             _ => return None,
         })
+    }
+}
+
+/// `connect`: `true`, or absent (no). Anything else is malformed.
+fn decode_connect(value: Option<&Value>) -> Option<bool> {
+    match value {
+        None => Some(false),
+        Some(value) => value.as_bool().filter(|&b| b),
     }
 }
 
@@ -478,6 +510,11 @@ mod tests {
         roundtrip(Message::ReportAck { addr: None });
         roundtrip(Message::Query {
             overlay: "fd00::7".parse().unwrap(),
+            connect: false,
+        });
+        roundtrip(Message::Query {
+            overlay: "fd00::7".parse().unwrap(),
+            connect: true,
         });
         roundtrip(Message::Answer {
             overlay: "fd00::7".parse().unwrap(),
@@ -500,7 +537,15 @@ mod tests {
         });
         roundtrip(Message::Punch {
             overlay: "fd00::8".parse().unwrap(),
+            addrs: addrs.clone(),
+            relays: vec![],
+            connect: false,
+        });
+        roundtrip(Message::Punch {
+            overlay: "fd00::8".parse().unwrap(),
             addrs,
+            relays: vec!["fd00::5".parse().unwrap()],
+            connect: true,
         });
         roundtrip(Message::SegmentQuery {
             segment: "friends".into(),
@@ -590,6 +635,33 @@ mod tests {
 
     /// What a node from before sequence numbers did with a Probe: it only
     /// looked at the type, so it still answers (with a keepalive).
+    /// `connect` is `true` or absent; nodes that don't know it see a
+    /// plain Query.
+    #[test]
+    fn connect_is_true_or_absent() {
+        let query = |connect: Value<'static>| {
+            Value::Map(vec![
+                (Value::from(KEY_TYPE), Value::from(TYPE_QUERY)),
+                (Value::from(KEY_OVERLAY), Value::from(vec![0xfd; 16])),
+                (Value::from(KEY_CONNECT), connect),
+            ])
+            .encode()
+        };
+        assert!(matches!(
+            Message::decode(&query(true.into())),
+            Some(Message::Query { connect: true, .. })
+        ));
+        assert_eq!(Message::decode(&query(false.into())), None);
+        assert_eq!(Message::decode(&query(1.into())), None);
+        let encoded = Message::Query {
+            overlay: "fd00::7".parse().unwrap(),
+            connect: true,
+        }
+        .encode();
+        let value = Value::decode_padded(&encoded[1..]).unwrap();
+        assert_eq!(value.get_uint_key(KEY_CONNECT), Some(&Value::Bool(true)));
+    }
+
     #[test]
     fn old_nodes_see_a_probe() {
         let probe = Message::Probe { seq: Some(9) }.encode();
@@ -632,6 +704,7 @@ mod tests {
     fn layout() {
         let bytes = Message::Query {
             overlay: "fd00::7".parse().unwrap(),
+            connect: false,
         }
         .encode();
         // 0x10, map(2), 0: 2, 1: bytes(16)

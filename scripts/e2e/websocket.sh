@@ -3,14 +3,15 @@
 # and accepts WebSocket connections (plain ws://, as behind a reverse
 # proxy), in this shell's network namespace, and nodes A and B in child
 # namespaces. A's firewall blocks all UDP, so A reaches L through its URL
-# once UDP got no answer, and B reaches A through L as A's relay. Then A's
+# once UDP got no answer. A reaches B by asking it, through L, to connect
+# (a reverse connect), which B does through L as A's relay. Then A's
 # firewall opens, and A's tunnel to L moves to UDP. Needs no root, only
 # user namespaces:
 #
 #   cargo build --release
-#   unshare -Urn scripts/e2e/websocket.sh target/release/weft
+#   unshare -Urn scripts/e2e/websocket.sh target/release/weft [LOG_LEVEL]
 set -e
-BIN=$(realpath "$1")
+BIN=$(realpath "$1"); LOG_LEVEL=${2:-info}
 WORK=$(mktemp -d)
 cd "$WORK"
 "$BIN" ca --unencrypted --name "e2e CA" >/dev/null
@@ -29,6 +30,7 @@ ca = ["$WORK/ca.crt"]
 # no CAP_IPC_LOCK in the user namespace, and too little memlock limit
 lock_memory = false
 local_api = "$WORK/$n.sock"
+log_level = "$LOG_LEVEL"
 CONF
 done
 cat >> l.toml <<CONF
@@ -47,7 +49,15 @@ proto = "icmp"
 [hosts]
 "fd00::1" = ["10.9.1.1:4242", "ws://10.9.1.1:8080/weft"]
 CONF
-printf 'lighthouses = ["fd00::1"]\n[hosts]\n"fd00::1" = ["10.9.2.1:4242"]\n' >> b.toml
+cat >> b.toml <<CONF
+lighthouses = ["fd00::1"]
+
+[[inbound]]
+proto = "icmp"
+
+[hosts]
+"fd00::1" = ["10.9.2.1:4242"]
+CONF
 
 unshare -n sleep 1000 &
 APID=$!
@@ -91,9 +101,15 @@ sleep 8
 echo "--- weft status peer l (A)"; ina "$BIN" status --config a.toml peer l
 ina "$BIN" status --config a.toml peer l | grep -q "path:.*websocket" ||
   fail "A's tunnel to L isn't on WebSocket"
-# B reaches A through L, which relays over the connection
+# A reaches B: B connects to A through L, which relays over the connection
+ina ping -6 -c 3 -i 0.3 -W 5 fd00::3 | tail -2 || fail "A can't reach B"
+grep -q "connecting to a peer that asked for it" b.log ||
+  grep -q 'peer=fd00::2 name=a addr="relay fd00::1" role=initiator' b.log ||
+  fail "B didn't connect to A"
 inb ping -6 -c 3 -i 0.3 -W 5 fd00::2 | tail -2 || fail "B can't reach A"
 echo "--- weft status counters (L)"; "$BIN" status --config l.toml counters | sed -n '/WebSocket/,/^$/p'
+echo "--- weft status counters (A)"; ina "$BIN" status --config a.toml counters
+echo "--- weft status counters (B)"; inb "$BIN" status --config b.toml counters
 
 # the firewall opens: A's next probing round (after 30 s) finds UDP
 ina nft flush ruleset
