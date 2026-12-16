@@ -424,6 +424,37 @@ Relayed packets are 51 bytes larger. Weft tells the operating system to use a co
 smaller MTU towards relayed peers (ICMPv6 Packet Too Big), as it does for any path that takes
 less than the TUN MTU, so nothing needs to be configured for that.
 
+### WebSocket
+
+Some networks block UDP, or everything but web traffic, often through a proxy. A node in such a
+network can still reach its lighthouses and relays through WebSocket over TLS on port 443, like
+a web application, and other nodes reach it through its relays (see
+[wire-format.md](wire-format.md), WebSocket Paths). It's slower than UDP, so it's only a fallback:
+open Weft's UDP port wherever you can.
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `[hosts]` | | A lighthouse's or relay's WebSocket URL is one more entry, at most one per host: `"fd00::1" = ["203.0.113.10:4242", "wss://weft.example.org/weft"]`. Use a host name: firewalls and proxies often refuse TLS without one |
+| `websocket` | `"auto"` | When URLs are used: `"auto"` once UDP gets no answer for 5 seconds, `"always"` right away, alongside UDP, or `"never"` |
+| `proxy` | none | An HTTP proxy for WebSocket connections, which they go through with `CONNECT`: `"http://proxy.example.org:3128"`. Without authentication |
+| `websocket_listen` | none | Lighthouses and relays (Linux, macOS, FreeBSD): where to accept WebSocket connections, usually from a reverse proxy on the same host (`"127.0.0.1:8080"`) |
+| `websocket_path` | `"/"` | The path of the URL nodes use, e.g. `"/weft"`; requests for anything else get `404 Not Found` |
+
+The lighthouse or relay needs a publicly trusted TLS certificate for its host name, which is
+easiest with a reverse proxy in front of it, e.g. Caddy, which also gets the certificate:
+
+```
+weft.example.org {
+    reverse_proxy /weft 127.0.0.1:8080
+}
+```
+
+Nodes don't check the certificate at all: Weft's handshake authenticates the lighthouse or relay
+anyway, and so WebSocket also works through firewalls that intercept TLS with certificates of
+their own. A node behind such a firewall can't reach other nodes itself: it asks them, through
+the lighthouse, to connect to it through its relays. So it needs `relays`, and those relays need
+WebSocket URLs, as do its lighthouses.
+
 ### External Routes
 
 Nodes can route networks that don't run Weft through other nodes: a node behind which a network

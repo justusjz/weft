@@ -10,6 +10,7 @@
 //! handshake to a peer with names fails ([`Names::refresh`]). A failed
 //! lookup keeps the addresses from the last one that worked.
 
+use crate::dataplane::websocket::client::WsUrl;
 use std::{
     collections::BTreeMap,
     io,
@@ -35,6 +36,8 @@ pub type Name = (String, u16);
 pub struct Hosts {
     pub addrs: BTreeMap<Ipv6Addr, Vec<SocketAddr>>,
     pub names: BTreeMap<Ipv6Addr, Vec<Name>>,
+    /// WebSocket URLs of lighthouses and relays (at most one each).
+    pub websockets: BTreeMap<Ipv6Addr, WsUrl>,
 }
 
 /// The DNS client, run by the control thread. Never blocks.

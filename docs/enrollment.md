@@ -233,6 +233,7 @@ Blocked {
 Host {
     address: bstr(16),          // an overlay address
     endpoints: [text],          // "192.0.2.1:4242", "[2001:db8::1]:4242", "weft.example.org:4242"
+    ? websocket: text,          // "wss://weft.example.org/weft", for lighthouses and relays
 }
 Notice {
     id: uint,                   // increases with every notice for this device
@@ -243,7 +244,9 @@ Notice {
 
 These are the same things as in the configuration, with the same meaning and limits: the CAs as
 in CA files, blocklist entries with exactly one of `certificate` and `key`, addresses encoded as
-everywhere on the wire (IPv4 as IPv4-mapped), and `endpoints` like the values in `[hosts]`. A
+everywhere on the wire (IPv4 as IPv4-mapped), and `endpoints` like the values in `[hosts]`,
+except WebSocket URLs, which go into `websocket` (nodes up to 0.2.0 reject URLs in `endpoints`, and
+ignore `websocket`). A
 bundle may contain at most 16 CAs, 8 lighthouses, 8 relays, 64 hosts with at most 8 endpoints
 each, 65,536 blocklist entries and 16 notices; anything else is malformed.
 

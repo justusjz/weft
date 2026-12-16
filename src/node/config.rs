@@ -21,6 +21,7 @@ use crate::{
     dataplane::aead::AeadAlgorithm,
     dataplane::firewall::{self, Peers, PortRange, Rule, Rules},
     dataplane::multicast::Forward,
+    dataplane::websocket::client::WsUrl,
     node::{dns, files},
     util::prefix::{Prefix, to_mapped},
 };
@@ -138,9 +139,24 @@ pub struct Config {
     #[serde(default, deserialize_with = "dns_servers")]
     pub dns_servers: Vec<SocketAddr>,
     /// Static underlay addresses of peers (all are tried at once): IP
-    /// addresses, or host names that are resolved again and again.
+    /// addresses, or host names that are resolved again and again; and for
+    /// lighthouses and relays, a WebSocket URL (see docs/wire-format.md,
+    /// WebSocket Paths).
     #[serde(default, deserialize_with = "hosts")]
     pub hosts: BTreeMap<Ipv6Addr, Vec<HostAddr>>,
+    /// When WebSocket URLs in `[hosts]` are used.
+    #[serde(default)]
+    pub websocket: WebSocketMode,
+    /// An HTTP proxy for WebSocket connections (`CONNECT`): `"http://"`,
+    /// then an IP address or host name, and a port.
+    #[serde(default, deserialize_with = "proxy")]
+    pub proxy: Option<HostAddr>,
+    /// As a lighthouse or relay: where to accept WebSocket connections,
+    /// usually from a reverse proxy on the same host that terminates TLS
+    /// (e.g. `127.0.0.1:8080`), and the path of the URL nodes use.
+    pub websocket_listen: Option<SocketAddr>,
+    #[serde(default = "default_websocket_path")]
+    pub websocket_path: String,
     /// Inbound firewall rules: everything else is denied.
     #[serde(default)]
     pub inbound: Vec<FirewallRule>,
@@ -422,17 +438,28 @@ pub enum HostAddr {
     Ip(SocketAddr),
     /// A host name and port, `"name:port"`.
     Name(Name),
+    /// A `wss://` (or `ws://`) URL, for lighthouses and relays.
+    WebSocket(WsUrl),
 }
 
 impl HostAddr {
     pub fn parse(text: &str) -> Result<HostAddr, String> {
+        if text.starts_with("wss://") || text.starts_with("ws://") {
+            return WsUrl::parse(text).map(HostAddr::WebSocket);
+        }
+        Self::parse_udp(text)
+    }
+
+    /// An IP address or host name, with port.
+    pub fn parse_udp(text: &str) -> Result<HostAddr, String> {
         if let Ok(addr) = text.parse() {
             return Ok(HostAddr::Ip(addr));
         }
         let invalid = || {
             format!(
                 "{text:?} is neither an IP address with port (\"192.0.2.1:4242\", \
-                 \"[2001:db8::1]:4242\") nor a host name with port (\"weft.example.org:4242\")"
+                 \"[2001:db8::1]:4242\"), a host name with port (\"weft.example.org:4242\") \
+                 nor a WebSocket URL (\"wss://weft.example.org/path\")"
             )
         };
         let (name, port) = text.rsplit_once(':').ok_or_else(invalid)?;
@@ -446,6 +473,46 @@ impl HostAddr {
         }
         Ok(HostAddr::Name((name.to_ascii_lowercase(), port)))
     }
+}
+
+impl fmt::Display for HostAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HostAddr::Ip(addr) => write!(f, "{addr}"),
+            HostAddr::Name((name, port)) => write!(f, "{name}:{port}"),
+            HostAddr::WebSocket(url) => write!(f, "{url}"),
+        }
+    }
+}
+
+/// The `websocket` setting (see docs/wire-format.md, Using WebSocket
+/// Paths).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebSocketMode {
+    /// When UDP gets no answer.
+    #[default]
+    Auto,
+    /// Right away, alongside UDP.
+    Always,
+    Never,
+}
+
+fn default_websocket_path() -> String {
+    "/".into()
+}
+
+fn proxy<'de, D: Deserializer<'de>>(d: D) -> Result<Option<HostAddr>, D::Error> {
+    let text = String::deserialize(d)?;
+    let invalid = || {
+        D::Error::custom(format!(
+            "proxy: {text:?} isn't \"http://\" with an IP address or host name and a port \
+             (\"http://proxy.example.org:3128\")"
+        ))
+    };
+    let rest = text.strip_prefix("http://").ok_or_else(invalid)?;
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    HostAddr::parse_udp(rest).map(Some).map_err(|_| invalid())
 }
 
 fn dns_servers<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<SocketAddr>, D::Error> {
@@ -721,6 +788,37 @@ impl Config {
             }
         } else if self.certificate.is_none() || self.key.is_none() {
             return Err("certificate and key are required (or an enrollment)".into());
+        }
+        for (peer, entries) in &self.hosts {
+            let urls = entries
+                .iter()
+                .filter(|e| matches!(e, HostAddr::WebSocket(_)));
+            if urls.count() > 1 {
+                return Err(format!(
+                    "[hosts] has more than one WebSocket URL for {peer}"
+                ));
+            }
+        }
+        if self.websocket_listen.is_some() {
+            if !self.am_lighthouse && !self.am_relay {
+                return Err("websocket_listen is for lighthouses and relays \
+                            (am_lighthouse, am_relay)"
+                    .into());
+            }
+            if !cfg!(unix) || cfg!(target_os = "android") {
+                return Err("websocket_listen isn't supported on this system yet".into());
+            }
+        }
+        if !self.websocket_path.starts_with('/')
+            || self
+                .websocket_path
+                .bytes()
+                .any(|b| !b.is_ascii_graphic() || b == b'?')
+        {
+            return Err(format!(
+                "websocket_path {:?} must start with / and be printable ASCII without spaces or ?",
+                self.websocket_path
+            ));
         }
         for (i, route) in self.routes.iter().enumerate() {
             if self.routes[..i].iter().any(|r| r.prefix == route.prefix) {
@@ -1090,18 +1188,27 @@ impl Config {
                 match entry {
                     HostAddr::Ip(addr) => hosts.addrs.entry(peer).or_default().push(*addr),
                     HostAddr::Name(name) => hosts.names.entry(peer).or_default().push(name.clone()),
+                    HostAddr::WebSocket(url) => {
+                        hosts.websockets.insert(peer, url.clone());
+                    }
                 }
             }
         }
         hosts
     }
 
-    /// Whether `[hosts]` has host names, which need the DNS client.
+    /// Whether `[hosts]` (or the proxy) has host names, which need the DNS
+    /// client.
     pub fn has_host_names(&self) -> bool {
         self.hosts
             .values()
             .flatten()
-            .any(|e| matches!(e, HostAddr::Name(_)))
+            .chain(&self.proxy)
+            .any(|e| match e {
+                HostAddr::Name(_) => true,
+                HostAddr::WebSocket(url) => url.host.parse::<IpAddr>().is_err(),
+                HostAddr::Ip(_) => false,
+            })
     }
 
     /// The rules for the firewall.
@@ -1206,6 +1313,12 @@ groups = ["databases"]
             HostAddr::Name(("weft.example.org".into(), 4242))
         );
         assert_eq!(ok("localhost:1"), HostAddr::Name(("localhost".into(), 1)));
+        assert_eq!(
+            ok("wss://Relay.Example.org/weft"),
+            HostAddr::WebSocket(WsUrl::parse("wss://relay.example.org/weft").unwrap())
+        );
+        assert!(HostAddr::parse("wss://relay example/").is_err());
+        assert!(HostAddr::parse_udp("wss://relay.example.org/").is_err());
         for bad in [
             "weft.example.org",
             "weft.example.org:",
@@ -1363,6 +1476,66 @@ ca = ["ca.crt"]
             let e = parse(bad).unwrap_err();
             assert!(e.contains("true, false or \"log\""), "{e}");
         }
+    }
+
+    #[test]
+    fn websocket_settings() {
+        let parse = |extra: &str, hosts: &str| {
+            Config::parse(&format!(
+                "listen = \"0.0.0.0:4242\"\ncertificate = \"a.crt\"\nkey = \"a.key\"\n\
+                 ca = [\"ca.crt\"]\nlighthouses = [\"fd00::1\"]\n{extra}\n\
+                 [hosts]\n\"fd00::1\" = [\"203.0.113.10:4242\"{hosts}]\n"
+            ))
+        };
+        let c = parse("", ", \"wss://lh.example.org/weft\"").unwrap();
+        assert_eq!(c.websocket, WebSocketMode::Auto);
+        assert_eq!(c.proxy, None);
+        assert!(c.has_host_names());
+        let url = &c.hosts().websockets[&"fd00::1".parse::<Ipv6Addr>().unwrap()];
+        assert_eq!(url.to_string(), "wss://lh.example.org/weft");
+        // an address needs no DNS
+        assert!(
+            !parse("", ", \"wss://203.0.113.10/weft\"")
+                .unwrap()
+                .has_host_names()
+        );
+        let e = parse("", ", \"wss://a.example.org/\", \"wss://b.example.org/\"").unwrap_err();
+        assert!(e.contains("more than one WebSocket URL"), "{e}");
+
+        let c = parse(
+            "websocket = \"always\"\nproxy = \"http://proxy.example.org:3128/\"",
+            "",
+        )
+        .unwrap();
+        assert_eq!(c.websocket, WebSocketMode::Always);
+        assert_eq!(
+            c.proxy,
+            Some(HostAddr::Name(("proxy.example.org".into(), 3128)))
+        );
+        assert!(c.has_host_names());
+        let c = parse("proxy = \"http://192.0.2.8:8080\"", "").unwrap();
+        assert_eq!(
+            c.proxy,
+            Some(HostAddr::Ip("192.0.2.8:8080".parse().unwrap()))
+        );
+        for bad in [
+            "proxy.example.org:3128",
+            "http://proxy.example.org",
+            "https://p:1",
+        ] {
+            let e = parse(&format!("proxy = \"{bad}\""), "").unwrap_err();
+            assert!(e.contains("proxy:"), "{e}");
+        }
+
+        let listen = "websocket_listen = \"127.0.0.1:8080\"\nwebsocket_path = \"/weft\"";
+        let e = parse(listen, "").unwrap_err();
+        assert!(e.contains("for lighthouses and relays"), "{e}");
+        if cfg!(all(unix, not(target_os = "android"))) {
+            let c = parse(&format!("am_relay = true\n{listen}"), "").unwrap();
+            assert_eq!(c.websocket_path, "/weft");
+        }
+        let e = parse("websocket_path = \"weft\"", "").unwrap_err();
+        assert!(e.contains("must start with /"), "{e}");
     }
 
     #[test]

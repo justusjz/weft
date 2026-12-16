@@ -196,8 +196,16 @@ impl ServerConfig {
             .hosts
             .iter()
             .map(|(address, endpoints)| {
+                let mut urls = 0;
                 for endpoint in endpoints {
-                    HostAddr::parse(endpoint).map_err(|e| invalid(format!("hosts: {e}")))?;
+                    let entry =
+                        HostAddr::parse(endpoint).map_err(|e| invalid(format!("hosts: {e}")))?;
+                    urls += usize::from(matches!(entry, HostAddr::WebSocket(_)));
+                }
+                if urls > 1 {
+                    return Err(invalid(format!(
+                        "hosts: more than one WebSocket URL for {address}"
+                    )));
                 }
                 Ok((overlay_address(address)?, endpoints.clone()))
             })

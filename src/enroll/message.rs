@@ -507,7 +507,10 @@ pub struct Network {
     pub blocked: Vec<BlockedEntry>,
     pub lighthouses: Vec<Ipv6Addr>,
     pub relays: Vec<Ipv6Addr>,
-    /// Overlay address and endpoints, each valid as in `[hosts]`.
+    /// Overlay address and endpoints, each valid as in `[hosts]`. A
+    /// WebSocket URL among them (at most one) travels in the host's
+    /// `websocket` field, not in `endpoints`, which nodes up to 0.2.0 check
+    /// for UDP addresses only.
     pub hosts: Vec<(Ipv6Addr, Vec<String>)>,
     pub renew_after: u64,
     pub poll_interval: u64,
@@ -821,15 +824,20 @@ fn encode_bundle(bundle: &Bundle, issuer: &Fingerprint) -> Vec<u8> {
             }
             if !n.hosts.is_empty() {
                 let hosts = n.hosts.iter().map(|(address, endpoints)| {
-                    Value::map([
+                    let is_url =
+                        |e: &&String| matches!(HostAddr::parse(e), Ok(HostAddr::WebSocket(_)));
+                    let udp = endpoints.iter().filter(|e| !is_url(e));
+                    let mut fields = vec![
                         ("address", address.octets().to_vec().into()),
                         (
                             "endpoints",
-                            Value::Array(
-                                endpoints.iter().map(|e| Value::from(e.as_str())).collect(),
-                            ),
+                            Value::Array(udp.map(|e| Value::from(e.as_str())).collect()),
                         ),
-                    ])
+                    ];
+                    if let Some(url) = endpoints.iter().find(is_url) {
+                        fields.push(("websocket", Value::from(url.as_str())));
+                    }
+                    Value::map(fields)
                 });
                 fields.push(("hosts", Value::Array(hosts.collect())));
             }
@@ -938,11 +946,17 @@ fn decode_network(f: &Fields) -> Option<Network> {
     })?;
     let hosts = list(f, "hosts", MAX_HOSTS, |v| {
         let h = v.fields()?;
-        let endpoints = list(&h, "endpoints", MAX_ENDPOINTS, |e| {
+        let mut endpoints = list(&h, "endpoints", MAX_ENDPOINTS, |e| {
             let text = e.as_text()?;
-            HostAddr::parse(text).ok()?;
+            HostAddr::parse_udp(text).ok()?;
             Some(text.to_owned())
         })?;
+        if let Some(url) = optional(&h, "websocket", Value::as_text)? {
+            let Ok(HostAddr::WebSocket(_)) = HostAddr::parse(url) else {
+                return None;
+            };
+            endpoints.push(url.to_owned());
+        }
         Some((address(h.get("address")?)?, endpoints))
     })?;
     Some(Network {
@@ -1442,6 +1456,45 @@ mod tests {
             ..expect(&cas, &keys)
         };
         assert_eq!(decoded.check(&late), Ok(()));
+    }
+
+    /// A WebSocket URL travels in its own field, so that nodes that only
+    /// know UDP endpoints (up to 0.2.0) still take the bundle.
+    #[test]
+    fn websocket_urls_travel_apart() {
+        let (ca_key, anchor) = ca();
+        let key = SigningKey::generate();
+        let mut b = bundle(&ca_key, &anchor, key.public_key(), 5);
+        let hosts = vec![(
+            "fd00::1".parse().unwrap(),
+            vec![
+                "192.0.2.1:4242".to_string(),
+                "wss://lh.example.org/weft".into(),
+                "lh.example.org:4242".into(),
+            ],
+        )];
+        b.network.as_mut().unwrap().hosts = hosts;
+        let issued = SignedBundle::issue(b, &ca_key);
+        let network = issued.bundle().network.as_ref().unwrap();
+        // the URL comes last
+        assert_eq!(
+            network.hosts[0].1,
+            [
+                "192.0.2.1:4242",
+                "lh.example.org:4242",
+                "wss://lh.example.org/weft"
+            ]
+        );
+        let body = Value::decode(&issued.body).unwrap();
+        let fields = body.fields().unwrap();
+        let host = fields.get("hosts").unwrap().as_array().unwrap()[0]
+            .fields()
+            .unwrap();
+        assert_eq!(host.get("endpoints").unwrap().as_array().unwrap().len(), 2);
+        assert_eq!(
+            host.get("websocket").unwrap().as_text(),
+            Some("wss://lh.example.org/weft")
+        );
     }
 
     #[test]
