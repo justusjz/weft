@@ -405,6 +405,7 @@ fn make_node_at(cas: &[SigningKey], spec: NodeSpec, start: Instant, now: Instant
         tun_offload: TunOffload::TcpUdp,
         epoch: start,
         counters: crate::dataplane::worker::counters(1),
+        stream_ids: Default::default(),
     }));
     let io = TestIo::default();
     let lookups = SentLookups::default();

@@ -13,6 +13,7 @@ use crossbeam_utils::CachePadded;
 use crate::dataplane::addressing::Addressing;
 use crate::dataplane::{
     buffer::BufferPool,
+    endpoint::StreamIds,
     firewall::Conntrack,
     gro::TunOffload,
     pending::PendingTable,
@@ -48,6 +49,9 @@ pub struct Shared<'a> {
     pub epoch: Instant,
     /// Each worker's counters, by its ID (see `counters`).
     pub counters: Box<[CachePadded<Counters>]>,
+    /// IDs for WebSocket connections, from the WebSocket thread (accepted
+    /// ones) and the control thread (those it opens).
+    pub stream_ids: StreamIds,
 }
 
 /// A worker's counters, published after every work item: one writer, plain

@@ -1197,6 +1197,36 @@ impl Config {
         hosts
     }
 
+    /// Whether the node uses WebSocket connections: it accepts them, or
+    /// may open them to URLs in `[hosts]`.
+    pub fn uses_websocket(&self) -> bool {
+        self.websocket_listen.is_some() || !self.websocket_ports().is_empty()
+    }
+
+    /// The TCP ports the node may connect to for WebSocket connections
+    /// (for the sandbox): the proxy's, or else the URLs'. None if the node
+    /// never opens any.
+    pub fn websocket_ports(&self) -> Vec<u16> {
+        let urls = self.hosts.values().flatten().filter_map(|e| match e {
+            HostAddr::WebSocket(url) => Some(url.port),
+            _ => None,
+        });
+        let mut ports: Vec<u16> = urls.collect();
+        if self.websocket == WebSocketMode::Never || ports.is_empty() {
+            return Vec::new();
+        }
+        if let Some(proxy) = &self.proxy {
+            ports = vec![match proxy {
+                HostAddr::Ip(addr) => addr.port(),
+                HostAddr::Name((_, port)) => *port,
+                HostAddr::WebSocket(url) => url.port,
+            }];
+        }
+        ports.sort_unstable();
+        ports.dedup();
+        ports
+    }
+
     /// Whether `[hosts]` (or the proxy) has host names, which need the DNS
     /// client.
     pub fn has_host_names(&self) -> bool {
@@ -1493,6 +1523,19 @@ ca = ["ca.crt"]
         assert!(c.has_host_names());
         let url = &c.hosts().websockets[&"fd00::1".parse::<Ipv6Addr>().unwrap()];
         assert_eq!(url.to_string(), "wss://lh.example.org/weft");
+        assert_eq!(c.websocket_ports(), [443]);
+        assert!(c.uses_websocket());
+        // nothing to connect to, or never
+        assert!(!parse("", "").unwrap().uses_websocket());
+        let c = parse("websocket = \"never\"", ", \"wss://lh.example.org/weft\"").unwrap();
+        assert!(c.websocket_ports().is_empty() && !c.uses_websocket());
+        // through the proxy only
+        let c = parse(
+            "proxy = \"http://proxy.example.org:3128/\"",
+            ", \"ws://lh.example.org:8080/\"",
+        )
+        .unwrap();
+        assert_eq!(c.websocket_ports(), [3128]);
         // an address needs no DNS
         assert!(
             !parse("", ", \"wss://203.0.113.10/weft\"")

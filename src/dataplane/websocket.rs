@@ -10,3 +10,13 @@ mod io;
 #[cfg(unix)]
 #[allow(unused_imports)]
 pub use io::{Listener, WebSocketIo, WebSocketStats};
+
+/// Bind the listener for WebSocket connections (`websocket_listen`).
+pub fn bind(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    std::net::TcpListener::bind(addr).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("can't listen for WebSocket connections on {addr}: {e}"),
+        )
+    })
+}

@@ -206,6 +206,11 @@ pub fn socket(handle: OwnedFd) -> UdpSocket {
     UdpSocket::from(handle)
 }
 
+/// A TCP listener received as a handle.
+pub fn tcp_listener(handle: OwnedFd) -> std::net::TcpListener {
+    std::net::TcpListener::from(handle)
+}
+
 /// Anything with a file descriptor, as one to send.
 pub fn borrow<T: AsFd>(value: &T) -> BorrowedFd<'_> {
     value.as_fd()

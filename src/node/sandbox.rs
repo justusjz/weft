@@ -42,15 +42,17 @@ fn error(what: &str, e: impl std::fmt::Display) -> io::Error {
 /// without the capability counts against the memlock limit (seccomp
 /// blocks all explicit locking, so it grants nothing else). With
 /// `log_only`, seccomp logs system calls outside its allowlist instead of
-/// killing the process. With `connect`, an enrolled node may connect over
-/// TCP to that port (its enrollment server's).
-pub fn enter(keep_ipc_lock: bool, log_only: bool, connect: Option<u16>) -> io::Result<()> {
+/// killing the process. The node may connect over TCP to the ports in
+/// `connect` (an enrolled node's enrollment server's, WebSocket URLs' or
+/// their proxy's), and with `accept`, accept TCP connections on a listener
+/// it got (WebSocket connections, as a lighthouse or relay).
+pub fn enter(keep_ipc_lock: bool, log_only: bool, connect: &[u16], accept: bool) -> io::Result<()> {
     landlock(connect)?;
     drop_capabilities(keep_ipc_lock)?;
-    seccomp(log_only, connect.is_some())
+    seccomp(log_only, !connect.is_empty() || accept)
 }
 
-fn landlock(connect: Option<u16>) -> io::Result<()> {
+fn landlock(connect: &[u16]) -> io::Result<()> {
     // all file system rights of the newest ABI this crate knows (older
     // kernels enforce what they can), and none granted: the node reads no
     // files, so new rights can only forbid what we don't do. Network rights and
@@ -58,7 +60,8 @@ fn landlock(connect: Option<u16>) -> io::Result<()> {
     // forbid what we need (ABI 10's ConnectSendUdp covers every datagram
     // sent to an explicit address). No new UDP binds: our sockets are bound
     // already, and sending on them needs no bind. No TCP, except connecting
-    // to the enrollment server's port (Linux 6.7 and later enforce that).
+    // to the ports in `connect` (Linux 6.7 and later enforce that); the
+    // WebSocket listener is bound already, too.
     let abi = ABI::V10;
     let status = Ruleset::default()
         .handle_access(AccessFs::from_all(abi))
@@ -70,7 +73,8 @@ fn landlock(connect: Option<u16>) -> io::Result<()> {
         .and_then(|r| {
             r.add_rules(
                 connect
-                    .map(|port| Ok::<_, RulesetError>(NetPort::new(port, AccessNet::ConnectTcp))),
+                    .iter()
+                    .map(|&port| Ok::<_, RulesetError>(NetPort::new(port, AccessNet::ConnectTcp))),
             )
         })
         .and_then(|r| r.restrict_self())
@@ -340,10 +344,12 @@ fn seccomp(log_only: bool, tcp: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// An enrolled node's connections to its enrollment server (Landlock limits
-/// them to its port): TCP sockets, connecting with a timeout (non-blocking,
-/// then waiting, then the result) and the socket options the HTTP client
-/// sets.
+/// TCP: an enrolled node's connections to its enrollment server, and
+/// WebSocket connections (Landlock limits both to their ports): TCP
+/// sockets, connecting with a timeout (non-blocking, then waiting, then the
+/// result) and the socket options the HTTP client and the WebSocket thread
+/// set; accepting needs nothing more (`accept4` is allowed for the local
+/// API anyway).
 fn tcp_rules(
     rules: &mut BTreeMap<i64, Vec<SeccompRule>>,
     sockopt: impl Fn(libc::c_int, libc::c_int) -> SeccompRule,
@@ -373,6 +379,7 @@ fn tcp_rules(
             sockopt(libc::SOL_SOCKET, libc::SO_RCVTIMEO),
             sockopt(libc::SOL_SOCKET, libc::SO_SNDTIMEO),
             sockopt(libc::IPPROTO_TCP, libc::TCP_NODELAY),
+            sockopt(libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT),
         ],
     );
 }
@@ -413,7 +420,7 @@ mod tests {
         // the channel to the parent exists before the sandbox, too
         let (a, b) = crate::sys::channel::Channel::test_pair();
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        landlock(None).unwrap();
+        landlock(&[]).unwrap();
         drop_capabilities(false).unwrap();
         assert!(caps::read(None, CapSet::Effective).unwrap().is_empty());
         assert!(caps::read(None, CapSet::Permitted).unwrap().is_empty());
@@ -462,7 +469,7 @@ mod tests {
             return;
         };
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        enter(false, false, None).unwrap();
+        enter(false, false, &[], false).unwrap();
         eprintln!("entered");
         let _ = match call.to_str().unwrap() {
             // signal-driven I/O: with F_SETOWN/F_SETSIG, the kernel would
@@ -510,7 +517,7 @@ mod tests {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let other = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = server.local_addr().unwrap().port();
-        enter(false, false, Some(port)).unwrap();
+        enter(false, false, &[port], false).unwrap();
         // what the HTTP client does
         let timeout = std::time::Duration::from_secs(5);
         let stream = TcpStream::connect_timeout(&server.local_addr().unwrap(), timeout).unwrap();
@@ -537,6 +544,71 @@ mod tests {
         assert_eq!(status.signal(), Some(libc::SIGSYS), "{stderr}");
     }
 
+    /// Runs in a child process: a lighthouse's sandbox with WebSocket
+    /// connections, which opens them as the WebSocket thread does (to the
+    /// allowed port) and accepts them on a listener bound before.
+    #[test]
+    fn sandbox_websocket_child() {
+        use std::net::{TcpListener, TcpStream};
+
+        use socket2::{Domain, Protocol, Socket, Type};
+
+        use crate::{dataplane::stream::Doorbell, sys::stream as sys_stream};
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let doorbell = Doorbell::new().unwrap();
+        // from outside: Landlock allows connecting only to `server`
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let addr = server.local_addr().unwrap();
+        enter(false, false, &[addr.port()], true).unwrap();
+        let timeout = std::time::Duration::from_secs(5);
+        // opening one
+        let socket =
+            Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP)).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        socket.set_tcp_nodelay(true).unwrap();
+        match socket.connect(&addr.into()) {
+            Ok(()) => {}
+            Err(e) => assert_eq!(e.raw_os_error(), Some(libc::EINPROGRESS), "{e}"),
+        }
+        let stream = TcpStream::from(socket);
+        sys_stream::limit_unsent(&stream, 16 << 10).unwrap();
+        let mut entries = [sys_stream::entry(&stream, false, true)];
+        sys_stream::wait(&mut entries, timeout).unwrap();
+        assert!(sys_stream::writable(&entries[0]));
+        assert!(matches!(stream.take_error(), Ok(None)));
+        stream.peer_addr().unwrap();
+        // accepting one
+        listener.set_nonblocking(true).unwrap();
+        let mut entries = [sys_stream::entry(&listener, true, false)];
+        sys_stream::wait(&mut entries, timeout).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        accepted.set_nonblocking(true).unwrap();
+        accepted.set_nodelay(true).unwrap();
+        sys_stream::limit_unsent(&accepted, 16 << 10).unwrap();
+        // the doorbell, made before
+        doorbell.sleep();
+        doorbell.ring();
+        let mut entries = [sys_stream::entry(doorbell.socket(), true, false)];
+        sys_stream::wait(&mut entries, timeout).unwrap();
+        assert!(sys_stream::readable(&entries[0]));
+        doorbell.awake();
+        eprintln!("checks passed");
+        // a UDP socket is outside the allowlist: killed
+        let _ = std::net::UdpSocket::bind("127.0.0.1:0");
+        std::process::exit(0);
+    }
+
+    #[test]
+    fn sandbox_allows_websocket_connections() {
+        let (status, stderr) = run_child("sandbox_websocket_child");
+        assert!(stderr.contains("checks passed"), "{stderr}");
+        assert_eq!(status.signal(), Some(libc::SIGSYS), "{stderr}");
+    }
+
     /// Like `sandbox_child`, in log mode: a forbidden system call is
     /// logged (once per system call) and carried out.
     #[test]
@@ -546,7 +618,7 @@ mod tests {
         };
         let dir = PathBuf::from(dir);
         crate::node::logging::init();
-        enter(false, true, None).unwrap();
+        enter(false, true, &[], false).unwrap();
         assert!(fs::read_to_string(dir.join("readable")).is_err());
         // outside the allowlist, so logged and carried out, and then
         // Landlock refuses it

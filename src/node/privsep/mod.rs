@@ -46,7 +46,8 @@ pub const MAX_TO_PARENT: usize = 2 << 20;
 #[derive(Debug)]
 pub enum ToNode {
     /// Run. The handles come with it: the TUN device's queues, then the
-    /// UDP sockets, then the local API's listener.
+    /// UDP sockets, then the WebSocket listener (if `Start::websocket`),
+    /// then the local API's listener.
     Start(Box<Start>),
     /// Don't run yet: an enrolled node whose certificate expired only runs
     /// its enrollment thread and the local API (its listener comes with it),
@@ -92,6 +93,8 @@ pub struct Start {
     pub tun: TunInfo,
     /// How many UDP sockets come with the message.
     pub sockets: usize,
+    /// Whether the WebSocket listener comes with it.
+    pub websocket: bool,
 }
 
 /// The TUN device the parent created (`sys::tun::Created`, without the
@@ -209,6 +212,7 @@ impl Message for ToNode {
                     ("loaded", start.loaded.to_value()?),
                     ("tun", start.tun.to_value()),
                     ("sockets", (start.sockets as u64).into()),
+                    ("websocket", start.websocket.into()),
                 ],
             ),
             ToNode::Wait(loaded) => message("wait", [("loaded", loaded.to_value()?)]),
@@ -224,11 +228,12 @@ impl Message for ToNode {
         let kind = value.fields()?.get("type")?.as_text()?;
         Some(match kind {
             "start" => {
-                let f = strict(value, &["type", "loaded", "tun", "sockets"])?;
+                let f = strict(value, &["type", "loaded", "tun", "sockets", "websocket"])?;
                 ToNode::Start(Box::new(Start {
                     loaded: Loaded::from_value(f.get("loaded")?)?,
                     tun: TunInfo::from_value(f.get("tun")?)?,
                     sockets: f.get("sockets")?.as_uint()?,
+                    websocket: f.get("websocket")?.as_bool()?,
                 }))
             }
             "wait" => {
@@ -485,6 +490,7 @@ mod tests {
                 name: "weft".into(),
             },
             sockets: 2,
+            websocket: true,
         }));
         let handle = crate::sys::channel::borrow_socket(&socket);
         parent.send(&start, &[handle]).unwrap();
@@ -494,6 +500,7 @@ mod tests {
             panic!("{got:?}")
         };
         assert_eq!(start.sockets, 2);
+        assert!(start.websocket);
         assert_eq!(start.tun.name, "weft");
         assert_eq!(start.loaded.files[1].1.0.as_str(), "text of a.key");
         assert_eq!(start.loaded.system.hosts, "192.0.2.1 example\n");

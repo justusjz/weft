@@ -175,10 +175,20 @@ impl<'a> StreamReceiver<'a> {
 
 /// `senders` senders, the control thread's command sender, and the
 /// receiver.
+#[cfg(test)]
 pub fn channel<'a>(
     senders: usize,
 ) -> io::Result<(Vec<StreamSender<'a>>, CommandSender, StreamReceiver<'a>)> {
-    let doorbell = Arc::new(Doorbell::new()?);
+    Ok(channel_with(Doorbell::new()?, senders))
+}
+
+/// Like `channel`, with a doorbell made before (e.g. before the sandbox,
+/// which doesn't allow binding sockets).
+pub fn channel_with<'a>(
+    doorbell: Doorbell,
+    senders: usize,
+) -> (Vec<StreamSender<'a>>, CommandSender, StreamReceiver<'a>) {
+    let doorbell = Arc::new(doorbell);
     let stats = Arc::new(StreamStats::default());
     let (producers, queues) = (0..senders)
         .map(|_| spmc::bounded(QUEUE_CAPACITY))
@@ -203,7 +213,7 @@ pub fn channel<'a>(
         doorbell,
         stats,
     };
-    Ok((senders, command_sender, receiver))
+    (senders, command_sender, receiver)
 }
 
 #[cfg(test)]

@@ -201,6 +201,7 @@ pub fn run(args: Args) -> io::Result<()> {
         tun_offload: devices[0].offload,
         epoch: Instant::now(),
         counters: crate::dataplane::worker::counters(args.threads),
+        stream_ids: Default::default(),
     }));
 
     // UDP socket i writes received packets to TUN queue i % tun_queues,

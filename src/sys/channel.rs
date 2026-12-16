@@ -25,8 +25,11 @@
 //! - `borrow(value)`, `borrow_socket(socket)`: something to send;
 //!   `socket(handle)`: a UDP socket received as a handle (on Windows, the
 //!   sender keeps its own copy until the node ends: the node may take the
-//!   socket over only once it uses it)
+//!   socket over only once it uses it); on Unix, `tcp_listener(handle)`:
+//!   a TCP listener received as a handle (the WebSocket listener)
 
+#[cfg(unix)]
+pub use super::imp::channel::tcp_listener;
 pub use super::imp::channel::{
     Channel, MAX_FDS, OwnedHandle, Passed, borrow, borrow_socket, socket,
 };

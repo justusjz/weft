@@ -61,12 +61,15 @@ fn run_node() -> io::Result<()> {
         loaded,
         tun,
         sockets,
+        websocket,
     } = start;
-    if fds.len() != tun.queues * tun.handles_per_queue + sockets + 1 {
+    if fds.len() != tun.queues * tun.handles_per_queue + sockets + usize::from(websocket) + 1 {
         return Err(invalid(format!(
-            "{} handles from the parent, for {} queues and {sockets} sockets",
+            "{} handles from the parent, for {} queues, {sockets} sockets and {} WebSocket \
+             listeners",
             fds.len(),
-            tun.queues
+            tun.queues,
+            usize::from(websocket)
         )));
     }
     let mut fds = fds.into_iter();
@@ -74,6 +77,18 @@ fn run_node() -> io::Result<()> {
         .map(|_| fds.by_ref().take(tun.handles_per_queue).collect())
         .collect();
     let sockets = fds.by_ref().take(sockets).map(channel::socket).collect();
+    // only on Unix (see `Config::check`)
+    #[cfg(unix)]
+    let websocket = websocket.then(|| channel::tcp_listener(fds.next().expect("counted")));
+    #[cfg(not(unix))]
+    let websocket = match websocket {
+        true => {
+            return Err(invalid(
+                "a WebSocket listener, which this system doesn't support",
+            ));
+        }
+        false => None,
+    };
     let api = sys::api::Listener::from_handle(fds.next().expect("counted"))?;
 
     let config = loaded.config()?;
@@ -92,6 +107,9 @@ fn run_node() -> io::Result<()> {
     // the parent warned already if memory isn't locked
     protect_memory(config.lock_memory, true)?;
     let (sandbox, lock_memory) = (config.sandbox, config.lock_memory);
+    let mut connect = config.websocket_ports();
+    connect.extend(agent.as_ref().and_then(Agent::server).map(|(_, port)| port));
+    let accept = websocket.is_some();
     let prepared = Prepared::with_sockets(
         config,
         &loaded.system,
@@ -102,10 +120,11 @@ fn run_node() -> io::Result<()> {
             name: tun.name,
         },
         sockets,
+        websocket,
     )?;
     drop(loaded);
     // before any thread starts, so that they all inherit it
-    enter_sandbox(sandbox, lock_memory, agent.as_ref())?;
+    enter_sandbox(sandbox, lock_memory, &connect, accept)?;
     let node = prepared.start()?;
     link.send(&ToParent::Started, &[])?;
 
@@ -169,22 +188,24 @@ fn run_node() -> io::Result<()> {
     })
 }
 
-/// Enter the sandbox, with TCP to the enrollment server for an enrolled
-/// node.
-fn enter_sandbox(sandbox: Sandbox, lock_memory: bool, agent: Option<&Agent>) -> io::Result<()> {
+/// Enter the sandbox, with TCP connections to the ports in `connect` (the
+/// enrollment server's, for an enrolled node, and WebSocket ones), and
+/// with `accept`, accepted ones (see `sandbox::enter`).
+fn enter_sandbox(
+    sandbox: Sandbox,
+    lock_memory: bool,
+    connect: &[u16],
+    accept: bool,
+) -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    crate::node::sandbox::enter(
-        lock_memory,
-        sandbox == Sandbox::Log,
-        agent.and_then(Agent::server).map(|(_, port)| port),
-    )?;
+    crate::node::sandbox::enter(lock_memory, sandbox == Sandbox::Log, connect, accept)?;
     #[cfg(target_os = "macos")]
     crate::node::seatbelt::enter()?;
     // never without the sandbox (`check_supported` refuses it before)
     #[cfg(target_os = "freebsd")]
     Err::<(), _>(invalid("no sandbox for the node on FreeBSD yet"))?;
     #[cfg(not(target_os = "linux"))]
-    let _ = (sandbox, lock_memory, agent);
+    let _ = (sandbox, lock_memory, connect, accept);
     Ok(())
 }
 
@@ -208,7 +229,8 @@ fn wait(link: &Link, loaded: Loaded, fds: Vec<OwnedHandle>) -> io::Result<()> {
         crate::node::enrollment_lookup(&config, &loaded.system),
     );
     protect_memory(config.lock_memory, true)?;
-    enter_sandbox(config.sandbox, config.lock_memory, Some(&agent))?;
+    let connect: Vec<u16> = agent.server().map(|(_, port)| port).into_iter().collect();
+    enter_sandbox(config.sandbox, config.lock_memory, &connect, false)?;
     drop((config, loaded));
 
     let api_handle = api.handle();

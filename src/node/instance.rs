@@ -8,7 +8,7 @@
 
 use std::{
     io,
-    net::{SocketAddr, UdpSocket},
+    net::{SocketAddr, TcpListener, UdpSocket},
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
     time::Instant,
@@ -30,9 +30,11 @@ use crate::{
         firewall::Conntrack,
         pending::PendingTable,
         pipeline::Pipeline,
+        stream::{self, Doorbell, StreamSender},
         table::TunnelTable,
         tun::{TunDevice, TunInput, TunSink},
         udp::{UdpInput, UdpSink, bind_sockets, gso_supported},
+        websocket,
         worker::{self, Shared},
     },
     node::config::Config,
@@ -126,6 +128,11 @@ pub struct Prepared {
     /// Whether someone else owns the device's MTU and routes (Android's
     /// `VpnService`), so that changing them needs a restart.
     fixed_device: bool,
+    /// For WebSocket connections (see `Config::uses_websocket`): the
+    /// listener (`websocket_listen`), and the WebSocket thread's doorbell,
+    /// a socket made here because the sandbox doesn't allow it later.
+    websocket_listener: Option<TcpListener>,
+    doorbell: Option<Doorbell>,
 }
 
 impl Prepared {
@@ -137,13 +144,15 @@ impl Prepared {
     }
 
     /// Like `new`, with the UDP sockets bound already (by the privileged
-    /// parent, see `privsep`): as many as the configuration says.
+    /// parent, see `privsep`): as many as the configuration says, and the
+    /// WebSocket listener if it says `websocket_listen`.
     #[cfg(not(target_os = "android"))]
     pub fn with_sockets(
         config: Config,
         system: &SystemInfo,
         tun: Tun,
         sockets: Vec<UdpSocket>,
+        websocket: Option<TcpListener>,
     ) -> io::Result<Prepared> {
         if sockets.len() != config.udp_sockets {
             return Err(invalid(format!(
@@ -152,14 +161,19 @@ impl Prepared {
                 config.udp_sockets
             )));
         }
-        Prepared::open(config, system, tun, Some(sockets))
+        if websocket.is_some() != config.websocket_listen.is_some() {
+            return Err(invalid(
+                "a WebSocket listener without websocket_listen, or none with it",
+            ));
+        }
+        Prepared::open(config, system, tun, Some((sockets, websocket)))
     }
 
     fn open(
         mut config: Config,
         system: &SystemInfo,
         tun: Tun,
-        sockets: Option<Vec<UdpSocket>>,
+        given: Option<(Vec<UdpSocket>, Option<TcpListener>)>,
     ) -> io::Result<Prepared> {
         let identity = load_identity(&config)?;
         // the files' texts (keys among them) aren't needed anymore
@@ -192,9 +206,21 @@ impl Prepared {
                 })
                 .collect::<io::Result<_>>()?,
         };
-        let sockets = match sockets {
-            Some(sockets) => sockets,
-            None => bind_sockets(config.listen, config.udp_sockets)?,
+        let (sockets, websocket_listener) = match given {
+            Some(given) => given,
+            None => (
+                bind_sockets(config.listen, config.udp_sockets)?,
+                config.websocket_listen.map(websocket::bind).transpose()?,
+            ),
+        };
+        // the WebSocket thread runs on Unix only, so far
+        let doorbell = if cfg!(unix) && config.uses_websocket() {
+            Some(Doorbell::new()?)
+        } else {
+            if config.uses_websocket() {
+                log::warn!("WebSocket connections aren't supported on this system yet");
+            }
+            None
         };
         let port = sockets[0].local_addr()?.port();
         let gso = gso_supported(&sockets[0]);
@@ -225,6 +251,8 @@ impl Prepared {
             port,
             tun_name,
             fixed_device,
+            websocket_listener,
+            doorbell,
         })
     }
 
@@ -300,9 +328,12 @@ impl Prepared {
             dns_replies,
             dns_replies_tx,
             stop,
+            websocket_listener,
+            doorbell,
             ..
         } = self;
-        let inputs = config.udp_sockets + config.tun_queues;
+        // with WebSocket connections, their thread is one more input
+        let inputs = config.udp_sockets + config.tun_queues + usize::from(doorbell.is_some());
         // every I/O thread holds up to 32 receive buffers, plus work in
         // flight
         let recv_pool = BufferPool::new(512 + 64 * inputs, RECV_BUF_SIZE);
@@ -317,8 +348,29 @@ impl Prepared {
         } else {
             0
         };
+        // With WebSocket connections, every pipeline and the control thread
+        // hand outputs for them to the WebSocket thread, whose queues hold
+        // up to QUEUE_CAPACITY each; its own pipeline receives like a UDP
+        // input.
+        let stream_senders = match doorbell {
+            Some(_) => inputs + 1,
+            None => 0,
+        };
+        let stream_outputs = match doorbell {
+            Some(_) => {
+                stream_senders * stream::QUEUE_CAPACITY
+                    + forward_outputs / config.udp_sockets.max(1)
+                    + 2
+            }
+            None => 0,
+        };
         let output_pool = BufferPool::new(
-            inputs * RING_CAPACITY + forward_outputs + 2 * config.udp_sockets + config.threads + 1,
+            inputs * RING_CAPACITY
+                + forward_outputs
+                + 2 * config.udp_sockets
+                + config.threads
+                + 1
+                + stream_outputs,
             OUTPUT_BUF_SIZE,
         );
         let pending_pool = BufferPool::new(PENDING_BUFFERS, RECV_BUF_SIZE);
@@ -343,7 +395,19 @@ impl Prepared {
             tun_offload: devices[0].offload,
             epoch: Instant::now(),
             counters: worker::counters(config.threads),
+            stream_ids: Default::default(),
         };
+
+        // a sender to the WebSocket thread for every pipeline and the
+        // control thread
+        let (mut stream_senders, stream_commands, stream_receiver) = match doorbell {
+            Some(doorbell) => {
+                let (senders, commands, receiver) = stream::channel_with(doorbell, stream_senders);
+                (senders, Some(commands), Some(receiver))
+            }
+            None => (Vec::new(), None, None),
+        };
+        let mut stream_sender = || -> Option<StreamSender> { stream_senders.pop() };
 
         // UDP socket i writes received packets to TUN queue i % tun_queues,
         // TUN queue j sends through socket j % udp_sockets
@@ -360,7 +424,7 @@ impl Prepared {
                 RING_CAPACITY,
                 Box::new(sink),
                 Some(Box::new(forward)),
-                None,
+                stream_sender(),
             ));
         }
         let mut tun_pipelines = Vec::with_capacity(devices.len());
@@ -374,11 +438,31 @@ impl Prepared {
                 RING_CAPACITY,
                 Box::new(sink),
                 Some(Box::new(back)),
-                None,
+                stream_sender(),
             ));
         }
         let (udp_pipelines, udp_producers): (Vec<_>, Vec<_>) = udp_pipelines.into_iter().unzip();
         let (tun_pipelines, tun_producers): (Vec<_>, Vec<_>) = tun_pipelines.into_iter().unzip();
+        // datagrams from WebSocket connections, like those from a UDP
+        // socket: forwarded ones leave through the first socket (or a
+        // connection)
+        let websocket_pipeline = match stream_receiver {
+            Some(_) => {
+                let sink = TunSink::new(devices[0].clone());
+                let forward = UdpSink::new(sockets[0].try_clone()?, gso);
+                tun_sinks.push(sink.stats.clone());
+                udp_sinks.push(forward.stats.clone());
+                Some(Pipeline::receiving(
+                    RING_CAPACITY,
+                    Box::new(sink),
+                    Some(Box::new(forward)),
+                    stream_sender(),
+                ))
+            }
+            None => None,
+        };
+        let (websocket_pipeline, websocket_producer) = websocket_pipeline.unzip();
+        let control_streams = stream_sender();
 
         // after the pipelines: work items borrow them
         // a queue per input: its reorder ring keeps at most RING_CAPACITY
@@ -444,6 +528,37 @@ impl Prepared {
                             }
                         })?;
                 }
+                #[cfg(unix)]
+                if let Some(((receiver, pipeline), producer)) = stream_receiver
+                    .zip(websocket_pipeline.as_ref())
+                    .zip(websocket_producer)
+                {
+                    let listener =
+                        websocket_listener.map(|socket| crate::dataplane::websocket::Listener {
+                            socket,
+                            path: config.websocket_path.clone(),
+                        });
+                    let io = crate::dataplane::websocket::WebSocketIo::new(
+                        listener,
+                        &shared.stream_ids,
+                        receiver,
+                        &recv_pool,
+                        pipeline,
+                        producer,
+                        work_txs.next().expect("a work queue per input"),
+                        shared.control.clone(),
+                        &stop,
+                    )?;
+                    thread::Builder::new()
+                        .name("websocket".into())
+                        .spawn_scoped(scope, move || {
+                            if let Err(e) = io.run() {
+                                fail("WebSocket connections".into(), e);
+                            }
+                        })?;
+                }
+                #[cfg(not(unix))]
+                let _ = (stream_receiver, websocket_listener, websocket_producer);
                 // the workers end once the I/O threads have, and with them
                 // every sender of work
                 drop(work_txs);
@@ -475,9 +590,12 @@ impl Prepared {
                 };
                 let io = NetIo::new(
                     sockets[0].try_clone()?,
-                    None,
+                    control_streams,
                     TunSink::new(devices[0].clone()),
                 );
+                // TODO(next step): to the control thread, which opens
+                // connections to lighthouses and relays
+                let _stream_commands = stream_commands;
                 let mut control = Control::new(
                     identity,
                     &shared,
@@ -812,13 +930,24 @@ mod tests {
         // as many sockets as the configuration says
         let (other_tun, _other) = device();
         let two = crate::dataplane::udp::bind_sockets(listen, 2).unwrap();
-        let wrong =
-            Prepared::with_sockets(config(&ca_key, &ca, 1, ""), &none, given(other_tun), two);
+        let wrong = Prepared::with_sockets(
+            config(&ca_key, &ca, 1, ""),
+            &none,
+            given(other_tun),
+            two,
+            None,
+        );
         assert!(wrong.is_err_and(|e| e.to_string().contains("2 UDP sockets")));
         let (a_tun, a_other) = device();
         let sockets = crate::dataplane::udp::bind_sockets(listen, 1).unwrap();
-        let a = Prepared::with_sockets(config(&ca_key, &ca, 1, ""), &none, given(a_tun), sockets)
-            .unwrap();
+        let a = Prepared::with_sockets(
+            config(&ca_key, &ca, 1, ""),
+            &none,
+            given(a_tun),
+            sockets,
+            None,
+        )
+        .unwrap();
         assert_eq!(a.tun_name, "given");
         let a_port = a.port;
         let a = a.start().unwrap();

@@ -17,7 +17,7 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 
 use super::{Link, Loaded, MAX_TO_PARENT, Start, ToNode, ToParent, TunInfo};
 use crate::{
-    dataplane::udp::bind_sockets,
+    dataplane::{udp::bind_sockets, websocket},
     enroll::{message::SignedBundle, state},
     node::{
         daemon::{DeviceSettings, open_firewall, protect_memory, warn_if_readable},
@@ -56,13 +56,14 @@ pub fn run(config_path: &Path) -> io::Result<()> {
              of ending Weft"
         );
     }
-    // the queues (up to three handles each), the sockets and the local
-    // API's listener
-    if 3 * config.tun_queues + config.udp_sockets + 1 > MAX_FDS {
+    // the queues (up to three handles each), the sockets, the WebSocket
+    // listener and the local API's listener
+    let websocket = usize::from(config.websocket_listen.is_some());
+    if 3 * config.tun_queues + config.udp_sockets + websocket + 1 > MAX_FDS {
         return Err(io::Error::other(format!(
             "with the sandbox, tun_queues and udp_sockets are too many: at most {} handles \
              for the node (three per queue, one per socket)",
-            MAX_FDS - 1
+            MAX_FDS - 1 - websocket
         )));
     }
     // first: so that no signal goes unnoticed while switching from waiting
@@ -91,6 +92,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
         config.tun_queues,
     )?;
     let sockets = bind_sockets(config.listen, config.udp_sockets)?;
+    let websocket = config.websocket_listen.map(websocket::bind).transpose()?;
     let device = DeviceSettings::new(tun.name.clone(), &config);
     // as long as we run
     let _firewall = open_firewall(&config, sockets[0].local_addr()?.port(), &tun.name)?;
@@ -110,6 +112,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
             name: tun.name.clone(),
         },
         sockets: sockets.len(),
+        websocket: websocket.is_some(),
     }));
     // a conversion only on Windows
     #[allow(clippy::useless_conversion)]
@@ -119,6 +122,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
         .flat_map(|queue| queue.handles())
         .map(Passed::from)
         .chain(sockets.iter().map(channel::borrow_socket))
+        .chain(websocket.iter().map(channel::borrow))
         .chain([channel::borrow(&api)])
         .collect();
     if let Err(e) = link.send(&start, &fds) {
@@ -132,7 +136,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
     // the node has its own copies; the device's queues stay open here, so
     // that the device lives as long as we do
     drop(fds);
-    drop((start, api));
+    drop((start, api, websocket));
     // on Windows, the node takes a socket over only when it uses it, and
     // ours must stay open until then (see `sys::channel`)
     #[cfg(not(windows))]
