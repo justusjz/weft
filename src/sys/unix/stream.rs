@@ -1,12 +1,7 @@
 //! The WebSocket connections' TCP sockets: waiting for many of them with
 //! `poll`, and keeping what the kernel queues for sending small.
 
-use std::{
-    io,
-    net::TcpStream,
-    os::fd::{AsFd, BorrowedFd},
-    time::Duration,
-};
+use std::{io, net::TcpStream, os::fd::AsFd, time::Duration};
 
 use nix::{
     errno::Errno,
@@ -60,7 +55,7 @@ pub fn wait(entries: &mut [PollEntry], timeout: Duration) -> io::Result<()> {
 pub fn limit_unsent(socket: &TcpStream, bytes: u32) -> io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        let fd: BorrowedFd = socket.as_fd();
+        let fd = socket.as_fd();
         let value = bytes as libc::c_int;
         // SAFETY: a descriptor borrowed for the call, and an int option
         // with its size
