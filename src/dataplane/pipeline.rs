@@ -464,7 +464,7 @@ impl<'a> Pipeline<'a> {
                 reassembly,
                 streams,
             } = state;
-            let (mut main_streams, mut side_streams) = if reassembly.is_some() {
+            let (main_streams, mut side_streams) = if reassembly.is_some() {
                 (None, streams.as_mut())
             } else {
                 (streams.as_mut(), None)
