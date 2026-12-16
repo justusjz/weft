@@ -1,0 +1,108 @@
+(* Roles and queries for the handshake core extracted from
+   src/controlplane/handshake.rs: the processes call the extracted
+   functions (Initiator::start and handle_message_2, respond_with,
+   Responder::handle_message_3) and exchange their messages over the public
+   channel c. See README.md.
+
+   Honest nodes have a signing key, a certificate from the one CA for their
+   address, and trust that CA. The attacker controls the network, makes
+   honest nodes start handshakes with any address, gets certificates for
+   its own keys (for its own address), and can reveal any honest node's
+   signing key at any time. No PSK here (accepted = nopsk). *)
+
+free ca: bitstring [private].
+const evil_addr: bitstring.
+const suite, aeads, accepted_suites: bitstring.
+
+(* own address, peer address, th, initiator->responder key, responder->initiator key *)
+event IAccept(bitstring, bitstring, bitstring, bitstring, bitstring).
+event RAccept(bitstring, bitstring, bitstring, bitstring, bitstring).
+(* own address, peer address, message 1, message 2 *)
+event IAcceptMessages(bitstring, bitstring, bitstring, bitstring).
+event RRunning(bitstring, bitstring, bitstring, bitstring).
+(* the signing key of this address is known to the attacker *)
+event Reveal(bitstring).
+
+(* The expected verdicts are in check.sh, in this order. *)
+
+(* Secrecy with forward secrecy: a node's keys are secret unless its
+   peer's key was revealed before the node accepted. *)
+query a: bitstring, b: bitstring, th: bitstring, k1: bitstring, k2: bitstring, i: time, j: time;
+  event(IAccept(a, b, th, k1, k2))@i && attacker(k1) ==> event(Reveal(b))@j && j < i.
+query a: bitstring, b: bitstring, th: bitstring, k1: bitstring, k2: bitstring, i: time, j: time;
+  event(RAccept(a, b, th, k1, k2))@i && attacker(k2) ==> event(Reveal(b))@j && j < i.
+
+(* Agreement: when the initiator accepts, the responder at the address it
+   asked for ran the handshake with it, on the same messages. *)
+query a: bitstring, b: bitstring, m1: bitstring, m2: bitstring, i: time, j: time;
+  event(IAcceptMessages(a, b, m1, m2))@i ==>
+    event(RRunning(b, a, m1, m2)) || (event(Reveal(b))@j && j < i).
+
+(* Injective agreement: when the responder accepts, the initiator at the
+   address in its certificate accepted the same handshake, with the same
+   keys, and only one responder session accepted it. *)
+query a: bitstring, b: bitstring, th: bitstring, k1: bitstring, k2: bitstring, i: time, j: time;
+  inj-event(RAccept(b, a, th, k1, k2))@i ==>
+    inj-event(IAccept(a, b, th, k1, k2)) || (event(Reveal(a))@j && j < i).
+
+(* Both roles can complete (expected: false). *)
+query a: bitstring, b: bitstring, th: bitstring, k1: bitstring, k2: bitstring;
+  event(IAccept(a, b, th, k1, k2)).
+query a: bitstring, b: bitstring, th: bitstring, k1: bitstring, k2: bitstring;
+  event(RAccept(a, b, th, k1, k2)).
+
+letfun node_identity(addr: bitstring, sk: bitstring) =
+  weft__controlplane__handshake__Identity__Identity(
+    ca_certify(ca, addr, spk(sk)), sk, spk(ca), suite, accepted_suites, aeads,
+    weft__controlplane__psk__PskConfig__PskConfig(None(), nopsk, False())).
+
+let Initiator(addr: bitstring, sk: bitstring) =
+  let identity = node_identity(addr, sk) in
+  in(c, (peer: bitstring, tunnel_id: bitstring, ts: bitstring, now: bitstring));
+  let rust_primitives__hax__Tuple2__Tuple2(st, m1) =
+    weft__controlplane__handshake__Impl_1__start(identity, suite, peer, tunnel_id, ts) in
+  out(c, m1);
+  in(c, m2: bitstring);
+  let rust_primitives__hax__Tuple2__Tuple2(m3, est) =
+    weft__controlplane__handshake__Impl_1__handle_message_2(st, identity, m2, now) in
+  event IAcceptMessages(addr, peer, m1, m2);
+  event IAccept(addr, peer,
+    weft__controlplane__handshake__Established__Established__transcript_hash(est),
+    weft__controlplane__handshake__Established__Established__send_key(est),
+    weft__controlplane__handshake__Established__Established__recv_key(est));
+  out(c, m3).
+
+let Responder(addr: bitstring, sk: bitstring) =
+  let identity = node_identity(addr, sk) in
+  in(c, (m1: bitstring, now: bitstring, policy: bitstring));
+  (* `policy` is a `&mut` argument: hax returns it with the result *)
+  let rust_primitives__hax__Tuple2__Tuple2(policy_1,
+        rust_primitives__hax__Tuple2__Tuple2(st, m2)) =
+    weft__controlplane__handshake__respond_with(identity, m1, now, policy) in
+  let mkcert(peer_addr, peer_pk, s) = weft__controlplane__handshake__Impl_2__peer(st) in
+  event RRunning(addr, peer_addr, m1, m2);
+  out(c, m2);
+  in(c, m3: bitstring);
+  let est = weft__controlplane__handshake__Impl_2__handle_message_3(st, m3) in
+  event RAccept(addr, peer_addr,
+    weft__controlplane__handshake__Established__Established__transcript_hash(est),
+    weft__controlplane__handshake__Established__Established__recv_key(est),
+    weft__controlplane__handshake__Established__Established__send_key(est)).
+
+let Node =
+  new addr: bitstring;
+  new sk: bitstring;
+  out(c, addr);
+  ( !Initiator(addr, sk)
+  | !Responder(addr, sk)
+  | (event Reveal(addr); out(c, sk)) ).
+
+(* the attacker's own keys, certified for its own address *)
+let Insider =
+  event Reveal(evil_addr);
+  in(c, pk: bitstring);
+  out(c, ca_certify(ca, evil_addr, pk)).
+
+process
+  out(c, spk(ca));
+  ( !Node | !Insider )

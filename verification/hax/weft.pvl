@@ -1,0 +1,130 @@
+(* Hand-written models of what the extraction of the handshake core leaves
+   out (it replaces the extracted missingdecl.pvl, and declares the same
+   symbols). Load after hax's primitives.pvl and result.pvl, before the
+   extracted lib.pvl. Every Rust value is a bitstring.
+
+   The abstractions follow verification/weft.spthy: one abstract KEM and
+   signature scheme, CBOR as an injective encoding, one CA, and an
+   initiator that accepts any AEAD (the responder's choice is a function
+   of the offer). *)
+
+(* ------------------------------------------------------------- Literals *)
+
+const nat_27, nat_32, nat_49, nat_60, nat_97, nat_100, nat_101, nat_102,
+  nat_104, nat_105, nat_107, nat_110, nat_111, nat_112, nat_114, nat_115,
+  nat_116, nat_118, nat_119: bitstring.
+
+(* the clock checks are left open: comparisons with `now` aren't decided *)
+fun core__num__Impl_9__saturating_add(bitstring, bitstring): bitstring.
+
+(* overlay addresses are opaque values *)
+letfun core__net__ip_addr__Impl_20__octets(a: bitstring) = a.
+letfun weft__controlplane__handshake__address(bytes: bitstring) = Some(bytes).
+
+(* ------------------------------------------------------- Encoding (CBOR) *)
+
+(* The deterministic encoding is injective, and the messages are already
+   distinct constructors: encoding is the identity, and decoding a value of
+   the wrong shape fails where the code reads its fields. *)
+letfun weft__controlplane__handshake__wire__encode(m: bitstring) = m.
+letfun weft__controlplane__handshake__wire__decode_deterministic(b: bitstring) = b.
+letfun weft__controlplane__handshake__message_version(m: bitstring) = nat_1.
+
+(* ----------------------------------------------------------- Signatures *)
+
+fun spk(bitstring): bitstring.                      (* signing key -> public key *)
+fun sigma(bitstring, bitstring, bitstring): bitstring.  (* key, context, data *)
+reduc forall sk: bitstring, ctx: bitstring, d: bitstring;
+  sig_ok(spk(sk), ctx, d, sigma(sk, ctx, d)) = True().
+
+letfun weft__controlplane__sign__Impl_1__sign(sk: bitstring, ctx: bitstring, d: bitstring) =
+  sigma(sk, ctx, d).
+letfun weft__controlplane__sign__Impl__verify(pk: bitstring, ctx: bitstring, d: bitstring, s: bitstring) =
+  let r = sig_ok(pk, ctx, d, s) in r else False().
+
+(* --------------------------------------------------------- Certificates *)
+
+(* A certificate binds an address to a public key, signed by the CA. Its
+   bytes are the certificate itself. *)
+const cert_context: bitstring.
+fun mkcert(bitstring, bitstring, bitstring): bitstring [data].  (* addr, pk, CA signature *)
+letfun ca_certify(ca: bitstring, addr: bitstring, pk: bitstring) =
+  mkcert(addr, pk, sigma(ca, cert_context, (addr, pk))).
+
+const tbs_other: bitstring.
+letfun weft__controlplane__cert__Impl_3__decode(b: bitstring) = b.
+letfun weft__controlplane__cert__Impl_3__as_bytes(c: bitstring) = c.
+letfun weft__controlplane__cert__Impl_3__tbs(c: bitstring) =
+  let mkcert(addr, pk, s) = c in
+  weft__controlplane__cert__Tbs__Tbs(tbs_other, addr, tbs_other, tbs_other, tbs_other, tbs_other, pk).
+(* anchors are the CA's public key; an Err ends the trace *)
+letfun weft__controlplane__cert__Impl_3__verify(c: bitstring, anchors: bitstring, now: bitstring) =
+  let mkcert(addr, pk, s) = c in
+  let (=True()) = sig_ok(anchors, cert_context, (addr, pk), s) in
+  weft__controlplane__cert__Impl_3__tbs(c).
+letfun weft__controlplane__cert__Impl_2__has_address(tbs: bitstring, a: bitstring) =
+  if weft__controlplane__cert__Tbs__Tbs__addresses(tbs) = a then True() else False().
+
+(* ------------------------------------------------------------------ KEM *)
+
+fun kem_pk(bitstring): bitstring.
+fun kem_ct(bitstring, bitstring): bitstring.         (* public key, shared secret *)
+reduc forall sk: bitstring, ss: bitstring; kem_dec(sk, kem_ct(kem_pk(sk), ss)) = ss.
+
+letfun weft__controlplane__kem__Impl__generate(suite: bitstring) =
+  new sk: bitstring;
+  rust_primitives__hax__Tuple2__Tuple2(sk, kem_pk(sk)).
+letfun weft__controlplane__kem__Impl__encapsulate(suite: bitstring, pk: bitstring) =
+  new ss: bitstring;
+  rust_primitives__hax__Tuple2__Tuple2(kem_ct(pk, ss), ss).
+letfun weft__controlplane__kem__Impl_3__decapsulate(sk: bitstring, ct: bitstring) =
+  kem_dec(sk, ct).
+
+letfun weft__controlplane__kem__Impl__hash(suite: bitstring, parts: bitstring) =
+  crypto__hash(parts).
+
+(* the data keys: one-way in the shared secret, the PSK (an Option) and th *)
+const label_i_to_r, label_r_to_i: bitstring.
+fun kdf(bitstring, bitstring, bitstring, bitstring): bitstring.
+letfun weft__controlplane__kem__Impl_4__derive(ss: bitstring, psk: bitstring, th: bitstring) =
+  weft__controlplane__kem__DataKeys__DataKeys(
+    kdf(ss, psk, th, label_i_to_r), kdf(ss, psk, th, label_r_to_i)).
+
+letfun weft__controlplane__kem__Impl__id(s: bitstring) = s.
+letfun weft__controlplane__kem__Impl__from_id(s: bitstring) = Some(s).
+
+(* --------------------------------------------------------------- AEADs *)
+
+letfun weft__dataplane__aead__Impl__id(a: bitstring) = a.
+letfun weft__dataplane__aead__Impl__from_id(a: bitstring) = Some(a).
+letfun weft__controlplane__handshake__aead_ids(aeads: bitstring) = aeads.
+fun pick(bitstring): bitstring.
+letfun weft__controlplane__handshake__choose_aead(offer: bitstring, accepted: bitstring) =
+  Some(pick(offer)).
+(* list membership is over-approximated: every suite and AEAD is accepted *)
+letfun core__slice__Impl__contains(l: bitstring, x: bitstring) = True().
+
+(* ----------------------------------------------------------------- PSKs *)
+
+(* a PSK object holds its key; `accepted` is one PSK (or a constant
+   nopsk) *)
+fun mkpsk(bitstring): bitstring [data].
+fun pskid(bitstring): bitstring.
+const nopsk: bitstring.
+letfun weft__controlplane__psk__Impl__key(p: bitstring) = let mkpsk(k) = p in k.
+letfun weft__controlplane__psk__Impl__id(p: bitstring) = let mkpsk(k) = p in pskid(k).
+letfun weft__controlplane__psk__Impl__duplicate(p: bitstring) = p.
+letfun weft__controlplane__psk__Impl_1__find(cfg: bitstring, id: bitstring) =
+  let mkpsk(k) = weft__controlplane__psk__PskConfig__PskConfig__accepted(cfg) in
+  (if pskid(k) = id then Some(mkpsk(k)) else None())
+  else None().
+
+(* --------------------------------------------------- The caller's policy *)
+
+(* allows every certificate, allocates a fresh tunnel ID; the trait calls
+   return (new state, result) *)
+letfun weft__controlplane__handshake__ResponderPolicy__allow(policy: bitstring, peer: bitstring) =
+  rust_primitives__hax__Tuple2__Tuple2(policy, True()).
+letfun weft__controlplane__handshake__ResponderPolicy__allocate(policy: bitstring) =
+  new t: bitstring;
+  rust_primitives__hax__Tuple2__Tuple2(policy, Some(t)).

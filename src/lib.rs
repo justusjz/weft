@@ -11,6 +11,9 @@
 // controlplane::hqc, controlplane::sntrup, and controlplane::valgrind for
 // their constant-time check).
 #![deny(unsafe_code)]
+// hax (verification/hax) builds with an older nightly, from before these
+// were stabilized
+#![cfg_attr(hax, feature(atomic_try_update, isolate_most_least_significant_one))]
 // Without the command line (Android), what only it uses (generating keys,
 // issuing certificates, ...) is unused: Linux builds still catch dead code.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]

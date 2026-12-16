@@ -65,8 +65,9 @@ cc = "1.13.0"
 undocumented_unsafe_blocks = "warn"
 
 [lints.rust]
-# cargo-fuzz builds with --cfg fuzzing, which enables the fuzz module
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)", "cfg(loom)"] }
+# cargo-fuzz builds with --cfg fuzzing, which enables the fuzz module; hax
+# (verification/hax) with --cfg hax
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)", "cfg(loom)", "cfg(hax)"] }
 
 [features]
 # Static-key test mode for benchmarking the data plane before the control
