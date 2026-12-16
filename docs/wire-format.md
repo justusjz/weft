@@ -1002,8 +1002,8 @@ implementation-dependent.
 
 A tunnel's endpoint (where its datagrams are sent) follows the peer: whenever a data packet passes
 authentication and the replay check, the path it arrived on becomes the tunnel's endpoint, unless
-it is a Probe (see Path Migration). That path is either a UDP address, or "sender X through relay
-R" (see Relays). So tunnels survive a peer changing networks or a NAT changing its mapping, as in
+it is a Probe (see Path Migration). That path is a UDP address, "sender X through relay R" (see
+Relays), or a WebSocket connection (see WebSocket Paths). So tunnels survive a peer changing networks or a NAT changing its mapping, as in
 WireGuard, and follow a peer that moved them between a relay and a direct path.
 
 Anyone can send packets from any address, so it matters who can move a tunnel this way:
@@ -1143,13 +1143,14 @@ of unknown types are dropped.
 | 8   | `addr`    | bstr, an underlay address like an entry of `addrs` (18 bytes); optional  |
 | 9   | `segment` | text, a segment's name (1 to 64 bytes, as in certificates)               |
 | 10  | `members` | array of bstr, overlay addresses (16 bytes each), at most 32 used        |
+| 11  | `connect` | `true`; optional, absent means no (see Reverse Connects)                 |
 
 | Type | Message  | Fields             | Direction           |
 |------|----------|--------------------|---------------------|
 | 1    | Report   | `addrs`, `relays`, `interval` | node → lighthouse |
-| 2    | Query    | `overlay`          | node → lighthouse   |
+| 2    | Query    | `overlay`, `connect` | node → lighthouse |
 | 3    | Answer   | `overlay`, `node`, `addrs`, `relays` | lighthouse → node |
-| 4    | Punch    | `overlay`, `addrs` | lighthouse → node   |
+| 4    | Punch    | `overlay`, `addrs`, `relays`, `connect` | lighthouse → node |
 | 5    | RelayRegister | (none)        | node → relay        |
 | 6    | NotARelay | (none)            | relay → node        |
 | 7    | Close    | (none)             | either              |
@@ -1217,7 +1218,7 @@ still send Queries, but isn't found by others.
 
 The lighthouse answers every Report with a ReportAck through the same tunnel, with the address the
 Report came from as it sees it in `addr` (the tunnel's endpoint: the address the node's NAT shows),
-or without `addr` if the tunnel is relayed. Nodes only use it to show the lighthouse's reachability
+or without `addr` if the tunnel is relayed or uses a WebSocket path (see WebSocket Paths). Nodes only use it to show the lighthouse's reachability
 and their own public address (`weft status`); nothing depends on it. There's one ReportAck (at most 24 bytes before
 padding) per Report, only through the tunnel the Report came on. Nodes only accept ReportAcks from their
 lighthouses.
@@ -1227,7 +1228,8 @@ again every second, for up to 5 s). The Query may name any of the peer's address
 Certificates), e.g. an IPv4 address a local program sends to: the lighthouse knows them from the
 certificates of its tunnels. It answers with the address as queried (`overlay`), the peer's
 overlay address (`node`), the endpoint of its tunnel to the peer first (the address the peer's NAT
-shows), then the reported addresses, then any it has configured, and the peer's relays, by their
+shows; not if the tunnel uses a WebSocket path, which nobody else can send to), then the reported
+addresses, then any it has configured, and the peer's relays, by their
 overlay addresses; empty lists mean it doesn't know the peer. The node then handles the peer by
 its overlay address: it starts the handshake for that address, and finds the peer by the other
 one from then on.
@@ -1279,6 +1281,35 @@ first packet arrives there, since many NATs (Linux among them) otherwise remembe
 inbound packet and give the outgoing one a different port. The lighthouse sends the Punch right
 after the Answer, so both sides start within roughly the difference of their latencies to the
 lighthouse, which is at most their latency to each other.
+
+### Reverse Connects
+
+A node that can't send UDP at all (behind a firewall that only lets it reach its lighthouses and
+relays through WebSocket paths, see WebSocket Paths) can still be reached through its relays, but
+can't reach anyone else: it has no direct path, and its relays only forward to nodes registered
+with them (see Registration). So it asks the peer to connect instead. A node does this while all
+of its tunnels to lighthouses use WebSocket paths: it sends its Queries with `connect`, and
+doesn't start a handshake to the peer itself (the peer's handshake also tries the node's direct
+addresses, e.g. on a LAN). If the Answer is empty, or no tunnel comes up within a while
+(recommended: 10 s), it gives up, as when connecting.
+
+The lighthouse passes `connect` on in the Punch, together with the relays of the requester's last
+Report (`relays`, omitted if there are none). A node that gets a Punch with `connect`, and has
+neither a tunnel nor a handshake to the requester, starts a handshake to it as if it had queried
+the requester and got the Punch's `addrs` and `relays` as the Answer (see Connecting); it sends
+the PUNCH packets as usual, which open its NAT for the requester's answers. It does so at most
+once per requester in a while (recommended: 10 s), and for at most a few requesters at once
+(recommended: 16); further Punches with `connect` only punch.
+
+The relays forward the peer's handshake because the requester is registered with them, and the
+requester accepts it through its own relays, so neither rule changes (see Relays). The peer
+reaches a relay as it reaches any relay, directly, which includes a WebSocket path if the peer
+has the relay's URL and can't send UDP either: so even two such nodes need only one relay
+between them. A requester can only make a peer connect to the requester itself (the lighthouse
+attributes the Query to the tunnel it arrived on), with no more work than the peer would do as
+the responder to the requester's own message 1. Lighthouses that don't know `connect` drop the
+field (unknown keys are ignored), and so do nodes: the peer then only punches, and the requester
+can't reach it, as before.
 
 ## Segments
 
@@ -1403,8 +1434,8 @@ through all of its relays at once (see Endpoints). Rekeys do the same, with the 
 endpoint, the peer's known direct addresses and its relays as candidates. Whichever path answers
 first carries the new tunnel; there are never separate tunnels for separate paths.
 
-A node without a tunnel to one of those relays connects to it, too, but only directly, never
-through the relay's own relays: nothing relayed travels through a relayed tunnel (see Relayed
+A node without a tunnel to one of those relays connects to it, too, but only directly (over UDP,
+or through a WebSocket path, see WebSocket Paths), never through the relay's own relays: nothing relayed travels through a relayed tunnel (see Relayed
 Datagrams). If it asks a lighthouse for the relay, it ignores the relays the Answer names, so
 nodes naming each other as relays (or a lighthouse making relays up) can't lead it from relay to
 relay.
@@ -1461,6 +1492,71 @@ host in the node's network) can forward the Probe to the peer and the answer bac
 the tunnel's datagrams from then on. It still can't read or change them, and the same host can
 already do this with messages 1 and 2 of a handshake (see Endpoints): it becomes a relay that
 nobody chose, i.e. on the path, as discussed under Roaming.
+
+## WebSocket Paths
+
+Some networks block UDP, or everything but HTTP(S) and often only through a proxy. A node in such
+a network can reach its lighthouses and relays through WebSocket (RFC 6455) over TLS instead, on
+port 443, like a web application would. This is a path like a UDP address, for tunnels to
+lighthouses and relays only: other nodes neither accept nor open WebSocket connections, and
+reach a node behind such a network through its relays (see Relays, Reverse Connects). It aims at
+working through strict firewalls and TLS interception, not at being hard to recognize for someone
+looking for it, and it is slower than UDP: TCP retransmits and orders what Weft would rather
+lose, so it is only used where UDP doesn't work.
+
+### Connections
+
+A lighthouse or relay accepts WebSocket connections at a URL, usually behind a reverse proxy (e.g.
+Caddy) that terminates TLS with a publicly trusted certificate and passes the connection on as
+plain HTTP. A node connects to the URL from its configuration (`wss://` or, for tests, `ws://`),
+optionally through an HTTP proxy (`CONNECT`):
+
+- TLS 1.2 or 1.3, with the URL's host name as SNI and ALPN `http/1.1`. The node doesn't check the
+  server's certificate at all: Weft's handshake authenticates the peer, and whatever terminates TLS
+  (the reverse proxy, a TLS-intercepting firewall) only sees Weft's datagrams, which are
+  encrypted and authenticated anyway, or public (see Certificates). So TLS interception doesn't
+  break the path.
+- An HTTP/1.1 `GET` of the URL's path with `Upgrade: websocket`, `Connection: Upgrade`,
+  `Sec-WebSocket-Version: 13` and a random `Sec-WebSocket-Key`, and no subprotocol or extensions.
+  The server answers `101 Switching Protocols` with the matching `Sec-WebSocket-Accept`, and
+  anything else (another path, a request without the upgrade) with `404 Not Found`, like a web
+  server that has nothing there.
+
+Each Weft datagram (handshake, data or PUNCH packet, exactly as over UDP) is one binary WebSocket
+message. Clients mask their frames and servers don't, as RFC 6455 requires; a server closes
+connections with unmasked frames. Receivers reassemble fragmented messages (proxies may split
+them), answer Pings with Pongs, ignore Pongs, and close the connection on text messages,
+messages larger than 65,535 bytes, and anything else RFC 6455 calls a protocol error. Every
+connection is its own path: a datagram's endpoint is the connection it arrived on, and answers go
+back through it, so tokens, amplification limits and roaming apply as for UDP addresses, with the
+connection in place of the address. A connection never carries the `RELAYED` flag: it is a
+direct path to the lighthouse or relay.
+
+A node sends a WebSocket Ping if it sent nothing through a connection for a while (recommended:
+20 s), since proxies close idle connections, and closes connections that no tunnel or handshake
+has used for a while (recommended: 30 s). A lighthouse or relay limits how many connections it
+keeps (recommended: 4096), and closes those that complete no handshake within a while
+(recommended: 10 s, like an HTTP request that takes too long).
+
+### Using WebSocket Paths
+
+A node only uses a WebSocket path when UDP doesn't work: if a handshake to a lighthouse or relay
+gets no answer over UDP for a while (recommended: 5 s), the node connects to its URL and adds the
+connection to the handshake's candidates, sending message 1 there in full. A tunnel that uses a
+WebSocket path probes for UDP like a relayed tunnel does (see Path Migration: Probes to the
+peer's addresses, from 30 s doubling to 8 minutes), and moves to UDP as soon as an answer arrives;
+the connection then closes once unused. If a connection breaks, the tunnels using it fall back
+to a new handshake, which tries UDP again first.
+
+TCP doesn't lose datagrams, it delays them, and Weft's tunnels carry TCP connections that react to
+loss, not delay: queueing datagrams behind a slow connection would make every connection inside
+wait for the slowest. So a node sends datagrams through a connection with as little buffering as
+possible (no Nagle, a small unsent buffer, on Linux `TCP_NOTSENT_LOWAT`), and drops them when the
+connection can't take more, as a full UDP socket would.
+
+A WebSocket path has no path MTU of its own: TCP carries datagrams of any size. Its limit is the
+TUN MTU, and nodes don't probe it (see Path MTU); a relay's tunnel to the receiver still limits
+what it can deliver (see Through Relays).
 
 ## Path MTU
 
