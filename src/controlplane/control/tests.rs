@@ -3361,6 +3361,45 @@ fn relayed_handshakes_are_capped() {
     assert_eq!(responders(&sim), 1);
 }
 
+/// A WebSocket connection proves nothing about its sender, so each one
+/// only gets a few incomplete handshakes at B, all of them together a part
+/// of the total; and closing a connection doesn't free its places before
+/// the handshakes give up.
+#[test]
+fn handshakes_through_streams_are_capped() {
+    // never under load, so neither cookies nor per-source limits apply
+    let mut sim = Sim::pair_with(|s| s.timers.max_responders = usize::MAX);
+    let first = first_fragment(&mut sim);
+    let responders = |sim: &Sim| sim.nodes[1].control.sessions.len();
+    let mut n = 0u64;
+    let mut open = |sim: &mut Sim, src: Endpoint| {
+        n += 1;
+        open_at_b(sim, &first, n, None, src);
+    };
+    for _ in 0..10 {
+        open(&mut sim, Endpoint::Stream(StreamId(1)));
+    }
+    assert_eq!(responders(&sim), MAX_RESPONDERS_PER_STREAM);
+    // closing it and opening another one
+    let now = sim.now;
+    let closed = ControlEvent::StreamClosed { id: StreamId(1) };
+    sim.nodes[1].control.handle_event(closed, now);
+    assert_eq!(responders(&sim), MAX_RESPONDERS_PER_STREAM);
+    // many connections: a part of the total
+    for i in 2..2000 {
+        open(&mut sim, Endpoint::Stream(StreamId(i)));
+    }
+    assert_eq!(responders(&sim), MAX_RESPONDERS_THROUGH_STREAMS);
+    // UDP isn't affected
+    open(&mut sim, udp("198.51.100.1:4242"));
+    assert_eq!(responders(&sim), MAX_RESPONDERS_THROUGH_STREAMS + 1);
+    // once they give up, connections get in again
+    sim.advance(Duration::from_secs(31));
+    assert_eq!(responders(&sim), 0);
+    open(&mut sim, Endpoint::Stream(StreamId(1)));
+    assert_eq!(responders(&sim), 1);
+}
+
 fn udp(addr: &str) -> Endpoint {
     Endpoint::new(addr.parse().unwrap(), None)
 }

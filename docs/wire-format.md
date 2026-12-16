@@ -280,6 +280,11 @@ limits incomplete handshakes (recommended values in parentheses):
   IPv6 /64, since that is what a single host typically gets. The token proves the address, so
   this limits real senders. Not without load, since many honest nodes behind one NAT may
   connect at once.
+- Through WebSocket connections (see WebSocket Paths), always: per connection (4), and through
+  all connections together (1024), so that UDP and relayed handshakes keep the rest of the
+  total. A token proves nothing about a connection, and the address behind it is unknown behind a
+  reverse proxy. A handshake whose connection closes keeps its place until it gives up (message
+  3 may still arrive on another path), so reconnecting doesn't speed up the rate of handshakes.
 
 These limits apply to fragments that would start a new handshake. A fragment with the ID of a
 handshake in progress joins it, from a new endpoint as well (up to the limit of 17 endpoints), and
@@ -1529,8 +1534,10 @@ them), answer Pings with Pongs, ignore Pongs, and close the connection on text m
 messages larger than 65,535 bytes, and anything else RFC 6455 calls a protocol error. Every
 connection is its own path: a datagram's endpoint is the connection it arrived on, and answers go
 back through it, so tokens, amplification limits and roaming apply as for UDP addresses, with the
-connection in place of the address. A connection never carries the `RELAYED` flag: it is a
-direct path to the lighthouse or relay.
+connection in place of the address. A token proves nothing more than that the sender holds the
+connection, which it opened itself, so a responder limits incomplete handshakes through
+connections like those through relays (see Responder Limits). A connection never carries the
+`RELAYED` flag: it is a direct path to the lighthouse or relay.
 
 A node sends a WebSocket Ping if it sent nothing through a connection for a while (recommended:
 20 s), since proxies close idle connections, and closes connections that carried no datagram

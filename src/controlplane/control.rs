@@ -329,6 +329,14 @@ const MAX_RESPONDERS_PER_RELAY: usize = 64;
 /// docs/wire-format.md): in total, and per source while under load.
 const MAX_INCOMPLETE_RESPONDERS: usize = 4096;
 const MAX_RESPONDERS_PER_SOURCE: usize = 16;
+/// Incomplete responder handshakes started through one WebSocket
+/// connection, always: a token proves nothing about a connection the
+/// sender opened itself (like through a relay).
+const MAX_RESPONDERS_PER_STREAM: usize = 4;
+/// Incomplete responder handshakes through all WebSocket connections
+/// together: however many connections an attacker opens, handshakes over
+/// UDP and through relays keep the rest of `MAX_INCOMPLETE_RESPONDERS`.
+const MAX_RESPONDERS_THROUGH_STREAMS: usize = 1024;
 /// Memory for incoming handshake messages that are still being received,
 /// across all responder sessions (what arrived, not what was announced).
 const REASSEMBLY_BUDGET: usize = 64 << 20;
@@ -1463,13 +1471,16 @@ impl<'n, 'a> Control<'n, 'a> {
         let id = packet.header.handshake_id;
         let source = src.remote().map(source_of);
         let (mut responding, mut via_relay, mut from_sender, mut from_source) = (0, 0, 0, 0);
+        let (mut through_streams, mut from_stream) = (0, 0);
         for session in self.sessions.values() {
             if !matches!(session.role, Role::Responding { .. }) || session.finished_at.is_some() {
                 continue;
             }
             responding += 1;
-            // a handshake counts for the path that started it
+            // a handshake counts for the path that started it; one without
+            // paths lost its WebSocket connection (see `stream_closed`)
             let Some(first) = session.transport.endpoints().next() else {
+                through_streams += 1;
                 continue;
             };
             if let (Endpoint::Relay { relay, .. }, Endpoint::Relay { relay: r, .. }) = (src, first)
@@ -1480,6 +1491,10 @@ impl<'n, 'a> Control<'n, 'a> {
             }
             if source.is_some() && first.remote().map(source_of) == source {
                 from_source += 1;
+            }
+            if let Endpoint::Stream(_) = first {
+                through_streams += 1;
+                from_stream += usize::from(first == src);
             }
         }
         // hard limits, whoever sends: beyond these, new handshakes are
@@ -1494,6 +1509,16 @@ impl<'n, 'a> Control<'n, 'a> {
         // a few more in total (it can make up senders). Others are dropped;
         // the initiator's retransmissions get in once a slot is free.
         if via_relay >= MAX_RESPONDERS_PER_RELAY || from_sender >= MAX_RESPONDERS_PER_RELAYED_SENDER
+        {
+            return false;
+        }
+        // through a WebSocket connection, a token only proves that the
+        // sender holds the connection, which it opened itself: each one
+        // only gets a few handshakes at a time, and all of them together a
+        // part of the total
+        if matches!(src, Endpoint::Stream(_))
+            && (from_stream >= MAX_RESPONDERS_PER_STREAM
+                || through_streams >= MAX_RESPONDERS_THROUGH_STREAMS)
         {
             return false;
         }
@@ -2405,10 +2430,19 @@ impl<'n, 'a> Control<'n, 'a> {
         for h in handshakes {
             let session = self.sessions.get_mut(&h).expect("listed");
             let left = session.transport.remove_endpoint(&endpoint);
-            if let Role::Initiating { candidates, .. } = &mut session.role {
-                candidates.retain(|c| *c != endpoint);
-            }
-            if left == 0 {
+            let responding = match &mut session.role {
+                Role::Initiating { candidates, .. } => {
+                    candidates.retain(|c| *c != endpoint);
+                    false
+                }
+                Role::Responding { .. } => true,
+            };
+            // a responder without paths stays until it gives up, as if the
+            // initiator had gone quiet: closing the connection (and opening
+            // a new one) mustn't free its place early, or the rate of
+            // handshakes (and signatures) through connections would be
+            // unbounded. Message 3 may still arrive on another path
+            if left == 0 && !responding {
                 self.fail(&h, None, now);
             }
         }
