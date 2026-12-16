@@ -17,7 +17,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use crate::dataplane::addressing::Addressing;
 use crate::dataplane::{
-    endpoint::{Endpoint, UdpEndpoint},
+    endpoint::{Direct, Endpoint, StreamId, UdpEndpoint},
     firewall::{Conntrack, RuleHits, Sides, Verdict, multicast_hit, outbound_hit},
     fragment,
     icmp::{self, IPV6_MIN_MTU},
@@ -74,7 +74,7 @@ const MAX_GROUPS: usize = 32;
 /// A send group, as parsed by the UDP sink from an output record.
 #[derive(Debug, PartialEq, Eq)]
 pub struct SendGroup<'a> {
-    pub dst: UdpEndpoint,
+    pub dst: Direct,
     /// The size of every datagram except possibly the last.
     pub segment_size: u16,
     /// The datagrams, back to back.
@@ -96,9 +96,16 @@ impl<'a> SendGroup<'a> {
                 _ => None,
             }
         };
-        let remote = SocketAddr::new(ip(header[0], &header[3..19]).unwrap(), port);
+        let dst = if header[0] == FAMILY_STREAM {
+            Direct::Stream(StreamId(u64::from_le_bytes(
+                header[3..11].try_into().unwrap(),
+            )))
+        } else {
+            let remote = SocketAddr::new(ip(header[0], &header[3..19]).unwrap(), port);
+            Direct::Udp(UdpEndpoint::new(remote, ip(header[21], &header[24..40])))
+        };
         SendGroup {
-            dst: UdpEndpoint::new(remote, ip(header[21], &header[24..40])),
+            dst,
             gso: header[22] & SEND_FLAG_NO_GSO == 0,
             segment_size: u16::from_le_bytes([header[19], header[20]]),
             datagrams,
@@ -107,13 +114,16 @@ impl<'a> SendGroup<'a> {
 }
 
 const SEND_FLAG_NO_GSO: u8 = 1;
+/// The "address family" of a send group to a WebSocket connection, whose
+/// number follows in place of the address.
+const FAMILY_STREAM: u8 = b'S';
 
 /// Mark a send group as not to be sent with GSO.
 pub(crate) fn disable_gso(header: &mut [u8]) {
     header[22] |= SEND_FLAG_NO_GSO;
 }
 
-pub(crate) fn write_send_header(header: &mut [u8], dst: UdpEndpoint, segment_size: usize) {
+pub(crate) fn write_send_header(header: &mut [u8], dst: Direct, segment_size: usize) {
     fn write_ip(family: &mut u8, addr: &mut [u8], ip: IpAddr) {
         match ip {
             IpAddr::V4(ip) => {
@@ -127,10 +137,18 @@ pub(crate) fn write_send_header(header: &mut [u8], dst: UdpEndpoint, segment_siz
         }
     }
     header.fill(0);
+    header[19..21].copy_from_slice(&(segment_size as u16).to_le_bytes());
+    let dst = match dst {
+        Direct::Udp(udp) => udp,
+        Direct::Stream(StreamId(id)) => {
+            header[0] = FAMILY_STREAM;
+            header[3..11].copy_from_slice(&id.to_le_bytes());
+            return;
+        }
+    };
     let (family, rest) = header.split_first_mut().unwrap();
     write_ip(family, &mut rest[2..18], dst.remote.ip());
     header[1..3].copy_from_slice(&dst.remote.port().to_le_bytes());
-    header[19..21].copy_from_slice(&(segment_size as u16).to_le_bytes());
     if let Some(local) = dst.local {
         let (family, rest) = header[21..].split_first_mut().unwrap();
         write_ip(family, &mut rest[2..18], local);
@@ -1055,8 +1073,12 @@ mod tests {
     #[derive(Clone, Default)]
     struct CaptureSink(Arc<Mutex<Vec<Vec<u8>>>>);
 
-    impl Sink for CaptureSink {
-        fn write(&self, outputs: &mut dyn Iterator<Item = Output>) {
+    impl<'a> Sink<'a> for CaptureSink {
+        fn write(
+            &self,
+            outputs: &mut dyn Iterator<Item = Output<'a>>,
+            _streams: Option<&mut crate::dataplane::stream::StreamSender<'a>>,
+        ) {
             let mut written = self.0.lock().unwrap();
             for output in outputs {
                 written.extend(output.records().map(|r| r.to_vec()));
@@ -1372,7 +1394,7 @@ mod tests {
         let mut out = Vec::new();
         for record in s.captured.0.lock().unwrap().iter() {
             let group = SendGroup::parse(record);
-            assert_eq!(group.dst, udp_endpoint());
+            assert_eq!(group.dst, Direct::Udp(udp_endpoint()));
             let size = group.segment_size as usize;
             let chunks: Vec<&[u8]> = group.datagrams.chunks(size).collect();
             assert!(chunks.len() <= MAX_GSO_SEGMENTS);
@@ -1602,7 +1624,7 @@ mod tests {
         for record in s.captured.0.lock().unwrap().iter() {
             let group = SendGroup::parse(record);
             // to R, with GSO
-            assert_eq!(group.dst, relay_dst);
+            assert_eq!(group.dst, Direct::Udp(relay_dst));
             assert!(group.gso);
             for chunk in group.datagrams.chunks(group.segment_size as usize) {
                 let mut outer = chunk.to_vec();
@@ -2227,7 +2249,7 @@ mod tests {
             .records()
             .map(|r| {
                 let group = SendGroup::parse(r);
-                assert_eq!(group.dst, udp_endpoint());
+                assert_eq!(group.dst, Direct::Udp(udp_endpoint()));
                 let mut d = group.datagrams.to_vec();
                 unpad(s.peer.open(&mut d).unwrap(), MAX_PAYLOAD)
             })

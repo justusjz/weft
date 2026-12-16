@@ -360,6 +360,7 @@ impl Prepared {
                 RING_CAPACITY,
                 Box::new(sink),
                 Some(Box::new(forward)),
+                None,
             ));
         }
         let mut tun_pipelines = Vec::with_capacity(devices.len());
@@ -373,6 +374,7 @@ impl Prepared {
                 RING_CAPACITY,
                 Box::new(sink),
                 Some(Box::new(back)),
+                None,
             ));
         }
         let (udp_pipelines, udp_producers): (Vec<_>, Vec<_>) = udp_pipelines.into_iter().unzip();
@@ -471,7 +473,11 @@ impl Prepared {
                         None
                     }
                 };
-                let io = NetIo::new(sockets[0].try_clone()?, TunSink::new(devices[0].clone()));
+                let io = NetIo::new(
+                    sockets[0].try_clone()?,
+                    None,
+                    TunSink::new(devices[0].clone()),
+                );
                 let mut control = Control::new(
                     identity,
                     &shared,

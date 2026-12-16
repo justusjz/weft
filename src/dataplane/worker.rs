@@ -86,7 +86,7 @@ pub fn run<'a>(
     for item in work.iter() {
         let tick = shared.tick();
         match item.messages.first().map(|m| &m.meta) {
-            Some(MessageMeta::Udp { .. }) => handle_udp_work(
+            Some(MessageMeta::Datagrams { .. }) => handle_udp_work(
                 item,
                 &mut RxContext {
                     table: &shared.table,

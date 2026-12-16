@@ -449,7 +449,11 @@ impl Datapath {
         let mut datagrams = vec![];
         for record in output.records() {
             let group = SendGroup::parse(record);
-            assert_eq!(group.dst.remote, peer_udp.remote, "sent somewhere else");
+            assert_eq!(
+                group.dst,
+                crate::dataplane::endpoint::Direct::Udp(peer_udp),
+                "sent somewhere else"
+            );
             assert!(group.segment_size > 0);
             for d in group.datagrams.chunks(usize::from(group.segment_size)) {
                 datagrams.push(d.to_vec());

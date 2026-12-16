@@ -46,6 +46,10 @@ fn compute(key: &hmac::Key, endpoint: &Endpoint, handshake_id: &HandshakeId) -> 
             ctx.update(&ip.octets());
             ctx.update(&udp.remote.port().to_le_bytes());
         }
+        Endpoint::Stream(id) => {
+            ctx.update(&[2]);
+            ctx.update(&id.0.to_le_bytes());
+        }
         Endpoint::Relay { relay, peer } => {
             ctx.update(&[1]);
             ctx.update(&relay.octets());

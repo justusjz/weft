@@ -17,7 +17,7 @@ use arc_swap::ArcSwap;
 
 use crate::dataplane::{
     aead::TAG_LEN,
-    endpoint::{Endpoint, UdpEndpoint},
+    endpoint::{Direct, Endpoint},
     firewall::TICKS_PER_SECOND,
     pipeline::Output,
     table::TunnelTable,
@@ -230,18 +230,18 @@ impl RelayState {
 
 /// Where a tunnel's datagrams go next.
 pub enum Hop<'a> {
-    Direct(UdpEndpoint),
+    Direct(Direct),
     /// Wrapped into the tunnel to a relay, at `dst`, for `peer`.
     Relay {
         relay: &'a DataTunnel,
-        dst: UdpEndpoint,
+        dst: Direct,
         peer: Ipv6Addr,
     },
 }
 
 impl Hop<'_> {
-    /// The UDP endpoint the datagrams are sent to.
-    pub fn dst(&self) -> UdpEndpoint {
+    /// Where the datagrams are sent.
+    pub fn dst(&self) -> Direct {
         match self {
             Hop::Direct(dst) | Hop::Relay { dst, .. } => *dst,
         }
@@ -283,15 +283,15 @@ impl Hop<'_> {
 /// reachable through a relay (no chains).
 pub fn with_hop<R>(table: &TunnelTable, endpoint: Endpoint, f: impl FnOnce(Hop) -> R) -> Option<R> {
     match endpoint {
-        Endpoint::Udp(dst) => Some(f(Hop::Direct(dst))),
+        Endpoint::Udp(_) | Endpoint::Stream(_) => endpoint.direct().map(|dst| f(Hop::Direct(dst))),
         Endpoint::Relay { relay, peer } => table
-            .with_overlay(&relay, |tunnel| match tunnel.endpoint() {
-                Endpoint::Udp(dst) => Some(f(Hop::Relay {
+            .with_overlay(&relay, |tunnel| {
+                let dst = tunnel.endpoint().direct()?;
+                Some(f(Hop::Relay {
                     relay: tunnel,
                     dst,
                     peer,
-                })),
-                Endpoint::Relay { .. } => None,
+                }))
             })
             .flatten(),
     }
@@ -325,7 +325,7 @@ pub fn seal_for_relay(
 pub fn push_wrapped(
     output: &mut Output,
     relay: &DataTunnel,
-    dst: UdpEndpoint,
+    dst: Direct,
     kind: u8,
     peer: Ipv6Addr,
     inner: &[u8],

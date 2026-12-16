@@ -12,6 +12,9 @@ pub mod pipeline;
 pub mod relay;
 pub mod rx;
 pub mod segment;
+// the WebSocket thread, which receives, is being built (branch websocket)
+#[allow(dead_code)]
+pub mod stream;
 pub mod table;
 pub mod tun;
 pub mod tunnel;

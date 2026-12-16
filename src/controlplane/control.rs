@@ -6,6 +6,7 @@
 //! everything else is driven by timers.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket},
     sync::Arc,
@@ -40,7 +41,7 @@ use crate::{
     dataplane::{
         addressing::Routes,
         aead::{AeadAlgorithm, TAG_LEN},
-        endpoint::{Endpoint, UdpEndpoint},
+        endpoint::{Direct, Endpoint, UdpEndpoint},
         firewall::{HitCounts, RuleCounters, Rules},
         fragment::Reassembly,
         gro::Coalescer,
@@ -49,6 +50,7 @@ use crate::{
         pipeline::{ControlEvent, Output, Sink},
         relay::{FORWARD, OVERHEAD as RELAY_OVERHEAD, RELAY_HEADER_LEN, push_wrapped},
         rx::{RxContext, RxDrainer, RxStats, handle_datagram},
+        stream::StreamSender,
         table::IdAllocator,
         tun::{TunSink, TunSinkStats},
         tunnel::{
@@ -56,8 +58,8 @@ use crate::{
             OVERHEAD as DATA_OVERHEAD, Traffic, TunnelId,
         },
         tx::{
-            FRAGMENT_SCRATCH, TxContext, TxStats, process_tun_message_to, seal_payload,
-            seal_payload_to,
+            FRAGMENT_SCRATCH, SEND_HEADER_LEN, TxContext, TxStats, process_tun_message_to,
+            seal_payload, seal_payload_to, write_send_header,
         },
         udp::{UdpSink, UdpSinkStats},
         worker::{Shared, TICK},
@@ -366,7 +368,7 @@ fn unix_now() -> u64 {
 fn relay_allows(endpoint: &Endpoint, address: Ipv6Addr) -> bool {
     match endpoint {
         Endpoint::Relay { peer, .. } => *peer == address,
-        Endpoint::Udp(_) => true,
+        Endpoint::Udp(_) | Endpoint::Stream(_) => true,
     }
 }
 
@@ -581,49 +583,56 @@ struct Probing {
 
 /// Where the control thread's packets go. In production, that's the UDP
 /// socket and the TUN device; tests collect them instead.
-pub trait ControlIo: Send {
+pub trait ControlIo<'a>: Send {
     /// Send a single UDP packet (handshake or hole punching).
     fn send_udp(&self, packet: &[u8], to: UdpEndpoint);
-    /// Send encrypted data (send groups, as built by the send path).
-    fn send_data(&self, output: Output);
+    /// Send encrypted data (send groups, as built by the send path, also
+    /// to WebSocket connections).
+    fn send_data(&self, output: Output<'a>);
     /// Deliver decrypted packets to TUN (records with virtio-net headers).
-    fn deliver(&self, output: Output);
+    fn deliver(&self, output: Output<'a>);
 }
 
-/// The production I/O: a UDP socket and a TUN queue.
-pub struct NetIo {
+/// The production I/O: a UDP socket, the WebSocket connections (if there
+/// are any) and a TUN queue.
+pub struct NetIo<'a> {
     sink: UdpSink,
+    /// Only the control thread uses it.
+    streams: RefCell<Option<StreamSender<'a>>>,
     tun: TunSink,
 }
 
-impl NetIo {
-    pub fn new(socket: UdpSocket, tun: TunSink) -> NetIo {
+impl<'a> NetIo<'a> {
+    pub fn new(socket: UdpSocket, streams: Option<StreamSender<'a>>, tun: TunSink) -> NetIo<'a> {
         NetIo {
             // single datagrams only
             sink: UdpSink::new(socket, false),
+            streams: RefCell::new(streams),
             tun,
         }
     }
 }
 
-impl ControlIo for NetIo {
+impl<'a> ControlIo<'a> for NetIo<'a> {
     fn send_udp(&self, packet: &[u8], to: UdpEndpoint) {
         self.sink.send_datagram(packet, to);
     }
 
-    fn send_data(&self, output: Output) {
-        self.sink.write(&mut std::iter::once(output));
+    fn send_data(&self, output: Output<'a>) {
+        let mut streams = self.streams.borrow_mut();
+        self.sink
+            .write(&mut std::iter::once(output), streams.as_mut());
     }
 
-    fn deliver(&self, output: Output) {
-        self.tun.write(&mut std::iter::once(output));
+    fn deliver(&self, output: Output<'a>) {
+        self.tun.write(&mut std::iter::once(output), None);
     }
 }
 
 pub struct Control<'n, 'a> {
     identity: Identity,
     shared: &'n Shared<'a>,
-    io: Box<dyn ControlIo>,
+    io: Box<dyn ControlIo<'a> + 'a>,
     /// Where the Unix time comes from.
     clock: Clock,
     /// Static underlay addresses of peers, from `[hosts]`.
@@ -710,7 +719,7 @@ impl<'n, 'a> Control<'n, 'a> {
     pub fn new(
         identity: Identity,
         shared: &'n Shared<'a>,
-        io: Box<dyn ControlIo>,
+        io: Box<dyn ControlIo<'a> + 'a>,
         settings: Settings,
         lookups: Option<Box<dyn Lookups>>,
         now: Instant,
@@ -1142,12 +1151,23 @@ impl<'n, 'a> Control<'n, 'a> {
     fn send_packet(&self, packet: &[u8], endpoint: Endpoint, now: Instant) {
         match endpoint {
             Endpoint::Udp(dst) => self.io.send_udp(packet, dst),
+            Endpoint::Stream(id) => {
+                // a send group of one datagram, like the send path's
+                let Some(mut output) = Output::new(self.shared.output_pool) else {
+                    return;
+                };
+                let Some(record) = output.push(SEND_HEADER_LEN + packet.len()) else {
+                    return;
+                };
+                let (header, datagram) = record.split_at_mut(SEND_HEADER_LEN);
+                write_send_header(header, Direct::Stream(id), packet.len());
+                datagram.copy_from_slice(packet);
+                self.io.send_data(output);
+            }
             Endpoint::Relay { relay, peer } => {
                 let tick = self.tick(now);
                 let sent = self.shared.table.with_overlay(&relay, |tunnel| {
-                    let Endpoint::Udp(dst) = tunnel.endpoint() else {
-                        return None;
-                    };
+                    let dst = tunnel.endpoint().direct()?;
                     let mut output = Output::new(self.shared.output_pool)?;
                     push_wrapped(&mut output, tunnel, dst, FORWARD, peer, packet, tick)
                         .then_some(output)
@@ -1998,7 +2018,7 @@ impl<'n, 'a> Control<'n, 'a> {
                     Endpoint::Relay { relay, .. } => {
                         self.shared.table.with_overlay(relay, |_| ()).is_some()
                     }
-                    Endpoint::Udp(_) => false,
+                    Endpoint::Udp(_) | Endpoint::Stream(_) => false,
                 })
             })
             .or_else(|| endpoints.iter().find(|e| e.is_relayed()).copied());
@@ -2030,6 +2050,8 @@ impl<'n, 'a> Control<'n, 'a> {
     fn has_ipv4_path(&self, endpoints: &[Endpoint]) -> bool {
         endpoints.iter().any(|e| match e {
             Endpoint::Udp(udp) => udp.remote.is_ipv4(),
+            // TCP carries datagrams of any size
+            Endpoint::Stream(_) => false,
             Endpoint::Relay { relay, .. } => self
                 .shared
                 .table
@@ -2637,7 +2659,7 @@ impl<'n, 'a> Control<'n, 'a> {
     fn path_max(&self, endpoint: &Endpoint) -> usize {
         let max = self.max_ciphertext_len.saturating_sub(TAG_LEN);
         match endpoint {
-            Endpoint::Udp(_) => max,
+            Endpoint::Udp(_) | Endpoint::Stream(_) => max,
             Endpoint::Relay { relay, .. } => {
                 let relay_cap = self
                     .shared

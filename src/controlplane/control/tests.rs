@@ -52,7 +52,7 @@ struct Collected {
 #[derive(Clone, Default)]
 struct TestIo(Arc<Mutex<Collected>>);
 
-impl ControlIo for TestIo {
+impl ControlIo<'_> for TestIo {
     fn send_udp(&self, packet: &[u8], to: UdpEndpoint) {
         self.0.lock().unwrap().handshake.push((packet.to_vec(), to));
     }
@@ -592,8 +592,11 @@ impl Sim {
     fn send_groups(&mut self, from: usize, records: Vec<Vec<u8>>) {
         for record in records {
             let group = SendGroup::parse(&record);
+            let crate::dataplane::endpoint::Direct::Udp(dst) = group.dst else {
+                panic!("the simulation has no WebSocket connections");
+            };
             for datagram in group.datagrams.chunks(usize::from(group.segment_size)) {
-                self.schedule(from, group.dst, Wire::Data(datagram.to_vec()));
+                self.schedule(from, dst, Wire::Data(datagram.to_vec()));
             }
         }
     }

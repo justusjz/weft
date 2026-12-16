@@ -8,13 +8,15 @@
 //! a reorder ring, plus the sink its drainer writes to. Results from the
 //! UDP input go to TUN and vice versa.
 
-use crate::dataplane::endpoint::{Endpoint, UdpEndpoint};
+use crate::dataplane::endpoint::{Direct, Endpoint};
 use std::{
     net::{Ipv6Addr, SocketAddr},
     sync::Arc,
 };
 
 use arrayvec::ArrayVec;
+
+use crate::dataplane::stream::StreamSender;
 
 use crate::{
     dataplane::{
@@ -34,12 +36,13 @@ pub struct Message<'a> {
 }
 
 pub enum MessageMeta {
-    /// A UDP message. If the kernel coalesced several datagrams (GRO), they
-    /// are all `segment_size` long, except possibly the last one. Otherwise,
-    /// `segment_size` is the length of the single datagram.
-    /// `ecn` is the outer ECN field.
-    Udp {
-        src: UdpEndpoint,
+    /// Received datagrams: a UDP message, or a datagram from a WebSocket
+    /// connection (one per message, with `ecn` Not-ECT). If the kernel
+    /// coalesced several datagrams (GRO), they are all `segment_size` long,
+    /// except possibly the last one. Otherwise, `segment_size` is the
+    /// length of the single datagram. `ecn` is the outer ECN field.
+    Datagrams {
+        src: Direct,
         segment_size: u16,
         ecn: u8,
     },
@@ -310,8 +313,14 @@ impl<'a> Iterator for Records<'a> {
 
 /// Where a pipeline's results go. Called by the drainer of the reorder ring,
 /// never concurrently for the same pipeline, with outputs in input order.
-pub trait Sink: Send + Sync {
-    fn write(&self, outputs: &mut dyn Iterator<Item = Output<'_>>);
+/// `streams` is the pipeline's way to the WebSocket connections, if there
+/// are any: for send groups to them (see `dataplane::stream`).
+pub trait Sink<'a>: Send + Sync {
+    fn write(
+        &self,
+        outputs: &mut dyn Iterator<Item = Output<'a>>,
+        streams: Option<&mut StreamSender<'a>>,
+    );
 }
 
 /// What the drainer of a receive pipeline does with the fragment records in
@@ -342,8 +351,14 @@ impl<'a> Drainer<'a> for NoFragments {
     }
 }
 
-/// The drainer's state of a pipeline: reassembly, for receive pipelines.
-type DrainState = Option<Box<Reassembly>>;
+/// The drainer's state of a pipeline: reassembly, for receive pipelines,
+/// and the way to the WebSocket connections, for the one sink of a pipeline
+/// that sends datagrams: the side sink of a receive pipeline (forwarding as
+/// a relay), the main sink otherwise.
+pub struct DrainState<'a> {
+    reassembly: Option<Box<Reassembly>>,
+    streams: Option<StreamSender<'a>>,
+}
 
 /// What a work item produced: output for the pipeline's sink, and output
 /// for its side sink (see `Pipeline::side`). Both leave through the same
@@ -354,15 +369,15 @@ pub struct Completed<'a> {
 }
 
 /// The producer side of a pipeline, held by its input's I/O thread.
-pub type PipelineProducer<'a> = Producer<Completed<'a>, DrainState>;
+pub type PipelineProducer<'a> = Producer<Completed<'a>, DrainState<'a>>;
 
 pub struct Pipeline<'a> {
-    pub ring: Arc<ReorderRing<Completed<'a>, DrainState>>,
-    pub sink: Box<dyn Sink>,
+    pub ring: Arc<ReorderRing<Completed<'a>, DrainState<'a>>>,
+    pub sink: Box<dyn Sink<'a>>,
     /// A second sink, for the occasional output that goes the other way:
     /// datagrams a relay forwards (UDP inputs, back to UDP), and Packet Too
     /// Big messages (TUN inputs, back to TUN).
-    pub side: Option<Box<dyn Sink>>,
+    pub side: Option<Box<dyn Sink<'a>>>,
 }
 
 impl<'a> Pipeline<'a> {
@@ -371,10 +386,10 @@ impl<'a> Pipeline<'a> {
     #[cfg(any(test, fuzzing, feature = "insecure-test-mode"))]
     pub fn leaked(
         capacity: usize,
-        sink: Box<dyn Sink>,
-        side: Option<Box<dyn Sink>>,
+        sink: Box<dyn Sink<'a>>,
+        side: Option<Box<dyn Sink<'a>>>,
     ) -> (&'static Pipeline<'a>, PipelineProducer<'a>) {
-        let (pipeline, producer) = Pipeline::receiving(capacity, sink, side);
+        let (pipeline, producer) = Pipeline::receiving(capacity, sink, side, None);
         (Box::leak(Box::new(pipeline)), producer)
     }
 
@@ -382,23 +397,34 @@ impl<'a> Pipeline<'a> {
     /// drainer reassembles fragments (see `complete_drained`).
     pub fn receiving(
         capacity: usize,
-        sink: Box<dyn Sink>,
-        side: Option<Box<dyn Sink>>,
+        sink: Box<dyn Sink<'a>>,
+        side: Option<Box<dyn Sink<'a>>>,
+        streams: Option<StreamSender<'a>>,
     ) -> (Pipeline<'a>, PipelineProducer<'a>) {
-        let (ring, producer) = ReorderRing::with_state(capacity, Some(Reassembly::new()));
+        let state = DrainState {
+            reassembly: Some(Reassembly::new()),
+            streams,
+        };
+        let (ring, producer) = ReorderRing::with_state(capacity, state);
         (Pipeline { ring, sink, side }, producer)
     }
 
-    /// Create a pipeline for one input queue, with an optional side sink.
+    /// Create a pipeline for one input queue, with an optional side sink,
+    /// and the way to the WebSocket connections for its sinks.
     /// Like buffers with their pools, work items refer to their pipeline by
     /// plain reference. Returns the producer for the input queue's I/O
     /// thread.
     pub fn with_side(
         capacity: usize,
-        sink: Box<dyn Sink>,
-        side: Option<Box<dyn Sink>>,
+        sink: Box<dyn Sink<'a>>,
+        side: Option<Box<dyn Sink<'a>>>,
+        streams: Option<StreamSender<'a>>,
     ) -> (Pipeline<'a>, PipelineProducer<'a>) {
-        let (ring, producer) = ReorderRing::with_state(capacity, None);
+        let state = DrainState {
+            reassembly: None,
+            streams,
+        };
+        let (ring, producer) = ReorderRing::with_state(capacity, state);
         (Pipeline { ring, sink, side }, producer)
     }
 
@@ -431,11 +457,20 @@ impl<'a> Pipeline<'a> {
         let main = output.filter(|o| !o.is_empty());
         let side = side.filter(|o| !o.is_empty());
         let item = (main.is_some() || side.is_some()).then_some(Completed { main, side });
-        self.ring.complete(ticket, item, |batch, reassembly| {
+        self.ring.complete(ticket, item, |batch, state| {
+            let DrainState {
+                reassembly,
+                streams,
+            } = state;
+            let (mut main_streams, mut side_streams) = if reassembly.is_some() {
+                (None, streams.as_mut())
+            } else {
+                (streams.as_mut(), None)
+            };
             let mut reassembly = reassembly.as_deref_mut();
             let mut mains = batch.filter_map(|completed| {
                 if let (Some(side), Some(sink)) = (completed.side, &self.side) {
-                    sink.write(&mut std::iter::once(side));
+                    sink.write(&mut std::iter::once(side), side_streams.as_deref_mut());
                 }
                 let main = completed.main?;
                 match &mut reassembly {
@@ -445,9 +480,9 @@ impl<'a> Pipeline<'a> {
                     _ => Some(main),
                 }
             });
-            self.sink.write(&mut mains);
+            self.sink.write(&mut mains, main_streams.as_deref_mut());
             if let (Some(side), Some(sink)) = (drainer.side(), &self.side) {
-                sink.write(&mut std::iter::once(side));
+                sink.write(&mut std::iter::once(side), side_streams.as_deref_mut());
             }
         });
     }

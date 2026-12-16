@@ -1,5 +1,6 @@
-//! Underlay endpoints: how a peer is reached, directly over UDP or through
-//! a relay.
+//! Underlay endpoints: how a peer is reached, directly (over UDP, or
+//! through a WebSocket connection to a lighthouse or relay) or through a
+//! relay.
 
 use std::{
     fmt,
@@ -33,10 +34,47 @@ impl From<SocketAddr> for UdpEndpoint {
     }
 }
 
+/// A WebSocket connection (see docs/wire-format.md, WebSocket Paths):
+/// numbered from a counter, never reused, so a closed connection's number
+/// never comes to mean another connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct StreamId(pub u64);
+
+impl fmt::Display for StreamId {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "websocket {}", self.0)
+    }
+}
+
+/// Where datagrams are sent directly: a UDP address, or a WebSocket
+/// connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Direct {
+    Udp(UdpEndpoint),
+    Stream(StreamId),
+}
+
+impl From<UdpEndpoint> for Direct {
+    fn from(udp: UdpEndpoint) -> Direct {
+        Direct::Udp(udp)
+    }
+}
+
+impl From<Direct> for Endpoint {
+    fn from(direct: Direct) -> Endpoint {
+        match direct {
+            Direct::Udp(udp) => Endpoint::Udp(udp),
+            Direct::Stream(id) => Endpoint::Stream(id),
+        }
+    }
+}
+
 /// How a peer is reached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Endpoint {
     Udp(UdpEndpoint),
+    /// Through a WebSocket connection (only to lighthouses and relays).
+    Stream(StreamId),
     /// Through the tunnel to `relay`, which forwards to `peer` (both
     /// overlay addresses).
     Relay {
@@ -51,10 +89,19 @@ impl Endpoint {
         Endpoint::Udp(UdpEndpoint::new(remote, local))
     }
 
-    /// The peer's UDP address, if it's reached directly.
+    /// The peer's UDP address, if it's reached directly over UDP.
     pub fn remote(&self) -> Option<SocketAddr> {
         match self {
             Endpoint::Udp(udp) => Some(udp.remote),
+            Endpoint::Stream(_) | Endpoint::Relay { .. } => None,
+        }
+    }
+
+    /// Where datagrams go, if the peer is reached directly.
+    pub fn direct(&self) -> Option<Direct> {
+        match self {
+            Endpoint::Udp(udp) => Some(Direct::Udp(*udp)),
+            Endpoint::Stream(id) => Some(Direct::Stream(*id)),
             Endpoint::Relay { .. } => None,
         }
     }
@@ -88,6 +135,7 @@ impl fmt::Display for Endpoint {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Endpoint::Udp(udp) => write!(f, "{}", udp.remote),
+            Endpoint::Stream(id) => write!(f, "{id}"),
             Endpoint::Relay { relay, .. } => write!(f, "relay {relay}"),
         }
     }

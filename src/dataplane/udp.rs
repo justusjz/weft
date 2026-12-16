@@ -44,11 +44,12 @@ use crossbeam_channel::Sender;
 
 use crate::dataplane::{
     buffer::{Buffer, BufferPool},
-    endpoint::UdpEndpoint,
+    endpoint::{Direct, UdpEndpoint},
     pipeline::{
         ControlEvent, MAX_MESSAGES, Message, MessageMeta, Output, Pipeline, PipelineProducer, Sink,
         Work,
     },
+    stream::StreamSender,
     tx::SendGroup,
 };
 use crate::sys::{
@@ -331,8 +332,8 @@ impl<'n, 'a> UdpInput<'n, 'a> {
             bytes += r.buf.len();
             messages.push(Message {
                 buf: r.buf,
-                meta: MessageMeta::Udp {
-                    src: r.src,
+                meta: MessageMeta::Datagrams {
+                    src: Direct::Udp(r.src),
                     segment_size: r.segment_size,
                     ecn: r.ecn,
                 },
@@ -434,17 +435,24 @@ impl UdpSink {
         self.gso.store(false, Ordering::Relaxed);
     }
 
-    fn send_output(&self, output: &Output<'_>) {
+    /// Send the UDP send groups of `output`. Returns whether it also has
+    /// send groups for WebSocket connections.
+    fn send_output(&self, output: &Output<'_>) -> bool {
+        let mut streams = false;
         let mut batch = ArrayVec::<Outgoing, SEND_BATCH>::new();
         for record in output.records() {
             let group = SendGroup::parse(record);
+            let Direct::Udp(dst) = group.dst else {
+                streams = true;
+                continue;
+            };
             let size = group.segment_size as usize;
             if (group.gso && self.gso.load(Ordering::Relaxed)) || group.datagrams.len() <= size {
                 if batch.is_full() {
                     self.send_batch(&mut batch);
                 }
                 batch.push(Outgoing {
-                    dst: group.dst,
+                    dst,
                     data: group.datagrams,
                     segment_size: (group.datagrams.len() > size).then_some(group.segment_size),
                 });
@@ -454,7 +462,7 @@ impl UdpSink {
                         self.send_batch(&mut batch);
                     }
                     batch.push(Outgoing {
-                        dst: group.dst,
+                        dst,
                         data: datagram,
                         segment_size: None,
                     });
@@ -464,6 +472,7 @@ impl UdpSink {
         if !batch.is_empty() {
             self.send_batch(&mut batch);
         }
+        streams
     }
 
     /// Send a batch. Returns whether a message was too big for the
@@ -550,10 +559,21 @@ impl UdpSink {
     }
 }
 
-impl Sink for UdpSink {
-    fn write(&self, outputs: &mut dyn Iterator<Item = Output<'_>>) {
+impl<'a> Sink<'a> for UdpSink {
+    /// Sends what goes to UDP addresses, and hands outputs with send groups
+    /// for WebSocket connections on to their thread (dropped if there's
+    /// none: no connections, so no endpoints for them either).
+    fn write(
+        &self,
+        outputs: &mut dyn Iterator<Item = Output<'a>>,
+        mut streams: Option<&mut StreamSender<'a>>,
+    ) {
         for output in outputs {
-            self.send_output(&output);
+            if self.send_output(&output)
+                && let Some(streams) = streams.as_deref_mut()
+            {
+                streams.send(output);
+            }
         }
     }
 }
@@ -563,7 +583,7 @@ mod tests {
     use super::*;
     use crate::dataplane::{
         buffer::{OUTPUT_BUF_SIZE, RECV_BUF_SIZE},
-        tx::SEND_HEADER_LEN,
+        tx::{SEND_HEADER_LEN, SendGroup},
     };
     use crate::sys::udp::ECN_ECT0;
     use crate::util::work_queue::{Receiver, bounded};
@@ -609,8 +629,12 @@ mod tests {
             .unwrap()
             .remove(0);
         struct Discard;
-        impl Sink for Discard {
-            fn write(&self, outputs: &mut dyn Iterator<Item = Output<'_>>) {
+        impl<'a> Sink<'a> for Discard {
+            fn write(
+                &self,
+                outputs: &mut dyn Iterator<Item = Output<'a>>,
+                _streams: Option<&mut crate::dataplane::stream::StreamSender<'a>>,
+            ) {
                 outputs.for_each(drop);
             }
         }
@@ -682,7 +706,7 @@ mod tests {
         let record = out.push(SEND_HEADER_LEN + total).unwrap();
         crate::dataplane::tx::write_send_header(
             &mut record[..SEND_HEADER_LEN],
-            dst,
+            dst.into(),
             datagrams[0].len(),
         );
         record[SEND_HEADER_LEN..].copy_from_slice(&datagrams.concat());
@@ -728,7 +752,7 @@ mod tests {
             check_arrival(lb, got.len(), expected);
             while let Some(work) = lb.work.try_recv() {
                 for m in work.messages.iter() {
-                    let MessageMeta::Udp {
+                    let MessageMeta::Datagrams {
                         src,
                         segment_size,
                         ecn,
@@ -737,6 +761,7 @@ mod tests {
                         panic!()
                     };
                     for d in m.buf.chunks(segment_size as usize) {
+                        let Direct::Udp(src) = src else { panic!() };
                         got.push((src, ecn, d.to_vec()));
                     }
                 }
@@ -770,7 +795,7 @@ mod tests {
         }
         let sent = datagrams(20, 1200, 300);
         let out = output(lb.output_pool, UdpEndpoint::new(lb.dst, local), &sent);
-        lb.sink.write(&mut std::iter::once(out));
+        lb.sink.write(&mut std::iter::once(out), None);
         let got = receive_datagrams(&mut lb, sent.len());
         let sender = lb.sink.socket.local_addr().unwrap().port();
         for (src, _) in &got {
@@ -799,6 +824,42 @@ mod tests {
             lb.sink.stats.sent_groups.load(Ordering::Relaxed),
             expected_messages
         );
+    }
+
+    /// Send groups for WebSocket connections go to their thread with the
+    /// whole output, the UDP groups out of the socket; without a way to
+    /// the connections, they're dropped.
+    #[test]
+    fn stream_groups_go_to_the_stream_thread() {
+        use crate::dataplane::{endpoint::StreamId, stream};
+        let mut lb = loopback("[::1]");
+        let sent = datagrams(2, 100, 100);
+        let (pool, dst) = (lb.output_pool, lb.dst);
+        let mixed = || {
+            let mut out = output(pool, UdpEndpoint::new(dst, None), &sent);
+            let record = out.push(SEND_HEADER_LEN + 5).unwrap();
+            crate::dataplane::tx::write_send_header(
+                &mut record[..SEND_HEADER_LEN],
+                Direct::Stream(StreamId(7)),
+                5,
+            );
+            record[SEND_HEADER_LEN..].copy_from_slice(b"hello");
+            out
+        };
+        let (mut senders, mut receiver) = stream::channel(1).unwrap();
+        lb.sink
+            .write(&mut std::iter::once(mixed()), Some(&mut senders[0]));
+        assert_eq!(receive_datagrams(&mut lb, sent.len()).len(), 2);
+        let out = receiver.try_recv().expect("handed on");
+        let groups: Vec<_> = out.records().map(SendGroup::parse).collect();
+        assert_eq!(groups[1].dst, Direct::Stream(StreamId(7)));
+        assert_eq!(groups[1].datagrams, b"hello");
+        assert_eq!(groups[1].segment_size, 5);
+
+        // nowhere to go
+        lb.sink.write(&mut std::iter::once(mixed()), None);
+        assert_eq!(receive_datagrams(&mut lb, sent.len()).len(), 2);
+        assert!(receiver.try_recv().is_none());
     }
 
     #[test]
@@ -837,7 +898,7 @@ mod tests {
         for ip in ["127.0.0.1", "[::1]"] {
             let mut lb = loopback(ip);
             let out = output(lb.output_pool, lb.dst.into(), &datagrams(3, 500, 100));
-            lb.sink.write(&mut [out].into_iter());
+            lb.sink.write(&mut [out].into_iter(), None);
             let ecns: Vec<u8> = receive_with_ecn(&mut lb, 3)
                 .into_iter()
                 .map(|(_, ecn, _)| ecn)
@@ -868,7 +929,7 @@ mod tests {
         let sent: Vec<Vec<u8>> = (0..20).map(|i| vec![i as u8; 8000]).collect();
         for d in &sent {
             let out = output(lb.output_pool, lb.dst.into(), std::slice::from_ref(d));
-            lb.sink.write(&mut std::iter::once(out));
+            lb.sink.write(&mut std::iter::once(out), None);
         }
         let mut total = 0;
         watchdog(lb.stop);

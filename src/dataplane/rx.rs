@@ -18,11 +18,12 @@ use crate::controlplane::message::{is_probe_ack, probe_seq, relay_too_big};
 
 use crate::dataplane::addressing::Addressing;
 use crate::dataplane::firewall::PeerRules;
-use crate::util::prefix::PrefixSet;
 use crate::dataplane::segment::set_ipv4_header_checksum;
 use crate::dataplane::{
     endpoint::Endpoint,
-    firewall::{Conntrack, InboundRun, RuleHits, Sides, Verdict, inbound_hit_in_run, multicast_hit},
+    firewall::{
+        Conntrack, InboundRun, RuleHits, Sides, Verdict, inbound_hit_in_run, multicast_hit,
+    },
     fragment::{self, Outcome, Reassembly},
     icmp,
     multicast::udp_port,
@@ -32,6 +33,7 @@ use crate::dataplane::{
     tx::seal_payload,
     udp::{ECN_CE, ECN_NOT_ECT},
 };
+use crate::util::prefix::PrefixSet;
 
 use arrayvec::ArrayVec;
 use crossbeam_channel::Sender;
@@ -244,13 +246,13 @@ pub fn handle_udp_work<'p>(work: Work<'_, 'p>, ctx: &mut RxContext<'_, 'p>) {
     };
     let mut gro = Coalescer::new(ctx.tun_offload);
     for message in messages.iter_mut() {
-        let MessageMeta::Udp {
+        let MessageMeta::Datagrams {
             src,
             segment_size,
             ecn,
         } = message.meta
         else {
-            unreachable!("UDP work with non-UDP message");
+            unreachable!("datagram work with other messages");
         };
         let segment_size = (segment_size as usize).max(1);
         let ce = ecn == ECN_CE;
@@ -761,7 +763,7 @@ fn relay(
             let forward = &mut ctx.forward;
             let mut too_big = None;
             let sent = table.with_overlay(&peer, |target| {
-                let Endpoint::Udp(dst) = target.endpoint() else {
+                let Some(dst) = target.endpoint().direct() else {
                     return false;
                 };
                 // too big for our tunnel to the target: forwarded anyway
@@ -843,8 +845,12 @@ mod tests {
     #[derive(Clone, Default)]
     struct CaptureSink(Arc<Mutex<Vec<Vec<u8>>>>);
 
-    impl Sink for CaptureSink {
-        fn write(&self, outputs: &mut dyn Iterator<Item = Output>) {
+    impl<'a> Sink<'a> for CaptureSink {
+        fn write(
+            &self,
+            outputs: &mut dyn Iterator<Item = Output<'a>>,
+            _streams: Option<&mut crate::dataplane::stream::StreamSender<'a>>,
+        ) {
             let mut written = self.0.lock().unwrap();
             for output in outputs {
                 written.extend(output.records().map(|r| r.to_vec()));
@@ -1006,11 +1012,8 @@ mod tests {
             buf.set_len(bytes.len());
             messages.push(Message {
                 buf,
-                meta: MessageMeta::Udp {
-                    src: match src {
-                        Endpoint::Udp(udp) => udp,
-                        Endpoint::Relay { .. } => panic!("received from a relay"),
-                    },
+                meta: MessageMeta::Datagrams {
+                    src: src.direct().expect("received from a relay"),
                     segment_size: seg as u16,
                     ecn,
                 },
@@ -1088,8 +1091,8 @@ mod tests {
                 };
                 Message {
                     buf,
-                    meta: MessageMeta::Udp {
-                        src,
+                    meta: MessageMeta::Datagrams {
+                        src: src.into(),
                         segment_size: d.len() as u16,
                         ecn: ECN_ECT0,
                     },

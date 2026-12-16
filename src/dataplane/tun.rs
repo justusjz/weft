@@ -297,8 +297,12 @@ impl TunSink {
     }
 }
 
-impl Sink for TunSink {
-    fn write(&self, outputs: &mut dyn Iterator<Item = Output<'_>>) {
+impl<'a> Sink<'a> for TunSink {
+    fn write(
+        &self,
+        outputs: &mut dyn Iterator<Item = Output<'a>>,
+        _streams: Option<&mut crate::dataplane::stream::StreamSender<'a>>,
+    ) {
         for output in outputs {
             for record in output.records() {
                 let written = if self.device.vnet_hdr {
@@ -461,7 +465,7 @@ mod tests {
                 .zip(&packets)
                 .all(|(r, p)| r[VIRTIO_NET_HDR_LEN..] != p[..])
         );
-        sink.write(&mut std::iter::once(out));
+        sink.write(&mut std::iter::once(out), None);
         assert_eq!(sink.stats.written.load(Ordering::Relaxed), 4);
         for p in &packets {
             assert_eq!(&receive(&theirs), p);
@@ -478,7 +482,7 @@ mod tests {
         record.fill(0);
         record[1] = 5; // GSO_UDP_L4
         record[VIRTIO_NET_HDR_LEN..].copy_from_slice(&p);
-        sink.write(&mut std::iter::once(out));
+        sink.write(&mut std::iter::once(out), None);
         assert_eq!(sink.stats.errors.load(Ordering::Relaxed), 1);
         let mut buf = [0; 16];
         assert_eq!(
@@ -491,8 +495,12 @@ mod tests {
     #[test]
     fn plain_device_reads_get_a_zeroed_header() {
         struct Discard;
-        impl Sink for Discard {
-            fn write(&self, outputs: &mut dyn Iterator<Item = Output<'_>>) {
+        impl<'a> Sink<'a> for Discard {
+            fn write(
+                &self,
+                outputs: &mut dyn Iterator<Item = Output<'a>>,
+                _streams: Option<&mut crate::dataplane::stream::StreamSender<'a>>,
+            ) {
                 outputs.for_each(drop);
             }
         }
