@@ -32,13 +32,20 @@ letfun weft__controlplane__handshake__message_version(m: bitstring) = nat_1.
 
 (* ----------------------------------------------------------- Signatures *)
 
+(* Signatures are malleable: a signature on the wire is the signature
+   proper and an encoding variant that it doesn't cover. Honest signers use
+   `canonical`, verification accepts any variant, and the attacker can
+   change it without the key (as ECDSA's s and n - s, algorithms 2 to 4;
+   see verification/weft.spthy). *)
 fun spk(bitstring): bitstring.                      (* signing key -> public key *)
 fun sigma(bitstring, bitstring, bitstring): bitstring.  (* key, context, data *)
-reduc forall sk: bitstring, ctx: bitstring, d: bitstring;
-  sig_ok(spk(sk), ctx, d, sigma(sk, ctx, d)) = True().
+fun sigpair(bitstring, bitstring): bitstring [data].    (* signature, encoding variant *)
+const canonical: bitstring.
+reduc forall sk: bitstring, ctx: bitstring, d: bitstring, variant: bitstring;
+  sig_ok(spk(sk), ctx, d, sigpair(sigma(sk, ctx, d), variant)) = True().
 
 letfun weft__controlplane__sign__Impl_1__sign(sk: bitstring, ctx: bitstring, d: bitstring) =
-  sigma(sk, ctx, d).
+  sigpair(sigma(sk, ctx, d), canonical).
 letfun weft__controlplane__sign__Impl__verify(pk: bitstring, ctx: bitstring, d: bitstring, s: bitstring) =
   let r = sig_ok(pk, ctx, d, s) in r else False().
 
@@ -49,7 +56,7 @@ letfun weft__controlplane__sign__Impl__verify(pk: bitstring, ctx: bitstring, d: 
 const cert_context: bitstring.
 fun mkcert(bitstring, bitstring, bitstring): bitstring [data].  (* addr, pk, CA signature *)
 letfun ca_certify(ca: bitstring, addr: bitstring, pk: bitstring) =
-  mkcert(addr, pk, sigma(ca, cert_context, (addr, pk))).
+  mkcert(addr, pk, sigpair(sigma(ca, cert_context, (addr, pk)), canonical)).
 
 const tbs_other: bitstring.
 letfun weft__controlplane__cert__Impl_3__decode(b: bitstring) = b.

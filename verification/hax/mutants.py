@@ -21,10 +21,12 @@ HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 CORE = "src/controlplane/handshake.rs"
 
-# name -> (text to remove, replacement, expected verdicts of check.sh: secrecy
-# I/R, agreement I/R, reachability I/R)
+# name -> (text to remove, replacement, expected verdicts of check.sh, in the
+# order of analysis.pv's queries: secrecy (initiator: both keys, responder:
+# both keys), agreement (initiator, responder), no AEAD downgrade, agreement
+# on all of message 2 (false: malleable signatures), reachability (I, R))
 MUTANTS = {
-    "original": (None, None, "true true true true false false"),
+    "original": (None, None, "true true true true true true true false false false"),
     "initiator_no_signature_check": (
         """        if !peer
             .tbs()
@@ -35,7 +37,7 @@ MUTANTS = {
         }
 """,
         "        let _ = (&signed, &outer.signature);\n",
-        "false true false true false false",
+        "false false true true false true false false false false",
     ),
     "responder_no_signature_check": (
         """        if !self
@@ -48,7 +50,7 @@ MUTANTS = {
         }
 """,
         "        let _ = &m3.signature;\n",
-        "true false true false false false",
+        "true true false false true false true false false false",
     ),
     "initiator_no_address_check": (
         """        if !peer.tbs().has_address(self.peer) {
@@ -56,7 +58,7 @@ MUTANTS = {
         }
 """,
         "",
-        "false true false true false false",
+        "false false true true false true false false false false",
     ),
 }
 

@@ -17,26 +17,38 @@ const suite, aeads, accepted_suites: bitstring.
 (* own address, peer address, th, initiator->responder key, responder->initiator key *)
 event IAccept(bitstring, bitstring, bitstring, bitstring, bitstring).
 event RAccept(bitstring, bitstring, bitstring, bitstring, bitstring).
+(* own address, peer address, message 1, body of message 2 (what the
+   responder signs) *)
+event IAcceptSigned(bitstring, bitstring, bitstring, bitstring).
+event RRunning(bitstring, bitstring, bitstring, bitstring).
 (* own address, peer address, message 1, message 2 *)
 event IAcceptMessages(bitstring, bitstring, bitstring, bitstring).
-event RRunning(bitstring, bitstring, bitstring, bitstring).
+event RSent(bitstring, bitstring, bitstring, bitstring).
+(* the initiator accepted an AEAD other than the responder's choice from
+   its own offer *)
+event Downgrade(bitstring, bitstring).
 (* the signing key of this address is known to the attacker *)
 event Reveal(bitstring).
 
 (* The expected verdicts are in check.sh, in this order. *)
 
-(* Secrecy with forward secrecy: a node's keys are secret unless its
-   peer's key was revealed before the node accepted. *)
+(* Secrecy with forward secrecy: a node's keys (both directions) are secret
+   unless its peer's key was revealed before the node accepted. *)
 query a: bitstring, b: bitstring, th: bitstring, k1: bitstring, k2: bitstring, i: time, j: time;
   event(IAccept(a, b, th, k1, k2))@i && attacker(k1) ==> event(Reveal(b))@j && j < i.
+query a: bitstring, b: bitstring, th: bitstring, k1: bitstring, k2: bitstring, i: time, j: time;
+  event(IAccept(a, b, th, k1, k2))@i && attacker(k2) ==> event(Reveal(b))@j && j < i.
+query a: bitstring, b: bitstring, th: bitstring, k1: bitstring, k2: bitstring, i: time, j: time;
+  event(RAccept(a, b, th, k1, k2))@i && attacker(k1) ==> event(Reveal(b))@j && j < i.
 query a: bitstring, b: bitstring, th: bitstring, k1: bitstring, k2: bitstring, i: time, j: time;
   event(RAccept(a, b, th, k1, k2))@i && attacker(k2) ==> event(Reveal(b))@j && j < i.
 
 (* Agreement: when the initiator accepts, the responder at the address it
-   asked for ran the handshake with it, on the same messages. *)
-query a: bitstring, b: bitstring, m1: bitstring, m2: bitstring, i: time, j: time;
-  event(IAcceptMessages(a, b, m1, m2))@i ==>
-    event(RRunning(b, a, m1, m2)) || (event(Reveal(b))@j && j < i).
+   asked for ran the handshake with it, on everything it signed: message 1
+   and the body of message 2. *)
+query a: bitstring, b: bitstring, m1: bitstring, body: bitstring, i: time, j: time;
+  event(IAcceptSigned(a, b, m1, body))@i ==>
+    event(RRunning(b, a, m1, body)) || (event(Reveal(b))@j && j < i).
 
 (* Injective agreement: when the responder accepts, the initiator at the
    address in its certificate accepted the same handshake, with the same
@@ -44,6 +56,19 @@ query a: bitstring, b: bitstring, m1: bitstring, m2: bitstring, i: time, j: time
 query a: bitstring, b: bitstring, th: bitstring, k1: bitstring, k2: bitstring, i: time, j: time;
   inj-event(RAccept(b, a, th, k1, k2))@i ==>
     inj-event(IAccept(a, b, th, k1, k2)) || (event(Reveal(a))@j && j < i).
+
+(* No AEAD downgrade: the initiator accepts the AEAD the responder chooses
+   from the initiator's own offer. *)
+query a: bitstring, b: bitstring, i: time, j: time;
+  event(Downgrade(a, b))@i ==> event(Reveal(b))@j && j < i.
+
+(* Expected false: the initiator may accept a message 2 that the responder
+   didn't send, with the signature re-encoded (so th differs, and the
+   responder rejects message 3), as in the Tamarin model's
+   malleable_transcript. *)
+query a: bitstring, b: bitstring, m1: bitstring, m2: bitstring, i: time, j: time;
+  event(IAcceptMessages(a, b, m1, m2))@i ==>
+    event(RSent(b, a, m1, m2)) || (event(Reveal(b))@j && j < i).
 
 (* Both roles can complete (expected: false). *)
 query a: bitstring, b: bitstring, th: bitstring, k1: bitstring, k2: bitstring;
@@ -65,12 +90,17 @@ let Initiator(addr: bitstring, sk: bitstring) =
   in(c, m2: bitstring);
   let rust_primitives__hax__Tuple2__Tuple2(m3, est) =
     weft__controlplane__handshake__Impl_1__handle_message_2(st, identity, m2, now) in
-  event IAcceptMessages(addr, peer, m1, m2);
-  event IAccept(addr, peer,
-    weft__controlplane__handshake__Established__Established__transcript_hash(est),
-    weft__controlplane__handshake__Established__Established__send_key(est),
-    weft__controlplane__handshake__Established__Established__recv_key(est));
-  out(c, m3).
+  let aead = weft__controlplane__handshake__Established__Established__aead(est) in
+  let offered = weft__controlplane__handshake__Initiator__Initiator__offered(st) in
+  ( (if aead <> pick(offered) then event Downgrade(addr, peer))
+  | ( event IAcceptSigned(addr, peer, m1,
+        weft__controlplane__handshake__Message2__Message2__body(m2));
+      event IAcceptMessages(addr, peer, m1, m2);
+      event IAccept(addr, peer,
+        weft__controlplane__handshake__Established__Established__transcript_hash(est),
+        weft__controlplane__handshake__Established__Established__send_key(est),
+        weft__controlplane__handshake__Established__Established__recv_key(est));
+      out(c, m3) ) ).
 
 let Responder(addr: bitstring, sk: bitstring) =
   let identity = node_identity(addr, sk) in
@@ -80,7 +110,9 @@ let Responder(addr: bitstring, sk: bitstring) =
         rust_primitives__hax__Tuple2__Tuple2(st, m2)) =
     weft__controlplane__handshake__respond_with(identity, m1, now, policy) in
   let mkcert(peer_addr, peer_pk, s) = weft__controlplane__handshake__Impl_2__peer(st) in
-  event RRunning(addr, peer_addr, m1, m2);
+  event RRunning(addr, peer_addr, m1,
+    weft__controlplane__handshake__Message2__Message2__body(m2));
+  event RSent(addr, peer_addr, m1, m2);
   out(c, m2);
   in(c, m3: bitstring);
   let est = weft__controlplane__handshake__Impl_2__handle_message_3(st, m3) in

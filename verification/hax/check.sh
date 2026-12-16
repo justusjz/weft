@@ -7,9 +7,11 @@ cd "$(dirname "$0")"
 : "${HAX_DIR:?set HAX_DIR to the hax checkout}"
 lib=$HAX_DIR/hax-lib/proof-libs/proverif
 ex=${1:-../../target/hax/proverif}
-# analysis.pv's queries in order: secrecy (initiator, responder), agreement
-# (initiator, responder), both roles complete (reachability: false)
-expected=${EXPECTED:-"true true true true false false"}
+# analysis.pv's queries in order: secrecy (initiator: both keys, responder:
+# both keys), agreement (initiator, responder), no AEAD downgrade, the
+# initiator agreeing on all of message 2 (false: malleable signatures), both
+# roles complete (reachability: false)
+expected=${EXPECTED:-"true true true true true true true false false false"}
 
 ./split.py "$ex/lib.pvl" "$ex"
 out=$(timeout 600 proverif -lib "$lib/primitives" -lib "$lib/result" \

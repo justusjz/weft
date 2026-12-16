@@ -36,26 +36,38 @@ With honest nodes that have a signing key and a certificate from one CA, an
 attacker that controls the network, has certificates for its own keys, and
 can reveal any honest node's signing key at any time:
 
-- **Secrecy with forward secrecy:** a node's keys are secret unless its
-  peer's signing key was revealed before the node accepted.
+- **Secrecy with forward secrecy:** a node's keys (both directions) are
+  secret unless its peer's signing key was revealed before the node
+  accepted. Its own key may be revealed at any time (key-compromise
+  impersonation).
 - **Agreement:** when the initiator accepts, the responder at the address it
-  asked for ran the handshake with it, on the same messages 1 and 2.
+  asked for ran the handshake with it, on everything the responder signed:
+  message 1 and the body of message 2.
 - **Injective agreement:** when the responder accepts, the initiator in the
   certificate of message 1 accepted the same handshake with the same keys,
   and no other responder session accepted it.
+- **No AEAD downgrade:** the initiator accepts the AEAD that the responder
+  chooses from the initiator's own offer.
+- **Expected attack:** the initiator may accept a message 2 that the
+  responder didn't send, with the responder's signature re-encoded (so the
+  two sides' `th` differ, and the responder rejects message 3), as in the
+  Tamarin model's `malleable_transcript`.
 - Both roles can complete.
 
 The mutants each make the affected queries fail: no check of the responder's
-signature (the initiator's secrecy and agreement), no check of the
-initiator's signature (the responder's), no check that the responder's
-certificate holds the requested address (the initiator's).
+signature (the initiator's secrecy and agreement, and the AEAD), no check of
+the initiator's signature (the responder's secrecy and agreement), no check
+that the responder's certificate holds the requested address (as for the
+responder's signature).
 
 ## Abstractions
 
 `weft.pvl` follows the Tamarin model where it can:
 
-- One abstract signature scheme (not malleable here) and KEM; the key
-  schedule is a one-way function of the shared secret, the PSK and `th`.
+- One abstract signature scheme and KEM; the key schedule is a one-way
+  function of the shared secret, the PSK and `th`. Signatures are malleable:
+  a signature is the signature proper and an encoding variant that the
+  attacker can change (as ECDSA's s and n - s, algorithms 2 to 4).
 - One CA, whose certificates bind one address to a public key; the attacker
   gets certificates for its own address only.
 - CBOR is an injective encoding: encoding is the identity on the messages,
@@ -68,8 +80,8 @@ certificate holds the requested address (the initiator's).
   ID.
 
 So this model covers less than the Tamarin model: no PSK modes, several
-CAs or keys per address, leaked ephemeral keys, malleable signatures or
-downgrade lemmas. What it adds is the link to the code.
+CAs or keys per address, insiders with certificates for honest addresses,
+or leaked ephemeral keys. What it adds is the link to the code.
 
 ## Limitations
 
@@ -100,5 +112,5 @@ HAX_DIR=/path/to/hax verification/hax/mutants.py
 ```
 
 The extraction takes about a minute (it builds the crate with hax's
-toolchain), ProVerif about ten seconds; the mutants take a few minutes, as
+toolchain), ProVerif about twenty seconds; the mutants take a few minutes, as
 each one is extracted again in a temporary worktree.
