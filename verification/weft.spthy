@@ -20,8 +20,8 @@ begin
  * Tamarin proposes goals and cases. The default (DFS) searches differently
  * and is much slower here. The derivation checks take a few seconds more
  * than Tamarin's default timeout of 5 seconds (0 would turn them off). All
- * lemmas take about a minute together (`tamarin-prover --prove` with the
- * same options).
+ * lemmas take about a minute and a half together (`tamarin-prover --prove`
+ * with the same options).
  *
  * verification/mutants.py checks that the lemmas can fail: it weakens the
  * protocol in several ways and expects specific lemmas to be falsified.
@@ -31,9 +31,20 @@ begin
  *   signature algorithm fields: nothing is negotiated about them (the
  *   initiator chooses the suite, the algorithm follows from the key), and
  *   both signatures cover message 1 and the certificates. That the concrete
- *   combinations (ML-KEM-768 + X25519, ML-DSA-44 + Ed25519) are secure is a
- *   computational argument outside this model; a broken primitive is covered
- *   by revealing the keys of the sessions or peers using it.
+ *   combinations (e.g. ML-KEM-1024 + P-384, ML-DSA-65 + ECDSA P-384) are
+ *   secure is a computational argument outside this model (see
+ *   verification/cryptoverif); a broken primitive is covered by revealing
+ *   the keys of the sessions or peers using it.
+ * - The key schedule is the XOR schedule of suites 6 to 9: one HMAC per
+ *   component, keyed by its secret and tagged, XORed, then HKDF-Expand.
+ *   With one abstract KEM, that's the shared secret's term and the PSK's.
+ *   The XOR is a free function (xorK): Tamarin's xor builtin, which would
+ *   also model terms cancelling, makes the precomputation exhaust memory
+ *   (over 30 GB). Cancellation needs two equal terms, which the tags and
+ *   the independent secrets rule out (see verification/cryptoverif). The
+ *   concatenated schedule of suites 1 to 5 isn't modelled; symbolically,
+ *   both keep the keys secret exactly when the attacker lacks the shared
+ *   secret and the PSK.
  * - Likewise, there are no version fields in message 1 and the certificate:
  *   there is only one version, and the context strings in the signatures and
  *   the key schedule separate it from future ones.
@@ -139,24 +150,26 @@ begin
  *   "required". Likewise, an optional responder may go without the PSK even
  *   if it knows the initiator's. Every PSK value comes from PSK_Setup. A
  *   handshake without a PSK uses a PSK the attacker knows (revealed before,
- *   see the psk_*_nopsk restrictions): its salt and PSK ID stand for the
- *   plain "weft v1" salt and the empty PSK ID, which changes nothing
- *   symbolically. Likewise, a node without a PSK is one whose PSK was
+ *   see the psk_*_nopsk restrictions): its term in the key schedule and its
+ *   PSK ID stand for the absent PSK term and the empty PSK ID, which
+ *   changes nothing symbolically (the attacker can compute that term). Likewise, a node without a PSK is one whose PSK was
  *   revealed. That way, every handshake rule exists only once (two variants
  *   each would double the cases of every proof), and there is only one
  *   source of PSK values; restrictions encode which choices are allowed, as
  *   implications without disjunctions, so that they don't split cases
  *   either. Insiders aren't given the PSK automatically: the PSK lemmas
- *   condition on it not being revealed, which covers them too. That HMAC is
- *   a dual PRF (the keys stay secret if either the PSK or the KEM holds) is
- *   a computational assumption outside this model, like the KEM combiner.
+ *   condition on it not being revealed, which covers them too. That the
+ *   keys stay secret if either the PSK or the KEM holds needs HMAC to be a
+ *   PRF under each of their keys, a computational assumption outside this
+ *   model (proved in verification/cryptoverif).
  */
 
 builtins: hashing, signing, multiset
 
 functions:
   kemPk/1, encaps/2, decaps/2,  // KEM
-  extract/2, expand/2,          // HKDF
+  hmac/2, expand/2,             // HMAC, HKDF-Expand
+  xorK/2,                       // the XOR of the key schedule's terms
   pick/1                        // the responder's AEAD choice
 
 equations:
@@ -185,13 +198,17 @@ macros:
 
   pskId(psk) = h(<'weft psk id', psk>),
 
-  // the key schedule, with th = h(<m1, m2>): what the initiator signs
-  // (message 3 adds nothing the keys need, see docs/wire-format.md), and
-  // a revealed psk without a PSK
+  // the XOR key schedule (suites 6 to 9, see "Key Schedule" in
+  // docs/wire-format.md), with th = h(<m1, m2>): what the initiator signs
+  // (message 3 adds nothing the keys need), and a revealed psk without a
+  // PSK. One HMAC per component, keyed by its secret, with the component's
+  // tag (one abstract KEM: 0x01; the PSK: 0xFF)
+  prk(psk, sharedSecret, th) =
+    xorK(hmac(sharedSecret, <'0x01', th>), hmac(psk, <'0xFF', th>)),
   keyIR(psk, sharedSecret, th) =
-    expand(extract(<'weft v1', psk>, sharedSecret), <'weft v1 initiator to responder', th>),
+    expand(prk(psk, sharedSecret, th), <'weft v1 initiator to responder', th>),
   keyRI(psk, sharedSecret, th) =
-    expand(extract(<'weft v1', psk>, sharedSecret), <'weft v1 responder to initiator', th>)
+    expand(prk(psk, sharedSecret, th), <'weft v1 responder to initiator', th>)
 
 /* ---------------------------------------------------------------- Setup */
 
@@ -251,8 +268,8 @@ restriction psk_respond_nopsk:
    ==> used = 'nopsk' & policy = 'optional' & (Ex #r. RevealPSK(psk) @ #r & #r < #i)"
 
 // Without a PSK, all handshakes use the same (revealed) PSK, which stands
-// for the constant "weft v1" salt: otherwise, two sides of a handshake
-// could derive different keys from the same transcript.
+// for the absent PSK term: otherwise, two sides of a handshake could derive
+// different keys from the same transcript.
 restriction nopsk_unique:
   "All p1 p2 #i #j. PskUse(p1, 'nopsk') @ #i & PskUse(p2, 'nopsk') @ #j ==> p1 = p2"
 

@@ -117,6 +117,8 @@ MUTANTS = {
         [
             ("<'weft v1 initiator to responder', th>", "'weft v1 initiator to responder'"),
             ("<'weft v1 responder to initiator', th>", "'weft v1 responder to initiator'"),
+            ("xorK(hmac(sharedSecret, <'0x01', th>), hmac(psk, <'0xFF', th>))",
+             "xorK(hmac(sharedSecret, '0x01'), hmac(psk, '0xFF'))"),
         ],
         {"secrecy_initiator", "secrecy_psk_initiator", "secrecy_psk_responder"},
     ),
