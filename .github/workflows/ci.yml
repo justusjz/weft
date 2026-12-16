@@ -27,6 +27,12 @@ jobs:
       # the .deb and .rpm the release attaches (see release.yml), so that they
       # keep working; the .deb is installed, run and removed again
       - run: cargo build --release --locked
+      # WebSocket paths: a node whose firewall drops all UDP, reverse
+      # connects, and the move back to UDP (the script blocks UDP with nft;
+      # user namespaces, which Ubuntu's AppArmor forbids by default)
+      - run: command -v nft || sudo apt-get install -y nftables
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: .github/scripts/annotate-failure.sh unshare -Urn scripts/e2e/websocket.sh target/release/weft
       - run: .github/scripts/install-tools.sh nfpm
       - run: .github/scripts/package-linux.sh 0.0.0-ci target/release/weft amd64
       - run: |
@@ -59,6 +65,8 @@ jobs:
       # the e2e scripts need them (but no root)
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: unshare -Urn scripts/e2e/nodes.sh target/release/weft
+      - run: command -v nft || sudo apt-get install -y nftables
+      - run: .github/scripts/annotate-failure.sh unshare -Urn scripts/e2e/websocket.sh target/release/weft
       - run: .github/scripts/install-tools.sh nfpm
       - run: .github/scripts/package-linux.sh 0.0.0-ci target/release/weft arm64
       - run: |
