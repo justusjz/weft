@@ -20,14 +20,16 @@
 //! at the queues once more, and waits for its doorbell among its sockets.
 //! A sender pushes its output, then rings the doorbell if the thread
 //! sleeps. A `SeqCst` fence on both sides makes sure that at least one of
-//! them sees the other (as in `util::work_queue`). The doorbell is a
-//! loopback UDP socket connected to itself, which every platform can wait
-//! for with its other sockets; it only costs a system call when the thread
-//! actually sleeps.
+//! them sees the other (as in `util::work_queue`). The doorbell is a pair
+//! of connected Unix datagram sockets, which the thread waits for with its
+//! other sockets; it only costs a system call when the thread actually
+//! sleeps. Not UDP over loopback: a firewall that blocks UDP may block that
+//! too, and such networks are where WebSocket connections are used.
+//! Elsewhere (no WebSocket thread there yet), it is a loopback UDP socket
+//! connected to itself.
 
 use std::{
     io,
-    net::{Ipv4Addr, UdpSocket},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering, fence},
@@ -75,26 +77,41 @@ impl CommandSender {
     }
 }
 
+#[cfg(unix)]
+type BellSocket = std::os::unix::net::UnixDatagram;
+#[cfg(not(unix))]
+type BellSocket = std::net::UdpSocket;
+
 /// Wakes the thread while it waits.
 pub struct Doorbell {
     sleeping: AtomicBool,
-    socket: UdpSocket,
+    /// Rung through `ring`, waited for at `socket`.
+    ring: BellSocket,
+    socket: BellSocket,
 }
 
 impl Doorbell {
     pub fn new() -> io::Result<Doorbell> {
-        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
-        // only datagrams from itself get through
-        socket.connect(socket.local_addr()?)?;
+        #[cfg(unix)]
+        let (ring, socket) = BellSocket::pair()?;
+        #[cfg(not(unix))]
+        let (ring, socket) = {
+            let socket = BellSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+            // only datagrams from itself get through
+            socket.connect(socket.local_addr()?)?;
+            (socket.try_clone()?, socket)
+        };
+        ring.set_nonblocking(true)?;
         socket.set_nonblocking(true)?;
         Ok(Doorbell {
             sleeping: AtomicBool::new(false),
+            ring,
             socket,
         })
     }
 
     /// For the thread to wait on: readable once rung.
-    pub fn socket(&self) -> &UdpSocket {
+    pub fn socket(&self) -> &BellSocket {
         &self.socket
     }
 
@@ -117,7 +134,7 @@ impl Doorbell {
     pub fn ring(&self) {
         fence(Ordering::SeqCst);
         if self.sleeping.load(Ordering::Relaxed) && self.sleeping.swap(false, Ordering::Relaxed) {
-            let _ = self.socket.send(&[0]);
+            let _ = self.ring.send(&[0]);
         }
     }
 }
