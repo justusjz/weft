@@ -120,6 +120,8 @@ pub struct PathMtu {
     backoff: Duration,
     /// The smoothed round trip time of the small Probes, once measured.
     rtt: Option<Duration>,
+    /// Never probed, nor limited by hints (see `fixed`).
+    fixed: bool,
 }
 
 impl PathMtu {
@@ -141,6 +143,28 @@ impl PathMtu {
             idle: false,
             backoff,
             rtt: None,
+            fixed: false,
+        }
+    }
+
+    /// A path that is never probed, and takes up to `max`: a WebSocket
+    /// connection, where TCP carries datagrams of any size.
+    pub fn fixed(config: Config, max: usize) -> PathMtu {
+        let backoff = config.round_timeout;
+        PathMtu {
+            config,
+            max,
+            lo: max,
+            hi: max + 1,
+            limit: None,
+            round: None,
+            next_round: None,
+            searching: false,
+            confirming: false,
+            idle: false,
+            backoff,
+            rtt: None,
+            fixed: true,
         }
     }
 
@@ -346,6 +370,9 @@ impl PathMtu {
     /// confirms it.
     /// Returns whether the limit changed.
     pub fn hint(&mut self, limit: usize, now: Instant) -> bool {
+        if self.fixed {
+            return false;
+        }
         let limit = limit.max(MIN_PAYLOAD);
         let current = self.limit.unwrap_or(self.max);
         if limit >= current {
@@ -370,6 +397,19 @@ impl PathMtu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_paths_are_never_probed() {
+        let now = Instant::now();
+        let mut path = PathMtu::fixed(Config::default(), 1400);
+        assert_eq!(path.deadline(), None);
+        assert!(
+            path.poll(now + Duration::from_secs(3600), true, &mut 0)
+                .is_empty()
+        );
+        assert!(!path.hint(1000, now));
+        assert_eq!(path.limit(), None);
+    }
 
     const MAX: usize = 1420;
 

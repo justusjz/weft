@@ -52,6 +52,9 @@ pub enum StreamCommand {
     Connect { id: StreamId, target: Target },
     /// Close connection `id`.
     Close { id: StreamId },
+    /// A tunnel uses accepted connection `id`: keep it beyond the time a
+    /// connection has for its first handshake.
+    Keep { id: StreamId },
 }
 
 /// The control thread's end for commands.

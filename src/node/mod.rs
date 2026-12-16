@@ -67,14 +67,14 @@ use std::{
 use crate::{
     controlplane::{
         cert::{CertError, TrustAnchors},
-        control::{Lighthouses, Relays, Settings, Timers},
+        control::{Lighthouses, Relays, Server, Settings, Timers, WebSocketSettings},
         handshake::Identity,
         psk::{Psk, PskConfig},
         status::{EnrollmentStatus, NoticeStatus},
     },
     dataplane::aead::TAG_LEN,
     node::{
-        config::{Config, Source},
+        config::{Config, HostAddr, Source, WebSocketMode},
         files::{LABEL_PRIVATE_KEY, decode_ca, decode_certificate, decode_key, decode_psk},
     },
 };
@@ -244,8 +244,21 @@ fn dns_client(config: &Config, system: &SystemInfo) -> io::Result<dns::Client> {
 
 /// The control thread's settings from the configuration.
 fn settings(config: &Config) -> Settings {
+    let mut hosts = config.hosts();
+    if config.websocket == WebSocketMode::Never {
+        hosts.websockets.clear();
+    }
     Settings {
-        hosts: config.hosts(),
+        hosts,
+        websocket: WebSocketSettings {
+            always: config.websocket == WebSocketMode::Always,
+            proxy: config.proxy.as_ref().and_then(|proxy| match proxy {
+                HostAddr::Ip(addr) => Some(Server::Addr(*addr)),
+                HostAddr::Name(name) => Some(Server::Name(name.clone())),
+                // `proxy` is parsed from an http:// URL: never one
+                HostAddr::WebSocket(_) => None,
+            }),
+        },
         lighthouse: Lighthouses {
             lighthouses: config.lighthouses.clone(),
             am_lighthouse: config.am_lighthouse,

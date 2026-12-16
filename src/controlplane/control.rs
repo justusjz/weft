@@ -23,7 +23,7 @@ use crate::{
             Established, HandshakeError, Identity, Initiator, REJECT_CERTIFICATE, Responder,
             reject_reason_text, respond,
         },
-        hosts::{DnsReply, Hosts, Lookups, Names},
+        hosts::{DnsReply, Hosts, Lookups, Name, Names},
         kem::Suite,
         message::{MAX_ADDRS, Message, is_usable},
         packet::{Body, HandshakeId, Header, MIN_FRAGMENT_PAYLOAD, NO_TOKEN, Packet},
@@ -41,7 +41,7 @@ use crate::{
     dataplane::{
         addressing::Routes,
         aead::{AeadAlgorithm, TAG_LEN},
-        endpoint::{Direct, Endpoint, UdpEndpoint},
+        endpoint::{Direct, Endpoint, StreamId, UdpEndpoint},
         firewall::{HitCounts, RuleCounters, Rules},
         fragment::Reassembly,
         gro::Coalescer,
@@ -50,7 +50,7 @@ use crate::{
         pipeline::{ControlEvent, Output, Sink},
         relay::{FORWARD, OVERHEAD as RELAY_OVERHEAD, RELAY_HEADER_LEN, push_wrapped},
         rx::{RxContext, RxDrainer, RxStats, handle_datagram},
-        stream::StreamSender,
+        stream::{CommandSender, StreamCommand, StreamSender},
         table::IdAllocator,
         tun::{TunSink, TunSinkStats},
         tunnel::{
@@ -62,6 +62,10 @@ use crate::{
             seal_payload, seal_payload_to, write_send_header,
         },
         udp::{UdpSink, UdpSinkStats},
+        websocket::{
+            SharedWebSocketStats,
+            client::{Target, WsUrl},
+        },
         worker::{Shared, TICK},
     },
     util::prefix::to_mapped,
@@ -196,10 +200,42 @@ pub struct Relays {
     pub am_relay: bool,
 }
 
+/// A server to connect to: an address, or a host name and port.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Server {
+    Addr(SocketAddr),
+    Name(Name),
+}
+
+/// When and how WebSocket URLs are used (see docs/wire-format.md, Using
+/// WebSocket Paths). The URLs themselves are in `Hosts::websockets`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WebSocketSettings {
+    /// Right away, alongside UDP, rather than once UDP got no answer.
+    pub always: bool,
+    /// An HTTP proxy to connect through (`CONNECT`).
+    pub proxy: Option<Server>,
+}
+
+/// How long a handshake to a lighthouse or relay goes unanswered before
+/// its WebSocket URL is used too.
+const WEBSOCKET_AFTER: Duration = Duration::from_secs(5);
+
+/// One of our WebSocket connections.
+struct OurStream {
+    /// The lighthouse or relay it goes to.
+    peer: Ipv6Addr,
+    /// The host name we connected to (the URL's or the proxy's), to look
+    /// it up again once the connection closes.
+    name: Option<Name>,
+}
+
 /// Everything configurable about the control thread.
 pub struct Settings {
-    /// Static underlay addresses and host names of peers.
+    /// Static underlay addresses and host names of peers, and WebSocket
+    /// URLs of lighthouses and relays.
     pub hosts: Hosts,
+    pub websocket: WebSocketSettings,
     pub lighthouse: Lighthouses,
     pub relay: Relays,
     /// Inbound firewall rules.
@@ -365,6 +401,43 @@ fn unix_now() -> u64 {
 /// Whether a handshake from `address` may run over `endpoint`: through a
 /// relay, the initiator must be the sender the relay names, since answers go
 /// back to that name (see "Relayed Datagrams" in docs/wire-format.md).
+/// Whether a tunnel at `endpoint` looks for a direct path over UDP: it's
+/// relayed, or uses a WebSocket connection (see "Path Migration" in
+/// docs/wire-format.md).
+fn is_indirect(endpoint: &Endpoint) -> bool {
+    !matches!(endpoint, Endpoint::Udp(_))
+}
+
+/// The host names among WebSocket URLs and the proxy, to look up: only the
+/// proxy's if there is one, since connections go to it then.
+fn websocket_names(urls: &BTreeMap<Ipv6Addr, WsUrl>, settings: &WebSocketSettings) -> Vec<Name> {
+    if urls.is_empty() {
+        return Vec::new();
+    }
+    let servers = match &settings.proxy {
+        Some(proxy) => vec![proxy.clone()],
+        None => urls.values().map(url_server).collect(),
+    };
+    let mut names: Vec<Name> = servers
+        .into_iter()
+        .filter_map(|server| match server {
+            Server::Name(name) => Some(name),
+            Server::Addr(_) => None,
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Where a connection to `url` goes without a proxy.
+fn url_server(url: &WsUrl) -> Server {
+    match url.host.parse::<IpAddr>() {
+        Ok(ip) => Server::Addr(SocketAddr::new(ip, url.port)),
+        Err(_) => Server::Name((url.host.clone(), url.port)),
+    }
+}
+
 fn relay_allows(endpoint: &Endpoint, address: Ipv6Addr) -> bool {
     match endpoint {
         Endpoint::Relay { peer, .. } => *peer == address,
@@ -432,6 +505,8 @@ struct Session {
     /// `Control::certificate_generation`): the initiator's from the start,
     /// the responder's from message 1 on.
     generation: u64,
+    /// Initiator: whether it got a WebSocket path (or it was refused).
+    websocket_added: bool,
 }
 
 struct TunnelInfo {
@@ -503,6 +578,14 @@ struct Peer {
     handshake_fragment: Option<usize>,
     /// Since when the peer has had at least one tunnel.
     up_since: Option<Instant>,
+    /// Since when our handshakes to the peer get no tunnel up: after
+    /// `WEBSOCKET_AFTER`, its WebSocket URL is used too. Kept across
+    /// handshakes that start over (e.g. with smaller fragments).
+    connecting_since: Option<Instant>,
+    /// No new WebSocket connection to the peer before this: one per
+    /// handshake time (until a tunnel comes up), and a second after its
+    /// host name wasn't resolved yet.
+    websocket_next: Option<Instant>,
     /// What its removed tunnels carried since then.
     retired: Traffic,
 }
@@ -591,23 +674,33 @@ pub trait ControlIo<'a>: Send {
     fn send_data(&self, output: Output<'a>);
     /// Deliver decrypted packets to TUN (records with virtio-net headers).
     fn deliver(&self, output: Output<'a>);
+    /// Tell the WebSocket thread `command`. Returns `false` if it can't
+    /// take it (or there is no WebSocket thread).
+    fn stream_command(&self, command: StreamCommand) -> bool;
 }
 
 /// The production I/O: a UDP socket, the WebSocket connections (if there
 /// are any) and a TUN queue.
 pub struct NetIo<'a> {
     sink: UdpSink,
-    /// Only the control thread uses it.
+    /// Only the control thread uses them.
     streams: RefCell<Option<StreamSender<'a>>>,
+    commands: RefCell<Option<CommandSender>>,
     tun: TunSink,
 }
 
 impl<'a> NetIo<'a> {
-    pub fn new(socket: UdpSocket, streams: Option<StreamSender<'a>>, tun: TunSink) -> NetIo<'a> {
+    pub fn new(
+        socket: UdpSocket,
+        streams: Option<(StreamSender<'a>, CommandSender)>,
+        tun: TunSink,
+    ) -> NetIo<'a> {
+        let (streams, commands) = streams.unzip();
         NetIo {
             // single datagrams only
             sink: UdpSink::new(socket, false),
             streams: RefCell::new(streams),
+            commands: RefCell::new(commands),
             tun,
         }
     }
@@ -627,6 +720,13 @@ impl<'a> ControlIo<'a> for NetIo<'a> {
     fn deliver(&self, output: Output<'a>) {
         self.tun.write(&mut std::iter::once(output), None);
     }
+
+    fn stream_command(&self, command: StreamCommand) -> bool {
+        self.commands
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(|commands| commands.send(command))
+    }
 }
 
 pub struct Control<'n, 'a> {
@@ -637,8 +737,18 @@ pub struct Control<'n, 'a> {
     clock: Clock,
     /// Static underlay addresses of peers, from `[hosts]`.
     hosts: BTreeMap<Ipv6Addr, Vec<SocketAddr>>,
-    /// Host names of peers, from `[hosts]`.
+    /// Host names of peers, from `[hosts]`, and those of WebSocket URLs
+    /// and the proxy.
     names: Names,
+    /// WebSocket URLs of lighthouses and relays, from `[hosts]` (which may
+    /// name them by any of their addresses).
+    websockets: BTreeMap<Ipv6Addr, WsUrl>,
+    websocket: WebSocketSettings,
+    /// Our WebSocket connections, at most one per lighthouse or relay.
+    streams: HashMap<StreamId, OurStream>,
+    /// Counts the connections we opened, to take turns among a host name's
+    /// addresses.
+    stream_attempts: usize,
     lighthouse: Lighthouses,
     relay: Relays,
     rules: Rules,
@@ -710,6 +820,8 @@ pub struct Control<'n, 'a> {
     /// The data plane's sinks, for their counters (see `watch_sinks`).
     udp_sinks: Vec<Arc<UdpSinkStats>>,
     tun_sinks: Vec<Arc<TunSinkStats>>,
+    /// The WebSocket thread's counters, if there is one.
+    websocket_stats: Option<Arc<SharedWebSocketStats>>,
     /// Our segments, and as a lighthouse, everyone's.
     segments: SegmentState,
     enrollment: Option<EnrollmentStatus>,
@@ -726,6 +838,7 @@ impl<'n, 'a> Control<'n, 'a> {
     ) -> Control<'n, 'a> {
         let Settings {
             hosts,
+            websocket,
             lighthouse,
             relay,
             rules,
@@ -736,6 +849,8 @@ impl<'n, 'a> Control<'n, 'a> {
             segments,
             enrollment,
         } = settings;
+        let mut names = Names::new(lookups, hosts.names, now);
+        names.set_others(websocket_names(&hosts.websockets, &websocket), now);
 
         let rule_counters = Arc::new(RuleCounters::new(&rules, 0));
         let mut control = Control {
@@ -744,7 +859,11 @@ impl<'n, 'a> Control<'n, 'a> {
             io,
             clock: Clock::System,
             hosts: hosts.addrs,
-            names: Names::new(lookups, hosts.names, now),
+            names,
+            websockets: hosts.websockets,
+            websocket,
+            streams: HashMap::new(),
+            stream_attempts: 0,
             lighthouse,
             relay,
             rules,
@@ -787,6 +906,7 @@ impl<'n, 'a> Control<'n, 'a> {
             report_acks: HashMap::new(),
             udp_sinks: Vec::new(),
             tun_sinks: Vec::new(),
+            websocket_stats: None,
             segments: SegmentState::default(),
             enrollment,
         };
@@ -963,6 +1083,7 @@ impl<'n, 'a> Control<'n, 'a> {
         let Reload { identity, settings } = reload;
         let Settings {
             hosts,
+            websocket,
             lighthouse,
             relay,
             rules,
@@ -988,6 +1109,11 @@ impl<'n, 'a> Control<'n, 'a> {
         self.identity = identity;
         self.hosts = hosts.addrs;
         self.names.set(hosts.names, now);
+        // connections that are open stay, until unused
+        self.names
+            .set_others(websocket_names(&hosts.websockets, &websocket), now);
+        self.websockets = hosts.websockets;
+        self.websocket = websocket;
         if **self.shared.addressing.routes() != routes {
             self.shared.addressing.set_routes(routes);
         }
@@ -1109,6 +1235,7 @@ impl<'n, 'a> Control<'n, 'a> {
                 // only the current path is probed (the last one used)
                 p.pmtu.paths.last().and_then(|path| path.mtu.deadline())
             }))
+            .chain(self.sessions.keys().filter_map(|id| self.websocket_due(id)))
             .chain((!self.relay.relays.is_empty()).then_some(self.next_registration))
             .chain(self.names.next_deadline())
             .fold(self.next_scan.min(self.next_expiry), Instant::min)
@@ -1130,8 +1257,7 @@ impl<'n, 'a> Control<'n, 'a> {
                 self.handle_handshake_packet(src, &packet, now)
             }
             ControlEvent::NeedTunnel { overlay } => self.need_tunnel(overlay, now),
-            // its paths are dropped once WebSocket paths are used (next step)
-            ControlEvent::StreamClosed { .. } => {}
+            ControlEvent::StreamClosed { id } => self.stream_closed(id, now),
             ControlEvent::Message { tunnel, message } => {
                 self.handle_message_event(TunnelId::from_raw(tunnel), &message, now)
             }
@@ -1392,6 +1518,7 @@ impl<'n, 'a> Control<'n, 'a> {
                 finished_at: None,
                 // set with message 1
                 generation: self.certificate_generation,
+                websocket_added: false,
             },
         );
         true
@@ -1989,11 +2116,15 @@ impl<'n, 'a> Control<'n, 'a> {
                 tunnel_id: Some(tunnel_id),
                 finished_at: None,
                 generation: self.certificate_generation,
+                websocket_added: false,
             },
         );
-        self.peers.entry(peer).or_default().initiating.push(id);
+        let p = self.peers.entry(peer).or_default();
+        p.initiating.push(id);
+        p.connecting_since.get_or_insert(now);
         self.update_accepted_relays();
         self.flush(&id, now);
+        self.add_websocket(&id, now);
     }
 
     /// The candidates among `endpoints` that get all of a large message 1
@@ -2103,6 +2234,188 @@ impl<'n, 'a> Control<'n, 'a> {
         true
     }
 
+    // --- WebSocket paths -------------------------------------------------
+
+    /// The WebSocket URL of `peer`, which `[hosts]` may name by any of its
+    /// addresses.
+    fn websocket_url(&self, peer: Ipv6Addr) -> Option<&WsUrl> {
+        self.websockets
+            .iter()
+            .find(|&(&name, _)| self.resolve(name) == peer)
+            .map(|(_, url)| url)
+    }
+
+    /// When handshake `id` gets a WebSocket path, if it may get one: an
+    /// initiator's that isn't locked to a path yet, to a peer with a URL,
+    /// and without one so far. Right away with `always` or with a
+    /// connection to the peer open, otherwise once our handshakes went
+    /// unanswered for `WEBSOCKET_AFTER`.
+    fn websocket_due(&self, id: &HandshakeId) -> Option<Instant> {
+        if self.websockets.is_empty() {
+            return None;
+        }
+        let session = self.sessions.get(id)?;
+        let Role::Initiating {
+            peer, candidates, ..
+        } = &session.role
+        else {
+            return None;
+        };
+        if session.websocket_added
+            || session.transport.is_locked()
+            || session.tunnel_id.is_none()
+            || candidates.iter().any(|c| matches!(c, Endpoint::Stream(_)))
+        {
+            return None;
+        }
+        self.websocket_url(*peer)?;
+        if self.streams.values().any(|s| s.peer == *peer) {
+            return Some(session.transport.started());
+        }
+        // a new connection: one per handshake time at most, until a tunnel
+        // comes up (handshakes start over, e.g. with smaller fragments)
+        let p = self.peers.get(peer);
+        let retry = p.and_then(|p| p.websocket_next);
+        let since = p
+            .and_then(|p| p.connecting_since)
+            .unwrap_or(session.transport.started());
+        let due = if self.websocket.always {
+            session.transport.started()
+        } else {
+            since + WEBSOCKET_AFTER
+        };
+        Some(retry.map_or(due, |r| due.max(r)))
+    }
+
+    /// Add a WebSocket path to handshake `id` if it's due (see
+    /// `websocket_due`), sending message 1 there in full.
+    fn add_websocket(&mut self, id: &HandshakeId, now: Instant) {
+        if self.websocket_due(id).is_none_or(|due| now < due) {
+            return;
+        }
+        let Some(Role::Initiating { peer, .. }) = self.sessions.get(id).map(|s| &s.role) else {
+            return;
+        };
+        let peer = *peer;
+        // an unresolved host name may resolve by the next timeout
+        let Some(stream) = self.websocket_to(peer, now) else {
+            return;
+        };
+        let session = self.sessions.get_mut(id).expect("checked");
+        session.websocket_added = true;
+        let endpoint = Endpoint::Stream(stream);
+        if !session.transport.add_candidate(endpoint) {
+            return;
+        }
+        if let Role::Initiating { candidates, .. } = &mut session.role {
+            candidates.push(endpoint);
+        }
+        log::debug!(peer:% = peer.to_canonical(), path:% = endpoint; "handshake through WebSocket");
+        self.flush(id, now);
+    }
+
+    /// Our WebSocket connection to `peer`, opening one to its URL if there
+    /// is none. `None` if it has no URL, its host name (or the proxy's)
+    /// isn't resolved yet, or the WebSocket thread can't take more.
+    fn websocket_to(&mut self, peer: Ipv6Addr, now: Instant) -> Option<StreamId> {
+        if let Some((&id, _)) = self.streams.iter().find(|(_, s)| s.peer == peer) {
+            return Some(id);
+        }
+        let url = self.websocket_url(peer)?.clone();
+        // whatever keeps us from connecting now: not again right away
+        self.peers.entry(peer).or_default().websocket_next = Some(now + Duration::from_secs(1));
+        let (server, proxy) = match &self.websocket.proxy {
+            Some(proxy) => (proxy.clone(), true),
+            None => (url_server(&url), false),
+        };
+        let (addr, name) = match server {
+            Server::Addr(addr) => (addr, None),
+            Server::Name(name) => {
+                let addrs = self.names.name_addrs(&name);
+                if addrs.is_empty() {
+                    self.names.refresh_name(&name, now);
+                    crate::limited!(
+                        log::Level::Info,
+                        name = name.0.as_str();
+                        "WebSocket: host name not resolved yet"
+                    );
+                    return None;
+                }
+                (addrs[self.stream_attempts % addrs.len()], Some(name))
+            }
+        };
+        self.stream_attempts = self.stream_attempts.wrapping_add(1);
+        let id = self.shared.stream_ids.next();
+        let target = Target { url, addr, proxy };
+        log::debug!(
+            peer:% = peer.to_canonical(),
+            url:% = target.url,
+            addr:% = addr,
+            proxy;
+            "opening a WebSocket connection"
+        );
+        if !self
+            .io
+            .stream_command(StreamCommand::Connect { id, target })
+        {
+            return None;
+        }
+        self.streams.insert(id, OurStream { peer, name });
+        self.peers.entry(peer).or_default().websocket_next =
+            Some(now + self.transport_config.give_up);
+        Some(id)
+    }
+
+    /// WebSocket connection `id` closed (ours or an accepted one): drop it
+    /// from the handshakes, and remove the tunnels that used it. Tunnels to
+    /// lighthouses and relays come back with a new handshake, which tries
+    /// UDP first again.
+    fn stream_closed(&mut self, id: StreamId, now: Instant) {
+        if let Some(stream) = self.streams.remove(&id) {
+            log::debug!(peer:% = stream.peer.to_canonical(), path:% = Endpoint::Stream(id); "WebSocket connection closed");
+            // it may point somewhere else by now
+            if let Some(name) = &stream.name {
+                self.names.refresh_name(name, now);
+            }
+        }
+        let endpoint = Endpoint::Stream(id);
+        let handshakes: Vec<HandshakeId> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.transport.has_endpoint(&endpoint))
+            .map(|(&h, _)| h)
+            .collect();
+        for h in handshakes {
+            let session = self.sessions.get_mut(&h).expect("listed");
+            let left = session.transport.remove_endpoint(&endpoint);
+            if let Role::Initiating { candidates, .. } = &mut session.role {
+                candidates.retain(|c| *c != endpoint);
+            }
+            if left == 0 {
+                self.fail(&h, None, now);
+            }
+        }
+        let peers: Vec<Ipv6Addr> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| p.tunnels.iter().any(|t| t.tunnel.endpoint() == endpoint))
+            .map(|(&peer, _)| peer)
+            .collect();
+        for peer in peers {
+            while let Some(index) = self.peers.get(&peer).and_then(|p| {
+                p.tunnels
+                    .iter()
+                    .position(|t| t.tunnel.endpoint() == endpoint)
+            }) {
+                self.remove_tunnel(peer, index, "WebSocket connection closed");
+            }
+            let wanted = self.is_lighthouse(peer) || self.is_relay(peer);
+            if wanted && self.shared.table.with_overlay(&peer, |_| ()).is_none() {
+                self.need_tunnel_via(peer, false, now);
+            }
+        }
+    }
+
     // --- tunnels -------------------------------------------------------
 
     fn install(
@@ -2167,9 +2480,17 @@ impl<'n, 'a> Control<'n, 'a> {
         tunnel.touch_rx(tick, false);
         tunnel.touch_tx(tick, false);
         self.shared.table.insert(tunnel.clone());
+        // an accepted WebSocket connection outlives its first handshake now
+        if let Endpoint::Stream(id) = endpoint
+            && !self.streams.contains_key(&id)
+        {
+            self.io.stream_command(StreamCommand::Keep { id });
+        }
         let p = self.peers.entry(peer).or_default();
         p.retry_at = None;
         p.handshake_fragment = None;
+        p.connecting_since = None;
+        p.websocket_next = None;
         p.up_since.get_or_insert(now);
         p.tunnels.push(TunnelInfo {
             tunnel,
@@ -2470,19 +2791,20 @@ impl<'n, 'a> Control<'n, 'a> {
     // --- path migration ------------------------------------------------
 
     /// Start looking for a direct path to `peer` if the tunnel we send
-    /// through is relayed, with the first round at `first_round`.
+    /// through is relayed or uses a WebSocket connection, with the first
+    /// round at `first_round`.
     fn start_probing(&mut self, peer: Ipv6Addr, first_round: Instant, now: Instant) {
-        let relayed = self
+        let indirect = self
             .shared
             .table
-            .with_overlay(&peer, |t| t.endpoint().is_relayed());
+            .with_overlay(&peer, |t| is_indirect(&t.endpoint()));
         let Some(p) = self.peers.get_mut(&peer) else {
             return;
         };
-        if relayed != Some(true) || p.probing.is_some() {
+        if indirect != Some(true) || p.probing.is_some() {
             return;
         }
-        log::debug!(peer:% = peer.to_canonical(); "tunnel is relayed, looking for a direct path");
+        log::debug!(peer:% = peer.to_canonical(); "tunnel isn't over UDP directly, looking for a direct path");
         p.probing = Some(Probing {
             addrs: Vec::new(),
             left: 0,
@@ -2520,7 +2842,7 @@ impl<'n, 'a> Control<'n, 'a> {
     }
 
     /// Start probing rounds that are due, and send the Probes that are due.
-    /// Probing ends once the tunnel isn't relayed anymore.
+    /// Probing ends once the tunnel is over UDP directly.
     fn probe_timeouts(&mut self, now: Instant) {
         let peers: Vec<Ipv6Addr> = self
             .peers
@@ -2529,14 +2851,14 @@ impl<'n, 'a> Control<'n, 'a> {
             .map(|(&peer, _)| peer)
             .collect();
         for peer in peers {
-            let relayed = self
+            let indirect = self
                 .shared
                 .table
-                .with_overlay(&peer, |t| t.endpoint().is_relayed());
+                .with_overlay(&peer, |t| is_indirect(&t.endpoint()));
             let p = self.peers.get_mut(&peer).unwrap();
-            if relayed != Some(true) {
+            if indirect != Some(true) {
                 p.probing = None;
-                if relayed == Some(false) {
+                if indirect == Some(false) {
                     log::debug!(peer:% = peer.to_canonical(); "tunnel moved to a direct path");
                 }
                 continue;
@@ -2550,7 +2872,8 @@ impl<'n, 'a> Control<'n, 'a> {
                 let known = p.addrs.clone();
                 let addrs: Vec<SocketAddr> =
                     self.host_addrs(peer).into_iter().chain(known).collect();
-                if self.uses_lighthouses() {
+                // a lighthouse itself is no node to ask lighthouses for
+                if self.uses_lighthouses() && !self.is_lighthouse(peer) {
                     for lighthouse in self.lighthouse.lighthouses.clone() {
                         self.send_message(lighthouse, &Message::Query { overlay: peer }, now);
                     }
@@ -2630,7 +2953,7 @@ impl<'n, 'a> Control<'n, 'a> {
     /// peer's relays, where the peer is registered, if we know one and
     /// have a tunnel to it. Returns `false` if it can't fall back.
     fn fall_back(&mut self, peer: Ipv6Addr, tunnel: &DataTunnel, now: Instant) -> bool {
-        if tunnel.endpoint().is_relayed() {
+        if is_indirect(&tunnel.endpoint()) {
             return false;
         }
         let relays = self
@@ -2706,10 +3029,12 @@ impl<'n, 'a> Control<'n, 'a> {
                 if pmtu.paths.len() >= MAX_PMTU_PATHS {
                     pmtu.paths.remove(0);
                 }
-                pmtu.paths.push(PmtuPath {
-                    key,
-                    mtu: PathMtu::new(config, max, now),
-                });
+                // TCP carries datagrams of any size: nothing to probe
+                let mtu = match key {
+                    Endpoint::Stream(_) => PathMtu::fixed(config, max),
+                    _ => PathMtu::new(config, max, now),
+                };
+                pmtu.paths.push(PmtuPath { key, mtu });
             }
         }
         let path = pmtu.paths.last_mut().unwrap();
@@ -2958,6 +3283,7 @@ impl<'n, 'a> Control<'n, 'a> {
             if self.shrink_handshake(&id, now) {
                 continue;
             }
+            self.add_websocket(&id, now);
             let session = self.sessions.get_mut(&id).unwrap();
             let failed = session.transport.has_failed();
             let finished = match session.role {
@@ -3139,7 +3465,7 @@ impl<'n, 'a> Control<'n, 'a> {
                 match self
                     .shared
                     .table
-                    .with_overlay(&overlay, |t| t.endpoint().is_relayed())
+                    .with_overlay(&overlay, |t| is_indirect(&t.endpoint()))
                 {
                     None => self.punch(addrs, now),
                     Some(true) => {
@@ -3227,8 +3553,18 @@ impl<'n, 'a> Control<'n, 'a> {
             }
             self.update_pmtu(peer, now);
         }
+        // our WebSocket connections went out through the old network: they
+        // close, and their tunnels come back over the new one (UDP first)
+        for &id in self.streams.keys() {
+            self.io.stream_command(StreamCommand::Close { id });
+        }
         self.next_report = now;
         log::debug!(tunnels; "network changed: told the peers");
+    }
+
+    /// Show the WebSocket thread's counters in `status`.
+    pub fn watch_websocket(&mut self, stats: Arc<SharedWebSocketStats>) {
+        self.websocket_stats = Some(stats);
     }
 
     /// Show these sinks' counters in `status`.
@@ -3259,6 +3595,11 @@ impl<'n, 'a> Control<'n, 'a> {
                 full: load(&conntrack.full),
             },
             handshakes: self.handshake_counters.clone(),
+            websocket: self
+                .websocket_stats
+                .as_ref()
+                .map(|s| s.load())
+                .unwrap_or_default(),
         }
     }
 

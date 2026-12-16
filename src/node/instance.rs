@@ -528,6 +528,8 @@ impl Prepared {
                             }
                         })?;
                 }
+                #[cfg_attr(not(unix), allow(unused_mut))]
+                let mut websocket_stats = None;
                 #[cfg(unix)]
                 if let Some(((receiver, pipeline), producer)) = stream_receiver
                     .zip(websocket_pipeline.as_ref())
@@ -549,6 +551,7 @@ impl Prepared {
                         shared.control.clone(),
                         &stop,
                     )?;
+                    websocket_stats = Some(io.shared_stats());
                     thread::Builder::new()
                         .name("websocket".into())
                         .spawn_scoped(scope, move || {
@@ -588,14 +591,13 @@ impl Prepared {
                         None
                     }
                 };
+                // the control thread opens connections to lighthouses and
+                // relays, and sends handshakes through all of them
                 let io = NetIo::new(
                     sockets[0].try_clone()?,
-                    control_streams,
+                    control_streams.zip(stream_commands),
                     TunSink::new(devices[0].clone()),
                 );
-                // TODO(next step): to the control thread, which opens
-                // connections to lighthouses and relays
-                let _stream_commands = stream_commands;
                 let mut control = Control::new(
                     identity,
                     &shared,
@@ -605,6 +607,9 @@ impl Prepared {
                     Instant::now(),
                 );
                 control.watch_sinks(udp_sinks, tun_sinks);
+                if let Some(stats) = websocket_stats {
+                    control.watch_websocket(stats);
+                }
                 thread::Builder::new()
                     .name("control".into())
                     .spawn_scoped(scope, move || {

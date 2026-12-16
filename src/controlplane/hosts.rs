@@ -107,6 +107,9 @@ pub struct Names {
     /// once it failed.
     lookups: Option<Box<dyn Lookups>>,
     peers: BTreeMap<Ipv6Addr, Vec<Name>>,
+    /// Names that aren't peers' addresses: WebSocket URLs' hosts, and the
+    /// proxy's.
+    others: Vec<Name>,
     entries: BTreeMap<Name, Entry>,
     next_id: u32,
 }
@@ -120,6 +123,7 @@ impl Names {
         let mut names = Names {
             lookups,
             peers: BTreeMap::new(),
+            others: Vec::new(),
             entries: BTreeMap::new(),
             next_id: 0,
         };
@@ -130,13 +134,37 @@ impl Names {
     /// Replace the configured names (on reload): names that stay keep their
     /// addresses and schedule, new ones are looked up right away.
     pub fn set(&mut self, peers: BTreeMap<Ipv6Addr, Vec<Name>>, now: Instant) {
+        self.peers = peers;
+        self.update_entries(now);
+    }
+
+    /// The same for the names that aren't peers' addresses.
+    pub fn set_others(&mut self, others: Vec<Name>, now: Instant) {
+        self.others = others;
+        self.update_entries(now);
+    }
+
+    fn update_entries(&mut self, now: Instant) {
         let mut entries = BTreeMap::new();
-        for name in peers.values().flatten() {
+        for name in self.peers.values().flatten().chain(&self.others) {
             let entry = self.entries.remove(name).unwrap_or_else(|| Entry::new(now));
             entries.insert(name.clone(), entry);
         }
         self.entries = entries;
-        self.peers = peers;
+    }
+
+    /// What `name` resolved to (one of the names given to `set_others`).
+    pub fn name_addrs(&self, name: &Name) -> &[SocketAddr] {
+        self.entries.get(name).map_or(&[], |e| &e.addrs)
+    }
+
+    /// Connecting to `name`'s addresses failed: look it up again soon,
+    /// unless that happened only recently.
+    pub fn refresh_name(&mut self, name: &Name, now: Instant) {
+        if let Some(entry) = self.entries.get_mut(name) {
+            let soon = entry.done.map_or(now, |d| d + MIN_REFRESH).max(now);
+            entry.next = entry.next.min(soon);
+        }
     }
 
     /// The resolved addresses of `peer`'s names.
@@ -246,11 +274,8 @@ impl Names {
     /// A handshake to `peer` failed: look its names up again soon, unless
     /// that happened only recently.
     pub fn refresh(&mut self, peer: Ipv6Addr, now: Instant) {
-        for name in self.peers.get(&peer).into_iter().flatten() {
-            if let Some(entry) = self.entries.get_mut(name) {
-                let soon = entry.done.map_or(now, |d| d + MIN_REFRESH).max(now);
-                entry.next = entry.next.min(soon);
-            }
+        for name in self.peers.get(&peer).cloned().into_iter().flatten() {
+            self.refresh_name(&name, now);
         }
     }
 
@@ -403,6 +428,37 @@ mod tests {
             names.addrs(peer(2)).collect::<Vec<_>>(),
             [addr("192.0.2.1:4242")]
         );
+    }
+
+    /// Names that aren't peers' (WebSocket URLs, the proxy) are looked up
+    /// too, and change no peer's addresses.
+    #[test]
+    fn other_names() {
+        let now = Instant::now();
+        let peers = [(peer(1), vec![name("a.example")])].into();
+        let client = Answering {
+            waiting: Vec::new(),
+            done: Vec::new(),
+        };
+        let mut names = Names::new(Some(Box::new(client)), peers, now);
+        let proxy = ("proxy.example".to_string(), 3128);
+        names.set_others(vec![proxy.clone()], now);
+        names.poll(now);
+        let reply = || DnsReply {
+            from: addr("127.0.0.1:53"),
+            msg: vec![],
+        };
+        // the last lookup sent is answered first: the proxy's
+        assert!(names.reply(reply(), now).is_empty());
+        assert_eq!(names.name_addrs(&proxy), [addr("192.0.2.1:3128")]);
+        assert!(names.unresolved(peer(1)));
+        assert_eq!(names.reply(reply(), now), [peer(1)]);
+        assert_eq!(names.addrs(peer(1)).count(), 1);
+        // a reload of the peers' names keeps the others
+        names.set([(peer(2), vec![name("b.example")])].into(), now);
+        assert_eq!(names.name_addrs(&proxy), [addr("192.0.2.1:3128")]);
+        names.set_others(Vec::new(), now);
+        assert!(names.name_addrs(&proxy).is_empty());
     }
 
     fn peer(n: u16) -> Ipv6Addr {

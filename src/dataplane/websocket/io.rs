@@ -23,7 +23,7 @@ use std::{
     io::{self, Read, Write},
     mem,
     net::{TcpListener, TcpStream},
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -33,7 +33,10 @@ use base64::Engine;
 use crossbeam_channel::Sender;
 use socket2::{Domain, Protocol, Socket, Type};
 
-use super::client::{self, Answer, Target, WsUrl};
+use super::{
+    SharedWebSocketStats, WebSocketStats,
+    client::{self, Answer, Target, WsUrl},
+};
 use crate::{
     dataplane::{
         buffer::{self, BufferPool},
@@ -62,6 +65,9 @@ const MAX_CONNECTIONS: usize = 4096;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a connection may stay silent (nothing received at all; nodes
 /// send Pings, and Weft's own traffic, more often).
+/// An accepted connection that no tunnel uses this long after it was
+/// accepted is closed (see `StreamCommand::Keep`).
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// Our connections send a Ping after this long without sending anything,
 /// since proxies close idle connections.
@@ -127,6 +133,8 @@ struct Conn {
     out: Vec<u8>,
     /// Close once `out` is written (after a rejection or a Close).
     closing: bool,
+    /// Accepted, and a tunnel uses it (see `StreamCommand::Keep`).
+    kept: bool,
     opened: Instant,
     last_received: Instant,
     last_sent: Instant,
@@ -143,6 +151,7 @@ impl Conn {
             state,
             out: Vec::new(),
             closing: false,
+            kept: false,
             opened: now,
             last_received: now,
             last_sent: now,
@@ -159,26 +168,6 @@ impl Conn {
     fn done(&self) -> bool {
         self.closing && !self.wants_write()
     }
-}
-
-/// Counters, for `weft status`.
-#[derive(Default, Debug, Clone, Copy)]
-pub struct WebSocketStats {
-    pub accepted: u64,
-    /// Connections closed right away, at `MAX_CONNECTIONS`.
-    pub refused: u64,
-    /// Requests answered with 404.
-    pub rejected: u64,
-    /// Connections we opened, and those that failed before they were open.
-    pub connected: u64,
-    pub connect_failed: u64,
-    pub closed: u64,
-    pub received: u64,
-    /// Received datagrams dropped: no buffer, or the pipeline was full.
-    pub receive_dropped: u64,
-    pub sent: u64,
-    /// Datagrams for connections that are gone, or whose buffer is full.
-    pub send_dropped: u64,
 }
 
 /// Masking keys for our frames, from the system's randomness a batch at a
@@ -216,6 +205,8 @@ pub struct WebSocketIo<'n, 'a> {
     /// Received datagrams for the next work item.
     pending: ArrayVec<Message<'a>, MAX_MESSAGES>,
     pub stats: WebSocketStats,
+    /// Where `stats` are published, for `weft status`.
+    shared_stats: Arc<SharedWebSocketStats>,
 }
 
 impl<'n, 'a> WebSocketIo<'n, 'a> {
@@ -252,7 +243,19 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
             stop,
             pending: ArrayVec::new(),
             stats: WebSocketStats::default(),
+            shared_stats: Arc::default(),
         })
+    }
+
+    /// The counters, as published now and then.
+    pub fn shared_stats(&self) -> Arc<SharedWebSocketStats> {
+        self.shared_stats.clone()
+    }
+
+    fn publish_stats(&mut self) {
+        self.stats.open = self.conns.len() as u64;
+        self.stats.queue_dropped = self.streams.stats.dropped.load(Ordering::Relaxed);
+        self.shared_stats.publish(&self.stats);
     }
 
     /// Run until stopped or the work queue is closed.
@@ -279,6 +282,11 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
                         self.closed(id);
                     }
                 }
+                StreamCommand::Keep { id } => {
+                    if let Some(conn) = self.conns.get_mut(&id) {
+                        conn.kept = true;
+                    }
+                }
             }
         }
         while let Some(output) = self.streams.try_recv() {
@@ -295,6 +303,7 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
         let now = Instant::now();
         self.take_queued(now);
         self.maintain(now);
+        self.publish_stats();
 
         // announce that we sleep, then look once more (see `stream`)
         self.streams.doorbell.sleep();
@@ -625,8 +634,9 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
         }
     }
 
-    /// Close connections that take too long to open, went silent, or (ours)
-    /// aren't used anymore; send Pings on ours.
+    /// Close connections that take too long to open, went silent, (ours)
+    /// aren't used anymore, or (accepted ones) carry no tunnel soon; send
+    /// Pings on ours.
     fn maintain(&mut self, now: Instant) {
         let mut expired = Vec::new();
         for (id, conn) in &mut self.conns {
@@ -636,6 +646,7 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
             } else {
                 now - conn.last_received > IDLE_TIMEOUT
                     || (conn.client && now - conn.last_datagram > UNUSED_TIMEOUT)
+                    || (!conn.client && !conn.kept && now - conn.opened > HANDSHAKE_TIMEOUT)
             };
             if expire {
                 expired.push(*id);

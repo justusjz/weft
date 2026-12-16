@@ -47,6 +47,8 @@ struct Collected {
     handshake: Vec<(Vec<u8>, UdpEndpoint)>,
     data: Vec<Vec<u8>>,
     tun: Vec<Vec<u8>>,
+    /// For the WebSocket thread.
+    commands: Vec<StreamCommand>,
 }
 
 #[derive(Clone, Default)]
@@ -72,6 +74,18 @@ impl ControlIo<'_> for TestIo {
             .tun
             .extend(output.records().map(<[u8]>::to_vec));
     }
+
+    fn stream_command(&self, command: StreamCommand) -> bool {
+        self.0.lock().unwrap().commands.push(command);
+        true
+    }
+}
+
+/// A WebSocket connection between two nodes: each end has its own ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SimStream {
+    client: (usize, StreamId),
+    server: (usize, StreamId),
 }
 
 struct Node {
@@ -135,6 +149,15 @@ struct Sim {
     cut: Vec<(usize, usize)>,
     /// Nodes that are switched off: they neither run nor receive.
     off: Vec<usize>,
+    /// Nodes behind a firewall that blocks UDP both ways.
+    udp_off: Vec<usize>,
+    /// Open WebSocket connections.
+    streams: Vec<SimStream>,
+    /// Accepted connections a node was told to keep (see
+    /// `StreamCommand::Keep`).
+    kept: Vec<(usize, StreamId)>,
+    /// How many connections each node opened (or tried to).
+    connects: HashMap<usize, usize>,
 }
 
 #[derive(Clone)]
@@ -178,6 +201,10 @@ struct NodeSpec {
     /// Segments in the certificate, and what the configuration forwards in
     /// them (which may be nothing).
     segments: Vec<(&'static str, Vec<&'static str>)>,
+    websocket: WebSocketSettings,
+    /// Whether the node accepts WebSocket connections, at its address (any
+    /// port).
+    websocket_listen: bool,
 }
 
 impl NodeSpec {
@@ -247,6 +274,8 @@ fn spec(
         addresses: vec![],
         routes: vec![],
         segments: vec![],
+        websocket: WebSocketSettings::default(),
+        websocket_listen: false,
     }
 }
 
@@ -320,6 +349,11 @@ fn make_settings(spec: &NodeSpec) -> Settings {
     for (overlay, entries) in &spec.hosts {
         let overlay: Ipv6Addr = overlay.parse().unwrap();
         for entry in entries {
+            if entry.starts_with("ws") {
+                let url = WsUrl::parse(entry).unwrap();
+                hosts.websockets.insert(overlay, url);
+                continue;
+            }
             match entry.parse() {
                 Ok(addr) => hosts.addrs.entry(overlay).or_default().push(addr),
                 Err(_) => {
@@ -332,6 +366,7 @@ fn make_settings(spec: &NodeSpec) -> Settings {
     }
     Settings {
         hosts,
+        websocket: spec.websocket.clone(),
         lighthouse: spec.lighthouse.clone(),
         relay: spec.relay.clone(),
         rules: spec.rules.clone(),
@@ -492,6 +527,10 @@ impl Sim {
             tamper: None,
             cut: Vec::new(),
             off: Vec::new(),
+            udp_off: Vec::new(),
+            streams: Vec::new(),
+            kept: Vec::new(),
+            connects: HashMap::new(),
         }
     }
 
@@ -561,7 +600,9 @@ impl Sim {
             None => sender.addr,
         };
         let src = sender.public.unwrap_or(src);
-        if self.drop.as_mut().is_some_and(|f| f(from, &wire, elapsed)) {
+        if self.udp_off.contains(&from)
+            || self.drop.as_mut().is_some_and(|f| f(from, &wire, elapsed))
+        {
             return;
         }
         // packets to unknown addresses are lost; a NAT forwards everything
@@ -569,7 +610,10 @@ impl Sim {
         if let Some(to) = self.nodes.iter().position(|n| {
             n.addr == to_addr || n.public == Some(to_addr) || n.aliases.contains(&to_addr)
         }) {
-            if self.cut.contains(&(from, to)) || self.cut.contains(&(to, from)) {
+            if self.cut.contains(&(from, to))
+                || self.cut.contains(&(to, from))
+                || self.udp_off.contains(&to)
+            {
                 return;
             }
             // the local address the packet arrives at (behind a NAT: the
@@ -589,15 +633,99 @@ impl Sim {
         }
     }
 
+    /// Send `wire` from node `from` through its WebSocket connection `id`
+    /// (lost if there's none, as the WebSocket thread drops it).
+    fn schedule_stream(&mut self, from: usize, id: StreamId, wire: Wire) {
+        let other = self.streams.iter().find_map(|s| {
+            if s.client == (from, id) {
+                Some(s.server)
+            } else if s.server == (from, id) {
+                Some(s.client)
+            } else {
+                None
+            }
+        });
+        if let Some((to, other_id)) = other {
+            let at = self.now + self.latency;
+            self.in_flight
+                .push((at, to, Endpoint::Stream(other_id), wire));
+        }
+    }
+
+    /// What the WebSocket thread does with node `i`'s command: connect to
+    /// the node that accepts connections at the target's address (right
+    /// away, and only if `i` may reach it), or close.
+    fn stream_command(&mut self, i: usize, command: StreamCommand) {
+        match command {
+            StreamCommand::Connect { id, target } => {
+                *self.connects.entry(i).or_default() += 1;
+                let server = self
+                    .nodes
+                    .iter()
+                    .position(|n| n.spec.websocket_listen && n.addr.ip() == target.addr.ip());
+                match server.filter(|&j| !self.off.contains(&j) && !self.cut.contains(&(i, j))) {
+                    Some(j) => {
+                        let server_id = self.nodes[j].shared.stream_ids.next();
+                        self.streams.push(SimStream {
+                            client: (i, id),
+                            server: (j, server_id),
+                        });
+                    }
+                    None => self.stream_gone(i, id),
+                }
+            }
+            StreamCommand::Close { id } => self.close_stream(i, id),
+            StreamCommand::Keep { id } => self.kept.push((i, id)),
+        }
+    }
+
+    /// Node `i`'s connection `id` closes, at both ends.
+    fn close_stream(&mut self, i: usize, id: StreamId) {
+        let Some(index) = self
+            .streams
+            .iter()
+            .position(|s| s.client == (i, id) || s.server == (i, id))
+        else {
+            return;
+        };
+        let stream = self.streams.remove(index);
+        for (node, id) in [stream.client, stream.server] {
+            self.stream_gone(node, id);
+        }
+    }
+
+    /// Tell node `i` its connection `id` closed.
+    fn stream_gone(&mut self, i: usize, id: StreamId) {
+        let _ = self.nodes[i]
+            .shared
+            .control
+            .try_send(ControlEvent::StreamClosed { id });
+    }
+
+    /// The WebSocket connections node `i` has open (as either end).
+    fn streams_of(&self, i: usize) -> usize {
+        self.streams
+            .iter()
+            .filter(|s| s.client.0 == i || s.server.0 == i)
+            .count()
+    }
+
     /// Send encrypted send groups from node `from` over the link.
     fn send_groups(&mut self, from: usize, records: Vec<Vec<u8>>) {
         for record in records {
             let group = SendGroup::parse(&record);
-            let crate::dataplane::endpoint::Direct::Udp(dst) = group.dst else {
-                panic!("the simulation has no WebSocket connections");
-            };
-            for datagram in group.datagrams.chunks(usize::from(group.segment_size)) {
-                self.schedule(from, dst, Wire::Data(datagram.to_vec()));
+            let datagrams = group.datagrams.chunks(usize::from(group.segment_size));
+            match group.dst {
+                Direct::Udp(dst) => {
+                    for datagram in datagrams {
+                        self.schedule(from, dst, Wire::Data(datagram.to_vec()));
+                    }
+                }
+                Direct::Stream(id) => {
+                    for datagram in datagrams {
+                        self.schedule_stream(from, id, Wire::Data(datagram.to_vec()));
+                    }
+                }
             }
         }
     }
@@ -612,6 +740,9 @@ impl Sim {
                 Wire::Handshake(packet)
             };
             self.schedule(i, to, wire);
+        }
+        for command in collected.commands {
+            self.stream_command(i, command);
         }
         self.send_groups(i, collected.data);
         for record in collected.tun {
@@ -737,7 +868,10 @@ impl Sim {
             return;
         }
         let node = &self.nodes[to];
-        if node.restricted && !node.opened.contains(&src.remote().unwrap()) {
+        if let Some(remote) = src.remote()
+            && node.restricted
+            && !node.opened.contains(&remote)
+        {
             return;
         }
         match wire {
@@ -4576,4 +4710,191 @@ fn hostmap_and_relay_status() {
         ("fd00::1", "fd00::2")
     );
     assert!(relay.connections[0].idle <= 1);
+}
+
+// --- WebSocket paths ---------------------------------------------------------
+
+/// `lighthouse_net`, with the lighthouse L accepting WebSocket connections
+/// (and relaying), and A (node 1) behind a firewall that blocks UDP, which
+/// knows L's URL and uses L as its relay.
+fn websocket_net(f: impl Fn(usize, &mut NodeSpec)) -> Sim {
+    let mut sim = lighthouse_net(|i, spec| {
+        match i {
+            0 => {
+                spec.websocket_listen = true;
+                spec.relay.am_relay = true;
+            }
+            1 => {
+                spec.hosts = vec![("fd00::1", vec!["10.0.0.1:4242", "wss://10.0.0.1/weft"])];
+                spec.relay.relays = vec!["fd00::1".parse().unwrap()];
+            }
+            _ => {}
+        }
+        f(i, spec);
+    });
+    sim.udp_off.push(1);
+    sim
+}
+
+#[test]
+fn websocket_once_udp_gets_no_answer() {
+    let mut sim = websocket_net(|_, _| {});
+    sim.advance(Duration::from_secs(4));
+    assert_eq!(sim.tunnels(1, 0), 0);
+    assert_eq!(sim.streams_of(1), 0, "UDP first");
+    sim.advance(Duration::from_secs(2));
+    assert_eq!(sim.tunnels(1, 0), 1);
+    assert_eq!(sim.streams_of(1), 1);
+    let Some(Endpoint::Stream(id)) = path(&sim, 1, 0) else {
+        panic!("not through WebSocket: {:?}", path(&sim, 1, 0));
+    };
+    assert_eq!(sim.streams[0].client, (1, id));
+    // the lighthouse keeps the connection, sees no address, and relays
+    let Some(Endpoint::Stream(server_id)) = path(&sim, 0, 1) else {
+        panic!("the lighthouse's side isn't the connection");
+    };
+    assert!(sim.kept.contains(&(0, server_id)));
+    let ack = &sim.nodes[1].control.report_acks[&sim.nodes[0].overlay];
+    assert_eq!(ack.addr, None);
+    assert!(
+        sim.nodes[0]
+            .control
+            .registrations
+            .contains_key(&sim.nodes[1].overlay)
+    );
+    // B reaches A through the lighthouse, which relays over the connection
+    sim.send(2, 1, b"through WebSocket");
+    sim.advance(Duration::from_secs(2));
+    assert_eq!(sim.payloads(1), [b"through WebSocket".to_vec()]);
+    assert!(path(&sim, 2, 1).is_some_and(|e| e.is_relayed()));
+    sim.send(1, 2, b"and back");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(2), [b"and back".to_vec()]);
+    // the connection keeps its path MTU: nothing to probe
+    sim.advance(Duration::from_secs(60));
+    assert!(matches!(path(&sim, 1, 0), Some(Endpoint::Stream(_))));
+    assert!(
+        sim.nodes[1].control.peers[&sim.nodes[0].overlay]
+            .pmtu
+            .paths
+            .iter()
+            .all(|p| p.mtu.deadline().is_none())
+    );
+}
+
+#[test]
+fn websocket_always() {
+    let mut sim = websocket_net(|i, spec| {
+        if i == 1 {
+            spec.websocket.always = true;
+        }
+    });
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.tunnels(1, 0), 1);
+    assert!(matches!(path(&sim, 1, 0), Some(Endpoint::Stream(_))));
+}
+
+#[test]
+fn websocket_tunnels_move_to_udp() {
+    let mut sim = websocket_net(|_, _| {});
+    sim.advance(Duration::from_secs(6));
+    assert!(matches!(path(&sim, 1, 0), Some(Endpoint::Stream(_))));
+    // the firewall opens: the next probing round finds UDP
+    sim.udp_off.clear();
+    sim.advance(Duration::from_secs(40));
+    assert!(
+        matches!(path(&sim, 1, 0), Some(Endpoint::Udp(_))),
+        "{:?}",
+        path(&sim, 1, 0)
+    );
+    assert!(matches!(path(&sim, 0, 1), Some(Endpoint::Udp(_))));
+    assert_eq!(sim.tunnels(1, 0), 1);
+}
+
+#[test]
+fn closed_websockets_reconnect() {
+    let mut sim = websocket_net(|_, _| {});
+    sim.advance(Duration::from_secs(6));
+    let Some(Endpoint::Stream(id)) = path(&sim, 1, 0) else {
+        panic!("not through WebSocket");
+    };
+    // e.g. the proxy closed it
+    sim.close_stream(1, id);
+    sim.advance(Duration::from_millis(100));
+    assert_eq!(sim.tunnels(1, 0), 0);
+    assert_eq!(sim.tunnels(0, 1), 0);
+    // a new handshake, over UDP first, then a new connection
+    sim.advance(Duration::from_secs(6));
+    assert_eq!(sim.tunnels(1, 0), 1);
+    let Some(Endpoint::Stream(new)) = path(&sim, 1, 0) else {
+        panic!("not through WebSocket");
+    };
+    assert_ne!(new, id);
+    assert_eq!(sim.streams_of(1), 1);
+}
+
+#[test]
+fn websocket_never_without_url() {
+    // A has no URL: only UDP, which stays blocked
+    let mut sim = websocket_net(|i, spec| {
+        if i == 1 {
+            spec.hosts = vec![("fd00::1", vec!["10.0.0.1:4242"])];
+        }
+    });
+    sim.advance(Duration::from_secs(10));
+    assert_eq!(sim.tunnels(1, 0), 0);
+    assert!(sim.streams.is_empty());
+}
+
+#[test]
+fn unreachable_websocket_falls_back_to_nothing() {
+    // the lighthouse accepts no connections: the handshake fails as before
+    let mut sim = websocket_net(|i, spec| {
+        if i == 0 {
+            spec.websocket_listen = false;
+        }
+    });
+    sim.advance(Duration::from_secs(40));
+    assert_eq!(sim.tunnels(1, 0), 0);
+    assert!(sim.nodes[1].control.streams.is_empty());
+}
+
+#[test]
+fn failed_websockets_are_tried_once_per_handshake() {
+    let mut sim = websocket_net(|i, spec| {
+        if i == 0 {
+            spec.websocket_listen = false;
+        }
+    });
+    sim.advance(Duration::from_secs(20));
+    assert_eq!(sim.connects[&1], 1);
+}
+
+#[test]
+fn websocket_host_names_are_resolved_first() {
+    let mut sim = websocket_net(|i, spec| {
+        if i == 1 {
+            spec.hosts = vec![(
+                "fd00::1",
+                vec!["10.0.0.1:4242", "wss://lh.example.org/weft"],
+            )];
+        }
+    });
+    sim.advance(Duration::from_secs(8));
+    // looked up, but no answer yet: no connection, and time goes on
+    assert!(sim.streams.is_empty());
+    let lookups = sim.nodes[1].lookups.lock().unwrap().clone();
+    let (id, name, port) = lookups.last().unwrap().clone();
+    assert_eq!((name.as_str(), port), ("lh.example.org", 443));
+    let now = sim.now;
+    sim.nodes[1].control.handle_resolved(
+        Resolved {
+            id,
+            result: Ok(vec![addr("10.0.0.1:443")]),
+        },
+        now,
+    );
+    sim.advance(Duration::from_secs(2));
+    assert_eq!(sim.tunnels(1, 0), 1);
+    assert!(matches!(path(&sim, 1, 0), Some(Endpoint::Stream(_))));
 }

@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::dataplane::{rx::RxStats, tx::TxStats};
+use crate::dataplane::{rx::RxStats, tx::TxStats, websocket::WebSocketStats};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
@@ -167,6 +167,8 @@ pub struct Counters {
     pub tun_errors: u64,
     pub conntrack: ConntrackCounters,
     pub handshakes: HandshakeCounters,
+    /// WebSocket connections (see docs/wire-format.md, WebSocket Paths).
+    pub websocket: WebSocketStats,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

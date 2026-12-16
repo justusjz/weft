@@ -398,9 +398,10 @@ fn dropped(status: &Status) -> (u64, u64) {
             .sum::<u64>()
     };
     let c = &status.counters;
+    let w = &c.websocket;
     (
-        sum(fields(&c.receive), RECEIVE_NOT_DROPS) + c.tun_errors,
-        sum(fields(&c.send), SEND_NOT_DROPS) + c.udp_errors,
+        sum(fields(&c.receive), RECEIVE_NOT_DROPS) + c.tun_errors + w.receive_dropped,
+        sum(fields(&c.send), SEND_NOT_DROPS) + c.udp_errors + w.send_dropped + w.queue_dropped,
     )
 }
 
@@ -422,6 +423,7 @@ pub fn counters(status: &Status) -> String {
             "TUN",
             named(&[("written", c.tun_written), ("errors", c.tun_errors)]),
         ),
+        ("WebSocket", fields(&c.websocket)),
         (
             "conntrack",
             named(&[

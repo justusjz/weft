@@ -518,6 +518,27 @@ impl HandshakeTransport {
         true
     }
 
+    /// Initiator: send message 1 to `endpoint` too, in full (a WebSocket
+    /// connection, opened because the others got no answer). Returns
+    /// `false` if it can't be added: it's there already, there are too
+    /// many, or the handshake is past message 1 or locked to an endpoint.
+    pub fn add_candidate(&mut self, endpoint: Endpoint) -> bool {
+        assert_eq!(self.role, Role::Initiator);
+        if self.has_endpoint(&endpoint)
+            || self.locked.is_some()
+            || self.paths.len() >= MAX_ENDPOINTS
+        {
+            return false;
+        }
+        let Some(outgoing) = self.outgoing.as_ref().filter(|o| o.message == 1) else {
+            return false;
+        };
+        let mut path = Path::new(endpoint, NO_TOKEN);
+        path.reset_queue(outgoing, true);
+        self.paths.push(path);
+        true
+    }
+
     /// Stop using `endpoint`, e.g. after a rejection from it, or because
     /// it failed a check. Returns how many endpoints are left.
     pub fn remove_endpoint(&mut self, endpoint: &Endpoint) -> usize {

@@ -1145,3 +1145,57 @@ fn small_message_1_goes_to_all_paths_in_full() {
     }
     assert_eq!(sent, [2, 2]);
 }
+
+/// A WebSocket connection added to an initiator's handshake gets message 1
+/// in full right away, even a large one that only the preferred paths get
+/// in full otherwise; not once the handshake is locked.
+#[test]
+fn candidates_get_message_1_in_full() {
+    let start = Instant::now();
+    let large = vec![1; FRAGMENT_PAYLOAD * (FULL_FRAGMENTS + 2)];
+    let stream = Endpoint::Stream(crate::dataplane::endpoint::StreamId(3));
+    let mut i = HandshakeTransport::initiator_with(
+        [7; 8],
+        large,
+        vec![r_addr()],
+        &[],
+        FRAGMENT_PAYLOAD,
+        Config::default(),
+        start,
+    );
+    while i.poll_transmit().is_some() {}
+    assert!(i.add_candidate(stream));
+    assert!(!i.add_candidate(stream), "only once");
+    let mut fragments = Vec::new();
+    while let Some((to, bytes)) = i.poll_transmit() {
+        assert_eq!(to, stream);
+        fragments.push(bytes);
+    }
+    assert_eq!(fragments.len(), FULL_FRAGMENTS + 2);
+    assert_eq!(i.endpoints().count(), 2);
+
+    let mut locked = HandshakeTransport::initiator(
+        [7; 8],
+        vec![1; 100],
+        vec![r_addr()],
+        Config::default(),
+        start,
+    );
+    while locked.poll_transmit().is_some() {}
+    let message_2 = Packet {
+        header: Header {
+            message: 2,
+            handshake_id: [7; 8],
+            token: [5; 16],
+        },
+        body: Body::Fragment {
+            index: 0,
+            count: 2,
+            payload: &[2; FRAGMENT_PAYLOAD],
+        },
+    }
+    .to_vec();
+    locked.handle_packet(r_addr(), &message_2, start);
+    assert!(locked.is_locked());
+    assert!(!locked.add_candidate(stream));
+}
