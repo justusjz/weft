@@ -25,7 +25,10 @@ use std::{
 use arc_swap::ArcSwapOption;
 use crossbeam_queue::ArrayQueue;
 
-use crate::dataplane::tunnel::{DataTunnel, TunnelId};
+use crate::{
+    controlplane::transport::ReassemblyBudget,
+    dataplane::tunnel::{DataTunnel, TunnelId},
+};
 
 const CHUNK_BITS: u32 = 12;
 const CHUNK_SIZE: usize = 1 << CHUNK_BITS;
@@ -55,6 +58,31 @@ pub struct EarlyPacket {
 struct EarlyQueue {
     packets: ArrayQueue<EarlyPacket>,
     bytes: AtomicUsize,
+    /// Where the queued bytes are also charged (the responders' budget):
+    /// anyone can start a handshake and fill its queue.
+    budget: Option<ReassemblyBudget>,
+}
+
+impl EarlyQueue {
+    /// The queued packets, their bytes given back: the budget carries
+    /// exactly the packets in the queue (a push that fails undoes itself),
+    /// so whoever takes a packet out gives its bytes back.
+    fn take(&self) -> Vec<EarlyPacket> {
+        let packets: Vec<EarlyPacket> = std::iter::from_fn(|| self.packets.pop()).collect();
+        let bytes = packets.iter().map(|p| p.datagram.len()).sum();
+        self.bytes.fetch_sub(bytes, Ordering::Relaxed);
+        if let Some(budget) = &self.budget {
+            budget.release_charged(bytes);
+        }
+        packets
+    }
+}
+
+impl Drop for EarlyQueue {
+    fn drop(&mut self) {
+        // pushed after `take_early`, while the map still handed it out
+        self.take();
+    }
 }
 
 impl Default for TunnelTable {
@@ -76,12 +104,14 @@ impl TunnelTable {
     /// `id`, but can only install the tunnel once message 3 arrived. Data
     /// the initiator sends right after message 3 can overtake it, so queue
     /// such data until then.
-    pub fn reserve_early(&self, id: TunnelId) {
+    /// What's queued is also charged to `budget`, if given.
+    pub fn reserve_early(&self, id: TunnelId, budget: Option<ReassemblyBudget>) {
         self.early.pin().insert(
             id,
             Arc::new(EarlyQueue {
                 packets: ArrayQueue::new(EARLY_PACKETS),
                 bytes: AtomicUsize::new(0),
+                budget,
             }),
         );
     }
@@ -93,25 +123,38 @@ impl TunnelTable {
         let Some(queue) = early.get(&id) else {
             return false;
         };
-        let reserved = queue.bytes.fetch_add(datagram.len(), Ordering::Relaxed);
-        if reserved + datagram.len() > EARLY_BYTES {
-            queue.bytes.fetch_sub(datagram.len(), Ordering::Relaxed);
+        let len = datagram.len();
+        let reserved = queue.bytes.fetch_add(len, Ordering::Relaxed);
+        if reserved + len > EARLY_BYTES {
+            queue.bytes.fetch_sub(len, Ordering::Relaxed);
             return false;
         }
-        queue
-            .packets
-            .push(EarlyPacket {
-                src,
-                datagram: datagram.to_vec(),
-            })
-            .is_ok()
+        if let Some(budget) = &queue.budget
+            && !budget.charge_bytes(len)
+        {
+            queue.bytes.fetch_sub(len, Ordering::Relaxed);
+            return false;
+        }
+        let packet = EarlyPacket {
+            src,
+            datagram: datagram.to_vec(),
+        };
+        if queue.packets.push(packet).is_err() {
+            queue.bytes.fetch_sub(len, Ordering::Relaxed);
+            if let Some(budget) = &queue.budget {
+                budget.release_charged(len);
+            }
+            return false;
+        }
+        true
     }
 
     /// Control thread only: end the reservation and return what was
     /// queued, in arrival order.
     pub fn take_early(&self, id: TunnelId) -> Vec<EarlyPacket> {
         match self.early.pin().remove(&id) {
-            Some(queue) => std::iter::from_fn(|| queue.packets.pop()).collect(),
+            // the map frees the queue only later: the bytes go back now
+            Some(queue) => queue.take(),
             None => Vec::new(),
         }
     }
@@ -358,7 +401,7 @@ mod tests {
         let src: Endpoint = "[::1]:1".parse::<std::net::SocketAddr>().unwrap().into();
         // not reserved: nothing is queued
         assert!(!table.push_early(id, src, b"x"));
-        table.reserve_early(id);
+        table.reserve_early(id, None);
         assert!(table.push_early(id, src, b"first"));
         assert!(table.push_early(id, src, b"second"));
         // another ID is unaffected
@@ -379,7 +422,7 @@ mod tests {
         let table = TunnelTable::new();
         let id = TunnelId::new(3, 0);
         let src: Endpoint = "[::1]:1".parse::<std::net::SocketAddr>().unwrap().into();
-        table.reserve_early(id);
+        table.reserve_early(id, None);
         let mut queued = 0;
         while table.push_early(id, src, &[0; 1500]) {
             queued += 1;
@@ -387,10 +430,30 @@ mod tests {
         // 32 packets would be 48000 bytes, which fits into 64 KiB
         assert_eq!(queued, EARLY_PACKETS);
         let id = TunnelId::new(4, 0);
-        table.reserve_early(id);
+        table.reserve_early(id, None);
         assert!(table.push_early(id, src, &[0; 60_000]));
         assert!(!table.push_early(id, src, &[0; 10_000]));
         assert!(table.push_early(id, src, &[0; 1_000]));
+    }
+
+    /// Queued bytes come from the responders' budget too, and go back
+    /// with the queue.
+    #[test]
+    fn early_queue_charges_the_budget() {
+        let table = TunnelTable::new();
+        let budget = ReassemblyBudget::new(5_000);
+        let src: Endpoint = "[::1]:1".parse::<std::net::SocketAddr>().unwrap().into();
+        let (a, b) = (TunnelId::new(3, 0), TunnelId::new(4, 0));
+        table.reserve_early(a, Some(budget.clone()));
+        table.reserve_early(b, Some(budget.clone()));
+        assert!(table.push_early(a, src, &[0; 3_000]));
+        assert!(!table.push_early(b, src, &[0; 3_000]));
+        assert!(table.push_early(b, src, &[0; 2_000]));
+        assert_eq!(budget.used(), 5_000);
+        assert_eq!(table.take_early(a).len(), 1);
+        assert_eq!(budget.used(), 2_000);
+        drop(table);
+        assert_eq!(budget.used(), 0);
     }
 
     #[test]

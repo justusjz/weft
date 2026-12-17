@@ -275,7 +275,9 @@ limits incomplete handshakes (recommended values in parentheses):
   messages 1 and 3 alike. What arrived of a message counts, not what its fragment count
   announces, so filling this takes sending that much, again whenever handshakes give up (64 MiB
   per 30 s, about 18 Mbit/s). Fragments that don't fit are dropped; a message 1 whose first
-  fragment doesn't fit starts nothing.
+  fragment doesn't fit starts nothing. What a responder keeps until message 3 counts too: its
+  copies of messages 1 and 2, and data that arrives for the tunnel before message 3. A complete
+  message 1 without room for that gets no message 2, like a fragment that doesn't fit.
 - Under load, i.e. while it demands tokens (from 1024), per source (16): an IPv4 address, or an
   IPv6 /64, since that is what a single host typically gets. The token proves the address, so
   this limits real senders. Not without load, since many honest nodes behind one NAT may

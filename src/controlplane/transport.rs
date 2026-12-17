@@ -142,7 +142,8 @@ fn max_fragments(max_message: usize) -> usize {
 /// from it: the responder's, which anyone can start. Only what arrived of
 /// messages that are still incomplete counts, not what they announce, so
 /// filling it takes sending that much (see "Responder Limits" in
-/// docs/wire-format.md).
+/// docs/wire-format.md). Responders also charge what they keep until
+/// message 3 (`try_charge`).
 #[derive(Clone, Debug)]
 pub struct ReassemblyBudget {
     limit: usize,
@@ -177,6 +178,39 @@ impl ReassemblyBudget {
 
     fn release(&self, bytes: usize) {
         self.used.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
+    /// Take `bytes`, if they fit, to give back with `release_charged`
+    /// (where a `BudgetCharge` can't be kept).
+    pub fn charge_bytes(&self, bytes: usize) -> bool {
+        self.charge(bytes)
+    }
+
+    pub fn release_charged(&self, bytes: usize) {
+        self.release(bytes);
+    }
+
+    /// Take `bytes` until the returned charge is dropped, if they fit:
+    /// for what a responder keeps besides reassembly (its copies of
+    /// messages 1 and 2, data that arrives before message 3).
+    pub fn try_charge(&self, bytes: usize) -> Option<BudgetCharge> {
+        self.charge(bytes).then(|| BudgetCharge {
+            budget: self.clone(),
+            bytes,
+        })
+    }
+}
+
+/// Bytes taken from a `ReassemblyBudget`, given back when dropped.
+#[derive(Debug)]
+pub struct BudgetCharge {
+    budget: ReassemblyBudget,
+    bytes: usize,
+}
+
+impl Drop for BudgetCharge {
+    fn drop(&mut self) {
+        self.budget.release(self.bytes);
     }
 }
 

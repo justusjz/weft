@@ -36,7 +36,7 @@ use crate::{
             Status,
         },
         token::TokenJar,
-        transport::{self, HandshakeTransport, MAX_ENDPOINTS, ReassemblyBudget},
+        transport::{self, BudgetCharge, HandshakeTransport, MAX_ENDPOINTS, ReassemblyBudget},
     },
     dataplane::{
         addressing::Routes,
@@ -528,6 +528,9 @@ struct Session {
     generation: u64,
     /// Initiator: whether it got a WebSocket path (or it was refused).
     websocket_added: bool,
+    /// Responder: its copies of messages 1 and 2, charged to the budget
+    /// until the session goes (see "Responder Limits").
+    charge: Option<BudgetCharge>,
 }
 
 struct TunnelInfo {
@@ -1566,6 +1569,7 @@ impl<'n, 'a> Control<'n, 'a> {
                 // set with message 1
                 generation: self.certificate_generation,
                 websocket_added: false,
+                charge: None,
             },
         );
         true
@@ -1622,8 +1626,28 @@ impl<'n, 'a> Control<'n, 'a> {
                         Some(id.raw())
                     },
                 );
+                // what the responder keeps until message 3: its copy of
+                // message 1, and message 2 twice (its own and the
+                // transport's). Without room, no message 2: dropped like a
+                // message 1 beyond the limits (the initiator tries again)
+                let charge = match &result {
+                    Ok((_, message_2)) => {
+                        let charge = self.budget.try_charge(data.len() + 2 * message_2.len());
+                        if charge.is_none() {
+                            if let Some(tunnel_id) = allocated {
+                                self.allocator.release(tunnel_id);
+                            }
+                            self.handshake_counters.refuse("responder memory full");
+                            self.sessions.remove(id);
+                            return;
+                        }
+                        charge
+                    }
+                    Err(_) => None,
+                };
                 match result {
                     Ok((state, message_2)) => {
+                        session.charge = charge;
                         let address = state.peer().tbs().address();
                         let wrong: Vec<Endpoint> = endpoints
                             .into_iter()
@@ -1636,7 +1660,8 @@ impl<'n, 'a> Control<'n, 'a> {
                         session.tunnel_id = allocated;
                         session.generation = self.certificate_generation;
                         if let Some(tunnel_id) = allocated {
-                            self.shared.table.reserve_early(tunnel_id);
+                            let budget = Some(self.budget.clone());
+                            self.shared.table.reserve_early(tunnel_id, budget);
                         }
                         session.transport.send(message_2, now);
                         for e in wrong {
@@ -1702,6 +1727,9 @@ impl<'n, 'a> Control<'n, 'a> {
                 let Some(state) = responder.take() else {
                     return;
                 };
+                // its copies go with the state (message 3 acknowledges
+                // message 2, which the transport needn't send again)
+                session.charge = None;
                 // the configuration may have changed since message 1 (see
                 // `reload`), e.g. the peer's certificate may be blocked now
                 let result = state.handle_message_3(data).and_then(|established| {
@@ -2165,6 +2193,7 @@ impl<'n, 'a> Control<'n, 'a> {
                 finished_at: None,
                 generation: self.certificate_generation,
                 websocket_added: false,
+                charge: None,
             },
         );
         let p = self.peers.entry(peer).or_default();

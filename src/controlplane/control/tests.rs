@@ -3492,6 +3492,55 @@ fn reassembly_memory_is_capped() {
     assert_eq!(sim.nodes[1].control.budget.used(), 0);
 }
 
+/// What a responder keeps until message 3 (its copies of messages 1 and 2)
+/// comes from the budget too: while it's held, and given back once the
+/// handshake ends. Without room for it, message 1 gets no answer, and the
+/// tunnel ID goes back.
+#[test]
+fn responder_copies_come_from_the_budget() {
+    let mut sim = Sim::pair();
+    let first = first_fragment(&mut sim);
+    let Packet {
+        body: Body::Fragment { count, .. },
+        ..
+    } = Packet::parse(&first).unwrap()
+    else {
+        unreachable!()
+    };
+    sim.drop = None;
+    // room for message 1's fragments, not for the copies as well
+    let reassembly = usize::from(count) * crate::controlplane::packet::FRAGMENT_PAYLOAD;
+    sim.nodes[1].control.budget = ReassemblyBudget::new(reassembly + 1000);
+    sim.advance(Duration::from_secs(2));
+    assert_eq!(sim.tunnels(0, 1), 0);
+    let control = &sim.nodes[1].control;
+    assert_eq!(control.budget.used(), 0);
+    assert!(
+        control
+            .handshake_counters
+            .refused
+            .contains_key("responder memory full")
+    );
+    assert!(control.sessions.values().all(|s| s.tunnel_id.is_none()));
+    // with room, the copies are charged while message 3 is awaited
+    sim.nodes[1].control.budget = ReassemblyBudget::new(64 << 20);
+    let budget = sim.nodes[1].control.budget.clone();
+    let charged = Arc::new(Mutex::new(0));
+    let peak = charged.clone();
+    sim.drop = Some(Box::new(move |from, wire, _| {
+        if let (1, Wire::Handshake(_)) = (from, wire) {
+            let mut peak = peak.lock().unwrap();
+            *peak = (*peak).max(budget.used());
+        }
+        false
+    }));
+    sim.advance(Duration::from_secs(5));
+    assert_eq!(sim.tunnels(0, 1), 1);
+    assert!(*charged.lock().unwrap() > reassembly);
+    sim.advance(Duration::from_secs(10));
+    assert_eq!(sim.nodes[1].control.budget.used(), 0);
+}
+
 /// Under load, each source (an IPv4 address, or an IPv6 /64) only gets 16
 /// incomplete handshakes, even with valid cookies.
 #[test]

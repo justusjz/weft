@@ -1531,7 +1531,7 @@ mod tests {
         // address the packet to a tunnel ID the responder reserved
         let reserved = TunnelId::new(5, 0);
         d[4..8].copy_from_slice(&reserved.raw().to_le_bytes());
-        s.table.reserve_early(reserved);
+        s.table.reserve_early(reserved, None);
         run(&mut s, endpoint(), &[d.clone()], None);
         assert_eq!((s.stats.early, s.stats.unknown_tunnel), (1, 0));
         assert!(captured(&s).is_empty());
