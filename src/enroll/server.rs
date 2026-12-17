@@ -735,6 +735,30 @@ impl<D: Directory> Server<D> {
         match pending.kind {
             Kind::New { name, platform } => {
                 let user_id = user.id.clone();
+                // one user can't take all of the network's addresses
+                let devices = self
+                    .devices
+                    .values()
+                    .filter(|d| !d.removed && d.user.as_ref() == Some(&user_id))
+                    .count();
+                if devices >= MAX_DEVICES_PER_USER {
+                    self.log(
+                        ctx.now,
+                        format!(
+                            "{} can't enroll {name}: already {devices} devices",
+                            user.display
+                        ),
+                    );
+                    return Answer::Error {
+                        error: ErrorCode::Denied,
+                        message: Some(format!(
+                            "You have {devices} devices already, the most allowed: remove one \
+                             first."
+                        )),
+                        time: None,
+                        retry_after: None,
+                    };
+                }
                 let groups = user.groups.clone();
                 let Some(id) = self.create_device(
                     name.clone(),
@@ -1004,7 +1028,13 @@ impl<D: Directory> Server<D> {
     ) -> Option<DeviceId> {
         let addresses = match addresses {
             Some(addresses) => addresses,
-            None => self.allocate()?,
+            None => {
+                let Some(addresses) = self.allocate(now) else {
+                    self.log(now, format!("no free address for {name}"));
+                    return None;
+                };
+                addresses
+            }
         };
         if !valid_addresses(&addresses) {
             return None;
@@ -1047,9 +1077,16 @@ impl<D: Directory> Server<D> {
         Some(id)
     }
 
-    /// One free address in each network: never one any device had, nor one
-    /// the settings name.
-    fn allocate(&self) -> Option<Vec<Prefix>> {
+    /// One free address in each network: none a device has, nor one the
+    /// settings name. A removed device's addresses become free once its
+    /// last certificate expired: nobody accepts them anymore.
+    fn allocate(&self, now: u64) -> Option<Vec<Prefix>> {
+        let taken: std::collections::HashSet<IpAddr> = self
+            .devices
+            .values()
+            .filter(|d| !d.removed || d.keys.iter().any(|&(_, until)| until >= now))
+            .flat_map(|d| d.addresses.iter().map(|a| a.addr()))
+            .collect();
         self.settings
             .networks
             .iter()
@@ -1062,14 +1099,7 @@ impl<D: Directory> Server<D> {
                         || settings.hosts.iter().any(|(a, _)| *a == mapped)
                         || settings.reserved.iter().any(|r| r.contains(addr))
                 };
-                let taken = |addr: IpAddr| {
-                    known(addr)
-                        || self
-                            .devices
-                            .values()
-                            .any(|d| d.addresses.iter().any(|a| a.addr() == addr))
-                };
-                let addr = hosts(*network).find(|&addr| !taken(addr))?;
+                let addr = hosts(*network).find(|&addr| !known(addr) && !taken.contains(&addr))?;
                 Prefix::new(addr, network.len())
             })
             .collect::<Option<Vec<_>>>()
@@ -1207,6 +1237,9 @@ fn renew_after(certificate: &Certificate) -> u64 {
 /// The keys a device's record keeps (for the blocklist once it's
 /// removed), newest first.
 const MAX_KEYS_PER_DEVICE: usize = 4;
+
+/// Devices a user may have at once (removed ones don't count).
+const MAX_DEVICES_PER_USER: usize = 16;
 
 /// A certificate, unless it would be too large (`MAX_CERTIFICATE_LEN`):
 /// with too many groups, say.
@@ -1366,16 +1399,27 @@ mod tests {
 
     /// Enroll by signing in as `user`; the device's first bundle.
     fn enroll(server: &mut Server<Fake>, key: &SigningKey, user_id: &str) -> SignedBundle {
+        let answer = enroll_at(server, key, user_id, 100);
+        let Answer::Ok { bundle } = answer else {
+            panic!("{answer:?}")
+        };
+        SignedBundle::decode(&bundle).unwrap()
+    }
+
+    /// Enroll by signing in as `user`, starting at `t`: the last answer.
+    fn enroll_at(server: &mut Server<Fake>, key: &SigningKey, user_id: &str, t: u64) -> Answer {
         let Answer::Pending {
             enrollment,
             url: Some(url),
-        } = send(server, key, None, enroll_body(), 100)
+        } = send(server, key, None, enroll_body(), t)
         else {
             panic!()
         };
         assert!(url.starts_with(URL));
-        let code = server.signed_in(&enrollment, user(user_id), 110).unwrap();
-        let answer = send(
+        let code = server
+            .signed_in(&enrollment, user(user_id), t + 10)
+            .unwrap();
+        send(
             server,
             key,
             None,
@@ -1383,12 +1427,70 @@ mod tests {
                 enrollment,
                 code: Some(code),
             },
-            120,
+            t + 20,
+        )
+    }
+
+    #[test]
+    fn users_have_a_limited_number_of_devices() {
+        let (mut server, _) = server();
+        for _ in 0..MAX_DEVICES_PER_USER {
+            enroll(&mut server, &SigningKey::generate(), "alice");
+        }
+        let answer = enroll_at(&mut server, &SigningKey::generate(), "alice", 100);
+        assert!(
+            matches!(
+                answer,
+                Answer::Error {
+                    error: ErrorCode::Denied,
+                    ..
+                }
+            ),
+            "{answer:?}"
         );
-        let Answer::Ok { bundle } = answer else {
-            panic!("{answer:?}")
+        // others still can, and alice once she removed one
+        enroll(&mut server, &SigningKey::generate(), "bob");
+        let id = *server
+            .devices()
+            .find(|(_, _, user, _)| *user == Some("alice"))
+            .unwrap()
+            .0;
+        server.remove(id, 130);
+        enroll(&mut server, &SigningKey::generate(), "alice");
+    }
+
+    /// A removed device's addresses are free again once its certificate
+    /// expired, and not before.
+    #[test]
+    fn removed_devices_free_their_addresses_once_expired() {
+        let (mut server, _) = server();
+        let address = |bundle: &SignedBundle| {
+            bundle
+                .bundle()
+                .network
+                .as_ref()
+                .unwrap()
+                .certificate
+                .tbs()
+                .address()
         };
-        SignedBundle::decode(&bundle).unwrap()
+        let first = enroll(&mut server, &SigningKey::generate(), "alice");
+        let id = *server.devices().next().unwrap().0;
+        server.remove(id, 130);
+        // still valid (certificates live 400 s here): another address
+        let Answer::Ok { bundle } = enroll_at(&mut server, &SigningKey::generate(), "bob", 200)
+        else {
+            panic!()
+        };
+        let second = SignedBundle::decode(&bundle).unwrap();
+        assert_ne!(address(&second), address(&first));
+        // expired: the same one
+        let Answer::Ok { bundle } = enroll_at(&mut server, &SigningKey::generate(), "carol", 1000)
+        else {
+            panic!()
+        };
+        let third = SignedBundle::decode(&bundle).unwrap();
+        assert_eq!(address(&third), address(&first));
     }
 
     fn check(bundle: &SignedBundle, anchor: &TrustAnchor, key: &SigningKey, serial: Option<u64>) {
