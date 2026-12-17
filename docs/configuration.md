@@ -323,13 +323,16 @@ Instead of getting certificates and keys to a node yourself, a node can enroll w
 server, which signs its certificate and sends it the network's configuration (see
 [enrollment.md](enrollment.md) for the protocol, and [enrollment-server.md](enrollment-server.md)
 for Weft's own server). The admin gives the user an invite, `weft://enroll?server=…`, and the
-user runs:
+user runs `weft enroll`, which asks for it:
 
 ```
-weft enroll 'weft://enroll?server=https%3A%2F%2Fweft.example.com&ca=sha256:…&code=…'
+$ weft enroll
+Invite: weft://enroll?server=https%3A%2F%2Fweft.example.com&ca=sha256:…&code=…
 ```
 
-`weft enroll` shows the server and the CA, generates the node's key (which never leaves the
+(Without a terminal it reads the invite from the first line of standard input. The invite can also
+be given as an argument, but then its one-time code is in the process list, which local users can
+read, for as long as `weft enroll` runs.) `weft enroll` shows the server and the CA, generates the node's key (which never leaves the
 machine), and enrolls: with the code in the invite, or by signing in, in a browser, and typing the
 code the server then shows back into the terminal. It stores the key and the server's signed
 bundle in a state directory, `/var/lib/weft` by default (`--state`; on Windows

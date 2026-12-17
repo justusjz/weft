@@ -188,7 +188,8 @@ if [ "$SCENARIO" = oidc ]; then
   wait $ENROLL || fail "enrolling by signing in: $(cat enroll.out)"
   grep -q "groups: staff\." enroll.out || fail "not the provider's groups: $(cat enroll.out)"
 else
-  inb "$BIN" enroll "$INVITE" --state "$WORK/dev" --yes
+  # the invite on standard input, not in argv (where local users see it)
+  echo "$INVITE" | inb "$BIN" enroll --state "$WORK/dev" --yes
 fi
 "$BIN" print "$WORK/dev/bundle" | head -4
 "$BIN" server devices --config server.toml

@@ -32,8 +32,10 @@ pub const DEFAULT_STATE: &str = if cfg!(windows) {
 
 #[derive(Args)]
 pub struct EnrollArgs {
-    /// The invite: weft://enroll?server=...
-    invite: String,
+    /// The invite: weft://enroll?server=... Better left out: then it's
+    /// asked for (or read from the first line of standard input), and its
+    /// one-time code stays out of the process list
+    invite: Option<String>,
     /// Where to keep the key and the network's configuration
     #[arg(long, default_value = DEFAULT_STATE)]
     state: PathBuf,
@@ -135,8 +137,28 @@ pub fn reauth(api: &str) -> io::Result<()> {
     }
 }
 
+/// The invite from standard input: asked for on a terminal, else the
+/// first line.
+fn read_invite() -> io::Result<String> {
+    if io::stdin().is_terminal() {
+        return ask("Invite: ");
+    }
+    let mut line = String::new();
+    if io::stdin().lock().read_line(&mut line)? == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "no invite: give it on standard input",
+        ));
+    }
+    Ok(line.trim().to_owned())
+}
+
 pub fn enroll(args: EnrollArgs) -> io::Result<()> {
-    let invite = Invite::parse(&args.invite).map_err(io::Error::other)?;
+    let text = match &args.invite {
+        Some(text) => text.clone(),
+        None => read_invite()?,
+    };
+    let invite = Invite::parse(&text).map_err(io::Error::other)?;
     if state::exists(&args.state) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
