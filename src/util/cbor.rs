@@ -423,6 +423,13 @@ impl<'a> Decoder<'a> {
     }
 
     fn value(&mut self, depth: usize) -> Option<Value<'a>> {
+        // what a header claims is only reserved up to a few items: each
+        // nesting level could otherwise reserve room for as many items as
+        // the rest of the input has bytes, before any of them is read
+        fn reserve(n: u64) -> usize {
+            const MAX_RESERVED: u64 = 64;
+            n.min(MAX_RESERVED) as usize
+        }
         let initial = *self.take(1)?.first()?;
         let (major, info) = (initial >> 5, initial & 0x1f);
         if major == MAJOR_SIMPLE {
@@ -449,7 +456,7 @@ impl<'a> Decoder<'a> {
                 if n > self.remaining() {
                     return None;
                 }
-                let mut items = Vec::with_capacity(n as usize);
+                let mut items = Vec::with_capacity(reserve(n));
                 for _ in 0..n {
                     items.push(self.value(depth + 1)?);
                 }
@@ -459,11 +466,11 @@ impl<'a> Decoder<'a> {
                 if n > self.remaining() / 2 {
                     return None;
                 }
-                let mut pairs = Vec::with_capacity(n as usize);
+                let mut pairs = Vec::with_capacity(reserve(n));
                 // each key's encoding, to find duplicates (and check the
                 // order): encodings are unique, so equal keys have equal
                 // bytes
-                let mut keys: Vec<&'a [u8]> = Vec::with_capacity(n as usize);
+                let mut keys: Vec<&'a [u8]> = Vec::with_capacity(reserve(n));
                 for _ in 0..n {
                     let start = self.pos;
                     let key = self.value(depth + 1)?;
