@@ -417,8 +417,10 @@ pub fn run(path: &Path) -> io::Result<()> {
             recv(check_results) -> result => {
                 let Ok((user, outcome)) = result else { break };
                 let now = now();
+                // a refused user: every device of theirs signs in again
                 if let Some(text) = server.directory_mut().checked(&user, outcome, now) {
                     server.note(now, text);
+                    server.require_reauth(&user, now);
                 }
             }
             recv(ticks) -> _ => {

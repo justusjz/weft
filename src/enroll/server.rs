@@ -776,24 +776,43 @@ impl<D: Directory> Server<D> {
 
     /// Whether the device's user may still be in the network (Config and
     /// Renew ask): the answer if not. Takes the user's current groups.
+    ///
+    /// Signing in again is per device: once the user has to, each of their
+    /// devices does, and only its own Reauth clears that. Signing in for
+    /// anything else (another device, say, or a link someone sent) admits
+    /// the user again, but no device that was told to sign in: a stolen
+    /// one stays out.
     fn check_user(&mut self, id: DeviceId, ctx: &Context) -> Option<Answer> {
         let user = self.devices[&id].user.clone()?;
         match self.directory.check(&user) {
-            Check::Allowed { groups } => {
+            Check::Allowed { groups } if !self.devices[&id].reauth => {
                 self.devices.get_mut(&id).unwrap().groups = groups;
                 None
             }
+            Check::Allowed { .. } => Some(Answer::Reauth {
+                url: self.settings.url.clone(),
+            }),
             Check::Reauth => {
-                let device = self.devices.get_mut(&id).unwrap();
-                if !device.reauth {
-                    device.reauth = true;
-                    let name = device.name.clone();
-                    self.log(ctx.now, format!("{name} has to sign in again"));
-                }
+                self.require_reauth(&user, ctx.now);
                 Some(Answer::Reauth {
                     url: self.settings.url.clone(),
                 })
             }
+        }
+    }
+
+    /// `user` has to sign in again (the directory says so): on each of
+    /// their devices, now, not only on those that ask while it does.
+    pub fn require_reauth(&mut self, user: &str, now: u64) {
+        let mut names = Vec::new();
+        for device in self.devices.values_mut() {
+            if device.user.as_deref() == Some(user) && !device.removed && !device.reauth {
+                device.reauth = true;
+                names.push(device.name.clone());
+            }
+        }
+        for name in names {
+            self.log(now, format!("{name} has to sign in again"));
         }
     }
 
@@ -1611,6 +1630,48 @@ mod tests {
             send(&mut server, &key, Some(&new_key), renew, 205),
             Answer::Ok { .. }
         ));
+    }
+
+    /// Signing in again is per device: signing in for anything else
+    /// (another device) admits the user, but doesn't let a device back in
+    /// that has to sign in; each one does that itself, including those
+    /// that didn't ask while the user had to.
+    #[test]
+    fn reauth_is_per_device() {
+        let (mut server, _) = server();
+        let laptop = SigningKey::generate();
+        let phone = SigningKey::generate();
+        enroll(&mut server, &laptop, "alice");
+        enroll(&mut server, &phone, "alice");
+        let config = || Body::Config { serial: 1 };
+        let reauth = Answer::Reauth { url: URL.into() };
+        server.directory.0 = false;
+        assert_eq!(send(&mut server, &laptop, None, config(), 200), reauth);
+        // alice signs in for something else: the directory admits her
+        server.directory.0 = true;
+        assert_eq!(send(&mut server, &laptop, None, config(), 210), reauth);
+        // the phone didn't ask while she had to, and has to all the same
+        assert_eq!(send(&mut server, &phone, None, config(), 210), reauth);
+        // the laptop signs in again: only the laptop is back
+        let Answer::Pending { enrollment, .. } =
+            send(&mut server, &laptop, None, Body::Reauth, 220)
+        else {
+            panic!()
+        };
+        let code = server.signed_in(&enrollment, user("alice"), 221).unwrap();
+        let collect = Body::Collect {
+            enrollment,
+            code: Some(code),
+        };
+        assert!(matches!(
+            send(&mut server, &laptop, None, collect, 222),
+            Answer::Ok { .. }
+        ));
+        assert!(!matches!(
+            send(&mut server, &laptop, None, config(), 230),
+            Answer::Reauth { .. }
+        ));
+        assert_eq!(send(&mut server, &phone, None, config(), 230), reauth);
     }
 
     #[test]

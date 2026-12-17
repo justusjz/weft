@@ -444,6 +444,11 @@ renew.
 Signing in again is tied to the device's key: only the device itself can do it. The server
 should check that the same user signed in as before.
 
+It is also per device. Once the user has to sign in again, every device of theirs has to,
+including those that didn't ask meanwhile, and only each device's own Reauth lets it back in.
+The user signing in for anything else (enrolling another device, or a link someone sent them)
+doesn't: otherwise a stolen device would be back as soon as its owner signed in anywhere.
+
 ## Alerts
 
 Enrolling a device is rare, so every enrollment is worth an alert. Stolen sign-in credentials can

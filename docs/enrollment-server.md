@@ -137,8 +137,8 @@ the provider with TLS 1.3 only, trusting the system's roots.
 Every `check_interval`, the server refreshes each user's token with the provider and reads
 userinfo again: new groups go into the next certificates. If the provider refuses the refresh, or
 the user no longer passes `allowed_groups` and `allowed_domains`, the user's devices have to sign
-in again (`weft reauth` on the device): until then, they get no new certificates and bundles, and
-drop out when their certificate expires. If the provider can't be reached, nothing changes. A
+in again (`weft reauth` on the device), each one for itself: until then, they get no new
+certificates and bundles, and drop out when their certificate expires. If the provider can't be reached, nothing changes. A
 provider that gives no refresh token can't be checked: then its users stay in until removed.
 
 Some providers, e.g. Microsoft Entra, put groups only into the ID token, not into userinfo: with
