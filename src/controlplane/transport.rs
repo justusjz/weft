@@ -49,6 +49,10 @@ pub struct Config {
     pub ack_delay: Duration,
     /// The handshake is abandoned if it isn't done after this long.
     pub give_up: Duration,
+    /// Initiator: how long message 2 may take once message 1 was
+    /// acknowledged, before the path that acknowledged it counts as bad
+    /// (see `stalled`).
+    pub answer_wait: Duration,
 }
 
 impl Default for Config {
@@ -60,6 +64,7 @@ impl Default for Config {
             max_rto: Duration::from_secs(4),
             ack_delay: Duration::from_millis(10),
             give_up: Duration::from_secs(30),
+            answer_wait: Duration::from_secs(10),
         }
     }
 }
@@ -444,6 +449,10 @@ pub struct HandshakeTransport {
     sent_size: usize,
     /// Where incoming messages' memory comes from (the responder's).
     budget: Option<ReassemblyBudget>,
+    /// Initiator: when message 1 was fully acknowledged.
+    first_acked: Option<Instant>,
+    /// Initiator: the path we gave up on (see `stalled`).
+    stalled: Option<Endpoint>,
 }
 
 impl HandshakeTransport {
@@ -467,6 +476,8 @@ impl HandshakeTransport {
             failed: false,
             sent_size: FRAGMENT_PAYLOAD,
             budget: None,
+            first_acked: None,
+            stalled: None,
         }
     }
 
@@ -667,6 +678,29 @@ impl HandshakeTransport {
 
     pub fn has_failed(&self) -> bool {
         self.failed
+    }
+
+    /// Initiator: the path the handshake failed on, if it was locked to
+    /// one that acknowledged message 1 but brought no message 2 within
+    /// `answer_wait`, while there were other paths to try. ACKs cost
+    /// nothing to forge, and anyone at a candidate address (a stale one,
+    /// say) sees the handshake's ID: so a candidate could otherwise win
+    /// the lock and hold the handshake until it gives up, attempt after
+    /// attempt. The owner tries the others without it.
+    pub fn stalled(&self) -> Option<Endpoint> {
+        self.stalled
+    }
+
+    /// When the locked path counts as stalled (see `stalled`), if it may.
+    fn stall_deadline(&self) -> Option<Instant> {
+        let waiting = self.role == Role::Initiator
+            && !self.done
+            && self.incoming[1].is_none()
+            && self.locked.is_some()
+            && self.paths.len() > 1;
+        self.first_acked
+            .filter(|_| waiting)
+            .map(|at| at + self.config.answer_wait)
     }
 
     /// Bytes stored of messages that are still being received (complete
@@ -1017,10 +1051,10 @@ impl HandshakeTransport {
     fn complete_outgoing(&mut self, now: Instant) {
         self.sample_rtt(now);
         self.rto = self.base_rto;
-        if let Some(outgoing) = self.outgoing.take()
-            && outgoing.message == 3
-        {
-            self.done = true;
+        match self.outgoing.take() {
+            Some(outgoing) if outgoing.message == 3 => self.done = true,
+            Some(outgoing) if outgoing.message == 1 => self.first_acked = Some(now),
+            _ => {}
         }
         for path in &mut self.paths {
             path.queue.clear();
@@ -1033,7 +1067,11 @@ impl HandshakeTransport {
         if self.failed {
             return;
         }
-        if !self.done && now >= self.started + self.config.give_up {
+        let stalled = self.stall_deadline().is_some_and(|at| now >= at);
+        if stalled {
+            self.stalled = self.locked.map(|l| self.paths[l].endpoint);
+        }
+        if stalled || (!self.done && now >= self.started + self.config.give_up) {
             self.failed = true;
             self.outgoing = None;
             self.ack_timer = None;
@@ -1071,7 +1109,10 @@ impl HandshakeTransport {
         let give_up = (!self.done).then_some(self.started + self.config.give_up);
         let ack = self.ack_timer.map(|(_, deadline)| deadline);
         let retransmit = self.outgoing.as_ref().map(|o| o.deadline);
-        [give_up, ack, retransmit].into_iter().flatten().min()
+        [give_up, ack, retransmit, self.stall_deadline()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// The next packet to send and where to, if any.

@@ -1311,3 +1311,69 @@ fn candidates_get_message_1_in_full() {
     assert!(locked.is_locked());
     assert!(!locked.add_candidate(stream));
 }
+
+/// A candidate that acknowledges message 1 and then stays quiet doesn't
+/// hold the handshake until it gives up: after `answer_wait`, it fails
+/// on that path, which the owner then leaves out.
+#[test]
+fn a_quiet_acknowledger_is_given_up() {
+    let start = Instant::now();
+    let config = Config::default();
+    let mut i = HandshakeTransport::initiator(
+        [7; 8],
+        vec![1; 100],
+        vec![r_addr(), r_relay()],
+        config.clone(),
+        start,
+    );
+    while i.poll_transmit().is_some() {}
+    let ack = Packet {
+        header: Header {
+            message: 1,
+            handshake_id: [7; 8],
+            token: [5; 16],
+        },
+        body: Body::Ack {
+            count: 1,
+            bitmap: &[1],
+        },
+    }
+    .to_vec();
+    i.handle_packet(r_relay(), &ack, start);
+    assert_eq!(i.endpoint(), Some(r_relay()));
+    let deadline = start + config.answer_wait;
+    assert_eq!(i.next_deadline(), Some(deadline));
+    i.handle_timeout(deadline - Duration::from_millis(1));
+    assert!(!i.has_failed());
+    i.handle_timeout(deadline);
+    assert!(i.has_failed());
+    assert_eq!(i.stalled(), Some(r_relay()));
+
+    // with message 2 on its way, or no other path, it waits as before
+    for endpoints in [vec![r_addr(), r_relay()], vec![r_relay()]] {
+        let two = endpoints.len() == 2;
+        let mut i =
+            HandshakeTransport::initiator([7; 8], vec![1; 100], endpoints, config.clone(), start);
+        while i.poll_transmit().is_some() {}
+        i.handle_packet(r_relay(), &ack, start);
+        if two {
+            let fragment = Packet {
+                header: Header {
+                    message: 2,
+                    handshake_id: [7; 8],
+                    token: [5; 16],
+                },
+                body: Body::Fragment {
+                    index: 0,
+                    count: 3,
+                    payload: &[2; FRAGMENT_PAYLOAD],
+                },
+            }
+            .to_vec();
+            i.handle_packet(r_relay(), &fragment, start);
+        }
+        i.handle_timeout(start + config.answer_wait);
+        assert!(!i.has_failed());
+        assert_eq!(i.stalled(), None);
+    }
+}
