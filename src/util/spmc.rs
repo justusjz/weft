@@ -36,19 +36,19 @@ use std::{mem::MaybeUninit, sync::atomic::Ordering};
 
 use crossbeam_utils::CachePadded;
 
+/// The `Arc` the queue comes in (`bounded`): loom's in the models, so
+/// that users name it as `spmc::Arc` and compile in both.
+#[cfg(loom)]
+pub use loom::sync::Arc;
 #[cfg(loom)]
 use loom::{
     cell::UnsafeCell,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64},
-    },
+    sync::atomic::{AtomicBool, AtomicU64},
 };
 #[cfg(not(loom))]
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicU64},
-};
+pub use std::sync::Arc;
+#[cfg(not(loom))]
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 /// `std`'s `UnsafeCell` with the interface of loom's, which checks every
 /// access in the models against the others.

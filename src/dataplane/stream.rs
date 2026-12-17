@@ -169,8 +169,8 @@ impl<'a> StreamSender<'a> {
 
 /// The thread's end: all senders' queues.
 pub struct StreamReceiver<'a> {
-    queues: Vec<Arc<spmc::Queue<Output<'a>>>>,
-    commands: Arc<spmc::Queue<StreamCommand>>,
+    queues: Vec<spmc::Arc<spmc::Queue<Output<'a>>>>,
+    commands: spmc::Arc<spmc::Queue<StreamCommand>>,
     /// Where `try_recv` looks first, round robin.
     next: usize,
     pub doorbell: Arc<Doorbell>,
