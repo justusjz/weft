@@ -318,6 +318,11 @@ const MAX_PUNCHES: usize = 1024;
 /// and handshake packets (see `Control::run`).
 const EVENTS_PER_ROUND: usize = 1024;
 const HANDSHAKES_PER_ROUND: usize = 64;
+const ERRORS_PER_ROUND: usize = 16;
+
+/// The channel for ICMP errors (see `Control::run`): routers repeat them
+/// for every datagram that's too big, so a few in flight are enough.
+pub const ERRORS_CAPACITY: usize = 64;
 
 /// Incomplete responder sessions for handshakes through a relay: per sender
 /// the relay names, and per relay (see "Relayed Handshakes" in
@@ -1025,21 +1030,23 @@ impl<'n, 'a> Control<'n, 'a> {
         ticks(now.saturating_duration_since(self.shared.epoch))
     }
 
-    /// Handle events, handshake packets, reloads and timers until a channel
-    /// is closed. Events (control messages and tunnel requests) come first:
-    /// a flood of handshake packets, which anyone can send, only delays
-    /// other handshakes. Each round handles at most a channel's worth of
-    /// events and a batch of handshake packets, so neither can starve the
-    /// other.
+    /// Handle events, handshake packets, ICMP errors, reloads and timers
+    /// until a channel is closed. Events (control messages, limited per
+    /// tunnel, and our own requests) come first. Handshake packets and ICMP
+    /// errors, which anyone can send, have channels of their own: a flood
+    /// of them only delays others of their kind. Each round handles at most
+    /// a channel's worth of events and a batch of each of the others, so
+    /// none can starve the rest.
     pub fn run(
         mut self,
         events: Receiver<ControlEvent>,
         handshakes: Receiver<ControlEvent>,
+        errors: Receiver<ControlEvent>,
         commands: Receiver<Command>,
         mut dns_replies: Receiver<DnsReply>,
     ) {
         loop {
-            self.round(&events, &handshakes);
+            self.round(&events, &handshakes, &errors);
             let timeout = self
                 .next_deadline()
                 .saturating_duration_since(Instant::now());
@@ -1049,6 +1056,10 @@ impl<'n, 'a> Control<'n, 'a> {
                     Err(_) => return,
                 },
                 recv(handshakes) -> event => match event {
+                    Ok(event) => self.handle_event(event, Instant::now()),
+                    Err(_) => return,
+                },
+                recv(errors) -> event => match event {
                     Ok(event) => self.handle_event(event, Instant::now()),
                     Err(_) => return,
                 },
@@ -1107,11 +1118,19 @@ impl<'n, 'a> Control<'n, 'a> {
     }
 
     /// Handle what's waiting, in priority order (see `run`), then timers.
-    fn round(&mut self, events: &Receiver<ControlEvent>, handshakes: &Receiver<ControlEvent>) {
+    fn round(
+        &mut self,
+        events: &Receiver<ControlEvent>,
+        handshakes: &Receiver<ControlEvent>,
+        errors: &Receiver<ControlEvent>,
+    ) {
         for event in events.try_iter().take(EVENTS_PER_ROUND) {
             self.handle_event(event, Instant::now());
         }
         for event in handshakes.try_iter().take(HANDSHAKES_PER_ROUND) {
+            self.handle_event(event, Instant::now());
+        }
+        for event in errors.try_iter().take(ERRORS_PER_ROUND) {
             self.handle_event(event, Instant::now());
         }
         self.handle_timeouts(Instant::now());

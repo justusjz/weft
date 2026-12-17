@@ -145,7 +145,9 @@ pub struct UdpInput<'n, 'a> {
     pipeline: &'n Pipeline<'a>,
     producer: PipelineProducer<'a>,
     work: work_queue::Sender<Work<'n, 'a>>,
-    control: Sender<ControlEvent>,
+    /// ICMP errors for the control thread, in a channel of their own (see
+    /// `Control::run`).
+    errors: Sender<ControlEvent>,
     stop: &'n Stop,
     /// For waiting on the socket, once we first do.
     readiness: Option<Readiness>,
@@ -183,7 +185,7 @@ impl<'n, 'a> UdpInput<'n, 'a> {
         pipeline: &'n Pipeline<'a>,
         producer: PipelineProducer<'a>,
         work: work_queue::Sender<Work<'n, 'a>>,
-        control: Sender<ControlEvent>,
+        errors: Sender<ControlEvent>,
         stop: &'n Stop,
     ) -> UdpInput<'n, 'a> {
         UdpInput {
@@ -192,7 +194,7 @@ impl<'n, 'a> UdpInput<'n, 'a> {
             pipeline,
             producer,
             work,
-            control,
+            errors,
             stop,
             readiness: None,
             bufs: [const { None }; RECV_BATCH],
@@ -224,7 +226,7 @@ impl<'n, 'a> UdpInput<'n, 'a> {
                 let event = err.as_ref().and_then(|err| too_big(err, quote));
                 if let Some(event) = event {
                     // never wait for the control thread
-                    let _ = self.control.try_send(event);
+                    let _ = self.errors.try_send(event);
                 }
             }
         }

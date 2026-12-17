@@ -1197,6 +1197,15 @@ deliver to it (see Path MTU).
 
 ReportAck is a lighthouse's answer to a Report it kept (see Lighthouses).
 
+Control messages may be lost like any datagram, so every exchange that needs an answer repeats
+(Reports, Queries, Probe rounds); none relies on a single message. Receivers use that to stay
+fair: a peer is authenticated, but could still send control messages (or Probes) at line rate,
+more than a node handles, and crowd out everyone else's. So a receiver should limit what each
+tunnel may cause; Weft allows 64 control messages and Probes at once per tunnel, and 250 more per
+second, which honest peers stay far below, and drops the rest before handling them. What anyone
+can send (handshake packets, ICMP errors) waits in queues of its own, so a flood of it delays
+only more of the same.
+
 A message is malformed (and dropped) if a field its type needs is missing or has the wrong
 encoding. Senders put at most 8 entries into a list (32 into `members`); receivers use the first
 8 (32), and ignore any further entries without looking at them, so that a later version can raise

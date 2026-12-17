@@ -72,6 +72,8 @@ crate::util::counters::counters! {
         pub wrong_destination: u64,
         /// Unknown inner packet type, or IPv4 (not routable yet).
         pub unsupported: u64,
+        /// Control messages and Probes dropped: the control channel was full,
+        /// or the tunnel over its budget (see `DataTunnel::control_budget`).
         pub control_dropped: u64,
         /// Output buffer pool exhausted or output full.
         pub no_space: u64,
@@ -338,7 +340,7 @@ pub(crate) fn handle_datagram(
                 src,
                 seq,
             };
-            if ctx.control.try_send(event).is_err() {
+            if !tunnel.control_budget(tick) || ctx.control.try_send(event).is_err() {
                 ctx.stats.control_dropped += 1;
             }
             return Ok(());
@@ -389,6 +391,10 @@ fn deliver(
         2 => relay(tunnel, first, payload, ce, output, gro, ctx),
         3 => pass_on_fragment(tunnel, payload, ce, output, gro, ctx),
         1 if first == 0x10 => {
+            if !tunnel.control_budget(ctx.tick) {
+                ctx.stats.control_dropped += 1;
+                return;
+            }
             let event = ControlEvent::Message {
                 tunnel: tunnel.id().raw(),
                 message: payload[1..].to_vec(),
@@ -1339,6 +1345,20 @@ mod tests {
                 message: vec![0xa0, 0, 0, 0, 0, 0, 0]
             }
         );
+    }
+
+    #[test]
+    fn a_peer_cant_flood_the_control_channel() {
+        let mut s = setup();
+        // all in one tick: a burst gets through, the rest is dropped here
+        let mut events = 0;
+        for _ in 0..20 {
+            let d: Vec<Vec<u8>> = (0..5).map(|_| seal(&s, &[0x10, 0xa0])).collect();
+            run(&mut s, endpoint(), &d, None);
+            events += s.control_rx.try_iter().count();
+        }
+        assert_eq!(events, 64);
+        assert_eq!(s.stats.control_dropped, 100 - 64);
     }
 
     /// An IPv4 packet (protocol 253, for experiments) with a valid header

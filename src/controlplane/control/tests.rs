@@ -3577,11 +3577,11 @@ fn handshakes_per_source_are_capped_under_load() {
     );
 }
 
-/// A flood of handshake packets doesn't crowd out control messages and
-/// tunnel requests: they have their own channel, and each round of the
-/// control thread only takes a batch of handshake packets.
+/// A flood of handshake packets or ICMP errors doesn't crowd out control
+/// messages and tunnel requests: they have channels of their own, and
+/// each round of the control thread only takes a batch of each.
 #[test]
-fn events_come_before_handshake_packets() {
+fn events_come_before_handshake_packets_and_errors() {
     let mut sim = Sim::pair();
     let node = &mut sim.nodes[0];
     let filler = || ControlEvent::Handshake {
@@ -3589,18 +3589,27 @@ fn events_come_before_handshake_packets() {
         packet: vec![1, 0, 0],
     };
     while node.shared.handshakes.try_send(filler()).is_ok() {}
+    let (errors_tx, errors) = crossbeam_channel::bounded(ERRORS_CAPACITY);
+    let forged = || ControlEvent::TooBig {
+        dst: "198.51.100.1:4242".parse().unwrap(),
+        mtu: 600,
+        quote: vec![],
+        local: false,
+    };
+    while errors_tx.try_send(forged()).is_ok() {}
     let peer = sim.nodes[1].overlay;
     let node = &mut sim.nodes[0];
     node.shared
         .control
         .try_send(ControlEvent::NeedTunnel { overlay: peer })
         .unwrap();
-    node.control.round(&node.events, &node.handshakes);
+    node.control.round(&node.events, &node.handshakes, &errors);
     // the tunnel request got through, and was handled in the first round
     let peer = &node.control.peers[&peer];
     assert!(!peer.initiating.is_empty());
-    // and handshake packets only in a batch
+    // and the others only in a batch
     assert_eq!(node.handshakes.len(), 1024 - HANDSHAKES_PER_ROUND);
+    assert_eq!(errors.len(), ERRORS_CAPACITY - ERRORS_PER_ROUND);
 }
 
 /// The initiator side: A connects to B through R, and only accepts answers

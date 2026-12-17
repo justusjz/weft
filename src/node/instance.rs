@@ -377,6 +377,8 @@ impl Prepared {
         let pending_pool = BufferPool::new(PENDING_BUFFERS, RECV_BUF_SIZE);
         let (control_tx, control_rx) = bounded(1024);
         let (handshakes_tx, handshakes_rx) = bounded(1024);
+        // ICMP errors, which anyone can send, in a channel of their own
+        let (errors_tx, errors_rx) = bounded(crate::controlplane::control::ERRORS_CAPACITY);
         let addresses = &identity.certificate.tbs().addresses;
         let shared = Shared {
             table: TunnelTable::new(),
@@ -496,7 +498,7 @@ impl Prepared {
                         pipeline,
                         producer,
                         work_txs.next().expect("a work queue per input"),
-                        shared.control.clone(),
+                        errors_tx.clone(),
                         &stop,
                     );
                     thread::Builder::new()
@@ -611,7 +613,13 @@ impl Prepared {
                 thread::Builder::new()
                     .name("control".into())
                     .spawn_scoped(scope, move || {
-                        control.run(control_rx, handshakes_rx, commands_rx, dns_replies)
+                        control.run(
+                            control_rx,
+                            handshakes_rx,
+                            errors_rx,
+                            commands_rx,
+                            dns_replies,
+                        )
                     })?;
                 control_running = true;
 

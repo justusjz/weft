@@ -59,6 +59,11 @@ pub fn is_zero(bytes: &[u8]) -> bool {
     bytes.iter().all(|&b| b == 0)
 }
 
+/// Control events a tunnel's peer may cause at once, and more per tick
+/// (100 ms: 250 per second), see `DataTunnel::control_budget`.
+const CONTROL_BURST: u64 = 64;
+const CONTROL_PER_TICK: u64 = 25;
+
 /// A local tunnel ID: the lower `INDEX_BITS` select a slot in the tunnel
 /// table, the upper `GENERATION_BITS` change whenever a slot is reused, so
 /// late packets for a previous tunnel in the same slot are recognized
@@ -242,6 +247,10 @@ pub struct DataTunnel {
     /// path MTU discovery found it (0: unknown). Reset when the endpoint
     /// moves to another path.
     path_limit: AtomicU32,
+    /// How many more control events the peer may cause (see
+    /// `control_budget`): the tick of the last refill, shifted left by 16,
+    /// and the tokens left.
+    control_tokens: AtomicU64,
     /// The firewall rules for the peer. Changes when the rules are
     /// reloaded.
     rules: ArcSwap<PeerRules>,
@@ -301,6 +310,7 @@ impl DataTunnel {
             segments: params.segments.into(),
             endpoint: ArcSwap::from_pointee(params.endpoint),
             path_limit: AtomicU32::new(0),
+            control_tokens: AtomicU64::new(CONTROL_BURST),
             rules: ArcSwap::from_pointee(params.rules),
             send: CachePadded::new(SendState {
                 key: algorithm.key(&params.send_key),
@@ -552,6 +562,35 @@ impl DataTunnel {
     /// Record that a packet was received at `tick`; `data` is false for
     /// keepalives. Only writes if the tick changed, so workers don't keep
     /// invalidating each other's cache line.
+    /// Whether the peer may cause another control event (a control message
+    /// or a Probe for the control thread) at `tick`. Peers are
+    /// authenticated, but one could still send them at line rate and crowd
+    /// out everyone else's in the control channel; so each tunnel gets a
+    /// token bucket: `CONTROL_BURST` at once, `CONTROL_PER_TICK` more per
+    /// tick. Honest peers stay far below it.
+    pub fn control_budget(&self, tick: u64) -> bool {
+        let mut state = self.control_tokens.load(Ordering::Relaxed);
+        loop {
+            let (last, tokens) = (state >> 16, state & 0xffff);
+            let refill = tick.saturating_sub(last).saturating_mul(CONTROL_PER_TICK);
+            let tokens = tokens.saturating_add(refill).min(CONTROL_BURST);
+            if tokens == 0 {
+                return false;
+            }
+            // another worker's tick may be a little behind
+            let new = (tick.max(last) << 16) | (tokens - 1);
+            match self.control_tokens.compare_exchange_weak(
+                state,
+                new,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(current) => state = current,
+            }
+        }
+    }
+
     pub fn touch_rx(&self, tick: u64, data: bool) {
         self.rx_activity.touch(tick, data);
     }
@@ -646,6 +685,24 @@ fn touch(timestamp: &AtomicU64, tick: u64) {
 mod tests {
     use super::*;
     use crate::dataplane::endpoint::UdpEndpoint;
+
+    #[test]
+    fn control_events_have_a_budget() {
+        let (a, _) = pair();
+        let tick = 1000;
+        // a burst, then nothing more in the same tick
+        assert!((0..CONTROL_BURST).all(|_| a.control_budget(tick)));
+        assert!(!a.control_budget(tick));
+        // a tick refills some, not more than that
+        let taken = (0..1000).take_while(|_| a.control_budget(tick + 1)).count();
+        assert_eq!(taken as u64, CONTROL_PER_TICK);
+        // an older tick (another worker's) refills nothing
+        assert!(!a.control_budget(tick));
+        // after a long pause, a full burst again, never more
+        let later = tick + 1_000_000;
+        let taken = (0..1000).take_while(|_| a.control_budget(later)).count();
+        assert_eq!(taken as u64, CONTROL_BURST);
+    }
 
     const A: TunnelId = TunnelId(0x0010_0001); // generation 1, index 1
     const B: TunnelId = TunnelId(0x0020_0002); // generation 2, index 2

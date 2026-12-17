@@ -156,6 +156,7 @@ pub fn run(args: Args) -> io::Result<()> {
     let mut work_txs = work_txs.into_iter();
     let (control_tx, control_rx) = bounded(1024);
     let (handshakes_tx, handshakes_rx) = bounded(1024);
+    let (errors_tx, _errors_rx) = bounded(crate::controlplane::control::ERRORS_CAPACITY);
 
     // the single static tunnel, with the same fixed ID on both sides
     let id = TunnelId::new(1, 0);
@@ -217,7 +218,7 @@ pub fn run(args: Args) -> io::Result<()> {
             pipeline,
             producer,
             work_txs.next().expect("a work queue per input"),
-            shared.control.clone(),
+            errors_tx.clone(),
             stop,
         );
         thread::Builder::new()
