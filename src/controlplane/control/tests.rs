@@ -5202,3 +5202,32 @@ fn punches_have_a_budget() {
     control.scan(now + Duration::from_secs(60));
     assert!(control.punches_from.is_empty() && control.punches_to.is_empty());
 }
+
+/// A lighthouse's Answer that names a node for an address only counts
+/// while that node's certificate is unknown, and the handshake drops it if
+/// the certificate lacks the address: else a lighthouse could make any
+/// node stand in for a relay we name by such an address.
+#[test]
+fn answers_cant_alias_an_address_a_certificate_lacks() {
+    let mut sim = Sim::pair();
+    sim.send(0, 1, b"hello");
+    sim.advance(Duration::from_secs(1));
+    let node = sim.nodes[1].overlay;
+    let lighthouse: Ipv6Addr = "fd00::99".parse().unwrap();
+    let relay: Ipv6Addr = "fd00::77".parse().unwrap();
+    let control = &mut sim.nodes[0].control;
+    let now = sim.now;
+    control.lookups.insert(
+        relay,
+        Lookup {
+            deadline: now + Duration::from_secs(10),
+            next_query: now + Duration::from_secs(10),
+            relayed: false,
+            unknown_to: BTreeSet::new(),
+            waiting: false,
+        },
+    );
+    control.handle_answer(lighthouse, relay, node, vec![], vec![], now);
+    assert_eq!(control.resolve(relay), relay);
+    assert!(control.lookups.contains_key(&relay));
+}

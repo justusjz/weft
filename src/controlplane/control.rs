@@ -4175,6 +4175,28 @@ impl<'n, 'a> Control<'n, 'a> {
         now: Instant,
     ) {
         if node != overlay && self.lookups.contains_key(&overlay) {
+            // a lighthouse's word only, until the node's certificate shows
+            // the address (`learn_aliases` drops the alias at the handshake
+            // otherwise): with a tunnel up, we have the certificate already.
+            // Else a lighthouse could make another node stand in for a
+            // relay or lighthouse we name by such an address
+            if self
+                .shared
+                .table
+                .with_overlay(&node, |t| {
+                    !t.addresses().iter().any(|&a| to_mapped(a) == overlay)
+                })
+                .unwrap_or(false)
+            {
+                crate::limited!(
+                    log::Level::Warn,
+                    lighthouse:% = lighthouse.to_canonical(),
+                    addr:% = overlay.to_canonical(),
+                    node:% = node.to_canonical();
+                    "lighthouse named a node for an address its certificate doesn't have"
+                );
+                return;
+            }
             // we asked for another of the node's addresses: from now on,
             // it's handled by its overlay address
             self.add_alias(overlay, node);
