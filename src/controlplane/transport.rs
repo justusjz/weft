@@ -76,6 +76,14 @@ pub const FULL_FRAGMENTS: usize = 2;
 /// The amplification factor allowed before the initiator proved its address.
 const AMPLIFICATION_FACTOR: u64 = 3;
 
+/// Most copies of a message's fragments sent on one path: a safety net
+/// above what the retransmission timer allows (about 10 within the
+/// give-up time). Besides the timer, only acknowledgements that show
+/// progress send fragments, at most once per timeout (see `handle_ack`),
+/// so what any path gets is bounded by our own schedule, whatever
+/// arrives, spoofed or not.
+const MAX_COPIES: u64 = 16;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Initiator,
@@ -107,6 +115,8 @@ struct Outgoing {
     retransmitted: bool,
     /// How often the retransmission timeout expired.
     timeouts: u32,
+    /// The last retransmission an acknowledgement triggered.
+    last_round: Option<Instant>,
 }
 
 impl Outgoing {
@@ -123,6 +133,7 @@ impl Outgoing {
             sent_at: now,
             retransmitted: false,
             timeouts: 0,
+            last_round: None,
         }
     }
 
@@ -336,6 +347,12 @@ struct Path {
     first_only: bool,
     // amplification limit (responder only)
     received_bytes: u64,
+    /// Payload bytes of the current outgoing message sent here (see
+    /// `MAX_COPIES`).
+    fragment_bytes: u64,
+    /// Initiator: a COOKIE restarted message 1 here already (see
+    /// `handle_cookie`).
+    cookie_restarted: bool,
     sent_bytes: u64,
     validated: bool,
 }
@@ -350,6 +367,8 @@ impl Path {
             acks: VecDeque::new(),
             first_only: false,
             received_bytes: 0,
+            fragment_bytes: 0,
+            cookie_restarted: false,
             sent_bytes: 0,
             validated: false,
         }
@@ -361,6 +380,7 @@ impl Path {
         let count = usize::from(outgoing.count);
         self.queued = vec![false; count];
         self.queue.clear();
+        self.fragment_bytes = 0;
         if all {
             self.requeue_unacked(outgoing);
         }
@@ -768,7 +788,19 @@ impl HandshakeTransport {
                 }
             }
             Role::Initiator => {
-                if matches!(packet.body, Body::Fragment { .. } | Body::Ack { .. }) {
+                // an ACK only counts as an answer if it's for the message
+                // we're sending (an old one could lock onto a stale path)
+                let current_ack = |count: u16| {
+                    self.outgoing
+                        .as_ref()
+                        .is_some_and(|o| o.message == header.message && o.count == count)
+                };
+                let answer = match packet.body {
+                    Body::Fragment { .. } => true,
+                    Body::Ack { count, .. } => current_ack(count),
+                    _ => false,
+                };
+                if answer {
                     // tokens are fixed once message 2 arrives, so that a
                     // forged packet can't change them later
                     if self.incoming[1].is_none() {
@@ -914,13 +946,25 @@ impl HandshakeTransport {
             return;
         }
         self.sample_rtt(now);
-        if progress {
-            // the path works again: drop the backoff
-            self.rto = self.base_rto;
+        if !progress {
+            // Acknowledgements cost nothing to forge (a peer, or anyone who
+            // spoofs a candidate's address): one that shows nothing new
+            // sends nothing, else they'd pull a flood towards wherever
+            // they name. The gaps go when the timer expires.
+            return;
         }
-        // retransmit the gaps right away
+        // the path works again: drop the backoff, and retransmit the gaps
+        // now (one lost fragment needn't wait for the timeout), but at
+        // most once per retransmission timeout. A forged ACK that claims
+        // progress only stops fragments from being sent; together with
+        // `MAX_COPIES`, what a path gets stays bounded
+        self.rto = self.base_rto;
         let rto = self.rto;
         let outgoing = self.outgoing.as_mut().unwrap();
+        if outgoing.last_round.is_some_and(|at| now < at + rto) {
+            return;
+        }
+        outgoing.last_round = Some(now);
         outgoing.retransmitted = true;
         outgoing.deadline = now + rto;
         for i in self.sending() {
@@ -941,6 +985,12 @@ impl HandshakeTransport {
             return;
         }
         self.paths[p].token = header.token;
+        // a COOKIE is easy to spoof as well: only the first one on a path
+        // sends message 1 there again, later ones only change the token
+        if self.paths[p].cookie_restarted {
+            return;
+        }
+        self.paths[p].cookie_restarted = true;
         // the responder kept nothing: everything goes again
         let rto = self.rto;
         let outgoing = self.outgoing.as_mut().unwrap();
@@ -1090,9 +1140,13 @@ impl HandshakeTransport {
             },
         }
         .to_vec();
-        if !path.within_budget(self.role, bytes.len()) {
+        let payload = outgoing.fragment(index).len() as u64;
+        if !path.within_budget(self.role, bytes.len())
+            || path.fragment_bytes + payload > MAX_COPIES * outgoing.data.len() as u64
+        {
             return None;
         }
+        path.fragment_bytes += payload;
         path.queue.pop_front();
         path.queued[usize::from(index)] = false;
         Some(bytes)

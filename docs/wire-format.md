@@ -120,15 +120,28 @@ responder as an acknowledgement.
 ### Sending and Retransmission
 
 The sender sends all fragments of a message at once, and keeps it until it is fully acknowledged.
-When it receives an acknowledgement with missing fragments, it retransmits those immediately.
-If a message isn't fully acknowledged within the retransmission timeout, all fragments that
-weren't acknowledged yet are retransmitted, and the timeout is doubled.
+When it receives an acknowledgement that shows progress (fragments it didn't know to be received
+yet) but still lacks some, it retransmits the missing ones right away, at most once per
+retransmission timeout. If a message isn't fully acknowledged within the retransmission timeout,
+all fragments that weren't acknowledged yet are retransmitted, and the timeout is doubled.
+
+Acknowledgements without progress trigger nothing. Otherwise anyone who can put packets on a path
+(an on-path attacker, or a relay) could make a side resend a whole message for every small
+acknowledgement it replays, many times the bytes it sends itself, towards the peer. Since an
+acknowledgement can show progress only once per fragment, and progress rounds are at most one per
+timeout, a message's fragments go out on a path only a bounded number of times. As a safety net,
+a sender also stops sending a message on a path once it has sent 16 times its size there (the
+timer schedule above allows about 10 copies within the 30 s a handshake may take).
 
 Before the first answer, a large message 1 goes in full only to the preferred candidates, and
 retransmissions to the other candidates repeat only fragment 0 (see Endpoints). Once the
 initiator locks to an endpoint, all fragments still missing go there. A `COOKIE` doesn't lock
 (see Tokens); the initiator repeats there what it had sent to that candidate, with the new token:
-all fragments to a preferred candidate, fragment 0 to the others.
+all fragments to a preferred candidate, fragment 0 to the others. It does so at most once per
+candidate, so that replayed or forged cookies can't make it resend message 1 again and again; later
+cookies only update the token. Only a fragment of message 2, or an acknowledgement of the current
+message 1 with its fragment count, locks the initiator to an endpoint; a stale or mismatched
+acknowledgement doesn't.
 
 The receiver sends an acknowledgement once a message is incomplete and no new fragment of it has
 arrived for a short time (recommended: 10 ms). When it receives fragments of a message it has

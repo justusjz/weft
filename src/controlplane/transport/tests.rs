@@ -436,9 +436,79 @@ fn spoofed_acks_are_ignored() {
         r.poll_transmit().is_none(),
         "spoofed ACK triggered a retransmission"
     );
-    // the real initiator's ACK does
+    // the real initiator's ACK that shows nothing new doesn't either: the
+    // timer does
     r.handle_packet(i_addr(), &ack([9; 16]), start);
+    assert!(r.poll_transmit().is_none());
+    r.handle_timeout(start + Config::default().initial_rto);
     assert!(r.poll_transmit().is_some());
+}
+
+/// However many acknowledgements arrive, with valid tokens or spoofed
+/// from a candidate's address, they don't make us send more: ones without
+/// progress send nothing, and those with progress at most one round per
+/// timeout, which only shrinks. The timer and `MAX_COPIES` bound the rest.
+#[test]
+fn acknowledgements_pull_no_floods() {
+    let start = Instant::now();
+    let mut r = HandshakeTransport::responder(
+        [7; 8],
+        Config::default(),
+        ReassemblyBudget::new(usize::MAX),
+        start,
+    );
+    r.add_endpoint(i_addr(), [9; 16]);
+    let msg1 = Packet {
+        header: Header {
+            message: 1,
+            handshake_id: [7; 8],
+            token: [9; 16],
+        },
+        body: Body::Fragment {
+            index: 0,
+            count: 1,
+            payload: &[1; 1000],
+        },
+    }
+    .to_vec();
+    assert!(r.handle_packet(i_addr(), &msg1, start).is_some());
+    // message 2 of 30 fragments, all sent once
+    r.send(vec![2; 30 * FRAGMENT_PAYLOAD], start);
+    let mut sent = 0;
+    while r.poll_transmit().is_some() {
+        sent += 1;
+    }
+    assert_eq!(sent, 30);
+    let ack = |bitmap: &[u8]| {
+        Packet {
+            header: Header {
+                message: 2,
+                handshake_id: [7; 8],
+                token: [9; 16],
+            },
+            body: Body::Ack { count: 30, bitmap },
+        }
+        .to_vec()
+    };
+    // a thousand ACKs claiming nothing arrived: nothing goes
+    for _ in 0..1000 {
+        r.handle_packet(i_addr(), &ack(&[0; 4]), start);
+    }
+    assert!(r.poll_transmit().is_none());
+    // ACKs with progress, one more fragment each, all at once: one round
+    // of what's missing
+    let mut sent = 0;
+    for n in 1..30usize {
+        let mut bitmap = [0u8; 4];
+        for i in 0..n {
+            bitmap[i / 8] |= 1 << (i % 8);
+        }
+        r.handle_packet(i_addr(), &ack(&bitmap), start + Duration::from_millis(1));
+        while r.poll_transmit().is_some() {
+            sent += 1;
+        }
+    }
+    assert_eq!(sent, 29);
 }
 
 #[test]
@@ -988,6 +1058,48 @@ fn cookies_dont_lock_and_only_affect_their_path() {
     assert_eq!(to, r_relay());
     assert_eq!(Packet::parse(&bytes).unwrap().header.token, [5; 16]);
     assert!(i.poll_transmit().is_none());
+    // a COOKIE is easy to spoof: later ones only change the token, and
+    // send nothing again
+    for t in 6..100u8 {
+        let mut again = Packet::parse(&cookie).unwrap();
+        again.header.token = [t; 16];
+        i.handle_packet(r_relay(), &again.to_vec(), start);
+        assert!(i.poll_transmit().is_none());
+    }
+}
+
+/// Only an acknowledgement of the message we're sending is an answer that
+/// locks the initiator onto a path.
+#[test]
+fn only_current_acks_lock() {
+    let start = Instant::now();
+    let mut i = HandshakeTransport::initiator(
+        [7; 8],
+        vec![1; 100],
+        vec![r_addr(), r_relay()],
+        Config::default(),
+        start,
+    );
+    while i.poll_transmit().is_some() {}
+    let ack = |message, count| {
+        Packet {
+            header: Header {
+                message,
+                handshake_id: [7; 8],
+                token: [5; 16],
+            },
+            body: Body::Ack {
+                count,
+                bitmap: &[0],
+            },
+        }
+        .to_vec()
+    };
+    i.handle_packet(r_relay(), &ack(2, 1), start);
+    i.handle_packet(r_relay(), &ack(1, 3), start);
+    assert!(!i.is_locked());
+    i.handle_packet(r_addr(), &ack(1, 1), start);
+    assert!(i.is_locked());
 }
 
 #[test]
