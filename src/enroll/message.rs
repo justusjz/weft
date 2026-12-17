@@ -997,9 +997,14 @@ fn decode_network(f: &Fields) -> Option<Network> {
             Some(text.to_owned())
         })?;
         if let Some(url) = optional(&h, "websocket", Value::as_text)? {
+            // only TLS: a plain ws:// URL would let the server point
+            // devices at any host (see docs/enrollment.md, Bundles)
             let Ok(HostAddr::WebSocket(_)) = HostAddr::parse(url) else {
                 return None;
             };
+            if !url.starts_with("wss://") {
+                return None;
+            }
             endpoints.push(url.to_owned());
         }
         Some((address(h.get("address")?)?, endpoints))
@@ -1541,6 +1546,20 @@ mod tests {
             host.get("websocket").unwrap().as_text(),
             Some("wss://lh.example.org/weft")
         );
+    }
+
+    /// A bundle with a plain `ws://` URL is malformed.
+    #[test]
+    fn bundles_carry_only_tls_websocket_urls() {
+        let (ca_key, anchor) = ca();
+        let key = SigningKey::generate();
+        let mut b = bundle(&ca_key, &anchor, key.public_key(), 5);
+        b.network.as_mut().unwrap().hosts = vec![(
+            "fd00::1".parse().unwrap(),
+            vec!["ws://10.0.0.1:8080/admin".to_string()],
+        )];
+        // issue() decodes what it signed, as a device would
+        assert!(SignedBundle::issue(b, &ca_key).is_err());
     }
 
     #[test]

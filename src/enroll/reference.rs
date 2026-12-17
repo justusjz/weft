@@ -200,7 +200,14 @@ impl ServerConfig {
                 for endpoint in endpoints {
                     let entry =
                         HostAddr::parse(endpoint).map_err(|e| invalid(format!("hosts: {e}")))?;
-                    urls += usize::from(matches!(entry, HostAddr::WebSocket(_)));
+                    if matches!(entry, HostAddr::WebSocket(_)) {
+                        if !endpoint.starts_with("wss://") {
+                            return Err(invalid(format!(
+                                "hosts: {endpoint:?}: devices only take wss:// URLs"
+                            )));
+                        }
+                        urls += 1;
+                    }
                 }
                 if urls > 1 {
                     return Err(invalid(format!(
