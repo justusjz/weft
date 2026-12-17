@@ -45,6 +45,9 @@ pub const MAX_TO_PARENT: usize = 2 << 20;
 /// From the parent to the node.
 #[derive(Debug)]
 pub enum ToNode {
+    /// The first message: lock memory (or not), before the keys arrive
+    /// with `Start` or `Wait`.
+    Protect { lock_memory: bool },
     /// Run. The handles come with it: the TUN device's queues, then the
     /// UDP sockets, then the WebSocket listener (if `Start::websocket`),
     /// then the local API's listener.
@@ -123,10 +126,16 @@ impl Loaded {
     /// The parent's side: read the configuration file, the files it refers
     /// to and `SystemInfo`. Also returns the configuration, with the files
     /// read.
-    pub fn read(path: &Path) -> io::Result<(Loaded, Config)> {
+    /// `before_files` runs once the configuration is parsed, before any
+    /// file it refers to is read: to lock memory before reading keys.
+    pub fn read(
+        path: &Path,
+        before_files: impl FnOnce(&Config) -> io::Result<()>,
+    ) -> io::Result<(Loaded, Config)> {
         let context = |e: String| invalid(format!("{}: {e}", path.display()));
         let text = files::read_secret(path)?;
         let mut config = Config::parse(&text).map_err(context)?;
+        before_files(&config)?;
         config.finish_renewal();
         let mut read = Vec::new();
         config.read_files(|file| {
@@ -221,6 +230,9 @@ impl Message for ToNode {
             ToNode::Reloaded(result) => message("reloaded", error_field(result)),
             ToNode::Stored(result) => message("stored", error_field(result)),
             ToNode::Stop => message("stop", []),
+            ToNode::Protect { lock_memory } => {
+                message("protect", [("lock_memory", (*lock_memory).into())])
+            }
         })
     }
 
@@ -252,6 +264,12 @@ impl Message for ToNode {
             "stop" => {
                 strict(value, &["type"])?;
                 ToNode::Stop
+            }
+            "protect" => {
+                let f = strict(value, &["type", "lock_memory"])?;
+                ToNode::Protect {
+                    lock_memory: f.get("lock_memory")?.as_bool()?,
+                }
             }
             _ => return None,
         })
@@ -561,6 +579,8 @@ mod tests {
         }
         for message in [
             ToNode::Stop,
+            ToNode::Protect { lock_memory: true },
+            ToNode::Protect { lock_memory: false },
             ToNode::ReloadAnswer(Ok(())),
             ToNode::ReloadAnswer(Err("busy".into())),
             ToNode::Reloaded(Ok(())),
@@ -631,7 +651,7 @@ mod tests {
         for name in ["a.crt", "a.key", "ca.crt"] {
             std::fs::write(dir.join(name), format!("text of {name}")).unwrap();
         }
-        let (loaded, config) = Loaded::read(&dir.join("weft.toml")).unwrap();
+        let (loaded, config) = Loaded::read(&dir.join("weft.toml"), |_| Ok(())).unwrap();
         assert_eq!(loaded.config.0.as_str(), text);
         assert_eq!(loaded.files.len(), 3);
         assert_eq!(config.ca[0].read().unwrap(), "text of ca.crt");
@@ -644,6 +664,6 @@ mod tests {
         );
         // no host names: nothing from the system
         assert!(loaded.system.hosts.is_empty());
-        assert!(Loaded::read(&dir.join("weft.toml")).is_err());
+        assert!(Loaded::read(&dir.join("weft.toml"), |_| Ok(())).is_err());
     }
 }

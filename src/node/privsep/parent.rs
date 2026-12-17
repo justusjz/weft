@@ -45,11 +45,13 @@ enum Asked {
 
 /// Run the parent, until the node exits.
 pub fn run(config_path: &Path) -> io::Result<()> {
-    let (loaded, config) = Loaded::read(config_path)?;
-    logging::set_level(config.log_level);
+    // the parent reads keys, too: memory is locked before (an inline key
+    // is in the configuration itself, read just before)
+    let (loaded, config) = Loaded::read(config_path, |config| {
+        logging::set_level(config.log_level);
+        protect_memory(config.lock_memory, false)
+    })?;
     warn_if_readable(config_path, &config);
-    // it reads keys, too
-    protect_memory(config.lock_memory, false)?;
     if config.sandbox == crate::node::config::Sandbox::Log {
         log::warn!(
             "seccomp only logs system calls outside the allowlist (sandbox = \"log\"), instead \
@@ -73,7 +75,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
         if !wait_for_certificate(&config, loaded)? {
             return Ok(());
         }
-        Loaded::read(config_path)?
+        Loaded::read(config_path, |_| Ok(()))?
     } else {
         (loaded, config)
     };
@@ -102,6 +104,18 @@ pub fn run(config_path: &Path) -> io::Result<()> {
     let mut child = spawn_node(theirs, &mut ours)
         .map_err(|e| io::Error::new(e.kind(), format!("can't start the node: {e}")))?;
     let link = Link::new(ours);
+    // before the keys: the node locks its memory first
+    let protect = ToNode::Protect {
+        lock_memory: config.lock_memory,
+    };
+    if let Err(e) = link.send(&protect, &[]) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::new(
+            e.kind(),
+            format!("can't start the node: {e}"),
+        ));
+    }
     let start = ToNode::Start(Box::new(Start {
         loaded,
         tun: TunInfo {
@@ -360,6 +374,18 @@ fn wait_for_certificate(config: &crate::node::config::Config, loaded: Loaded) ->
     let mut child = spawn_node(theirs, &mut ours)
         .map_err(|e| io::Error::new(e.kind(), format!("can't start the node: {e}")))?;
     let link = Link::new(ours);
+    // before the keys: the node locks its memory first
+    let protect = ToNode::Protect {
+        lock_memory: config.lock_memory,
+    };
+    if let Err(e) = link.send(&protect, &[]) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::new(
+            e.kind(),
+            format!("can't start the node: {e}"),
+        ));
+    }
     if let Err(e) = link.send(&ToNode::Wait(Box::new(loaded)), &[channel::borrow(&api)]) {
         let _ = child.kill();
         let _ = child.wait();
@@ -455,7 +481,7 @@ fn reload(
     replies: &Receiver<Result<(), String>>,
     device: &DeviceSettings,
 ) -> Result<(), String> {
-    let (loaded, config) = Loaded::read(config_path).map_err(|e| e.to_string())?;
+    let (loaded, config) = Loaded::read(config_path, |_| Ok(())).map_err(|e| e.to_string())?;
     warn_if_readable(config_path, &config);
     // an answer that came too late for an earlier reload
     while replies.try_recv().is_ok() {}

@@ -51,6 +51,15 @@ fn run_node() -> io::Result<()> {
     // started as /proc/self/exe: called "exe" otherwise
     #[cfg(target_os = "linux")]
     let _ = nix::sys::prctl::set_name(c"weft");
+    // memory first, then the keys (the parent warned already if memory
+    // isn't locked)
+    match link.recv::<ToNode>(MAX_TO_NODE)? {
+        Some((ToNode::Protect { lock_memory }, fds)) if fds.is_empty() => {
+            protect_memory(lock_memory, true)?;
+        }
+        Some(_) => return Err(invalid("the parent didn't start with Protect")),
+        None => return Err(invalid("the parent went away")),
+    }
     let (start, fds) = match link.recv::<ToNode>(MAX_TO_NODE)? {
         Some((ToNode::Start(start), fds)) => (*start, fds),
         Some((ToNode::Wait(loaded), fds)) => return wait(&link, *loaded, fds),
@@ -104,8 +113,6 @@ fn run_node() -> io::Result<()> {
         )),
         None => None,
     };
-    // the parent warned already if memory isn't locked
-    protect_memory(config.lock_memory, true)?;
     let (sandbox, lock_memory) = (config.sandbox, config.lock_memory);
     let mut connect = config.websocket_ports();
     connect.extend(agent.as_ref().and_then(Agent::server).map(|(_, port)| port));
@@ -228,7 +235,6 @@ fn wait(link: &Link, loaded: Loaded, fds: Vec<OwnedHandle>) -> io::Result<()> {
         &https::system_roots()?,
         crate::node::enrollment_lookup(&config, &loaded.system),
     );
-    protect_memory(config.lock_memory, true)?;
     let connect: Vec<u16> = agent.server().map(|(_, port)| port).into_iter().collect();
     enter_sandbox(config.sandbox, config.lock_memory, &connect, false)?;
     drop((config, loaded));
@@ -361,8 +367,8 @@ fn serve(
                 node.stop();
                 return;
             }
-            ToNode::Start(_) | ToNode::Wait(_) => {
-                log::error!("the parent sent Start twice, stopping");
+            ToNode::Start(_) | ToNode::Wait(_) | ToNode::Protect { .. } => {
+                log::error!("the parent sent Start or Protect twice, stopping");
                 node.stop();
                 return;
             }
