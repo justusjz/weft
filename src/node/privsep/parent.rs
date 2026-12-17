@@ -6,6 +6,7 @@
 
 use std::{
     io,
+    net::SocketAddr,
     path::Path,
     process::ExitStatus,
     sync::atomic::{AtomicBool, Ordering},
@@ -15,7 +16,7 @@ use std::{
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 
-use super::{Link, Loaded, MAX_TO_PARENT, Start, ToNode, ToParent, TunInfo};
+use super::{Link, Loaded, MAX_TO_PARENT, Requester, Start, ToNode, ToParent, TunInfo, tcp_ports};
 use crate::{
     dataplane::{udp::bind_sockets, websocket},
     enroll::{message::SignedBundle, state},
@@ -211,12 +212,14 @@ pub fn run(config_path: &Path) -> io::Result<()> {
                     })
             });
         let enrollment = config.enrollment.as_deref();
+        let ports = tcp_ports(&config);
         let result = spawned.and_then(|_| {
             serve(
                 link,
                 &reloads_tx,
                 &replies_tx,
                 enrollment,
+                &ports,
                 stopping,
                 &removed,
             )
@@ -299,6 +302,7 @@ fn serve(
     reloads: &Sender<Asked>,
     replies: &Sender<Result<(), String>>,
     enrollment: Option<&Path>,
+    ports: &[u16],
     stopping: &AtomicBool,
     removed: &AtomicBool,
 ) -> io::Result<()> {
@@ -336,8 +340,69 @@ fn serve(
                     let _ = reloads.try_send(Asked::Enrollment);
                 }
             }
+            ToParent::Connect {
+                requester,
+                id,
+                addr,
+            } => connect_for(link, ports, requester, id, addr)?,
         }
     }
+}
+
+/// Open a TCP connection for the node (see `ToParent::Connect`), and send
+/// it the socket, still connecting: we don't wait for it, the node does.
+/// Only to `ports`: the node may be compromised.
+fn connect_for(
+    link: &Link,
+    ports: &[u16],
+    requester: Requester,
+    id: u64,
+    addr: SocketAddr,
+) -> io::Result<()> {
+    let socket = if ports.contains(&addr.port()) {
+        connect(addr)
+    } else {
+        crate::limited!(
+            log::Level::Warn,
+            addr:% = addr;
+            "the node asked for a TCP connection to a port it doesn't use, refused"
+        );
+        Err(io::Error::other(format!(
+            "port {} isn't allowed",
+            addr.port()
+        )))
+    };
+    let (result, fds) = match &socket {
+        Ok(socket) => (Ok(()), vec![channel::borrow_socket(socket)]),
+        Err(e) => (Err(e.to_string()), Vec::new()),
+    };
+    let answer = ToNode::Connected {
+        requester,
+        id,
+        result,
+    };
+    link.send(&answer, &fds)
+}
+
+/// A non-blocking TCP connection to `addr`, under way.
+#[cfg(unix)]
+fn connect(addr: SocketAddr) -> io::Result<std::net::TcpStream> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_nonblocking(true)?;
+    match socket.connect(&addr.into()) {
+        Ok(()) => {}
+        Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+        Err(e) => return Err(e),
+    }
+    Ok(socket.into())
+}
+
+/// The node connects itself on Windows (see `node::connector`).
+#[cfg(not(unix))]
+fn connect(_addr: SocketAddr) -> io::Result<std::net::TcpStream> {
+    Err(io::Error::other("not supported on this system"))
 }
 
 /// Store what an enrolled node's thread sends (a bundle checked again: the
@@ -413,6 +478,7 @@ fn wait_for_certificate(config: &crate::node::config::Config, loaded: Loaded) ->
     let stopping = AtomicBool::new(false);
     let signals_handle = signals.handle();
     let enrollment = config.enrollment.as_deref();
+    let ports = tcp_ports(config);
     let result = thread::scope(|scope| {
         let link = &link;
         let stopping = &stopping;
@@ -429,7 +495,7 @@ fn wait_for_certificate(config: &crate::node::config::Config, loaded: Loaded) ->
                         }
                     }
                 });
-        let result = spawned.and_then(|_| serve_waiting(link, enrollment));
+        let result = spawned.and_then(|_| serve_waiting(link, enrollment, &ports));
         link.close();
         signals_handle.close();
         result
@@ -452,7 +518,7 @@ fn wait_for_certificate(config: &crate::node::config::Config, loaded: Loaded) ->
 
 /// The waiting node's messages, until a valid certificate is stored (then
 /// it's told to stop), the device was removed, or the node is gone.
-fn serve_waiting(link: &Link, enrollment: Option<&Path>) -> io::Result<Waited> {
+fn serve_waiting(link: &Link, enrollment: Option<&Path>, ports: &[u16]) -> io::Result<Waited> {
     loop {
         let Some((message, fds)) = link.recv::<ToParent>(MAX_TO_PARENT)? else {
             return Ok(Waited::Gone);
@@ -483,6 +549,11 @@ fn serve_waiting(link: &Link, enrollment: Option<&Path>) -> io::Result<Waited> {
                 link.send(&ToNode::Stop, &[])?;
                 return Ok(waited);
             }
+            ToParent::Connect {
+                requester,
+                id,
+                addr,
+            } => connect_for(link, ports, requester, id, addr)?,
         }
     }
 }
@@ -517,4 +588,47 @@ fn wait(child: &mut Child, kill: bool) -> io::Result<ExitStatus> {
         let _ = child.kill();
     }
     child.wait()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::node::privsep::MAX_TO_NODE;
+
+    /// The parent connects for the node, to its ports only, and hands over
+    /// the socket while it's connecting.
+    #[test]
+    fn connects_for_the_node_to_its_ports_only() {
+        let (parent, node) = Channel::test_pair();
+        let (parent, node) = (Link::new(parent), Link::new(node));
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        connect_for(&parent, &[addr.port()], Requester::WebSocket, 5, addr).unwrap();
+        let (answer, fds) = node.recv::<ToNode>(MAX_TO_NODE).unwrap().unwrap();
+        assert!(matches!(
+            answer,
+            ToNode::Connected {
+                requester: Requester::WebSocket,
+                id: 5,
+                result: Ok(())
+            }
+        ));
+        let [fd] = <[_; 1]>::try_from(fds).unwrap();
+        let stream = channel::tcp_stream(fd);
+        let (accepted, _) = server.accept().unwrap();
+        assert_eq!(accepted.peer_addr().unwrap(), stream.local_addr().unwrap());
+        // another port: refused, without a socket
+        let other: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        connect_for(&parent, &[addr.port()], Requester::Enrollment, 6, other).unwrap();
+        let (answer, fds) = node.recv::<ToNode>(MAX_TO_NODE).unwrap().unwrap();
+        assert!(fds.is_empty());
+        assert!(matches!(
+            answer,
+            ToNode::Connected {
+                requester: Requester::Enrollment,
+                id: 6,
+                result: Err(_)
+            }
+        ));
+    }
 }

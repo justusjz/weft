@@ -68,6 +68,41 @@ pub enum ToNode {
     Stored(Result<(), String>),
     /// Stop (send Close to the peers), and exit.
     Stop,
+    /// The answer to `ToParent::Connect`: on success, the socket comes
+    /// with it, still connecting.
+    Connected {
+        requester: Requester,
+        id: u64,
+        result: Result<(), String>,
+    },
+}
+
+/// Who in the node asked for a TCP connection (see `ToParent::Connect`),
+/// so that the answer finds its way back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Requester {
+    /// The WebSocket thread: a connection to a relay or lighthouse (or the
+    /// proxy in front of them).
+    WebSocket,
+    /// The enrollment thread: a connection to the enrollment server.
+    Enrollment,
+}
+
+impl Requester {
+    fn name(self) -> &'static str {
+        match self {
+            Requester::WebSocket => "websocket",
+            Requester::Enrollment => "enrollment",
+        }
+    }
+
+    fn from_value(value: &Value) -> Option<Requester> {
+        match value.as_text()? {
+            "websocket" => Some(Requester::WebSocket),
+            "enrollment" => Some(Requester::Enrollment),
+            _ => None,
+        }
+    }
 }
 
 /// From the node to the parent.
@@ -87,6 +122,14 @@ pub enum ToParent {
     /// store it, answer with `Stored`, and reload (or stop the node if it
     /// says the device was removed).
     StoreBundle(Vec<u8>),
+    /// Open a TCP connection to `addr`, and answer with `Connected`. The
+    /// node can't connect itself (see `sandbox`); the parent only connects
+    /// to the ports the node may use.
+    Connect {
+        requester: Requester,
+        id: u64,
+        addr: SocketAddr,
+    },
 }
 
 /// What `ToNode::Start` says besides `Loaded`.
@@ -171,6 +214,22 @@ impl Loaded {
     }
 }
 
+/// The TCP ports the node may connect to (see `ToParent::Connect`): its
+/// WebSocket URLs' (or their proxy's), and an enrolled node's enrollment
+/// server's.
+pub fn tcp_ports(config: &Config) -> Vec<u16> {
+    let mut ports = config.websocket_ports();
+    if let Some(enrolled) = &config.enrolled
+        && let Some((_, port)) =
+            crate::enroll::message::server_host_port(&enrolled.bundle.bundle().server)
+    {
+        ports.push(port);
+    }
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
 /// A text that may hold a key, wiped when dropped. Decoded right from the
 /// received message (itself wiped) into an allocation of its size, so that
 /// no copies are left behind.
@@ -233,6 +292,16 @@ impl Message for ToNode {
             ToNode::Protect { lock_memory } => {
                 message("protect", [("lock_memory", (*lock_memory).into())])
             }
+            ToNode::Connected {
+                requester,
+                id,
+                result,
+            } => message(
+                "connected",
+                [("requester", requester.name().into()), ("id", (*id).into())]
+                    .into_iter()
+                    .chain(error_field(result)),
+            ),
         })
     }
 
@@ -271,6 +340,14 @@ impl Message for ToNode {
                     lock_memory: f.get("lock_memory")?.as_bool()?,
                 }
             }
+            "connected" => {
+                let f = strict(value, &["type", "requester", "id", "error"])?;
+                ToNode::Connected {
+                    requester: Requester::from_value(f.get("requester")?)?,
+                    id: f.get("id")?.as_uint()?,
+                    result: result_from(f)?,
+                }
+            }
             _ => return None,
         })
     }
@@ -286,6 +363,18 @@ impl Message for ToParent {
             ToParent::StoreBundle(bundle) => {
                 message("store_bundle", [("bundle", Value::Bytes(bundle.into()))])
             }
+            ToParent::Connect {
+                requester,
+                id,
+                addr,
+            } => message(
+                "connect",
+                [
+                    ("requester", requester.name().into()),
+                    ("id", (*id).into()),
+                    ("addr", addr.to_string().into()),
+                ],
+            ),
         })
     }
 
@@ -308,6 +397,14 @@ impl Message for ToParent {
             "store_bundle" => {
                 let f = strict(value, &["type", "bundle"])?;
                 ToParent::StoreBundle(f.get("bundle")?.as_bytes()?.to_vec())
+            }
+            "connect" => {
+                let f = strict(value, &["type", "requester", "id", "addr"])?;
+                ToParent::Connect {
+                    requester: Requester::from_value(f.get("requester")?)?,
+                    id: f.get("id")?.as_uint()?,
+                    addr: f.get("addr")?.as_text()?.parse().ok()?,
+                }
             }
             _ => return None,
         })
@@ -573,6 +670,16 @@ mod tests {
             ToParent::ReloadRequest,
             ToParent::Reloaded(Ok(())),
             ToParent::Reloaded(Err("bad".into())),
+            ToParent::Connect {
+                requester: Requester::WebSocket,
+                id: 7,
+                addr: "[2001:db8::1]:443".parse().unwrap(),
+            },
+            ToParent::Connect {
+                requester: Requester::Enrollment,
+                id: u64::MAX,
+                addr: "192.0.2.1:8443".parse().unwrap(),
+            },
         ] {
             let bytes = encode(&message).unwrap();
             assert_eq!(decode::<ToParent>(&bytes).unwrap(), message);
@@ -586,6 +693,16 @@ mod tests {
             ToNode::Reloaded(Ok(())),
             ToNode::Reloaded(Err("bad".into())),
             ToNode::Reload(Box::new(loaded())),
+            ToNode::Connected {
+                requester: Requester::WebSocket,
+                id: 7,
+                result: Ok(()),
+            },
+            ToNode::Connected {
+                requester: Requester::Enrollment,
+                id: 8,
+                result: Err("refused".into()),
+            },
         ] {
             let bytes = encode(&message).unwrap();
             let again = encode(&decode::<ToNode>(&bytes).unwrap()).unwrap();
@@ -597,6 +714,22 @@ mod tests {
             message("started", [("extra", Value::Uint(1))]),
             message("reloaded", [("error", Value::Uint(1))]),
             Value::map([("kind", "started".into())]),
+            message(
+                "connect",
+                [
+                    ("requester", "dns".into()),
+                    ("id", Value::Uint(1)),
+                    ("addr", "192.0.2.1:443".into()),
+                ],
+            ),
+            message(
+                "connect",
+                [
+                    ("requester", "websocket".into()),
+                    ("id", Value::Uint(1)),
+                    ("addr", "not an address".into()),
+                ],
+            ),
         ] {
             assert!(decode::<ToParent>(&value.encode()).is_err());
         }

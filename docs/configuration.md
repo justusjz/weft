@@ -102,12 +102,16 @@ binds the sockets and the local API's socket, and starts the node: the same exec
 It drops all capabilities (except `CAP_IPC_LOCK`, while memory is locked) and sandboxes itself:
 with Landlock (Linux 5.13 or later), it can't open any file, and with seccomp, it can only make
 the system calls it needs while running; any other kills it. Weft refuses to start if the node
-can't enter the sandbox.
+can't enter the sandbox. The node can't open TCP connections either, on any kernel (seccomp
+forbids it): the parent opens them for it (see below).
 
 The only things the node can ask of the parent are a reload (for `weft reload`; `weft status` is
-answered by the node alone), and for an enrolled node, to store a new key or bundle from the
-enrollment server (which the parent checks itself, see "Enrollment"): the parent then
-reads the configuration and its files again itself, and hands them over. The parent handles the
+answered by the node alone), for an enrolled node, to store a new key or bundle from the
+enrollment server (which the parent checks itself, see "Enrollment"), and TCP connections: the
+parent connects only to the ports the node uses (its WebSocket URLs', or their proxy's, and the
+enrollment server's, as they were at startup), and hands over the socket while it's still
+connecting. For a reload, the parent reads the configuration and its files again itself, and
+hands them over. The parent handles the
 stop signals and `SIGHUP`, stops the node, and exits when the node does: with an error if the
 node stopped on its own (e.g. killed by seccomp, which the parent logs as `signal: 31 (SIGSYS)`).
 Once the node runs, the parent keeps only `CAP_NET_ADMIN` (to change the TUN device's MTU on
@@ -365,9 +369,9 @@ has a valid certificate, it starts as usual.
 
 The node talks to the server over HTTPS (TLS 1.3, preferring the post-quantum key exchange
 X25519MLKEM768), checked against the system's root certificates (`SSL_CERT_FILE` points to others).
-With the sandbox, the node itself connects to the server: Landlock lets it connect over TCP to the
-server's port and nowhere else, and it looks up the server's name itself, like the names in
-`[hosts]` (from the hosts file, then `dns_servers`). The parent checks every bundle against the
+With the sandbox, the parent opens the connection to the server for the node (to the server's
+port, and no other), and the node looks up the server's name itself, like the names
+in `[hosts]` (from the hosts file, then `dns_servers`). The parent checks every bundle against the
 stored one before storing it, so that a compromised node can't change the configuration.
 
 ### Finding Peers

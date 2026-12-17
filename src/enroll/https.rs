@@ -4,9 +4,10 @@
 //! given (normally the system's, see `system_roots`).
 
 use std::{
-    io,
-    net::{IpAddr, SocketAddr},
-    sync::Arc,
+    fmt,
+    io::{self, Read, Write},
+    net::{IpAddr, SocketAddr, TcpStream},
+    sync::{Arc, Weak},
     time::Duration,
 };
 
@@ -17,13 +18,17 @@ use ureq::{
     tls::{Certificate, RootCerts, TlsConfig, TlsProvider},
     unversioned::{
         resolver::{ResolvedSocketAddrs, Resolver},
-        transport::{DefaultConnector, NextTimeout},
+        transport::{
+            Buffers, ConnectionDetails, Connector, DefaultConnector, LazyBuffers, NextTimeout,
+            RustlsConnector, ShutdownHandle, Transport as UreqTransport,
+        },
     },
 };
 
 use crate::{
     enroll::{client::Transport, message::MAX_ANSWER},
     node::dns,
+    util::connector,
 };
 
 /// How long a request may take, all in all.
@@ -46,7 +51,7 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 /// Host names looked up with our DNS client (see `dns::Blocking`), not the
 /// C library's, which the sandbox doesn't allow.
 #[derive(Debug)]
-struct Lookup(dns::Blocking);
+struct Lookup(Option<dns::Blocking>);
 
 impl Resolver for Lookup {
     fn resolve(
@@ -61,7 +66,10 @@ impl Resolver for Lookup {
         let literal = host.trim_start_matches('[').trim_end_matches(']');
         let addresses = match literal.parse::<IpAddr>() {
             Ok(ip) => vec![ip],
-            Err(_) => self.0.lookup(host).map_err(ureq::Error::Io)?,
+            Err(_) => match &self.0 {
+                Some(dns) => dns.lookup(host).map_err(ureq::Error::Io)?,
+                None => return Err(ureq::Error::HostNotFound),
+            },
         };
         let mut resolved = self.empty();
         for ip in addresses.into_iter().take(16) {
@@ -79,6 +87,16 @@ impl Resolver for Lookup {
 /// are looked up with it (in the sandbox), else with the system's
 /// resolver. Also the reference server's client for OIDC.
 pub fn agent(roots: &[Vec<u8>], lookup: Option<dns::Blocking>) -> Agent {
+    agent_with(roots, lookup, None)
+}
+
+/// Like `agent`, with connections from `tcp` (the parent's, in the
+/// sandbox, see `util::connector`) if given.
+fn agent_with(
+    roots: &[Vec<u8>],
+    lookup: Option<dns::Blocking>,
+    tcp: Option<Arc<connector::Blocking>>,
+) -> Agent {
     let roots = roots
         .iter()
         .map(|der| Certificate::from_der(der).to_owned())
@@ -95,9 +113,115 @@ pub fn agent(roots: &[Vec<u8>], lookup: Option<dns::Blocking>) -> Agent {
         .http_status_as_error(false)
         .user_agent(format!("weft/{}", env!("CARGO_PKG_VERSION")))
         .build();
-    match lookup {
-        Some(lookup) => Agent::with_parts(config, DefaultConnector::default(), Lookup(lookup)),
-        None => config.new_agent(),
+    match (lookup, tcp) {
+        // addresses only, or names with our DNS client
+        (lookup, Some(tcp)) => Agent::with_parts(
+            config,
+            Brokered(tcp).chain(RustlsConnector::default()),
+            Lookup(lookup),
+        ),
+        (Some(lookup), None) => {
+            Agent::with_parts(config, DefaultConnector::default(), Lookup(Some(lookup)))
+        }
+        (None, None) => config.new_agent(),
+    }
+}
+
+/// TCP connections from a broker (see `util::connector`): tries the
+/// addresses in turn, like ureq's own connector.
+struct Brokered(Arc<connector::Blocking>);
+
+impl fmt::Debug for Brokered {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Brokered")
+    }
+}
+
+impl Connector<()> for Brokered {
+    type Out = Plain;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        _chained: Option<()>,
+    ) -> Result<Option<Plain>, ureq::Error> {
+        let timeout = details.timeout.not_zero().unwrap_or(TIMEOUT.into());
+        let mut last = None;
+        for addr in details.addrs.iter() {
+            match self.0.connect(*addr, *timeout) {
+                Ok(stream) => {
+                    let config = details.config;
+                    let transport = Plain {
+                        stream: Arc::new(stream),
+                        buffers: LazyBuffers::new(
+                            config.input_buffer_size(),
+                            config.output_buffer_size(),
+                        ),
+                    };
+                    let handle = Arc::downgrade(&transport.stream) as Weak<dyn ShutdownHandle>;
+                    (details.register_shutdown)(handle)?;
+                    return Ok(Some(transport));
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.map_or(ureq::Error::ConnectionFailed, ureq::Error::Io))
+    }
+}
+
+/// A plain TCP connection, under TLS (see `Brokered`).
+struct Plain {
+    stream: Arc<TcpStream>,
+    buffers: LazyBuffers,
+}
+
+impl fmt::Debug for Plain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Plain")
+    }
+}
+
+/// A timeout as an error ureq knows.
+fn timed_out(e: io::Error, timeout: &NextTimeout) -> ureq::Error {
+    match e.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => ureq::Error::Timeout(timeout.reason),
+        _ => ureq::Error::Io(e),
+    }
+}
+
+impl UreqTransport for Plain {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        &mut self.buffers
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        let timeout = timeout.for_write();
+        self.stream
+            .set_write_timeout(timeout.not_zero().map(|t| *t))?;
+        let output = &self.buffers.output()[..amount];
+        (&*self.stream)
+            .write_all(output)
+            .map_err(|e| timed_out(e, &timeout))
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        let timeout = timeout.for_read();
+        self.stream
+            .set_read_timeout(timeout.not_zero().map(|t| *t))?;
+        let input = self.buffers.input_append_buf();
+        let amount = loop {
+            match (&*self.stream).read(input) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                result => break result.map_err(|e| timed_out(e, &timeout))?,
+            }
+        };
+        self.buffers.input_appended(amount);
+        Ok(amount > 0)
+    }
+
+    fn is_open(&mut self) -> bool {
+        // one request per connection: never reused
+        false
     }
 }
 
@@ -106,6 +230,17 @@ impl Https {
     pub fn new(roots: &[Vec<u8>], lookup: Option<dns::Blocking>) -> Https {
         Https {
             agent: agent(roots, lookup),
+        }
+    }
+
+    /// Like `new`, with connections from `tcp` (see `util::connector`).
+    pub fn brokered(
+        roots: &[Vec<u8>],
+        lookup: Option<dns::Blocking>,
+        tcp: Arc<connector::Blocking>,
+    ) -> Https {
+        Https {
+            agent: agent_with(roots, lookup, Some(tcp)),
         }
     }
 }

@@ -211,6 +211,11 @@ pub fn tcp_listener(handle: OwnedFd) -> std::net::TcpListener {
     std::net::TcpListener::from(handle)
 }
 
+/// A TCP connection received as a handle.
+pub fn tcp_stream(handle: OwnedFd) -> std::net::TcpStream {
+    std::net::TcpStream::from(handle)
+}
+
 /// Anything with a file descriptor, as one to send.
 pub fn borrow<T: AsFd>(value: &T) -> BorrowedFd<'_> {
     value.as_fd()

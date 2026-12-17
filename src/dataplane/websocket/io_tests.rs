@@ -116,6 +116,8 @@ fn serves_connections() {
         txs.pop().unwrap(),
         control_tx,
         stop,
+        Connector::Direct,
+        None,
     )
     .unwrap();
     let thread = thread::spawn(move || io.run());
@@ -219,6 +221,8 @@ fn closes_wait_for_room_in_the_control_channel() {
         txs.pop().unwrap(),
         control_tx,
         stop,
+        Connector::Direct,
+        None,
     )
     .unwrap();
     let thread = thread::spawn(move || io.run());
@@ -254,12 +258,31 @@ struct Thread {
 
 impl Thread {
     fn start(listener: Option<Listener>) -> Thread {
+        Thread::start_with(listener, None)
+    }
+
+    /// With `broker`, connections come from it (see `util::connector`):
+    /// it gets each request, and the WebSocket thread's doorbell and
+    /// channel for the answer.
+    fn start_with(listener: Option<Listener>, broker: Option<Broker>) -> Thread {
         let (pipeline, producer) = Pipeline::leaked(16, Box::new(Discard), None);
         let (mut txs, work) = bounded(16, 1, 1);
         let (control_tx, control) = crossbeam_channel::bounded(16);
         let stop: &'static Stop = Box::leak(Box::new(Stop::new().unwrap()));
         let ids: &'static StreamIds = Box::leak(Box::default());
         let (mut senders, commands, receiver) = stream::channel(1).unwrap();
+        let (connector, connected) = match broker {
+            Some(broker) => {
+                let (tx, rx) = crossbeam_channel::bounded(16);
+                let doorbell = receiver.doorbell.clone();
+                let ask: crate::util::connector::Ask = Arc::new(move |id, addr| {
+                    broker(id, addr, tx.clone(), doorbell.clone());
+                    Ok(())
+                });
+                (Connector::Broker(ask), Some(rx))
+            }
+            None => (Connector::Direct, None),
+        };
         let io = WebSocketIo::new(
             listener,
             ids,
@@ -270,6 +293,8 @@ impl Thread {
             txs.pop().unwrap(),
             control_tx,
             stop,
+            connector,
+            connected,
         )
         .unwrap();
         Thread {
@@ -449,10 +474,47 @@ fn tls_terminator(backend: std::net::SocketAddr, tls12_only: bool) -> std::net::
     addr
 }
 
+/// Answers a request for a connection: its ID and address, and where the
+/// answer goes, with the doorbell to ring.
+type Broker = Box<
+    dyn Fn(
+            u64,
+            std::net::SocketAddr,
+            crossbeam_channel::Sender<crate::util::connector::Connected>,
+            Arc<crate::dataplane::stream::Doorbell>,
+        ) + Send
+        + Sync,
+>;
+
+/// A broker like the parent: connects (after `delay`), and hands over the
+/// socket under way; refuses `refused`.
+fn broker(delay: Duration, refused: Option<std::net::SocketAddr>) -> Broker {
+    Box::new(move |id, addr, tx, doorbell| {
+        thread::spawn(move || {
+            thread::sleep(delay);
+            let socket = match Some(addr) == refused {
+                true => Err(io::Error::other("refused")),
+                false => connect(addr),
+            };
+            tx.send((id, socket)).unwrap();
+            doorbell.ring();
+        });
+    })
+}
+
 /// A node's thread connects to `url` at `addr`, sends a datagram before
 /// and after the connection opened, gets answers, and closes it.
 fn exchange(url: &str, addr: std::net::SocketAddr, proxy: bool, relay: &mut Thread) {
-    let mut node = Thread::start(None);
+    exchange_with(Thread::start(None), url, addr, proxy, relay);
+}
+
+fn exchange_with(
+    mut node: Thread,
+    url: &str,
+    addr: std::net::SocketAddr,
+    proxy: bool,
+    relay: &mut Thread,
+) {
     let id = node.ids.next();
     let target = Target {
         url: WsUrl::parse(url).unwrap(),
@@ -478,6 +540,44 @@ fn exchange(url: &str, addr: std::net::SocketAddr, proxy: bool, relay: &mut Thre
 fn connects_directly() {
     let (mut relay, addr) = relay();
     exchange("ws://relay.example.com/weft", addr, false, &mut relay);
+}
+
+/// In the sandbox, the parent opens the connections: datagrams sent
+/// before its answer wait, too.
+#[test]
+fn connects_through_a_broker() {
+    let (mut relay, addr) = relay();
+    let node = Thread::start_with(None, Some(broker(Duration::from_millis(100), None)));
+    exchange_with(node, "ws://relay.example.com/weft", addr, false, &mut relay);
+}
+
+#[test]
+fn refused_and_late_answers_close_the_connection() {
+    let (relay, addr) = relay();
+    let mut node = Thread::start_with(None, Some(broker(Duration::from_millis(100), Some(addr))));
+    let target = || Target {
+        url: WsUrl::parse("ws://relay.example.com/weft").unwrap(),
+        addr,
+        proxy: false,
+    };
+    // refused
+    let id = node.ids.next();
+    assert!(node.commands.send(StreamCommand::Connect {
+        id,
+        target: target()
+    }));
+    assert_eq!(node.closed(), id);
+    // closed before the answer: reported once, the answer dropped
+    let id = node.ids.next();
+    assert!(node.commands.send(StreamCommand::Connect {
+        id,
+        target: target()
+    }));
+    assert!(node.commands.send(StreamCommand::Close { id }));
+    assert_eq!(node.closed(), id);
+    thread::sleep(Duration::from_millis(300));
+    assert!(node.control.try_recv().is_err());
+    drop(relay);
 }
 
 #[test]

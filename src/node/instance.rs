@@ -39,6 +39,7 @@ use crate::{
     },
     node::config::Config,
     util::{
+        connector::{Connected, Connector},
         prefix::{Prefix, PrefixSet},
         stop::Stop,
     },
@@ -135,7 +136,12 @@ pub struct Prepared {
     /// How many connections the listener may accept at once, within the
     /// limit of open descriptors (read here, before the sandbox).
     websocket_max_connections: usize,
-    doorbell: Option<Doorbell>,
+    doorbell: Option<Arc<Doorbell>>,
+    /// Who opens the WebSocket thread's connections (see
+    /// `util::connector`), and where the answers arrive if someone else
+    /// does.
+    connector: Connector,
+    connected: Option<Receiver<Connected>>,
 }
 
 impl Prepared {
@@ -216,7 +222,11 @@ impl Prepared {
                 config.websocket_listen.map(websocket::bind).transpose()?,
             ),
         };
-        let doorbell = config.uses_websocket().then(Doorbell::new).transpose()?;
+        let doorbell = config
+            .uses_websocket()
+            .then(Doorbell::new)
+            .transpose()?
+            .map(Arc::new);
         let websocket_max_connections = match &websocket_listener {
             Some(_) => websocket::max_connections(crate::sys::stream::descriptor_limit()),
             None => 0,
@@ -253,7 +263,15 @@ impl Prepared {
             websocket_listener,
             websocket_max_connections,
             doorbell,
+            connector: Connector::Direct,
+            connected: None,
         })
+    }
+
+    /// Have `connector` open the WebSocket thread's connections (the
+    /// parent's, in the sandbox): see `Node::connected` for its answers.
+    pub fn set_connector(&mut self, connector: Connector) {
+        self.connector = connector;
     }
 
     /// The UDP port the node listens on.
@@ -274,7 +292,7 @@ impl Prepared {
     /// Start the node's threads. They run in a thread of the node's own,
     /// which owns what they share; errors after this point are returned
     /// by `Node::wait`.
-    pub fn start(self) -> io::Result<Node> {
+    pub fn start(mut self) -> io::Result<Node> {
         let tbs = self.identity.certificate.tbs();
         let addresses = tbs.addresses.clone();
         log::info!(
@@ -292,7 +310,19 @@ impl Prepared {
         }
         let (commands_tx, commands_rx) = bounded(1);
         let (events_tx, events_rx) = bounded(16);
+        let websocket_connected = match (&self.connector, &self.doorbell) {
+            (Connector::Broker(_), Some(doorbell)) => {
+                let (tx, rx) = bounded(CONNECTED_CAPACITY);
+                self.connected = Some(rx);
+                Some(WebSocketConnected {
+                    tx,
+                    doorbell: doorbell.clone(),
+                })
+            }
+            _ => None,
+        };
         let node = Node {
+            websocket_connected,
             config: self.config.clone(),
             fixed_device: self.fixed_device,
             addresses,
@@ -331,6 +361,8 @@ impl Prepared {
             websocket_listener,
             websocket_max_connections,
             doorbell,
+            connector,
+            connected,
             ..
         } = self;
         // with WebSocket connections, their thread is one more input
@@ -552,6 +584,8 @@ impl Prepared {
                         work_txs.next().expect("a work queue per input"),
                         shared.control.clone(),
                         &stop,
+                        connector,
+                        connected,
                     )?;
                     websocket_stats = Some(io.shared_stats());
                     thread::Builder::new()
@@ -666,9 +700,33 @@ pub struct Node {
     commands: Sender<Command>,
     events: Sender<Event>,
     thread: Mutex<Option<JoinHandle<io::Result<()>>>>,
+    /// Where the answers to the WebSocket thread's requests for
+    /// connections go (see `Prepared::set_connector`).
+    websocket_connected: Option<WebSocketConnected>,
 }
 
+/// The WebSocket thread's answers (see `Node::connected`), and its doorbell
+/// to wake it for them.
+struct WebSocketConnected {
+    tx: Sender<Connected>,
+    doorbell: Arc<Doorbell>,
+}
+
+/// Answers on their way to the WebSocket thread at most: it asks for one
+/// connection at a time per relay or lighthouse.
+const CONNECTED_CAPACITY: usize = 256;
+
 impl Node {
+    /// The answer to the WebSocket thread's request for connection `id`
+    /// (see `Prepared::set_connector`): the socket, still connecting.
+    pub fn connected(&self, id: u64, result: io::Result<std::net::TcpStream>) {
+        if let Some(connected) = &self.websocket_connected
+            && connected.tx.try_send((id, result)).is_ok()
+        {
+            connected.doorbell.ring();
+        }
+    }
+
     /// Tell the peers that their tunnels are closed, and stop. Returns
     /// right away; `wait` waits for the end.
     pub fn stop(&self) {
@@ -725,7 +783,7 @@ impl Node {
                 config.websocket_path != running.websocket_path,
             ),
             ("enrollment", config.enrollment != running.enrollment),
-            // the sandbox lets the node connect only to the ports it had at
+            // the parent connects for the node only to the ports it had at
             // the start, and the WebSocket thread only starts if it had any
             (
                 "WebSocket URLs on other ports, or through another proxy",

@@ -1,4 +1,5 @@
 pub mod cbor;
+pub mod connector;
 pub mod counters;
 pub mod lifo;
 pub mod log_limit;

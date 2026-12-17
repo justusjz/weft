@@ -202,16 +202,15 @@ impl<'a> StreamReceiver<'a> {
 pub fn channel<'a>(
     senders: usize,
 ) -> io::Result<(Vec<StreamSender<'a>>, CommandSender, StreamReceiver<'a>)> {
-    Ok(channel_with(Doorbell::new()?, senders))
+    Ok(channel_with(Arc::new(Doorbell::new()?), senders))
 }
 
 /// Like `channel`, with a doorbell made before (e.g. before the sandbox,
 /// which doesn't allow binding sockets).
 pub fn channel_with<'a>(
-    doorbell: Doorbell,
+    doorbell: Arc<Doorbell>,
     senders: usize,
 ) -> (Vec<StreamSender<'a>>, CommandSender, StreamReceiver<'a>) {
-    let doorbell = Arc::new(doorbell);
     let stats = Arc::new(StreamStats::default());
     let (producers, queues) = (0..senders)
         .map(|_| spmc::bounded(QUEUE_CAPACITY))
