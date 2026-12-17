@@ -194,6 +194,9 @@ struct SendState {
 struct RecvState {
     key: AeadKey,
     replay: ReplayWindow,
+    /// The highest counter received so far: only a packet that beats it
+    /// moves the endpoint (see `open_newest`).
+    highest: AtomicU64,
     failed: AtomicU64,
     max_failed: u64,
     /// Datagrams received (authenticated), and their bytes.
@@ -322,6 +325,7 @@ impl DataTunnel {
             recv: CachePadded::new(RecvState {
                 key: algorithm.key(&params.recv_key),
                 replay: ReplayWindow::new(),
+                highest: AtomicU64::new(0),
                 failed: AtomicU64::new(0),
                 max_failed,
                 packets: AtomicU64::new(0),
@@ -511,7 +515,16 @@ impl DataTunnel {
     /// Authenticate and decrypt a data packet in place. The caller has
     /// already looked up this tunnel by the ID in the header. On success,
     /// returns the decrypted payload (between header and tag).
+    #[cfg(test)]
     pub fn open<'a>(&self, packet: &'a mut [u8]) -> Result<&'a mut [u8], RecvError> {
+        self.open_newest(packet).map(|(payload, _)| payload)
+    }
+
+    /// `open`, and whether the packet's counter is the highest received so
+    /// far: only such a packet may move the tunnel (see Roaming in
+    /// docs/wire-format.md). A fresh packet that isn't the newest is one
+    /// that came late, e.g. a recorded copy of one whose original got lost.
+    pub fn open_newest<'a>(&self, packet: &'a mut [u8]) -> Result<(&'a mut [u8], bool), RecvError> {
         let DataHeader { id, counter, .. } = decode_header(packet).ok_or(RecvError::Malformed)?;
         if id != self.id || packet.len() - HEADER_LEN > MAX_CIPHERTEXT_LEN {
             return Err(RecvError::Malformed);
@@ -537,7 +550,13 @@ impl DataTunnel {
         if !self.recv.replay.mark(counter) {
             return Err(RecvError::Replayed);
         }
-        Ok(payload)
+        // read first: on the usual path, counters only grow, and the line
+        // stays with the one worker that receives the tunnel
+        let highest = &self.recv.highest;
+        let newest = (counter == 0 && highest.load(Ordering::Relaxed) == 0)
+            || (counter > highest.load(Ordering::Relaxed)
+                && highest.fetch_max(counter, Ordering::Relaxed) < counter);
+        Ok((payload, newest))
     }
 
     /// Whether this side should replace the tunnel by a new handshake

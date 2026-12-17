@@ -5136,3 +5136,37 @@ fn no_reverse_connects_over_udp() {
     assert_eq!(sim.payloads(2), [b"direct".to_vec()]);
     assert!(sim.nodes[2].control.reverse_connects.is_empty());
 }
+
+/// Anyone can open a WebSocket connection and deliver a (recorded, fresh)
+/// packet over it, moving the tunnel there. Closing that connection must
+/// not remove the tunnel; the peer's next packet moves it back.
+#[test]
+fn closing_a_strangers_connection_keeps_the_tunnel() {
+    let mut sim = Sim::pair();
+    sim.send(0, 1, b"hello");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.tunnels(1, 0), 1);
+    let overlay = sim.nodes[0].overlay;
+    let stranger = Endpoint::Stream(StreamId(77));
+    sim.nodes[1]
+        .shared
+        .table
+        .with_overlay(&overlay, |t| t.set_endpoint(stranger));
+    let now = sim.now;
+    let closed = ControlEvent::StreamClosed { id: StreamId(77) };
+    sim.nodes[1].control.handle_event(closed, now);
+    assert_eq!(sim.tunnels(1, 0), 1);
+    // the peer's next packet moves it back
+    sim.send(0, 1, b"again");
+    sim.advance(Duration::from_secs(1));
+    assert_ne!(
+        sim.nodes[1]
+            .shared
+            .table
+            .with_overlay(&overlay, |t| t.endpoint()),
+        Some(stranger)
+    );
+    sim.send(1, 0, b"reply");
+    sim.advance(Duration::from_secs(1));
+    assert!(sim.payloads(0).contains(&b"reply".to_vec()));
+}

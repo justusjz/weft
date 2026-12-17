@@ -2474,7 +2474,8 @@ impl<'n, 'a> Control<'n, 'a> {
     /// lighthouses and relays come back with a new handshake, which tries
     /// UDP first again.
     fn stream_closed(&mut self, id: StreamId, now: Instant) {
-        self.kept_streams.remove(&id);
+        // ours: one we opened, or an accepted one a tunnel was installed on
+        let ours = self.kept_streams.remove(&id) | self.streams.contains_key(&id);
         if let Some(stream) = self.streams.remove(&id) {
             log::debug!(peer:% = stream.peer.to_canonical(), path:% = Endpoint::Stream(id); "WebSocket connection closed");
             // it may point somewhere else by now
@@ -2507,6 +2508,13 @@ impl<'n, 'a> Control<'n, 'a> {
             if left == 0 && !responding {
                 self.fail(&h, None, now);
             }
+        }
+        // a tunnel may also have roamed onto a connection anyone could have
+        // opened, with a recorded packet: closing that mustn't remove it
+        // (see Roaming in docs/wire-format.md). It stays, and the peer's
+        // next packet moves it back, or it expires like any silent tunnel
+        if !ours {
+            return;
         }
         let peers: Vec<Ipv6Addr> = self
             .peers

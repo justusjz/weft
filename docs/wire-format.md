@@ -1021,8 +1021,8 @@ implementation-dependent.
 ### Roaming
 
 A tunnel's endpoint (where its datagrams are sent) follows the peer: whenever a data packet passes
-authentication and the replay check, the path it arrived on becomes the tunnel's endpoint, unless
-it is a Probe (see Path Migration). That path is a UDP address, "sender X through relay R" (see
+authentication and the replay check and has the highest counter received so far, the path it
+arrived on becomes the tunnel's endpoint, unless it is a Probe (see Path Migration). That path is a UDP address, "sender X through relay R" (see
 Relays), or a WebSocket connection (see WebSocket Paths). So tunnels survive a peer changing networks or a NAT changing its mapping, as in
 WireGuard, and follow a peer that moved them between a relay and a direct path.
 
@@ -1032,6 +1032,15 @@ Anyone can send packets from any address, so it matters who can move a tunnel th
   packet that was already received fails the replay check. Recording a packet and sending it
   again from one's own address (or delivering it as a relay) therefore achieves nothing, unless
   that copy arrives before the original.
+- Only the newest packet moves the endpoint. A packet whose original got lost stays fresh for as
+  long as it is within the replay window; without this rule, a recorded copy of it would redirect
+  the tunnel even after newer packets arrived, without any race to win. Packets that legitimately
+  arrive out of order don't need to move the endpoint either: a newer one came first.
+- Closing a WebSocket connection the tunnel was moved to removes the tunnel only if the connection
+  is one the node opened, or one a handshake was completed on. Anyone can open a connection to a
+  node that accepts them and deliver a packet over it; closing that connection leaves the tunnel
+  in place, for the peer's next packet to move back (or for it to expire, if the peer stays
+  silent).
 - An attacker whose copy arrives first is on the path (it can delay or drop the original), or at
   least sees the packets and has a faster route to the receiver. By redirecting the tunnel to
   itself, the latter becomes on-path: it can then drop or delay the tunnel's datagrams. It still

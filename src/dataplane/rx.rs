@@ -327,7 +327,7 @@ pub(crate) fn handle_datagram(
             return Ok(());
         }
         let len = datagram.len();
-        let payload = tunnel.open(datagram)?;
+        let (payload, newest) = tunnel.open_newest(datagram)?;
         ctx.received.add(table, id, len);
         // a Probe asks for an answer along the path it came, but must not
         // move the tunnel there: the path may only work in one direction
@@ -349,11 +349,12 @@ pub(crate) fn handle_datagram(
         // answer to a Probe isn't data either
         tunnel.touch_rx(tick, !is_zero(payload) && !is_probe_ack(payload));
         // the peer roamed: answer to wherever its authenticated packets
-        // come from now, like WireGuard does. Only fresh packets get here
-        // (replays fail in `open`), so redirecting a tunnel takes an
-        // attacker who can deliver a peer's packets before the peer's own
-        // copies arrive: one that could drop them anyway.
-        if tunnel.endpoint() != src {
+        // come from now, like WireGuard does. Only the newest packet so far
+        // moves it (replays fail in `open`, late ones aren't the newest), so
+        // redirecting a tunnel takes an attacker who can deliver a peer's
+        // packets before the peer's own copies arrive: one that could drop
+        // them anyway.
+        if newest && tunnel.endpoint() != src {
             tunnel.set_endpoint(src);
         }
         deliver(tunnel, payload, ce, output, gro, ctx);
@@ -1586,6 +1587,26 @@ mod tests {
         forged[HEADER_LEN] ^= 1;
         run(&mut s, endpoint(), &[forged], None);
         assert_eq!(s.table.with_id(OUR_ID, |t| t.endpoint()), Some(roamed));
+    }
+
+    /// A packet whose original got lost stays fresh within the replay
+    /// window; a recorded copy of it must not redirect the tunnel once
+    /// newer packets arrived.
+    #[test]
+    fn only_the_newest_packet_moves_the_endpoint() {
+        let mut s = setup();
+        let attacker = Endpoint::new("[2001:db8::66]:5000".parse().unwrap(), None);
+        let lost = seal(&s, &ipv6_packet(PEER, b"lost"));
+        let newer = seal(&s, &ipv6_packet(PEER, b"newer"));
+        run(&mut s, endpoint(), &[newer], None);
+        run(&mut s, attacker, &[lost], None);
+        // delivered, it's an authentic packet, but the tunnel stays
+        assert_eq!(s.stats.replayed, 0);
+        assert_eq!(s.table.with_id(OUR_ID, |t| t.endpoint()), Some(endpoint()));
+        // a newer one still moves it
+        let d = [seal(&s, &ipv6_packet(PEER, b"x"))];
+        run(&mut s, attacker, &d, None);
+        assert_eq!(s.table.with_id(OUR_ID, |t| t.endpoint()), Some(attacker));
     }
 
     #[test]
