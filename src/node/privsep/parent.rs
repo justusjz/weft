@@ -259,6 +259,9 @@ fn limit(config_path: &Path, config: &crate::node::config::Config) -> io::Result
             ));
         }
     }
+    if let Some(dir) = &config.enrollment {
+        crate::enroll::state::check_writable(dir)?;
+    }
     Ok(())
 }
 

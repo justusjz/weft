@@ -157,6 +157,10 @@ docker run -d --name weft --cap-add NET_ADMIN --cap-add IPC_LOCK --device /dev/n
   --network host -v /etc/weft:/etc/weft:ro ghcr.io/justusjz/weft:latest
 ```
 
+An enrolled node (see `weft enroll`) stores renewed certificates and bundles in its state
+directory, which has to be writable: mount it separately, e.g. add
+`-v /var/lib/weft:/var/lib/weft`. Weft refuses to start if it can't write there.
+
 With the host's network, the node can be reached on its own port. When publishing a port
 instead, publish the same port Weft listens on (e.g. `-p 4242:4242/udp`): otherwise, outgoing
 packets may leave from a different port than the one peers send to.

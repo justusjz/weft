@@ -4,7 +4,8 @@
 #     -v /etc/weft:/etc/weft:ro -p 4242:4242/udp ghcr.io/justusjz/weft
 #
 # The configuration and the files it refers to (key, certificate, CAs) are
-# expected in /etc/weft. Inside a container, publish the same port that Weft
+# expected in /etc/weft; an enrolled node's state directory (/var/lib/weft
+# by default) needs a writable mount of its own. Inside a container, publish the same port that Weft
 # listens on, or better, use the host's network (--network host): with a
 # different published port, outgoing packets may leave from a different
 # port than the one peers send to.

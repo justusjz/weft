@@ -328,7 +328,10 @@ weft enroll 'weft://enroll?server=https%3A%2F%2Fweft.example.com&ca=sha256:…&c
 machine), and enrolls: with the code in the invite, or by signing in, in a browser, and typing the
 code the server then shows back into the terminal. It stores the key and the server's signed
 bundle in a state directory, `/var/lib/weft` by default (`--state`; on Windows
-`C:\ProgramData\weft`), and the node runs from there:
+`C:\ProgramData\weft`), and the node runs from there. The node stores renewed certificates and
+new bundles there too, so the directory must stay writable: Weft refuses to start otherwise
+(the systemd unit has `StateDirectory=weft`; with another directory, add it with
+`ReadWritePaths=`):
 
 ```toml
 listen = "[::]:4242"

@@ -46,6 +46,12 @@ RuntimeDirectory=weft
 RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=yes
 
+# enrolled nodes store their renewed certificates and bundles here (the
+# default of `weft enroll`); with `enrollment` elsewhere, add that
+# directory with ReadWritePaths=, or the node refuses to start
+StateDirectory=weft
+StateDirectoryMode=0700
+
 DevicePolicy=closed
 DeviceAllow=/dev/net/tun rw
 ProtectSystem=strict

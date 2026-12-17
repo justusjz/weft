@@ -96,6 +96,31 @@ pub fn encode_bundle(bundle: &SignedBundle) -> String {
 }
 
 /// Whether `dir` holds an enrollment (finished or not).
+/// Whether new files can be stored in `dir`: renewals, blocklist updates
+/// and removals only apply once their bundle is stored, so a node whose
+/// state directory is read-only (e.g. systemd's `ProtectSystem=strict`
+/// without `StateDirectory=`, or a read-only mount) would never apply
+/// them.
+pub fn check_writable(dir: &Path) -> io::Result<()> {
+    let probe = path(dir, ".write-check.tmp");
+    let _ = fs::remove_file(&probe);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    crate::sys::system::restrict(&mut options, false);
+    let result = options.open(&probe).and_then(|_| fs::remove_file(&probe));
+    result.map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "{}: {e}: the enrollment's state directory must be writable, or renewals, \
+                 blocklist updates and removals never apply (with systemd: StateDirectory= or \
+                 ReadWritePaths=; in a container: a writable mount)",
+                dir.display()
+            ),
+        )
+    })
+}
+
 pub fn exists(dir: &Path) -> bool {
     path(dir, BUNDLE).exists() || path(dir, KEY).exists()
 }
@@ -299,6 +324,22 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn read_only_state_directories_are_refused() {
+        let dir = dir();
+        check_writable(&dir).unwrap();
+        assert!(!dir.join(".write-check.tmp").exists());
+        #[cfg(unix)]
+        if !nix::unistd::geteuid().is_root() {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+            let e = check_writable(&dir).unwrap_err();
+            assert!(e.to_string().contains("must be writable"), "{e}");
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     mod hex {
