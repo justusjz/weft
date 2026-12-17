@@ -386,6 +386,50 @@ const REVERSE_CONNECT_WAIT: Duration = Duration::from_secs(10);
 /// `connect` only punch.
 const MAX_REVERSE_CONNECTS: usize = 16;
 
+/// Lighthouse: Punches a Query may cause, per requester and per target
+/// (see "Hole Punching" in docs/wire-format.md): at most `PUNCH_BURST` at
+/// once, `PUNCH_PER_SECOND` more each second. A Punch makes its target send
+/// to addresses the requester reported, or connect to it: without a limit,
+/// one node could make the whole network send wherever it liked. Queries
+/// are still answered beyond it.
+const PUNCH_BURST: u32 = 64;
+const PUNCH_PER_SECOND: u32 = 4;
+
+/// A token bucket for Punches (see `PUNCH_BURST`).
+#[derive(Clone, Copy)]
+struct PunchBudget {
+    tokens: u32,
+    at: Instant,
+}
+
+impl PunchBudget {
+    fn refilled(&self, now: Instant) -> u32 {
+        let secs = now.saturating_duration_since(self.at).as_secs();
+        let refill = u32::try_from(secs)
+            .unwrap_or(u32::MAX)
+            .saturating_mul(PUNCH_PER_SECOND);
+        self.tokens.saturating_add(refill).min(PUNCH_BURST)
+    }
+}
+
+/// Take a token from `node`'s bucket in `budgets`, if there is one.
+fn take_punch(budgets: &mut HashMap<Ipv6Addr, PunchBudget>, node: Ipv6Addr, now: Instant) -> bool {
+    let budget = budgets.entry(node).or_insert(PunchBudget {
+        tokens: PUNCH_BURST,
+        at: now,
+    });
+    let tokens = budget.refilled(now);
+    // a full bucket counts from now; else whole seconds only, the rest of
+    // a second counts towards the next refill
+    budget.at = if tokens == PUNCH_BURST {
+        now
+    } else {
+        budget.at + Duration::from_secs(now.saturating_duration_since(budget.at).as_secs())
+    };
+    budget.tokens = tokens.saturating_sub(1);
+    tokens > 0
+}
+
 fn ticks(d: Duration) -> u64 {
     (d.as_nanos() / TICK.as_nanos()) as u64
 }
@@ -812,6 +856,10 @@ pub struct Control<'n, 'a> {
     /// Node: lookups in progress.
     lookups: HashMap<Ipv6Addr, Lookup>,
     punches: Vec<Punch>,
+    /// Lighthouse: the Punches each requester may cause, and each target
+    /// may get (see `PUNCH_BURST`).
+    punches_from: HashMap<Ipv6Addr, PunchBudget>,
+    punches_to: HashMap<Ipv6Addr, PunchBudget>,
     /// Requesters we connected to for their reverse connects, and when.
     reverse_connects: HashMap<Ipv6Addr, Instant>,
     next_report: Instant,
@@ -919,6 +967,8 @@ impl<'n, 'a> Control<'n, 'a> {
             records: HashMap::new(),
             lookups: HashMap::new(),
             punches: Vec::new(),
+            punches_from: HashMap::new(),
+            punches_to: HashMap::new(),
             reverse_connects: HashMap::new(),
             // connect to the lighthouses right away
             next_report: now,
@@ -3461,7 +3511,13 @@ impl<'n, 'a> Control<'n, 'a> {
                     Role::Initiating { .. } => {}
                     Role::Responding { .. } => self.handshake_counters.refuse("no message 3"),
                 }
-                self.fail(&id, None, now);
+                // a candidate that acknowledged message 1 and went quiet:
+                // go on with the others (see `HandshakeTransport::stalled`)
+                let stalled = session.transport.stalled();
+                if let Some(endpoint) = stalled {
+                    log::debug!(addr:% = endpoint; "handshake: no answer after the acknowledgement");
+                }
+                self.fail(&id, stalled, now);
             } else if finished {
                 self.finish(&id);
             }
@@ -3576,12 +3632,17 @@ impl<'n, 'a> Control<'n, 'a> {
                 // open its NAT for it; or, with `connect`, the requester
                 // can't reach it: have the target connect (see "Reverse
                 // Connects")
-                if ((direct && !connect) || (known && connect)) && node != self.shared.our_overlay {
-                    let addrs = self.locate(from);
-                    let relays = if connect {
-                        self.relays_of(from)
+                if ((direct && !connect) || (known && connect))
+                    && node != self.shared.our_overlay
+                    && self.punch_budget(from, node, now)
+                {
+                    // a requester that asks to be connected to can't take
+                    // UDP: only its relays are any use, and its addresses
+                    // would only be somewhere to send to
+                    let (addrs, relays) = if connect {
+                        (Vec::new(), self.relays_of(from))
                     } else {
-                        Vec::new()
+                        (self.locate(from), Vec::new())
                     };
                     let punch = Message::Punch {
                         overlay: from,
@@ -3636,12 +3697,11 @@ impl<'n, 'a> Control<'n, 'a> {
                     .table
                     .with_overlay(&overlay, |t| is_indirect(&t.endpoint()))
                 {
-                    None => {
-                        if connect {
-                            self.reverse_connect(overlay, addrs.clone(), relays, now);
-                        }
-                        self.punch(addrs, now);
-                    }
+                    // a requester that asks to be connected to can't take
+                    // UDP: its relays only (lighthouses up to 0.2.2 still
+                    // send addresses)
+                    None if connect => self.reverse_connect(overlay, relays, now),
+                    None => self.punch(addrs, now),
                     Some(true) => {
                         // our own rounds come later: the requester's Query
                         // just did what a round would
@@ -4204,13 +4264,10 @@ impl<'n, 'a> Control<'n, 'a> {
     /// us, at `addrs` and through `relays` (its relays): as if we had asked
     /// for it and got them as the answer. Once per requester in
     /// `REVERSE_CONNECT_WAIT`, for at most `MAX_REVERSE_CONNECTS` at once.
-    fn reverse_connect(
-        &mut self,
-        requester: Ipv6Addr,
-        addrs: Vec<SocketAddr>,
-        relays: Vec<Ipv6Addr>,
-        now: Instant,
-    ) {
+    fn reverse_connect(&mut self, requester: Ipv6Addr, relays: Vec<Ipv6Addr>, now: Instant) {
+        if relays.is_empty() {
+            return;
+        }
         if requester == self.shared.our_overlay || self.connecting(requester) {
             return;
         }
@@ -4234,7 +4291,25 @@ impl<'n, 'a> Control<'n, 'a> {
         }
         self.reverse_connects.insert(requester, now);
         log::debug!(peer:% = requester.to_canonical(); "connecting to a peer that asked for it");
-        self.connect(requester, addrs, relays, now);
+        self.connect(requester, Vec::new(), relays, now);
+    }
+
+    /// Lighthouse: whether `requester`'s Query may cause a Punch for
+    /// `target` (see `PUNCH_BURST`).
+    fn punch_budget(&mut self, requester: Ipv6Addr, target: Ipv6Addr, now: Instant) -> bool {
+        let from = self.punches_from.get(&requester).map(|b| b.refilled(now));
+        let to = self.punches_to.get(&target).map(|b| b.refilled(now));
+        if from == Some(0) || to == Some(0) {
+            crate::limited!(
+                log::Level::Debug,
+                requester:% = requester.to_canonical(),
+                target:% = target.to_canonical();
+                "too many Punches: answering without"
+            );
+            return false;
+        }
+        take_punch(&mut self.punches_from, requester, now)
+            && take_punch(&mut self.punches_to, target, now)
     }
 
     /// Lighthouse: the relays a node reported, by their overlay addresses
@@ -4441,6 +4516,10 @@ impl<'n, 'a> Control<'n, 'a> {
 
     /// Check the lifecycle of all tunnels.
     fn scan(&mut self, now: Instant) {
+        // full buckets are the same as none
+        for budgets in [&mut self.punches_from, &mut self.punches_to] {
+            budgets.retain(|_, b| b.refilled(now) < PUNCH_BURST);
+        }
         self.update_accepted_relays();
         self.close_unused_streams();
         let unix = self.unix(now);

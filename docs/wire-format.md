@@ -141,7 +141,12 @@ all fragments to a preferred candidate, fragment 0 to the others. It does so at 
 candidate, so that replayed or forged cookies can't make it resend message 1 again and again; later
 cookies only update the token. Only a fragment of message 2, or an acknowledgement of the current
 message 1 with its fragment count, locks the initiator to an endpoint; a stale or mismatched
-acknowledgement doesn't.
+acknowledgement doesn't. Acknowledgements are unauthenticated, and whoever is at a candidate's
+address (e.g. one the peer no longer has) sees message 1 and its handshake ID: so if the endpoint
+the initiator locked to acknowledged all of message 1 but no fragment of message 2 arrives within a
+while (recommended: 10 s), and the handshake had other candidates, the initiator gives the
+handshake up and starts a new one with the other candidates, without that one. Otherwise such an
+address could keep winning the lock and hold every attempt until it gives up.
 
 The receiver sends an acknowledgement once a message is incomplete and no new fragment of it has
 arrived for a short time (recommended: 10 ms). When it receives fragments of a message it has
@@ -1314,6 +1319,12 @@ can also move the tunnel to the direct path. PUNCH packets are only for when the
 yet, and thus no keys to authenticate anything with. Nodes only accept Punch messages from lighthouses, and limit how many
 addresses they punch at once.
 
+A Punch makes its target send to addresses the requester reported, which needn't be its own: so a
+lighthouse limits the Punches each requester may cause, whoever they go to, and those each target
+gets, whoever they are for (recommended: a token bucket of 64, refilled by 4 a second, each). A
+Query beyond the limit is answered without a Punch: connecting may then take longer, or fail
+behind a NAT, but one node can't make the whole network send wherever it likes.
+
 This relies on timing: each side's first packet must leave its own NAT before the other side's
 first packet arrives there, since many NATs (Linux among them) otherwise remember the unanswered
 inbound packet and give the outgoing one a different port. The lighthouse sends the Punch right
@@ -1327,25 +1338,29 @@ relays through WebSocket paths, see WebSocket Paths) can still be reached throug
 can't reach anyone else: it has no direct path, and its relays only forward to nodes registered
 with them (see Registration). So it asks the peer to connect instead. A node does this while all
 of its tunnels to lighthouses use WebSocket paths: it sends its Queries with `connect`, and
-doesn't start a handshake to the peer itself (the peer's handshake also tries the node's direct
-addresses, e.g. on a LAN). If the Answer is empty, or no tunnel comes up within a while
-(recommended: 10 s), it gives up, as when connecting.
+doesn't start a handshake to the peer itself. If the Answer is empty, or no tunnel comes up within
+a while (recommended: 10 s), it gives up, as when connecting.
 
 The lighthouse passes `connect` on in the Punch, together with the relays of the requester's last
-Report (`relays`, omitted if there are none). A node that gets a Punch with `connect`, and has
-neither a tunnel nor a handshake to the requester, starts a handshake to it as if it had queried
-the requester and got the Punch's `addrs` and `relays` as the Answer (see Connecting); it sends
-the PUNCH packets as usual, which open its NAT for the requester's answers. It does so at most
-once per requester in a while (recommended: 10 s), and for at most a few requesters at once
-(recommended: 16); further Punches with `connect` only punch.
+Report (`relays`, omitted if there are none), and without addresses (`addrs` is empty). A node
+that gets a Punch with `connect`, and has neither a tunnel nor a handshake to the requester,
+starts a handshake to it as if it had queried the requester and got the Punch's `relays` as the
+Answer (see Connecting). It ignores `addrs` (lighthouses up to 0.2.2 still send them) and sends no
+PUNCH packets: a requester that can't send UDP can't receive it either, so its addresses are of
+no use, and each Punch would otherwise make the node send a whole handshake to addresses the
+requester chose, as an initiator, which nothing limits the way a responder is limited. (This
+gives up the case where the requester can't reach the Internet over UDP but could reach the peer
+on a LAN.) It does so at most once per requester in a while (recommended: 10 s), and for at most a
+few requesters at once (recommended: 16); further Punches with `connect` are ignored.
 
 The relays forward the peer's handshake because the requester is registered with them, and the
 requester accepts it through its own relays, so neither rule changes (see Relays). The peer
 reaches a relay as it reaches any relay, directly, which includes a WebSocket path if the peer
 has the relay's URL and can't send UDP either: so even two such nodes need only one relay
 between them. A requester can only make a peer connect to the requester itself (the lighthouse
-attributes the Query to the tunnel it arrived on), with no more work than the peer would do as
-the responder to the requester's own message 1. Lighthouses that don't know `connect` drop the
+attributes the Query to the tunnel it arrived on), through relays of the network, which forward
+only to nodes registered with them; and only as often as the lighthouse's limit on Punches allows
+(see Hole Punching). Lighthouses that don't know `connect` drop the
 field (unknown keys are ignored), and so do nodes: the peer then only punches, and the requester
 can't reach it, as before.
 

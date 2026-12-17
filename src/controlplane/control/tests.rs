@@ -5108,16 +5108,16 @@ fn reverse_connects_are_limited() {
     };
     // once per requester in a while
     b.control
-        .reverse_connect(a, vec![], vec!["fd00::1".parse().unwrap()], now);
+        .reverse_connect(a, vec!["fd00::1".parse().unwrap()], now);
     let started = b.control.handshake_counters.started;
     b.control
-        .reverse_connect(a, vec![], vec!["fd00::1".parse().unwrap()], now);
+        .reverse_connect(a, vec!["fd00::1".parse().unwrap()], now);
     assert_eq!(b.control.handshake_counters.started, started);
     // and for a few requesters at once
     for n in 0..2 * MAX_REVERSE_CONNECTS as u16 {
         let requester = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 1, n);
-        if let Message::Punch { addrs, relays, .. } = punch(requester) {
-            b.control.reverse_connect(requester, addrs, relays, now);
+        if let Message::Punch { relays, .. } = punch(requester) {
+            b.control.reverse_connect(requester, relays, now);
         }
     }
     assert_eq!(b.control.reverse_connects.len(), MAX_REVERSE_CONNECTS);
@@ -5169,4 +5169,36 @@ fn closing_a_strangers_connection_keeps_the_tunnel() {
     sim.send(1, 0, b"reply");
     sim.advance(Duration::from_secs(1));
     assert!(sim.payloads(0).contains(&b"reply".to_vec()));
+}
+
+/// A lighthouse lets each requester cause only so many Punches, and each
+/// target get only so many: else one node could make the whole network
+/// send wherever it liked.
+#[test]
+fn punches_have_a_budget() {
+    let mut sim = Sim::pair();
+    let control = &mut sim.nodes[0].control;
+    let now = sim.now;
+    let (a, b, c) = (
+        Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 9, 1),
+        Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 9, 2),
+        Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 9, 3),
+    );
+    for _ in 0..PUNCH_BURST {
+        assert!(control.punch_budget(a, b, now));
+    }
+    // a is out of Punches, for any target; b gets more from others
+    assert!(!control.punch_budget(a, c, now));
+    assert!(!control.punch_budget(c, b, now));
+    assert!(control.punch_budget(c, a, now));
+    // refilled by the second, not all at once
+    let later = now + Duration::from_millis(1500);
+    for _ in 0..PUNCH_PER_SECOND {
+        assert!(control.punch_budget(a, c, later));
+    }
+    assert!(!control.punch_budget(a, c, later));
+    assert!(control.punch_budget(a, c, now + Duration::from_secs(2)));
+    // full buckets are forgotten
+    control.scan(now + Duration::from_secs(60));
+    assert!(control.punches_from.is_empty() && control.punches_to.is_empty());
 }
