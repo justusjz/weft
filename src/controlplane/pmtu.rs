@@ -19,9 +19,11 @@
 //! another (it keeps each for minutes).
 //!
 //! A new path starts optimistically at the largest size, which a single
-//! round confirms on most paths. A Packet Too Big from the network (once the
-//! control thread checked that it quotes one of our packets) lowers the
-//! limit right away, and a round confirms it. While a tunnel carries data,
+//! round confirms on most paths. A Packet Too Big from the network can't be
+//! authenticated, so it only starts a round early (`suspect`), which probes
+//! the size it names; only Probes change the limit. Trusted hints (from our
+//! own interface, or a relay through its tunnel) lower the limit right away,
+//! and a round confirms them (`hint`). While a tunnel carries data,
 //! its path is checked again every few minutes, which also finds a larger
 //! limit if the path changed.
 
@@ -51,6 +53,9 @@ pub struct Config {
     /// How often a path that carries data is checked again, and how long
     /// a Packet Too Big counts without probing.
     pub recheck: Duration,
+    /// How often a Packet Too Big from the network may start a round early
+    /// (see `PathMtu::suspect`).
+    pub suspect_interval: Duration,
 }
 
 impl Default for Config {
@@ -60,6 +65,7 @@ impl Default for Config {
             round_timeout: Duration::from_secs(1),
             min_round_timeout: Duration::from_millis(100),
             recheck: Duration::from_secs(10 * 60),
+            suspect_interval: Duration::from_secs(5),
         }
     }
 }
@@ -85,6 +91,8 @@ pub enum RoundResult {
 struct Round {
     /// The Probes, and whether each was acknowledged.
     probes: Vec<(Probe, bool)>,
+    /// Started for a Packet Too Big from the network: the limit before it.
+    suspected: Option<usize>,
     started: Instant,
     deadline: Instant,
 }
@@ -122,6 +130,12 @@ pub struct PathMtu {
     rtt: Option<Duration>,
     /// Never probed, nor limited by hints (see `fixed`).
     fixed: bool,
+    /// The smallest size a Packet Too Big from the network named since
+    /// the last round for one (see `suspect`), and when that round may
+    /// start.
+    suspected: Option<(usize, Instant)>,
+    /// When the last round for a Packet Too Big started.
+    last_suspect: Option<Instant>,
 }
 
 impl PathMtu {
@@ -144,6 +158,8 @@ impl PathMtu {
             backoff,
             rtt: None,
             fixed: false,
+            suspected: None,
+            last_suspect: None,
         }
     }
 
@@ -165,6 +181,8 @@ impl PathMtu {
             backoff,
             rtt: None,
             fixed: true,
+            suspected: None,
+            last_suspect: None,
         }
     }
 
@@ -213,12 +231,26 @@ impl PathMtu {
         if self.round.is_some() || self.next_round.is_none_or(|t| now < t) {
             return Vec::new();
         }
+        // a round for a Packet Too Big: we sent something too large, so the
+        // tunnel carries data
+        let suspected = self
+            .suspected
+            .filter(|&(_, at)| now >= at)
+            .map(|(size, _)| size);
         // an idle tunnel isn't checked until it carries data again
-        self.idle = !self.searching && !active;
+        self.idle = !self.searching && suspected.is_none() && !active;
         if self.idle {
             return Vec::new();
         }
-        let sizes = self.sizes();
+        let (sizes, before) = match suspected {
+            Some(size) => {
+                self.suspected = None;
+                self.last_suspect = Some(now);
+                let current = self.limit.unwrap_or(self.max);
+                (self.suspect_sizes(size), Some(current))
+            }
+            None => (self.sizes(), None),
+        };
         let mut next = || {
             let s = *seq;
             *seq = seq.wrapping_add(1);
@@ -231,11 +263,26 @@ impl PathMtu {
         let sent = probes.iter().map(|&(p, _)| p).collect();
         self.round = Some(Round {
             probes,
+            suspected: before,
             started: now,
             deadline: now + self.round_timeout(),
         });
         self.next_round = None;
         sent
+    }
+
+    /// The sizes to probe for a Packet Too Big that named `size`: that,
+    /// the current limit and the largest, from scratch like a periodic
+    /// check.
+    fn suspect_sizes(&mut self, size: usize) -> Vec<usize> {
+        let current = self.limit.unwrap_or(self.max);
+        self.lo = 0;
+        self.hi = self.max + 1;
+        self.searching = true;
+        self.confirming = false;
+        let mut sizes = vec![size, current, self.max];
+        sizes.dedup();
+        sizes
     }
 
     /// The sizes to probe in the next round (besides the small one).
@@ -326,6 +373,7 @@ impl PathMtu {
             // no conclusions; try again later, and later each time
             self.next_round = Some(now + self.backoff);
             self.backoff = (self.backoff * 2).min(self.config.recheck);
+            self.schedule_suspect();
             return Some((RoundResult::Unanswered, false));
         }
         self.backoff = self.config.round_timeout;
@@ -344,12 +392,21 @@ impl PathMtu {
             self.hi = self.max + 1;
         }
         let before = self.limit();
+        // a Packet Too Big turned out true: the current limit doesn't get
+        // through anymore. Use what does right away, and search for more
+        // room above it (the next limit may be larger, never smaller)
+        if let Some(current) = round.suspected
+            && self.lo < current
+            && self.lo >= MIN_PAYLOAD
+        {
+            self.limit = Some(self.lo.min(self.max));
+        }
         if self.confirming {
             // a Packet Too Big came during the round: confirm its limit
             // before concluding anything
             self.searching = true;
             self.next_round = Some(now);
-            return Some((RoundResult::Answered, false));
+            return Some((RoundResult::Answered, self.limit() != before));
         }
         // nothing below the minimum is searched (or used)
         let low = self.lo.max(MIN_PAYLOAD - 1);
@@ -362,7 +419,49 @@ impl PathMtu {
             self.searching = true;
             self.next_round = Some(now);
         }
+        self.schedule_suspect();
         Some((RoundResult::Answered, self.limit() != before))
+    }
+
+    /// A Packet Too Big from the network says the path takes payloads of
+    /// at most `size`. Anyone on the path could forge one (and one off it,
+    /// who guesses a tunnel ID and a counter), so it changes nothing
+    /// itself: it starts a round early that probes `size` and the current
+    /// limit, and only the Probes, which the tunnel authenticates, change
+    /// the limit. Such rounds start at most once per
+    /// `Config::suspect_interval`; one that comes too soon is deferred,
+    /// not dropped, so forged ones can't hide a real one. Returns whether
+    /// that scheduled a round, or a smaller size for one.
+    pub fn suspect(&mut self, size: usize, now: Instant) -> bool {
+        if self.fixed {
+            return false;
+        }
+        let size = size.max(MIN_PAYLOAD);
+        if size >= self.limit.unwrap_or(self.max) {
+            return false;
+        }
+        let at = self
+            .last_suspect
+            .map_or(now, |t| now.max(t + self.config.suspect_interval));
+        if let Some((pending, due)) = self.suspected {
+            // a round is due already: it probes the smallest size named
+            if pending <= size {
+                return false;
+            }
+            self.suspected = Some((size, due));
+            return true;
+        }
+        self.suspected = Some((size, at));
+        self.schedule_suspect();
+        true
+    }
+
+    /// Make sure a round starts when the pending Packet Too Big's may.
+    fn schedule_suspect(&mut self) {
+        if let (Some((_, at)), None) = (self.suspected, &self.round) {
+            self.next_round = Some(self.next_round.map_or(at, |t| t.min(at)));
+            self.idle = false;
+        }
     }
 
     /// A Packet Too Big says the path takes payloads of at most `limit`.
@@ -599,6 +698,93 @@ mod tests {
         }
         assert_eq!(p.finish_round(t), Some((RoundResult::Answered, false)));
         assert_eq!(p.limit(), Some(1360));
+    }
+
+    /// Answer the Probes of one round on a path that takes up to `path`.
+    fn answer(p: &mut PathMtu, probes: &[Probe], path: usize, t: Instant) {
+        for probe in probes {
+            if probe.size <= path {
+                p.ack(probe.seq, t);
+            }
+        }
+    }
+
+    #[test]
+    fn a_packet_too_big_from_the_network_only_starts_a_round() {
+        let t = now();
+        let mut p = fresh(t);
+        let mut seq = 0;
+        let (_, t) = settle(&mut p, MAX, t, &mut seq);
+        // not above the current limit
+        assert!(!p.suspect(MAX, t));
+        assert!(p.suspect(1000, t));
+        assert_eq!(p.limit(), None);
+        assert_eq!(p.deadline(), Some(t));
+        // the round tries the size it named, the current limit and the
+        // largest; the path takes everything: nothing changes
+        let probes = p.poll(t, false, &mut seq);
+        assert_eq!(
+            probes.iter().map(|p| p.size).collect::<Vec<_>>(),
+            [0, 1000, MAX]
+        );
+        answer(&mut p, &probes, MAX, t);
+        assert_eq!(p.finish_round(t), Some((RoundResult::Answered, false)));
+        assert_eq!(p.limit(), None);
+        assert_eq!(p.deadline(), Some(t + Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn a_true_packet_too_big_counts_after_one_round() {
+        let t = now();
+        let mut p = fresh(t);
+        let mut seq = 0;
+        let (_, t) = settle(&mut p, MAX, t, &mut seq);
+        assert!(p.suspect(1300, t));
+        let probes = p.poll(t, true, &mut seq);
+        answer(&mut p, &probes, 1300, t);
+        let t = t + Duration::from_secs(1);
+        // what got through counts right away, and a search looks for more
+        // room above it, which there isn't
+        assert_eq!(p.finish_round(t), Some((RoundResult::Answered, true)));
+        assert_eq!(p.limit(), Some(1300));
+        settle(&mut p, 1300, t, &mut seq);
+        assert_eq!(p.limit(), Some(1300));
+        // one that names too much is searched down from
+        let t = t + Duration::from_secs(10);
+        assert!(p.suspect(1200, t));
+        settle(&mut p, 1100, t, &mut seq);
+        let limit = p.limit().unwrap();
+        assert!(limit <= 1100 && limit + GRANULARITY >= 1100, "{limit}");
+    }
+
+    #[test]
+    fn packet_too_big_rounds_are_deferred_not_dropped() {
+        let t = now();
+        let mut p = fresh(t);
+        let mut seq = 0;
+        let (_, t) = settle(&mut p, MAX, t, &mut seq);
+        // a forged one: its round shows nothing
+        assert!(p.suspect(600, t));
+        let probes = p.poll(t, true, &mut seq);
+        answer(&mut p, &probes, MAX, t);
+        p.finish_round(t);
+        // a real one soon after waits for the interval, then counts
+        let soon = t + Duration::from_secs(1);
+        assert!(p.suspect(1300, soon));
+        assert!(p.poll(soon, true, &mut seq).is_empty());
+        let at = t + Duration::from_secs(5);
+        assert_eq!(p.deadline(), Some(at));
+        // more don't hide it, nor delay it
+        assert!(!p.suspect(1350, soon));
+        assert_eq!(p.deadline(), Some(at));
+        let probes = p.poll(at, true, &mut seq);
+        assert_eq!(
+            probes.iter().map(|p| p.size).collect::<Vec<_>>(),
+            [0, 1300, MAX]
+        );
+        answer(&mut p, &probes, 1300, at);
+        p.finish_round(at + Duration::from_secs(1));
+        assert_eq!(p.limit(), Some(1300));
     }
 
     #[test]

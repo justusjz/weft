@@ -38,7 +38,7 @@ documentation: [weft.nefario.dev](https://weft.nefario.dev).
   reachable through it
 - A stateful firewall (inbound and outbound rules by certificate group or address prefix),
   dropping or rejecting what it doesn't allow
-- Path MTU discovery for each path (probing, and Packet Too Big from the network), so tunnels
+- Path MTU discovery for each path (probing, started early by Packet Too Big), so tunnels
   work over paths with a smaller MTU without lowering it everywhere
 - ECN without revealing the inner packets' ECN field
 - A blocklist for certificates and keys that shouldn't be trusted anymore, even though a CA

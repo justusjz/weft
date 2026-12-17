@@ -4256,29 +4256,64 @@ fn too_big_event(sim: &Sim, remote_id: TunnelId, counter: u64, mtu: usize) -> Co
     }
 }
 
+/// The send counter of node `i`'s tunnel to node `j`.
+fn next_counter(sim: &Sim, i: usize, j: usize) -> u64 {
+    sim.nodes[i]
+        .shared
+        .table
+        .with_overlay(&sim.nodes[j].overlay, |t| t.next_counter())
+        .unwrap()
+}
+
 #[test]
-fn packet_too_big_counts_if_it_quotes_our_packet() {
+fn packet_too_big_starts_probing_if_it_quotes_our_packet() {
+    let mut sim = Sim::pair();
+    for _ in 0..20 {
+        sim.send(0, 1, b"hello");
+        sim.advance(Duration::from_secs(1));
+    }
+    assert_eq!(path_limit(&sim, 0, 1), None);
+    // the path shrinks to 1308 bytes (IPv4: 1280 of UDP payload)
+    sim.drop = Some(Box::new(
+        |from, wire, _| matches!(wire, Wire::Data(d) if from == 0 && d.len() > 1280),
+    ));
+    let (_, remote) = sim.route(0, 1).unwrap();
+    let sent = next_counter(&sim, 0, 1);
+    let now = sim.now;
+    // forged ones: the wrong tunnel ID, a counter we didn't send yet, or
+    // one from long ago
+    for event in [
+        too_big_event(&sim, TunnelId::from_raw(remote.raw() ^ 1), sent - 1, 1308),
+        too_big_event(&sim, remote, 1 << 40, 1308),
+        too_big_event(&sim, remote, 0, 1308),
+    ] {
+        sim.nodes[0].control.handle_event(event, now);
+    }
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(path_limit(&sim, 0, 1), None);
+    // ours changes nothing itself, but the round it starts finds the
+    // limit: 1308 - 28 - 32
+    let event = too_big_event(&sim, remote, sent - 1, 1308);
+    let now = sim.now;
+    sim.nodes[0].control.handle_event(event, now);
+    assert_eq!(path_limit(&sim, 0, 1), None);
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(path_limit(&sim, 0, 1), Some(1308 - 28 - 32));
+}
+
+#[test]
+fn a_false_packet_too_big_changes_nothing() {
     let mut sim = Sim::pair();
     sim.send(0, 1, b"hello");
     sim.advance(Duration::from_secs(10));
-    assert_eq!(path_limit(&sim, 0, 1), None);
-    let (_, remote) = sim.route(0, 1).unwrap();
-    let now = sim.now;
-    // a forged one: the wrong tunnel ID, or a counter we didn't send yet
-    for event in [
-        too_big_event(&sim, TunnelId::from_raw(remote.raw() ^ 1), 0, 1300),
-        too_big_event(&sim, remote, 1 << 40, 1300),
-    ] {
-        sim.nodes[0].control.handle_event(event, now);
+    // someone who saw our packets says the path takes 600 bytes: it
+    // doesn't, as the round it starts shows, again and again
+    for _ in 0..20 {
+        sim.send(0, 1, b"hello");
+        too_big_at(&mut sim, 0, 1, 600);
+        sim.advance(Duration::from_millis(500));
         assert_eq!(path_limit(&sim, 0, 1), None);
     }
-    // ours: an IPv4 path of 1300 bytes leaves 1300 - 28 - 32
-    let event = too_big_event(&sim, remote, 0, 1300);
-    sim.nodes[0].control.handle_event(event, now);
-    assert_eq!(path_limit(&sim, 0, 1), Some(1300 - 28 - 32));
-    // and the path really takes that much, which the next round confirms
-    sim.advance(Duration::from_secs(5));
-    assert_eq!(path_limit(&sim, 0, 1), Some(1300 - 28 - 32));
 }
 
 #[test]
@@ -4305,7 +4340,8 @@ fn local_too_big_needs_no_quote() {
 /// `j` takes IP packets of at most `mtu` bytes.
 fn too_big_at(sim: &mut Sim, i: usize, j: usize, mtu: usize) {
     let (_, remote) = sim.route(i, j).unwrap();
-    let quote = crate::dataplane::tunnel::encode_header(remote, 0, false).to_vec();
+    let counter = next_counter(sim, i, j).saturating_sub(1);
+    let quote = crate::dataplane::tunnel::encode_header(remote, counter, false).to_vec();
     let event = ControlEvent::TooBig {
         dst: sim.nodes[j].addr,
         mtu,
@@ -4326,12 +4362,14 @@ fn relays_answer_datagrams_too_big_for_the_second_leg() {
     let mut sim = relay_net(|_, _| {});
     sim.advance(Duration::from_secs(1));
     // R's path to B (and to A, the drop can't tell) takes 1400-byte IPv4
-    // packets, 1372 bytes of UDP payload
+    // packets, 1372 bytes of UDP payload (data packets are padded to 16
+    // bytes, so it lets 1376 through)
     sim.drop = Some(Box::new(
-        |from, wire, _| matches!(wire, Wire::Data(d) if from == 0 && d.len() > 1372),
+        |from, wire, _| matches!(wire, Wire::Data(d) if from == 0 && d.len() > 1376),
     ));
     // R learns that before A uses it: there's nobody to tell yet
     too_big_at(&mut sim, 0, 2, 1400);
+    sim.advance(Duration::from_secs(1));
     assert_eq!(path_limit(&sim, 0, 2), Some(1400 - 28 - 32));
     sim.handshake_via(1, 2, 0);
     sim.advance(Duration::from_secs(1));
@@ -4360,8 +4398,12 @@ fn relays_tell_their_senders_right_away_when_the_second_leg_shrinks() {
     sim.send(1, 2, b"hello");
     sim.advance(Duration::from_secs(1));
     assert_eq!(path_limit(&sim, 1, 2), None);
+    // R's path to B shrinks (and to A, the drop can't tell)
+    sim.drop = Some(Box::new(
+        |from, wire, _| matches!(wire, Wire::Data(d) if from == 0 && d.len() > 1376),
+    ));
     too_big_at(&mut sim, 0, 2, 1400);
-    sim.advance(Duration::from_millis(10));
+    sim.advance(Duration::from_millis(500));
     // without a datagram that was too big
     assert_eq!(sim.nodes[0].rx.relay_too_big, 0);
     assert_eq!(path_limit(&sim, 1, 2), Some(RELAYED_LIMIT));

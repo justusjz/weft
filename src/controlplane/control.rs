@@ -563,6 +563,9 @@ struct TunnelInfo {
     /// at high rates more packets could overtake message 3 than the
     /// responder's early queue holds. A first tunnel is used right away.
     confirmed: bool,
+    /// The tunnel's send counter at the last `QUOTE_WINDOW` scans, oldest
+    /// first: a Packet Too Big must quote a counter from since then.
+    counter_marks: [u64; QUOTE_WINDOW],
 }
 
 impl TunnelInfo {
@@ -665,6 +668,10 @@ impl PeerPmtu {
         self.paths.iter_mut().find(|p| p.key == *key)
     }
 }
+
+/// For how many scans (seconds) a sent counter may be quoted by a Packet
+/// Too Big (see `too_big`).
+const QUOTE_WINDOW: usize = 10;
 
 /// What identifies a path for path MTU discovery: the peer's address (our
 /// own local address doesn't matter), or the relay.
@@ -2596,6 +2603,7 @@ impl<'n, 'a> Control<'n, 'a> {
             rekey_margin: self.timers.rekey_margin,
             peer_certificate: established.peer.clone(),
             unanswered_since: None,
+            counter_marks: [0; QUOTE_WINDOW],
             confirmed: !(initiator && rekey),
         });
         // a peer's first tunnel at info, rekeys and further tunnels at debug
@@ -3278,11 +3286,12 @@ impl<'n, 'a> Control<'n, 'a> {
     }
 
     /// A datagram we sent to `dst` was too big for a path that takes IP
-    /// packets of at most `mtu` bytes (see `ControlEvent::TooBig`). From the
-    /// network, it only counts if it quotes a recent packet of one of our
-    /// tunnels to `dst`, which an attacker off the path can't know (one on
-    /// it could drop packets anyway); errors from our own interface always
-    /// count.
+    /// packets of at most `mtu` bytes (see `ControlEvent::TooBig`). Errors
+    /// from our own interface count right away. One from the network can't
+    /// be authenticated: it only starts a round of Probes early (see
+    /// `PathMtu::suspect`), and only if it quotes a packet of one of our
+    /// tunnels to `dst`, which keeps strangers from starting rounds on
+    /// every tunnel.
     fn too_big(&mut self, dst: SocketAddr, mtu: usize, quote: &[u8], local: bool, now: Instant) {
         let quoted = (quote.len() >= 16 && quote[0] == OUTER_PACKET_TYPE_DATA).then(|| {
             (
@@ -3304,9 +3313,12 @@ impl<'n, 'a> Control<'n, 'a> {
                 let Some(remote) = endpoint.remote() else {
                     continue;
                 };
+                // a counter sent in the last few seconds: what a router
+                // quotes is a packet that just passed it
                 let ours = local
                     || quoted.is_some_and(|(id, counter)| {
-                        id == t.remote_id().raw() && counter < t.next_counter()
+                        id == t.remote_id().raw()
+                            && (info.counter_marks[0]..t.next_counter()).contains(&counter)
                     });
                 if to_dst(remote) && ours && !hit.iter().any(|(q, _)| *q == peer) {
                     hit.push((peer, endpoint));
@@ -3314,7 +3326,30 @@ impl<'n, 'a> Control<'n, 'a> {
             }
         }
         for (peer, endpoint) in hit {
-            self.path_too_big(peer, endpoint, limit, now);
+            if local {
+                self.path_too_big(peer, endpoint, limit, now);
+            } else {
+                self.path_suspect(peer, endpoint, limit, now);
+            }
+        }
+    }
+
+    /// A Packet Too Big from the network says the path to `peer` at
+    /// `endpoint` takes payloads of at most `limit`: probe it soon.
+    fn path_suspect(&mut self, peer: Ipv6Addr, endpoint: Endpoint, limit: usize, now: Instant) {
+        let key = path_key(endpoint);
+        let Some(path) = self.peers.get_mut(&peer).and_then(|p| p.pmtu.path(&key)) else {
+            // a path we never probed: its first round comes anyway
+            return;
+        };
+        if path.mtu.suspect(limit, now) {
+            log::debug!(
+                peer:% = peer.to_canonical(),
+                addr:% = endpoint,
+                limit = limit;
+                "packet too big, probing"
+            );
+            self.update_pmtu(peer, now);
         }
     }
 
@@ -4387,6 +4422,12 @@ impl<'n, 'a> Control<'n, 'a> {
         let keepalive = ticks(self.timers.keepalive);
         let dead = ticks(self.timers.dead);
         let peers: Vec<Ipv6Addr> = self.peers.keys().copied().collect();
+        for p in self.peers.values_mut() {
+            for info in &mut p.tunnels {
+                info.counter_marks.rotate_left(1);
+                info.counter_marks[QUOTE_WINDOW - 1] = info.tunnel.next_counter();
+            }
+        }
         for &peer in &peers {
             // e.g. the peer fell back to a relay, and we followed
             self.start_probing(peer, now, now);

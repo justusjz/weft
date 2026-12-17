@@ -1674,17 +1674,39 @@ returns to one.
 ### Packet Too Big
 
 A node also reads the ICMP errors its datagrams cause (on Linux, from the socket's error queue,
-`IP(V6)_RECVERR`). A Packet Too Big (IPv4: Fragmentation Needed) lowers the limit of the path it
-is about right away, to the MTU it names minus the IP and UDP headers and the data packet
-overhead, and the next round confirms the new limit (searching below it if even that's too
-large). Errors for datagrams too large for the node's own network interface count the same way.
+`IP(V6)_RECVERR`). A Packet Too Big (IPv4: Fragmentation Needed) names the MTU of the hop the
+datagram didn't fit through; minus the IP and UDP headers and the data packet overhead, that is
+the payload size it claims the path takes.
 
-Anyone who knows a node's address and port, and a peer's, could send it Packet Too Big. So an
-error from the network only counts if it quotes a data packet of one of the node's tunnels to
-that address: the tunnel's ID as the peer knows it (32 random-looking bits) and a counter the
-node has already sent. Someone off the path can't know the ID; someone on it could drop the
-packets anyway. Even then, the limit never drops below 512 bytes, and probing finds the actual
-limit again with the next check. Errors from the node's own interface are trusted as they are.
+Nothing can authenticate a Packet Too Big: the router that sends it shares no key with anyone.
+The best a node could check is that it quotes one of its own packets, which only proves that its
+sender saw that packet, and anyone on the path sees them all. So a Packet Too Big from the network
+changes no limit itself. It starts a round right away (instead of at the next check, which could be
+minutes away) that probes the size it names, the current limit and the largest size, and only the
+Probes, which the tunnel authenticates, decide (as datagram packetization layer path MTU
+discovery, RFC 8899, treats it):
+
+- If the current limit gets through, the Packet Too Big was false (or the path grew again), and
+  nothing changes.
+- If it doesn't, the largest size that did becomes the limit at once (usually exactly the one the
+  Packet Too Big named), and rounds search for more room between that and the current limit. If
+  nothing but the small Probe got through, they search below the size it named.
+
+So a forged Packet Too Big costs a round of Probes, never a smaller limit, and a real one lowers
+the limit within one round (three round trips, 100 ms to 1 s). Such rounds start at most once
+every 5 seconds per path. One that would start sooner waits, rather than being dropped, so forged
+ones can't hide a real one: it starts at most 5 seconds late, probing the smallest size any
+Packet Too Big named in the meantime.
+
+To keep strangers from starting rounds on every tunnel, a Packet Too Big from the network only
+counts if it quotes a data packet of one of the node's tunnels to its destination: the tunnel's ID
+as the peer knows it, and a counter the node sent in the last 10 seconds. Tunnel IDs needn't be
+secret (an implementation may allocate them in sequence): an attacker who guesses one gains a round
+of Probes, nothing more.
+
+Errors for datagrams too large for the node's own network interface come from its own system, not
+the network: they lower the limit right away, and the next round confirms it (searching below it
+if even that's too large).
 
 ### Through Relays
 
