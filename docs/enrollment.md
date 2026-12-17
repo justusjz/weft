@@ -377,9 +377,11 @@ in wire-format.md).
 
 1. At `renew_after`, the device generates a new key pair and **stores it** (next to the current
    key, which it keeps), then sends Renew with the new public key, signed with both keys.
-2. The server checks that the device isn't removed, that `key` is its current key, and, for
-   devices whose user signed in, that the identity provider still accepts the user (see Users).
-   If it doesn't, the answer is `reauth`.
+2. The server checks that the device isn't removed, that `key` is its current key, that it's
+   time (`renew_after` of the current certificate, less the 5 minutes of clock difference
+   allowed; otherwise the answer is `busy`, with `retry_after` until then), and, for devices
+   whose user signed in, that the identity provider still accepts the user (see Users). If it
+   doesn't, the answer is `reauth`.
 3. The server issues a certificate for the new key (same name and addresses; groups may change,
    e.g. following the identity provider), and answers `ok` with a bundle that contains it. From
    now on, the new key is the device's current key.
@@ -390,6 +392,12 @@ If the answer gets lost, the device sends Renew again, with the same new key: th
 with a bundle that contains the same certificate (or a newer bundle that does). A device must not
 send a Renew with another new key before it has the answer to the first one: since it stored the
 new key before sending, it can always retry with the same one, even after a restart.
+
+Renewing only from `renew_after` on keeps the keys a device had few: when a device is removed,
+each of its keys whose certificate hasn't expired goes on everyone's blocklist, and a device
+renewing in a loop (then removing itself, by using an old key) would otherwise grow every
+bundle beyond what devices accept. The server keeps a device's 4 newest keys; older ones'
+certificates have long expired.
 
 Renewal doesn't depend on the certificate: a device whose certificate expired (e.g. a phone that
 was off for weeks) renews like any other, as long as the identity provider still accepts its user.

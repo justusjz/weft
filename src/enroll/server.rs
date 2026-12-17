@@ -846,6 +846,19 @@ impl<D: Directory> Server<D> {
         if self.keys.contains_key(&new_key.fingerprint()) {
             return Answer::error(ErrorCode::Malformed);
         }
+        // not before `renew_after` (allowing for the device's clock), as
+        // devices do: otherwise one device could renew in a loop, and as
+        // each removed device's keys go on the blocklist, grow everyone's
+        // bundles beyond what devices accept
+        let renew_after = renew_after(&self.devices[&id].certificate);
+        if ctx.now.saturating_add(MAX_CLOCK_SKEW) < renew_after {
+            return Answer::Error {
+                error: ErrorCode::Busy,
+                message: Some("not time to renew yet".into()),
+                time: None,
+                retry_after: Some(renew_after - ctx.now),
+            };
+        }
         if let Some(answer) = self.check_user(id, ctx) {
             return answer;
         }
@@ -868,6 +881,10 @@ impl<D: Directory> Server<D> {
         device
             .keys
             .push((new_key.fingerprint(), certificate.tbs().not_after));
+        // renewals are half a lifetime apart: older keys' certificates have
+        // expired long ago, and need no blocklist entries anymore
+        let excess = device.keys.len().saturating_sub(MAX_KEYS_PER_DEVICE);
+        device.keys.drain(..excess);
         device.key = new_key.clone();
         device.certificate = certificate;
         device.renewal = Some((old, new_key.fingerprint()));
@@ -1052,8 +1069,7 @@ impl<D: Directory> Server<D> {
             lighthouses: self.settings.lighthouses.clone(),
             relays: self.settings.relays.clone(),
             hosts: self.settings.hosts.clone(),
-            renew_after: device.certificate.tbs().issued_at
-                + (device.certificate.tbs().not_after - device.certificate.tbs().issued_at) / 2,
+            renew_after: renew_after(&device.certificate),
             poll_interval: self.settings.poll_interval,
         });
         let bundle = SignedBundle::issue(
@@ -1111,6 +1127,16 @@ impl<D: Directory> Server<D> {
         entries
     }
 }
+
+/// When a device may renew `certificate`: halfway through its lifetime.
+fn renew_after(certificate: &Certificate) -> u64 {
+    let tbs = certificate.tbs();
+    tbs.issued_at + (tbs.not_after - tbs.issued_at) / 2
+}
+
+/// The keys a device's record keeps (for the blocklist once it's
+/// removed), newest first.
+const MAX_KEYS_PER_DEVICE: usize = 4;
 
 /// A certificate, unless it would be too large (`MAX_CERTIFICATE_LEN`):
 /// with too many groups, say.
@@ -1207,7 +1233,8 @@ mod tests {
             cas: vec![anchor.clone()],
             networks: vec!["fd00::/64".parse().unwrap(), "10.0.0.0/24".parse().unwrap()],
             reserved: vec![],
-            certificate_lifetime: 30 * 86400,
+            // short, so that renewals are due right away (see `renew`)
+            certificate_lifetime: 400,
             bundle_lifetime: 3 * 86400,
             poll_interval: 3600,
             lighthouses: vec!["fd00::1".parse().unwrap()],
@@ -1499,6 +1526,59 @@ mod tests {
         server.settings.blocked.truncate(10);
         let answer = send(&mut server, &key, None, Body::Config { serial: 1 }, 140);
         assert!(matches!(answer, Answer::Ok { .. }), "{answer:?}");
+    }
+
+    /// Renew only from `renew_after` on (allowing for the device's clock):
+    /// earlier ones are told when to come back.
+    #[test]
+    fn renewals_wait_for_renew_after() {
+        let (mut server, _) = server();
+        server.settings.certificate_lifetime = 30 * 86400;
+        let key = SigningKey::generate();
+        let bundle = enroll(&mut server, &key, "alice");
+        let renew_after = bundle.bundle().network.as_ref().unwrap().renew_after;
+        let new_key = SigningKey::generate();
+        let renew = Body::Renew {
+            new_key: new_key.public_key().clone(),
+        };
+        let early = renew_after - MAX_CLOCK_SKEW - 10;
+        let answer = send(&mut server, &key, Some(&new_key), renew.clone(), early);
+        let Answer::Error {
+            error: ErrorCode::Busy,
+            retry_after: Some(after),
+            ..
+        } = answer
+        else {
+            panic!("{answer:?}")
+        };
+        assert_eq!(early + after, renew_after);
+        // within the clock skew, it's time
+        let answer = send(&mut server, &key, Some(&new_key), renew, early + 20);
+        assert!(matches!(answer, Answer::Ok { .. }), "{answer:?}");
+    }
+
+    /// A device's record keeps its newest keys only, so a removed device
+    /// adds at most that many entries to the blocklist.
+    #[test]
+    fn removed_devices_block_their_newest_keys() {
+        let (mut server, _) = server();
+        let mut key = SigningKey::generate();
+        enroll(&mut server, &key, "alice");
+        for i in 0..6 {
+            let new_key = SigningKey::generate();
+            let renew = Body::Renew {
+                new_key: new_key.public_key().clone(),
+            };
+            let answer = send(&mut server, &key, Some(&new_key), renew, 200 + i);
+            assert!(matches!(answer, Answer::Ok { .. }), "{answer:?}");
+            key = new_key;
+        }
+        let id = *server.devices().next().unwrap().0;
+        server.remove(id, 210);
+        let blocked = server.blocklist(210);
+        assert_eq!(blocked.len(), MAX_KEYS_PER_DEVICE);
+        let newest = Blocked::Key(key.public_key().fingerprint());
+        assert!(blocked.iter().any(|b| b.what == newest));
     }
 
     #[test]

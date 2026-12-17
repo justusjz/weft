@@ -512,7 +512,18 @@ pub(crate) mod tests {
             new_key: Some(&new_key),
             ..device
         };
-        let Update::Bundle(renewed) = client.renew(&renewing, 1000).unwrap() else {
+        // not before renew_after
+        assert!(matches!(
+            client.renew(&renewing, 1000),
+            Err(Error::Server {
+                error: ErrorCode::Busy,
+                retry_after: Some(_),
+                ..
+            })
+        ));
+        let at = bundle.bundle().network.as_ref().unwrap().renew_after;
+        shared.borrow_mut().1 = at;
+        let Update::Bundle(renewed) = client.renew(&renewing, at).unwrap() else {
             panic!()
         };
         let certificate = &renewed.bundle().network.as_ref().unwrap().certificate;
@@ -523,7 +534,7 @@ pub(crate) mod tests {
             bundle: &renewed,
         };
         assert!(matches!(
-            client.poll(&device, 1000).unwrap(),
+            client.poll(&device, at).unwrap(),
             Update::Unchanged
         ));
     }
