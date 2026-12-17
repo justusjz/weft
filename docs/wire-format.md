@@ -1759,7 +1759,9 @@ B. It needs nothing to quote, so it doesn't wait for another datagram:
 - When R gets a datagram from A to forward to B whose relayed form is larger than that limit, it
   forwards it anyway (its limit may be up to 16 bytes too low, see Probing), and sends A
   RelayTooBig, at most once per second for each pair of nodes. This covers a RelayTooBig that
-  was lost, and connections opened after the limit dropped.
+  was lost, and connections opened after the limit dropped. A datagram whose relayed form is
+  larger than R's tunnel to B ever carries (its largest payload, from the TUN MTU), R drops: the
+  key limits of that tunnel assume no larger packets (see Key Limits).
 
 A RelayTooBig counts only if it arrives through the tunnel to R, and A's tunnel to B currently
 goes through R; it then lowers that tunnel's limit like a Packet Too Big (to `size` minus the

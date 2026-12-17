@@ -352,6 +352,13 @@ impl DataTunnel {
         }
     }
 
+    /// The largest payload a packet may ever carry through this tunnel,
+    /// whatever the path: what the AEAD's key limits were computed for
+    /// (see Key Limits in docs/wire-format.md).
+    pub fn max_payload(&self) -> usize {
+        self.max_payload
+    }
+
     /// The padded length of a payload of `len` bytes sent directly through
     /// this tunnel (e.g. relayed datagrams wrapped for a relay).
     pub fn padded_len(&self, len: usize) -> usize {

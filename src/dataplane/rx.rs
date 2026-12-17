@@ -774,12 +774,17 @@ fn relay(
                 let Some(dst) = target.endpoint().direct() else {
                     return false;
                 };
-                // too big for our tunnel to the target: forwarded anyway
-                // (the limit may be a little low), but the sender is told
-                // (see "Through Relays" in docs/wire-format.md)
+                // too big for our tunnel to the target's path: forwarded
+                // anyway (the limit may be a little low), but the sender is
+                // told (see "Through Relays" in docs/wire-format.md). Beyond
+                // what the tunnel ever carries, it's dropped: the target's
+                // key limits assume no larger packets
                 let cap = target.payload_cap();
                 if RELAY_HEADER_LEN + inner.len() > cap {
                     too_big = Some(cap - RELAY_HEADER_LEN.min(cap));
+                }
+                if RELAY_HEADER_LEN + inner.len() > target.max_payload() {
+                    return false;
                 }
                 if forward.is_none() {
                     *forward = Output::new(pool);
@@ -1777,6 +1782,41 @@ mod tests {
             })
             .collect();
         assert_eq!(kinds, [DELIVER_CE, DELIVER]);
+    }
+
+    /// A relayed datagram larger than the target's tunnel ever carries is
+    /// dropped: the target tunnel's key limits assume no larger packets.
+    #[test]
+    fn relays_drop_what_the_target_tunnel_never_carries() {
+        let mut s = setup();
+        const TARGET: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 3);
+        let target = Arc::new(DataTunnel::new(DataTunnelParams {
+            id: TunnelId::from_raw(21),
+            remote_id: TunnelId::from_raw(23),
+            peer_overlay: TARGET,
+            addresses: vec![TARGET.into()],
+            routed: vec![],
+            endpoint: "[2001:db8::3]:4242"
+                .parse::<std::net::SocketAddr>()
+                .unwrap()
+                .into(),
+            algorithm: AeadAlgorithm::ChaCha20Poly1305,
+            send_key: Zeroizing::new([5; KEY_LEN]),
+            recv_key: Zeroizing::new([6; KEY_LEN]),
+            max_ciphertext_len: 600,
+            segments: vec![],
+            rules: crate::dataplane::firewall::PeerRules::allow_all(),
+        }));
+        s.table.insert(target.clone());
+        s.table.route(target);
+        s.relay.targets.pin().insert(TARGET);
+        let forward = |inner: &[u8]| relay_payload(crate::dataplane::relay::FORWARD, TARGET, inner);
+        let d = [seal(&s, &forward(&[1; 900]))];
+        run(&mut s, endpoint(), &d, None);
+        assert_eq!((s.stats.relayed, s.stats.relay_dropped), (0, 1));
+        let d = [seal(&s, &forward(&[1; 400]))];
+        run(&mut s, endpoint(), &d, None);
+        assert_eq!(s.stats.relayed, 1);
     }
 
     #[test]
