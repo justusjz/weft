@@ -664,6 +664,15 @@ All rules allow traffic; there are no deny rules.
   node (or a network it serves) and the peer (or a network routed through it). The operating
   system acts on the packet an error quotes, so an error from one peer about traffic with
   another peer could otherwise lower the MTU toward that peer, or break its UDP connections.
+  Fragments after the first have no ports to match, and are useless without the first one, which
+  the rules check like any packet: the operating system only reassembles fragments from the same
+  source with the same ID, and Weft drops TCP fragments that could change the header the rules
+  saw: a first fragment without the whole TCP header, and later fragments that start inside it
+  (RFC 1858; no honest sender fragments that way). What a peer can do is send fragments that never complete:
+  they take some of the operating system's reassembly memory until they time out (Linux:
+  4 MiB at most, 30 s), which delays fragmented packets from other peers, as any sender of
+  fragments can. Weft doesn't track fragments itself, since its workers may see the fragments of
+  one packet out of order.
 - Replies are tracked per connection, up to 65,536 connections. Connections a peer opens count
   against a limit of 4096 per peer, so that a single peer can't use up the table for everyone
   else; connections this node opens don't. When the table is full, packets of new connections

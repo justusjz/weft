@@ -546,6 +546,20 @@ pub enum Flow {
     Fragment,
 }
 
+/// The shortest TCP header, without options.
+const TCP_MIN_HEADER_LEN: usize = 20;
+
+/// Whether a fragment of a TCP packet at `offset` (in 8-byte units) would
+/// fall into the TCP header, where it could change the flags (or more)
+/// that the rules and connection tracking saw in the first fragment, on
+/// systems that let later fragments overwrite earlier ones. Together with
+/// first fragments that hold the whole header, this is RFC 1858's rule
+/// against tiny and overlapping fragments; no honest sender fragments that
+/// way.
+fn overlaps_tcp_header(proto: u8, offset: u16) -> bool {
+    proto == NEXT_TCP && usize::from(offset) * 8 < TCP_MIN_HEADER_LEN
+}
+
 /// The ICMPv6 error `icmp` (in `packet`): the addresses of the packet it
 /// quotes, and whether it was sent from `packet`'s destination to its
 /// source.
@@ -653,13 +667,17 @@ impl Flow {
         // the first fragment has the transport header, like an unfragmented
         // packet; the others have nothing to match
         let offset = u16::from_be_bytes([packet[6], packet[7]]) & 0x1fff;
-        if offset != 0 {
-            return Some(Flow::Fragment);
-        }
+        let more = packet[6] & 0x20 != 0;
         let proto = packet[9];
+        if offset != 0 {
+            return (!overlaps_tcp_header(proto, offset)).then_some(Flow::Fragment);
+        }
         let rest = &packet[header_len..];
         Some(match proto {
             NEXT_TCP | NEXT_UDP => {
+                if more && proto == NEXT_TCP && rest.len() < TCP_MIN_HEADER_LEN {
+                    return None;
+                }
                 let ports = rest.get(..4)?;
                 Flow::Ports {
                     proto,
@@ -694,10 +712,14 @@ impl Flow {
         }
         let mut next = packet[6];
         let mut at = IPV6_HEADER_LEN;
+        let mut more = false;
         for _ in 0..MAX_EXTENSION_HEADERS {
             let rest = &packet[at..];
             match next {
                 NEXT_TCP | NEXT_UDP => {
+                    if more && next == NEXT_TCP && rest.len() < TCP_MIN_HEADER_LEN {
+                        return None;
+                    }
                     let ports = rest.get(..4)?;
                     return Some(Flow::Ports {
                         proto: next,
@@ -734,8 +756,9 @@ impl Flow {
                     let header = rest.get(..8)?;
                     let offset = u16::from_be_bytes([header[2], header[3]]) >> 3;
                     if offset != 0 {
-                        return Some(Flow::Fragment);
+                        return (!overlaps_tcp_header(header[0], offset)).then_some(Flow::Fragment);
                     }
+                    more = header[3] & 1 != 0;
                     next = header[0];
                     at += 8;
                 }
@@ -1674,7 +1697,16 @@ mod tests {
         first[6] = 0x20; // more fragments
         assert_eq!(Flow::parse(&first), Some(tcp(1000, 22)));
         let mut later = packet_v4(6, V4_PEER, V4_US, 0, &[1, 2, 3]);
-        later[7] = 1; // offset 8
+        later[7] = 3; // offset 24
+        assert_eq!(Flow::parse(&later), Some(Flow::Fragment));
+        // RFC 1858: no first TCP fragment without the whole header, no later
+        // one inside it (UDP's 8-byte header can't be split that way)
+        let mut tiny = packet_v4(6, V4_PEER, V4_US, 0, &ports(1000, 22)[..8]);
+        tiny[6] = 0x20;
+        assert_eq!(Flow::parse(&tiny), None);
+        later[7] = 1; // offset 8: TCP flags
+        assert_eq!(Flow::parse(&later), None);
+        later[9] = 17;
         assert_eq!(Flow::parse(&later), Some(Flow::Fragment));
         // truncated: transport header, IPv4 header, header length below 20
         assert_eq!(v4(6, &[0, 1]), None);
@@ -1881,11 +1913,17 @@ mod tests {
         assert_eq!(Flow::parse(&packet(0, &rest)), Some(tcp(1000, 22)));
         // first fragment: the ports follow
         let mut first = vec![6, 0, 0, 1, 0, 0, 0, 7];
-        first.extend_from_slice(&ports(1000, 22));
+        first.extend_from_slice(&ports(1000, 22)[..8]);
+        // the whole TCP header, or it's dropped (RFC 1858)
+        assert_eq!(Flow::parse(&packet(44, &first)), None);
+        first.resize(8 + 20, 0);
         assert_eq!(Flow::parse(&packet(44, &first)), Some(tcp(1000, 22)));
-        // a later fragment (offset 8 bytes, units of 8)
-        let later = vec![6, 0, 0, 8, 0, 0, 0, 7, 1, 2, 3];
+        // a later fragment (offset 24 bytes, units of 8)
+        let later = vec![6, 0, 0, 24, 0, 0, 0, 7, 1, 2, 3];
         assert_eq!(Flow::parse(&packet(44, &later)), Some(Flow::Fragment));
+        // but not inside the TCP header
+        let inside = vec![6, 0, 0, 8, 0, 0, 0, 7, 1, 2, 3];
+        assert_eq!(Flow::parse(&packet(44, &inside)), None);
         // an extension header pointing past the end
         assert_eq!(Flow::parse(&packet(0, &[6, 9, 0, 0, 0, 0, 0, 0])), None);
         // too many extension headers
@@ -2770,7 +2808,7 @@ mod tests {
         // never answered: errors, later fragments, unparseable packets
         let r = rules(true);
         let error = packet(58, &[1, 0, 0, 0, 0, 0, 0, 0]);
-        let fragment = packet(44, &[6, 0, 0, 8, 0, 0, 0, 7, 1, 2]);
+        let fragment = packet(44, &[6, 0, 0, 24, 0, 0, 0, 7, 1, 2]);
         let truncated = packet(6, &[0, 1]);
         // (errors and fragments pass inbound anyway; outbound, the rules
         // don't allow them here)
