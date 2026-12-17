@@ -708,6 +708,24 @@ impl Node {
                 "routes",
                 self.fixed_device && config.routes != running.routes,
             ),
+            (
+                "websocket_listen",
+                config.websocket_listen != running.websocket_listen,
+            ),
+            (
+                "websocket_path",
+                config.websocket_path != running.websocket_path,
+            ),
+            ("enrollment", config.enrollment != running.enrollment),
+            // the sandbox lets the node connect only to the ports it had at
+            // the start, and the WebSocket thread only starts if it had any
+            (
+                "WebSocket URLs on other ports, or through another proxy",
+                !config
+                    .websocket_ports()
+                    .iter()
+                    .all(|port| running.websocket_ports().contains(port)),
+            ),
         ];
         for (name, changed) in restart {
             if changed {
