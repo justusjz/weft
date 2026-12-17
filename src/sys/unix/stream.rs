@@ -76,3 +76,19 @@ pub fn limit_unsent(socket: &TcpStream, bytes: u32) -> io::Result<()> {
     let _ = (socket, bytes);
     Ok(())
 }
+
+/// Raise the soft limit of open descriptors to the hard limit (often 1024
+/// and far more), and return it: every connection takes one, and running
+/// out would also starve the local API.
+pub fn descriptor_limit() -> u64 {
+    use nix::sys::resource::{Resource, getrlimit, setrlimit};
+    let Ok((soft, hard)) = getrlimit(Resource::RLIMIT_NOFILE) else {
+        return 1024;
+    };
+    // macOS refuses more than OPEN_MAX for an unlimited hard limit
+    let wanted = hard.min(1 << 20);
+    if wanted > soft && setrlimit(Resource::RLIMIT_NOFILE, wanted, hard).is_ok() {
+        return wanted;
+    }
+    soft
+}

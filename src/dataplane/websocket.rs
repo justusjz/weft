@@ -7,7 +7,7 @@ pub mod client;
 mod io;
 
 #[allow(unused_imports)]
-pub use io::{Listener, WebSocketIo};
+pub use io::{Listener, WebSocketIo, max_connections};
 
 crate::util::counters::counters! {
     /// The WebSocket thread's counters, for `weft status`.

@@ -767,6 +767,11 @@ pub struct Control<'n, 'a> {
     websocket: WebSocketSettings,
     /// Our WebSocket connections, at most one per lighthouse or relay.
     streams: HashMap<StreamId, OurStream>,
+    /// Accepted WebSocket connections that a tunnel used, told to the
+    /// WebSocket thread to keep (`StreamCommand::Keep`): `scan` closes them
+    /// once nothing uses them anymore, or one peer could keep piling them
+    /// up (a new tunnel on a new connection replacing the old one).
+    kept_streams: HashSet<StreamId>,
     /// Counts the connections we opened, to take turns among a host name's
     /// addresses.
     stream_attempts: usize,
@@ -886,6 +891,7 @@ impl<'n, 'a> Control<'n, 'a> {
             websockets: hosts.websockets,
             websocket,
             streams: HashMap::new(),
+            kept_streams: HashSet::new(),
             stream_attempts: 0,
             lighthouse,
             relay,
@@ -2413,6 +2419,7 @@ impl<'n, 'a> Control<'n, 'a> {
     /// lighthouses and relays come back with a new handshake, which tries
     /// UDP first again.
     fn stream_closed(&mut self, id: StreamId, now: Instant) {
+        self.kept_streams.remove(&id);
         if let Some(stream) = self.streams.remove(&id) {
             log::debug!(peer:% = stream.peer.to_canonical(), path:% = Endpoint::Stream(id); "WebSocket connection closed");
             // it may point somewhere else by now
@@ -2534,6 +2541,7 @@ impl<'n, 'a> Control<'n, 'a> {
         // an accepted WebSocket connection outlives its first handshake now
         if let Endpoint::Stream(id) = endpoint
             && !self.streams.contains_key(&id)
+            && self.kept_streams.insert(id)
         {
             self.io.stream_command(StreamCommand::Keep { id });
         }
@@ -4151,6 +4159,40 @@ impl<'n, 'a> Control<'n, 'a> {
             .collect()
     }
 
+    /// Close the accepted WebSocket connections we kept that no tunnel
+    /// or handshake uses anymore (see `kept_streams`): e.g. the tunnel was
+    /// replaced, removed, or moved to UDP.
+    fn close_unused_streams(&mut self) {
+        if self.kept_streams.is_empty() {
+            return;
+        }
+        let mut used: HashSet<StreamId> = HashSet::new();
+        for p in self.peers.values() {
+            for info in &p.tunnels {
+                if let Endpoint::Stream(id) = info.tunnel.endpoint() {
+                    used.insert(id);
+                }
+            }
+        }
+        for session in self.sessions.values() {
+            for endpoint in session.transport.endpoints() {
+                if let Endpoint::Stream(id) = endpoint {
+                    used.insert(id);
+                }
+            }
+        }
+        let unused: Vec<StreamId> = self
+            .kept_streams
+            .iter()
+            .filter(|id| !used.contains(id))
+            .copied()
+            .collect();
+        for id in unused {
+            self.kept_streams.remove(&id);
+            self.io.stream_command(StreamCommand::Close { id });
+        }
+    }
+
     /// Tell the data plane which relayed datagrams we accept: anything
     /// through our own relays, and from the peers our handshakes and
     /// tunnels reach through a relay, through that relay.
@@ -4309,6 +4351,7 @@ impl<'n, 'a> Control<'n, 'a> {
     /// Check the lifecycle of all tunnels.
     fn scan(&mut self, now: Instant) {
         self.update_accepted_relays();
+        self.close_unused_streams();
         let unix = self.unix(now);
         self.claims.expire(unix);
         let tick = self.tick(now);

@@ -57,8 +57,22 @@ use crate::{
     },
 };
 
-/// Most connections at once; further ones are closed right away.
-const MAX_CONNECTIONS: usize = 4096;
+/// Most accepted connections at once; further ones are closed right away.
+/// Fewer where the limit of open descriptors is lower (see
+/// `max_connections`).
+pub(super) const MAX_CONNECTIONS: usize = 4096;
+/// Descriptors left for everything else: TUN queues, UDP and DNS sockets,
+/// the local API's clients, our own connections.
+const RESERVED_DESCRIPTORS: u64 = 256;
+/// How long accepting pauses after it failed (e.g. out of descriptors),
+/// instead of the listener waking the thread right away again.
+const ACCEPT_PAUSE: Duration = Duration::from_secs(1);
+
+/// How many connections to accept at once with `limit` open descriptors.
+pub fn max_connections(limit: u64) -> usize {
+    let usable = limit.saturating_sub(RESERVED_DESCRIPTORS).max(16);
+    MAX_CONNECTIONS.min(usize::try_from(usable).unwrap_or(usize::MAX))
+}
 /// How long a connection may take until it's open: for the upgrade
 /// request (accepted connections), or for connecting, the proxy, TLS and
 /// the upgrade (ours).
@@ -98,6 +112,8 @@ const TICK: Duration = Duration::from_secs(1);
 pub struct Listener {
     pub socket: TcpListener,
     pub path: String,
+    /// See `max_connections`.
+    pub max_connections: usize,
 }
 
 /// How an opening connection of ours gets there.
@@ -160,9 +176,15 @@ impl Conn {
     }
 
     fn wants_write(&self) -> bool {
-        !self.out.is_empty()
-            || matches!(self.state, State::Connecting(_))
-            || self.tls.as_ref().is_some_and(|t| t.wants_write())
+        match &self.tls {
+            _ if matches!(self.state, State::Connecting(_)) => true,
+            // `out` waits for the handshake (see `flush_tls`): only what
+            // TLS has to send counts, or a writable socket would wake the
+            // thread again and again
+            Some(tls) if tls.is_handshaking() => tls.wants_write(),
+            Some(tls) => tls.wants_write() || !self.out.is_empty(),
+            None => !self.out.is_empty(),
+        }
     }
 
     fn done(&self) -> bool {
@@ -204,6 +226,8 @@ pub struct WebSocketIo<'n, 'a> {
     stop: &'n Stop,
     /// Received datagrams for the next work item.
     pending: ArrayVec<Message<'a>, MAX_MESSAGES>,
+    /// Until when accepting pauses (see `ACCEPT_PAUSE`).
+    accept_paused: Option<Instant>,
     pub stats: WebSocketStats,
     /// Where `stats` are published, for `weft status`.
     shared_stats: Arc<SharedWebSocketStats>,
@@ -242,6 +266,7 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
             control,
             stop,
             pending: ArrayVec::new(),
+            accept_paused: None,
             stats: WebSocketStats::default(),
             shared_stats: Arc::default(),
         })
@@ -355,7 +380,10 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
             true,
             false,
         ));
-        if let Some(listener) = &self.listener {
+        let accepting = self
+            .accept_paused
+            .is_none_or(|until| Instant::now() >= until);
+        if let Some(listener) = self.listener.as_ref().filter(|_| accepting) {
             entries.push(sys_stream::entry(&listener.socket, true, false));
         }
         let first_conn = entries.len();
@@ -385,10 +413,15 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
         loop {
             let socket = match listener.socket.accept() {
                 Ok((socket, _)) => socket,
-                // WouldBlock, or e.g. out of descriptors: try next round
-                Err(_) => return,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
+                // e.g. out of descriptors: the listener stays readable, so
+                // pause instead of trying again at once
+                Err(_) => {
+                    self.accept_paused = Some(now + ACCEPT_PAUSE);
+                    return;
+                }
             };
-            if self.conns.len() >= MAX_CONNECTIONS {
+            if self.conns.len() >= listener.max_connections {
                 self.stats.refused += 1;
                 continue;
             }
@@ -575,10 +608,13 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
                         return false;
                     }
                 }
-                Ok(Some(Event::Ping(payload))) => {
+                // not if the peer doesn't read what we send: Pings alone
+                // would grow `out` without limit
+                Ok(Some(Event::Ping(payload))) if conn.out.len() < MAX_UNSENT => {
                     let mask = conn.client.then(|| self.masks.next());
                     websocket::encode_pong(&mut conn.out, payload, mask);
                 }
+                Ok(Some(Event::Ping(_))) => {}
                 Ok(Some(Event::Close)) => {
                     let mask = conn.client.then(|| self.masks.next());
                     websocket::encode_close(&mut conn.out, mask);

@@ -79,3 +79,8 @@ pub fn wait(entries: &mut [PollEntry], timeout: Duration) -> io::Result<()> {
 pub fn limit_unsent(_socket: &TcpStream, _bytes: u32) -> io::Result<()> {
     Ok(())
 }
+
+/// Windows has no small per-process limit of sockets.
+pub fn descriptor_limit() -> u64 {
+    u64::MAX
+}

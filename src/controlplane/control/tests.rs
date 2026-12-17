@@ -4850,6 +4850,13 @@ fn websocket_tunnels_move_to_udp() {
     );
     assert!(matches!(path(&sim, 0, 1), Some(Endpoint::Udp(_))));
     assert_eq!(sim.tunnels(1, 0), 1);
+    // the lighthouse kept the accepted connection while the tunnel used
+    // it, and closes it once nothing does
+    assert!(sim.kept.iter().any(|&(i, _)| i == 0));
+    sim.advance(Duration::from_secs(10));
+    assert!(sim.streams.is_empty());
+    assert!(sim.nodes[0].control.kept_streams.is_empty());
+    assert_eq!(sim.tunnels(1, 0), 1);
 }
 
 #[test]

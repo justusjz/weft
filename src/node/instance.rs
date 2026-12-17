@@ -132,6 +132,9 @@ pub struct Prepared {
     /// listener (`websocket_listen`), and the WebSocket thread's doorbell,
     /// a socket made here because the sandbox doesn't allow it later.
     websocket_listener: Option<TcpListener>,
+    /// How many connections the listener may accept at once, within the
+    /// limit of open descriptors (read here, before the sandbox).
+    websocket_max_connections: usize,
     doorbell: Option<Doorbell>,
 }
 
@@ -214,6 +217,10 @@ impl Prepared {
             ),
         };
         let doorbell = config.uses_websocket().then(Doorbell::new).transpose()?;
+        let websocket_max_connections = match &websocket_listener {
+            Some(_) => websocket::max_connections(crate::sys::stream::descriptor_limit()),
+            None => 0,
+        };
         let port = sockets[0].local_addr()?.port();
         let gso = gso_supported(&sockets[0]);
         if !gso {
@@ -244,6 +251,7 @@ impl Prepared {
             tun_name,
             fixed_device,
             websocket_listener,
+            websocket_max_connections,
             doorbell,
         })
     }
@@ -321,6 +329,7 @@ impl Prepared {
             dns_replies_tx,
             stop,
             websocket_listener,
+            websocket_max_connections,
             doorbell,
             ..
         } = self;
@@ -529,6 +538,7 @@ impl Prepared {
                         websocket_listener.map(|socket| crate::dataplane::websocket::Listener {
                             socket,
                             path: config.websocket_path.clone(),
+                            max_connections: websocket_max_connections,
                         });
                     let io = crate::dataplane::websocket::WebSocketIo::new(
                         listener,

@@ -18,6 +18,16 @@ const REQUEST: &str = "GET /weft HTTP/1.1\r\nHost: relay.example.com\r\nUpgrade:
                        Connection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
                        Sec-WebSocket-Version: 13\r\n\r\n";
 
+/// Accepted connections stay below the limit of open descriptors, with
+/// room for everything else.
+#[test]
+fn connections_fit_the_descriptor_limit() {
+    assert_eq!(max_connections(1024), 1024 - 256);
+    assert_eq!(max_connections(524_288), MAX_CONNECTIONS);
+    assert_eq!(max_connections(u64::MAX), MAX_CONNECTIONS);
+    assert_eq!(max_connections(100), 16);
+}
+
 #[test]
 fn upgrade_requests() {
     let accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".to_string();
@@ -95,6 +105,7 @@ fn serves_connections() {
         Some(Listener {
             socket: listener,
             path: "/weft".into(),
+            max_connections: MAX_CONNECTIONS,
         }),
         ids,
         receiver,
@@ -282,6 +293,7 @@ fn relay() -> (Thread, std::net::SocketAddr) {
     let thread = Thread::start(Some(Listener {
         socket,
         path: "/weft".into(),
+        max_connections: MAX_CONNECTIONS,
     }));
     (thread, addr)
 }
