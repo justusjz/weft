@@ -111,6 +111,7 @@ Request {
     time: uint,                 // Unix seconds
     nonce: bstr(16),            // random
     key: { algorithm: uint, key: bstr },   // the device's public key
+    ? challenge: bstr,          // the latest from the server's answers (see Conflicts)
     ...                         // the type's fields, below
 }
 ```
@@ -130,7 +131,9 @@ The server checks, before anything else:
    `replayed`); it remembers nonces for 10 minutes;
 4. the signatures.
 
-A retry is a new request, with a new time and nonce.
+A retry is a new request, with a new time and nonce. `challenge` is the one from the latest answer
+the device got, if any; only conflicts need it (see Conflicts), so the server doesn't check it
+otherwise, and devices that don't send it still work.
 
 | Type | Fields | Signed by | Answers |
 |------|--------|-----------|---------|
@@ -155,6 +158,7 @@ for it (see Answers).
 Answer {
     version: 1,
     status: text,               // see below
+    ? challenge: bstr,          // for the device's next request (see Conflicts)
     ...                         // the status's fields
 }
 ```
@@ -188,6 +192,7 @@ Errors:
 | `expired` | The enrollment expired, or was cancelled after too many wrong codes | starts over, if the user wants to |
 | `denied` | The user isn't allowed to enroll (e.g. not in an allowed group) | shows `message` |
 | `busy` | Too many requests | retries after `retry_after` seconds |
+| `challenge` | The request needs a fresh `challenge` (see Conflicts) | retries once, with the answer's |
 | `internal` | Something went wrong on the server | retries later |
 
 `message` is text for the user, in the server's language. Unknown errors are treated like
@@ -421,6 +426,16 @@ that was replaced is a **conflict**, except a retry of the Renew that replaced i
 the same new key, which only the device that made that key can sign. On a conflict, the server removes the device: its certificates
 go on the blocklist, its user and the admin are alerted ("An old key of *laptop* was used: a
 restored backup, or a stolen key"), and every request from it is answered `removed`.
+
+Only a fresh request counts as a conflict: one whose `challenge` the server issued at most 5
+minutes ago (it puts a new one into every answer: its time and a MAC over it, with a key of its
+own, so it keeps no state). Without one, the server answers `challenge` and removes nothing; a
+device that really has the old key retries with the challenge, and is removed. `time` can't prove
+freshness here: the device learns the server's time from `time` errors, which aren't
+authenticated, so someone who intercepted its TLS once could have it sign a request dated weeks
+ahead, keep it, and replay it after the next renewal to remove the device. With challenges, such a
+copy is worthless after 5 minutes. Devices that don't send challenges can't be removed for a
+conflict anymore: their old keys are just refused.
 
 A device restored from a backup is such a conflict, and has to enroll again. Clients keep their
 key out of backups where they can (the Android app turns backups off); the documentation tells

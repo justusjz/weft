@@ -168,7 +168,14 @@ pub struct Request {
     pub nonce: [u8; 16],
     pub key: PublicKey,
     pub body: Body,
+    /// The latest challenge from the server's answers, if any: proves the
+    /// request was made since (see `server::Challenges`). Optional, so that
+    /// older clients still work; only removals need it.
+    pub challenge: Option<Vec<u8>>,
 }
+
+/// The largest challenge (the server makes them, see `server::Challenges`).
+pub const MAX_CHALLENGE: usize = 64;
 
 impl Request {
     /// A new request with a random nonce.
@@ -179,6 +186,7 @@ impl Request {
             nonce: random(),
             key: key.clone(),
             body,
+            challenge: None,
         }
     }
 
@@ -191,6 +199,9 @@ impl Request {
             ("nonce", self.nonce.as_slice().into()),
             ("key", encode_key(&self.key)),
         ];
+        if let Some(challenge) = &self.challenge {
+            fields.push(("challenge", challenge.as_slice().into()));
+        }
         match &self.body {
             Body::Enroll {
                 name,
@@ -247,6 +258,7 @@ impl Request {
                 nonce: fixed(f.get("nonce")?)?,
                 key: decode_key(f.get("key")?)?,
                 body,
+                challenge: optional(&f, "challenge", |v| bounded_bytes(v, MAX_CHALLENGE))?,
             })
         };
         read().ok_or(MessageError::Malformed)
@@ -330,12 +342,15 @@ pub enum ErrorCode {
     Expired,
     Denied,
     Busy,
+    /// The request needs a fresh challenge: retry with the one in the
+    /// answer.
+    Challenge,
     /// Also any error this version doesn't know.
     Internal,
 }
 
 impl ErrorCode {
-    const ALL: [(ErrorCode, &'static str); 9] = [
+    const ALL: [(ErrorCode, &'static str); 10] = [
         (ErrorCode::Malformed, "malformed"),
         (ErrorCode::Time, "time"),
         (ErrorCode::Replayed, "replayed"),
@@ -344,6 +359,7 @@ impl ErrorCode {
         (ErrorCode::Expired, "expired"),
         (ErrorCode::Denied, "denied"),
         (ErrorCode::Busy, "busy"),
+        (ErrorCode::Challenge, "challenge"),
         (ErrorCode::Internal, "internal"),
     ];
 
@@ -396,8 +412,18 @@ impl Answer {
         }
     }
 
+    #[cfg(test)]
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_with(None)
+    }
+
+    /// Encoded with a fresh `challenge` for the client's next request (see
+    /// `Request::challenge`).
+    pub fn encode_with(&self, challenge: Option<&[u8]>) -> Vec<u8> {
         let mut fields = vec![("version", VERSION.into())];
+        if let Some(challenge) = challenge {
+            fields.push(("challenge", challenge.into()));
+        }
         match self {
             Answer::Ok { bundle } => {
                 fields.push(("status", "ok".into()));
@@ -441,7 +467,13 @@ impl Answer {
         Value::map(fields).encode()
     }
 
+    #[cfg(test)]
     pub fn decode(bytes: &[u8]) -> Result<Answer, MessageError> {
+        Answer::decode_with(bytes).map(|(answer, _)| answer)
+    }
+
+    /// Decoded, with the challenge it carries (see `encode_with`).
+    pub fn decode_with(bytes: &[u8]) -> Result<(Answer, Option<Vec<u8>>), MessageError> {
         if bytes.len() > MAX_ANSWER {
             return Err(MessageError::Malformed);
         }
@@ -473,6 +505,9 @@ impl Answer {
                 },
                 _ => return None,
             })
+            .zip(optional(&f, "challenge", |v| {
+                bounded_bytes(v, MAX_CHALLENGE)
+            }))
         };
         read().ok_or(MessageError::Malformed)
     }

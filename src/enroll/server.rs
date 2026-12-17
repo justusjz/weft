@@ -212,6 +212,59 @@ pub struct Server<D> {
     audit: Vec<(u64, String)>,
     /// The last bundle couldn't be issued (beyond the limits): logged.
     too_large: bool,
+    challenges: Challenges,
+}
+
+/// How long a challenge proves freshness (see `Challenges`).
+const CHALLENGE_LIFETIME: u64 = 5 * 60;
+
+/// Challenges for freshness: every answer carries one, the client puts
+/// the latest into its next request, and a removal (an old key used, see
+/// `current`) needs one that's at most `CHALLENGE_LIFETIME` old. A
+/// request's own time can't prove that: the client takes the server's
+/// time from unauthenticated `time` errors, so a TLS interceptor could
+/// have it sign requests dated weeks ahead, and replay one after the next
+/// renewal. Stateless: the server's time and a MAC over it, with a key
+/// that lives as long as the process (after a restart, clients just get
+/// a new one).
+struct Challenges {
+    key: aws_lc_rs::hmac::Key,
+}
+
+impl Challenges {
+    const MAC_LEN: usize = 16;
+
+    fn new() -> Challenges {
+        Challenges {
+            key: aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, &random::<32>()),
+        }
+    }
+
+    fn mac(&self, time: u64) -> [u8; Self::MAC_LEN] {
+        let tag = aws_lc_rs::hmac::sign(&self.key, &time.to_be_bytes());
+        tag.as_ref()[..Self::MAC_LEN].try_into().unwrap()
+    }
+
+    fn issue(&self, now: u64) -> Vec<u8> {
+        let mut challenge = now.to_be_bytes().to_vec();
+        challenge.extend_from_slice(&self.mac(now));
+        challenge
+    }
+
+    /// Whether `challenge` is one of ours, issued at most
+    /// `CHALLENGE_LIFETIME` ago.
+    fn fresh(&self, challenge: Option<&[u8]>, now: u64) -> bool {
+        let Some((time, mac)) = challenge
+            .filter(|c| c.len() == 8 + Self::MAC_LEN)
+            .map(|c| c.split_at(8))
+        else {
+            return false;
+        };
+        let time = u64::from_be_bytes(time.try_into().unwrap());
+        // compared in constant time
+        let ours = aws_lc_rs::constant_time::verify_slices_are_equal(&self.mac(time), mac).is_ok();
+        ours && time <= now && now - time <= CHALLENGE_LIFETIME
+    }
 }
 
 fn random<const N: usize>() -> [u8; N] {
@@ -242,6 +295,7 @@ impl<D: Directory> Server<D> {
             generation: 0,
             audit: Vec::new(),
             too_large: false,
+            challenges: Challenges::new(),
         }
     }
 
@@ -482,7 +536,8 @@ impl<D: Directory> Server<D> {
 
     /// Answer a SignedRequest.
     pub fn handle(&mut self, bytes: &[u8], ctx: &Context) -> Vec<u8> {
-        self.answer(bytes, ctx).encode()
+        let answer = self.answer(bytes, ctx);
+        answer.encode_with(Some(&self.challenges.issue(ctx.now)))
     }
 
     fn answer(&mut self, bytes: &[u8], ctx: &Context) -> Answer {
@@ -757,6 +812,21 @@ impl<D: Directory> Server<D> {
                     && !device.removed
                 {
                     return Err(self.ok(id, ctx.now));
+                }
+                // a removal needs a fresh request: one kept from before (or
+                // dated ahead by an interceptor's forged `time` error, see
+                // `Challenges`) only gets a challenge, and a real thief, who
+                // has the key, then answers it
+                if !device.removed && !self.challenges.fresh(request.challenge.as_deref(), ctx.now)
+                {
+                    let name = device.name.clone();
+                    self.log(
+                        ctx.now,
+                        format!(
+                            "an old key of {name} was used without a fresh challenge: asked for one"
+                        ),
+                    );
+                    return Err(Answer::error(ErrorCode::Challenge));
                 }
                 if !device.removed {
                     let name = device.name.clone();
@@ -1259,8 +1329,23 @@ mod tests {
         body: Body,
         now: u64,
     ) -> Answer {
-        let request = Request::new(URL, now, key.public_key(), body);
-        Answer::decode(&server.handle(&request.sign(key, new_key), &ctx(now))).unwrap()
+        let mut request = Request::new(URL, now, key.public_key(), body);
+        let bytes = server.handle(&request.sign(key, new_key), &ctx(now));
+        match Answer::decode_with(&bytes).unwrap() {
+            // as a client does: once more, with the challenge
+            (
+                Answer::Error {
+                    error: ErrorCode::Challenge,
+                    ..
+                },
+                challenge,
+            ) => {
+                request.challenge = challenge;
+                request.nonce = random();
+                Answer::decode(&server.handle(&request.sign(key, new_key), &ctx(now))).unwrap()
+            }
+            (answer, _) => answer,
+        }
     }
 
     fn user(id: &str) -> User {
@@ -1637,6 +1722,84 @@ mod tests {
         let blocklist = bundle.bundle().network.as_ref().unwrap().blocklist();
         assert!(blocklist.keys.contains(&key.public_key().fingerprint()));
         assert!(blocklist.keys.contains(&new_key.public_key().fingerprint()));
+    }
+
+    /// Dec 16 review #7: an interceptor forges a `time` error weeks ahead,
+    /// keeps the request the device signs with that time, and replays it
+    /// once the device renewed. The request's challenge is stale by then:
+    /// the server asks for a fresh one instead of removing the device.
+    #[test]
+    fn a_replayed_old_key_request_doesnt_remove_the_device() {
+        let (mut server, _) = server();
+        let key = SigningKey::generate();
+        enroll(&mut server, &key, "alice");
+        let later = 100 + 14 * 24 * 3600;
+        // the device's latest challenge, from a genuine answer
+        let request = Request::new(URL, 100, key.public_key(), Body::Config { serial: 1 });
+        let (_, challenge) =
+            Answer::decode_with(&server.handle(&request.sign(&key, None), &ctx(100))).unwrap();
+        let mut kept = Request::new(URL, later, key.public_key(), Body::Config { serial: 1 });
+        kept.challenge = challenge;
+        let kept = kept.sign(&key, None);
+        // the device renews (at renew_after)
+        let new_key = SigningKey::generate();
+        let renew = Body::Renew {
+            new_key: new_key.public_key().clone(),
+        };
+        let at = later - 3600;
+        assert!(matches!(
+            send(&mut server, &key, Some(&new_key), renew, at),
+            Answer::Ok { .. }
+        ));
+        let answer = Answer::decode(&server.handle(&kept, &ctx(later))).unwrap();
+        assert!(
+            matches!(
+                answer,
+                Answer::Error {
+                    error: ErrorCode::Challenge,
+                    ..
+                }
+            ),
+            "{answer:?}"
+        );
+        assert!(matches!(
+            send(
+                &mut server,
+                &new_key,
+                None,
+                Body::Config { serial: 2 },
+                later
+            ),
+            Answer::Ok { .. } | Answer::Unchanged
+        ));
+        // a thief with the old key answers the challenge, and is caught
+        assert!(matches!(
+            send(
+                &mut server,
+                &key,
+                None,
+                Body::Config { serial: 1 },
+                later + 1
+            ),
+            Answer::Removed { .. }
+        ));
+    }
+
+    #[test]
+    fn challenges_are_ours_and_short_lived() {
+        let challenges = Challenges::new();
+        let challenge = challenges.issue(1000);
+        assert!(challenges.fresh(Some(&challenge), 1000));
+        assert!(challenges.fresh(Some(&challenge), 1000 + CHALLENGE_LIFETIME));
+        assert!(!challenges.fresh(Some(&challenge), 1001 + CHALLENGE_LIFETIME));
+        // not from the future, nor anyone else's
+        assert!(!challenges.fresh(Some(&challenge), 999));
+        assert!(!Challenges::new().fresh(Some(&challenge), 1000));
+        let mut forged = challenge.clone();
+        forged[7] ^= 1;
+        assert!(!challenges.fresh(Some(&forged), 1000));
+        assert!(!challenges.fresh(Some(&challenge[..20]), 1000));
+        assert!(!challenges.fresh(None, 1000));
     }
 
     #[test]

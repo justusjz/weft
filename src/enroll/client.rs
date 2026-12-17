@@ -55,6 +55,7 @@ impl std::fmt::Display for Error {
                 ErrorCode::Expired => "the enrollment expired; start again",
                 ErrorCode::Denied => "the server doesn't allow it",
                 ErrorCode::Busy => "the server is busy; try again later",
+                ErrorCode::Challenge => "the server asked for a fresh request again",
                 ErrorCode::Internal => "the server failed",
             }),
             Error::Bundle(BundleError::PublicNetwork) => f.write_str(
@@ -156,6 +157,9 @@ pub struct Client<T> {
     /// Seconds the server's clock is ahead of ours, learned from its `time`
     /// errors: a device with a wrong clock can still talk to it.
     offset: i64,
+    /// The latest challenge from the server's answers, for the next
+    /// request (see `Request::challenge`).
+    challenge: Option<Vec<u8>>,
     /// At enrollment, accept a certificate with networks that aren't
     /// private (see `Networks`); the user has to allow that.
     pub public_networks: bool,
@@ -166,6 +170,7 @@ impl<T: Transport> Client<T> {
         Client {
             transport,
             offset: 0,
+            challenge: None,
             public_networks: false,
         }
     }
@@ -180,7 +185,8 @@ impl<T: Transport> Client<T> {
     }
 
     /// Send a request, and decode the answer. A `time` error is retried
-    /// once, with the server's time.
+    /// once, with the server's time, and a `challenge` error once, with
+    /// the challenge that came with it.
     fn send(
         &mut self,
         server: &str,
@@ -190,19 +196,30 @@ impl<T: Transport> Client<T> {
         now: u64,
     ) -> Result<Answer, Error> {
         let url = request_url(server, body.type_name());
-        for attempt in 0..2 {
+        let (mut time_fixed, mut challenged) = (false, false);
+        loop {
             let time = now.saturating_add_signed(self.offset);
-            let request = Request::new(server, time, key.public_key(), body.clone());
+            let mut request = Request::new(server, time, key.public_key(), body.clone());
+            request.challenge = self.challenge.clone();
             let bytes = self
                 .transport
                 .post(&url, &request.sign(key, new_key))
                 .map_err(Error::Transport)?;
-            match Answer::decode(&bytes)? {
+            let (answer, challenge) = Answer::decode_with(&bytes)?;
+            if challenge.is_some() {
+                self.challenge = challenge;
+            }
+            match answer {
+                Answer::Error {
+                    error: ErrorCode::Challenge,
+                    ..
+                } if !challenged && self.challenge.is_some() => challenged = true,
                 Answer::Error {
                     error: ErrorCode::Time,
                     time: Some(server_time),
                     ..
-                } if attempt == 0 => {
+                } if !time_fixed => {
+                    time_fixed = true;
                     self.offset = i64::try_from(server_time)
                         .unwrap_or(i64::MAX)
                         .saturating_sub(i64::try_from(now).unwrap_or(i64::MAX));
@@ -223,11 +240,6 @@ impl<T: Transport> Client<T> {
                 answer => return Ok(answer),
             }
         }
-        Err(Error::Server {
-            error: ErrorCode::Time,
-            message: None,
-            retry_after: None,
-        })
     }
 
     /// Start an enrollment from an invite, with a new key.
