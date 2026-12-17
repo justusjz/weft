@@ -136,8 +136,9 @@ processes; Windows has no log mode for that, so `sandbox` is `true` or `false`. 
 needs read and execute access to `weft.exe`, which it has in `Program Files`; elsewhere, grant it
 with `icacls weft.exe /grant *S-1-15-2-2:RX`. Weft needs Administrator rights there, for its TUN
 adapter: a Wintun adapter (named after `tun_name`, `weft` by default), whose driver comes with
-`weft.exe` and is written to `%ProgramData%\Weft` when it starts. Windows sees the adapter as the
-same network every time.
+`weft.exe` and is written to `%ProgramData%\Weft` when it starts. Weft keeps that directory (also
+`weft enroll`'s state directory) for SYSTEM and Administrators only, and resets its access rights
+at every start. Windows sees the adapter as the same network every time.
 
 Windows Defender Firewall would block peers' handshakes to the listen port, and filter the overlay
 besides Weft's own rules. So while Weft runs, it adds permits beneath Defender (in the Windows

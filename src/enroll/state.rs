@@ -96,6 +96,16 @@ pub fn encode_bundle(bundle: &SignedBundle) -> String {
 }
 
 /// Whether `dir` holds an enrollment (finished or not).
+/// Create `dir` if needed, and make sure only administrators can get at
+/// it and the files in it (on Windows, where new files take the
+/// directory's access rights: one that `weft enroll` created before
+/// inherited those of `%ProgramData%`, which let Users read the key).
+pub fn secure(dir: &Path) -> io::Result<()> {
+    let files: Vec<&str> = FILES.into_iter().chain([".write-check.tmp"]).collect();
+    crate::sys::system::secure_state(dir, &files)
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))
+}
+
 /// Whether new files can be stored in `dir`: renewals, blocklist updates
 /// and removals only apply once their bundle is stored, so a node whose
 /// state directory is read-only (e.g. systemd's `ProtectSystem=strict`
@@ -175,7 +185,7 @@ pub fn load(dir: &Path) -> io::Result<Loaded> {
 
 /// Store a finished enrollment.
 pub fn store_enrollment(dir: &Path, key: &SigningKey, bundle: &SignedBundle) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
+    secure(dir)?;
     let _ = fs::remove_file(path(dir, NEW_KEY));
     write(
         dir,

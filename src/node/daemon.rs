@@ -221,6 +221,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     log::warn!("no sandbox (sandbox = false): only for debugging");
     let mut signals = Signals::new()?;
     // everything from the file system the node needs, now
+    privsep::parent::secure_enrollment(&config)?;
     config.finish_renewal();
     config.read_files(files::read_secret)?;
     // an enrolled node whose certificate expired waits for a new one

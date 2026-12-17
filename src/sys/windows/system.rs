@@ -16,6 +16,21 @@ pub fn hosts_file() -> PathBuf {
     PathBuf::from(root).join(r"System32\drivers\etc\hosts")
 }
 
-/// Nothing yet: a new file gets the access rights of its directory, which
-/// for secrets must be private (`%ProgramData%\Weft`, to come).
+/// Nothing: a new file gets the access rights of its directory, which for
+/// secrets must be private (see `secure_state`).
 pub fn restrict(_options: &mut OpenOptions, _secret: bool) {}
+
+/// The directory for SYSTEM and Administrators only (see
+/// `wintun::secure_directory`; its parents as usual), and so the files
+/// written into it from now on; `files` that are there already get the
+/// same access rights, and must be owned by them.
+pub fn secure_state(dir: &std::path::Path, files: &[&str]) -> std::io::Result<()> {
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    super::wintun::secure_directory(dir)?;
+    for file in files {
+        super::wintun::secure_file(&dir.join(file))?;
+    }
+    Ok(())
+}

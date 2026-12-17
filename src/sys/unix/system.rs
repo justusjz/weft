@@ -19,3 +19,8 @@ pub fn hosts_file() -> PathBuf {
 pub fn restrict(options: &mut OpenOptions, secret: bool) {
     options.mode(if secret { 0o600 } else { 0o644 });
 }
+
+/// The files' modes keep secrets private (see `restrict`).
+pub fn secure_state(dir: &std::path::Path, _files: &[&str]) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)
+}

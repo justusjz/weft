@@ -49,7 +49,8 @@ pub fn run(config_path: &Path) -> io::Result<()> {
     // is in the configuration itself, read just before)
     let (loaded, config) = Loaded::read(config_path, |config| {
         logging::set_level(config.log_level);
-        protect_memory(config.lock_memory, false)
+        protect_memory(config.lock_memory, false)?;
+        secure_enrollment(config)
     })?;
     warn_if_readable(config_path, &config);
     if config.sandbox == crate::node::config::Sandbox::Log {
@@ -276,6 +277,19 @@ fn limit(config_path: &Path, config: &crate::node::config::Config) -> io::Result
     if let Some(dir) = &config.enrollment {
         crate::enroll::state::check_writable(dir)?;
     }
+    Ok(())
+}
+
+/// On Windows, an enrollment's state directory and files for
+/// administrators only, before the key is read (see `state::secure`): one
+/// that an older `weft enroll` created let Users read the key.
+pub(crate) fn secure_enrollment(config: &crate::node::config::Config) -> io::Result<()> {
+    #[cfg(windows)]
+    if let Some(dir) = &config.enrollment {
+        crate::enroll::state::secure(dir)?;
+    }
+    #[cfg(not(windows))]
+    let _ = config;
     Ok(())
 }
 
