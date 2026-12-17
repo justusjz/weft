@@ -49,7 +49,22 @@ fn error(what: &str, e: impl std::fmt::Display) -> io::Error {
 pub fn enter(keep_ipc_lock: bool, log_only: bool, connect: &[u16], accept: bool) -> io::Result<()> {
     landlock(connect)?;
     drop_capabilities(keep_ipc_lock)?;
-    seccomp(log_only, !connect.is_empty() || accept)
+    let tcp = match (connect.is_empty(), accept) {
+        (false, _) => Tcp::Connect,
+        (true, true) => Tcp::Accept,
+        (true, false) => Tcp::None,
+    };
+    seccomp(log_only, tcp)
+}
+
+/// What the node does with TCP, for seccomp.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tcp {
+    None,
+    /// Only accepting, on a listener bound before: no new sockets.
+    Accept,
+    /// Connecting (and maybe accepting).
+    Connect,
 }
 
 fn landlock(connect: &[u16]) -> io::Result<()> {
@@ -229,7 +244,7 @@ const ALLOWED: &[libc::c_long] = &[
     libc::SYS_readlink,
 ];
 
-fn seccomp(log_only: bool, tcp: bool) -> io::Result<()> {
+fn seccomp(log_only: bool, tcp: Tcp) -> io::Result<()> {
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> =
         ALLOWED.iter().map(|&nr| (nr, Vec::new())).collect();
     let prot_exec = libc::PROT_EXEC as u64;
@@ -298,8 +313,8 @@ fn seccomp(log_only: bool, tcp: bool) -> io::Result<()> {
         libc::SYS_getsockopt,
         vec![sockopt(libc::SOL_SOCKET, libc::SO_PEERCRED)],
     );
-    if tcp {
-        tcp_rules(&mut rules, sockopt);
+    if tcp != Tcp::None {
+        tcp_rules(&mut rules, sockopt, tcp == Tcp::Connect);
     }
     // opening files only for reading
     let write = (libc::O_ACCMODE | libc::O_CREAT | libc::O_TRUNC) as u64;
@@ -345,24 +360,40 @@ fn seccomp(log_only: bool, tcp: bool) -> io::Result<()> {
 }
 
 /// TCP: an enrolled node's connections to its enrollment server, and
-/// WebSocket connections (Landlock limits both to their ports): TCP
-/// sockets, connecting with a timeout (non-blocking, then waiting, then the
-/// result) and the socket options the HTTP client and the WebSocket thread
-/// set; accepting needs nothing more (`accept4` is allowed for the local
-/// API anyway).
+/// WebSocket connections (Landlock limits both to their ports): with
+/// `connect`, TCP sockets and connecting with a timeout (non-blocking, then
+/// waiting, then the result); the socket options the HTTP client and the
+/// WebSocket thread set. Accepting needs nothing more (`accept4` is allowed
+/// for the local API anyway).
+///
+/// Sockets only with protocol 0 or IPPROTO_TCP: Landlock's TCP rules
+/// don't cover other stream protocols (MPTCP, SMC and SCTP sockets connect
+/// to any port).
 fn tcp_rules(
     rules: &mut BTreeMap<i64, Vec<SeccompRule>>,
     sockopt: impl Fn(libc::c_int, libc::c_int) -> SeccompRule,
+    connect: bool,
 ) {
-    let stream = libc::SOCK_STREAM as u64;
-    rules.insert(
-        libc::SYS_socket,
-        [libc::AF_INET, libc::AF_INET6]
-            .into_iter()
-            .map(|family| rule(vec![int_eq(0, family as u64), masked(1, 0xf, stream)]))
-            .collect(),
-    );
-    rules.insert(libc::SYS_connect, Vec::new());
+    if connect {
+        let stream = libc::SOCK_STREAM as u64;
+        let families = [libc::AF_INET, libc::AF_INET6];
+        let protocols = [0, libc::IPPROTO_TCP];
+        rules.insert(
+            libc::SYS_socket,
+            families
+                .into_iter()
+                .flat_map(|family| protocols.map(|protocol| (family, protocol)))
+                .map(|(family, protocol)| {
+                    rule(vec![
+                        int_eq(0, family as u64),
+                        masked(1, 0xf, stream),
+                        int_eq(2, protocol as u64),
+                    ])
+                })
+                .collect(),
+        );
+        rules.insert(libc::SYS_connect, Vec::new());
+    }
     rules.insert(libc::SYS_getsockname, Vec::new());
     rules.insert(libc::SYS_getpeername, Vec::new());
     // FIONBIO's type differs between the C libraries
@@ -424,7 +455,7 @@ mod tests {
         drop_capabilities(false).unwrap();
         assert!(caps::read(None, CapSet::Effective).unwrap().is_empty());
         assert!(caps::read(None, CapSet::Permitted).unwrap().is_empty());
-        seccomp(false, false).unwrap();
+        seccomp(false, Tcp::None).unwrap();
         // no file can be read anymore
         let e = fs::read_to_string(dir.join("readable")).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
@@ -490,6 +521,59 @@ mod tests {
                 .args([
                     "--exact",
                     "node::sandbox::tests::sandbox_fcntl_child",
+                    "--nocapture",
+                ])
+                .env(CALL, call)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("entered"), "{call}: {stderr}");
+            assert_eq!(
+                output.status.signal(),
+                Some(libc::SIGSYS),
+                "{call}: {stderr}"
+            );
+        }
+    }
+
+    /// Runs in a child process: opens the socket named by `CALL`, which
+    /// must kill it. "mptcp": an MPTCP socket, which Landlock's TCP rules
+    /// wouldn't cover, with a port to connect to; "accept-only": a TCP
+    /// socket where the node only accepts connections.
+    #[test]
+    fn sandbox_socket_child() {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let Some(call) = std::env::var_os(CALL) else {
+            return;
+        };
+        let call = call.to_str().unwrap();
+        let protocol = match call {
+            "mptcp" => {
+                enter(false, false, &[4242], false).unwrap();
+                // a plain TCP socket is fine
+                Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+                Socket::new(Domain::IPV6, Type::STREAM, None).unwrap();
+                Protocol::from(libc::IPPROTO_MPTCP)
+            }
+            "accept-only" => {
+                enter(false, false, &[], true).unwrap();
+                Protocol::TCP
+            }
+            other => panic!("unknown call {other}"),
+        };
+        eprintln!("entered");
+        let _ = Socket::new(Domain::IPV4, Type::STREAM, Some(protocol));
+        // not reached
+        std::process::exit(0);
+    }
+
+    #[test]
+    fn sandbox_kills_on_forbidden_sockets() {
+        for call in ["mptcp", "accept-only"] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "node::sandbox::tests::sandbox_socket_child",
                     "--nocapture",
                 ])
                 .env(CALL, call)
