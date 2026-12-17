@@ -101,13 +101,21 @@ impl<'kvs> VisitSource<'kvs> for Fields<'_> {
         self.0.push_str(key.as_str());
         self.0.push('=');
         let value = value.to_string();
+        // a backslash as well: unquoted, `\n` in a value would read like
+        // an escaped newline
         let quote = value.is_empty()
-            || value
-                .chars()
-                .any(|c| c == ' ' || c == '"' || c == '=' || c.is_control());
+            || value.chars().any(|c| {
+                c == ' ' || c == '"' || c == '=' || c == '\\' || crate::util::text::escaped(c)
+            });
         if quote {
             self.0.push('"');
-            escape_into(self.0, &value.replace('"', "\\\""));
+            for c in value.chars() {
+                match c {
+                    '"' => self.0.push_str("\\\""),
+                    '\\' => self.0.push_str("\\\\"),
+                    c => escape_char(self.0, c),
+                }
+            }
             self.0.push('"');
         } else {
             self.0.push_str(&value);
@@ -118,16 +126,21 @@ impl<'kvs> VisitSource<'kvs> for Fields<'_> {
 
 /// Append `text`, with control characters (e.g. newlines in error
 /// messages) escaped, so that every event stays on one line.
+/// Also invisible formatting characters (see `util::text`).
 fn escape_into(out: &mut String, text: &str) {
     for c in text.chars() {
-        match c {
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => {
-                let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
-            }
-            c => out.push(c),
+        escape_char(out, c);
+    }
+}
+
+fn escape_char(out: &mut String, c: char) {
+    match c {
+        '\n' => out.push_str("\\n"),
+        '\t' => out.push_str("\\t"),
+        c if crate::util::text::escaped(c) => {
+            let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
         }
+        c => out.push(c),
     }
 }
 
@@ -240,10 +253,14 @@ mod tests {
             f.visit_pair(Key::from("q"), Value::from("a \"b\"\nc"))
                 .unwrap();
             f.visit_pair(Key::from("n"), Value::from(3)).unwrap();
+            f.visit_pair(Key::from("path"), Value::from(r"C:\new"))
+                .unwrap();
+            f.visit_pair(Key::from("bidi"), Value::from("a\u{202e}b"))
+                .unwrap();
         });
         assert_eq!(
             line,
-            r#" peer=fd00::2 reason="no answer" empty="" q="a \"b\"\nc" n=3"#
+            r#" peer=fd00::2 reason="no answer" empty="" q="a \"b\"\nc" n=3 path="C:\\new" bidi="a\u{202e}b""#
         );
     }
 

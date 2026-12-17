@@ -54,3 +54,9 @@ pub use enroll::embedded as enrollment;
 pub fn run() -> std::io::Result<()> {
     node::cli::main()
 }
+
+/// An error of `run`, as shown on the terminal: it may hold text from the
+/// node or a server (see `util::text`).
+pub fn error_text(err: &std::io::Error) -> String {
+    util::text::for_terminal(&err.to_string()).into_owned()
+}

@@ -8,7 +8,7 @@
 ))]
 fn main() {
     if let Err(err) = weft::run() {
-        eprintln!("error: {err}");
+        eprintln!("error: {}", weft::error_text(&err));
         std::process::exit(1);
     }
 }

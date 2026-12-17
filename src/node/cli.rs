@@ -5,6 +5,7 @@
 //! the certificate back. Without a CA, the node runs `cert` itself, and its
 //! peers pin the certificate's ID.
 
+use crate::util::text::{safe_print, safe_println};
 use std::{
     io::{self, Write as _},
     path::{Path, PathBuf},
@@ -447,8 +448,8 @@ pub fn main() -> io::Result<()> {
             };
             files::write_new(&key_path, &encoded, true)?;
             files::write_new(&crt_path, &files::encode_ca(&anchor), false)?;
-            println!("wrote {} and {}", key_path.display(), crt_path.display());
-            println!("fingerprint: {}", hex(&anchor.public_key.fingerprint()));
+            safe_println!("wrote {} and {}", key_path.display(), crt_path.display());
+            safe_println!("fingerprint: {}", hex(&anchor.public_key.fingerprint()));
             Ok(())
         }
         Command::Keygen { algorithm, out } => {
@@ -462,13 +463,13 @@ pub fn main() -> io::Result<()> {
                 &files::encode_public_key(key.public_key()),
                 false,
             )?;
-            println!("wrote {} and {}", key_path.display(), pub_path.display());
-            println!(
+            safe_println!("wrote {} and {}", key_path.display(), pub_path.display());
+            safe_println!(
                 "take {} to the CA; {} stays here",
                 pub_path.display(),
                 key_path.display()
             );
-            println!("fingerprint: {}", hex(&key.public_key().fingerprint()));
+            safe_println!("fingerprint: {}", hex(&key.public_key().fingerprint()));
             Ok(())
         }
         Command::Sign {
@@ -489,7 +490,7 @@ pub fn main() -> io::Result<()> {
             check_fits(&tbs, Some(ca.public_key()))?;
             let key = hex(&tbs.public_key.fingerprint());
             let crt_path = args.write(&Certificate::issue(tbs, &ca))?;
-            println!("wrote {} for key {key}", crt_path.display());
+            safe_println!("wrote {} for key {key}", crt_path.display());
             Ok(())
         }
         Command::Cert { certificate: args } => {
@@ -497,12 +498,12 @@ pub fn main() -> io::Result<()> {
             check_fits(&tbs, None)?;
             let certificate = Certificate::unsigned(tbs);
             let crt_path = args.write(&certificate)?;
-            println!(
+            safe_println!(
                 "wrote {} for key {}",
                 crt_path.display(),
                 hex(&certificate.tbs().public_key.fingerprint())
             );
-            println!(
+            safe_println!(
                 "id: {} (for the peers' `trusted` setting)",
                 hex(certificate.id())
             );
@@ -513,8 +514,8 @@ pub fn main() -> io::Result<()> {
             let psk = Psk::generate();
             let path = with_extension(&out, "psk");
             files::write_new(&path, &files::encode_psk(&psk), true)?;
-            println!("wrote {}", path.display());
-            println!("id: {}", hex(psk.id()));
+            safe_println!("wrote {}", path.display());
+            safe_println!("id: {}", hex(psk.id()));
             Ok(())
         }
         Command::Print { file } => {
@@ -522,54 +523,56 @@ pub fn main() -> io::Result<()> {
             let text = files::read_secret(&file)?;
             if text.contains(&format!("BEGIN {LABEL_PSK}-")) {
                 let psk = files::decode_psk(&text)?;
-                println!("pre-shared key");
-                println!("  id: {}", hex(psk.id()));
+                safe_println!("pre-shared key");
+                safe_println!("  id: {}", hex(psk.id()));
             } else if text.contains(&format!("BEGIN {LABEL_CERTIFICATE}-")) {
                 let cert = files::decode_certificate(&text)?;
                 let tbs = cert.tbs();
-                println!("certificate {}", tbs.name);
+                safe_println!("certificate {}", tbs.name);
                 let addresses: Vec<String> = tbs.addresses.iter().map(Prefix::to_string).collect();
-                println!("  addresses:   {}", addresses.join(", "));
-                println!("  groups:     {}", tbs.groups.join(", "));
+                safe_println!("  addresses:   {}", addresses.join(", "));
+                safe_println!("  groups:     {}", tbs.groups.join(", "));
                 if !tbs.segments.is_empty() {
-                    println!("  segments:   {}", tbs.segments.join(", "));
+                    safe_println!("  segments:   {}", tbs.segments.join(", "));
                 }
-                println!("  issued at:  {}", files::format_time(tbs.issued_at));
-                println!("  not after:  {}", files::format_time(tbs.not_after));
-                println!(
+                safe_println!("  issued at:  {}", files::format_time(tbs.issued_at));
+                safe_println!("  not after:  {}", files::format_time(tbs.not_after));
+                safe_println!(
                     "  algorithm:  {}",
                     algorithm_name(tbs.public_key.algorithm())
                 );
-                println!("  key:        {}", hex(&tbs.public_key.fingerprint()));
+                safe_println!("  key:        {}", hex(&tbs.public_key.fingerprint()));
                 match cert.issuer() {
-                    Some(issuer) => println!("  issuer:     {}", hex(issuer)),
+                    Some(issuer) => safe_println!("  issuer:     {}", hex(issuer)),
                     None => {
-                        println!("  issuer:     none (unsigned: valid where its id is trusted)")
+                        safe_println!(
+                            "  issuer:     none (unsigned: valid where its id is trusted)"
+                        )
                     }
                 }
-                println!("  id:         {}", hex(cert.id()));
+                safe_println!("  id:         {}", hex(cert.id()));
                 // trusting the certificate by its id approves these too
                 for (name, value) in cert.unknown_fields() {
-                    println!(
+                    safe_println!(
                         "  {name}: {} (not understood by this version)",
                         diagnostic(&value)
                     );
                 }
             } else if text.contains(&format!("BEGIN {LABEL_CA}-")) {
                 let ca = files::decode_ca(&text)?;
-                println!("CA {}", ca.name.as_deref().unwrap_or("(unnamed)"));
+                safe_println!("CA {}", ca.name.as_deref().unwrap_or("(unnamed)"));
                 if let Some(t) = ca.not_after {
-                    println!("  not after:   {}", files::format_time(t));
+                    safe_println!("  not after:   {}", files::format_time(t));
                 }
-                println!(
+                safe_println!(
                     "  algorithm:   {}",
                     algorithm_name(ca.public_key.algorithm())
                 );
-                println!("  fingerprint: {}", hex(&ca.public_key.fingerprint()));
+                safe_println!("  fingerprint: {}", hex(&ca.public_key.fingerprint()));
             } else if files::is_encrypted_key(&text) {
                 let params = files::encrypted_key_params(&text)?;
-                println!("encrypted CA private key");
-                println!(
+                safe_println!("encrypted CA private key");
+                safe_println!(
                     "  Argon2id: {} MiB, {} iterations, {} lanes",
                     params.memory_kib / 1024,
                     params.iterations,
@@ -577,11 +580,11 @@ pub fn main() -> io::Result<()> {
                 );
             } else if text.contains(&format!("BEGIN {LABEL_PUBLIC_KEY}-")) {
                 let key = files::decode_public_key(&text)?;
-                println!("public key");
-                println!("  algorithm:   {}", algorithm_name(key.algorithm()));
-                println!("  fingerprint: {}", hex(&key.fingerprint()));
+                safe_println!("public key");
+                safe_println!("  algorithm:   {}", algorithm_name(key.algorithm()));
+                safe_println!("  fingerprint: {}", hex(&key.fingerprint()));
             } else if text.contains(&format!("BEGIN {}-", crate::enroll::state::LABEL_BUNDLE)) {
-                print!("{}", crate::enroll::cli::describe_bundle(&text)?);
+                safe_print!("{}", crate::enroll::cli::describe_bundle(&text)?);
             } else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -607,7 +610,7 @@ pub fn main() -> io::Result<()> {
             let passphrase = passphrase::new(passphrase_file.as_deref())?;
             let encrypted = files::encrypt_key(&ca, &passphrase, KdfParams::DEFAULT)?;
             files::write_new(&out, &encrypted, true)?;
-            println!(
+            safe_println!(
                 "wrote {}; delete {} once you've checked the new one with `weft sign`",
                 out.display(),
                 key.display()
@@ -625,7 +628,7 @@ pub fn main() -> io::Result<()> {
                     response.error.unwrap_or_default()
                 )));
             }
-            println!("reloaded");
+            safe_println!("reloaded");
             Ok(())
         }
         Command::Status {
@@ -652,7 +655,7 @@ pub fn main() -> io::Result<()> {
                     } else {
                         status::hostmap(&hostmap)
                     };
-                    print!("{text}");
+                    safe_print!("{text}");
                     return Ok(());
                 }
                 Some(StatusSection::Conntrack { peer }) => {
@@ -675,7 +678,7 @@ pub fn main() -> io::Result<()> {
                     } else {
                         status::conntrack(&conntrack)
                     };
-                    print!("{text}");
+                    safe_print!("{text}");
                     return Ok(());
                 }
                 Some(StatusSection::Relay) => {
@@ -685,7 +688,7 @@ pub fn main() -> io::Result<()> {
                     } else {
                         status::relay(&relay)
                     };
-                    print!("{text}");
+                    safe_print!("{text}");
                     return Ok(());
                 }
                 _ => {}
@@ -716,7 +719,7 @@ pub fn main() -> io::Result<()> {
                     } else if earlier.is_some() {
                         writeln!(out)?;
                     }
-                    out.write_all(text.as_bytes())?;
+                    out.write_all(crate::util::text::for_terminal(&text).as_bytes())?;
                     out.flush()?;
                     drop(out);
                     earlier = Some((status, taken));
@@ -748,7 +751,7 @@ pub fn main() -> io::Result<()> {
                     }
                 }
             };
-            print!("{text}");
+            safe_print!("{text}");
             Ok(())
         }
         Command::Enroll(args) => crate::enroll::cli::enroll(args),
@@ -763,6 +766,7 @@ pub fn main() -> io::Result<()> {
             } else {
                 Style::Logo
             };
+            // escape codes of our own, for the colours
             print!("{}", version(style));
             Ok(())
         }

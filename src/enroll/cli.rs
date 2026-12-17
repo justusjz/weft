@@ -1,6 +1,7 @@
 //! The command line of the enrollment protocol: `weft enroll` on devices,
 //! `weft server` for the reference server.
 
+use crate::util::text::{safe_print, safe_println};
 use std::{
     io::{self, BufRead, IsTerminal, Write},
     path::PathBuf,
@@ -78,7 +79,7 @@ fn hostname() -> String {
 }
 
 fn ask(prompt: &str) -> io::Result<String> {
-    print!("{prompt}");
+    safe_print!("{prompt}");
     io::stdout().flush()?;
     let mut line = String::new();
     if io::stdin().lock().read_line(&mut line)? == 0 {
@@ -111,26 +112,26 @@ pub fn reauth(api: &str) -> io::Result<()> {
             )));
         }
     };
-    println!(
+    safe_println!(
         "Sign in here, in a browser on this device or any other:\n\n  {url}\n\n\
          Then enter the code the page shows."
     );
     loop {
         let input = ask("Code: ")?;
         let Some(code) = normalize_handback_code(&input) else {
-            println!("A code has 6 letters, e.g. ACDEFH.");
+            safe_println!("A code has 6 letters, e.g. ACDEFH.");
             continue;
         };
         let response = api::request(api, &Request::ReauthCode { code })?;
         if response.ok {
-            println!("Signed in again.");
+            safe_println!("Signed in again.");
             return Ok(());
         }
         let error = response.error.unwrap_or_default();
         if !response.again {
             return Err(io::Error::other(format!("signing in failed: {error}")));
         }
-        println!("{error}");
+        safe_println!("{error}");
     }
 }
 
@@ -154,7 +155,7 @@ pub fn enroll(args: EnrollArgs) -> io::Result<()> {
         let fingerprint = invite
             .ca
             .map_or_else(|| "not given".into(), |ca| crate::enroll::message::hex(&ca));
-        println!("Server: {}\nCA:     {fingerprint}", invite.server);
+        safe_println!("Server: {}\nCA:     {fingerprint}", invite.server);
         let answer = ask(&format!(
             "Enroll this device in the network of {}? [y/N] ",
             host(&invite.server)
@@ -179,7 +180,7 @@ pub fn enroll(args: EnrollArgs) -> io::Result<()> {
                 let network = bundle.bundle().network.as_ref().expect("checked");
                 let tbs = network.certificate.tbs();
                 let addresses: Vec<_> = tbs.addresses.iter().map(ToString::to_string).collect();
-                println!(
+                safe_println!(
                     "Enrolled as {} ({}), groups: {}.\nThese networks are routed into the \
                      tunnel, and stay the same: renewals with others are refused.\nIn the \
                      configuration: enrollment = \"{}\"",
@@ -198,7 +199,7 @@ pub fn enroll(args: EnrollArgs) -> io::Result<()> {
                 let mut code = None;
                 let mut waiting = false;
                 if let Some(url) = &pending.url {
-                    println!(
+                    safe_println!(
                         "Sign in here, in a browser on this device or any other:\n\n  {url}\n\n\
                          Then enter the code the page shows."
                     );
@@ -207,7 +208,7 @@ pub fn enroll(args: EnrollArgs) -> io::Result<()> {
                     if pending.url.is_some() && code.is_none() && !waiting {
                         let input = ask("Code: ")?;
                         let Some(valid) = normalize_handback_code(&input) else {
-                            println!("A code has 6 letters, e.g. ACDEFH.");
+                            safe_println!("A code has 6 letters, e.g. ACDEFH.");
                             continue;
                         };
                         code = Some(valid);
@@ -216,7 +217,7 @@ pub fn enroll(args: EnrollArgs) -> io::Result<()> {
                         Ok(Some(bundle)) => break bundle,
                         Ok(None) => {
                             // approval, by an admin or another device
-                            println!("Waiting for approval...");
+                            safe_println!("Waiting for approval...");
                             waiting = true;
                             code = None;
                             thread::sleep(Duration::from_secs(60));
@@ -226,7 +227,7 @@ pub fn enroll(args: EnrollArgs) -> io::Result<()> {
                             message,
                             ..
                         }) => {
-                            println!("{}", message.unwrap_or_else(|| "Wrong code.".into()));
+                            safe_println!("{}", message.unwrap_or_else(|| "Wrong code.".into()));
                             code = None;
                         }
                         Err(e) => return Err(failed(e)),
@@ -332,18 +333,18 @@ pub fn server(args: ServerArgs) -> io::Result<()> {
                     valid_for,
                 },
             )?;
-            println!("{}", response.invite.unwrap_or_default());
+            safe_println!("{}", response.invite.unwrap_or_default());
             Ok(())
         }
         ServerCommand::Invite { server } => {
             let response = reference::admin(&server.admin()?, &AdminRequest::Invite)?;
-            println!("{}", response.invite.unwrap_or_default());
+            safe_println!("{}", response.invite.unwrap_or_default());
             Ok(())
         }
         ServerCommand::Devices { server } => {
             let response = reference::admin(&server.admin()?, &AdminRequest::Devices)?;
             for device in response.devices {
-                println!(
+                safe_println!(
                     "{}  {}{}{}",
                     device.id,
                     device.name,
@@ -355,7 +356,7 @@ pub fn server(args: ServerArgs) -> io::Result<()> {
         }
         ServerCommand::Remove { server, device } => {
             reference::admin(&server.admin()?, &AdminRequest::Remove { device })?;
-            println!("removed");
+            safe_println!("removed");
             Ok(())
         }
     }
