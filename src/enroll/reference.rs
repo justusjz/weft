@@ -145,7 +145,10 @@ fn overlay_address(text: &str) -> io::Result<Ipv6Addr> {
 impl ServerConfig {
     pub fn load(path: &Path) -> io::Result<ServerConfig> {
         let text = files::read(path)?;
-        toml::from_str(&text).map_err(|e| invalid(format!("{}: {e}", path.display())))
+        toml::from_str(&text).map_err(|e| {
+            let e = crate::util::text::toml_error(&text, &e);
+            invalid(format!("{}: {e}", path.display()))
+        })
     }
 
     /// The settings for `Server`, and the signing CA's key.

@@ -754,7 +754,8 @@ fn suites<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Suite>, D::Error> {
 
 impl Config {
     pub fn parse(text: &str) -> Result<Config, String> {
-        let config: Config = toml::from_str(text).map_err(|e| e.to_string())?;
+        let config: Config =
+            toml::from_str(text).map_err(|e| crate::util::text::toml_error(text, &e))?;
         config.validate()?;
         // with an enrollment, the network's part comes with the bundle
         if config.enrollment.is_none() {
