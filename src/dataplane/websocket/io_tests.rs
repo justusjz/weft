@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
     thread,
@@ -188,6 +189,54 @@ fn serves_connections() {
         "{closed:?}"
     );
 
+    stop.stop();
+    thread.join().unwrap().unwrap();
+}
+
+/// Closed connections reach the control thread even while its channel is
+/// full: they wait, and go once there is room.
+#[test]
+fn closes_wait_for_room_in_the_control_channel() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (pipeline, producer) = Pipeline::leaked(16, Box::new(Discard), None);
+    let (mut txs, _work) = bounded(16, 1, 1);
+    let (control_tx, control_rx) = crossbeam_channel::bounded(1);
+    let stop: &'static Stop = Box::leak(Box::new(Stop::new().unwrap()));
+    let ids: &'static StreamIds = Box::leak(Box::default());
+    let (_senders, _commands, receiver) = stream::channel(1).unwrap();
+    let io = WebSocketIo::new(
+        Some(Listener {
+            socket: listener,
+            path: "/weft".into(),
+            max_connections: MAX_CONNECTIONS,
+        }),
+        ids,
+        receiver,
+        BufferPool::leaked(64, RECV_BUF_SIZE),
+        pipeline,
+        producer,
+        txs.pop().unwrap(),
+        control_tx,
+        stop,
+    )
+    .unwrap();
+    let thread = thread::spawn(move || io.run());
+    // three connections that close at once: only one close fits
+    for _ in 0..3 {
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        let mut answer = Vec::new();
+        let _ = client.read_to_end(&mut answer);
+    }
+    thread::sleep(Duration::from_millis(200));
+    let mut closed = HashSet::new();
+    while closed.len() < 3 {
+        match control_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            ControlEvent::StreamClosed { id } => assert!(closed.insert(id)),
+            other => panic!("{other:?}"),
+        }
+    }
     stop.stop();
     thread.join().unwrap().unwrap();
 }

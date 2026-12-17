@@ -19,7 +19,7 @@
 
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::{self, Read, Write},
     mem,
     net::{TcpListener, TcpStream},
@@ -30,7 +30,7 @@ use std::{
 use arrayvec::ArrayVec;
 use aws_lc_rs::rand;
 use base64::Engine;
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Sender, TrySendError};
 use socket2::{Domain, Protocol, Socket, Type};
 
 use super::{
@@ -67,6 +67,9 @@ const RESERVED_DESCRIPTORS: u64 = 256;
 /// How long accepting pauses after it failed (e.g. out of descriptors),
 /// instead of the listener waking the thread right away again.
 const ACCEPT_PAUSE: Duration = Duration::from_secs(1);
+/// Closed connections that wait for room in the control thread's channel,
+/// beyond which only those that matter to it wait (see `report_closed`).
+const MAX_UNREPORTED: usize = 2 * MAX_CONNECTIONS;
 
 /// How many connections to accept at once with `limit` open descriptors.
 pub fn max_connections(limit: u64) -> usize {
@@ -228,6 +231,9 @@ pub struct WebSocketIo<'n, 'a> {
     pending: ArrayVec<Message<'a>, MAX_MESSAGES>,
     /// Until when accepting pauses (see `ACCEPT_PAUSE`).
     accept_paused: Option<Instant>,
+    /// Closed connections the control thread doesn't know about yet (see
+    /// `report_closed`).
+    unreported: VecDeque<StreamId>,
     pub stats: WebSocketStats,
     /// Where `stats` are published, for `weft status`.
     shared_stats: Arc<SharedWebSocketStats>,
@@ -267,6 +273,7 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
             stop,
             pending: ArrayVec::new(),
             accept_paused: None,
+            unreported: VecDeque::new(),
             stats: WebSocketStats::default(),
             shared_stats: Arc::default(),
         })
@@ -304,7 +311,7 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
                 StreamCommand::Connect { id, target } => self.connect(id, target, now),
                 StreamCommand::Close { id } => {
                     if self.conns.remove(&id).is_some() {
-                        self.closed(id);
+                        self.closed(id, true);
                     }
                 }
                 StreamCommand::Keep { id } => {
@@ -326,6 +333,7 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
     /// closed.
     fn run_once(&mut self, buf: &mut [u8]) -> io::Result<bool> {
         let now = Instant::now();
+        self.report_closed();
         self.take_queued(now);
         self.maintain(now);
         self.publish_stats();
@@ -367,7 +375,7 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
             if !matches!(conn.state, State::Open(_) | State::Request(_)) {
                 self.stats.connect_failed += 1;
             }
-            self.closed(id);
+            self.closed(id, conn.client || conn.kept);
         }
     }
 
@@ -456,7 +464,7 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
         })();
         let Ok(socket) = socket else {
             self.stats.connect_failed += 1;
-            self.closed(id);
+            self.closed(id, true);
             return;
         };
         let setup = Box::new(Setup {
@@ -665,8 +673,9 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
                 conn.last_datagram = now;
             }
             if matches!(conn.state, State::Open(_)) && !flush(conn) {
+                let important = conn.client || conn.kept;
                 self.conns.remove(&id);
-                self.closed(id);
+                self.closed(id, important);
             }
         }
     }
@@ -703,11 +712,36 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
     }
 
     /// `id` is gone (dropping it closed the socket): tell the control
-    /// thread, which may have it as a path.
-    fn closed(&mut self, id: StreamId) {
+    /// thread, which may have it as a path. `important`: ours, or one a
+    /// tunnel used (see `report_closed`).
+    fn closed(&mut self, id: StreamId, important: bool) {
         self.stats.closed += 1;
-        // never wait for the control thread
-        let _ = self.control.try_send(ControlEvent::StreamClosed { id });
+        if important || self.unreported.len() < MAX_UNREPORTED {
+            self.unreported.push_back(id);
+        }
+        self.report_closed();
+    }
+
+    /// Tell the control thread about closed connections, as many as its
+    /// channel takes: never waiting for it, but never losing one either (a
+    /// connection of ours it still had would stay its path to the
+    /// lighthouse or relay until a restart). The rest wait for the next
+    /// round. Only while the control thread is behind do more than
+    /// `MAX_UNREPORTED` wait, and then only important ones.
+    fn report_closed(&mut self) {
+        while let Some(&id) = self.unreported.front() {
+            match self.control.try_send(ControlEvent::StreamClosed { id }) {
+                Ok(()) => {
+                    self.unreported.pop_front();
+                }
+                Err(TrySendError::Full(_)) => return,
+                // shutting down
+                Err(TrySendError::Disconnected(_)) => {
+                    self.unreported.clear();
+                    return;
+                }
+            }
+        }
     }
 
     /// Queue the received datagrams as a work item. Returns `false` once
