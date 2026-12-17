@@ -127,10 +127,12 @@ impl Addressing {
 
     /// Whether packets to `addr` are for us (or a network we serve) when
     /// they arrive through a tunnel, and may come from us when we send
-    /// them into one.
+    /// them into one. Not the broadcast address of a network we serve:
+    /// broadcasts only go where a segment says (see "Segments" in
+    /// docs/wire-format.md).
     pub fn is_local(&self, addr: IpAddr) -> bool {
         // our own addresses, the common case, without touching `served`
-        self.own.contains(addr) || self.served.load().contains(addr)
+        self.own.contains(addr) || self.served.load().contains_unicast(addr)
     }
 
     /// Our first address of the same family as `addr`: what multicast and
@@ -246,5 +248,16 @@ mod tests {
         assert!(a.is_local(ip("fd00::1")));
         assert!(a.is_local(ip("192.168.1.9")));
         assert!(!a.is_local(ip("192.168.2.9")));
+        // a served network's broadcast address isn't any single host's
+        assert!(!a.is_local(ip("192.168.1.255")));
+        let a = Addressing::new(
+            PrefixSet::default(),
+            PrefixSet::new(["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()]),
+            Routes::default(),
+        );
+        for dst in ["224.0.0.251", "255.255.255.255", "ff02::1"] {
+            assert!(!a.is_local(ip(dst)), "{dst}");
+        }
+        assert!(a.is_local(ip("192.0.2.1")));
     }
 }

@@ -495,7 +495,11 @@ send to them through it, and it sends from them into tunnels, as far as the rule
 else is needed, and nothing more is reachable: what a node serves and who may reach it are one
 setting. Weft logs the networks a node serves when it starts and when a reload changes them, so
 that a broad `local_cidrs` (e.g. `["0.0.0.0/0"]`, which makes the node forward to everything it
-can reach) doesn't go unnoticed.
+can reach) doesn't go unnoticed. Only single hosts count, though: multicast addresses, and the
+broadcast address of a served IPv4 network (e.g. `192.168.100.255` for the network above), are
+never sent there, whatever the rules say; segments are for broadcasts (see Segments). Weft only
+knows the networks as `local_cidrs` names them: if one covers several subnets, it can't tell
+their broadcast addresses, so name the subnets themselves.
 
 Trust in the gateway is configured only here, not in certificates: a node accepts packets from a
 routed network only through the tunnel to the gateway it routes that network through, and a

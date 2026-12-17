@@ -174,6 +174,23 @@ impl PrefixSet {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// Whether `addr` is in one of the prefixes and a single host's: not
+    /// multicast, nor the broadcast address of an IPv4 network (all host
+    /// bits set, for /30 and shorter).
+    pub fn contains_unicast(&self, addr: IpAddr) -> bool {
+        if addr.is_multicast() {
+            return false;
+        }
+        let broadcast = |p: &Prefix| match addr {
+            IpAddr::V4(a) if p.addr.is_ipv4() && p.len <= 30 => {
+                let mask = u32::MAX.checked_shl(32 - u32::from(p.len)).unwrap_or(0);
+                u32::from(a) | mask == u32::MAX
+            }
+            _ => false,
+        };
+        self.0.iter().any(|p| p.contains(addr) && !broadcast(p))
+    }
 }
 
 /// Comma-separated, e.g. for logs.
