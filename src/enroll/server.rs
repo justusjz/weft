@@ -32,6 +32,16 @@ use crate::{
 const NONCE_LIFETIME: u64 = 2 * MAX_CLOCK_SKEW;
 /// How long a pending enrollment lasts.
 const PENDING_LIFETIME: u64 = 30 * 60;
+/// Pending enrollments of new devices at most (Enroll needs no account,
+/// only a fresh key), and from one address: beyond, the answer is `busy`.
+const MAX_PENDING: usize = 4096;
+const MAX_PENDING_PER_IP: usize = 64;
+/// Nonces remembered at most: beyond, the answer is `busy`. Only those of
+/// keys the server knows (a device's, or a pending enrollment's) are, so
+/// requests from fresh keys can't fill it.
+const MAX_NONCES: usize = 1 << 16;
+/// How long a client waits after `busy` for too many requests.
+const BUSY_RETRY: u64 = 60;
 /// How long a hand-back code is valid, and how many tries it gets.
 const HANDBACK_LIFETIME: u64 = 10 * 60;
 const HANDBACK_TRIES: u32 = 5;
@@ -209,6 +219,9 @@ pub struct Server<D> {
     pending: HashMap<Vec<u8>, Pending>,
     codes: HashMap<String, Grant>,
     nonces: HashMap<(Fingerprint, [u8; 16]), u64>,
+    /// When expired nonces and pending enrollments were last dropped (at
+    /// most once a second, not on every request).
+    cleaned: u64,
     /// Increases whenever every device needs a new bundle.
     generation: u64,
     audit: Vec<(u64, String)>,
@@ -269,6 +282,16 @@ impl Challenges {
     }
 }
 
+/// `busy`, for too much at once.
+fn busy(message: &str) -> Answer {
+    Answer::Error {
+        error: ErrorCode::Busy,
+        message: Some(message.into()),
+        time: None,
+        retry_after: Some(BUSY_RETRY),
+    }
+}
+
 fn random<const N: usize>() -> [u8; N] {
     let mut out = [0; N];
     rand::fill(&mut out).expect("system randomness unavailable");
@@ -294,6 +317,7 @@ impl<D: Directory> Server<D> {
             pending: HashMap::new(),
             codes: HashMap::new(),
             nonces: HashMap::new(),
+            cleaned: 0,
             generation: 0,
             audit: Vec::new(),
             too_large: false,
@@ -578,26 +602,43 @@ impl<D: Directory> Server<D> {
                 retry_after: None,
             };
         }
-        self.nonces
-            .retain(|_, seen| ctx.now.saturating_sub(*seen) <= NONCE_LIFETIME);
+        if ctx.now != self.cleaned {
+            self.cleaned = ctx.now;
+            self.nonces
+                .retain(|_, seen| ctx.now.saturating_sub(*seen) <= NONCE_LIFETIME);
+            self.pending
+                .retain(|_, p| ctx.now.saturating_sub(p.started) <= PENDING_LIFETIME);
+        }
         let nonce = (request.key.fingerprint(), request.nonce);
-        if self.nonces.insert(nonce, ctx.now).is_some() {
+        if self.nonces.contains_key(&nonce) {
             return Answer::error(ErrorCode::Replayed);
         }
-        self.pending
-            .retain(|_, p| ctx.now.saturating_sub(p.started) <= PENDING_LIFETIME);
+        if self.nonces.len() >= MAX_NONCES {
+            return busy("too many requests");
+        }
+        let answer = self.dispatch(&request, ctx);
+        // remembered once the key is known (a device's, or a pending
+        // enrollment's, possibly this one's): requests from keys that stay
+        // unknown can't fill the nonces, and replaying them does nothing
+        if self.keys.contains_key(&nonce.0) || self.pending.values().any(|p| p.key == request.key) {
+            self.nonces.insert(nonce, ctx.now);
+        }
+        answer
+    }
+
+    fn dispatch(&mut self, request: &Request, ctx: &Context) -> Answer {
         match &request.body {
             Body::Enroll {
                 name,
                 platform,
                 code,
-            } => self.enroll(&request, name, platform, code.as_deref(), ctx),
+            } => self.enroll(request, name, platform, code.as_deref(), ctx),
             Body::Collect { enrollment, code } => {
-                self.collect(&request, enrollment, code.as_deref(), ctx)
+                self.collect(request, enrollment, code.as_deref(), ctx)
             }
-            Body::Config { serial } => self.config(&request, *serial, ctx),
-            Body::Renew { new_key } => self.renew(&request, new_key, ctx),
-            Body::Reauth => self.reauth(&request, ctx),
+            Body::Config { serial } => self.config(request, *serial, ctx),
+            Body::Renew { new_key } => self.renew(request, new_key, ctx),
+            Body::Reauth => self.reauth(request, ctx),
         }
     }
 
@@ -650,11 +691,32 @@ impl<D: Directory> Server<D> {
                 None => Answer::error(ErrorCode::Internal),
             };
         }
-        let id = random::<16>().to_vec();
-        let url = self.sign_in_url(&id);
         // one pending enrollment per key: a new one replaces the last,
         // which could otherwise make a second device with the same key
         self.pending.retain(|_, p| p.key != request.key);
+        // anyone can start one: so many at once, and from one address
+        let from_ip = || {
+            self.pending
+                .values()
+                .filter(|p| matches!(p.kind, Kind::New { .. }) && p.ip == ctx.ip)
+                .count()
+        };
+        let new = || {
+            self.pending
+                .values()
+                .filter(|p| matches!(p.kind, Kind::New { .. }))
+                .count()
+        };
+        if (ctx.ip.is_some() && from_ip() >= MAX_PENDING_PER_IP) || new() >= MAX_PENDING {
+            crate::limited!(
+                log::Level::Warn,
+                ip:? = ctx.ip;
+                "too many pending enrollments: answering busy"
+            );
+            return busy("too many enrollments in progress");
+        }
+        let id = random::<16>().to_vec();
+        let url = self.sign_in_url(&id);
         self.pending.insert(
             id.clone(),
             Pending {
@@ -1873,6 +1935,75 @@ mod tests {
             panic!()
         };
         assert_eq!((name.as_str(), platform.as_str()), ("laptop[2J", "linux"));
+    }
+
+    /// Dec 14 review #5: anyone can start enrollments, but not unboundedly
+    /// many from one address, and fresh keys' nonces aren't kept.
+    #[test]
+    fn enrollments_and_nonces_are_bounded() {
+        let (mut server, _) = server();
+        for _ in 0..MAX_PENDING_PER_IP {
+            assert!(matches!(
+                send(
+                    &mut server,
+                    &SigningKey::generate(),
+                    None,
+                    enroll_body(),
+                    100
+                ),
+                Answer::Pending { .. }
+            ));
+        }
+        let answer = send(
+            &mut server,
+            &SigningKey::generate(),
+            None,
+            enroll_body(),
+            100,
+        );
+        assert!(
+            matches!(
+                answer,
+                Answer::Error {
+                    error: ErrorCode::Busy,
+                    retry_after: Some(BUSY_RETRY),
+                    ..
+                }
+            ),
+            "{answer:?}"
+        );
+        // only the pending ones' nonces are kept
+        assert_eq!(server.nonces.len(), MAX_PENDING_PER_IP);
+        send(
+            &mut server,
+            &SigningKey::generate(),
+            None,
+            Body::Config { serial: 1 },
+            100,
+        );
+        assert_eq!(server.nonces.len(), MAX_PENDING_PER_IP);
+        // from another address it works, and once they expired, again
+        let other = Context {
+            now: 100,
+            ip: Some("192.0.2.10".parse().unwrap()),
+        };
+        let key = SigningKey::generate();
+        let request = Request::new(URL, 100, key.public_key(), enroll_body()).sign(&key, None);
+        assert!(matches!(
+            Answer::decode(&server.handle(&request, &other)).unwrap(),
+            Answer::Pending { .. }
+        ));
+        let later = 101 + PENDING_LIFETIME;
+        assert!(matches!(
+            send(
+                &mut server,
+                &SigningKey::generate(),
+                None,
+                enroll_body(),
+                later
+            ),
+            Answer::Pending { .. }
+        ));
     }
 
     #[test]
