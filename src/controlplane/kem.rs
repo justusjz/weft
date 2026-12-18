@@ -557,7 +557,19 @@ impl SharedSecrets {
             }
             None => SALT.len(),
         };
-        hkdf::Salt::new(self.suite.hkdf(), &salt[..salt_len]).extract(&self.secrets)
+        // HKDF-Extract is HMAC(salt, ikm) (RFC 5869), done here rather than
+        // by `hkdf::Salt`, which keeps a copy of the salt, and so of the
+        // PSK, that it never wipes (HMAC keys are wiped when dropped)
+        let algorithm = self.suite.hmac();
+        let len = algorithm.digest_algorithm().output_len();
+        let mut prk = Zeroizing::new([0u8; MAX_HASH_LEN]);
+        hmac::sign_to_buffer(
+            &hmac::Key::new(algorithm, &salt[..salt_len]),
+            &self.secrets,
+            &mut prk[..len],
+        )
+        .expect("HMAC output buffer has the hash's length");
+        hkdf::Prk::new_less_safe(self.suite.hkdf(), &prk[..len])
     }
 
     /// The XOR key schedule of the v2 suites, with `H` the suite's hash:
