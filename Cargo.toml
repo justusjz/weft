@@ -9,7 +9,7 @@ publish = false
 arc-swap = "1.9.5"
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 arrayvec = "0.7.9"
-aws-lc-rs = "1.19.0"
+aws-lc-rs = "1.20.0"
 base64 = "0.23.1"
 crossbeam-channel = "0.5.17"
 crossbeam-queue = "0.3.14"
@@ -33,11 +33,11 @@ zeroize = "1.9.2"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 nix = { version = "0.32", default-features = false, features = ["event", "fs", "ioctl", "mman", "net", "poll", "process", "resource", "signal", "socket", "term", "uio", "user"] }
-socket2 = { version = "0.6.5", features = ["all"] }
+socket2 = { version = "0.6.7", features = ["all"] }
 
 # The system calls of the Windows backend (src/sys/windows)
 [target.'cfg(windows)'.dependencies]
-socket2 = { version = "0.6.5", features = ["all"] }
+socket2 = { version = "0.6.7", features = ["all"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Isolation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_Rpc", "Win32_System_Threading"] }
 
 # The command line and the local API: on Linux, macOS, FreeBSD and Windows
@@ -59,7 +59,7 @@ landlock = "0.4.8"
 seccompiler = "0.5.0"
 
 [build-dependencies]
-cc = "1.13.0"
+cc = "1.15.0"
 
 [lints.clippy]
 # every unsafe block says why it is sound
