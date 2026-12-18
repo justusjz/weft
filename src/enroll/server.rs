@@ -613,8 +613,16 @@ impl<D: Directory> Server<D> {
         if self.keys.contains_key(&request.key.fingerprint()) {
             return Answer::error(ErrorCode::Malformed);
         }
-        let name: String = name.chars().take(MAX_NAME).collect();
-        let platform: String = platform.chars().take(MAX_NAME).collect();
+        // the device chose them, and they end up in certificates, on
+        // terminals and in the audit log: no control or invisible
+        // formatting characters (newlines could forge audit lines)
+        let printable = |text: &str| -> String {
+            text.chars()
+                .filter(|&c| !crate::util::text::escaped(c))
+                .take(MAX_NAME)
+                .collect()
+        };
+        let (name, platform) = (printable(name), printable(platform));
         if let Some(code) = code {
             let grant = match self.codes.get(code) {
                 Some(grant) if ctx.now <= grant.expires => grant.clone(),
@@ -1845,6 +1853,26 @@ mod tests {
         }
         let (_, last) = server.audit().last().unwrap();
         assert!(last.contains("is taken"), "{last}");
+    }
+
+    /// Dec 14 review #6: a device's name and platform lose control and
+    /// invisible formatting characters.
+    #[test]
+    fn names_are_printable() {
+        let (mut server, _) = server();
+        let body = Body::Enroll {
+            name: "lap\ntop\u{202e}\u{1b}[2J".into(),
+            platform: "li\rnux".into(),
+            code: None,
+        };
+        assert!(matches!(
+            send(&mut server, &SigningKey::generate(), None, body, 100),
+            Answer::Pending { .. }
+        ));
+        let Kind::New { name, platform } = &server.pending.values().next().unwrap().kind else {
+            panic!()
+        };
+        assert_eq!((name.as_str(), platform.as_str()), ("laptop[2J", "linux"));
     }
 
     #[test]

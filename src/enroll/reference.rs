@@ -760,6 +760,9 @@ fn append_audit(dir: &Path, entries: &[(u64, String)]) -> io::Result<()> {
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(dir.join(AUDIT_FILE))?;
     for (time, text) in entries {
+        // one line each, whatever a name or a provider's user name holds
+        let text = text.replace('\n', "\\n").replace('\t', "\\t");
+        let text = crate::util::text::for_terminal(&text);
         writeln!(file, "{}\t{text}", files::format_time(*time))?;
     }
     file.sync_all()
