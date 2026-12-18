@@ -166,8 +166,7 @@ const ALLOWED: &[libc::c_long] = &[
     libc::SYS_close,
     libc::SYS_lseek,
     libc::SYS_recvmmsg,
-    libc::SYS_sendmmsg,
-    libc::SYS_sendmsg,
+    // (sendmmsg, sendmsg and sendto below)
     // the channel to the parent (`privsep`)
     libc::SYS_recvmsg,
     libc::SYS_shutdown,
@@ -175,7 +174,6 @@ const ALLOWED: &[libc::c_long] = &[
     libc::SYS_accept4,
     // signal-hook's self-pipe
     libc::SYS_recvfrom,
-    libc::SYS_sendto,
     // reading files on reload (Landlock decides which)
     libc::SYS_newfstatat,
     libc::SYS_statx,
@@ -279,6 +277,14 @@ fn seccomp(log_only: bool, tcp: bool) -> io::Result<()> {
         ])])
         .collect(),
     );
+    // sending, but not with MSG_FASTOPEN: on a TCP socket that isn't
+    // connected (e.g. one the parent opened whose connection failed), that
+    // connects it to any address, past the parent's port check and the
+    // missing connect, where Landlock has no TCP rules (before Linux 6.7)
+    let fastopen = libc::MSG_FASTOPEN as u64;
+    rules.insert(libc::SYS_sendto, vec![rule(vec![masked(3, fastopen, 0)])]);
+    rules.insert(libc::SYS_sendmsg, vec![rule(vec![masked(2, fastopen, 0)])]);
+    rules.insert(libc::SYS_sendmmsg, vec![rule(vec![masked(3, fastopen, 0)])]);
     // abort() signals its own process, nothing else
     let pid = std::process::id() as u64;
     rules.insert(libc::SYS_tgkill, vec![rule(vec![masked(0, u64::MAX, pid)])]);
@@ -513,6 +519,13 @@ mod tests {
             )
             .map(drop),
             "connect" => socket.connect(&listener.local_addr().unwrap().into()),
+            "fastopen" => socket
+                .send_to_with_flags(
+                    b"x",
+                    &listener.local_addr().unwrap().into(),
+                    libc::MSG_FASTOPEN,
+                )
+                .map(drop),
             other => panic!("unknown call {other}"),
         };
         // not reached
@@ -521,7 +534,7 @@ mod tests {
 
     #[test]
     fn sandbox_kills_on_forbidden_sockets() {
-        for call in ["tcp", "mptcp", "connect"] {
+        for call in ["tcp", "mptcp", "connect", "fastopen"] {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
