@@ -945,7 +945,10 @@ impl HandshakeTransport {
                 // once a path delivered a fragment of message 2, its token
                 // is fixed; other paths may still deliver fragments of
                 // message 2 (with the responder's token for them)
-                _ => header.token != NO_TOKEN && (!self.paths[p].token_fixed || header.token == token),
+                _ => {
+                    header.token != NO_TOKEN
+                        && (!self.paths[p].token_fixed || header.token == token)
+                }
             },
         }
     }
