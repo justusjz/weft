@@ -340,7 +340,7 @@ pub fn run(path: &Path) -> io::Result<()> {
             .map_err(|e| invalid(format!("oidc.check_interval: {e}")))?,
         None => 3600,
     };
-    fs::create_dir_all(&config.state)?;
+    create_state_dir(&config.state)?;
     let mut server = Server::new(settings, key, Users::new(check_interval));
     let state_path = config.state.join(STATE_FILE);
     let users_path = config.state.join(USERS_FILE);
@@ -408,18 +408,24 @@ pub fn run(path: &Path) -> io::Result<()> {
     let mut sign_ins = SignIns::default();
     let mut saved = (server.save(), server.directory().save());
     loop {
+        // answers go out once what they say is stored: a server that
+        // crashed after answering a Renew, say, would otherwise come back
+        // without the new key, and take the device for removed
+        let mut answer: Option<Box<dyn FnOnce()>> = None;
         select! {
             recv(http_jobs) -> job => {
                 let Ok((request, reply)) = job else { break };
-                let _ = reply.send(route(&mut server, &request));
+                let response = route(&mut server, &request);
+                answer = Some(Box::new(move || { let _ = reply.send(response); }));
             }
             recv(admin_requests) -> job => {
                 let Ok((request, reply)) = job else { break };
-                let _ = reply.send(administer(&mut server, request, &url, ca_fingerprint, signs_in));
+                let response = administer(&mut server, request, &url, ca_fingerprint, signs_in);
+                answer = Some(Box::new(move || { let _ = reply.send(response); }));
             }
             recv(sign_in_requests) -> job => {
                 let Ok(job) = job else { break };
-                sign_ins.handle(&mut server, job, now());
+                answer = Some(sign_ins.handle(&mut server, job, now()));
             }
             recv(check_results) -> result => {
                 let Ok((user, outcome)) = result else { break };
@@ -453,6 +459,9 @@ pub fn run(path: &Path) -> io::Result<()> {
             write_state(&users_path, &state.1)?;
         }
         saved = state;
+        if let Some(answer) = answer {
+            answer();
+        }
     }
     Err(io::Error::other("the enrollment server stopped"))
 }
@@ -497,7 +506,8 @@ enum SignInJob {
 struct SignIns(HashMap<String, (Vec<u8>, Zeroizing<String>, u64)>);
 
 impl SignIns {
-    fn handle(&mut self, server: &mut Server<Users>, job: SignInJob, now: u64) {
+    /// Handle `job`: its answer, to send once the state is stored.
+    fn handle(&mut self, server: &mut Server<Users>, job: SignInJob, now: u64) -> Box<dyn FnOnce()> {
         self.0
             .retain(|_, (.., started)| now.saturating_sub(*started) <= SIGN_IN_LIFETIME);
         match job {
@@ -512,14 +522,18 @@ impl SignIns {
                 if ok {
                     self.0.insert(state, (enrollment, verifier, now));
                 }
-                let _ = reply.send(ok);
+                Box::new(move || {
+                    let _ = reply.send(ok);
+                })
             }
             SignInJob::Take { state, reply } => {
                 let taken = self
                     .0
                     .remove(&state)
                     .map(|(enrollment, verifier, _)| (enrollment, verifier));
-                let _ = reply.send(taken);
+                Box::new(move || {
+                    let _ = reply.send(taken);
+                })
             }
             SignInJob::Done {
                 enrollment,
@@ -535,7 +549,9 @@ impl SignIns {
                         server.directory_mut().signed_in(&user, refresh, now);
                         Ok((code, info))
                     });
-                let _ = reply.send(result);
+                Box::new(move || {
+                    let _ = reply.send(result);
+                })
             }
         }
     }
@@ -699,14 +715,45 @@ fn write_state(path: &Path, state: &[u8]) -> io::Result<()> {
     crate::sys::system::protect(&file, true)?;
     file.write_all(state)?;
     file.sync_all()?;
-    fs::rename(&temporary, path)
+    fs::rename(&temporary, path)?;
+    // the rename itself is durable only once the directory is
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// The state directory, created for us alone (Unix: users' email
+/// addresses and IP addresses are in there); an existing one is used as
+/// it is, with a warning if others may read it.
+fn create_state_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        if fs::metadata(dir)?.permissions().mode() & 0o007 != 0 {
+            log::warn!(
+                dir:% = dir.display();
+                "others may read the state directory (users' addresses, the audit log): chmod o-rwx"
+            );
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    fs::create_dir_all(dir)
 }
 
 fn append_audit(dir: &Path, entries: &[(u64, String)]) -> io::Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(dir.join(AUDIT_FILE))?;
+    let mut options = fs::OpenOptions::new();
+    options.append(true).create(true);
+    // users' email addresses and IP addresses
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(dir.join(AUDIT_FILE))?;
     for (time, text) in entries {
         writeln!(file, "{}\t{text}", files::format_time(*time))?;
     }
