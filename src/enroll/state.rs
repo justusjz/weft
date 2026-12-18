@@ -92,6 +92,15 @@ pub fn decode_bundle(text: &str) -> io::Result<SignedBundle> {
     SignedBundle::decode(&bytes).map_err(|e| invalid(format!("{e:?}")))
 }
 
+/// The enrollment server of the bundle stored in `dir` (for `weft reauth`,
+/// which mustn't take the node's word for it).
+pub fn server(dir: &Path) -> io::Result<String> {
+    let bundle_path = path(dir, BUNDLE);
+    let text = fs::read_to_string(&bundle_path)
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", bundle_path.display())))?;
+    Ok(decode_bundle(&text)?.bundle().server.clone())
+}
+
 pub fn encode_bundle(bundle: &SignedBundle) -> String {
     encode_pem(LABEL_BUNDLE, bundle.as_bytes()).to_string()
 }

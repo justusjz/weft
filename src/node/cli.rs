@@ -55,6 +55,23 @@ struct NodeArgs {
 }
 
 impl NodeArgs {
+    /// The enrollment server, from the stored bundle: of the enrollment
+    /// `--config` names, else of the default state directory if it holds
+    /// one (with `--local-api` too: that's where `weft enroll` puts it).
+    fn enrollment_server(&self) -> io::Result<Option<(PathBuf, String)>> {
+        use crate::enroll::{cli::DEFAULT_STATE, state};
+        let dir = match &self.config {
+            Some(path) => match Config::load(path).map_err(io::Error::other)?.enrollment {
+                Some(dir) => dir,
+                None => return Ok(None),
+            },
+            None if state::exists(Path::new(DEFAULT_STATE)) => DEFAULT_STATE.into(),
+            None => return Ok(None),
+        };
+        let server = state::server(&dir)?;
+        Ok(Some((dir, server)))
+    }
+
     /// The node's local API.
     fn api(self) -> io::Result<String> {
         Ok(match (self.local_api, self.config) {
@@ -619,7 +636,10 @@ pub fn main() -> io::Result<()> {
         }
         Command::Run { config } => crate::node::daemon::run(&config),
         Command::Node => crate::node::privsep::node::run(),
-        Command::Reauth { node } => crate::enroll::cli::reauth(&node.api()?),
+        Command::Reauth { node } => {
+            let server = node.enrollment_server()?;
+            crate::enroll::cli::reauth(&node.api()?, server)
+        }
         Command::Reload { node } => {
             let response = api::request(&node.api()?, &Request::Reload)?;
             if !response.ok {

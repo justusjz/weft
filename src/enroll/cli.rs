@@ -1,7 +1,7 @@
 //! The command line of the enrollment protocol: `weft enroll` on devices,
 //! `weft server` for the reference server.
 
-use crate::util::text::{safe_print, safe_println};
+use crate::util::text::{for_terminal, safe_print, safe_println};
 use std::{
     io::{self, BufRead, IsTerminal, Write},
     path::PathBuf,
@@ -16,7 +16,7 @@ use crate::{
     enroll::{
         client::{Client, Enrollment, Error},
         https::{Https, system_roots},
-        message::{ErrorCode, Invite, normalize_handback_code},
+        message::{ErrorCode, Invite, normalize_handback_code, same_origin},
         reference::{self, AdminRequest, DEFAULT_ADMIN},
         state,
     },
@@ -96,8 +96,12 @@ fn host(url: &str) -> &str {
 }
 
 /// `weft reauth`: sign in again, for the running enrolled node behind the
-/// local API `api`, which talks to the server.
-pub fn reauth(api: &str) -> io::Result<()> {
+/// local API `api`, which talks to the server. The sign-in page must be on
+/// `server` if given (the bundle's in that state directory): the node,
+/// which says where it is, may be compromised, and would send the user to
+/// a page of its choice. Without it, the page's host is shown for the user
+/// to check.
+pub fn reauth(api: &str, server: Option<(PathBuf, String)>) -> io::Result<()> {
     use crate::node::api::{self, Request};
     if !io::stdin().is_terminal() {
         return Err(io::Error::other(
@@ -114,10 +118,27 @@ pub fn reauth(api: &str) -> io::Result<()> {
             )));
         }
     };
-    safe_println!(
-        "Sign in here, in a browser on this device or any other:\n\n  {url}\n\n\
-         Then enter the code the page shows."
-    );
+    match &server {
+        Some((dir, server)) if !same_origin(server, &url) => {
+            return Err(io::Error::other(format!(
+                "the node's sign-in page {} isn't on the enrollment server {} (from {}; \
+                 --config names the node's own)",
+                for_terminal(&url),
+                for_terminal(server),
+                dir.display()
+            )));
+        }
+        Some(_) => safe_println!(
+            "Sign in here, in a browser on this device or any other:\n\n  {url}\n\n\
+             Then enter the code the page shows."
+        ),
+        None => safe_println!(
+            "Sign in here, in a browser on this device or any other:\n\n  {url}\n\n\
+             It must be your enrollment server, {}: if not, don't sign in.\n\
+             Then enter the code the page shows.",
+            host(&url)
+        ),
+    }
     loop {
         let input = ask("Code: ")?;
         let Some(code) = normalize_handback_code(&input) else {
