@@ -315,9 +315,9 @@ pub fn write_new(path: &Path, contents: &str, secret: bool) -> io::Result<()> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     crate::sys::system::restrict(&mut options, secret);
-    let mut file = options
-        .open(path)
-        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+    let context = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+    let mut file = options.open(path).map_err(context)?;
+    crate::sys::system::protect(&file, secret).map_err(context)?;
     file.write_all(contents.as_bytes())
 }
 

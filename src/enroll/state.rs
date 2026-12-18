@@ -63,6 +63,7 @@ fn write(dir: &Path, name: &str, contents: &[u8], secret: bool) -> io::Result<()
     options.write(true).create_new(true);
     crate::sys::system::restrict(&mut options, secret);
     let mut file = options.open(&temporary).map_err(context)?;
+    crate::sys::system::protect(&file, secret).map_err(context)?;
     file.write_all(contents).map_err(context)?;
     file.sync_all().map_err(context)?;
     drop(file);

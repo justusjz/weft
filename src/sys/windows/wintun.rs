@@ -198,6 +198,15 @@ pub fn secure_file(path: &Path) -> io::Result<()> {
     set_dacl(&handle, FILE_SDDL)
 }
 
+/// A secret file's access rights: its owner, SYSTEM and Administrators.
+const SECRET_FILE_SDDL: &str = "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)";
+
+/// Give the file behind `handle` (opened with WRITE_DAC) a secret's
+/// access rights (`SECRET_FILE_SDDL`).
+pub fn protect_secret(handle: &File) -> io::Result<()> {
+    set_dacl(handle, SECRET_FILE_SDDL)
+}
+
 /// Replace the access rights of the object behind `handle` (opened with
 /// WRITE_DAC) by the DACL of `sddl`, protected from inheritance.
 fn set_dacl(handle: &File, sddl: &str) -> io::Result<()> {

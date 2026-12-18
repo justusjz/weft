@@ -16,9 +16,30 @@ pub fn hosts_file() -> PathBuf {
     PathBuf::from(root).join(r"System32\drivers\etc\hosts")
 }
 
-/// Nothing: a new file gets the access rights of its directory, which for
-/// secrets must be private (see `secure_state`).
-pub fn restrict(_options: &mut OpenOptions, _secret: bool) {}
+/// For a secret: open it so that its access rights can be set (see
+/// `protect`), and so that nobody else can open it until then (no
+/// sharing), with the access rights it inherited from its directory.
+pub fn restrict(options: &mut OpenOptions, secret: bool) {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::{
+        Foundation::GENERIC_WRITE,
+        Storage::FileSystem::{READ_CONTROL, WRITE_DAC},
+    };
+    if secret {
+        options
+            .access_mode(GENERIC_WRITE | WRITE_DAC | READ_CONTROL)
+            .share_mode(0);
+    }
+}
+
+/// For a secret just opened (see `restrict`): access for its owner,
+/// SYSTEM and Administrators only, not inherited from the directory.
+pub fn protect(file: &std::fs::File, secret: bool) -> std::io::Result<()> {
+    if secret {
+        super::wintun::protect_secret(file)?;
+    }
+    Ok(())
+}
 
 /// The directory for SYSTEM and Administrators only (see
 /// `wintun::secure_directory`; its parents as usual), and so the files

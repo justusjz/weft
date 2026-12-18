@@ -703,6 +703,7 @@ fn write_state(path: &Path, state: &[u8]) -> io::Result<()> {
     options.write(true).create(true).truncate(true);
     crate::sys::system::restrict(&mut options, true);
     let mut file = options.open(&temporary)?;
+    crate::sys::system::protect(&file, true)?;
     file.write_all(state)?;
     file.sync_all()?;
     fs::rename(&temporary, path)
