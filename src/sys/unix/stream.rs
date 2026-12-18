@@ -87,8 +87,12 @@ pub fn descriptor_limit() -> u64 {
     };
     // macOS refuses more than OPEN_MAX for an unlimited hard limit
     let wanted = hard.min(1 << 20);
-    if wanted > soft && setrlimit(Resource::RLIMIT_NOFILE, wanted, hard).is_ok() {
-        return wanted;
-    }
-    soft
+    let limit = if wanted > soft && setrlimit(Resource::RLIMIT_NOFILE, wanted, hard).is_ok() {
+        wanted
+    } else {
+        soft
+    };
+    // rlim_t is u64 on Linux and macOS but i64 on FreeBSD
+    #[allow(clippy::useless_conversion)]
+    u64::try_from(limit).unwrap_or(1024)
 }
