@@ -362,7 +362,10 @@ impl<D: Directory> Server<D> {
                 ),
                 ("next_notice", d.next_notice.into()),
                 ("removed", d.removed.into()),
+                // what a v0.2.2 server reads (and ignores); this one reads
+                // `device_reauth` only (see `restore`)
                 ("reauth", d.reauth.into()),
+                ("device_reauth", d.reauth.into()),
             ];
             if let Some(user) = &d.user {
                 fields.push(("user", user.as_str().into()));
@@ -485,7 +488,18 @@ impl<D: Directory> Server<D> {
                         notices,
                         next_notice: d.get("next_notice")?.as_uint()?,
                         removed: d.get("removed")?.as_bool()?,
-                        reauth: d.get("reauth")?.as_bool()?,
+                        // v0.2.2 set `reauth` on a device that asked while
+                        // its user had to sign in, and cleared it only by
+                        // the device's own Reauth, but never read it: the
+                        // user's record decided. Devices whose user signed
+                        // in again elsewhere still have it set, so a state
+                        // without `device_reauth` starts without the flag
+                        // (the user's record sets it again where it still
+                        // applies, see `check_user`).
+                        reauth: match d.get("device_reauth") {
+                            Some(r) => r.as_bool()?,
+                            None => false,
+                        },
                     },
                 );
             }
@@ -2185,6 +2199,27 @@ mod tests {
         let (mut restored, _) = server_with(server.ca_copy());
         restored.restore(&saved).unwrap();
         assert_eq!(restored.save(), saved);
+        // a device's own reauth flag survives a restart
+        server.devices.values_mut().next().unwrap().reauth = true;
+        let (mut again, _) = server_with(server.ca_copy());
+        again.restore(&server.save()).unwrap();
+        assert!(again.devices.values().next().unwrap().reauth);
+        // a v0.2.2 state (`reauth` only) starts without it
+        let mut legacy = Value::decode(&server.save()).unwrap().into_owned();
+        let Value::Map(top) = &mut legacy else { panic!() };
+        for (k, v) in top.iter_mut() {
+            if *k != Value::from("devices") {
+                continue;
+            }
+            let Value::Array(devices) = v else { panic!() };
+            for device in devices {
+                let Value::Map(fields) = device else { panic!() };
+                fields.retain(|(k, _)| *k != Value::from("device_reauth"));
+            }
+        }
+        let (mut old, _) = server_with(server.ca_copy());
+        old.restore(&legacy.encode()).unwrap();
+        assert!(!old.devices.values().next().unwrap().reauth);
         // the retry still works, and the old key is still recognized
         assert!(matches!(
             send(&mut restored, &key, Some(&new_key), renew, 201),
