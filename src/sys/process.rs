@@ -5,8 +5,9 @@
 //! the parent (which stops the node).
 //!
 //! Each backend offers `spawn_node(end, channel)`, returning `Child`, which
-//! has `kill()` and `wait()`. On Windows, the node runs in a sandbox from
+//! has `kill()` and `wait()`, and `killer()`: a `Killer` another thread can
+//! end the node with while this one waits for it. On Windows, the node runs in a sandbox from
 //! the start (see the backend), and `channel` learns the node's process,
 //! for sending it handles.
 
-pub use super::imp::process::{Child, spawn_node};
+pub use super::imp::process::{Child, Killer, spawn_node};

@@ -27,13 +27,28 @@ use crate::{
     sys::{
         self,
         channel::{self, Channel, MAX_FDS, Passed},
-        process::{Child, spawn_node},
+        process::{Child, Killer, spawn_node},
         signals::{Signal, Signals},
     },
 };
 
 /// How long the parent waits for the node to apply a reload.
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long the node may take to stop before the parent kills it.
+const STOP_GRACE: Duration = Duration::from_secs(10);
+
+/// Ask the node to stop, and kill it if it's still there after
+/// `STOP_GRACE` (`gone` disconnects once the node closed the channel):
+/// else a node that hangs would keep the parent (and the TUN device) from
+/// ever going.
+fn stop_node(link: &Link, killer: &Killer, gone: &Receiver<()>) {
+    let _ = link.send(&ToNode::Stop, &[]);
+    if let Err(crossbeam_channel::RecvTimeoutError::Timeout) = gone.recv_timeout(STOP_GRACE) {
+        log::warn!("the node didn't stop in time: killing it");
+        killer.kill();
+    }
+}
 
 /// Who asked for a reload, and so gets the answer.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -171,9 +186,12 @@ pub fn run(config_path: &Path) -> io::Result<()> {
     let signals_handle = signals.handle();
     let (reloads_tx, reloads) = bounded::<Asked>(4);
     let (replies_tx, replies) = bounded::<Result<(), String>>(1);
+    let (gone_tx, gone) = bounded::<()>(0);
+    let killer = child.killer();
     let result = thread::scope(|scope| {
         let link = &link;
         let stopping = &stopping;
+        let (killer, gone) = (&killer, &gone);
         let spawned = thread::Builder::new()
             .name("signals".into())
             .spawn_scoped(scope, {
@@ -184,7 +202,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
                             Signal::Stop(name) => {
                                 log::info!(signal = name; "stopping");
                                 stopping.store(true, Ordering::Relaxed);
-                                let _ = link.send(&ToNode::Stop, &[]);
+                                stop_node(link, killer, gone);
                                 return;
                             }
                             Signal::Reload => {
@@ -227,6 +245,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
         // the node is gone (or misbehaved): so are the other threads
         link.close();
         signals_handle.close();
+        drop(gone_tx);
         drop(reloads_tx);
         drop(replies_tx);
         result
@@ -479,9 +498,12 @@ fn wait_for_certificate(config: &crate::node::config::Config, loaded: Loaded) ->
     let signals_handle = signals.handle();
     let enrollment = config.enrollment.as_deref();
     let ports = tcp_ports(config);
+    let (gone_tx, gone) = bounded::<()>(0);
+    let killer = child.killer();
     let result = thread::scope(|scope| {
         let link = &link;
         let stopping = &stopping;
+        let (killer, gone) = (&killer, &gone);
         let spawned =
             thread::Builder::new()
                 .name("signals".into())
@@ -490,7 +512,7 @@ fn wait_for_certificate(config: &crate::node::config::Config, loaded: Loaded) ->
                         if let Signal::Stop(name) = signal {
                             log::info!(signal = name; "stopping");
                             stopping.store(true, Ordering::Relaxed);
-                            let _ = link.send(&ToNode::Stop, &[]);
+                            stop_node(link, killer, gone);
                             return;
                         }
                     }
@@ -498,6 +520,7 @@ fn wait_for_certificate(config: &crate::node::config::Config, loaded: Loaded) ->
         let result = spawned.and_then(|_| serve_waiting(link, enrollment, &ports));
         link.close();
         signals_handle.close();
+        drop(gone_tx);
         result
     });
     let status = wait(&mut child, result.is_err())?;

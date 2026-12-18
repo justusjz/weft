@@ -92,6 +92,11 @@ impl Child {
         Ok(())
     }
 
+    /// Something to kill the node with from another thread.
+    pub fn killer(&self) -> Killer {
+        Killer(self.process.try_clone().ok())
+    }
+
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
         super::event::wait_any(&[self.process.as_handle()], None)?;
         let mut code = 0u32;
@@ -104,6 +109,19 @@ impl Child {
             let _ = relay.join();
         }
         Ok(ExitStatus::from_raw(code))
+    }
+}
+
+/// Kills the node (see `Child::killer`): a handle of its own to the
+/// process, so it never names another one.
+pub struct Killer(Option<OwnedHandle>);
+
+impl Killer {
+    pub fn kill(&self) {
+        if let Some(process) = &self.0 {
+            // SAFETY: a process handle of ours
+            unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+        }
     }
 }
 
