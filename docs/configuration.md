@@ -414,6 +414,13 @@ server that provides them, such as `systemd-resolved` at `127.0.0.53` (which als
 `/etc/hosts`) or Docker's at `127.0.0.11`. Names are always taken as complete: search domains
 don't apply.
 
+Plain DNS isn't authenticated: whoever can forge replies can point a name elsewhere, which only
+delays connecting (handshakes are authenticated). To make forging harder off the path, besides
+the random 16-bit query ID, each query spells the name in random upper and lower case, and a
+reply must spell it the same (DNS 0x20); a server that doesn't keep the case gets lowercase names
+from then on. The source port is random too, but chosen once at startup (the sandboxed node
+can't open sockets).
+
 Queries go over UDP, with a random ID, to one server at a time: after 2 seconds without an answer,
 or after an error, the next one is asked, and a lookup fails once every server was asked twice.
 DNS answers aren't authenticated, but that doesn't weaken Weft: every handshake authenticates the

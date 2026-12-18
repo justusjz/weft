@@ -99,12 +99,38 @@ pub enum ReplyError {
     Failed(String),
     /// The name doesn't exist (NXDOMAIN).
     NoSuchName,
+    /// The question came back in other upper and lower case than we sent
+    /// it: the server doesn't keep it (see `randomize_case`), or the reply
+    /// is forged.
+    CaseChanged,
 }
 
-/// The addresses in a reply to our query `id` for `name` (lowercase) and
-/// `qtype` (A or AAAA): those of the name, or of the name a chain of
-/// CNAMEs in the reply leads to. Empty if the name exists, but has no
-/// addresses of this type.
+/// `name` (lowercase) with each letter's case chosen at random, from
+/// `random`: servers answer with the question as asked, so the reply must
+/// have the same spelling. Every letter adds a bit an attacker who forges
+/// replies must guess, besides the 16-bit query ID (the socket's port is
+/// chosen once, before the sandbox: DNS 0x20, as resolvers do it).
+pub fn randomize_case(name: &str, random: &dyn SecureRandom) -> String {
+    let mut bits = [0u8; MAX_NAME_LEN.div_ceil(8)];
+    if random.fill(&mut bits).is_err() {
+        return name.to_owned();
+    }
+    name.bytes()
+        .enumerate()
+        .map(|(i, b)| {
+            if bits[i / 8] & (1 << (i % 8)) != 0 {
+                b.to_ascii_uppercase() as char
+            } else {
+                b as char
+            }
+        })
+        .collect()
+}
+
+/// The addresses in a reply to our query `id` for `name` (as sent, see
+/// `randomize_case`) and `qtype` (A or AAAA): those of the name, or of the
+/// name a chain of CNAMEs in the reply leads to. Empty if the name exists,
+/// but has no addresses of this type.
 pub fn parse_response(
     msg: &[u8],
     id: u16,
@@ -124,10 +150,19 @@ pub fn parse_response(
     if reply_id != id || !is_reply || opcode != 0 || questions != 1 {
         return Err(Ignored);
     }
-    let (qname, mut pos) = read_name(msg, 12).ok_or(Ignored)?;
-    if qname != name.as_bytes() || u16_at(pos) != Some(qtype) || u16_at(pos + 2) != Some(CLASS_IN) {
+    let (qname, mut pos) = read_name_as(msg, 12, false).ok_or(Ignored)?;
+    if !qname.eq_ignore_ascii_case(name.as_bytes())
+        || u16_at(pos) != Some(qtype)
+        || u16_at(pos + 2) != Some(CLASS_IN)
+    {
         return Err(Ignored);
     }
+    // only a name we sent in mixed case counts as changed
+    if qname != name.as_bytes() && name.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Err(CaseChanged);
+    }
+    let name = name.to_ascii_lowercase();
+    let name = name.as_str();
     pos += 4;
     if flags & 0x0200 != 0 {
         return Err(Failed("truncated reply".into()));
@@ -186,6 +221,11 @@ pub fn parse_response(
 /// (so there are no loops), and labels may only contain printable ASCII
 /// other than dots.
 fn read_name(msg: &[u8], pos: usize) -> Option<(Vec<u8>, usize)> {
+    read_name_as(msg, pos, true)
+}
+
+/// `read_name`, keeping the case if `lower` is false.
+fn read_name_as(msg: &[u8], pos: usize, lower: bool) -> Option<(Vec<u8>, usize)> {
     let mut name = Vec::new();
     let mut at = pos;
     let mut end = None;
@@ -206,7 +246,11 @@ fn read_name(msg: &[u8], pos: usize) -> Option<(Vec<u8>, usize)> {
                 if !name.is_empty() {
                     name.push(b'.');
                 }
-                name.extend(label.iter().map(u8::to_ascii_lowercase));
+                if lower {
+                    name.extend(label.iter().map(u8::to_ascii_lowercase));
+                } else {
+                    name.extend_from_slice(label);
+                }
                 if name.len() > MAX_NAME_LEN {
                     return None;
                 }
@@ -289,6 +333,8 @@ struct Query {
     deadline: Instant,
     /// Why the last try failed, for the error if none succeeds.
     last_error: Option<String>,
+    /// The name as the last try spelled it (see `randomize_case`).
+    sent: String,
     result: Option<Result<Vec<IpAddr>, ReplyError>>,
 }
 
@@ -307,6 +353,9 @@ pub struct Client {
     v6: Option<Arc<UdpSocket>>,
     /// Whom to ask (at least one): replaceable, see `set_servers`.
     servers: Vec<SocketAddr>,
+    /// For each server: whether it answered with the question's case
+    /// changed, so it gets names in lowercase (see `randomize_case`).
+    lowercase: Vec<bool>,
     lookups: HashMap<u32, Lookup>,
     /// Query ID → lookup.
     ids: HashMap<u16, u32>,
@@ -340,6 +389,7 @@ impl Client {
             hosts,
             v4,
             v6,
+            lowercase: vec![false; servers.len()],
             servers,
             lookups: HashMap::new(),
             ids: HashMap::new(),
@@ -378,7 +428,12 @@ impl Client {
         query.deadline = now + TRY_TIMEOUT;
         let server = self.servers[query.server];
         let socket = if server.is_ipv4() { &self.v4 } else { &self.v6 };
-        let msg = encode_query(id, &lookup.name, query.qtype);
+        query.sent = if self.lowercase[query.server] {
+            lookup.name.clone()
+        } else {
+            randomize_case(&lookup.name, &self.random)
+        };
+        let msg = encode_query(id, &query.sent, query.qtype);
         // non-blocking: a full send buffer is a lost query
         let sent = match socket {
             Some(socket) => socket.send_to(&msg, server).map(drop),
@@ -466,6 +521,7 @@ impl Lookups for Client {
             tries: 0,
             deadline: now,
             last_error: None,
+            sent: String::new(),
             result: None,
         };
         self.lookups.insert(
@@ -499,8 +555,19 @@ impl Lookups for Client {
         if from != self.servers[query.server] {
             return;
         }
-        match parse_response(msg, id, &lookup.name, query.qtype) {
+        match parse_response(msg, id, &query.sent, query.qtype) {
             Err(ReplyError::Ignored) => {}
+            Err(ReplyError::CaseChanged) => {
+                // a forged reply would need the ID too: from now on, this
+                // server gets lowercase names; ask it again right away
+                let server = query.server;
+                if !self.lowercase[server] {
+                    log::debug!(server:% = from; "DNS server doesn't keep the case of names");
+                    self.lowercase[server] = true;
+                }
+                self.ids.remove(&id);
+                self.send_try(lookup_id, index, now);
+            }
             Err(ReplyError::Failed(why)) => {
                 let why = format!("{from}: {why}");
                 self.retry(lookup_id, index, why, now);
@@ -554,6 +621,7 @@ impl Lookups for Client {
         if servers.is_empty() {
             return;
         }
+        self.lowercase = vec![false; servers.len()];
         self.servers = servers;
         let pending: Vec<(u32, usize)> = self
             .lookups
@@ -724,7 +792,8 @@ impl Blocking {
                         answered = Some(i);
                         break;
                     }
-                    Err(ReplyError::Ignored) => {}
+                    // sent in lowercase: the case can't have changed
+                    Err(ReplyError::Ignored | ReplyError::CaseChanged) => {}
                     Err(ReplyError::NoSuchName) => {
                         return Err(io::Error::new(
                             io::ErrorKind::NotFound,
@@ -960,6 +1029,15 @@ pub mod tests {
         answer: Option<(IpAddr, IpAddr)>,
         refuse: bool,
     ) -> (SocketAddr, thread::JoinHandle<usize>) {
+        server_with(answer, refuse, false)
+    }
+
+    /// `server`, which writes the question in lowercase if `lowercase`.
+    fn server_with(
+        answer: Option<(IpAddr, IpAddr)>,
+        refuse: bool,
+        lowercase: bool,
+    ) -> (SocketAddr, thread::JoinHandle<usize>) {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -970,6 +1048,11 @@ pub mod tests {
             let mut queries = 0;
             while let Ok((len, from)) = socket.recv_from(&mut buf) {
                 queries += 1;
+                if lowercase {
+                    // label lengths are below 64: no letters
+                    let end = read_name(&buf[..len], 12).unwrap().1;
+                    buf[12..end].make_ascii_lowercase();
+                }
                 let query = &buf[..len];
                 let qtype = u16::from_be_bytes([query[len - 15], query[len - 14]]);
                 let msg = match answer {
@@ -1102,6 +1185,47 @@ pub mod tests {
         client.send(3, "nope.example", 1).unwrap();
         let r = drive(&mut client, &replies, 1);
         assert_eq!(r[0].result, Err("no such host name".into()));
+    }
+
+    /// Names go out in random case (DNS 0x20), and a reply must spell the
+    /// question as sent; a server that changes the case gets lowercase.
+    #[test]
+    fn names_go_out_in_random_case() {
+        let random = SystemRandom::new();
+        let name = "lighthouse.example.org";
+        let spellings: std::collections::HashSet<String> =
+            (0..8).map(|_| randomize_case(name, &random)).collect();
+        assert!(spellings.len() > 1);
+        assert!(spellings.iter().all(|s| s.eq_ignore_ascii_case(name)));
+
+        let sent = "lH.ExAMple.oRg";
+        let query = encode_query(7, sent, TYPE_A);
+        let echoed = reply(&query, 0, &[("@", TYPE_A, vec![192, 0, 2, 1])]);
+        assert!(parse_response(&echoed, 7, sent, TYPE_A).is_ok());
+        let lowered = encode_query(7, &sent.to_ascii_lowercase(), TYPE_A);
+        let lowered = reply(&lowered, 0, &[("@", TYPE_A, vec![192, 0, 2, 1])]);
+        assert_eq!(
+            parse_response(&lowered, 7, sent, TYPE_A),
+            Err(ReplyError::CaseChanged)
+        );
+        // sent in lowercase, any case will do
+        let upper = encode_query(7, "LH.EXAMPLE.ORG", TYPE_A);
+        let upper = reply(&upper, 0, &[("@", TYPE_A, vec![192, 0, 2, 1])]);
+        assert!(parse_response(&upper, 7, "lh.example.org", TYPE_A).is_ok());
+
+        // a server that lowercases still answers, once it's known
+        let v4: IpAddr = "192.0.2.1".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        let (lowercasing, _) = server_with(Some((v4, v6)), false, true);
+        let mut client = Client::new(vec![lowercasing], Default::default()).unwrap();
+        let replies = start(&client);
+        client.send(1, "lighthouse.example.org", 4242).unwrap();
+        let r = drive(&mut client, &replies, 1);
+        assert_eq!(
+            r[0].result,
+            Ok(vec![SocketAddr::new(v6, 4242), SocketAddr::new(v4, 4242)])
+        );
+        assert_eq!(client.lowercase, [true]);
     }
 
     #[test]
