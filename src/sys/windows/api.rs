@@ -43,7 +43,7 @@ use windows_sys::Win32::{
 
 use super::{
     event::{Event, StopEvent, wait_any},
-    wintun::{wide, with_sddl},
+    wintun::{owned_by_us, wide, with_sddl},
 };
 use crate::sys::api::{CLIENT_TIMEOUT, TIMEOUT, exchange};
 
@@ -373,6 +373,18 @@ impl Client {
                 .security_qos_flags(SECURITY_IDENTIFICATION)
                 .open(name);
             let e = match opened {
+                // a pipe of that name that another user created while the
+                // node wasn't running would get our requests (and answer
+                // them): Weft's is owned by SYSTEM or Administrators
+                Ok(pipe) if !owned_by_us(&pipe)? => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "{name}: not Weft's local API (owned by neither SYSTEM nor \
+                             Administrators): another program has taken its name"
+                        ),
+                    ));
+                }
                 Ok(pipe) => {
                     return Ok(Client {
                         pipe: pipe.into(),

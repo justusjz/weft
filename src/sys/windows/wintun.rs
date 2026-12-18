@@ -238,7 +238,7 @@ fn set_dacl(handle: &File, sddl: &str) -> io::Result<()> {
 
 /// Whether the object behind `handle` (opened with READ_CONTROL) is owned
 /// by SYSTEM or Administrators.
-fn owned_by_us(handle: &File) -> io::Result<bool> {
+pub(super) fn owned_by_us(handle: &File) -> io::Result<bool> {
     let mut owner: PSID = ptr::null_mut();
     let mut owner_descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
     // SAFETY: a live handle opened with read access (READ_CONTROL); the
