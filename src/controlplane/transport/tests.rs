@@ -1314,7 +1314,8 @@ fn candidates_get_message_1_in_full() {
 
 /// A candidate that acknowledges message 1 and then stays quiet doesn't
 /// hold the handshake until it gives up: after `answer_wait`, it fails
-/// on that path, which the owner then leaves out.
+/// on that path, which the owner then leaves out (and after twice that
+/// for one that only seems to answer).
 #[test]
 fn a_quiet_acknowledger_is_given_up() {
     let start = Instant::now();
@@ -1349,7 +1350,21 @@ fn a_quiet_acknowledger_is_given_up() {
     assert!(i.has_failed());
     assert_eq!(i.stalled(), Some(r_relay()));
 
-    // with message 2 on its way, or no other path, it waits as before
+    // with message 2 on its way, it waits longer; with no other path, it
+    // waits until it gives up
+    let fragment = Packet {
+        header: Header {
+            message: 2,
+            handshake_id: [7; 8],
+            token: [5; 16],
+        },
+        body: Body::Fragment {
+            index: 0,
+            count: 3,
+            payload: &[2; FRAGMENT_PAYLOAD],
+        },
+    }
+    .to_vec();
     for endpoints in [vec![r_addr(), r_relay()], vec![r_relay()]] {
         let two = endpoints.len() == 2;
         let mut i =
@@ -1357,23 +1372,46 @@ fn a_quiet_acknowledger_is_given_up() {
         while i.poll_transmit().is_some() {}
         i.handle_packet(r_relay(), &ack, start);
         if two {
-            let fragment = Packet {
-                header: Header {
-                    message: 2,
-                    handshake_id: [7; 8],
-                    token: [5; 16],
-                },
-                body: Body::Fragment {
-                    index: 0,
-                    count: 3,
-                    payload: &[2; FRAGMENT_PAYLOAD],
-                },
-            }
-            .to_vec();
             i.handle_packet(r_relay(), &fragment, start);
         }
         i.handle_timeout(start + config.answer_wait);
         assert!(!i.has_failed());
         assert_eq!(i.stalled(), None);
+        i.handle_timeout(start + 2 * config.answer_wait);
+        assert_eq!(i.has_failed(), two);
+        assert_eq!(i.stalled(), two.then(r_relay));
+    }
+
+    // an ACK of none of message 1, or a stray fragment of message 2, locks
+    // as well: the path is given up all the same, later
+    let nothing = Packet {
+        header: Header {
+            message: 1,
+            handshake_id: [7; 8],
+            token: [5; 16],
+        },
+        body: Body::Ack {
+            count: 1,
+            bitmap: &[0],
+        },
+    }
+    .to_vec();
+    for answer in [&nothing, &fragment] {
+        let mut i = HandshakeTransport::initiator(
+            [7; 8],
+            vec![1; 100],
+            vec![r_addr(), r_relay()],
+            config.clone(),
+            start,
+        );
+        while i.poll_transmit().is_some() {}
+        i.handle_packet(r_relay(), answer, start);
+        assert_eq!(i.endpoint(), Some(r_relay()));
+        let deadline = start + 2 * config.answer_wait;
+        i.handle_timeout(deadline - Duration::from_millis(1));
+        assert!(!i.has_failed());
+        i.handle_timeout(deadline);
+        assert!(i.has_failed());
+        assert_eq!(i.stalled(), Some(r_relay()));
     }
 }

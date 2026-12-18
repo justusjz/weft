@@ -142,11 +142,13 @@ candidate, so that replayed or forged cookies can't make it resend message 1 aga
 cookies only update the token. Only a fragment of message 2, or an acknowledgement of the current
 message 1 with its fragment count, locks the initiator to an endpoint; a stale or mismatched
 acknowledgement doesn't. Acknowledgements are unauthenticated, and whoever is at a candidate's
-address (e.g. one the peer no longer has) sees message 1 and its handshake ID: so if the endpoint
-the initiator locked to acknowledged all of message 1 but no fragment of message 2 arrives within a
-while (recommended: 10 s), and the handshake had other candidates, the initiator gives the
-handshake up and starts a new one with the other candidates, without that one. Otherwise such an
-address could keep winning the lock and hold every attempt until it gives up.
+address (e.g. one the peer no longer has) sees message 1 and its handshake ID: so if the handshake
+had other candidates and the endpoint the initiator locked to doesn't deliver all of message 2 in
+time, the initiator gives the handshake up and starts a new one with the other candidates, without
+that one. In time means: a fragment of message 2 within a while (recommended: 10 s) of message 1
+being fully acknowledged, and all of message 2 within twice that of the lock (an acknowledgement
+of only part of message 1, or a stray fragment of message 2, locks too). Otherwise such an address
+could keep winning the lock and hold every attempt until it gives up.
 
 The receiver sends an acknowledgement once a message is incomplete and no new fragment of it has
 arrived for a short time (recommended: 10 ms). When it receives fragments of a message it has

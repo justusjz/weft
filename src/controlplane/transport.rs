@@ -451,6 +451,8 @@ pub struct HandshakeTransport {
     budget: Option<ReassemblyBudget>,
     /// Initiator: when message 1 was fully acknowledged.
     first_acked: Option<Instant>,
+    /// When the handshake was locked to a path.
+    locked_at: Option<Instant>,
     /// Initiator: the path we gave up on (see `stalled`).
     stalled: Option<Endpoint>,
 }
@@ -477,6 +479,7 @@ impl HandshakeTransport {
             sent_size: FRAGMENT_PAYLOAD,
             budget: None,
             first_acked: None,
+            locked_at: None,
             stalled: None,
         }
     }
@@ -681,12 +684,15 @@ impl HandshakeTransport {
     }
 
     /// Initiator: the path the handshake failed on, if it was locked to
-    /// one that acknowledged message 1 but brought no message 2 within
-    /// `answer_wait`, while there were other paths to try. ACKs cost
-    /// nothing to forge, and anyone at a candidate address (a stale one,
-    /// say) sees the handshake's ID: so a candidate could otherwise win
-    /// the lock and hold the handshake until it gives up, attempt after
-    /// attempt. The owner tries the others without it.
+    /// one that brought no complete message 2 in time, while there were
+    /// other paths to try: within `answer_wait` of acknowledging all of
+    /// message 1 (unless message 2 is on its way), and within twice that
+    /// of the lock in any case (an ACK of part of message 1, or a stray
+    /// fragment of message 2, locks too). ACKs cost nothing to forge, and
+    /// anyone at a candidate address (a stale one, say) sees the
+    /// handshake's ID: so a candidate could otherwise win the lock and
+    /// hold the handshake until it gives up, attempt after attempt. The
+    /// owner tries the others without it.
     pub fn stalled(&self) -> Option<Endpoint> {
         self.stalled
     }
@@ -695,12 +701,18 @@ impl HandshakeTransport {
     fn stall_deadline(&self) -> Option<Instant> {
         let waiting = self.role == Role::Initiator
             && !self.done
-            && self.incoming[1].is_none()
+            && !self.incoming[1].as_ref().is_some_and(|m| m.complete)
             && self.locked.is_some()
             && self.paths.len() > 1;
-        self.first_acked
-            .filter(|_| waiting)
-            .map(|at| at + self.config.answer_wait)
+        if !waiting {
+            return None;
+        }
+        let quiet = self
+            .first_acked
+            .filter(|_| self.incoming[1].is_none())
+            .map(|at| at + self.config.answer_wait);
+        let late = self.locked_at.map(|at| at + 2 * self.config.answer_wait);
+        quiet.into_iter().chain(late).min()
     }
 
     /// Bytes stored of messages that are still being received (complete
@@ -773,8 +785,9 @@ impl HandshakeTransport {
     }
 
     /// From now on, send only to path `p`, all that's missing.
-    fn lock(&mut self, p: usize) {
+    fn lock(&mut self, p: usize, now: Instant) {
         self.locked = Some(p);
+        self.locked_at = Some(now);
         let path = &mut self.paths[p];
         if path.first_only {
             path.first_only = false;
@@ -817,7 +830,7 @@ impl HandshakeTransport {
                     // the first proof of an address after message 2 decides
                     // where the rest of the handshake goes
                     if self.locked.is_none() && self.last_sent == 2 {
-                        self.lock(p);
+                        self.lock(p, now);
                     }
                 }
             }
@@ -842,7 +855,7 @@ impl HandshakeTransport {
                     }
                     // the first answer decides where the rest goes
                     if self.locked.is_none() {
-                        self.lock(p);
+                        self.lock(p, now);
                     }
                 }
             }
