@@ -7,6 +7,8 @@
     <!-- the foreground service type for VPNs -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Window.setHideOverlayWindows: other apps' overlays stay off our dialogs -->
+    <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" />
 
     <!-- Profiles hold keys: never backed up (they're encrypted with a key
          that stays in this device's keystore anyway). -->
