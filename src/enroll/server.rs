@@ -616,16 +616,12 @@ impl<D: Directory> Server<D> {
         let name: String = name.chars().take(MAX_NAME).collect();
         let platform: String = platform.chars().take(MAX_NAME).collect();
         if let Some(code) = code {
-            let grant = match self.codes.remove(code) {
-                Some(grant) if ctx.now <= grant.expires => grant,
+            let grant = match self.codes.get(code) {
+                Some(grant) if ctx.now <= grant.expires => grant.clone(),
                 _ => return Answer::error(ErrorCode::Code),
             };
-            self.log(
-                ctx.now,
-                format!("{} enrolled with an enrollment code", grant.name),
-            );
             let id = self.create_device(
-                grant.name,
+                grant.name.clone(),
                 platform,
                 None,
                 grant.groups,
@@ -633,8 +629,16 @@ impl<D: Directory> Server<D> {
                 request.key.clone(),
                 ctx.now,
             );
+            // used up only once it worked
             return match id {
-                Some(id) => self.ok(id, ctx.now),
+                Some(id) => {
+                    self.codes.remove(code);
+                    self.log(
+                        ctx.now,
+                        format!("{} enrolled with an enrollment code", grant.name),
+                    );
+                    self.ok(id, ctx.now)
+                }
                 None => Answer::error(ErrorCode::Internal),
             };
         }
@@ -1081,7 +1085,17 @@ impl<D: Directory> Server<D> {
         now: u64,
     ) -> Option<DeviceId> {
         let addresses = match addresses {
-            Some(addresses) => addresses,
+            // fixed by an enrollment code: unless a device has one already
+            Some(addresses) => {
+                if let Some(addr) = self.in_use(&addresses, now, false) {
+                    self.log(
+                        now,
+                        format!("{name} can't enroll: its address {addr} is taken"),
+                    );
+                    return None;
+                }
+                addresses
+            }
             None => {
                 let Some(addresses) = self.allocate(now) else {
                     self.log(now, format!("no free address for {name}"));
@@ -1143,16 +1157,36 @@ impl<D: Directory> Server<D> {
         Some(id)
     }
 
-    /// One free address in each network: none a device has, nor one the
-    /// settings name. A removed device's addresses become free once its
-    /// last certificate expired: nobody accepts them anymore.
-    fn allocate(&self, now: u64) -> Option<Vec<Prefix>> {
-        let taken: std::collections::HashSet<IpAddr> = self
+    /// The addresses devices have, and with `codes`, those unexpired
+    /// enrollment codes fix. A removed device's addresses become free once
+    /// its last certificate expired: nobody accepts them anymore.
+    fn taken(&self, now: u64, codes: bool) -> std::collections::HashSet<IpAddr> {
+        let devices = self
             .devices
             .values()
             .filter(|d| !d.removed || d.keys.iter().any(|&(_, until)| until >= now))
-            .flat_map(|d| d.addresses.iter().map(|a| a.addr()))
-            .collect();
+            .flat_map(|d| d.addresses.iter().map(|a| a.addr()));
+        let codes = self
+            .codes
+            .values()
+            .filter(|g| codes && now <= g.expires)
+            .flat_map(|g| g.addresses.iter().flatten().map(|a| a.addr()));
+        devices.chain(codes).collect()
+    }
+
+    /// The first of `addresses` that's taken (see `taken`), if any.
+    pub fn in_use(&self, addresses: &[Prefix], now: u64, codes: bool) -> Option<IpAddr> {
+        let taken = self.taken(now, codes);
+        addresses
+            .iter()
+            .map(|a| a.addr())
+            .find(|a| taken.contains(a))
+    }
+
+    /// One free address in each network: none a device has or an
+    /// enrollment code fixes (see `taken`), nor one the settings name.
+    fn allocate(&self, now: u64) -> Option<Vec<Prefix>> {
+        let taken = self.taken(now, true);
         self.settings
             .networks
             .iter()
@@ -1757,6 +1791,62 @@ mod tests {
         assert!(last.contains("larger than 32 KiB"), "{last}");
     }
 
+    /// Dec 14 review #8: addresses an enrollment code fixes aren't handed
+    /// out to others, and a code whose address a device has enrolls
+    /// nothing, and isn't used up by that.
+    #[test]
+    fn fixed_addresses_dont_collide() {
+        let (mut server, _) = server();
+        enroll(&mut server, &SigningKey::generate(), "alice");
+        let alice: Vec<Prefix> = server.devices.values().next().unwrap().addresses.clone();
+        assert_eq!(alice[0].to_string(), "fd00::2/64");
+        let fixed: Vec<Prefix> = vec![
+            "fd00::3/64".parse().unwrap(),
+            "10.0.0.2/24".parse().unwrap(),
+        ];
+        server.create_code(Grant {
+            name: "printer".into(),
+            groups: vec![],
+            addresses: Some(fixed.clone()),
+            expires: 1000,
+        });
+        assert_eq!(server.in_use(&fixed, 100, true), Some(fixed[0].addr()));
+        assert_eq!(server.in_use(&fixed, 100, false), None);
+        assert_eq!(server.in_use(&alice, 100, false), Some(alice[0].addr()));
+        // the next allocation skips the code's addresses
+        enroll(&mut server, &SigningKey::generate(), "bob");
+        let bob = server
+            .devices
+            .values()
+            .find(|d| d.user.as_deref() == Some("bob"))
+            .unwrap();
+        assert!(
+            bob.addresses
+                .iter()
+                .all(|a| !fixed.iter().any(|f| f.addr() == a.addr()))
+        );
+        // a code fixing alice's address: nothing enrolls, the code stays
+        let code = server.create_code(Grant {
+            name: "clash".into(),
+            groups: vec![],
+            addresses: Some(alice.clone()),
+            expires: 1000,
+        });
+        let body = || Body::Enroll {
+            name: "x".into(),
+            platform: "linux".into(),
+            code: Some(code.clone()),
+        };
+        for at in [200, 201] {
+            assert_eq!(
+                send(&mut server, &SigningKey::generate(), None, body(), at),
+                Answer::error(ErrorCode::Internal)
+            );
+        }
+        let (_, last) = server.audit().last().unwrap();
+        assert!(last.contains("is taken"), "{last}");
+    }
+
     #[test]
     fn settings_beyond_the_list_limits_are_refused() {
         let (mut server, _) = server();
@@ -2263,7 +2353,9 @@ mod tests {
         assert!(again.devices.values().next().unwrap().reauth);
         // a v0.2.2 state (`reauth` only) starts without it
         let mut legacy = Value::decode(&server.save()).unwrap().into_owned();
-        let Value::Map(top) = &mut legacy else { panic!() };
+        let Value::Map(top) = &mut legacy else {
+            panic!()
+        };
         for (k, v) in top.iter_mut() {
             if *k != Value::from("devices") {
                 continue;

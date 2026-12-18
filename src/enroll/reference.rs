@@ -507,7 +507,12 @@ struct SignIns(HashMap<String, (Vec<u8>, Zeroizing<String>, u64)>);
 
 impl SignIns {
     /// Handle `job`: its answer, to send once the state is stored.
-    fn handle(&mut self, server: &mut Server<Users>, job: SignInJob, now: u64) -> Box<dyn FnOnce()> {
+    fn handle(
+        &mut self,
+        server: &mut Server<Users>,
+        job: SignInJob,
+        now: u64,
+    ) -> Box<dyn FnOnce()> {
         self.0
             .retain(|_, (.., started)| now.saturating_sub(*started) <= SIGN_IN_LIFETIME);
         match job {
@@ -816,6 +821,15 @@ fn administer(
                     _ => return AdminResponse::error("invalid addresses"),
                 }
             };
+            if let Some(addr) = addresses
+                .as_deref()
+                .and_then(|list| server.in_use(list, now(), true))
+            {
+                return AdminResponse::error(format!(
+                    "{addr} is taken: a device has it (or had it, with a certificate that's still \
+                     valid), or another enrollment code fixes it"
+                ));
+            }
             let code = server.create_code(Grant {
                 name,
                 groups,
