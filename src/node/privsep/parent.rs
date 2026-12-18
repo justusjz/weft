@@ -43,11 +43,22 @@ const STOP_GRACE: Duration = Duration::from_secs(10);
 /// else a node that hangs would keep the parent (and the TUN device) from
 /// ever going.
 fn stop_node(link: &Link, killer: &Killer, gone: &Receiver<()>) {
-    let _ = link.send(&ToNode::Stop, &[]);
-    if let Err(crossbeam_channel::RecvTimeoutError::Timeout) = gone.recv_timeout(STOP_GRACE) {
-        log::warn!("the node didn't stop in time: killing it");
-        killer.kill();
-    }
+    thread::scope(|scope| {
+        // in a thread of its own: a hung node that doesn't read could
+        // block the send (until it's killed, which ends it with an error)
+        let sent = thread::Builder::new()
+            .name("stop".into())
+            .spawn_scoped(scope, || {
+                let _ = link.send(&ToNode::Stop, &[]);
+            });
+        if sent.is_err() {
+            let _ = link.send(&ToNode::Stop, &[]);
+        }
+        if let Err(crossbeam_channel::RecvTimeoutError::Timeout) = gone.recv_timeout(STOP_GRACE) {
+            log::warn!("the node didn't stop in time: killing it");
+            killer.kill();
+        }
+    });
 }
 
 /// Who asked for a reload, and so gets the answer.
