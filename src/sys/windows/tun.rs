@@ -101,6 +101,17 @@ impl Device {
                 "a Wintun session takes three handles",
             ));
         };
+        // the rings' state (who reads, where the writers are) lives in
+        // `Rings`: a second mapping of the same rings in this process
+        // would have its own, and both would think they own the rings.
+        // A node gets one session, once
+        static GIVEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if GIVEN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a Wintun session was given twice",
+            ));
+        }
         Ok(Device {
             _owner: None,
             rings: Rings::from_handles(section, readable, written)?,
