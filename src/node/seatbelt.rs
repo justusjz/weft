@@ -33,9 +33,11 @@ const PROFILE: &str = r#"
 (version 1)
 (deny default)
 ; datagrams to and from peers and DNS servers, on the sockets the node
-; has (the parent's, and the DNS client's from before the sandbox)
-(allow network-outbound)
-(allow network-inbound)
+; has (the parent's, and the DNS client's from before the sandbox), and
+; the WebSocket connections the parent connects for it: IP only, so that
+; no Unix socket of another program (a local daemon's) can be reached
+(allow network-outbound (remote ip "*:*"))
+(allow network-inbound (local ip "*:*"))
 ; the C library and Rust's standard library read a few (e.g. the CPU
 ; count), and randomness may come from a device
 (allow sysctl-read)
@@ -113,7 +115,16 @@ fn seatbelt() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, net::UdpSocket, os::unix::process::ExitStatusExt, process::Command};
+    use std::{
+        fs,
+        io::{Read, Write},
+        net::{TcpListener, TcpStream, UdpSocket},
+        os::unix::{
+            net::{UnixListener, UnixStream},
+            process::ExitStatusExt,
+        },
+        process::Command,
+    };
 
     use super::*;
 
@@ -129,8 +140,33 @@ mod tests {
         // a socket from before, as the node has from the parent
         let before = UdpSocket::bind("127.0.0.1:0").unwrap();
         let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        // the channel to the parent, and a TCP connection the parent
+        // connected (both from before)
+        let (mut channel, mut parent) = UnixStream::pair().unwrap();
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut tcp = TcpStream::connect(tcp_listener.local_addr().unwrap()).unwrap();
+        let (mut tcp_peer, _) = tcp_listener.accept().unwrap();
+        // another program's Unix socket
+        let path = std::env::temp_dir().join(format!("weft-seatbelt-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let daemon = UnixListener::bind(&path).unwrap();
         assert!(fs::read_to_string("/etc/hosts").is_ok());
         seatbelt().unwrap();
+        // the channel and the connection still work, both ways
+        channel.write_all(b"up").unwrap();
+        parent.read_exact(&mut [0u8; 2]).unwrap();
+        parent.write_all(b"down").unwrap();
+        channel.read_exact(&mut [0u8; 4]).unwrap();
+        tcp.write_all(b"ws").unwrap();
+        tcp_peer.read_exact(&mut [0u8; 2]).unwrap();
+        tcp_peer.write_all(b"sw").unwrap();
+        tcp.read_exact(&mut [0u8; 2]).unwrap();
+        // but no other program's Unix socket
+        assert!(
+            UnixStream::connect(&path).is_err(),
+            "connected to a Unix socket"
+        );
+        drop(daemon);
         // datagrams on it, both ways
         before.send_to(b"out", peer.local_addr().unwrap()).unwrap();
         let mut buf = [0u8; 8];
