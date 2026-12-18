@@ -28,6 +28,8 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all --check
+      # the Android app's keep rules cover every class JNI creates
+      - run: .github/scripts/check-jni-keep.sh
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --all-targets --features insecure-test-mode -- -D warnings
       - run: cargo clippy --locked --lib --target-dir target/fuzzing-cfg -- -D warnings
