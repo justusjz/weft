@@ -440,6 +440,36 @@ pub fn read_secret(path: &Path) -> io::Result<Zeroizing<String>> {
     }
 }
 
+/// Warn if others than the file's owner (and root) may read or change a
+/// secret's file, or if the owner is someone else than us or root: like
+/// SSH, but only a warning, since container platforms often mount secrets
+/// readable by all (Kubernetes: 0644 by default), where nobody else is.
+#[cfg(unix)]
+pub fn warn_if_exposed(path: &Path, metadata: &fs::Metadata) {
+    use std::os::unix::fs::MetadataExt;
+    let mode = metadata.mode() & 0o777;
+    let owner = metadata.uid();
+    let us = nix::unistd::geteuid().as_raw();
+    if mode & 0o077 != 0 || (owner != 0 && owner != us) {
+        log::warn!(
+            path:% = path.display(),
+            mode:% = format!("{mode:o}"),
+            owner;
+            "secret readable or writable by others: make it owned by root (or us) and chmod 600"
+        );
+    }
+}
+
+#[cfg(not(unix))]
+pub fn warn_if_exposed(_: &Path, _: &fs::Metadata) {}
+
+/// `warn_if_exposed` for the file at `path`, if there is one.
+pub fn warn_if_exposed_path(path: &Path) {
+    if let Ok(metadata) = fs::metadata(path) {
+        warn_if_exposed(path, &metadata);
+    }
+}
+
 /// Format Unix seconds as a UTC date and time (YYYY-MM-DD HH:MM:SS), or
 /// "never" for `NEVER`.
 pub fn format_time(unix: u64) -> String {

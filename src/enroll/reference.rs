@@ -160,6 +160,10 @@ impl ServerConfig {
             )));
         }
         let ca = files::decode_ca(&files::read(&self.ca)?)?;
+        files::warn_if_exposed_path(&self.ca_key);
+        if let Some(path) = &self.passphrase_file {
+            files::warn_if_exposed_path(path);
+        }
         let key = load_ca_key(&self.ca_key, self.passphrase_file.as_deref())?;
         if key.public_key() != &ca.public_key {
             return Err(invalid(format!(
@@ -366,10 +370,10 @@ pub fn run(path: &Path) -> io::Result<()> {
         None => None,
     };
     let tls = match (&config.tls_certificate, &config.tls_key) {
-        (Some(certificate), Some(key)) => Some(http::tls_config(
-            &files::read(certificate)?,
-            &files::read_secret(key)?,
-        )?),
+        (Some(certificate), Some(key)) => Some(http::tls_config(&files::read(certificate)?, &{
+            files::warn_if_exposed_path(key);
+            files::read_secret(key)?
+        })?),
         (None, None) => None,
         _ => return Err(invalid("tls_certificate and tls_key go together")),
     };

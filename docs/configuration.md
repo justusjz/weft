@@ -69,7 +69,11 @@ TOML.
 `certificate`, `key`, `ca`, `psk` and `accepted_psks` each take either a file name or the
 file's contents (anything starting with `-----BEGIN`), so the whole node can fit into a single
 file. File names and inline values can be mixed freely, e.g. an inline certificate and CA with
-the key in its own file. TOML's multi-line strings hold them as they are:
+the key in its own file. On Unix, Weft warns when a key or PSK file (or the configuration file
+holding one inline) may be read or changed by others than its owner, or is owned by someone
+else than root (or the user Weft runs as): `chmod 600` it. It's only a warning, since container
+platforms often mount secrets readable by everyone in a container where there is nobody else.
+TOML's multi-line strings hold them as they are:
 
 ```toml
 key = """

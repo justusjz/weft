@@ -769,7 +769,18 @@ impl Config {
         let text = Zeroizing::new(
             std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?,
         );
-        Config::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
+        let config = Config::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let inline = |s: &Option<Source>| matches!(s, Some(Source::Inline(_)));
+        let secrets = inline(&config.key)
+            || inline(&config.psk)
+            || config
+                .accepted_psks
+                .iter()
+                .any(|s| matches!(s, Source::Inline(_)));
+        if secrets {
+            files::warn_if_exposed_path(path);
+        }
+        Ok(config)
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -989,6 +1000,13 @@ impl Config {
     ) -> io::Result<()> {
         if let Some(dir) = self.enrollment.clone() {
             self.apply_enrollment(&dir, &mut read)?;
+        }
+        let secrets = self.key.iter().chain(&self.psk).chain(&self.accepted_psks);
+        for path in secrets.filter_map(|s| match s {
+            Source::File(path) => Some(path),
+            _ => None,
+        }) {
+            files::warn_if_exposed_path(path);
         }
         let sources = self
             .certificate

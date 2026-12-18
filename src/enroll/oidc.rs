@@ -136,6 +136,7 @@ impl Provider {
                 config.issuer
             )));
         }
+        files::warn_if_exposed_path(&config.client_secret_file);
         let secret = files::read_secret(&config.client_secret_file)?;
         let secret = Zeroizing::new(secret.lines().next().unwrap_or_default().trim().to_owned());
         if secret.is_empty() {
