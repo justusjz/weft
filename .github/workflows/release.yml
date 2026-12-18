@@ -66,6 +66,12 @@ on:
 permissions:
   contents: read
 
+# Nothing here restores a cache from an earlier run: a cache any workflow on
+# main could have written must not reach a release (in the Android job, one
+# with the signing keys). Builds take longer, releases are rare. The Rust
+# toolchain is pinned, the same as the Dockerfile's image (update both by
+# hand; FreeBSD's comes from its packages).
+
 jobs:
   # on both architectures the Linux binary and image are built for (the
   # arm64 runners are GitHub's native ones, no emulation)
@@ -80,8 +86,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+          toolchain: "1.100.1"
       - run: cargo test --release --locked
 
   # no release while a dependency has a known vulnerability (see ci.yml)
@@ -93,8 +98,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+          toolchain: "1.100.1"
       - run: cargo install --locked cargo-deny@0.22.2
       - run: cargo deny --log-level warn check
       - run: cargo deny --log-level warn --manifest-path android/native/Cargo.toml --config deny.toml check
@@ -167,7 +171,8 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=image-${{ matrix.arch }}
+          # built afresh, never from a cache earlier runs (or workflows on
+          # main) wrote; the cache it writes is for the binary job below
           cache-to: type=gha,mode=max,scope=image-${{ matrix.arch }}
           provenance: mode=max
           sbom: true
@@ -276,6 +281,8 @@ jobs:
           context: .
           platforms: linux/${{ matrix.arch }}
           outputs: type=local,dest=out
+          # the layers the image job of this run wrote (all of them: mode=max),
+          # which this tag's run finds before anything from main
           cache-from: type=gha,scope=image-${{ matrix.arch }}
           provenance: false
           sbom: false
@@ -341,7 +348,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
       - run: .github/scripts/install-tools.sh
       - id: package
         env:
@@ -378,7 +385,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
       - run: .github/scripts/install-tools.sh
         shell: bash
       - id: package
@@ -492,11 +499,8 @@ jobs:
           java-version: "17"
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
           targets: aarch64-linux-android,x86_64-linux-android
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: android/native
       - run: .github/scripts/install-tools.sh
       # The runner has an SDK with accepted licenses (the Android Gradle
       # plugin downloads the platform it is missing); the NDK and the build
