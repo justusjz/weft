@@ -9,6 +9,9 @@
 //!   arrives unchanged (if at all), or as correct IPv4 fragments of itself
 //!   if it's too big and may be fragmented;
 //! - every record written to TUN has a virtio-net header and an IP packet;
+//! - nothing sent or written to TUN holds a buffer's stale contents (the
+//!   pool's canary, see `buffer::has_canary`), unless the input has parts
+//!   of the canary itself;
 //! - no buffers are leaked.
 
 use std::{
@@ -22,7 +25,7 @@ use zeroize::Zeroizing;
 use crate::dataplane::{
     addressing::{Addressing, Routes},
     aead::{AeadAlgorithm, KEY_LEN},
-    buffer::{BufferPool, OUTPUT_BUF_SIZE, RECV_BUF_SIZE},
+    buffer::{BufferPool, OUTPUT_BUF_SIZE, RECV_BUF_SIZE, has_canary, mentions_canary},
     endpoint::{Endpoint, UdpEndpoint},
     firewall::{Conntrack, PeerRules},
     gro::{Coalescer, TunOffload},
@@ -80,7 +83,9 @@ impl Side {
             peer_overlay,
             addresses: vec![peer_overlay.into(), peer_v4.into()],
             routed: vec![],
-            endpoint: udp(peer).into(),
+            // from our address to the peer's: where the receive path
+            // sees its packets come from (see `receive`)
+            endpoint: UdpEndpoint::new(udp(peer).remote, udp(n).local).into(),
             algorithm,
             send_key: Zeroizing::new([n; KEY_LEN]),
             recv_key: Zeroizing::new([peer; KEY_LEN]),
@@ -234,6 +239,17 @@ struct Datapath {
     tick: u64,
     /// Datagrams sent, for replays and corruption: (to side, bytes).
     sent: Vec<(usize, Vec<u8>)>,
+    /// Whether outputs must not hold the canary: the input has none of it.
+    canary: bool,
+}
+
+impl Datapath {
+    fn check_canary(&self, record: &[u8]) {
+        assert!(
+            !(self.canary && has_canary(record)),
+            "stale buffer contents in an output"
+        );
+    }
 }
 
 impl Datapath {
@@ -273,10 +289,15 @@ impl Datapath {
         handle_datagram(src, false, &mut datagram, &mut output, &mut gro, &mut ctx);
         ctx.received.flush(ctx.table);
         drop(ctx.forward.take());
+        let canary = self.canary;
         let delivered: Vec<Vec<u8>> = output
             .records()
             .map(|r| {
                 assert!(r.len() > VIRTIO_NET_HDR_LEN, "empty record to TUN");
+                assert!(
+                    !(canary && has_canary(r)),
+                    "stale buffer contents in an output"
+                );
                 r[VIRTIO_NET_HDR_LEN..].to_vec()
             })
             .collect();
@@ -314,6 +335,7 @@ pub fn run(data: &[u8]) {
         },
         tick: 1,
         sent: vec![],
+        canary: !mentions_canary(data),
     };
     let mut ops = 0;
     while !r.0.is_empty() && ops < 64 {
@@ -442,12 +464,17 @@ impl Datapath {
         if let Some(side) = ctx.side.take() {
             for record in side.records() {
                 assert!(record.len() > VIRTIO_NET_HDR_LEN, "empty record to TUN");
+                self.check_canary(record);
             }
         }
         let to = 1 - from;
-        let peer_udp = self.sides[to].udp;
+        let peer_udp = UdpEndpoint::new(
+            self.sides[to].udp.remote,
+            Some(self.sides[from].udp.remote.ip()),
+        );
         let mut datagrams = vec![];
         for record in output.records() {
+            self.check_canary(record);
             let group = SendGroup::parse(record);
             assert_eq!(
                 group.dst,

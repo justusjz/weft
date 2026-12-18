@@ -73,6 +73,17 @@ impl BufferPool {
     }
 
     fn buffer(&self, token: Token, data: Box<[u8]>) -> Buffer<'_> {
+        // what a buffer held before is stale: in tests and fuzzing, the
+        // canary takes its place, so that anything sent without being
+        // written first shows up (see `has_canary`)
+        #[cfg(any(test, fuzzing))]
+        let data = {
+            let mut data = data;
+            for (i, b) in data.iter_mut().enumerate() {
+                *b = CANARY[i % CANARY.len()];
+            }
+            data
+        };
         Buffer {
             data: Some((token, data)),
             len: 0,
@@ -90,6 +101,35 @@ impl BufferPool {
     pub fn available(&self) -> usize {
         self.free.len()
     }
+}
+
+/// What fills a buffer taken from a pool in tests and fuzzing: no byte
+/// twice, so that any 8 bytes of it in a row are recognized.
+#[cfg(any(test, fuzzing))]
+const CANARY: [u8; 8] = [0xc3, 0x5a, 0x0f, 0x96, 0xe1, 0x3c, 0x78, 0xa5];
+
+/// Whether `bytes` holds 8 bytes in a row of a buffer's filling, at any
+/// phase: data from before the buffer was taken, which was never written.
+#[cfg(any(test, fuzzing))]
+pub fn has_canary(bytes: &[u8]) -> bool {
+    bytes.windows(CANARY.len()).any(|w| {
+        CANARY
+            .iter()
+            .position(|&c| c == w[0])
+            .is_some_and(|r| (0..w.len()).all(|i| w[i] == CANARY[(r + i) % CANARY.len()]))
+    })
+}
+
+/// Whether `bytes` holds 4 bytes in a row of the canary: fuzz inputs that
+/// do may produce it legitimately.
+#[cfg(any(test, fuzzing))]
+pub fn mentions_canary(bytes: &[u8]) -> bool {
+    bytes.windows(4).any(|w| {
+        CANARY
+            .iter()
+            .position(|&c| c == w[0])
+            .is_some_and(|r| (0..4).all(|i| w[i] == CANARY[(r + i) % CANARY.len()]))
+    })
 }
 
 /// Return buffers to their pools, each run of buffers of the same pool at
@@ -170,6 +210,23 @@ impl Drop for Buffer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn taken_buffers_hold_the_canary() {
+        let pool = BufferPool::leaked(1, 64);
+        let mut a = pool.get().unwrap();
+        assert!(has_canary(a.spare_mut()));
+        a.spare_mut().fill(0);
+        a.set_len(64);
+        drop(a);
+        // stale contents are covered again
+        let mut b = pool.get().unwrap();
+        assert!(has_canary(&b.spare_mut()[3..14]));
+        assert!(!has_canary(&b.spare_mut()[3..10]));
+        assert!(!has_canary(&[0; 64]));
+        assert!(mentions_canary(&[1, 0x96, 0xe1, 0x3c, 0x78, 2]));
+        assert!(!mentions_canary(&[1, 0x96, 0xe1, 0x3c, 0x77, 2]));
+    }
 
     #[test]
     fn get_and_return() {
