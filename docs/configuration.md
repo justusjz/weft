@@ -417,8 +417,8 @@ don't apply.
 Plain DNS isn't authenticated: whoever can forge replies can point a name elsewhere, which only
 delays connecting (handshakes are authenticated). To make forging harder off the path, besides
 the random 16-bit query ID, each query spells the name in random upper and lower case, and a
-reply must spell it the same (DNS 0x20); a server that doesn't keep the case gets lowercase names
-from then on. The source port is random too, but chosen once at startup (the sandboxed node
+reply must spell it the same (DNS 0x20); a server that changes the case in three replies in a
+row gets lowercase names for an hour. The source port is random too, but chosen once at startup (the sandboxed node
 can't open sockets).
 
 Queries go over UDP, with a random ID, to one server at a time: after 2 seconds without an answer,

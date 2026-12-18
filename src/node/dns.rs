@@ -44,6 +44,13 @@ const UDP_SIZE: u16 = 1232;
 pub const TRY_TIMEOUT: Duration = Duration::from_secs(2);
 /// CNAMEs followed at most.
 const MAX_CNAMES: usize = 8;
+/// Replies in a row with the question's case changed after which a server
+/// gets lowercase names (see `randomize_case`): one forged reply (it needs
+/// the query ID) mustn't turn the random case off.
+const CASE_STRIKES: u8 = 3;
+/// How long a server that changes the case gets lowercase names, before
+/// it gets random case again.
+const LOWERCASE_FOR: Duration = Duration::from_secs(3600);
 
 const TYPE_A: u16 = 1;
 const TYPE_CNAME: u16 = 5;
@@ -344,6 +351,36 @@ struct Lookup {
     queries: [Query; 2],
 }
 
+/// Whether a server changes the question's case (see `CASE_STRIKES`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ServerCase {
+    /// Replies in a row that changed it.
+    strikes: u8,
+    /// Until when it gets lowercase names.
+    lowercase_until: Option<Instant>,
+}
+
+impl ServerCase {
+    fn lowercase(&self, now: Instant) -> bool {
+        self.lowercase_until.is_some_and(|until| now < until)
+    }
+
+    /// A reply changed the case: whether the server gets lowercase names
+    /// from now on.
+    fn strike(&mut self, now: Instant) -> bool {
+        if self.lowercase(now) {
+            return false;
+        }
+        self.strikes += 1;
+        if self.strikes < CASE_STRIKES {
+            return false;
+        }
+        self.strikes = 0;
+        self.lowercase_until = Some(now + LOWERCASE_FOR);
+        true
+    }
+}
+
 /// The DNS client, run by the control thread (`Lookups`). It owns all its
 /// state; only the datagrams arriving on its sockets come from another
 /// thread (`receive`).
@@ -353,9 +390,8 @@ pub struct Client {
     v6: Option<Arc<UdpSocket>>,
     /// Whom to ask (at least one): replaceable, see `set_servers`.
     servers: Vec<SocketAddr>,
-    /// For each server: whether it answered with the question's case
-    /// changed, so it gets names in lowercase (see `randomize_case`).
-    lowercase: Vec<bool>,
+    /// For each server: whether it changes the question's case.
+    case: Vec<ServerCase>,
     lookups: HashMap<u32, Lookup>,
     /// Query ID → lookup.
     ids: HashMap<u16, u32>,
@@ -389,7 +425,7 @@ impl Client {
             hosts,
             v4,
             v6,
-            lowercase: vec![false; servers.len()],
+            case: vec![ServerCase::default(); servers.len()],
             servers,
             lookups: HashMap::new(),
             ids: HashMap::new(),
@@ -428,7 +464,7 @@ impl Client {
         query.deadline = now + TRY_TIMEOUT;
         let server = self.servers[query.server];
         let socket = if server.is_ipv4() { &self.v4 } else { &self.v6 };
-        query.sent = if self.lowercase[query.server] {
+        query.sent = if self.case[query.server].lowercase(now) {
             lookup.name.clone()
         } else {
             randomize_case(&lookup.name, &self.random)
@@ -558,21 +594,29 @@ impl Lookups for Client {
         match parse_response(msg, id, &query.sent, query.qtype) {
             Err(ReplyError::Ignored) => {}
             Err(ReplyError::CaseChanged) => {
-                // a forged reply would need the ID too: from now on, this
-                // server gets lowercase names; ask it again right away
+                // a server that does it every time gets lowercase names for
+                // a while; ask it again right away
                 let server = query.server;
-                if !self.lowercase[server] {
+                let tries = query.tries;
+                if self.case[server].strike(now) {
                     log::debug!(server:% = from; "DNS server doesn't keep the case of names");
-                    self.lowercase[server] = true;
                 }
-                self.ids.remove(&id);
-                self.send_try(lookup_id, index, now);
+                if tries >= 2 * self.servers.len() + usize::from(CASE_STRIKES) {
+                    let why = format!("{from}: the reply changed the name's case");
+                    self.retry(lookup_id, index, why, now);
+                } else {
+                    self.ids.remove(&id);
+                    self.send_try(lookup_id, index, now);
+                }
             }
             Err(ReplyError::Failed(why)) => {
                 let why = format!("{from}: {why}");
                 self.retry(lookup_id, index, why, now);
             }
             result => {
+                if !self.case[query.server].lowercase(now) {
+                    self.case[query.server].strikes = 0;
+                }
                 self.ids.remove(&id);
                 let lookup = self.lookups.get_mut(&lookup_id).unwrap();
                 lookup.queries[index].result = Some(result);
@@ -621,7 +665,7 @@ impl Lookups for Client {
         if servers.is_empty() {
             return;
         }
-        self.lowercase = vec![false; servers.len()];
+        self.case = vec![ServerCase::default(); servers.len()];
         self.servers = servers;
         let pending: Vec<(u32, usize)> = self
             .lookups
@@ -1187,6 +1231,25 @@ pub mod tests {
         assert_eq!(r[0].result, Err("no such host name".into()));
     }
 
+    /// One forged reply with the case changed doesn't turn random case off
+    /// (it needs the query ID too); a server that changes it every time
+    /// gets lowercase names, for a while.
+    #[test]
+    fn lowercase_only_after_strikes_in_a_row() {
+        let now = Instant::now();
+        let mut case = ServerCase::default();
+        assert!(!case.strike(now));
+        assert!(!case.strike(now));
+        // a reply that kept the case
+        case.strikes = 0;
+        assert!(!case.strike(now));
+        assert!(!case.lowercase(now));
+        assert!(!case.strike(now));
+        assert!(case.strike(now));
+        assert!(case.lowercase(now));
+        assert!(!case.lowercase(now + LOWERCASE_FOR));
+    }
+
     /// Names go out in random case (DNS 0x20), and a reply must spell the
     /// question as sent; a server that changes the case gets lowercase.
     #[test]
@@ -1225,7 +1288,7 @@ pub mod tests {
             r[0].result,
             Ok(vec![SocketAddr::new(v6, 4242), SocketAddr::new(v4, 4242)])
         );
-        assert_eq!(client.lowercase, [true]);
+        assert!(client.case[0].lowercase(Instant::now()));
     }
 
     #[test]
