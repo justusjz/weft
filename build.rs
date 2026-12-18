@@ -11,6 +11,13 @@ fn main() {
     println!("cargo::rerun-if-env-changed=WEFT_VALGRIND");
     println!("cargo::rerun-if-env-changed=WEFT_SANITIZE");
     println!("cargo::rustc-check-cfg=cfg(weft_valgrind)");
+    if msvc() {
+        // DLLs that Windows loads for weft.exe's imports (iphlpapi.dll,
+        // cfgmgr32.dll, userenv.dll, ...) only from System32, never from
+        // the directory weft.exe is in: else a DLL planted next to it would
+        // run as SYSTEM (LOAD_LIBRARY_SEARCH_SYSTEM32)
+        println!("cargo::rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+    }
     frodo();
     hqc();
     ntruprime();
