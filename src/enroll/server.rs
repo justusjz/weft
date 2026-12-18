@@ -36,10 +36,14 @@ const PENDING_LIFETIME: u64 = 30 * 60;
 /// only a fresh key), and from one address: beyond, the answer is `busy`.
 const MAX_PENDING: usize = 4096;
 const MAX_PENDING_PER_IP: usize = 64;
-/// Nonces remembered at most: beyond, the answer is `busy`. Only those of
-/// keys the server knows (a device's, or a pending enrollment's) are, so
-/// requests from fresh keys can't fill it.
-const MAX_NONCES: usize = 1 << 16;
+/// Nonces remembered per key at most (within `NONCE_LIFETIME`): beyond,
+/// that key's requests get `busy`. Only those of keys the server knows (a
+/// device's, or a pending enrollment's) are remembered, so requests from
+/// fresh keys take no memory. The limit is per key, not overall: anyone can
+/// start a pending enrollment, and a table shared by all keys would let
+/// them get `busy` answers for everyone. Honest clients send a few requests
+/// a minute at most (a poll, or a collect, and their retries).
+const MAX_NONCES_PER_KEY: usize = 64;
 /// How long a client waits after `busy` for too many requests.
 const BUSY_RETRY: u64 = 60;
 /// How long a hand-back code is valid, and how many tries it gets.
@@ -219,7 +223,8 @@ pub struct Server<D> {
     keys: HashMap<Fingerprint, KeyUse>,
     pending: HashMap<Vec<u8>, Pending>,
     codes: HashMap<String, Grant>,
-    nonces: HashMap<(Fingerprint, [u8; 16]), u64>,
+    /// Per key: nonces seen, and when.
+    nonces: HashMap<Fingerprint, Vec<([u8; 16], u64)>>,
     /// When expired nonces and pending enrollments were last dropped (at
     /// most once a second, not on every request).
     cleaned: u64,
@@ -605,24 +610,33 @@ impl<D: Directory> Server<D> {
         }
         if ctx.now != self.cleaned {
             self.cleaned = ctx.now;
-            self.nonces
-                .retain(|_, seen| ctx.now.saturating_sub(*seen) <= NONCE_LIFETIME);
+            self.nonces.retain(|_, seen| {
+                seen.retain(|&(_, at)| ctx.now.saturating_sub(at) <= NONCE_LIFETIME);
+                !seen.is_empty()
+            });
             self.pending
                 .retain(|_, p| ctx.now.saturating_sub(p.started) <= PENDING_LIFETIME);
         }
-        let nonce = (request.key.fingerprint(), request.nonce);
-        if self.nonces.contains_key(&nonce) {
-            return Answer::error(ErrorCode::Replayed);
-        }
-        if self.nonces.len() >= MAX_NONCES {
-            return busy("too many requests");
+        let fingerprint = request.key.fingerprint();
+        if let Some(seen) = self.nonces.get(&fingerprint) {
+            if seen.iter().any(|(nonce, _)| *nonce == request.nonce) {
+                return Answer::error(ErrorCode::Replayed);
+            }
+            if seen.len() >= MAX_NONCES_PER_KEY {
+                return busy("too many requests");
+            }
         }
         let answer = self.dispatch(&request, ctx);
         // remembered once the key is known (a device's, or a pending
         // enrollment's, possibly this one's): requests from keys that stay
-        // unknown can't fill the nonces, and replaying them does nothing
-        if self.keys.contains_key(&nonce.0) || self.pending.values().any(|p| p.key == request.key) {
-            self.nonces.insert(nonce, ctx.now);
+        // unknown take no memory, and replaying them does nothing
+        if self.keys.contains_key(&fingerprint)
+            || self.pending.values().any(|p| p.key == request.key)
+        {
+            self.nonces
+                .entry(fingerprint)
+                .or_default()
+                .push((request.nonce, ctx.now));
         }
         answer
     }
@@ -1974,7 +1988,8 @@ mod tests {
             "{answer:?}"
         );
         // only the pending ones' nonces are kept
-        assert_eq!(server.nonces.len(), MAX_PENDING_PER_IP);
+        let kept = |server: &Server<_>| server.nonces.values().map(Vec::len).sum::<usize>();
+        assert_eq!(kept(&server), MAX_PENDING_PER_IP);
         send(
             &mut server,
             &SigningKey::generate(),
@@ -1982,7 +1997,7 @@ mod tests {
             Body::Config { serial: 1 },
             100,
         );
-        assert_eq!(server.nonces.len(), MAX_PENDING_PER_IP);
+        assert_eq!(kept(&server), MAX_PENDING_PER_IP);
         // from another address it works, and once they expired, again
         let other = Context {
             now: 100,
@@ -2005,6 +2020,43 @@ mod tests {
             ),
             Answer::Pending { .. }
         ));
+    }
+
+    /// Dec 18 review: a pending enrollment's key (anyone can make one) can
+    /// fill only its own share of the nonces, not everyone's.
+    #[test]
+    fn nonces_are_limited_per_key() {
+        let (mut server, _) = server();
+        let device = SigningKey::generate();
+        enroll(&mut server, &device, "alice");
+        let attacker = SigningKey::generate();
+        assert!(matches!(
+            send(&mut server, &attacker, None, enroll_body(), 130),
+            Answer::Pending { .. }
+        ));
+        let busy = |answer: &Answer| {
+            matches!(
+                answer,
+                Answer::Error {
+                    error: ErrorCode::Busy,
+                    ..
+                }
+            )
+        };
+        let config = Body::Config { serial: 1 };
+        for _ in 1..MAX_NONCES_PER_KEY {
+            let answer = send(&mut server, &attacker, None, config.clone(), 130);
+            assert!(!busy(&answer), "{answer:?}");
+        }
+        let answer = send(&mut server, &attacker, None, config.clone(), 130);
+        assert!(busy(&answer), "{answer:?}");
+        // the device isn't affected
+        let answer = send(&mut server, &device, None, config.clone(), 130);
+        assert!(!busy(&answer), "{answer:?}");
+        // and the attacker's own limit ends with its nonces' lifetime
+        let later = 131 + NONCE_LIFETIME;
+        let answer = send(&mut server, &attacker, None, config, later);
+        assert!(!busy(&answer), "{answer:?}");
     }
 
     #[test]

@@ -128,7 +128,11 @@ The server checks, before anything else:
 2. that `time` is within 5 minutes of its own clock (otherwise error `time`, which tells the
    device the server's time);
 3. that it hasn't seen `nonce` from this key in the last 10 minutes (otherwise error
-   `replayed`); it remembers nonces for 10 minutes;
+   `replayed`); it remembers nonces for 10 minutes. It may limit how many it remembers per key,
+   and answer `busy` to a key beyond the limit, but never limit them for all keys together:
+   anyone can start an enrollment with a fresh key, and could then keep every device from
+   reaching the server (the reference server keeps at most 64 per key, and none for keys it
+   doesn't know);
 4. the signatures.
 
 A retry is a new request, with a new time and nonce. `challenge` is the one from the latest answer
