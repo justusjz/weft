@@ -777,8 +777,9 @@ it in the node's configuration file, `weft reload --local-api <name>` takes it d
 plain `weft reload` uses the default. In the Docker image: `docker exec <container> /weft reload`.
 
 Only root can use it. Weft creates the socket's directory with mode 700 if it doesn't exist (an
-existing one must belong to root and be writable only by it, and so must the directories above
-it, unless they are sticky like `/tmp`: else someone else could replace the directory), gives the
+existing one must belong to root and be writable only by it; Weft warns if a directory above
+it isn't root's or is writable by others, unless sticky like `/tmp`: someone else could replace
+the directory), gives the
 socket mode 600, and turns away clients that don't run as root (or as the user Weft runs as). On
 Windows, only SYSTEM and Administrators can open the pipe, so `weft reload` needs an elevated
 prompt there, no other program can take the pipe's name while Weft runs, and `weft reload` (and

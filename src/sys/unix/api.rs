@@ -271,23 +271,26 @@ fn secure_directory(dir: &Path, euid: u32) -> io::Result<()> {
             ),
         ));
     }
-    // nor may anyone else replace it: each directory above must be root's
-    // (or ours) and closed to others, or sticky (like /tmp, where only a
-    // directory's owner may rename it). In a user namespace (a container),
-    // the host's root shows as the overflow ID, 65534
+    // nor should anyone else be able to replace it: each directory above
+    // should be root's (or ours) and closed to others, or sticky (like
+    // /tmp, where only a directory's owner may rename it). In a user
+    // namespace (a container), the host's root shows as the overflow ID,
+    // 65534. Only a warning, so that existing setups keep starting (a
+    // candidate for refusing in a breaking release)
     for ancestor in dir.ancestors().skip(1) {
-        let meta = fs::metadata(ancestor).map_err(|e| with_path(ancestor, e))?;
+        let Ok(meta) = fs::metadata(ancestor) else {
+            continue;
+        };
         let owner_ok = meta.uid() == 0 || meta.uid() == euid || meta.uid() == OVERFLOW_UID;
         let sticky = meta.mode() & 0o1000 != 0;
         if !owner_ok || (meta.mode() & 0o022 != 0 && !sticky) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "{}, above the directory of local_api's socket, must be root's and not \
-                     writable by others (or sticky, like /tmp)",
-                    ancestor.display()
-                ),
-            ));
+            log::warn!(
+                directory:% = ancestor.display();
+                "another user can replace the directory of local_api's socket, and so take \
+                 weft's commands (reload) as root: move the socket under directories only \
+                 root can write to"
+            );
+            break;
         }
     }
     Ok(())
