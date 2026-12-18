@@ -1102,6 +1102,61 @@ fn only_current_acks_lock() {
     assert!(i.is_locked());
 }
 
+/// Dec 18 review: someone at a candidate's address (here: the relay path,
+/// which doesn't reach the responder) sees fragment 0 and forges an ACK of
+/// message 1. The initiator locks to it, but message 2 comes through the
+/// direct path: message 3 and the tunnel must go there, and only the
+/// locked path may acknowledge message 3.
+#[test]
+fn forged_ack_of_message_1_doesnt_take_message_3() {
+    let mut t = TwoPaths::new();
+    let packet = |message, count: u16, bitmap: &[u8]| {
+        Packet {
+            header: Header {
+                message,
+                handshake_id: [7; 8],
+                token: [5; 16],
+            },
+            body: Body::Ack { count, bitmap },
+        }
+        .to_vec()
+    };
+    // message 1 reaches the responder directly; its answer is late
+    t.pump(|to_responder, path, _| to_responder && path == 0);
+    assert_eq!(t.received[0], t.messages[0]);
+    assert!(!t.initiator.is_locked());
+    let count = fragment_count(5000, t.initiator.fragment_payload()) as u16;
+    let none = vec![0; usize::from(count).div_ceil(8)];
+    t.initiator
+        .handle_packet(r_relay(), &packet(1, count, &none), t.now);
+    assert_eq!(t.initiator.endpoint(), Some(r_relay()));
+    // the relay path carries nothing, and message 3 doesn't arrive yet;
+    // the responder sends message 2 again once its timer expires
+    while t.received[1].is_empty() && !t.initiator.has_failed() {
+        t.now += Duration::from_millis(100);
+        t.initiator.handle_timeout(t.now);
+        t.responder.handle_timeout(t.now);
+        t.pump(|to_responder, path, p| path == 0 && !(to_responder && p.header.message == 3));
+    }
+    assert_eq!(t.received[1], t.messages[1]);
+    assert_eq!(t.initiator.endpoint(), Some(r_addr()));
+    // a forged ACK of all of message 3 from the relay path confirms nothing
+    let count = fragment_count(3000, t.initiator.fragment_payload()) as u16;
+    let all = vec![0xff; usize::from(count).div_ceil(8)];
+    t.initiator
+        .handle_packet(r_relay(), &packet(3, count, &all), t.now);
+    assert!(!t.initiator.is_done());
+    while !t.initiator.is_done() && !t.initiator.has_failed() {
+        t.now += Duration::from_millis(100);
+        t.initiator.handle_timeout(t.now);
+        t.responder.handle_timeout(t.now);
+        t.pump(|_, path, _| path == 0);
+    }
+    t.assert_complete();
+    assert_eq!(t.initiator.endpoint(), Some(r_addr()));
+    assert_eq!(t.responder.endpoint(), Some(i_addr()));
+}
+
 #[test]
 fn tokens_are_fixed_once_message_2_arrives() {
     let start = Instant::now();

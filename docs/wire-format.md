@@ -150,6 +150,16 @@ being fully acknowledged, and all of message 2 within twice that of the lock (an
 of only part of message 1, or a stray fragment of message 2, locks too). Otherwise such an address
 could keep winning the lock and hold every attempt until it gives up.
 
+Message 2 may still arrive through other paths than the locked one (the responder sends it to
+every endpoint message 1 came from, until it locks itself). If the locked endpoint delivered no
+fragment of message 2 at all, the initiator locks to the endpoint that delivered its last
+fragment instead, and sends message 3 there and installs the tunnel there: otherwise a forged
+acknowledgement from a candidate's address would send message 3 to that address, where the
+responder never gets it, and leave the tunnel on it. (If the locked endpoint delivered part of
+message 2, it stays: the responder locks to where the initiator's acknowledgements go, and both
+should agree.) An acknowledgement of message 3 only counts from the locked endpoint. (See Tokens
+for how the initiator learns each endpoint's token.)
+
 The receiver sends an acknowledgement once a message is incomplete and no new fragment of it has
 arrived for a short time (recommended: 10 ms). When it receives fragments of a message it has
 already completed, it acknowledges that message in full again.
@@ -243,9 +253,13 @@ interrupt it.
 
 The responder puts an endpoint's token into every packet it sends there, except rejections. The
 initiator keeps one token per candidate endpoint: zero at first, then the one from the latest
-packet that came from there, until the first fragment of message 2 arrives; after that, a token
-doesn't change anymore, so that a forged `COOKIE` can't interrupt the handshake later. It puts
-the endpoint's token into every packet it sends there.
+answer that came from there (an acknowledgement of the current message, or a fragment of message
+2), until the first fragment of message 2 arrives from there; after that, that endpoint's token
+doesn't change anymore, and packets from there with another token are ignored, so that a forged
+packet can't interrupt the handshake later. (Endpoints that delivered no fragment of message 2
+yet still learn theirs: message 3 may have to go there, see Sending and Retransmission.) A
+`COOKIE` only changes a token while no fragment of message 2 has arrived. It puts the endpoint's
+token into every packet it sends there.
 
 **Amplification limit.** Until an endpoint has proven its address, the responder sends at most
 three times as many bytes there as it has received from there for the handshake, including

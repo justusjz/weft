@@ -341,6 +341,12 @@ struct Path {
     /// The responder's token for this endpoint: our own as responder,
     /// learned as initiator (zero until then).
     token: Token,
+    /// Initiator: a fragment of message 2 came here, and fixed `token`
+    /// (see `accepts_token`).
+    token_fixed: bool,
+    /// Initiator: a fragment of message 2 that we didn't have yet came
+    /// here (see `handle_packet`).
+    delivered: bool,
     /// Fragments of the outgoing message to (re)transmit here, in order.
     queue: VecDeque<u16>,
     queued: Vec<bool>,
@@ -367,6 +373,8 @@ impl Path {
         Path {
             endpoint,
             token,
+            token_fixed: false,
+            delivered: false,
             queue: VecDeque::new(),
             queued: Vec::new(),
             acks: VecDeque::new(),
@@ -843,17 +851,30 @@ impl HandshakeTransport {
                         .is_some_and(|o| o.message == header.message && o.count == count)
                 };
                 let answer = match packet.body {
-                    Body::Fragment { .. } => true,
+                    Body::Fragment { .. } => header.message == 2,
                     Body::Ack { count, .. } => current_ack(count),
                     _ => false,
                 };
+                // message 3 goes only to the locked path, and only that
+                // one can acknowledge it: a forged ACK from another path
+                // would confirm a tunnel the responder never got
+                if matches!(packet.body, Body::Ack { .. })
+                    && header.message == 3
+                    && self.locked != Some(p)
+                {
+                    return None;
+                }
                 if answer {
-                    // tokens are fixed once message 2 arrives, so that a
-                    // forged packet can't change them later
-                    if self.incoming[1].is_none() {
-                        self.paths[p].token = header.token;
+                    // a path's token is fixed by its first fragment of
+                    // message 2, so that a forged packet can't change it
+                    // later
+                    let path = &mut self.paths[p];
+                    if !path.token_fixed {
+                        path.token = header.token;
+                        path.token_fixed = matches!(packet.body, Body::Fragment { .. });
                     }
-                    // the first answer decides where the rest goes
+                    // the first answer decides where the rest of message 1
+                    // goes (until message 2 is complete, see below)
                     if self.locked.is_none() {
                         self.lock(p, now);
                     }
@@ -865,7 +886,33 @@ impl HandshakeTransport {
                 index,
                 count,
                 payload,
-            } => self.handle_fragment(header.message, index, count, payload, now),
+            } => {
+                let missing = |t: &Self| t.incoming[1].as_ref().map(|m| m.missing);
+                let before = missing(self);
+                let received = self.handle_fragment(header.message, index, count, payload, now);
+                if self.role == Role::Initiator && header.message == 2 {
+                    let after = missing(self);
+                    let new = after.is_some_and(|a| a < before.unwrap_or(usize::from(count)));
+                    self.paths[p].delivered |= new;
+                }
+                // Initiator: if the path we're locked to brought nothing of
+                // message 2, message 3 and the tunnel go where message 2
+                // came from instead. An ACK of message 1 costs nothing to
+                // forge for anyone at a candidate's address (who sees
+                // fragment 0, and so the handshake ID), and message 2 may
+                // still complete through the responder's own path: locked
+                // to the forger, message 3 would never reach the responder,
+                // and the tunnel would sit on the forger's address. (If the
+                // locked path brought part of it, it stays: the responder
+                // locks to where our acknowledgements go.)
+                if self.role == Role::Initiator
+                    && received.as_ref().is_some_and(|r| r.message == 2)
+                    && self.locked.is_none_or(|l| !self.paths[l].delivered)
+                {
+                    self.lock(p, now);
+                }
+                received
+            }
             Body::Ack { count, bitmap } => {
                 self.handle_ack(header.message, count, bitmap, now);
                 None
@@ -895,14 +942,10 @@ impl HandshakeTransport {
             Role::Initiator => match body {
                 Body::Reject { .. } => header.token == NO_TOKEN,
                 Body::Cookie => header.token != NO_TOKEN,
-                // once message 2 arrives, the locked path's token is fixed;
-                // other paths may still deliver fragments of message 2
-                _ => {
-                    header.token != NO_TOKEN
-                        && (self.incoming[1].is_none()
-                            || self.locked != Some(p)
-                            || header.token == token)
-                }
+                // once a path delivered a fragment of message 2, its token
+                // is fixed; other paths may still deliver fragments of
+                // message 2 (with the responder's token for them)
+                _ => header.token != NO_TOKEN && (!self.paths[p].token_fixed || header.token == token),
             },
         }
     }
