@@ -97,6 +97,11 @@ impl Child {
         Killer(self.process.try_clone().ok())
     }
 
+    /// Whether the node exits within `timeout` (then `wait` won't block).
+    pub fn exits_within(&mut self, timeout: std::time::Duration) -> io::Result<bool> {
+        Ok(super::event::wait_any(&[self.process.as_handle()], Some(timeout))?.is_some())
+    }
+
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
         super::event::wait_any(&[self.process.as_handle()], None)?;
         let mut code = 0u32;

@@ -18,6 +18,20 @@ impl Child {
         self.0.kill()
     }
 
+    /// Whether the node exits within `timeout` (then `wait` won't block).
+    pub fn exits_within(&mut self, timeout: Duration) -> io::Result<bool> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if self.0.try_wait()?.is_some() {
+                return Ok(true);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
         let status = self.0.wait()?;
         // its last log lines, as long as nothing else holds its standard

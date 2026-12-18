@@ -617,8 +617,14 @@ fn reload(
 }
 
 /// Wait for the node to exit; kill it first if it misbehaved.
+/// Wait for the node to exit, once it closed the channel (or misbehaved,
+/// with `kill`). A node that closes the channel but doesn't exit is killed
+/// after `STOP_GRACE`, as in `stop_node`.
 fn wait(child: &mut Child, kill: bool) -> io::Result<ExitStatus> {
     if kill {
+        let _ = child.kill();
+    } else if !child.exits_within(STOP_GRACE)? {
+        log::warn!("the node closed its channel but didn't exit: killing it");
         let _ = child.kill();
     }
     child.wait()
