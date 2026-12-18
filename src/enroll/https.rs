@@ -19,8 +19,8 @@ use ureq::{
     unversioned::{
         resolver::{ResolvedSocketAddrs, Resolver},
         transport::{
-            Buffers, ConnectionDetails, Connector, DefaultConnector, LazyBuffers, NextTimeout,
-            RustlsConnector, ShutdownHandle, Transport as UreqTransport,
+            Buffers, ConnectProxyConnector, ConnectionDetails, Connector, DefaultConnector, Either,
+            LazyBuffers, NextTimeout, RustlsConnector, ShutdownHandle, Transport as UreqTransport,
         },
     },
 };
@@ -87,7 +87,19 @@ impl Resolver for Lookup {
 /// are looked up with it (in the sandbox), else with the system's
 /// resolver. Also the reference server's client for OIDC.
 pub fn agent(roots: &[Vec<u8>], lookup: Option<dns::Blocking>) -> Agent {
-    agent_with(roots, lookup, None)
+    agent_with(roots, lookup, None, &Proxy::Environment)
+}
+
+/// Which HTTP proxy a client goes through.
+pub enum Proxy {
+    /// The one `HTTPS_PROXY` or `ALL_PROXY` names, if any (the command
+    /// line's way).
+    Environment,
+    /// This one (an `http://` URL), or none: a node's `proxy` setting. The
+    /// environment doesn't count: the node's comes from whatever started
+    /// it, and its connections (opened by the parent) go only where the
+    /// configuration says.
+    Configured(Option<String>),
 }
 
 /// Like `agent`, with connections from `tcp` (the parent's, in the
@@ -96,6 +108,7 @@ fn agent_with(
     roots: &[Vec<u8>],
     lookup: Option<dns::Blocking>,
     tcp: Option<Arc<connector::Blocking>>,
+    proxy: &Proxy,
 ) -> Agent {
     let roots = roots
         .iter()
@@ -106,18 +119,27 @@ fn agent_with(
         .unversioned_rustls_crypto_provider(provider())
         .root_certs(RootCerts::Specific(Arc::new(roots)))
         .build();
-    let config = Agent::config_builder()
+    let mut config = Agent::config_builder()
         .tls_config(tls)
         .timeout_global(Some(TIMEOUT))
         .max_redirects(0)
         .http_status_as_error(false)
-        .user_agent(format!("weft/{}", env!("CARGO_PKG_VERSION")))
-        .build();
+        .user_agent(format!("weft/{}", env!("CARGO_PKG_VERSION")));
+    if let Proxy::Configured(url) = proxy {
+        // checked when the configuration was read
+        let proxy = url.as_deref().and_then(|url| ureq::Proxy::new(url).ok());
+        config = config.proxy(proxy);
+    }
+    let config = config.build();
     match (lookup, tcp) {
-        // addresses only, or names with our DNS client
+        // addresses only, or names with our DNS client; through a proxy,
+        // the connection to it comes from the broker, and the CONNECT
+        // over it is ours (as in ureq's own chain)
         (lookup, Some(tcp)) => Agent::with_parts(
             config,
-            Brokered(tcp).chain(RustlsConnector::default()),
+            ConnectProxyConnector::default()
+                .chain(Brokered(tcp))
+                .chain(RustlsConnector::default()),
             Lookup(lookup),
         ),
         (Some(lookup), None) => {
@@ -128,7 +150,8 @@ fn agent_with(
 }
 
 /// TCP connections from a broker (see `util::connector`): tries the
-/// addresses in turn, like ureq's own connector.
+/// addresses in turn, like ureq's own connector, unless an earlier one in
+/// the chain (the proxy's) has a connection already.
 struct Brokered(Arc<connector::Blocking>);
 
 impl fmt::Debug for Brokered {
@@ -137,14 +160,17 @@ impl fmt::Debug for Brokered {
     }
 }
 
-impl Connector<()> for Brokered {
-    type Out = Plain;
+impl<In: UreqTransport> Connector<In> for Brokered {
+    type Out = Either<In, Plain>;
 
     fn connect(
         &self,
         details: &ConnectionDetails,
-        _chained: Option<()>,
-    ) -> Result<Option<Plain>, ureq::Error> {
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        if let Some(transport) = chained {
+            return Ok(Some(Either::A(transport)));
+        }
         let timeout = details.timeout.not_zero().unwrap_or(TIMEOUT.into());
         let mut last = None;
         for addr in details.addrs.iter() {
@@ -160,7 +186,7 @@ impl Connector<()> for Brokered {
                     };
                     let handle = Arc::downgrade(&transport.stream) as Weak<dyn ShutdownHandle>;
                     (details.register_shutdown)(handle)?;
-                    return Ok(Some(transport));
+                    return Ok(Some(Either::B(transport)));
                 }
                 Err(e) => last = Some(e),
             }
@@ -233,14 +259,23 @@ impl Https {
         }
     }
 
-    /// Like `new`, with connections from `tcp` (see `util::connector`).
+    /// Like `new`, through `proxy`.
+    pub fn with_proxy(roots: &[Vec<u8>], lookup: Option<dns::Blocking>, proxy: &Proxy) -> Https {
+        Https {
+            agent: agent_with(roots, lookup, None, proxy),
+        }
+    }
+
+    /// Like `with_proxy`, with connections from `tcp` (see
+    /// `util::connector`).
     pub fn brokered(
         roots: &[Vec<u8>],
         lookup: Option<dns::Blocking>,
         tcp: Arc<connector::Blocking>,
+        proxy: &Proxy,
     ) -> Https {
         Https {
-            agent: agent_with(roots, lookup, Some(tcp)),
+            agent: agent_with(roots, lookup, Some(tcp), proxy),
         }
     }
 }

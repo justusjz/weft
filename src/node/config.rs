@@ -1217,6 +1217,12 @@ impl Config {
     /// The TCP ports the node may connect to for WebSocket connections
     /// (for the sandbox): the proxy's, or else the URLs'. None if the node
     /// never opens any.
+    /// The `proxy` setting as a URL, for the enrollment client (see
+    /// `enroll::https::Proxy`).
+    pub fn enrollment_proxy(&self) -> crate::enroll::https::Proxy {
+        crate::enroll::https::Proxy::Configured(self.proxy.as_ref().map(|p| format!("http://{p}")))
+    }
+
     pub fn websocket_ports(&self) -> Vec<u16> {
         let urls = self.hosts.values().flatten().filter_map(|e| match e {
             HostAddr::WebSocket(url) => Some(url.port),

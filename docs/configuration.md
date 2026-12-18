@@ -112,8 +112,8 @@ forbids it): the parent opens them for it (see below).
 The only things the node can ask of the parent are a reload (for `weft reload`; `weft status` is
 answered by the node alone), for an enrolled node, to store a new key or bundle from the
 enrollment server (which the parent checks itself, see "Enrollment"), and TCP connections: the
-parent connects only to the ports the node uses (its WebSocket URLs', or their proxy's, and the
-enrollment server's, as they were at startup), and hands over the socket while it's still
+parent connects only to the ports the node uses (its WebSocket URLs' and the enrollment
+server's, or the `proxy`'s instead, as they were at startup), and hands over the socket while it's still
 connecting. For a reload, the parent reads the configuration and its files again itself, and
 hands them over. The parent handles the
 stop signals and `SIGHUP`, stops the node, and exits when the node does: with an error if the
@@ -458,7 +458,7 @@ open Weft's UDP port wherever you can.
 |-----|---------|---------|
 | `[hosts]` | | A lighthouse's or relay's WebSocket URL is one more entry, at most one per host: `"fd00::1" = ["203.0.113.10:4242", "wss://weft.example.org/weft"]`. Use a host name: firewalls and proxies often refuse TLS without one |
 | `websocket` | `"auto"` | When URLs are used: `"auto"` once UDP gets no answer for 5 seconds, `"always"` right away, alongside UDP, or `"never"` |
-| `proxy` | none | An HTTP proxy for WebSocket connections, which they go through with `CONNECT`: `"http://proxy.example.org:3128"`. Without authentication |
+| `proxy` | none | An HTTP proxy for WebSocket connections and an enrolled node's requests to its enrollment server, which go through it with `CONNECT`: `"http://proxy.example.org:3128"`. Without authentication. The node ignores `HTTPS_PROXY` and similar environment variables: only this setting counts (`weft enroll` does use them) |
 | `websocket_listen` | none | Lighthouses and relays (Linux, macOS, FreeBSD): where to accept WebSocket connections, usually from a reverse proxy on the same host (`"127.0.0.1:8080"`) |
 | `websocket_path` | `"/"` | The path of the URL nodes use, e.g. `"/weft"`; requests for anything else get `404 Not Found` |
 

@@ -113,6 +113,7 @@ fn run_node() -> io::Result<()> {
             let (https, answers) = enrollment_client(
                 &link,
                 crate::node::enrollment_lookup(&config, &loaded.system),
+                &config.enrollment_proxy(),
             )?;
             (Some(https), answers)
         }
@@ -228,11 +229,13 @@ fn ask_parent(link: &Arc<Link>, requester: Requester) -> crate::util::connector:
     })
 }
 
-/// The enrollment thread's HTTPS client: on Unix with connections from the
-/// parent, whose answers go to the sender this returns.
+/// The enrollment thread's HTTPS client, through `proxy`: on Unix with
+/// connections from the parent, whose answers go to the sender this
+/// returns.
 fn enrollment_client(
     link: &Arc<Link>,
     lookup: Option<crate::node::dns::Blocking>,
+    proxy: &crate::enroll::https::Proxy,
 ) -> io::Result<(Https, Option<Sender<Connected>>)> {
     let roots = https::system_roots()?;
     #[cfg(unix)]
@@ -240,14 +243,14 @@ fn enrollment_client(
         let (tcp, answers) =
             crate::util::connector::Blocking::new(ask_parent(link, Requester::Enrollment));
         Ok((
-            Https::brokered(&roots, lookup, Arc::new(tcp)),
+            Https::brokered(&roots, lookup, Arc::new(tcp), proxy),
             Some(answers),
         ))
     }
     #[cfg(not(unix))]
     {
         let _ = link;
-        Ok((Https::new(&roots, lookup), None))
+        Ok((Https::with_proxy(&roots, lookup, proxy), None))
     }
 }
 
@@ -295,6 +298,7 @@ fn wait(link: &Arc<Link>, loaded: Loaded, fds: Vec<OwnedHandle>) -> io::Result<(
     let (https, answers) = enrollment_client(
         link,
         crate::node::enrollment_lookup(&config, &loaded.system),
+        &config.enrollment_proxy(),
     )?;
     let tcp = agent.server().is_some();
     enter_sandbox(config.sandbox, config.lock_memory, tcp)?;

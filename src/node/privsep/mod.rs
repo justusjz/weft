@@ -217,14 +217,19 @@ impl Loaded {
 
 /// The TCP ports the node may connect to (see `ToParent::Connect`): its
 /// WebSocket URLs' (or their proxy's), and an enrolled node's enrollment
-/// server's.
+/// server's (or the proxy's).
 pub fn tcp_ports(config: &Config) -> Vec<u16> {
+    use crate::node::config::HostAddr;
     let mut ports = config.websocket_ports();
-    if let Some(enrolled) = &config.enrolled
-        && let Some((_, port)) =
-            crate::enroll::message::server_host_port(&enrolled.bundle.bundle().server)
-    {
-        ports.push(port);
+    if let Some(enrolled) = &config.enrolled {
+        let port = match &config.proxy {
+            Some(HostAddr::Ip(addr)) => Some(addr.port()),
+            Some(HostAddr::Name((_, port))) => Some(*port),
+            Some(HostAddr::WebSocket(url)) => Some(url.port),
+            None => crate::enroll::message::server_host_port(&enrolled.bundle.bundle().server)
+                .map(|(_, port)| port),
+        };
+        ports.extend(port);
     }
     ports.sort_unstable();
     ports.dedup();

@@ -22,6 +22,8 @@
 #   expired the device starts only after its certificate (2 minutes) has
 #           expired, with the server down: it waits, and once the server is
 #           back, renews and starts
+#   proxy   the device's node reaches the server only through its `proxy`
+#           (connect_proxy.py), and ignores HTTPS_PROXY
 #
 # With SERVER_NAME set, the server is reached by that name: weft enroll
 # from a hosts file mounted over /etc/hosts, the node through dnsd.py
@@ -42,6 +44,7 @@ case $SCENARIO in
   remove) CERT_LIFETIME=1d POLL=1m ;;
   expired) CERT_LIFETIME=2m POLL=1m ;;
   oidc) CERT_LIFETIME=1d POLL=1m ;;
+  proxy) CERT_LIFETIME=1d POLL=1m ;;
   *) echo "unknown scenario $SCENARIO"; exit 2 ;;
 esac
 
@@ -129,6 +132,7 @@ lock_memory = false
 sandbox = ${DEV_SANDBOX:-true}
 local_api = "$WORK/dev.sock"
 $DNS
+$([ "$SCENARIO" = proxy ] && echo 'proxy = "http://10.9.0.1:3128"')
 
 [[inbound]]
 proto = "icmp"
@@ -138,7 +142,7 @@ unshare -n sleep 1000 &
 BPID=$!
 DEV= LH= SERVER= DNSD=
 # also when a step fails (set -e)
-trap 'kill $DEV $LH $SERVER $DNSD $IDP $BPID 2>/dev/null || true' EXIT
+trap 'kill $DEV $LH $SERVER $DNSD $IDP $PROXY $BPID 2>/dev/null || true' EXIT
 sleep 0.2
 inb() { nsenter -t $BPID -n -- "$@"; }
 ip link add va type veth peer name vb
@@ -151,6 +155,11 @@ if [ "$SCENARIO" = oidc ]; then
   python3 -I "$DIR/oidc.py" 9000 weft secret-1 "$WORK/user.json" "$WORK/revoked" &
   IDP=$!
   sleep 0.5
+fi
+PROXY=
+if [ "$SCENARIO" = proxy ]; then
+  python3 -I "$DIR/connect_proxy.py" 10.9.0.1 3128 "$WORK/proxy.log" &
+  PROXY=$!
 fi
 "$BIN" server run --config server.toml 2>server.log &
 SERVER=$!
@@ -221,8 +230,9 @@ if [ "$SCENARIO" = expired ]; then
   grep -q "stopping" dev-first.log || fail "the first start didn't stop"
 fi
 
-# not through inb: $! has to be the node, not a subshell
-nsenter -t $BPID -n -- "$BIN" run --config dev.toml 2>dev.log &
+# not through inb: $! has to be the node, not a subshell; a proxy in the
+# environment (port 9: nothing there) must make no difference
+nsenter -t $BPID -n -- env HTTPS_PROXY=http://10.9.0.1:9 "$BIN" run --config dev.toml 2>dev.log &
 DEV=$!
 sleep 1
 if [ "$SCENARIO" = expired ]; then
@@ -278,6 +288,14 @@ case $SCENARIO in
     sleep 1
     pings "after the renewals"
     ;;
+  proxy)
+    # the first poll comes within a minute
+    for i in $(seq 1 90); do grep -q "10.9.0.1:8443" proxy.log 2>/dev/null && break; sleep 1; done
+    grep -q "10.9.0.1:8443" proxy.log 2>/dev/null || fail "no poll through the proxy"
+    if grep -q "enrollment server" dev.log; then
+      fail "polling failed: $(grep "enrollment server" dev.log)"
+    fi
+    ;;
   remove)
     ID=$("$BIN" server devices --config server.toml | awk '{print $1}')
     "$BIN" server remove --config server.toml "$ID"
@@ -295,7 +313,7 @@ case $SCENARIO in
     ;;
 esac
 
-kill $DEV $LH $SERVER $DNSD $IDP 2>/dev/null || true
+kill $DEV $LH $SERVER $DNSD $IDP $PROXY 2>/dev/null || true
 kill $BPID 2>/dev/null || true
 wait 2>/dev/null || true
 echo "--- server.log"; cat server.log

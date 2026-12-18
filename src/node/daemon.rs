@@ -240,6 +240,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
         Some(_) => https::system_roots()?,
         None => Vec::new(),
     };
+    let proxy = config.enrollment_proxy();
     let system = SystemInfo::read(&config)?;
     let prepared = Prepared::new(config, &system, Tun::Create)?;
     let device = DeviceSettings::new(prepared.tun_name().into(), prepared.config());
@@ -330,7 +331,12 @@ fn run_node(config_path: &Path) -> io::Result<()> {
                             }
                         },
                     };
-                    if let Err(e) = agent::run(agent, Https::new(&roots, None), store, &commands) {
+                    if let Err(e) = agent::run(
+                        agent,
+                        Https::with_proxy(&roots, None, &proxy),
+                        store,
+                        &commands,
+                    ) {
                         log::error!(error:% = e; "enrollment failed");
                     }
                 })
@@ -360,7 +366,7 @@ fn wait_for_certificate(config: &Config) -> io::Result<bool> {
     log::warn!("{}", crate::node::WAITING);
     let enrolled = config.enrolled.as_ref().expect("enrolled, to wait");
     let agent = Agent::new(enrolled)?;
-    let https = Https::new(&https::system_roots()?, None);
+    let https = Https::with_proxy(&https::system_roots()?, None, &config.enrollment_proxy());
     let mut signals = Signals::new()?;
     let api = sys::api::Listener::bind(&config.local_api)?;
     let (signals_handle, api_handle) = (signals.handle(), api.handle());
