@@ -824,13 +824,21 @@ fn administer(
             ..AdminResponse::default()
         },
         AdminRequest::Remove { device } => {
-            let matches: Vec<_> = server
+            // an ID first: a device may call itself like another's ID
+            let by_id: Vec<_> = server
                 .devices()
-                .filter(|(id, name, _, removed)| {
-                    !removed && (hex(*id) == device || *name == device)
-                })
+                .filter(|(id, _, _, removed)| !removed && hex(*id) == device)
                 .map(|(id, ..)| *id)
                 .collect();
+            let matches: Vec<_> = if by_id.is_empty() {
+                server
+                    .devices()
+                    .filter(|(_, name, _, removed)| !removed && *name == device)
+                    .map(|(id, ..)| *id)
+                    .collect()
+            } else {
+                by_id
+            };
             match matches[..] {
                 [id] => {
                     server.remove(id, now());
