@@ -861,14 +861,30 @@ impl<D: Directory> Server<D> {
                 }
                 if !device.removed {
                     let name = device.name.clone();
+                    let user = device.user.clone();
                     self.log(
                         ctx.now,
                         format!(
-                            "an old key of {name} was used: a restored backup, or a \
-                             stolen key; removed {name}"
+                            "an old key of {name} was used (key {}, from {}): a restored \
+                             backup, or a stolen key; removed {name}",
+                            hex(&request.key.fingerprint()),
+                            ctx.ip.map_or("?".into(), |ip| ip.to_string())
                         ),
                     );
                     self.remove(id, ctx.now);
+                    // the user's other devices tell them: it may be theft
+                    if let Some(user) = user {
+                        self.notify_user(
+                            &user,
+                            id,
+                            format!(
+                                "{name} was removed from the network: one of its old keys was \
+                                 used, from a restored backup or a stolen key. Enroll it again \
+                                 if it was yours"
+                            ),
+                            ctx.now,
+                        );
+                    }
                 }
                 Err(self.removed(id, ctx))
             }
@@ -1061,6 +1077,17 @@ impl<D: Directory> Server<D> {
         };
         let id = random::<16>();
         self.keys.insert(key.fingerprint(), KeyUse::Current(id));
+        // what an audit needs to match the device to the network
+        let listed: Vec<String> = addresses.iter().map(ToString::to_string).collect();
+        self.log(
+            now,
+            format!(
+                "new device {name}: ID {}, key {}, addresses {}",
+                hex(&id),
+                hex(&key.fingerprint()),
+                listed.join(",")
+            ),
+        );
         self.devices.insert(
             id,
             Device {
@@ -1810,6 +1837,8 @@ mod tests {
         let (mut server, anchor) = server();
         let key = SigningKey::generate();
         enroll(&mut server, &key, "alice");
+        // another of alice's devices
+        enroll(&mut server, &SigningKey::generate(), "alice");
         let new_key = SigningKey::generate();
         let renew = Body::Renew {
             new_key: new_key.public_key().clone(),
@@ -1855,6 +1884,13 @@ mod tests {
             Answer::Removed { .. }
         ));
         assert!(server.audit().iter().any(|(_, t)| t.contains("old key")));
+        // alice hears of it on her other device
+        assert!(server.devices.values().any(|d| {
+            !d.removed
+                && d.notices
+                    .iter()
+                    .any(|n| n.text.contains("old keys was used"))
+        }));
         // and both keys are blocked for everyone else
         let other = SigningKey::generate();
         let bundle = enroll(&mut server, &other, "bob");

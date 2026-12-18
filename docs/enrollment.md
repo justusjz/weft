@@ -426,8 +426,9 @@ against an attacker who keeps control of the device and takes every new key too.
 The server keeps the fingerprints of every key a device ever had. Any request signed with a key
 that was replaced is a **conflict**, except a retry of the Renew that replaced it: a Renew with
 the same new key, which only the device that made that key can sign. On a conflict, the server removes the device: its certificates
-go on the blocklist, its user and the admin are alerted ("An old key of *laptop* was used: a
-restored backup, or a stolen key"), and every request from it is answered `removed`.
+go on the blocklist, its user and the admin are alerted (a notice on the user's other devices,
+and the audit log, with the key and the address the request came from: "An old key of *laptop*
+was used: a restored backup, or a stolen key"), and every request from it is answered `removed`.
 
 Only a fresh request counts as a conflict: one whose `challenge` the server issued at most 5
 minutes ago (it puts a new one into every answer: its time and a MAC over it, with a key of its
