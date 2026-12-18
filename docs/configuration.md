@@ -523,6 +523,12 @@ overlay addresses never go through its gateway: they belong to the certificates.
 waits for a tunnel to the peer whose certificate has it, and a gateway can't send from one that
 isn't its own. Weft warns about such a route at startup and on reload.
 
+This holds for routes inside an overlay network too: with the certificate's address
+`10.0.0.5/8`, a route for `10.1.0.0/16` carries nothing, since all of `10.0.0.0/8` belongs to
+the certificates. (A gateway routed for overlay addresses could send as any node that has them.)
+Give the overlay a network that doesn't contain the routed ones, e.g. `10.42.0.0/16` beside
+`10.1.0.0/16`.
+
 Weft only carries the packets between the tunnel and the gateway's TUN device; the gateway's
 operating system forwards them to the network, and that needs some setup, described next.
 

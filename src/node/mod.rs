@@ -161,7 +161,8 @@ fn load_identity(config: &Config) -> io::Result<Identity> {
 }
 
 /// Warn about routes over part of our overlay networks: they're kept for
-/// the rest, but overlay addresses never go through their gateways (the
+/// the rest (if there is any), but overlay addresses never go through
+/// their gateways (the
 /// overlay's addresses are the certificates' to give out; see
 /// `Addressing::gateway`).
 fn warn_overlapping_routes(config: &Config, addresses: &[crate::util::prefix::Prefix]) {
@@ -170,11 +171,17 @@ fn warn_overlapping_routes(config: &Config, addresses: &[crate::util::prefix::Pr
             .iter()
             .map(|a| a.network())
             .find(|net| net.covers(route.prefix) || route.prefix.covers(*net));
-        if let Some(net) = overlapping {
-            log::warn!(
+        match overlapping {
+            Some(net) if net.covers(route.prefix) => log::warn!(
+                route:% = route.prefix, network:% = net;
+                "a route inside our overlay network carries nothing: overlay addresses never go \
+                 through a gateway"
+            ),
+            Some(net) => log::warn!(
                 route:% = route.prefix, network:% = net;
                 "a route overlaps our overlay network: overlay addresses never go through its gateway"
-            );
+            ),
+            None => {}
         }
     }
 }
