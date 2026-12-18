@@ -29,8 +29,9 @@ pub fn toml_error(text: &str, error: &toml::de::Error) -> String {
     format!("line {line}, column {column}: {message}")
 }
 
-/// `text` with those characters written as `\uXXXX` (`\u{XXXXX}` beyond
-/// the BMP): visible, and still valid inside JSON strings.
+/// `text` with those characters written as `\uXXXX` (a surrogate pair
+/// beyond the BMP, as JSON has it): visible, and still valid inside JSON
+/// strings.
 pub fn for_terminal(text: &str) -> Cow<'_, str> {
     let escaped = |c: char| escaped(c) && c != '\n' && c != '\t';
     if !text.chars().any(escaped) {
@@ -40,8 +41,12 @@ pub fn for_terminal(text: &str) -> Cow<'_, str> {
     for c in text.chars() {
         match c {
             c if !escaped(c) => out.push(c),
-            c if u32::from(c) <= 0xffff => out.push_str(&format!("\\u{:04x}", u32::from(c))),
-            c => out.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
+            c => {
+                let mut units = [0; 2];
+                for unit in c.encode_utf16(&mut units) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
         }
     }
     Cow::Owned(out)
@@ -97,7 +102,9 @@ mod tests {
         );
         assert_eq!(for_terminal("x\r\u{9b}2J"), "x\\u000d\\u009b2J");
         assert_eq!(for_terminal("evil\u{202e}gpj.exe"), "evil\\u202egpj.exe");
-        assert_eq!(for_terminal("tag\u{e0041}"), "tag\\u{e0041}");
+        assert_eq!(for_terminal("tag\u{e0041}"), "tag\\udb40\\udc41");
+        let json = for_terminal("\"\u{e0041}\"");
+        assert_eq!(serde_json::from_str::<String>(&json).unwrap(), "\u{e0041}");
         // inside a JSON string, the escapes are JSON's
         let json = for_terminal("\"\u{202e}\"");
         assert_eq!(serde_json::from_str::<String>(&json).unwrap(), "\u{202e}");
