@@ -88,6 +88,11 @@ pub struct NodeInfo {
     /// they come from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub advertised: Vec<String>,
+    /// The ID of the PSK we send, if any, and whether we require one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psk: Option<String>,
+    #[serde(default)]
+    pub require_psk: bool,
     /// Whether we send Reports to lighthouses, and every how many seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_interval: Option<u64>,

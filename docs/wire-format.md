@@ -922,8 +922,7 @@ signatures hold, an attacker can't strip the PSK. Each side has a policy:
 - With `require_psk`, a side never completes a handshake without the PSK: the responder rejects
   message 1 (reason 6), the initiator aborts on a message 2 with `psk` false.
 - Without it (the default), a side continues without the PSK, e.g. with a peer that has none, or
-  while a network rolls out a PSK. A node that has a PSK configured logs a warning when a
-  handshake completes without one.
+  while a network rolls out a PSK.
 
 The initiator never retries without its PSK in reaction to a rejection (see Rejections).
 
@@ -933,8 +932,9 @@ signatures fail, nothing but the PSK itself attests whether one should be used, 
 policy allows going without. Recorded traffic is protected either way, as long as both sides
 used the PSK, since downgrading needs an active attacker during the handshake. Networks where every
 node has the PSK can set `require_psk` to keep the hedge if signatures break, and to turn a
-missing PSK into failed handshakes instead of warnings. With hash-based signatures, the hedge is
-worth little: what breaks them most likely breaks HMAC too, and with it the PSK's protection.
+missing PSK into failed handshakes instead of tunnels without it. With hash-based signatures, the
+hedge is worth little: what breaks them most likely breaks HMAC too, and with it the PSK's
+protection.
 
 ### Tunnel Selection
 

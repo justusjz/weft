@@ -2615,14 +2615,6 @@ impl<'n, 'a> Control<'n, 'a> {
         let superseded = self.claims.claim(&established.peer, &self.identity.anchors);
         let tbs = established.peer.tbs();
         let peer = tbs.address();
-        if !established.psk && self.identity.psk.send.is_some() {
-            // allowed unless require_psk, e.g. with peers that have no PSK
-            crate::limited!(
-                log::Level::Warn,
-                peer:% = peer.to_canonical();
-                "tunnel without the pre-shared key"
-            );
-        }
         let addresses: Vec<IpAddr> = tbs.ips().collect();
         self.learn_aliases(tbs);
         debug_assert_eq!(established.local_tunnel_id, tunnel_id.raw());
@@ -4019,6 +4011,8 @@ impl<'n, 'a> Control<'n, 'a> {
                 .iter()
                 .map(ToString::to_string)
                 .collect(),
+            psk: self.identity.psk.send.as_ref().map(|p| hex(p.id())),
+            require_psk: self.identity.psk.require,
             report_interval: self
                 .reports_to_lighthouses()
                 .then_some(self.lighthouse.report_interval)

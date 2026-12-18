@@ -229,9 +229,10 @@ psk = "network.psk"
 ```
 
 With a `psk`, a node sends it in every handshake, and uses it with every peer that has it too.
-With peers that don't (e.g. enrolled devices, which get no PSK), it sets up tunnels without it,
-and logs a rate-limited warning. A PSK can therefore be rolled out one node at a time, and nodes
-with it still reach those without.
+With peers that don't (e.g. enrolled devices, which get no PSK), it sets up tunnels without it.
+A PSK can therefore be rolled out one node at a time, and nodes with it still reach those
+without. `weft status` shows with how many peers the PSK is used, and `weft status peer` whether
+it is with one (see "Status").
 
 `require_psk = true` makes a node set up no tunnel without the PSK. Recorded traffic is protected
 either way, as long as both nodes used the PSK; what `require_psk` adds is a hedge against
@@ -837,6 +838,10 @@ port. Older lighthouses don't acknowledge Reports; for them there's nothing to s
 
 After a reload, a `reloaded` line shows when the last one that worked was; a `reload` line
 shows the last one tried if it failed, and why (the node keeps running with what it had).
+
+With a PSK, a `psk` line shows its ID, whether it's required, and with how many of the peers
+that have a tunnel it's used (e.g. `psk:         3f2a9c0d81b4e675 (used with 4 of 6 peers)`).
+Tunnels without it, e.g. with enrolled devices, aren't logged.
 
 A peer is `up` with at least one tunnel, `connecting` while a handshake runs, `unreachable`
 after the last attempt failed, and `down` otherwise. `PATH` is where we send its packets: its

@@ -77,6 +77,19 @@ pub fn overview(status: &Status, now: u64, earlier: Option<&Earlier>) -> String 
     if let Some(advertised) = list(&node.advertised) {
         let _ = writeln!(out, "advertised:  {advertised}");
     }
+    if let Some(id) = &node.psk {
+        // tunnels without it are allowed unless required (peers without a
+        // PSK, e.g. enrolled devices), so they show here, not in the logs
+        let up: Vec<bool> = status.peers.iter().filter_map(|p| p.psk).collect();
+        let used = up.iter().filter(|&&u| u).count();
+        let required = if node.require_psk { "required, " } else { "" };
+        let _ = writeln!(
+            out,
+            "psk:         {id} ({required}used with {used} of {} peer{})",
+            up.len(),
+            if up.len() == 1 { "" } else { "s" }
+        );
+    }
     if let Some(line) = reports(status) {
         let _ = writeln!(out, "reports:     {line}");
     }
@@ -849,6 +862,34 @@ fd00::2  bob        up     203.0.113.5:4242  10m 0s  1.23 MB   999 B
 fd00::9  - (relay)  down   -                 -       -         -
 "
         );
+    }
+
+    #[test]
+    fn psk() {
+        let mut status = status();
+        status.node.psk = Some("0123456789abcdef".into());
+        // one peer used it, one didn't (e.g. an enrolled device), one is down
+        status.peers[0].psk = Some(true);
+        status.peers.push(PeerStatus {
+            address: "fd00::3".into(),
+            state: PeerState::Up,
+            psk: Some(false),
+            ..PeerStatus::default()
+        });
+        let text = super::overview(&status, 86_400 * 9, None);
+        assert!(
+            text.contains("psk:         0123456789abcdef (used with 1 of 2 peers)\n"),
+            "{text}"
+        );
+        status.node.require_psk = true;
+        status.peers.pop();
+        let text = super::overview(&status, 86_400 * 9, None);
+        assert!(
+            text.contains("psk:         0123456789abcdef (required, used with 1 of 1 peer)\n"),
+            "{text}"
+        );
+        // without a PSK, no line
+        assert!(!super::overview(&self::status(), 86_400 * 9, None).contains("psk:"));
     }
 
     #[test]
