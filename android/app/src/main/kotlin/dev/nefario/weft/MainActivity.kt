@@ -54,6 +54,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
@@ -73,11 +74,11 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // no other app's overlay may cover what the user confirms (joining
         // a network, the code from signing in): hidden from Android 12 on,
-        // and before that, touches through one are ignored
+        // and before that, the confirming dialogs ignore touches through
+        // one (see `IgnoreObscuredTouches`)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             window.setHideOverlayWindows(true)
         }
-        window.decorView.filterTouchesWhenObscured = true
         invite = inviteOf(intent)
         setContent {
             MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
@@ -385,6 +386,7 @@ private fun JoinDialog(initial: String, onClose: (Profile?) -> Unit) {
             )
         },
         text = {
+            IgnoreObscuredTouches()
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 when (current) {
                     Join.Invite -> OutlinedTextField(
@@ -565,6 +567,7 @@ private fun ReauthDialog(profile: Profile, onClose: (Boolean) -> Unit) {
         onDismissRequest = {},
         title = { Text(stringResource(R.string.reauth_title, profile.name)) },
         text = {
+            IgnoreObscuredTouches()
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 val current = url
                 if (busy) Text(stringResource(R.string.enrolling))
@@ -598,4 +601,20 @@ private fun describe(state: State): String = when (state) {
     is State.Running -> stringResource(R.string.state_running, state.profile)
     is State.Waiting -> stringResource(R.string.state_waiting, state.profile)
     is State.Failed -> stringResource(R.string.state_failed, state.reason)
+}
+
+/**
+ * The dialog this is in ignores touches while another app's window covers
+ * it (Android 10 and 11; from 12 on, the activity hides such windows). Only
+ * the dialogs that confirm something: on the whole app, a screen dimmer
+ * would make every touch fail.
+ */
+@Composable
+private fun IgnoreObscuredTouches() {
+    val view = LocalView.current
+    DisposableEffect(view) {
+        // a dialog is a window of its own: its root view gets every touch
+        view.rootView.filterTouchesWhenObscured = true
+        onDispose {}
+    }
 }
