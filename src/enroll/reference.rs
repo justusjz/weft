@@ -359,6 +359,16 @@ pub fn run(path: &Path) -> io::Result<()> {
             .restore(&bytes)
             .map_err(|e| invalid(format!("{}: {e}", users_path.display())))?;
     }
+    if let Some(oidc) = &config.oidc
+        && oidc.allowed_groups.is_empty()
+        && oidc.allowed_domains.is_empty()
+    {
+        log::warn!(
+            issuer = oidc.issuer.as_str();
+            "anyone the provider signs in can enroll devices (no allowed_groups or \
+             allowed_domains)"
+        );
+    }
     let provider = match &config.oidc {
         Some(oidc) => Some(Arc::new(Provider::discover(
             oidc,
