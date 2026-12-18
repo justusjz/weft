@@ -95,7 +95,10 @@ fn relay_log(from: ChildStderr) -> io::Result<mpsc::Receiver<()>> {
             let mut line = Vec::new();
             loop {
                 line.clear();
-                match (&mut reader).take(MAX_LOG_LINE).read_until(b'\n', &mut line) {
+                match (&mut reader)
+                    .take(MAX_LOG_LINE)
+                    .read_until(b'\n', &mut line)
+                {
                     Ok(0) | Err(_) => return,
                     Ok(_) => {}
                 }
