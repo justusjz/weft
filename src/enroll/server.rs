@@ -160,6 +160,8 @@ struct Device {
     keys: Vec<(Fingerprint, u64)>,
     /// The last renewal: the replaced key, and the new one.
     renewal: Option<(Fingerprint, Fingerprint)>,
+    /// When it was (unknown in a state from before this was kept).
+    renewed_at: Option<u64>,
     bundle: Option<SignedBundle>,
     /// The network generation of its bundle.
     generation: u64,
@@ -252,8 +254,8 @@ impl Challenges {
     }
 
     /// Whether `challenge` is one of ours, issued at most
-    /// `CHALLENGE_LIFETIME` ago.
-    fn fresh(&self, challenge: Option<&[u8]>, now: u64) -> bool {
+    /// `CHALLENGE_LIFETIME` ago, and after `after`.
+    fn fresh(&self, challenge: Option<&[u8]>, now: u64, after: u64) -> bool {
         let Some((time, mac)) = challenge
             .filter(|c| c.len() == 8 + Self::MAC_LEN)
             .map(|c| c.split_at(8))
@@ -263,7 +265,7 @@ impl Challenges {
         let time = u64::from_be_bytes(time.try_into().unwrap());
         // compared in constant time
         let ours = aws_lc_rs::constant_time::verify_slices_are_equal(&self.mac(time), mac).is_ok();
-        ours && time <= now && now - time <= CHALLENGE_LIFETIME
+        ours && time > after && time <= now && now - time <= CHALLENGE_LIFETIME
     }
 }
 
@@ -376,6 +378,9 @@ impl<D: Directory> Server<D> {
                     Value::Array(vec![old.as_slice().into(), new.as_slice().into()]),
                 ));
             }
+            if let Some(at) = d.renewed_at {
+                fields.push(("renewed_at", at.into()));
+            }
             if let Some(bundle) = &d.bundle {
                 fields.push(("bundle", bundle.as_bytes().into()));
             }
@@ -482,6 +487,10 @@ impl<D: Directory> Server<D> {
                         certificate,
                         keys,
                         renewal,
+                        renewed_at: match d.get("renewed_at") {
+                            Some(at) => Some(at.as_uint()?),
+                            None => None,
+                        },
                         bundle,
                         generation: d.get("generation")?.as_uint()?,
                         dirty: d.get("dirty")?.as_bool()?,
@@ -861,8 +870,14 @@ impl<D: Directory> Server<D> {
                 // a removal needs a fresh request: one kept from before (or
                 // dated ahead by an interceptor's forged `time` error, see
                 // `Challenges`) only gets a challenge, and a real thief, who
-                // has the key, then answers it
-                if !device.removed && !self.challenges.fresh(request.challenge.as_deref(), ctx.now)
+                // has the key, then answers it. Fresh means since the last
+                // renewal, too: an interceptor could hold back a request
+                // signed just before it, with a challenge minutes old.
+                let after = device.renewed_at.unwrap_or(0);
+                if !device.removed
+                    && !self
+                        .challenges
+                        .fresh(request.challenge.as_deref(), ctx.now, after)
                 {
                     let name = device.name.clone();
                     self.log(
@@ -1019,6 +1034,7 @@ impl<D: Directory> Server<D> {
         device.key = new_key.clone();
         device.certificate = certificate;
         device.renewal = Some((old, new_key.fingerprint()));
+        device.renewed_at = Some(ctx.now);
         device.dirty = true;
         self.keys.insert(old, KeyUse::Replaced(id));
         self.keys.insert(new_key.fingerprint(), KeyUse::Current(id));
@@ -1114,6 +1130,7 @@ impl<D: Directory> Server<D> {
                 key,
                 certificate,
                 renewal: None,
+                renewed_at: None,
                 bundle: None,
                 generation: self.generation,
                 dirty: true,
@@ -1974,21 +1991,61 @@ mod tests {
         ));
     }
 
+    /// Dec 14 review #3, with challenges: an interceptor holds back a
+    /// request signed with the old key and a challenge from just before
+    /// the renewal, and delivers it right after: no removal.
+    #[test]
+    fn a_request_from_before_the_renewal_doesnt_remove_the_device() {
+        let (mut server, _) = server();
+        let key = SigningKey::generate();
+        enroll(&mut server, &key, "alice");
+        let at = 100 + 86400;
+        let request = Request::new(URL, at, key.public_key(), Body::Config { serial: 1 });
+        let (_, challenge) =
+            Answer::decode_with(&server.handle(&request.sign(&key, None), &ctx(at))).unwrap();
+        let mut kept = Request::new(URL, at + 1, key.public_key(), Body::Config { serial: 1 });
+        kept.challenge = challenge;
+        let kept = kept.sign(&key, None);
+        let new_key = SigningKey::generate();
+        let renew = Body::Renew {
+            new_key: new_key.public_key().clone(),
+        };
+        assert!(matches!(
+            send(&mut server, &key, Some(&new_key), renew, at + 1),
+            Answer::Ok { .. }
+        ));
+        let answer = Answer::decode(&server.handle(&kept, &ctx(at + 2))).unwrap();
+        assert!(
+            matches!(
+                answer,
+                Answer::Error {
+                    error: ErrorCode::Challenge,
+                    ..
+                }
+            ),
+            "{answer:?}"
+        );
+        assert!(!server.devices.values().next().unwrap().removed);
+    }
+
     #[test]
     fn challenges_are_ours_and_short_lived() {
         let challenges = Challenges::new();
         let challenge = challenges.issue(1000);
-        assert!(challenges.fresh(Some(&challenge), 1000));
-        assert!(challenges.fresh(Some(&challenge), 1000 + CHALLENGE_LIFETIME));
-        assert!(!challenges.fresh(Some(&challenge), 1001 + CHALLENGE_LIFETIME));
+        assert!(challenges.fresh(Some(&challenge), 1000, 0));
+        assert!(challenges.fresh(Some(&challenge), 1000 + CHALLENGE_LIFETIME, 0));
+        assert!(!challenges.fresh(Some(&challenge), 1001 + CHALLENGE_LIFETIME, 0));
         // not from the future, nor anyone else's
-        assert!(!challenges.fresh(Some(&challenge), 999));
-        assert!(!Challenges::new().fresh(Some(&challenge), 1000));
+        assert!(!challenges.fresh(Some(&challenge), 999, 0));
+        assert!(!Challenges::new().fresh(Some(&challenge), 1000, 0));
         let mut forged = challenge.clone();
         forged[7] ^= 1;
-        assert!(!challenges.fresh(Some(&forged), 1000));
-        assert!(!challenges.fresh(Some(&challenge[..20]), 1000));
-        assert!(!challenges.fresh(None, 1000));
+        assert!(!challenges.fresh(Some(&forged), 1000, 0));
+        assert!(!challenges.fresh(Some(&challenge[..20]), 1000, 0));
+        assert!(!challenges.fresh(None, 1000, 0));
+        // issued before a renewal at 1000, or in its second
+        assert!(!challenges.fresh(Some(&challenge), 1000, 1000));
+        assert!(challenges.fresh(Some(&challenge), 1000, 999));
     }
 
     #[test]

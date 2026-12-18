@@ -429,13 +429,14 @@ and the audit log, with the key and the address the request came from: "An old k
 was used: a restored backup, or a stolen key"), and every request from it is answered `removed`.
 
 Only a fresh request counts as a conflict: one whose `challenge` the server issued at most 5
-minutes ago (it puts a new one into every answer: its time and a MAC over it, with a key of its
+minutes ago, and after the device's last renewal (it puts a new one into every answer: its time and a MAC over it, with a key of its
 own, so it keeps no state). Without one, the server answers `challenge` and removes nothing; a
 device that really has the old key retries with the challenge, and is removed. `time` can't prove
 freshness here: the device learns the server's time from `time` errors, which aren't
 authenticated, so someone who intercepted its TLS once could have it sign a request dated weeks
 ahead, keep it, and replay it after the next renewal to remove the device. With challenges, such a
-copy is worthless after 5 minutes. Devices that don't send challenges can't be removed for a
+copy is worthless after 5 minutes, and a request held back during a renewal is worthless once the
+renewal is through. Devices that don't send challenges can't be removed for a
 conflict anymore: their old keys are just refused.
 
 A device restored from a backup is such a conflict, and has to enroll again. Clients keep their
