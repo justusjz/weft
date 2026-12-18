@@ -760,8 +760,12 @@ fn code_page(code: &str, info: &PendingInfo) -> Response {
 
 fn write_state(path: &Path, state: &[u8]) -> io::Result<()> {
     let temporary = path.with_extension("tmp");
+    // a fresh file, never one that is there already: on Windows, one
+    // someone else created would stay theirs (owner rights), and on Unix, a
+    // link there would be followed
+    let _ = fs::remove_file(&temporary);
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     crate::sys::system::restrict(&mut options, true);
     let mut file = options.open(&temporary)?;
     crate::sys::system::protect(&file, true)?;
@@ -776,9 +780,14 @@ fn write_state(path: &Path, state: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// The state directory, created for us alone (Unix: users' email
-/// addresses and IP addresses are in there); an existing one is used as
-/// it is, with a warning if others may read it.
+/// The state directory, created for us alone (users' email addresses and
+/// IP addresses are in there, and the state decides who gets
+/// certificates). Unix: an existing one is used as it is, with a warning
+/// if others may read it. Windows: it gets access rights for SYSTEM and
+/// Administrators only, and it and the files in it must be theirs, as the
+/// client's state (see `sys::system::secure_state`): a directory in e.g.
+/// ProgramData lets users create files and folders, so someone could have
+/// put one there first.
 fn create_state_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -796,7 +805,7 @@ fn create_state_dir(dir: &Path) -> io::Result<()> {
         Ok(())
     }
     #[cfg(not(unix))]
-    fs::create_dir_all(dir)
+    crate::sys::system::secure_state(dir, &[STATE_FILE, USERS_FILE, AUDIT_FILE])
 }
 
 fn append_audit(dir: &Path, entries: &[(u64, String)]) -> io::Result<()> {
