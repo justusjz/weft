@@ -7,14 +7,12 @@
 //! talks to the provider from the connection's thread first.
 
 use std::{
+    collections::HashMap,
     io::{self, Read, Write},
     net::{IpAddr, TcpListener, TcpStream},
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::Arc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crossbeam_channel::{Sender, bounded};
@@ -22,10 +20,16 @@ use crossbeam_channel::{Sender, bounded};
 /// Largest request head, and body.
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 64 * 1024;
-/// How long a connection may take to send its request.
+/// How long a connection may wait for each read or write.
 const TIMEOUT: Duration = Duration::from_secs(10);
-/// Connections handled at once; more wait in the kernel's backlog.
+/// How long a connection may take to send all of its request (TLS
+/// handshake included): one byte every few seconds doesn't keep it open.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(20);
+/// Connections handled at once, and from one address (not behind a
+/// reverse proxy, where every connection comes from the proxy's); more
+/// are closed right away.
 const MAX_CONNECTIONS: usize = 256;
+const MAX_CONNECTIONS_PER_IP: usize = 32;
 
 #[derive(Debug)]
 pub struct Request {
@@ -99,8 +103,24 @@ pub fn serve(
     forwarded: bool,
     handler: Handler,
 ) -> io::Result<()> {
-    let active = Arc::new(AtomicUsize::new(0));
+    // connections by address, counted here alone: their threads say
+    // when they're done
+    let mut active: HashMap<IpAddr, usize> = HashMap::new();
+    let mut total = 0;
+    let (done_tx, done) = crossbeam_channel::unbounded::<IpAddr>();
     for stream in listener.incoming() {
+        let release = |active: &mut HashMap<IpAddr, usize>, total: &mut usize, ip: IpAddr| {
+            *total -= 1;
+            if let Some(n) = active.get_mut(&ip) {
+                *n -= 1;
+                if *n == 0 {
+                    active.remove(&ip);
+                }
+            }
+        };
+        for ip in done.try_iter() {
+            release(&mut active, &mut total, ip);
+        }
         let stream = match stream {
             Ok(stream) => stream,
             Err(e) => {
@@ -108,17 +128,25 @@ pub fn serve(
                 continue;
             }
         };
-        if active.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
-            active.fetch_sub(1, Ordering::Relaxed);
+        let Ok(peer) = stream.peer_addr().map(|a| a.ip()) else {
+            continue;
+        };
+        let from_peer = active.get(&peer).copied().unwrap_or(0);
+        if total >= MAX_CONNECTIONS || (!forwarded && from_peer >= MAX_CONNECTIONS_PER_IP) {
             continue;
         }
-        let (tls, handler, active) = (tls.clone(), handler.clone(), active.clone());
-        thread::spawn(move || {
+        total += 1;
+        *active.entry(peer).or_default() += 1;
+        let (tls, handler, done_tx) = (tls.clone(), handler.clone(), done_tx.clone());
+        let spawned = thread::Builder::new().spawn(move || {
             if let Err(e) = connection(stream, tls, forwarded, &*handler) {
                 log::debug!(error = e.to_string().as_str(); "HTTP connection failed");
             }
-            active.fetch_sub(1, Ordering::Relaxed);
+            let _ = done_tx.send(peer);
         });
+        if spawned.is_err() {
+            release(&mut active, &mut total, peer);
+        }
     }
     Ok(())
 }
@@ -129,32 +157,75 @@ fn connection(
     forwarded: bool,
     handler: &(dyn Fn(Request) -> Response + Send + Sync),
 ) -> io::Result<()> {
-    stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     let peer = stream.peer_addr()?.ip();
+    let stream = Deadline {
+        stream,
+        until: Some(Instant::now() + REQUEST_DEADLINE),
+    };
     match tls {
         Some(config) => {
             let connection = rustls::ServerConnection::new(config).map_err(io::Error::other)?;
             let mut stream = rustls::StreamOwned::new(connection, stream);
-            exchange(&mut stream, peer, forwarded, handler)?;
+            exchange(&mut stream, peer, forwarded, handler, |s| {
+                s.sock.until = None
+            })?;
             stream.conn.send_close_notify();
             stream.flush()
         }
         None => {
             let mut stream = stream;
-            exchange(&mut stream, peer, forwarded, handler)
+            exchange(&mut stream, peer, forwarded, handler, |s| s.until = None)
         }
     }
 }
 
-fn exchange(
-    stream: &mut (impl Read + Write),
+/// A connection whose reads, until `until`, also have to be done by then
+/// (see `REQUEST_DEADLINE`); each read waits at most `TIMEOUT`.
+struct Deadline {
+    stream: TcpStream,
+    until: Option<Instant>,
+}
+
+impl Read for Deadline {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut wait = TIMEOUT;
+        if let Some(until) = self.until {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "request too slow"));
+            }
+            wait = wait.min(left);
+        }
+        self.stream.set_read_timeout(Some(wait))?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for Deadline {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+/// Read the request, then (once it's all there, `relax`: the handler may
+/// take a while) answer it.
+fn exchange<S: Read + Write>(
+    stream: &mut S,
     peer: IpAddr,
     forwarded: bool,
     handler: &(dyn Fn(Request) -> Response + Send + Sync),
+    relax: impl FnOnce(&mut S),
 ) -> io::Result<()> {
     let response = match read_request(stream, peer, forwarded) {
-        Ok(request) => handler(request),
+        Ok(request) => {
+            relax(stream);
+            handler(request)
+        }
         Err(Malformed(status)) => Response::text(status, "bad request"),
     };
     write_response(stream, &response)
@@ -251,6 +322,7 @@ fn reason(status: u16) -> &'static str {
         411 => "Length Required",
         413 => "Content Too Large",
         431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
         _ => "Error",
     }
 }
@@ -302,6 +374,39 @@ pub fn tls_config(certificate: &str, key: &str) -> io::Result<Arc<rustls::Server
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dec 14 review #5: a client that sends a byte at a time, never
+    /// waiting long enough for a read's timeout, still has to be done by
+    /// the deadline.
+    #[test]
+    fn a_slow_request_runs_into_the_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            for _ in 0..40 {
+                if stream.write_all(b"G").is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let start = Instant::now();
+        let mut stream = Deadline {
+            stream,
+            until: Some(start + Duration::from_millis(200)),
+        };
+        let result = read_request(&mut stream, "192.0.2.1".parse().unwrap(), false);
+        assert!(matches!(result, Err(Malformed(400))));
+        let took = start.elapsed();
+        assert!(
+            took >= Duration::from_millis(200) && took < Duration::from_millis(600),
+            "{took:?}"
+        );
+        drop(stream);
+        client.join().unwrap();
+    }
 
     fn parse(bytes: &[u8]) -> Result<Request, u16> {
         read_request(&mut &bytes[..], "192.0.2.1".parse().unwrap(), true).map_err(|m| m.0)

@@ -54,6 +54,9 @@ const USERS_FILE: &str = "users.state";
 /// Sign-ins in progress at the OIDC provider: at most this many, each for
 /// at most this long (seconds).
 const MAX_SIGN_INS: usize = 1024;
+/// Sign-ins in progress for one enrollment at most (each visit of its
+/// page starts one): one pending enrollment can't take all of them.
+const MAX_SIGN_INS_PER_ENROLLMENT: usize = 8;
 const SIGN_IN_LIFETIME: u64 = 600;
 /// How often the server looks for users to check with the provider.
 const CHECK_TICK: Duration = Duration::from_secs(60);
@@ -483,7 +486,7 @@ enum SignInJob {
         enrollment: Vec<u8>,
         state: String,
         verifier: Zeroizing<String>,
-        reply: Sender<bool>,
+        reply: Sender<Begun>,
     },
     /// The browser came back with `state`: its enrollment and verifier.
     Take {
@@ -498,6 +501,16 @@ enum SignInJob {
         refresh: Option<Zeroizing<String>>,
         reply: Sender<Result<(String, PendingInfo), SignInError>>,
     },
+}
+
+/// Whether a sign-in started.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Begun {
+    Started,
+    /// No such pending enrollment.
+    Unknown,
+    /// Too many sign-ins in progress.
+    Busy,
 }
 
 /// Sign-ins at the provider, by their `state`: the enrollment, the PKCE
@@ -522,13 +535,17 @@ impl SignIns {
                 verifier,
                 reply,
             } => {
-                let ok =
-                    server.pending_info(&enrollment, now).is_some() && self.0.len() < MAX_SIGN_INS;
-                if ok {
+                let for_it = || self.0.values().filter(|(e, ..)| *e == enrollment).count();
+                let begun = if server.pending_info(&enrollment, now).is_none() {
+                    Begun::Unknown
+                } else if self.0.len() >= MAX_SIGN_INS || for_it() >= MAX_SIGN_INS_PER_ENROLLMENT {
+                    Begun::Busy
+                } else {
                     self.0.insert(state, (enrollment, verifier, now));
-                }
+                    Begun::Started
+                };
                 Box::new(move || {
-                    let _ = reply.send(ok);
+                    let _ = reply.send(begun);
                 })
             }
             SignInJob::Take { state, reply } => {
@@ -621,8 +638,16 @@ impl Web {
             verifier,
             reply,
         });
-        if begun != Some(true) {
-            return unknown_enrollment();
+        match begun {
+            Some(Begun::Started) => {}
+            Some(Begun::Busy) => {
+                return page(
+                    503,
+                    "Try again later",
+                    "<p>Too many sign-ins are in progress. Try again in a few minutes.</p>",
+                );
+            }
+            _ => return unknown_enrollment(),
         }
         Response::redirect(provider.authorize_url(&self.redirect, &state, &challenge))
     }
