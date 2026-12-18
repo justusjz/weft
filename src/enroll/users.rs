@@ -31,8 +31,10 @@ struct Record {
     checked: u64,
     /// The user has to sign in again.
     reauth: bool,
-    /// A check is in progress (not saved).
-    checking: bool,
+    /// The number of the check in progress, if any (not saved): only its
+    /// outcome counts, not one of a check from before the user signed in
+    /// again (whose refresh token is stale).
+    checking: Option<u64>,
 }
 
 #[derive(Default)]
@@ -40,7 +42,13 @@ pub struct Users {
     records: BTreeMap<String, Record>,
     /// Seconds between checks of a user.
     interval: u64,
+    /// The next check's number.
+    next_check: u64,
 }
+
+/// A check for the checker thread: the user, their refresh token, and the
+/// check's number.
+pub type CheckJob = (String, Zeroizing<String>, u64);
 
 /// What a check found.
 #[derive(Debug)]
@@ -52,8 +60,13 @@ pub enum Outcome {
     },
     /// The user has to sign in again, for this reason.
     Refused(String),
-    /// The provider couldn't be asked.
-    Unavailable(String),
+    /// The provider couldn't be asked; or it refreshed, rotating the
+    /// refresh token (kept: the old one may be spent), and then couldn't
+    /// say who the user is.
+    Unavailable {
+        reason: String,
+        refresh: Option<Zeroizing<String>>,
+    },
 }
 
 impl Directory for Users {
@@ -72,6 +85,7 @@ impl Users {
         Users {
             records: BTreeMap::new(),
             interval: interval.max(60),
+            next_check: 0,
         }
     }
 
@@ -82,7 +96,7 @@ impl Users {
             refresh: None,
             checked: now,
             reauth: false,
-            checking: false,
+            checking: None,
         });
         record.groups = user.groups.clone();
         // keep the old one if the provider gave none this time
@@ -91,35 +105,44 @@ impl Users {
         }
         record.checked = now;
         record.reauth = false;
+        // a check in progress has the old token: its outcome is stale
+        record.checking = None;
     }
 
     /// The users with devices (`active`) due for a check, with their refresh
     /// tokens: marked as being checked. Forgets users without devices.
-    pub fn due(&mut self, active: &BTreeSet<String>, now: u64) -> Vec<(String, Zeroizing<String>)> {
+    pub fn due(&mut self, active: &BTreeSet<String>, now: u64) -> Vec<CheckJob> {
         self.records.retain(|id, record| {
             active.contains(id.as_str()) || now.saturating_sub(record.checked) < FORGET_AFTER
         });
         let interval = self.interval;
+        let next_check = &mut self.next_check;
         self.records
             .iter_mut()
             .filter(|(id, record)| {
                 active.contains(id.as_str())
                     && !record.reauth
-                    && !record.checking
+                    && record.checking.is_none()
                     && now.saturating_sub(record.checked) >= interval
             })
             .filter_map(|(id, record)| {
                 let refresh = record.refresh.clone()?;
-                record.checking = true;
-                Some((id.clone(), refresh))
+                let number = *next_check;
+                *next_check += 1;
+                record.checking = Some(number);
+                Some((id.clone(), refresh, number))
             })
             .collect()
     }
 
-    /// The checker's answer about `id`: what to log, if anything.
-    pub fn checked(&mut self, id: &str, outcome: Outcome, now: u64) -> Option<String> {
+    /// The checker's answer about `id` (check `number`): what to log, if
+    /// anything.
+    pub fn checked(&mut self, id: &str, number: u64, outcome: Outcome, now: u64) -> Option<String> {
         let record = self.records.get_mut(id)?;
-        record.checking = false;
+        if record.checking != Some(number) {
+            return None;
+        }
+        record.checking = None;
         match outcome {
             Outcome::Allowed { groups, refresh } => {
                 record.groups = groups;
@@ -134,7 +157,10 @@ impl Users {
                 record.refresh = None;
                 Some(format!("{id} has to sign in again: {reason}"))
             }
-            Outcome::Unavailable(reason) => {
+            Outcome::Unavailable { reason, refresh } => {
+                if refresh.is_some() {
+                    record.refresh = refresh;
+                }
                 // try again after the next interval
                 record.checked = now;
                 log::warn!(user = id, error = reason.as_str(); "can't check a user with the OIDC provider");
@@ -195,7 +221,7 @@ impl Users {
                         },
                         checked: f.get("checked")?.as_uint()?,
                         reauth: f.get("reauth")?.as_bool()?,
-                        checking: false,
+                        checking: None,
                     },
                 ))
             })()
@@ -210,10 +236,10 @@ impl Users {
 /// after another, and sends back what it found.
 pub fn checker(
     provider: &Provider,
-    jobs: &Receiver<(String, Zeroizing<String>)>,
-    results: &Sender<(String, Outcome)>,
+    jobs: &Receiver<CheckJob>,
+    results: &Sender<(String, u64, Outcome)>,
 ) {
-    for (id, refresh) in jobs {
+    for (id, refresh, number) in jobs {
         let outcome = match provider.refresh(&refresh) {
             Ok(tokens) => match provider.userinfo(&tokens.access) {
                 Ok(info) if info.sub != id => {
@@ -226,12 +252,18 @@ pub fn checker(
                     },
                     Err(reason) => Outcome::Refused(reason),
                 },
-                Err(e) => Outcome::Unavailable(e),
+                Err(reason) => Outcome::Unavailable {
+                    reason,
+                    refresh: tokens.refresh,
+                },
             },
             Err(RefreshError::Refused(reason)) => Outcome::Refused(reason),
-            Err(RefreshError::Unavailable(reason)) => Outcome::Unavailable(reason),
+            Err(RefreshError::Unavailable(reason)) => Outcome::Unavailable {
+                reason,
+                refresh: None,
+            },
         };
-        if results.send((id, outcome)).is_err() {
+        if results.send((id, number, outcome)).is_err() {
             return;
         }
     }
@@ -262,13 +294,14 @@ mod tests {
         let due = users.due(&active, 5000);
         assert_eq!(due.len(), 1);
         assert_eq!((due[0].0.as_str(), due[0].1.as_str()), ("alice", "r1"));
+        let number = due[0].2;
         // not twice while it's being checked
         assert!(users.due(&active, 5000).is_empty());
         let allowed = Outcome::Allowed {
             groups: vec![],
             refresh: token("r3"),
         };
-        assert_eq!(users.checked("alice", allowed, 5000), None);
+        assert_eq!(users.checked("alice", number, allowed, 5000), None);
         assert!(matches!(users.check("alice"), Check::Allowed { groups } if groups.is_empty()));
 
         // saved and restored, with the new token
@@ -277,18 +310,35 @@ mod tests {
         assert_eq!(restored.records, users.records);
         assert_eq!(restored.records["alice"].refresh, token("r3"));
 
+        let number = users.due(&active, 9000)[0].2;
         let refused = Outcome::Refused("revoked".into());
         assert!(
             users
-                .checked("alice", refused, 9000)
+                .checked("alice", number, refused, 9000)
                 .unwrap()
                 .contains("revoked")
         );
         assert!(matches!(users.check("alice"), Check::Reauth));
         // no checks until signed in again
         assert!(users.due(&active, 20000).is_empty());
-        users.signed_in(&user("alice"), None, 20000);
+        users.signed_in(&user("alice"), token("r3b"), 20000);
         assert!(matches!(users.check("alice"), Check::Allowed { .. }));
+        // a check that started before alice signed in again is stale: its
+        // refusal (of the old token) doesn't count
+        let number = users.due(&active, 30000)[0].2;
+        users.signed_in(&user("alice"), token("r4"), 30001);
+        let refused = Outcome::Refused("revoked".into());
+        assert_eq!(users.checked("alice", number, refused, 30002), None);
+        assert!(matches!(users.check("alice"), Check::Allowed { .. }));
+        assert_eq!(users.records["alice"].refresh, token("r4"));
+        // a rotated token is kept when the provider fails afterwards
+        let number = users.due(&active, 40000)[0].2;
+        let unavailable = Outcome::Unavailable {
+            reason: "userinfo failed".into(),
+            refresh: token("r5"),
+        };
+        assert_eq!(users.checked("alice", number, unavailable, 40000), None);
+        assert_eq!(users.records["alice"].refresh, token("r5"));
         // bob never got a device: forgotten after a day
         users.due(&active, 1000 + FORGET_AFTER);
         assert!(!users.records.contains_key("bob"));

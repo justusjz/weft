@@ -431,10 +431,10 @@ pub fn run(path: &Path) -> io::Result<()> {
                 answer = Some(sign_ins.handle(&mut server, job, now()));
             }
             recv(check_results) -> result => {
-                let Ok((user, outcome)) = result else { break };
+                let Ok((user, number, outcome)) = result else { break };
                 let now = now();
                 // a refused user: every device of theirs signs in again
-                if let Some(text) = server.directory_mut().checked(&user, outcome, now) {
+                if let Some(text) = server.directory_mut().checked(&user, number, outcome, now) {
                     server.note(now, text);
                     server.require_reauth(&user, now);
                 }
