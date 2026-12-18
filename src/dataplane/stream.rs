@@ -99,9 +99,7 @@ impl Doorbell {
         let (ring, socket) = BellSocket::pair()?;
         #[cfg(not(unix))]
         let (ring, socket) = {
-            let socket = BellSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
-            // only datagrams from itself get through
-            socket.connect(socket.local_addr()?)?;
+            let socket = crate::sys::event::connected_to_itself()?;
             (socket.try_clone()?, socket)
         };
         ring.set_nonblocking(true)?;

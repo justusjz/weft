@@ -4,3 +4,6 @@
 //! blocks; once set, it stays set.
 
 pub use super::imp::event::StopEvent;
+/// Windows: a loopback socket for waking `WSAPoll` (see the backend).
+#[cfg(windows)]
+pub use super::imp::event::connected_to_itself;

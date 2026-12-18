@@ -30,9 +30,7 @@ pub struct StopEvent {
 
 impl StopEvent {
     pub fn new() -> io::Result<StopEvent> {
-        let waker = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
-        // only datagrams from itself get through
-        waker.connect(waker.local_addr()?)?;
+        let waker = connected_to_itself()?;
         Ok(StopEvent {
             event: Event::new(true)?,
             waker,
@@ -54,6 +52,22 @@ impl StopEvent {
     pub fn waker(&self) -> &UdpSocket {
         &self.waker
     }
+}
+
+/// A loopback UDP socket connected to itself, for waking `WSAPoll`: only
+/// datagrams from itself get through. Bound exclusively: Windows lets
+/// another program bind the same port with SO_REUSEADDR otherwise, and
+/// send from it (setting a `StopEvent`: a local user stopping Weft) or
+/// take its datagrams.
+pub fn connected_to_itself() -> io::Result<UdpSocket> {
+    use socket2::{Domain, Socket, Type};
+    use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET};
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
+    super::udp::set_int(&socket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1)?;
+    socket.bind(&std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())?;
+    let socket = UdpSocket::from(socket);
+    socket.connect(socket.local_addr()?)?;
+    Ok(socket)
 }
 
 /// For `WSAPoll`: the socket that is readable once set.

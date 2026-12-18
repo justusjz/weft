@@ -72,7 +72,12 @@ fn raw(socket: &impl AsRawSocket) -> SOCKET {
     socket.as_raw_socket() as SOCKET
 }
 
-fn set_int(socket: &impl AsRawSocket, level: i32, name: i32, value: u32) -> io::Result<()> {
+pub(super) fn set_int(
+    socket: &impl AsRawSocket,
+    level: i32,
+    name: i32,
+    value: u32,
+) -> io::Result<()> {
     // SAFETY: a live u32, whose size is passed along
     let result = unsafe {
         setsockopt(
