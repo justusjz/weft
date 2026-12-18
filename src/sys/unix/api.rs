@@ -275,8 +275,8 @@ fn secure_directory(dir: &Path, euid: u32) -> io::Result<()> {
     // should be root's (or ours) and closed to others, or sticky (like
     // /tmp, where only a directory's owner may rename it). In a user
     // namespace (a container), the host's root shows as the overflow ID,
-    // 65534. Only a warning, so that existing setups keep starting (a
-    // candidate for refusing in a breaking release)
+    // 65534. Only a warning, so that existing setups keep starting (see
+    // docs/breaking-changes.md)
     for ancestor in dir.ancestors().skip(1) {
         let Ok(meta) = fs::metadata(ancestor) else {
             continue;

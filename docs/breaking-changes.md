@@ -1,0 +1,38 @@
+# Planned Breaking Changes
+
+Changes that would break existing setups wait for a breaking release, and are collected here until
+then. Between breaking releases, fixes stay compatible: a setup that works keeps working, and where
+a stricter rule would refuse it, Weft warns instead (or, where only a malicious server is the
+problem, doesn't). Wire-visible defaults only change in a breaking release too, after versions
+that support the new value have been out long enough for a rolling upgrade (see "Algorithms" in
+[the wire format](wire-format.md)).
+
+An entry leaves this list when a release makes the change; the release notes say so.
+
+## Stricter Checks
+
+- **Exposed key files stop the start.** Today Weft warns when a key or PSK file (or a
+  configuration file holding one inline) can be read or written by others, or belongs to another
+  user. It would refuse to start instead, as SSH does with private keys.
+- **A replaceable local API socket stops the start.** Today Weft warns when a directory above
+  `local_api`'s socket isn't root's or can be written by others (and isn't sticky like `/tmp`).
+  Someone who can replace that directory can take the commands meant for the node, such as
+  `weft reload`, which run as root. Weft would refuse to start instead. The socket's own directory
+  is already checked strictly.
+- **Enrollment bundles carry only `wss://` URLs.** A device takes the WebSocket URLs of its
+  network's hosts from the enrollment server. With a `ws://` URL, a compromised server can make
+  every device send a plain HTTP request (the WebSocket upgrade, a GET) to any host and path the
+  device can reach, such as web interfaces on its local network. The answer never reaches the
+  server, but the request is made. With `wss://`, a request only goes out once the host has shown a
+  valid TLS certificate for its name. Devices would treat a bundle with a `ws://` URL as
+  malformed, and the reference server would refuse to start with one. `ws://` in a node's own
+  configuration stays allowed.
+
+## Defaults
+
+- **The XOR key schedule becomes the default.** Suites 6 to 9 (suites 2 to 5 with the XOR key
+  schedule, see "Key Schedule" in [the wire format](wire-format.md)) are accepted, but not the
+  default yet. A breaking release would make suite 7 (`mlkem1024-p384-v2`, suite 3 with the XOR
+  key schedule) the default, once versions that support it are widely deployed. Suites 2 to 5
+  would be deprecated in a later breaking release (suite 1, which relies on X25519, has no XOR
+  version).

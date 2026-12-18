@@ -134,3 +134,5 @@ set up a network: create a CA, generate keys, sign certificates and run nodes. F
   relays and path MTU discovery, and the reasoning behind them.
 - [Security policy](SECURITY.md): how to report a
   vulnerability.
+- [Planned breaking changes](breaking-changes.md): what the next breaking release will change,
+  so that you can prepare.
