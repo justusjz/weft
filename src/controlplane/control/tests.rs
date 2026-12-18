@@ -2837,6 +2837,8 @@ fn tunnels_close_when_the_ca_expires() {
     assert_eq!(sim.tunnels(0, 1), 1);
     sim.advance(Duration::from_secs(60));
     assert_eq!(sim.tunnels(0, 1), 0);
+    // and C, which still trusts B's certificate, is told
+    assert_eq!(sim.tunnels(1, 0), 0);
 }
 
 #[test]

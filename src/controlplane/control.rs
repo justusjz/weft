@@ -4591,6 +4591,9 @@ impl<'n, 'a> Control<'n, 'a> {
                     continue;
                 }
                 if unix > info.valid_until {
+                    // the peer's clock may be behind: it would keep sending
+                    // into a tunnel we no longer have
+                    self.send_close(t.id(), now);
                     self.remove_tunnel(peer, index, "peer certificate expired");
                     continue;
                 }
