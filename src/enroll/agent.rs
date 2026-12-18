@@ -24,6 +24,10 @@ use crate::{
 };
 
 const MIN_POLL: u64 = 60;
+/// The longest poll interval taken from a bundle: a huge value from the
+/// server mustn't overflow the schedule (in release builds, into polling
+/// all the time), nor stop polls for good.
+const MAX_POLL: u64 = 86400;
 const FIRST_RETRY: u64 = 60;
 const MAX_RETRY: u64 = 3600;
 
@@ -227,13 +231,13 @@ impl Agent {
             .network
             .as_ref()
             .map_or(MAX_RETRY, |n| n.poll_interval)
-            .max(MIN_POLL)
+            .clamp(MIN_POLL, MAX_POLL)
     }
 
     /// Plan the next poll and renewal from the current bundle.
     fn schedule(&mut self, now: u64) {
         let interval = self.poll_interval();
-        self.poll_at = now + interval + jitter(interval);
+        self.poll_at = now.saturating_add(interval + jitter(interval));
         let network = self.bundle.bundle().network.as_ref();
         let renew_after = network.map_or(u64::MAX, |n| n.renew_after);
         let lifetime = network.map_or(0, |n| {
@@ -438,7 +442,7 @@ impl Agent {
             Ok(Update::Unchanged) => {
                 self.retry = None;
                 let interval = self.poll_interval();
-                self.poll_at = now + interval + jitter(interval);
+                self.poll_at = now.saturating_add(interval + jitter(interval));
             }
             Ok(Update::Bundle(bundle)) => {
                 if let Err(e) = store.bundle(&bundle) {
@@ -460,7 +464,7 @@ impl Agent {
                     );
                 }
                 let interval = self.poll_interval();
-                self.poll_at = now + interval + jitter(interval);
+                self.poll_at = now.saturating_add(interval + jitter(interval));
             }
             Ok(Update::Removed(bundle)) => {
                 // the node stops with an error that says so
