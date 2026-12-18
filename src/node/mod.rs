@@ -133,25 +133,6 @@ fn load_identity(config: &Config) -> io::Result<Identity> {
     if certificate.tbs().public_key != *key.public_key() {
         return Err(invalid("the key doesn't belong to the certificate"));
     }
-    // the overlay's addresses are the certificates' to give out: a gateway
-    // routed for part of our networks could send from the addresses of
-    // other nodes, and would get what we send to nodes we have no tunnel
-    // to yet
-    for route in &config.routes {
-        let overlapping = certificate
-            .tbs()
-            .addresses
-            .iter()
-            .map(|a| a.network())
-            .find(|net| net.covers(route.prefix) || route.prefix.covers(*net));
-        if let Some(net) = overlapping {
-            return Err(invalid(format!(
-                "the route to {} overlaps our overlay network {net}: routes are for \
-                 networks outside the overlay",
-                route.prefix
-            )));
-        }
-    }
     let load_psk = |source: &Source| {
         decode_psk(&source.read_secret()?)
             .map_err(|e| invalid(format!("{}: {e}", source.describe("PSK"))))
@@ -177,6 +158,25 @@ fn load_identity(config: &Config) -> io::Result<Identity> {
             require: config.require_psk(),
         },
     })
+}
+
+/// Warn about routes over part of our overlay networks: they're kept for
+/// the rest, but overlay addresses never go through their gateways (the
+/// overlay's addresses are the certificates' to give out; see
+/// `Addressing::gateway`).
+fn warn_overlapping_routes(config: &Config, addresses: &[crate::util::prefix::Prefix]) {
+    for route in &config.routes {
+        let overlapping = addresses
+            .iter()
+            .map(|a| a.network())
+            .find(|net| net.covers(route.prefix) || route.prefix.covers(*net));
+        if let Some(net) = overlapping {
+            log::warn!(
+                route:% = route.prefix, network:% = net;
+                "a route overlaps our overlay network: overlay addresses never go through its gateway"
+            );
+        }
+    }
 }
 
 /// What a node needs from the system besides its configuration: for host
@@ -373,56 +373,5 @@ mod tests {
         assert_eq!(mixed.ca[0].path(), Some(ca_path.as_path()));
         load_identity(&mixed).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// Routes to networks outside the overlay only.
-    #[test]
-    fn routes_stay_outside_our_networks() {
-        let ca_key = SigningKey::generate();
-        let ca = encode_ca(&TrustAnchor {
-            public_key: ca_key.public_key().clone(),
-            name: None,
-            not_after: None,
-        });
-        let key = SigningKey::generate();
-        let cert = Certificate::issue(
-            Tbs {
-                name: "web1".into(),
-                addresses: vec![
-                    "fd00::2/64".parse().unwrap(),
-                    "10.42.0.2/24".parse().unwrap(),
-                ],
-                groups: vec![],
-                segments: vec![],
-                issued_at: 0,
-                not_after: now() + 86_400,
-                public_key: key.public_key().clone(),
-            },
-            &ca_key,
-        );
-        let key_text = encode_key(LABEL_PRIVATE_KEY, &key);
-        let load = |prefix: &str| {
-            let config = Config::parse(&format!(
-                "listen = \"[::]:4242\"\ncertificate = \"\"\"\n{}\"\"\"\nkey = \"\"\"\n{}\"\"\"\n\
-                 ca = [\"\"\"\n{ca}\"\"\"]\n[[routes]]\nprefix = \"{prefix}\"\nvia = \"fd00::5\"\n",
-                encode_certificate(&cert),
-                *key_text,
-            ))
-            .unwrap();
-            load_identity(&config).map(|_| ())
-        };
-        load("192.168.0.0/16").unwrap();
-        load("fd01::/64").unwrap();
-        // inside, around and equal to our networks
-        for prefix in [
-            "10.42.0.128/25",
-            "10.0.0.0/8",
-            "10.42.0.0/24",
-            "fd00::/48",
-            "fd00::/80",
-        ] {
-            let e = load(prefix).unwrap_err();
-            assert!(e.to_string().contains("overlaps"), "{prefix}: {e}");
-        }
     }
 }

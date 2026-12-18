@@ -697,6 +697,11 @@ fn check_ip<'a>(
     if !sources.contains(src) {
         return Err(IpError::Spoofed);
     }
+    // a gateway's routed networks may cover overlay addresses: those are
+    // only the peers' own (see `Addressing::gateway`)
+    if addressing.in_overlay(src) && !tunnel.addresses().contains(&src) {
+        return Err(IpError::Spoofed);
+    }
     if addressing.is_local(dst) {
         return Ok((packet, None));
     }
@@ -1437,6 +1442,33 @@ mod tests {
         assert_eq!(s.stats.spoofed, 1);
         assert_eq!(s.stats.wrong_destination, 2);
         assert_eq!(s.stats.malformed, 4);
+    }
+
+    /// A gateway's routed network may cover the overlay (10.0.0.0/8 around
+    /// 10.42.0.0/24): it still can't send from other nodes' addresses.
+    #[test]
+    fn routes_never_cover_overlay_sources() {
+        let mut s = setup();
+        s.table
+            .with_id(OUR_ID, |t| t.set_routed(&["10.0.0.0/8".parse().unwrap()]))
+            .unwrap();
+        let behind = Ipv4Addr::new(10, 9, 9, 9);
+        let other_node = Ipv4Addr::new(10, 42, 0, 99);
+        let ok = [
+            ipv4_packet(behind, US_V4, b"routed"),
+            ipv4_packet(PEER_V4, US_V4, b"own"),
+        ];
+        let d = [
+            seal(&s, &ok[0]),
+            seal(&s, &ipv4_packet(other_node, US_V4, b"spoofed")),
+            seal(&s, &ok[1]),
+        ];
+        run(&mut s, endpoint(), &d, None);
+        assert_eq!(
+            captured(&s),
+            [with_vnet_header(&ok[0]), with_vnet_header(&ok[1])]
+        );
+        assert_eq!(s.stats.spoofed, 1);
     }
 
     #[test]

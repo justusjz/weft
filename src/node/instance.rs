@@ -16,7 +16,9 @@ use std::{
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 
-use super::{SystemInfo, dns, dns_client, invalid, load_identity, settings};
+use super::{
+    SystemInfo, dns, dns_client, invalid, load_identity, settings, warn_overlapping_routes,
+};
 use crate::{
     controlplane::{
         control::{Command, Control, NetIo, Reload},
@@ -185,6 +187,7 @@ impl Prepared {
         given: Option<(Vec<UdpSocket>, Option<TcpListener>)>,
     ) -> io::Result<Prepared> {
         let identity = load_identity(&config)?;
+        warn_overlapping_routes(&config, &identity.certificate.tbs().addresses);
         // the files' texts (keys among them) aren't needed anymore
         config.forget_files();
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -746,6 +749,7 @@ impl Node {
             ));
         }
         let identity = load_identity(&config)?;
+        warn_overlapping_routes(&config, &identity.certificate.tbs().addresses);
         if identity.certificate.tbs().addresses != self.addresses {
             return Err(invalid(
                 "the new certificate has other addresses; changing them needs a restart",
@@ -970,18 +974,17 @@ mod tests {
             not_after: None,
         });
         let routes = "mtu = 1280\n[[routes]]\nprefix = \"192.168.1.0/24\"\nvia = \"fd00::1\"\n\
-                      [[routes]]\nprefix = \"fd01::/64\"\nvia = \"fd00::1\"\n";
+                      [[routes]]\nprefix = \"fd00::/64\"\nvia = \"fd00::1\"\n";
         let interface = inspect(&config(&ca_key, &ca, 2, routes)).unwrap();
         assert_eq!(
             interface,
             Interface {
                 name: "node2".into(),
                 addresses: vec!["fd00::2/64".parse().unwrap()],
-                // the overlay network first
+                // the overlay network only once
                 routes: vec![
                     "fd00::/64".parse().unwrap(),
-                    "192.168.1.0/24".parse().unwrap(),
-                    "fd01::/64".parse().unwrap()
+                    "192.168.1.0/24".parse().unwrap()
                 ],
                 mtu: 1280,
             }

@@ -65,6 +65,9 @@ pub struct Addressing {
     /// a segment is for, as far as the firewall rules are concerned.
     first_v4: Option<IpAddr>,
     first_v6: Option<IpAddr>,
+    /// Our own networks (e.g. fd00::/64 for fd00::2/64): the overlay's
+    /// addresses, which no route's gateway may stand in for.
+    networks: Vec<Prefix>,
     /// Our segments and their members. Changes when the lighthouses
     /// answer, and when the configuration is reloaded.
     segments: ArcSwap<Segments>,
@@ -80,6 +83,7 @@ impl Addressing {
             first_v4: None,
             first_v6: None,
             segments: ArcSwap::from_pointee(Segments::default()),
+            networks: Vec::new(),
         }
     }
 
@@ -93,6 +97,7 @@ impl Addressing {
                 .map(Prefix::addr)
                 .find(|a| a.is_ipv4() == v4)
         };
+        self.networks = addresses.iter().map(|a| a.network()).collect();
         self.first_v4 = first(true);
         self.first_v6 = first(false);
         self.broadcasts = addresses
@@ -167,6 +172,22 @@ impl Addressing {
         self.routes.store(routes.into());
     }
 
+    /// Whether `addr` is in one of our own networks: an overlay address,
+    /// which belongs to whoever's certificate has it, never to a route's
+    /// gateway (see "Routes" in docs/configuration.md).
+    pub fn in_overlay(&self, addr: IpAddr) -> bool {
+        self.networks.iter().any(|n| n.contains(addr))
+    }
+
+    /// The gateway a packet to `dst` goes through: the best route's, unless
+    /// `dst` is in the overlay.
+    pub fn gateway(&self, routes: &Routes, dst: IpAddr) -> Option<Ipv6Addr> {
+        if self.in_overlay(dst) {
+            return None;
+        }
+        routes.via(dst)
+    }
+
     /// Control thread only: the networks we serve from now on.
     pub fn set_served(&self, served: PrefixSet) {
         self.served.store(served.into());
@@ -176,6 +197,24 @@ impl Addressing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Routes are for what's outside the overlay, even if they cover it.
+    #[test]
+    fn overlay_addresses_have_no_gateway() {
+        let a = Addressing::own(PrefixSet::default()).with_networks(&[
+            "10.42.0.1/24".parse().unwrap(),
+            "fd00::1/64".parse().unwrap(),
+        ]);
+        let routes = Routes::new([
+            ("10.0.0.0/8".parse().unwrap(), "fd00::5".parse().unwrap()),
+            ("::/0".parse().unwrap(), "fd00::6".parse().unwrap()),
+        ]);
+        let gw = |ip: &str| a.gateway(&routes, ip.parse().unwrap());
+        assert_eq!(gw("10.9.0.1"), Some("fd00::5".parse().unwrap()));
+        assert_eq!(gw("2001:db8::1"), Some("fd00::6".parse().unwrap()));
+        assert_eq!(gw("10.42.0.7"), None);
+        assert_eq!(gw("fd00::7"), None);
+    }
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()

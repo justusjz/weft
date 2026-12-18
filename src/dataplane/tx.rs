@@ -646,16 +646,16 @@ pub fn process_tun_message_to(
         return;
     }
     // to one of a peer's own addresses, or else to a network behind a
-    // gateway, through the gateway
-    let routed = table.with_address(dst, &mut send).or_else(|| {
-        routes
-            .via(dst)
-            .and_then(|via| table.with_overlay(&via, &mut send))
-    });
+    // gateway, through the gateway (never an overlay address: those are
+    // the certificates')
+    let gateway = addressing.gateway(&routes, dst);
+    let routed = table
+        .with_address(dst, &mut send)
+        .or_else(|| gateway.and_then(|via| table.with_overlay(&via, &mut send)));
     if routed.is_none() {
         // the control thread finds the peer by any of its addresses; a
         // routed packet waits for its gateway
-        let dst = routes.via(dst).unwrap_or_else(|| to_mapped(dst));
+        let dst = gateway.unwrap_or_else(|| to_mapped(dst));
         wait_for_tunnel(dst, message, ctx);
     }
 }
