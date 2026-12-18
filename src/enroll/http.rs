@@ -206,8 +206,15 @@ fn read_request(
                 if length > MAX_BODY {
                     return Err(Malformed(413));
                 }
+                // the proxy's entry is the last one: of the last line, since
+                // lines of one header count as one comma-separated list,
+                // and a client may send its own lines first
                 let ip = if forwarded {
-                    header("x-forwarded-for")
+                    parsed
+                        .headers
+                        .iter()
+                        .rfind(|h| h.name.eq_ignore_ascii_case("x-forwarded-for"))
+                        .and_then(|h| std::str::from_utf8(h.value).ok())
                         .and_then(|list| list.rsplit(',').next())
                         .and_then(|ip| ip.trim().parse().ok())
                         .unwrap_or(peer)
@@ -309,6 +316,12 @@ mod tests {
         assert_eq!(request.body, b"abc");
         let forwarded =
             parse(b"GET / HTTP/1.1\r\nX-Forwarded-For: 198.51.100.1, 203.0.113.5\r\n\r\n").unwrap();
+        assert_eq!(forwarded.ip, "203.0.113.5".parse::<IpAddr>().unwrap());
+        // a client's own line comes first; the proxy's last
+        let forwarded = parse(
+            b"GET / HTTP/1.1\r\nX-Forwarded-For: 10.0.0.1\r\nX-Forwarded-For: 203.0.113.5\r\n\r\n",
+        )
+        .unwrap();
         assert_eq!(forwarded.ip, "203.0.113.5".parse::<IpAddr>().unwrap());
         assert_eq!(
             parse(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n").err(),
