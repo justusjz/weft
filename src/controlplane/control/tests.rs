@@ -5231,3 +5231,16 @@ fn answers_cant_alias_an_address_a_certificate_lacks() {
     assert_eq!(control.resolve(relay), relay);
     assert!(control.lookups.contains_key(&relay));
 }
+
+/// A reload checks existing tunnels as a handshake would: with a new
+/// certificate that has one of the peer's addresses, the peer's tunnel
+/// goes (each address belongs to one node).
+#[test]
+fn reload_closes_tunnels_to_peers_with_our_new_addresses() {
+    let mut sim = Sim::pair();
+    sim.send(0, 1, b"hello");
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.tunnels(0, 1), 1);
+    sim.reload(0, true, |s| s.addresses = vec!["fd00::1/64", "fd00::2/128"]);
+    assert_eq!(sim.tunnels(0, 1), 0);
+}

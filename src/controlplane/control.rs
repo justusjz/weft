@@ -1275,8 +1275,16 @@ impl<'n, 'a> Control<'n, 'a> {
             for index in (0..count).rev() {
                 let info = &mut self.peers.get_mut(&peer).unwrap().tunnels[index];
                 let certificate = &info.peer_certificate;
-                if let Err(e) = certificate.verify(&self.identity.anchors, unix) {
-                    let why = format!("peer certificate no longer valid ({e:?})");
+                // the same checks as at the handshake: also whether our
+                // (new) certificate has one of its addresses now, or the
+                // new CAs or pins make a newer certificate count
+                let invalid = match certificate.verify(&self.identity.anchors, unix) {
+                    Err(e) => Some(format!("peer certificate no longer valid ({e:?})")),
+                    Ok(_) => trust_check(&self.claims, &self.identity, certificate)
+                        .err()
+                        .map(|e| format!("peer certificate no longer trusted ({e:?})")),
+                };
+                if let Some(why) = invalid {
                     let id = info.tunnel.id();
                     self.send_close(id, now);
                     self.remove_tunnel(peer, index, &why);
