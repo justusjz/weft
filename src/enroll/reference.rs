@@ -619,6 +619,17 @@ fn unknown_enrollment() -> Response {
 impl Web {
     fn handle(&self, request: http::Request) -> Response {
         let path = request.target.split('?').next().unwrap_or_default();
+        // signatures are checked here first, in the connection's thread:
+        // requests that fail never reach the server's thread, which does
+        // everything else one after another (it checks again)
+        if path.starts_with("/v1/")
+            && request.method == "POST"
+            && crate::enroll::message::Request::verify(&request.body).is_err()
+        {
+            let answer =
+                crate::enroll::message::Answer::error(crate::enroll::message::ErrorCode::Malformed);
+            return Response::new(200, "application/cbor", answer.encode_with(None));
+        }
         let Some(provider) = &self.provider else {
             return http::ask(&self.jobs, request);
         };
