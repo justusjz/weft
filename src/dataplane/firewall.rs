@@ -1358,7 +1358,7 @@ fn inbound_verdict(
 /// another, and each would make the same decision, with the same effects
 /// on conntrack, as the first. That holds for TCP and UDP packets of the
 /// same rules, peer, addresses and ports, within one work item (the same
-/// tick), as long as no TCP flag changes the connection's state: SYN, FIN
+/// tick) and tunnel, as long as no TCP flag changes the connection's state: SYN, FIN
 /// and RST are always decided anew, and so is anything else (ICMP,
 /// fragments, other protocols).
 ///
@@ -1371,6 +1371,10 @@ pub struct InboundRun(Option<(RunKey, Hit)>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct RunKey {
+    /// The tunnel's ID and address (as `rx::PeerCache` keys it): a tunnel
+    /// replaced in the meantime, or another one whose rules happen to sit
+    /// where the freed ones were, never shares a run.
+    tunnel: (u32, usize),
     /// The rules' address: the caller keeps them for the work item.
     rules: usize,
     peer: Ipv6Addr,
@@ -1383,8 +1387,10 @@ struct RunKey {
 
 /// `inbound_hit`, remembering what it let through in `run` for the next
 /// packets of the same flow (see `InboundRun`).
+#[allow(clippy::too_many_arguments)]
 pub fn inbound_hit_in_run(
     packet: &[u8],
+    tunnel: (u32, usize),
     peer: Ipv6Addr,
     sides: &Sides,
     rules: &PeerRules,
@@ -1402,6 +1408,7 @@ pub fn inbound_hit_in_run(
         }) if flags & (TCP_SYN | TCP_FIN | TCP_RST) == 0 => {
             let (src_addr, dst_addr) = addresses(packet);
             Some(RunKey {
+                tunnel,
                 rules: std::ptr::from_ref(rules).addr(),
                 peer,
                 src: src_addr,
@@ -2693,7 +2700,7 @@ mod tests {
     /// The segments of a superpacket share the first one's decision
     /// (`InboundRun`). Seen by letting conntrack forget the connection
     /// during the run: the rest of the run still passes, but flags that
-    /// change a connection, other flows, other rules and a new run are
+    /// change a connection, other flows, rules and tunnels, and a new run are
     /// decided anew.
     #[test]
     fn a_run_of_one_flow_shares_its_decision() {
@@ -2706,7 +2713,7 @@ mod tests {
             packet(NEXT_TCP, &rest)
         };
         let check = |packet: &[u8], rules: &PeerRules, run: &mut InboundRun| {
-            inbound_hit_in_run(packet, PEER, &sides(), rules, &ct, 0, run)
+            inbound_hit_in_run(packet, (1, 1), PEER, &sides(), rules, &ct, 0, run)
         };
         let connect = || {
             assert_eq!(
@@ -2741,6 +2748,14 @@ mod tests {
         forget();
         let same = PeerRules::default();
         assert_eq!(check(&ack, &same, &mut run), Err(Verdict::Drop));
+        // and another tunnel, even with the same rules
+        connect();
+        assert_eq!(check(&ack, &rules, &mut run), reply);
+        forget();
+        assert_eq!(
+            inbound_hit_in_run(&ack, (2, 1), PEER, &sides(), &rules, &ct, 0, &mut run),
+            Err(Verdict::Drop)
+        );
 
         // a FIN (or SYN, RST) is decided anew, and ends the run
         for flags in [TCP_FIN | TCP_ACK, TCP_SYN, TCP_RST] {

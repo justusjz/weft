@@ -587,6 +587,7 @@ fn deliver_checked(
         Some(local) => multicast_hit(packet, false, local, rules).ok_or(Verdict::Drop),
         None => inbound_hit_in_run(
             packet,
+            (peer.key.0.raw(), peer.key.1),
             tunnel.peer_overlay(),
             &sides,
             rules,
