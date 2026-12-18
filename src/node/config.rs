@@ -131,9 +131,10 @@ pub struct Config {
     /// while the network changes its PSK.
     #[serde(default)]
     pub accepted_psks: Vec<Source>,
-    /// Never complete a handshake without a PSK; the default if `psk` is
-    /// set (see `require_psk()`).
-    require_psk: Option<bool>,
+    /// Never complete a handshake without a PSK (by default, tunnels with
+    /// peers that lack it go without).
+    #[serde(default)]
+    require_psk: bool,
     /// DNS servers for host names in `[hosts]` (IP addresses, port 53 unless
     /// given); without any, those in /etc/resolv.conf at startup.
     #[serde(default, deserialize_with = "dns_servers")]
@@ -863,7 +864,7 @@ impl Config {
         if self.accepted_suites.is_empty() {
             return Err("accepted_suites must not be empty".into());
         }
-        if self.require_psk == Some(true) && self.psk.is_none() {
+        if self.require_psk && self.psk.is_none() {
             return Err("require_psk needs a psk to send".into());
         }
         validate_aeads(&self.aeads, AeadAlgorithm::hardware_supported)?;
@@ -1160,9 +1161,9 @@ impl Config {
             .collect()
     }
 
-    /// Whether handshakes need a PSK: by default, if we have one.
+    /// Whether handshakes need a PSK (only if `require_psk` says so).
     pub fn require_psk(&self) -> bool {
-        self.require_psk.unwrap_or(self.psk.is_some())
+        self.require_psk
     }
 
     /// The blocklist.
@@ -1679,10 +1680,10 @@ ca = ["ca.crt"]
                 .unwrap()
                 .require_psk()
         );
-        // with a PSK, it's required unless turned off
-        assert!(parse("psk = \"n.psk\"").unwrap().require_psk());
+        // with a PSK, it's used where the peer has it, but required only on request
+        assert!(!parse("psk = \"n.psk\"").unwrap().require_psk());
         assert!(
-            !parse("psk = \"n.psk\"\nrequire_psk = false")
+            parse("psk = \"n.psk\"\nrequire_psk = true")
                 .unwrap()
                 .require_psk()
         );

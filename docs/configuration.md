@@ -58,7 +58,7 @@ TOML.
 | `aeads` | `["aes-256-gcm", "chacha20-poly1305"]`, or only ChaCha without AES hardware | Ciphers for data packets, in order of preference (see below) |
 | `psk` | none | The network's pre-shared key file, from `weft psk` (see "Pre-Shared Keys") |
 | `accepted_psks` | none | Further pre-shared key files accepted from other nodes, e.g. while changing the PSK |
-| `require_psk` | `true` if `psk` is set | Never set up a tunnel without a pre-shared key |
+| `require_psk` | `false` | Never set up a tunnel without a pre-shared key (see "Pre-Shared Keys") |
 | `lock_memory` | `true` | Lock all memory, so that keys and decrypted packets never end up in swap (see below) |
 | `sandbox` | `true` | Run the node in a separate, sandboxed process (see below); `"log"` only logs forbidden system calls; turn off only for debugging |
 | `windows_firewall_bypass` | `true` | Windows only: let everything inbound on the TUN adapter past Windows Defender Firewall, so that only the `[[inbound]]` rules decide what peers reach; `false` leaves Defender in charge as a second layer, by the network category (see below) |
@@ -215,9 +215,9 @@ usual form (`"10.42.0.2" = ["198.51.100.7:4242"]`).
 
 A network can have a pre-shared key (PSK) in addition to its CA: a hedge against broken
 public-key cryptography. As long as the PSK stays secret, tunnels set up with it stay
-confidential even if the KEMs are broken, including recorded traffic decrypted years later, and
-even an attacker who can forge signatures can't get in the middle (see `wire-format.md`,
-"Pre-Shared Keys"). It doesn't help against a compromised node: every node has the PSK.
+confidential even if the KEMs are broken, including recorded traffic decrypted years later (see
+`wire-format.md`, "Pre-Shared Keys"). It doesn't help against a compromised node: every node has
+the PSK.
 
 ```sh
 weft psk               # writes network.psk (secret): copy it to every node, like a key
@@ -228,14 +228,20 @@ weft print network.psk # shows its ID, which is safe to compare
 psk = "network.psk"
 ```
 
-With a `psk`, a node sends it in every handshake, and by default requires it: it sets up no
-tunnel without it (`require_psk`). With `require_psk = false`, it sets up tunnels without a PSK
-with nodes that don't have it, and warns about each. That protects recorded traffic whenever both
-nodes have the PSK, but an attacker who can forge signatures can then force tunnels without it.
-So use it only while rolling a PSK out:
+With a `psk`, a node sends it in every handshake, and uses it with every peer that has it too.
+With peers that don't (e.g. enrolled devices, which get no PSK), it sets up tunnels without it,
+and logs a rate-limited warning. A PSK can therefore be rolled out one node at a time, and nodes
+with it still reach those without.
 
-1. On every node: `psk = "network.psk"` and `require_psk = false`.
-2. Once all nodes have it: remove `require_psk`, so it's required again.
+`require_psk = true` makes a node set up no tunnel without the PSK. Recorded traffic is protected
+either way, as long as both nodes used the PSK; what `require_psk` adds is a hedge against
+signatures that can be forged: without it, an attacker who can forge them can force a tunnel
+without the PSK, and get in the middle. With hash-based signatures (`slhdsa128f-p384`,
+`slhdsa128s-p384`), that hedge is worth little, since breaking them most likely breaks the PSK's
+protection too. Use it on networks where every node has the PSK, after rolling the PSK out:
+
+1. On every node: `psk = "network.psk"`.
+2. Once all nodes have it, if wanted: `require_psk = true`.
 
 To change the PSK (e.g. after a node with it was compromised), first make every node accept the
 new one, then send it, then drop the old one:

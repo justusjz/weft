@@ -919,12 +919,11 @@ Whether the PSK was used is negotiated like the AEAD: the initiator offers it in
 responder answers with `psk` in message 2. Both are covered by the transcript signatures, so while
 signatures hold, an attacker can't strip the PSK. Each side has a policy:
 
-- With `require_psk` (the default when a PSK is configured), a side never completes a handshake
-  without the PSK: the responder rejects message 1 (reason 6), the initiator aborts on a message 2
-  with `psk` false.
-- Without it, a side continues without the PSK, e.g. while a network rolls out a PSK. A node that
-  has a PSK configured logs a warning when a handshake completes without one, since it usually
-  means a misconfiguration.
+- With `require_psk`, a side never completes a handshake without the PSK: the responder rejects
+  message 1 (reason 6), the initiator aborts on a message 2 with `psk` false.
+- Without it (the default), a side continues without the PSK, e.g. with a peer that has none, or
+  while a network rolls out a PSK. A node that has a PSK configured logs a warning when a
+  handshake completes without one.
 
 The initiator never retries without its PSK in reaction to a rejection (see Rejections).
 
@@ -932,9 +931,10 @@ The initiator never retries without its PSK in reaction to a rejection (see Reje
 attacker can make that side complete handshakes without the PSK. This can't be prevented: once
 signatures fail, nothing but the PSK itself attests whether one should be used, and the side's
 policy allows going without. Recorded traffic is protected either way, as long as both sides
-used the PSK. Networks should therefore set `require_psk` once all nodes have the PSK: it keeps
-the hedge if signatures break, and it turns misconfigurations into failed handshakes instead of
-warnings.
+used the PSK, since downgrading needs an active attacker during the handshake. Networks where every
+node has the PSK can set `require_psk` to keep the hedge if signatures break, and to turn a
+missing PSK into failed handshakes instead of warnings. With hash-based signatures, the hedge is
+worth little: what breaks them most likely breaks HMAC too, and with it the PSK's protection.
 
 ### Tunnel Selection
 

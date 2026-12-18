@@ -2616,7 +2616,7 @@ impl<'n, 'a> Control<'n, 'a> {
         let tbs = established.peer.tbs();
         let peer = tbs.address();
         if !established.psk && self.identity.psk.send.is_some() {
-            // allowed by require_psk = false, but usually a misconfiguration
+            // allowed unless require_psk, e.g. with peers that have no PSK
             crate::limited!(
                 log::Level::Warn,
                 peer:% = peer.to_canonical();
