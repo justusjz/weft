@@ -180,6 +180,7 @@ impl Loaded {
         let mut config = Config::parse(&text).map_err(context)?;
         before_files(&config)?;
         config.finish_renewal();
+        config.warn_exposed_secrets();
         let mut read = Vec::new();
         config.read_files(|file| {
             let text = files::read_secret(file)?;

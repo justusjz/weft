@@ -223,6 +223,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     // everything from the file system the node needs, now
     privsep::parent::secure_enrollment(&config)?;
     config.finish_renewal();
+    config.warn_exposed_secrets();
     config.read_files(files::read_secret)?;
     // an enrolled node whose certificate expired waits for a new one
     if crate::node::must_wait(&config) {
@@ -427,6 +428,7 @@ fn reload(path: &Path) -> io::Result<Config> {
     let mut config = Config::load(path).map_err(invalid)?;
     warn_if_readable(path, &config);
     config.finish_renewal();
+    config.warn_exposed_secrets();
     config.read_files(files::read_secret)?;
     Ok(config)
 }

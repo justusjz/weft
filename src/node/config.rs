@@ -990,13 +990,6 @@ impl Config {
         if let Some(dir) = self.enrollment.clone() {
             self.apply_enrollment(&dir, &mut read)?;
         }
-        let secrets = self.key.iter().chain(&self.psk).chain(&self.accepted_psks);
-        for path in secrets.filter_map(|s| match s {
-            Source::File(path) => Some(path),
-            _ => None,
-        }) {
-            files::warn_if_exposed_path(path);
-        }
         let sources = self
             .certificate
             .iter_mut()
@@ -1012,6 +1005,16 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// Warn about key and PSK files others may read or change (see
+    /// `files::warn_if_exposed`). Where the files are read from disk: the
+    /// sandboxed node can't look at them.
+    pub fn warn_exposed_secrets(&self) {
+        let secrets = self.key.iter().chain(&self.psk).chain(&self.accepted_psks);
+        for path in secrets.filter_map(Source::path) {
+            files::warn_if_exposed_path(path);
+        }
     }
 
     /// Forget the texts `read_files` read (wiping them), once they're
