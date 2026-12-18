@@ -63,6 +63,15 @@ Needs the Android SDK (with the NDK), a JDK 17 and Rust with the targets
     ./gradlew assembleDebug      # app/build/outputs/apk/debug/app-debug.apk
     ./gradlew assembleRelease    # app/build/outputs/apk/release/app-release.apk
 
+Gradle checks every plugin and library it downloads against the SHA-256 in
+`gradle/verification-metadata.xml` (Gradle's dependency verification), also
+in the release job, which holds the signing keys. After changing a version
+(by hand or by Dependabot), add the new ones, from an empty Gradle home so
+that nothing a warm cache skips is missed, and review the diff:
+
+    GRADLE_USER_HOME=$(mktemp -d) ./gradlew --write-verification-metadata sha256 \
+        assembleRelease assembleDebug
+
 Local release builds are signed with a (classical) key given as Gradle
 properties (e.g. in `~/.gradle/gradle.properties`) or environment variables,
 and unsigned without one:

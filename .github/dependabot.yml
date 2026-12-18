@@ -11,7 +11,10 @@
 #
 # Not covered, and to be updated by hand: the versions in
 # `cargo install --locked cargo-deny@...` (.github/workflows) and
-# `cargo install --locked cargo-auditable@...` (Dockerfile).
+# `cargo install --locked cargo-auditable@...` (Dockerfile), the Rust
+# toolchain in release.yml (with the Dockerfile's image), and the NDK and
+# build tools in release.yml. After a Gradle update, regenerate
+# android/gradle/verification-metadata.xml (see android/README.md).
 version: 2
 updates:
   # actions are pinned to commits, with the version as a comment
@@ -42,5 +45,30 @@ updates:
       default-days: 7
     groups:
       cargo:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  # the JNI bridge: a workspace of its own, with its own Cargo.lock
+  - package-ecosystem: cargo
+    directory: /android/native
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      cargo-android:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  # the app: plugins and libraries (gradle/libs.versions.toml) and the
+  # wrapper
+  - package-ecosystem: gradle
+    directory: /android
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      gradle:
         patterns: ["*"]
         update-types: [minor, patch]
