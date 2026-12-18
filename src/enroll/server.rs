@@ -617,6 +617,9 @@ impl<D: Directory> Server<D> {
         }
         let id = random::<16>().to_vec();
         let url = self.sign_in_url(&id);
+        // one pending enrollment per key: a new one replaces the last,
+        // which could otherwise make a second device with the same key
+        self.pending.retain(|_, p| p.key != request.key);
         self.pending.insert(
             id.clone(),
             Pending {
@@ -733,6 +736,10 @@ impl<D: Directory> Server<D> {
         let pending = self.pending.remove(enrollment).unwrap();
         let user = pending.sign_in.unwrap().user;
         match pending.kind {
+            // a key is only ever used for one device
+            Kind::New { .. } if self.keys.contains_key(&pending.key.fingerprint()) => {
+                Answer::error(ErrorCode::Malformed)
+            }
             Kind::New { name, platform } => {
                 let user_id = user.id.clone();
                 // one user can't take all of the network's addresses
@@ -998,6 +1005,7 @@ impl<D: Directory> Server<D> {
         }
         let enrollment = random::<16>().to_vec();
         let url = self.sign_in_url(&enrollment);
+        self.pending.retain(|_, p| p.key != request.key);
         self.pending.insert(
             enrollment.clone(),
             Pending {
@@ -1429,6 +1437,35 @@ mod tests {
             },
             t + 20,
         )
+    }
+
+    /// A key has one pending enrollment at a time, and makes one device.
+    #[test]
+    fn one_key_one_pending_enrollment() {
+        let (mut server, _) = server();
+        let key = SigningKey::generate();
+        let start = |server: &mut Server<Fake>, t| {
+            let Answer::Pending { enrollment, .. } = send(server, &key, None, enroll_body(), t)
+            else {
+                panic!()
+            };
+            enrollment
+        };
+        let first = start(&mut server, 100);
+        let second = start(&mut server, 101);
+        assert!(server.pending_info(&first, 102).is_none());
+        let code = server.signed_in(&second, user("alice"), 103).unwrap();
+        let answer = send(
+            &mut server,
+            &key,
+            None,
+            Body::Collect {
+                enrollment: second,
+                code: Some(code),
+            },
+            104,
+        );
+        assert!(matches!(answer, Answer::Ok { .. }), "{answer:?}");
     }
 
     #[test]
