@@ -44,6 +44,9 @@ pub struct Users {
     interval: u64,
     /// The next check's number.
     next_check: u64,
+    /// The provider's issuer the users' IDs (its subjects) are from:
+    /// another issuer's subjects could be the same, for other people.
+    issuer: Option<String>,
 }
 
 /// A check for the checker thread: the user, their refresh token, and the
@@ -81,11 +84,13 @@ impl Directory for Users {
 }
 
 impl Users {
-    pub fn new(interval: u64) -> Users {
+    /// The users of `issuer`'s provider (none: no provider configured).
+    pub fn new(interval: u64, issuer: Option<String>) -> Users {
         Users {
             records: BTreeMap::new(),
             interval: interval.max(60),
             next_check: 0,
+            issuer,
         }
     }
 
@@ -193,16 +198,37 @@ impl Users {
                 ])
             })
             .collect();
-        Zeroizing::new(Value::map([("users", Value::Array(users))]).encode())
+        let mut fields = vec![("users", Value::Array(users))];
+        if let Some(issuer) = &self.issuer {
+            fields.push(("issuer", issuer.as_str().into()));
+        }
+        Zeroizing::new(Value::map(fields).encode())
     }
 
     pub fn restore(&mut self, bytes: &[u8]) -> Result<(), String> {
         let malformed = || "the users' state is malformed".to_owned();
         let value = Value::decode(bytes).ok_or_else(malformed)?;
-        let users = value
-            .fields()
-            .and_then(|f| f.get("users")?.as_array())
+        let top = value.fields().ok_or_else(malformed)?;
+        let users = top
+            .get("users")
+            .and_then(Value::as_array)
             .ok_or_else(malformed)?;
+        // from before the issuer was kept: the configured one
+        let stored = match top.get("issuer") {
+            Some(issuer) => Some(issuer.as_text().ok_or_else(malformed)?.to_owned()),
+            None => None,
+        };
+        match (&self.issuer, stored) {
+            (Some(configured), Some(stored)) if *configured != stored => {
+                return Err(format!(
+                    "its users signed in with issuer {stored:?}, not {configured:?}: another \
+                     provider's users could have the same IDs. Configure that issuer again, or \
+                     move the users' state away (then every user signs in again)"
+                ));
+            }
+            (None, stored) => self.issuer = stored,
+            _ => {}
+        }
         for user in users {
             let f = user.fields().ok_or_else(malformed)?;
             let record = (|| {
@@ -283,7 +309,7 @@ mod tests {
 
     #[test]
     fn checks_users_with_devices() {
-        let mut users = Users::new(3600);
+        let mut users = Users::new(3600, None);
         let token = |t: &str| Some(Zeroizing::new(t.to_owned()));
         users.signed_in(&user("alice"), token("r1"), 1000);
         users.signed_in(&user("bob"), token("r2"), 1000);
@@ -305,7 +331,7 @@ mod tests {
         assert!(matches!(users.check("alice"), Check::Allowed { groups } if groups.is_empty()));
 
         // saved and restored, with the new token
-        let mut restored = Users::new(3600);
+        let mut restored = Users::new(3600, None);
         restored.restore(&users.save()).unwrap();
         assert_eq!(restored.records, users.records);
         assert_eq!(restored.records["alice"].refresh, token("r3"));
@@ -339,6 +365,13 @@ mod tests {
         };
         assert_eq!(users.checked("alice", number, unavailable, 40000), None);
         assert_eq!(users.records["alice"].refresh, token("r5"));
+        // users of one issuer aren't another's
+        let mut other = Users::new(3600, Some("https://other.example".into()));
+        let mut ours = Users::new(3600, Some("https://idp.example".into()));
+        ours.restore(&users.save()).unwrap();
+        assert!(other.restore(&ours.save()).is_err());
+        let mut again = Users::new(3600, Some("https://idp.example".into()));
+        again.restore(&ours.save()).unwrap();
         // bob never got a device: forgotten after a day
         users.due(&active, 1000 + FORGET_AFTER);
         assert!(!users.records.contains_key("bob"));

@@ -124,7 +124,7 @@ the provider with TLS 1.3 only, trusting the system's roots.
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `issuer` | (required) | The provider's issuer URL, exactly as in its discovery document |
+| `issuer` | (required) | The provider's issuer URL, exactly as in its discovery document. Users are known by the provider's subject (`sub`), which is only unique per issuer: the users' state remembers the issuer, and the server doesn't start with another one (move `users.state` away to switch providers; every user then signs in again) |
 | `client_id` | (required) | The server's client ID at the provider |
 | `client_secret_file` | (required) | A file with the client secret (first line) |
 | `scopes` | `["openid", "email", "profile", "offline_access"]` | The scopes asked for; `offline_access` gives the refresh token for the checks below |

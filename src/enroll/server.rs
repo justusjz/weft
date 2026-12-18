@@ -100,7 +100,8 @@ impl Settings {
 /// A user, as the sign-in found them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct User {
-    /// Stable: e.g. OIDC's issuer and subject.
+    /// Stable: e.g. OIDC's subject (one issuer per server, see
+    /// `Users::new`).
     pub id: String,
     /// For people: e.g. the email address.
     pub display: String,

@@ -344,7 +344,8 @@ pub fn run(path: &Path) -> io::Result<()> {
         None => 3600,
     };
     create_state_dir(&config.state)?;
-    let mut server = Server::new(settings, key, Users::new(check_interval));
+    let issuer = config.oidc.as_ref().map(|oidc| oidc.issuer.clone());
+    let mut server = Server::new(settings, key, Users::new(check_interval, issuer));
     let state_path = config.state.join(STATE_FILE);
     let users_path = config.state.join(USERS_FILE);
     if let Some(bytes) = read_optional(&state_path)? {
