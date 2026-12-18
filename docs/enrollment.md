@@ -251,9 +251,7 @@ These are the same things as in the configuration, with the same meaning and lim
 in CA files, blocklist entries with exactly one of `certificate` and `key`, addresses encoded as
 everywhere on the wire (IPv4 as IPv4-mapped), and `endpoints` like the values in `[hosts]`,
 except WebSocket URLs, which go into `websocket` (nodes up to 0.2.0 reject URLs in `endpoints`, and
-ignore `websocket`). Only `wss://` URLs are allowed there: with `ws://`, a compromised server
-could make devices send requests to any plain-HTTP service they can reach, while `wss://` needs
-the host to prove a certificate for the name. A
+ignore `websocket`). A
 bundle may contain at most 16 CAs, 8 lighthouses, 8 relays, 64 hosts with at most 8 endpoints
 each, 65,536 blocklist entries and 16 notices; anything else is malformed.
 
