@@ -38,6 +38,9 @@
     <string name="join_ca">CA: %1$s</string>
     <string name="join_no_ca">CA: not given in the invite (trusted as the server says)</string>
     <string name="join_warning">Only join networks you were invited to by someone you trust, with an invite you got from them directly.</string>
+    <string name="joined_title">Joined</string>
+    <string name="joined_networks">When connected, traffic to these networks goes through Weft:</string>
+    <string name="joined_remove">If that isn\'t what you expected, delete the profile before connecting.</string>
     <string name="device_name">Name of this device</string>
     <string name="join">Join</string>
     <string name="enrolling">Asking the server…</string>
@@ -54,6 +57,7 @@
     <string name="details_server">Enrollment server: %1$s</string>
     <string name="details_addresses">Addresses: %1$s</string>
     <string name="details_groups">Groups: %1$s</string>
+    <string name="details_networks">Networks through Weft: %1$s</string>
     <string name="details_expires">Certificate expires: %1$s</string>
     <string name="details_expired">The certificate has expired.</string>
     <string name="details_removed">Removed from the network by its enrollment server.</string>

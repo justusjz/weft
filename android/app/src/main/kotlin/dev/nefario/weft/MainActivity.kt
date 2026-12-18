@@ -278,6 +278,8 @@ private sealed interface Join {
     /** Signing in at [url], then entering the code. */
     data class SignIn(val handle: Long, val url: String) : Join
     data class Waiting(val handle: Long) : Join
+    /** Joined: [profile] was stored; traffic to [networks] goes through Weft. */
+    data class Done(val profile: Profile, val networks: List<String>) : Join
 }
 
 /** Joining a network with an invite ([initial]); [onClose] gets the new profile, if any. */
@@ -321,7 +323,12 @@ private fun JoinDialog(initial: String, onClose: (Profile?) -> Unit) {
                     step = previous
                     return
                 }
-                onClose(profile)
+                // what the network's certificate makes this device route:
+                // the user sees it before connecting
+                val networks = runCatching {
+                    Weft.inspect(Profiles(context).read(profile.id), progress.state).routes.toList()
+                }.getOrDefault(emptyList())
+                step = Join.Done(profile, networks)
             }
             progress.error != null -> {
                 error = progress.error
@@ -360,7 +367,15 @@ private fun JoinDialog(initial: String, onClose: (Profile?) -> Unit) {
     AlertDialog(
         onDismissRequest = {},
         title = {
-            Text(stringResource(if (current is Join.Confirm) R.string.join_title else R.string.join_network))
+            Text(
+                stringResource(
+                    when (current) {
+                        is Join.Confirm -> R.string.join_title
+                        is Join.Done -> R.string.joined_title
+                        else -> R.string.join_network
+                    },
+                ),
+            )
         },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -383,6 +398,13 @@ private fun JoinDialog(initial: String, onClose: (Profile?) -> Unit) {
                     Join.Busy -> Text(stringResource(R.string.enrolling))
                     is Join.SignIn -> SignInFields(current.url, code) { code = it }
                     is Join.Waiting -> Text(stringResource(R.string.waiting_approval))
+                    is Join.Done -> {
+                        Text(stringResource(R.string.joined_networks))
+                        SelectionContainer {
+                            Text(current.networks.joinToString("\n").ifEmpty { stringResource(R.string.none) })
+                        }
+                        Text(stringResource(R.string.joined_remove), style = MaterialTheme.typography.bodySmall)
+                    }
                 }
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
@@ -407,10 +429,15 @@ private fun JoinDialog(initial: String, onClose: (Profile?) -> Unit) {
                     code = ""
                     ask(current) { Weft.collect(current.handle, typed) }
                 }) { Text(stringResource(R.string.submit_code)) }
+                is Join.Done -> TextButton(onClick = { onClose(current.profile) }) { Text(stringResource(R.string.close)) }
                 else -> {}
             }
         },
-        dismissButton = { TextButton(onClick = { close(null) }) { Text(stringResource(R.string.cancel)) } },
+        dismissButton = {
+            if (current !is Join.Done) {
+                TextButton(onClick = { close(null) }) { Text(stringResource(R.string.cancel)) }
+            }
+        },
     )
 }
 
@@ -444,6 +471,9 @@ private fun copy(context: Context, text: String) {
 @Composable
 private fun DetailsDialog(profiles: Profiles, profile: Profile, onSignIn: () -> Unit, onClose: () -> Unit) {
     val summary = remember(profile) { profiles.state(profile.id)?.let { runCatching { Weft.summary(it) }.getOrNull() } }
+    val networks = remember(profile) {
+        runCatching { Weft.inspect(profiles.read(profile.id), profiles.state(profile.id)).routes }.getOrNull()
+    }
     val notices = profiles.notices(profile.id)
     val none = stringResource(R.string.none)
     AlertDialog(
@@ -461,6 +491,7 @@ private fun DetailsDialog(profiles: Profiles, profile: Profile, onSignIn: () -> 
                     } else {
                         Text(stringResource(R.string.details_addresses, it.addresses.joinToString(", ")))
                         Text(stringResource(R.string.details_groups, it.groups.joinToString(", ").ifEmpty { none }))
+                        networks?.let { n -> Text(stringResource(R.string.details_networks, n.joinToString(", ").ifEmpty { none })) }
                         if (it.valid) {
                             Text(stringResource(R.string.details_expires, time(it.notAfter)))
                         } else {
