@@ -402,6 +402,15 @@ with a bundle that contains the same certificate (or a newer bundle that does). 
 send a Renew with another new key before it has the answer to the first one: since it stored the
 new key before sending, it can always retry with the same one, even after a restart.
 
+Until it has a bundle with the new key's certificate, the device **sends that Renew again
+instead of any other request**, whatever answer it got in between, also when it was told to sign
+in again: it sends Renew where it would otherwise poll with Config, and before it starts a
+Reauth (which it sends only if the Renew was answered with `reauth`, i.e. the server didn't
+renew). Only the bundle proves whether the server renewed: the other answers aren't signed, so
+an interceptor can replace the `ok` with a `reauth` or an error after the server renewed. A
+request signed with the old key alone would then be a conflict (see Conflicts) and remove the
+device; the Renew again is the retry the server expects, and gets the bundle.
+
 Renewing only from `renew_after` on keeps the keys a device had few: when a device is removed,
 each of its keys whose certificate hasn't expired goes on everyone's blocklist, and a device
 renewing in a loop (then removing itself, by using an old key) would otherwise grow every

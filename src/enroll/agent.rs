@@ -323,7 +323,11 @@ pub fn run(
         match commands.recv_timeout(Duration::from_secs(wait)) {
             Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
             Ok(Command::Reauth(reply)) => {
-                let _ = reply.send(state.start_reauth(&mut client, now()));
+                let result = state.start_reauth(&mut client, &mut store, now())?;
+                let _ = reply.send(result);
+                if state.removed {
+                    return Ok(());
+                }
                 continue;
             }
             Ok(Command::ReauthCode(code, reply)) => {
@@ -343,16 +347,41 @@ pub fn run(
 }
 
 impl Agent {
+    /// Start signing in again. The outer error: storing a removal failed.
     fn start_reauth<T: Transport>(
         &mut self,
         client: &mut Client<T>,
+        store: &mut impl Store,
         now: u64,
-    ) -> Result<String, String> {
-        let (enrollment, url) = client
-            .reauth(&self.device(), now)
-            .map_err(|e| e.to_string())?;
-        self.signing_in = Some(enrollment);
-        Ok(url)
+    ) -> io::Result<Result<String, String>> {
+        // a renewal under way goes first (see `step`): the server may have
+        // renewed, and would take a request signed with the old key alone
+        // for a stolen key
+        if self.new_key.is_some() {
+            match client.renew(&self.device(), now) {
+                Ok(Update::Bundle(bundle)) => {
+                    if let Err(e) = store.bundle(&bundle) {
+                        return Ok(Err(format!("can't store the new configuration: {e}")));
+                    }
+                    self.reauth = false;
+                    self.adopt(bundle, store, now);
+                }
+                Ok(Update::Unchanged | Update::Reauth) => {}
+                Ok(Update::Removed(bundle)) => {
+                    store.bundle(&bundle)?;
+                    self.removed = true;
+                    return Ok(Err("the enrollment server removed this device".into()));
+                }
+                Err(e) => return Ok(Err(e.to_string())),
+            }
+        }
+        match client.reauth(&self.device(), now) {
+            Ok((enrollment, url)) => {
+                self.signing_in = Some(enrollment);
+                Ok(Ok(url))
+            }
+            Err(e) => Ok(Err(e.to_string())),
+        }
     }
 
     /// Finish signing in again. The outer error: storing a removal failed.
@@ -423,7 +452,14 @@ impl Agent {
         if now < self.next() {
             return Ok(true);
         }
-        let result = if now >= self.renew_at && !self.reauth {
+        // While a new key waits for its certificate, every request is the
+        // renewal again: the server may have renewed already (and only the
+        // answer got lost, or was replaced, e.g. by a "reauth" an
+        // interceptor made up). A request signed with the old key alone
+        // would then count as a stolen key and remove the device; the
+        // renewal again gets the new certificate, or the same answer as
+        // before if the server didn't renew.
+        let result = if self.new_key.is_some() || (now >= self.renew_at && !self.reauth) {
             if self.new_key.is_none() {
                 let algorithm = self.key.public_key().algorithm();
                 let key = SigningKey::generate_for(algorithm).expect("a known algorithm");
@@ -618,7 +654,10 @@ mod tests {
         assert!(matches!(e, Err((_, false))), "{e:?}");
 
         state.reauth = true;
-        let url = state.start_reauth(&mut client, start).unwrap();
+        let url = state
+            .start_reauth(&mut client, store, start)
+            .unwrap()
+            .unwrap();
         assert!(url.starts_with(crate::enroll::client::tests::URL), "{url}");
         let code = {
             let (server, now) = &mut *shared.borrow_mut();
@@ -642,6 +681,85 @@ mod tests {
             state.bundle.bundle().serial,
             store.bundles[0].bundle().serial
         );
+    }
+
+    /// Dec 18 review: someone who intercepts TLS during a renewal passes
+    /// the Renew on (the server renews) and replaces the answer with a
+    /// "reauth". The device must not fall back to its old key, which the
+    /// server would take for a stolen one: it renews again, and gets the
+    /// certificate for its new key.
+    #[test]
+    fn a_lost_renewal_answer_doesnt_remove_the_device() {
+        struct Intercepted {
+            direct: Direct,
+            replaced: bool,
+        }
+        impl Transport for &mut Intercepted {
+            fn post(&mut self, url: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+                let answer = self.direct.post(url, body)?;
+                if url.ends_with("/renew") && !self.replaced {
+                    self.replaced = true;
+                    let url = crate::enroll::client::tests::URL.into();
+                    return Ok(crate::enroll::message::Answer::Reauth { url }.encode());
+                }
+                Ok(answer)
+            }
+        }
+        let start = 1_000_000;
+        let (shared, invite) = setup(start);
+        let enrolled = enroll(&shared, &invite, start);
+        let mut state = Agent::new_at(&enrolled, start).unwrap();
+        let mut intercepted = Intercepted {
+            direct: Direct(shared.clone()),
+            replaced: false,
+        };
+        let mut client = Client::new(&mut intercepted);
+        let mut store = Memory::default();
+        let mut reauth_seen = false;
+        for now in (start..start + 2 * 86400).step_by(60) {
+            shared.borrow_mut().1 = now;
+            assert!(state.step(&mut client, &mut &mut store, now).unwrap());
+            reauth_seen |= state.reauth;
+        }
+        assert!(reauth_seen);
+        assert!(!state.reauth);
+        // renewed (twice: the certificate lives a day)
+        assert!(store.new_keys.len() >= 2);
+        assert_eq!(Some(state.key.public_key()), store.new_keys.last());
+        let (server, _) = &*shared.borrow();
+        assert!(server.devices().all(|(_, _, _, removed)| !removed));
+    }
+
+    /// The same, when the user signs in again before the next request:
+    /// the renewal goes first, and signing in uses the new key.
+    #[test]
+    fn signing_in_again_finishes_a_renewal_first() {
+        let start = 1_000_000;
+        let (shared, invite) = setup(start);
+        let enrolled = enroll(&shared, &invite, start);
+        let mut state = Agent::new_at(&enrolled, start).unwrap();
+        let mut client = Client::new(Direct(shared.clone()));
+        let mut store = Memory::default();
+        // the server renewed, but the device didn't get the answer
+        let later = start + 86400 / 2 + 3600;
+        shared.borrow_mut().1 = later;
+        let new_key = SigningKey::generate();
+        (&mut store).new_key(&new_key).unwrap();
+        state.new_key = Some(new_key);
+        assert!(matches!(
+            client.renew(&state.device(), later),
+            Ok(Update::Bundle(_))
+        ));
+        state.reauth = true;
+        let url = state
+            .start_reauth(&mut client, &mut &mut store, later)
+            .unwrap()
+            .unwrap();
+        assert!(url.starts_with(crate::enroll::client::tests::URL), "{url}");
+        assert!(state.new_key.is_none());
+        assert_eq!(state.key.public_key(), &store.new_keys[0]);
+        let (server, _) = &*shared.borrow();
+        assert!(server.devices().all(|(_, _, _, removed)| !removed));
     }
 
     #[test]
