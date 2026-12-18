@@ -4384,8 +4384,12 @@ impl<'n, 'a> Control<'n, 'a> {
             .copied()
             .collect();
         for id in unused {
-            self.kept_streams.remove(&id);
-            self.io.stream_command(StreamCommand::Close { id });
+            // kept until the command is through: the WebSocket thread keeps
+            // a connection marked kept open, and nothing else would close it
+            // (the next scan tries again if the queue is full)
+            if self.io.stream_command(StreamCommand::Close { id }) {
+                self.kept_streams.remove(&id);
+            }
         }
     }
 

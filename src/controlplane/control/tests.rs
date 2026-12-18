@@ -51,6 +51,8 @@ struct Collected {
     tun: Vec<Vec<u8>>,
     /// For the WebSocket thread.
     commands: Vec<StreamCommand>,
+    /// The WebSocket thread's command queue is full: commands are refused.
+    commands_full: bool,
 }
 
 #[derive(Clone, Default)]
@@ -78,7 +80,11 @@ impl ControlIo<'_> for TestIo {
     }
 
     fn stream_command(&self, command: StreamCommand) -> bool {
-        self.0.lock().unwrap().commands.push(command);
+        let mut collected = self.0.lock().unwrap();
+        if collected.commands_full {
+            return false;
+        }
+        collected.commands.push(command);
         true
     }
 }
@@ -734,7 +740,13 @@ impl Sim {
 
     /// Collect everything node `i`'s control thread produced.
     fn collect(&mut self, i: usize) {
-        let collected = std::mem::take(&mut *self.nodes[i].io.0.lock().unwrap());
+        let collected = {
+            let mut io = self.nodes[i].io.0.lock().unwrap();
+            let full = io.commands_full;
+            let collected = std::mem::take(&mut *io);
+            io.commands_full = full;
+            collected
+        };
         for (packet, to) in collected.handshake {
             let wire = if packet.first() == Some(&OUTER_PACKET_TYPE_PUNCH) {
                 Wire::Data(packet)
@@ -4959,6 +4971,31 @@ fn websocket_tunnels_move_to_udp() {
     assert!(sim.streams.is_empty());
     assert!(sim.nodes[0].control.kept_streams.is_empty());
     assert_eq!(sim.tunnels(1, 0), 1);
+}
+
+#[test]
+fn unused_websockets_close_once_the_queue_takes_it() {
+    let mut sim = websocket_net(|_, _| {});
+    sim.advance(Duration::from_secs(6));
+    assert!(matches!(path(&sim, 1, 0), Some(Endpoint::Stream(_))));
+    // every node's command queue is full (the client's too, or it would
+    // close the connection from its end)
+    for node in &sim.nodes {
+        node.io.0.lock().unwrap().commands_full = true;
+    }
+    sim.udp_off.clear();
+    sim.advance(Duration::from_secs(40));
+    assert!(matches!(path(&sim, 1, 0), Some(Endpoint::Udp(_))));
+    // the lighthouse couldn't close its kept connection: it still
+    // remembers it, instead of leaving it open for good
+    assert!(!sim.streams.is_empty());
+    assert!(!sim.nodes[0].control.kept_streams.is_empty());
+    for node in &sim.nodes {
+        node.io.0.lock().unwrap().commands_full = false;
+    }
+    sim.advance(Duration::from_secs(2));
+    assert!(sim.streams.is_empty());
+    assert!(sim.nodes[0].control.kept_streams.is_empty());
 }
 
 #[test]
