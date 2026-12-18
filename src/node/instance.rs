@@ -970,17 +970,18 @@ mod tests {
             not_after: None,
         });
         let routes = "mtu = 1280\n[[routes]]\nprefix = \"192.168.1.0/24\"\nvia = \"fd00::1\"\n\
-                      [[routes]]\nprefix = \"fd00::/64\"\nvia = \"fd00::1\"\n";
+                      [[routes]]\nprefix = \"fd01::/64\"\nvia = \"fd00::1\"\n";
         let interface = inspect(&config(&ca_key, &ca, 2, routes)).unwrap();
         assert_eq!(
             interface,
             Interface {
                 name: "node2".into(),
                 addresses: vec!["fd00::2/64".parse().unwrap()],
-                // the overlay network only once
+                // the overlay network first
                 routes: vec![
                     "fd00::/64".parse().unwrap(),
-                    "192.168.1.0/24".parse().unwrap()
+                    "192.168.1.0/24".parse().unwrap(),
+                    "fd01::/64".parse().unwrap()
                 ],
                 mtu: 1280,
             }

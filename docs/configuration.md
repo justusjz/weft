@@ -517,7 +517,11 @@ routed network only through the tunnel to the gateway it routes that network thr
 gateway accepts packets to a network only if it serves it.
 
 A packet goes to a peer whose own address it is for first, and only otherwise to a route's
-gateway; of several routes, the one with the longest prefix wins.
+gateway; of several routes, the one with the longest prefix wins. A route must not overlap the
+networks of our own certificate's addresses (e.g. `fd00::/64` for `fd00::2/64`): the overlay's
+addresses belong to the certificates, and a gateway routed for part of them could send from other
+nodes' addresses, and would get what is for nodes we have no tunnel to yet. Weft refuses such a
+configuration at startup and on reload.
 
 Weft only carries the packets between the tunnel and the gateway's TUN device; the gateway's
 operating system forwards them to the network, and that needs some setup, described next.
