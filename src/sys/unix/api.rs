@@ -83,6 +83,8 @@ impl Listener {
         secure_directory(dir, euid)?;
         remove_stale(path)?;
         let listener = UnixListener::bind(path).map_err(|e| with_path(path, e))?;
+        // chmod follows symbolic links, but only root or we can write to
+        // the directory (`secure_directory`): the socket is still ours
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))
             .map_err(|e| with_path(path, e))?;
         listener.set_nonblocking(true)?;
@@ -245,6 +247,10 @@ impl Client {
     }
 }
 
+/// The ID owners outside a user namespace show as (Linux's default
+/// `kernel.overflowuid`, and `nobody` on most systems).
+const OVERFLOW_UID: u32 = 65534;
+
 /// Create `dir` (mode 0700) unless it exists, and check that only its
 /// owner, root or we, can put a socket of their own in it.
 fn secure_directory(dir: &Path, euid: u32) -> io::Result<()> {
@@ -264,6 +270,25 @@ fn secure_directory(dir: &Path, euid: u32) -> io::Result<()> {
                 dir.display()
             ),
         ));
+    }
+    // nor may anyone else replace it: each directory above must be root's
+    // (or ours) and closed to others, or sticky (like /tmp, where only a
+    // directory's owner may rename it). In a user namespace (a container),
+    // the host's root shows as the overflow ID, 65534
+    for ancestor in dir.ancestors().skip(1) {
+        let meta = fs::metadata(ancestor).map_err(|e| with_path(ancestor, e))?;
+        let owner_ok = meta.uid() == 0 || meta.uid() == euid || meta.uid() == OVERFLOW_UID;
+        let sticky = meta.mode() & 0o1000 != 0;
+        if !owner_ok || (meta.mode() & 0o022 != 0 && !sticky) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{}, above the directory of local_api's socket, must be root's and not \
+                     writable by others (or sticky, like /tmp)",
+                    ancestor.display()
+                ),
+            ));
+        }
     }
     Ok(())
 }
