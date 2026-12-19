@@ -139,6 +139,18 @@ pub fn overview(status: &Status, now: u64, earlier: Option<&Earlier>) -> String 
             "dropped:     {received} received, {sent} sent packets (see `weft status counters`)"
         );
     }
+    if let Some(dns) = &status.dns {
+        let zones: usize = dns.zones.iter().map(|z| z.zones.len()).sum();
+        let left_out = match dns.left_out.len() {
+            0 => String::new(),
+            n => format!(", {n} of the bundle's left out"),
+        };
+        let _ = writeln!(
+            out,
+            "dns:         resolver, {zones} zone{}{left_out} (see `weft status dns`)",
+            if zones == 1 { "" } else { "s" }
+        );
+    }
     let failed: u64 = status.counters.handshakes.failed.values().sum();
     if failed > 0 {
         let _ = writeln!(
@@ -480,6 +492,63 @@ pub fn counters(status: &Status) -> String {
     out
 }
 
+/// The resolver's zones (the bundle's included), the bundle's left out, and
+/// its counters.
+pub fn dns(status: &Status) -> String {
+    let Some(dns) = &status.dns else {
+        return "no DNS resolver ([dns] resolver is off)\n".into();
+    };
+    let mut out = String::new();
+    if dns.zones.is_empty() {
+        out.push_str("no zones: every query goes to the underlying network's resolvers\n");
+    } else {
+        let mut rows = vec![vec![
+            "ZONES".to_string(),
+            "SERVERS".to_string(),
+            "FALLBACK".to_string(),
+        ]];
+        for zone in &dns.zones {
+            let servers: Vec<String> = zone
+                .servers
+                .iter()
+                .map(|s| match s.overlay {
+                    true => format!("{} (overlay)", s.address),
+                    false => s.address.clone(),
+                })
+                .collect();
+            rows.push(vec![
+                printable(&zone.zones.join(", ")),
+                servers.join(", "),
+                if zone.fallback { "yes" } else { "no" }.into(),
+            ]);
+        }
+        table(&mut out, &rows);
+    }
+    if !dns.left_out.is_empty() {
+        out.push_str("\nleft out of the bundle:\n");
+        for left in &dns.left_out {
+            let _ = writeln!(
+                out,
+                "  {}: {}",
+                printable(&left.zones.join(", ")),
+                printable(&left.reason)
+            );
+        }
+    }
+    let shown: Vec<_> = fields(&dns.counters)
+        .into_iter()
+        .filter(|(_, v)| *v != 0)
+        .collect();
+    if !shown.is_empty() {
+        out.push_str("\nqueries:\n");
+        let width = shown.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+        for (k, v) in shown {
+            let _ = writeln!(out, "  {k:width$}  {v}");
+        }
+    }
+    out
+}
+
 /// The firewall rules with what they let through, each way, and what was
 /// dropped.
 pub fn firewall(status: &Status) -> String {
@@ -755,6 +824,7 @@ mod tests {
 
     fn status() -> Status {
         Status {
+            dns: None,
             version: "1.0.0".into(),
             uptime: 7_380,
             node: NodeInfo {
@@ -1111,6 +1181,66 @@ handshakes failed:
 (counters that are 0 are left out)
 "
         );
+    }
+
+    #[test]
+    fn dns_zones_and_counters() {
+        use crate::controlplane::status::{
+            DnsCounters, DnsStatus, LeftOutStatus, ZoneServerStatus, ZoneStatus,
+        };
+        let mut status = status();
+        assert_eq!(dns(&status), "no DNS resolver ([dns] resolver is off)\n");
+        let server = |address: &str, overlay| ZoneServerStatus {
+            address: address.into(),
+            overlay,
+        };
+        status.dns = Some(DnsStatus {
+            zones: vec![
+                ZoneStatus {
+                    zones: vec!["corp.example".into(), "10.in-addr.arpa".into()],
+                    servers: vec![server("fd42::53", true), server("192.0.2.53", false)],
+                    fallback: false,
+                },
+                ZoneStatus {
+                    zones: vec!["lab".into()],
+                    servers: vec![server("10.0.0.53", true)],
+                    fallback: true,
+                },
+            ],
+            left_out: vec![LeftOutStatus {
+                zones: vec!["lab".into()],
+                reason: "the configuration has them itself".into(),
+            }],
+            counters: DnsCounters {
+                queries: 12,
+                zone_answers: 4,
+                upstream_answers: 7,
+                fallbacks: 2,
+                servfail: 1,
+                ..DnsCounters::default()
+            },
+        });
+        assert_eq!(
+            dns(&status),
+            "\
+ZONES                          SERVERS                         FALLBACK
+corp.example, 10.in-addr.arpa  fd42::53 (overlay), 192.0.2.53  no
+lab                            10.0.0.53 (overlay)             yes
+
+left out of the bundle:
+  lab: the configuration has them itself
+
+queries:
+  fallbacks         2
+  queries           12
+  servfail          1
+  upstream_answers  7
+  zone_answers      4
+"
+        );
+        assert!(super::overview(&status, 0, None).contains(
+            "dns:         resolver, 3 zones, 1 of the bundle's left out (see `weft status dns`)"
+        ));
     }
 
     #[test]

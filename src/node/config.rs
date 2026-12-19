@@ -546,6 +546,10 @@ pub struct DnsSettings {
     /// Split DNS: zones whose queries go to servers of their own.
     #[serde(default)]
     pub forward: Vec<crate::node::resolver::zones::Forward>,
+    /// The bundle's zones left out (see `Config::add_bundle_zones`), for
+    /// the status.
+    #[serde(skip)]
+    pub left_out: Vec<crate::controlplane::status::LeftOutStatus>,
 }
 
 /// A network behind another node: packets for `prefix` go to `via` (any of
@@ -1192,9 +1196,15 @@ impl Config {
             log::debug!("the bundle's split-DNS zones are only used on Android so far");
             return;
         }
+        let mut left_out = |zones: Vec<String>, reason: String| {
+            self.dns
+                .left_out
+                .push(crate::controlplane::status::LeftOutStatus { zones, reason });
+        };
         let routes: Vec<Prefix> = self.routes.iter().map(|r| r.prefix).collect();
         if let Err(e) = resolver::addresses(addresses, &routes) {
             log::warn!(error:% = e; "left out the bundle's split-DNS zones");
+            left_out(forwards.iter().flat_map(|f| f.zones.clone()).collect(), e);
             return;
         }
         let ours: Vec<String> = self
@@ -1205,7 +1215,20 @@ impl Config {
             .collect();
         for forward in forwards {
             let mut forward = forward.clone();
-            forward.zones.retain(|z| !ours.contains(z));
+            let (theirs, kept): (Vec<String>, Vec<String>) = forward
+                .zones
+                .iter()
+                .cloned()
+                .partition(|z| ours.contains(z));
+            if !theirs.is_empty() {
+                self.dns
+                    .left_out
+                    .push(crate::controlplane::status::LeftOutStatus {
+                        zones: theirs,
+                        reason: "the configuration has them itself".into(),
+                    });
+            }
+            forward.zones = kept;
             if forward.zones.is_empty() {
                 continue;
             }
@@ -1229,6 +1252,12 @@ impl Config {
                 }
                 Err(e) => {
                     log::warn!(zones:? = forward.zones, error:% = e; "left out split-DNS zones of the bundle");
+                    self.dns
+                        .left_out
+                        .push(crate::controlplane::status::LeftOutStatus {
+                            zones: forward.zones,
+                            reason: e,
+                        });
                 }
             }
         }
@@ -1752,6 +1781,17 @@ ca = ["ca.crt"]
         config.add_bundle_zones(&bundle, &ours, true);
         let zones: Vec<Vec<String>> = config.dns.forward.iter().map(|f| f.zones.clone()).collect();
         assert_eq!(zones, [vec!["lab"], vec!["corp"], vec!["public"]]);
+        // and what's left out shows in the status
+        let left_out: Vec<(Vec<String>, bool)> = config
+            .dns
+            .left_out
+            .iter()
+            .map(|l| (l.zones.clone(), l.reason.contains("our own address")))
+            .collect();
+        assert_eq!(
+            left_out,
+            [(vec!["lab".into()], false), (vec!["own".into()], true)]
+        );
         // they turn the resolver on
         let mut config = base("");
         config.add_bundle_zones(&bundle, &ours, true);
@@ -1764,6 +1804,7 @@ ca = ["ca.crt"]
         let covering = [Prefix::new("100.100.0.2".parse().unwrap(), 16).unwrap()];
         config.add_bundle_zones(&bundle, &covering, true);
         assert!(config.dns.forward.is_empty() && !config.dns.resolver);
+        assert_eq!(config.dns.left_out[0].zones.len(), 4);
         // none usable: the resolver stays off
         let mut config = base("");
         config.add_bundle_zones(&bundle[1..2], &ours, true);

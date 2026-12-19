@@ -33,6 +33,10 @@ use query::{NotForwarded, Query, RCODE_SERVFAIL};
 use stack::{From, Incoming, Stack};
 use zones::{Forward, Routes};
 
+use crate::controlplane::status::{
+    DnsCounters, DnsStatus, LeftOutStatus, ZoneServerStatus, ZoneStatus,
+};
+
 /// The resolver's IPv6 address: in a unique local prefix of its own
 /// (random global ID 98fb495e44, RFC 4193), so that it collides with no
 /// overlay.
@@ -125,6 +129,9 @@ pub fn overlay_sources(addresses: &[Prefix]) -> Vec<IpAddr> {
 pub struct Zones {
     pub forwards: Vec<Forward>,
     pub overlay_servers: Vec<IpAddr>,
+    /// The bundle's entries left out (see `Config::add_bundle_zones`), for
+    /// the status.
+    pub left_out: Vec<LeftOutStatus>,
 }
 
 /// New zones on their way to the resolver at most.
@@ -335,6 +342,7 @@ pub fn run(
     zone_sockets: &ZoneSockets,
     zone_replies: Receiver<DnsReply>,
     mut overlay: Option<Overlay>,
+    status: Receiver<Sender<DnsStatus>>,
     quit: Receiver<()>,
 ) {
     let mut seed = [0; 8];
@@ -342,6 +350,7 @@ pub fn run(
     let _ = SystemRandom::new().fill(&mut seed);
     let mut stack = Stack::new(addresses, mtu, u64::from_ne_bytes(seed));
     let mut resolver = Resolver::new(upstream, &zones.forwards, zones.overlay_servers);
+    resolver.left_out = zones.left_out;
     let mut tcp = tcp::Pool::new();
     let overlay_replies = overlay.as_ref().map_or_else(never, |o| o.replies.clone());
     loop {
@@ -382,6 +391,7 @@ pub fn run(
                     (_, false, false) => zone_sockets.send(out.server, &out.msg),
                 };
                 if !sent {
+                    resolver.counters.silent += 1;
                     resolver.next(&mut stack, key, now);
                 }
             }
@@ -457,6 +467,11 @@ pub fn run(
                     resolver.tcp_reply(&mut stack, done, Instant::now());
                 }
             }
+            recv(status) -> answer => {
+                if let Ok(answer) = answer {
+                    let _ = answer.try_send(resolver.status());
+                }
+            }
             recv(new_zones) -> zones => {
                 // the queries go out with the next round
                 if let Ok(zones) = zones {
@@ -483,6 +498,8 @@ struct Resolver {
     zone_out: Vec<Out>,
     /// The servers in the overlay (see `overlay_servers`).
     overlay_servers: Vec<IpAddr>,
+    left_out: Vec<LeftOutStatus>,
+    counters: DnsCounters,
     random: SystemRandom,
 }
 
@@ -497,6 +514,8 @@ impl Resolver {
             zone_ids: HashMap::new(),
             zone_out: Vec::new(),
             overlay_servers,
+            left_out: Vec::new(),
+            counters: DnsCounters::default(),
             random: SystemRandom::new(),
         }
     }
@@ -504,6 +523,7 @@ impl Resolver {
     /// New zones (if they are): the queries waiting for zones' servers
     /// start over under them (those waiting for upstream keep waiting).
     fn update(&mut self, stack: &mut Stack, zones: Zones, now: Instant) {
+        self.left_out = zones.left_out;
         if zones.forwards == self.forwards && zones.overlay_servers == self.overlay_servers {
             return;
         }
@@ -533,6 +553,31 @@ impl Resolver {
         }
     }
 
+    /// The zones and counters, for `weft status`.
+    fn status(&self) -> DnsStatus {
+        let zones = self
+            .forwards
+            .iter()
+            .map(|f| ZoneStatus {
+                zones: f.zones.clone(),
+                servers: f
+                    .servers
+                    .iter()
+                    .map(|s| ZoneServerStatus {
+                        address: s.to_string(),
+                        overlay: self.overlay_servers.contains(s),
+                    })
+                    .collect(),
+                fallback: f.fallback,
+            })
+            .collect();
+        DnsStatus {
+            zones,
+            left_out: self.left_out.clone(),
+            counters: self.counters,
+        }
+    }
+
     /// A query that came in: to its zone's servers or upstream, or an
     /// answer of our own.
     fn ask(&mut self, stack: &mut Stack, Incoming { msg, from }: Incoming, now: Instant) {
@@ -547,7 +592,9 @@ impl Resolver {
                 return;
             }
         };
+        self.counters.queries += 1;
         if self.waiting.len() >= MAX_WAITING {
+            self.counters.servfail += 1;
             stack.reply(&query.error(RCODE_SERVFAIL), from);
             return;
         }
@@ -666,6 +713,7 @@ impl Resolver {
         if server + 1 < forward_entry.servers.len() {
             self.try_server(stack, key, forward, server + 1, now);
         } else if forward_entry.fallback {
+            self.counters.fallbacks += 1;
             self.ask_upstream(stack, key);
         } else {
             let last = waiting.last.clone();
@@ -729,7 +777,10 @@ impl Resolver {
             .and_then(|msg| waiting.query.reply(&msg, done.id))
         {
             Some(reply) => self.server_reply(stack, done.key, reply, now),
-            None => self.next(stack, done.key, now),
+            None => {
+                self.counters.silent += 1;
+                self.next(stack, done.key, now);
+            }
         }
     }
 
@@ -739,6 +790,7 @@ impl Resolver {
         match reply.fallback {
             None => self.finish(stack, key, Some(reply.msg)),
             Some(_) => {
+                self.counters.passed_on += 1;
                 if let Some(waiting) = self.waiting.get_mut(&key) {
                     waiting.last = Some(reply.msg);
                 }
@@ -781,13 +833,20 @@ impl Resolver {
         }
         let reply = match reply {
             Some(mut reply) if reply.len() >= query::HEADER_LEN => {
+                match stage {
+                    Stage::Upstream => self.counters.upstream_answers += 1,
+                    Stage::Zone { .. } => self.counters.zone_answers += 1,
+                }
                 reply[..2].copy_from_slice(&query.id());
                 match from {
                     From::Udp(_) if reply.len() > query.udp_size() => query.truncated(&reply),
                     _ => reply,
                 }
             }
-            _ => query.error(RCODE_SERVFAIL),
+            _ => {
+                self.counters.servfail += 1;
+                query.error(RCODE_SERVFAIL)
+            }
         };
         stack.reply(&reply, from);
     }
@@ -810,6 +869,7 @@ impl Resolver {
             self.finish(stack, key, None);
         }
         for key in silent {
+            self.counters.silent += 1;
             self.next(stack, key, now);
         }
     }
@@ -1223,7 +1283,7 @@ mod tests {
         // the same zones: nothing happens
         let same = Zones {
             forwards: forwards.to_vec(),
-            overlay_servers: Vec::new(),
+            ..Zones::default()
         };
         r.update(&mut stack, same, now);
         assert!(r.zone_out.is_empty());
@@ -1231,6 +1291,7 @@ mod tests {
         let zones = Zones {
             forwards: vec![forward(&["x.corp"], &["fd42::53"], false)],
             overlay_servers: vec!["fd42::53".parse().unwrap()],
+            ..Zones::default()
         };
         r.update(&mut stack, zones, now);
         let moved = r.zone_out.remove(0);
@@ -1256,6 +1317,46 @@ mod tests {
         assert_eq!(asked.len(), 2);
         assert_eq!(&asked[0].msg[2..], &other[2..]);
         assert_eq!(&asked[1].msg[2..], &q[2..]);
+    }
+
+    #[test]
+    fn counters_and_status() {
+        let forwards = [forward(&["corp"], &["192.0.2.53"], true)];
+        let (mut stack, mut r, upstream) = with_forwards(&forwards);
+        let now = Instant::now();
+        // REFUSED, then the fallback answers
+        let q = query(1, "x.corp", None);
+        exchange(&mut stack, &mut r, vec![packet(17, 4000, 53, &q)], vec![]);
+        let (server, up) = sent(&mut r).remove(0);
+        r.zone_reply(&mut stack, server, &zone_answer(&up, 5, false), now);
+        let ask = upstream.queries.try_recv().unwrap();
+        r.answer(&mut stack, (ask.id, Some(zone_answer(&ask.msg, 0, false))));
+        // silent, and upstream fails too
+        exchange(&mut stack, &mut r, vec![packet(17, 4001, 53, &q)], vec![]);
+        sent(&mut r);
+        r.expire(&mut stack, Instant::now() + ZONE_TRY);
+        let ask = upstream.queries.try_recv().unwrap();
+        r.answer(&mut stack, (ask.id, None));
+        // the zone's server answers
+        exchange(&mut stack, &mut r, vec![packet(17, 4002, 53, &q)], vec![]);
+        let (server, up) = sent(&mut r).remove(0);
+        r.zone_reply(&mut stack, server, &zone_answer(&up, 0, false), now);
+        let status = r.status();
+        assert_eq!(
+            status.counters,
+            DnsCounters {
+                queries: 3,
+                zone_answers: 1,
+                upstream_answers: 1,
+                servfail: 1,
+                passed_on: 1,
+                silent: 1,
+                fallbacks: 2,
+            }
+        );
+        assert_eq!(status.zones[0].zones, ["corp"]);
+        assert_eq!(status.zones[0].servers[0].address, "192.0.2.53");
+        assert!(!status.zones[0].servers[0].overlay && status.zones[0].fallback);
     }
 
     #[test]

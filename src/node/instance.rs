@@ -25,7 +25,7 @@ use crate::{
         control::{Command, Control, NetIo, Reload},
         handshake::Identity,
         hosts::{DnsReply, Lookups},
-        status::{ConntrackStatus, Hostmap, RelayStatus, Status},
+        status::{ConntrackStatus, DnsStatus, Hostmap, RelayStatus, Status},
     },
     dataplane::{
         addressing::Addressing,
@@ -154,6 +154,8 @@ pub struct Prepared {
     upstream: Option<(resolver::Asking, resolver::Upstream)>,
     /// New zones for the resolver, on a reload (see `Node::reload`).
     zones: (Sender<resolver::Zones>, Receiver<resolver::Zones>),
+    /// Requests for the resolver's status (see `Node::status`).
+    dns_status: (Sender<Sender<DnsStatus>>, Receiver<Sender<DnsStatus>>),
     /// For the zones' servers (`[[dns.forward]]`), made here, where the
     /// sandbox would still allow it.
     zone_sockets: resolver::ZoneSockets,
@@ -328,6 +330,7 @@ impl Prepared {
             dns_replies_tx,
             upstream: (!resolver.is_empty()).then(resolver::upstream),
             zones: bounded(resolver::ZONES_QUEUE),
+            dns_status: bounded(1),
             zone_sockets,
             overlay_servers,
             overlay_reserved,
@@ -400,6 +403,7 @@ impl Prepared {
         let node = Node {
             upstream: self.upstream.as_ref().map(|(_, upstream)| upstream.clone()),
             zones: self.upstream.is_some().then(|| self.zones.0.clone()),
+            dns_status: self.upstream.is_some().then(|| self.dns_status.0.clone()),
             websocket_connected,
             config: self.config.clone(),
             fixed_device: self.fixed_device,
@@ -438,6 +442,7 @@ impl Prepared {
             resolver,
             upstream,
             zones: (_, new_zones),
+            dns_status: (_, dns_status),
             zone_sockets,
             overlay_servers,
             overlay_reserved,
@@ -744,6 +749,7 @@ impl Prepared {
                     let zones = resolver::Zones {
                         forwards: config.dns.forward.clone(),
                         overlay_servers,
+                        left_out: config.dns.left_out.clone(),
                     };
                     let overlay = resolver_pipeline
                         .as_ref()
@@ -771,6 +777,7 @@ impl Prepared {
                                 zone_sockets,
                                 zone_rx,
                                 overlay,
+                                dns_status,
                                 quit,
                             )
                         })?;
@@ -874,6 +881,8 @@ pub struct Node {
     upstream: Option<resolver::Upstream>,
     /// With `[dns] resolver`: where new zones go, on a reload.
     zones: Option<Sender<resolver::Zones>>,
+    /// With `[dns] resolver`: where requests for its status go.
+    dns_status: Option<Sender<Sender<DnsStatus>>>,
 }
 
 /// The WebSocket thread's answers (see `Node::connected`), and its doorbell
@@ -933,6 +942,7 @@ impl Node {
                     resolver::Zones {
                         forwards,
                         overlay_servers,
+                        left_out: config.dns.left_out.clone(),
                     },
                 ))
             }
@@ -1041,7 +1051,18 @@ impl Node {
     pub fn status(&self) -> io::Result<Status> {
         let mut status = self.ask(Command::Status)?;
         status.node.listen = Some(self.listen.to_string());
+        status.dns = self.dns_status();
         Ok(status)
+    }
+
+    /// With `[dns] resolver`: its zones and counters, from its thread
+    /// (`None` without, or if it doesn't answer in time).
+    pub fn dns_status(&self) -> Option<DnsStatus> {
+        let requests = self.dns_status.as_ref()?;
+        // the resolver's thread answers between packets
+        let (answer, receive) = bounded(1);
+        requests.send_timeout(answer, STATUS_TIMEOUT).ok()?;
+        receive.recv_timeout(STATUS_TIMEOUT).ok()
     }
 
     /// A lighthouse's records, from the control thread (see `status`).

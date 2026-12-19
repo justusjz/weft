@@ -4108,6 +4108,8 @@ impl<'n, 'a> Control<'n, 'a> {
                 error: e.clone(),
             }),
             enrollment: self.enrollment.clone(),
+            // the resolver's thread adds it (see `Node::status`)
+            dns: None,
             peers,
         }
     }

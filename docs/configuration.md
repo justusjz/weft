@@ -980,6 +980,15 @@ registered with it, when they last did, the connections through it (who sent to 
 long ago), and the datagrams it forwarded and dropped. Both have requests of their own
 (`{"command":"hostmap"}`, `{"command":"relay"}`), since a large network makes them long.
 
+With `[dns] resolver`, `weft status dns` shows the resolver's zones (the bundle's included), with
+their servers (`(overlay)` for those asked through the overlay) and `fallback`; the bundle's
+zones it left out, and why; and its counters: `queries`, answered by a zone's server
+(`zone_answers`) or the underlying network's resolvers (`upstream_answers`, fallbacks included),
+or with SERVFAIL (`servfail`); zones' servers' replies that passed a query on to the next
+(`passed_on`: REFUSED, SERVFAIL, a referral), servers that stayed silent or failed (`silent`),
+and queries that fell back to the underlying network's resolvers (`fallbacks`). On Android, the
+connected profile's details show the same.
+
 `--json` prints the node's answer (the local API's `{"command":"status"}`) instead. Its fields
 aren't stable yet: they may still change between releases.
 

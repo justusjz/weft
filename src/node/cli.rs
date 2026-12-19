@@ -100,6 +100,9 @@ enum StatusSection {
     /// On a relay: the nodes registered with it, and who sends to whom
     /// through it
     Relay,
+    /// With `[dns] resolver`: its zones, the bundle's zones left out, and
+    /// its counters
+    Dns,
 }
 
 #[derive(Subcommand)]
@@ -755,6 +758,8 @@ pub fn main() -> io::Result<()> {
                 Some(StatusSection::Counters) => status::counters(&status),
                 Some(StatusSection::Firewall) if json => json_text(&status.firewall)?,
                 Some(StatusSection::Firewall) => status::firewall(&status),
+                Some(StatusSection::Dns) if json => json_text(&status.dns)?,
+                Some(StatusSection::Dns) => status::dns(&status),
                 Some(
                     StatusSection::Hostmap | StatusSection::Relay | StatusSection::Conntrack { .. },
                 ) => {

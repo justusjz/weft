@@ -35,9 +35,72 @@ pub struct Status {
     /// With an enrollment: its server and the bundle's notices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrollment: Option<EnrollmentStatus>,
+    /// With `[dns] resolver`: its zones and counters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<DnsStatus>,
     /// Every peer we have or want a tunnel with, and our lighthouses and
     /// relays, ordered by address.
     pub peers: Vec<PeerStatus>,
+}
+
+/// Weft's DNS resolver (see `node::resolver`), from its thread.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DnsStatus {
+    /// `[[dns.forward]]`, the bundle's included, in order.
+    pub zones: Vec<ZoneStatus>,
+    /// The bundle's entries the node doesn't use, and why.
+    pub left_out: Vec<LeftOutStatus>,
+    pub counters: DnsCounters,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ZoneStatus {
+    pub zones: Vec<String>,
+    pub servers: Vec<ZoneServerStatus>,
+    pub fallback: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ZoneServerStatus {
+    pub address: String,
+    /// Asked through the overlay, rather than the underlying network.
+    pub overlay: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LeftOutStatus {
+    pub zones: Vec<String>,
+    pub reason: String,
+}
+
+/// The resolver's queries since the start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DnsCounters {
+    /// Queries that came in (those it answers itself, e.g. malformed ones,
+    /// left out).
+    pub queries: u64,
+    /// Answered with a zone's server's reply.
+    pub zone_answers: u64,
+    /// Answered with the underlying network's resolvers' reply (fallbacks
+    /// included).
+    pub upstream_answers: u64,
+    /// Answered with SERVFAIL: nobody answered in time, or too many
+    /// queries waited.
+    pub servfail: u64,
+    /// Replies of zones' servers that passed the query on to the next
+    /// (REFUSED, SERVFAIL, a referral).
+    pub passed_on: u64,
+    /// Zones' servers that didn't answer in time, or couldn't be asked
+    /// (e.g. a TCP connection that failed).
+    pub silent: u64,
+    /// Queries for a zone that went to the underlying network's resolvers
+    /// after its servers (`fallback`).
+    pub fallbacks: u64,
 }
 
 /// An enrolled node's enrollment, from its bundle.
