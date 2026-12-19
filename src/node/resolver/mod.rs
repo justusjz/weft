@@ -21,6 +21,7 @@ use crate::{controlplane::hosts::DnsReply, dataplane::tun::TunDevice, util::pref
 
 pub(crate) mod query;
 mod stack;
+mod tcp;
 pub mod zones;
 
 use query::{NotForwarded, Query, RCODE_SERVFAIL};
@@ -142,7 +143,7 @@ pub fn upstream() -> (Asking, Upstream) {
 }
 
 /// How long each of a zone's servers gets to answer, before the next one
-/// is asked (or the underlying network's resolvers).
+/// is asked (or the underlying network's resolvers); over TCP, `tcp::TRY`.
 const ZONE_TRY: Duration = Duration::from_secs(1);
 
 /// A query waiting for its answer.
@@ -162,13 +163,25 @@ enum Stage {
     /// The underlying network's resolvers.
     Upstream,
     /// The `server`th server of the `forward`th forward, under our `id`,
-    /// until `until`.
+    /// until `until`; over TCP if `tcp` (as the client asked).
     Zone {
         forward: usize,
         server: usize,
         id: u16,
         until: Instant,
+        tcp: bool,
     },
+}
+
+/// A query for a zone's server, to send.
+struct Out {
+    /// The waiting query's.
+    key: u64,
+    server: SocketAddr,
+    id: u16,
+    msg: Vec<u8>,
+    until: Instant,
+    tcp: bool,
 }
 
 /// The zones' servers (see `zones`): what to send them, and the sockets
@@ -232,6 +245,7 @@ pub fn run(
     let _ = SystemRandom::new().fill(&mut seed);
     let mut stack = Stack::new(addresses, mtu, u64::from_ne_bytes(seed));
     let mut resolver = Resolver::new(upstream, forwards);
+    let mut tcp = tcp::Pool::new();
     loop {
         let now = Instant::now();
         let smol = smoltcp::time::Instant::now();
@@ -244,12 +258,26 @@ pub fn run(
         while let Ok(reply) = zone_replies.try_recv() {
             resolver.zone_reply(&mut stack, reply.from, &reply.msg, now);
         }
+        while let Ok(done) = tcp.done.try_recv() {
+            resolver.tcp_reply(&mut stack, done, now);
+        }
         resolver.expire(&mut stack, now);
         // what can't go fails over to the next at once
         while !resolver.zone_out.is_empty() {
-            for (key, server, msg) in std::mem::take(&mut resolver.zone_out) {
-                if !zone_sockets.send(server, &msg) {
-                    resolver.next(&mut stack, key, now);
+            for out in std::mem::take(&mut resolver.zone_out) {
+                let sent = if out.tcp {
+                    tcp.send(tcp::Job {
+                        key: out.key,
+                        id: out.id,
+                        server: out.server,
+                        msg: out.msg,
+                        until: out.until,
+                    })
+                } else {
+                    zone_sockets.send(out.server, &out.msg)
+                };
+                if !sent {
+                    resolver.next(&mut stack, out.key, now);
                 }
             }
         }
@@ -289,6 +317,11 @@ pub fn run(
                     resolver.zone_reply(&mut stack, reply.from, &reply.msg, Instant::now());
                 }
             }
+            recv(tcp.done) -> done => {
+                if let Ok(done) = done {
+                    resolver.tcp_reply(&mut stack, done, Instant::now());
+                }
+            }
             recv(quit) -> _ => return,
             recv(timer) -> _ => {}
         }
@@ -302,11 +335,11 @@ struct Resolver {
     routes: Routes,
     waiting: HashMap<u64, Waiting>,
     next_id: u64,
-    /// Queries waiting for zones' servers, by the server and our ID.
+    /// Queries waiting for zones' servers over UDP, by the server and our
+    /// ID.
     zone_ids: HashMap<(SocketAddr, u16), u64>,
-    /// Queries to send to zones' servers: for which waiting query, where,
-    /// and what.
-    zone_out: Vec<(u64, SocketAddr, Vec<u8>)>,
+    /// Queries to send to zones' servers.
+    zone_out: Vec<Out>,
     random: SystemRandom,
 }
 
@@ -385,7 +418,7 @@ impl Resolver {
         server: usize,
         now: Instant,
     ) {
-        let address = SocketAddr::new(self.forwards[forward].servers[server], 53);
+        let address = self.server_address(forward, server);
         let Some(id) = self.random_id(address) else {
             self.answer(stack, (key, None));
             return;
@@ -393,15 +426,32 @@ impl Resolver {
         let Some(waiting) = self.waiting.get_mut(&key) else {
             return;
         };
+        // a reply over TCP comes on its own connection: no ID to look up
+        let tcp = matches!(waiting.from, From::Tcp(_));
+        let until = now + if tcp { tcp::TRY } else { ZONE_TRY };
         waiting.stage = Stage::Zone {
             forward,
             server,
             id,
-            until: now + ZONE_TRY,
+            until,
+            tcp,
         };
-        self.zone_ids.insert((address, id), key);
-        self.zone_out
-            .push((key, address, waiting.query.upstream(id)));
+        if !tcp {
+            self.zone_ids.insert((address, id), key);
+        }
+        self.zone_out.push(Out {
+            key,
+            server: address,
+            id,
+            msg: waiting.query.upstream(id),
+            until,
+            tcp,
+        });
+    }
+
+    /// The address of the `server`th server of the `forward`th forward.
+    fn server_address(&self, forward: usize, server: usize) -> SocketAddr {
+        SocketAddr::new(self.forwards[forward].servers[server], 53)
     }
 
     /// A query ID for `server` that no waiting query has.
@@ -433,8 +483,8 @@ impl Resolver {
         else {
             return;
         };
+        let address = self.server_address(forward, server);
         let forward_entry = &self.forwards[forward];
-        let address = SocketAddr::new(forward_entry.servers[server], 53);
         self.zone_ids.remove(&(address, id));
         if server + 1 < forward_entry.servers.len() {
             self.try_server(stack, key, forward, server + 1, now);
@@ -463,13 +513,48 @@ impl Resolver {
         let Some(reply) = waiting.query.reply(msg, id) else {
             return;
         };
+        self.server_reply(stack, key, reply, now);
+    }
+
+    /// A zone's server's reply over TCP (`None`: it failed), if the query
+    /// still waits for it.
+    fn tcp_reply(&mut self, stack: &mut Stack, done: tcp::Done, now: Instant) {
+        let Some(waiting) = self.waiting.get(&done.key) else {
+            return;
+        };
+        let Stage::Zone {
+            forward,
+            server,
+            id,
+            tcp: true,
+            ..
+        } = waiting.stage
+        else {
+            return;
+        };
+        // or a late reply to an earlier attempt
+        if (self.server_address(forward, server), id) != (done.server, done.id) {
+            return;
+        }
+        // a broken reply ends the connection, like a failure
+        match done
+            .reply
+            .and_then(|msg| waiting.query.reply(&msg, done.id))
+        {
+            Some(reply) => self.server_reply(stack, done.key, reply, now),
+            None => self.next(stack, done.key, now),
+        }
+    }
+
+    /// A zone's server's reply to the waiting query `key`: the answer, or
+    /// on to the next.
+    fn server_reply(&mut self, stack: &mut Stack, key: u64, reply: query::Reply, now: Instant) {
         match reply.fallback {
-            None => {
-                self.zone_ids.remove(&(from, id));
-                self.finish(stack, key, Some(reply.msg));
-            }
+            None => self.finish(stack, key, Some(reply.msg)),
             Some(_) => {
-                waiting.last = Some(reply.msg);
+                if let Some(waiting) = self.waiting.get_mut(&key) {
+                    waiting.last = Some(reply.msg);
+                }
                 self.next(stack, key, now);
             }
         }
@@ -504,7 +589,7 @@ impl Resolver {
             ..
         } = stage
         {
-            let address = SocketAddr::new(self.forwards[forward].servers[server], 53);
+            let address = self.server_address(forward, server);
             self.zone_ids.remove(&(address, id));
         }
         let reply = match reply {
@@ -737,7 +822,10 @@ mod tests {
     fn sent(r: &mut Resolver) -> Vec<(SocketAddr, Vec<u8>)> {
         std::mem::take(&mut r.zone_out)
             .into_iter()
-            .map(|(_, server, msg)| (server, msg))
+            .map(|out| {
+                assert!(!out.tcp);
+                (out.server, out.msg)
+            })
             .collect()
     }
 
@@ -802,6 +890,60 @@ mod tests {
         let answer = zone_answer(&q, 0, false);
         r.answer(&mut stack, (ask.id, Some(answer.clone())));
         assert_eq!(replies(&mut stack), vec![answer]);
+    }
+
+    #[test]
+    fn tcp_queries_go_over_tcp() {
+        let forwards = [forward(&["corp"], &["192.0.2.53", "192.0.2.54"], true)];
+        let (mut stack, mut r, upstream) = with_forwards(&forwards);
+        let q = query(0x1234, "x.corp", None);
+        let now = Instant::now();
+        let incoming = |msg: &[u8]| Incoming {
+            msg: msg.to_vec(),
+            from: From::Tcp(1),
+        };
+        r.ask(&mut stack, incoming(&q), now);
+        let first = r.zone_out.remove(0);
+        assert!(first.tcp && r.zone_ids.is_empty());
+        assert_eq!(first.until, now + tcp::TRY);
+        // the first fails: the second at once
+        let failed = tcp::Done {
+            key: first.key,
+            id: first.id,
+            server: first.server,
+            reply: None,
+        };
+        r.tcp_reply(&mut stack, failed, now);
+        let second = r.zone_out.remove(0);
+        assert_eq!(second.server, OTHER_SERVER.parse().unwrap());
+        // a late reply from the first doesn't count
+        let late = tcp::Done {
+            key: first.key,
+            id: second.id,
+            server: first.server,
+            reply: Some(zone_answer(&second.msg, 0, false)),
+        };
+        r.tcp_reply(&mut stack, late, now);
+        assert_eq!(r.waiting.len(), 1);
+        // the second's answer is the answer (large, and not truncated)
+        let mut answer = zone_answer(&second.msg, 0, false);
+        answer.extend([0; 1000]);
+        let done = tcp::Done {
+            key: second.key,
+            id: second.id,
+            server: second.server,
+            reply: Some(answer),
+        };
+        r.tcp_reply(&mut stack, done, now);
+        assert!(r.waiting.is_empty());
+        assert!(upstream.queries.try_recv().is_err());
+        // silence over TCP: the next after tcp::TRY
+        r.ask(&mut stack, incoming(&q), now);
+        r.zone_out.clear();
+        r.expire(&mut stack, now + ZONE_TRY);
+        assert!(r.zone_out.is_empty());
+        r.expire(&mut stack, now + tcp::TRY);
+        assert_eq!(r.zone_out.remove(0).server, OTHER_SERVER.parse().unwrap());
     }
 
     #[test]

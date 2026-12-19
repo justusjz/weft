@@ -481,7 +481,10 @@ names without a trailing dot, internationalized ones as A-labels (`xn--...`); a 
 like `internal` is fine, the root isn't. At most 16 `[[dns.forward]]` entries, 64 zones in all
 and 4 servers per entry; each zone may appear only once. The settings need `resolver = true`.
 
-The servers are asked in turn, over UDP, each for 1 second at most. A reply that refuses
+The servers are asked in turn, over the transport the application used: queries over UDP go
+over UDP, each server getting 1 second at most (a truncated answer goes to the application as
+it is, for it to ask again over TCP); queries over TCP over TCP, with a connection per query,
+each server getting 2 seconds at most, and at most 16 such queries at once. A reply that refuses
 (REFUSED), fails (SERVFAIL) or refers elsewhere (a delegation instead of an answer) moves on to
 the next server; any other reply, including "no such name" and truncated ones, is the answer,
 and goes to the application with its own query ID and spelling of the name. Once every server
