@@ -85,6 +85,18 @@ impl TunDevice {
     }
 }
 
+impl TunDevice {
+    /// Write one plain IP packet, checksums complete (e.g. the resolver's
+    /// answers); `false` if the system rejected it.
+    pub fn write_packet(&self, packet: &[u8]) -> bool {
+        if self.vnet_hdr {
+            self.device.write(&[&[0; VIRTIO_NET_HDR_LEN], packet])
+        } else {
+            self.device.write(&[packet])
+        }
+    }
+}
+
 /// The superpackets a device takes, from how it was created.
 #[cfg_attr(target_os = "android", allow(dead_code))]
 fn offload(vnet_hdr: bool, udp_offload: bool) -> TunOffload {

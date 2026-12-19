@@ -9,9 +9,16 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use crossbeam_channel::{Receiver, select};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use crossbeam_channel::{Receiver, after, never, select};
 
-use crate::util::prefix::Prefix;
+use crate::{dataplane::tun::TunDevice, util::prefix::Prefix};
+
+mod query;
+mod stack;
+
+use query::{NotForwarded, Query, RCODE_SERVFAIL};
+use stack::{Datagram, Stack};
 
 /// The resolver's IPv6 address: in a unique local prefix of its own
 /// (random global ID 98fb495e44, RFC 4193), so that it collides with no
@@ -49,18 +56,63 @@ pub fn addresses(addresses: &[Prefix], routes: &[Prefix]) -> Result<Vec<IpAddr>,
 }
 
 /// The resolver's thread: takes its packets from the send path (see
-/// `dataplane::resolver`), until `quit` closes.
-pub fn run(packets: Receiver<Vec<u8>>, quit: Receiver<()>) {
+/// `dataplane::resolver`) into its stack, on its `addresses`, and writes
+/// what it answers into `device` (with `mtu`), until `quit` closes.
+pub fn run(
+    addresses: &[IpAddr],
+    mtu: u16,
+    device: &TunDevice,
+    packets: Receiver<Vec<u8>>,
+    quit: Receiver<()>,
+) {
+    let mut seed = [0; 8];
+    // only for TCP's initial sequence numbers and ports
+    let _ = SystemRandom::new().fill(&mut seed);
+    let mut stack = Stack::new(addresses, mtu, u64::from_ne_bytes(seed));
     loop {
+        let now = smoltcp::time::Instant::now();
+        let queries = stack.poll(now);
+        if !queries.is_empty() {
+            for query in queries {
+                answer(&mut stack, query);
+            }
+            // send the answers
+            stack.poll(now);
+        }
+        for packet in stack.output() {
+            // e.g. the system's queue is full: the application asks again
+            device.write_packet(&packet);
+        }
+        let timer = match stack.poll_delay(smoltcp::time::Instant::now()) {
+            Some(delay) => after(delay.into()),
+            None => never(),
+        };
         select! {
-            recv(packets) -> packet => match packet {
-                // nothing answers yet
-                Ok(packet) => log::debug!(len = packet.len(); "a packet for the resolver"),
-                Err(_) => return,
-            },
+            recv(packets) -> packet => {
+                let Ok(packet) = packet else { return };
+                stack.input(packet);
+                // and whatever else is there
+                while let Ok(packet) = packets.try_recv() {
+                    if !stack.input(packet) {
+                        break;
+                    }
+                }
+            }
             recv(quit) -> _ => return,
+            recv(timer) -> _ => {}
         }
     }
+}
+
+/// Answer a query that came in over UDP. Nothing goes upstream yet: every
+/// query fails (SERVFAIL).
+fn answer(stack: &mut Stack, Datagram { msg, meta }: Datagram) {
+    let reply = match Query::parse(&msg) {
+        Ok(query) => query.error(RCODE_SERVFAIL),
+        Err(NotForwarded::Reply(reply)) => reply,
+        Err(NotForwarded::Drop) => return,
+    };
+    stack.reply(&reply, meta);
 }
 
 #[cfg(test)]

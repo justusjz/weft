@@ -648,9 +648,12 @@ impl Prepared {
 
                 if !resolver.is_empty() {
                     let quit = quit_rx.clone();
+                    let (resolver, device, mtu) = (&resolver, &devices[0], config.mtu);
                     thread::Builder::new()
                         .name("resolver".into())
-                        .spawn_scoped(scope, move || super::resolver::run(resolver_rx, quit))?;
+                        .spawn_scoped(scope, move || {
+                            super::resolver::run(resolver, mtu, device, resolver_rx, quit)
+                        })?;
                 }
                 // without a DNS client, the channel closes right away
                 let lookups: Option<Box<dyn Lookups>> = match dns {

@@ -24,6 +24,7 @@ portable-atomic = "1.15.0"
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum", "tls12"] }
 serde = { version = "1.0.230", features = ["derive"] }
 slh-dsa = { version = "0.2.0", features = ["zeroize"] }
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-udp", "socket-tcp"] }
 toml = "1.2.3"
 ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider"] }
 zeroize = "1.9.2"

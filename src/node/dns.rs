@@ -55,7 +55,7 @@ const LOWERCASE_FOR: Duration = Duration::from_secs(3600);
 const TYPE_A: u16 = 1;
 const TYPE_CNAME: u16 = 5;
 const TYPE_AAAA: u16 = 28;
-const TYPE_OPT: u16 = 41;
+pub(crate) const TYPE_OPT: u16 = 41;
 const CLASS_IN: u16 = 1;
 
 /// Whether `name` is a host name we look up: labels of letters, digits,
@@ -232,7 +232,7 @@ fn read_name(msg: &[u8], pos: usize) -> Option<(Vec<u8>, usize)> {
 }
 
 /// `read_name`, keeping the case if `lower` is false.
-fn read_name_as(msg: &[u8], pos: usize, lower: bool) -> Option<(Vec<u8>, usize)> {
+pub(crate) fn read_name_as(msg: &[u8], pos: usize, lower: bool) -> Option<(Vec<u8>, usize)> {
     let mut name = Vec::new();
     let mut at = pos;
     let mut end = None;
