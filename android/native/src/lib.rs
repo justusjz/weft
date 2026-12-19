@@ -33,6 +33,7 @@
 
 use std::{
     collections::HashMap,
+    ffi::c_void,
     io,
     net::{IpAddr, SocketAddr},
     os::fd::{FromRawFd, OwnedFd},
@@ -863,11 +864,25 @@ pub extern "system" fn Java_dev_nefario_weft_Weft_reauthCode<'caller>(
     })
 }
 
+/// When the library is loaded: logging, and panics, before any call.
+#[unsafe(no_mangle)]
+pub extern "system" fn JNI_OnLoad(_vm: *mut jni::sys::JavaVM, _reserved: *mut c_void) -> jint {
+    init_logging();
+    jni::sys::JNI_VERSION_1_6
+}
+
 fn init_logging() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         let _ = log::set_logger(&logcat::Logcat);
         log::set_max_level(log::LevelFilter::Info);
+        // a panic ends the process (panic = "abort"): say why in logcat
+        // first, where Android's stderr (/dev/null) would lose it
+        let default = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            logcat::panicked(info);
+            default(info);
+        }));
     });
 }
 
@@ -913,6 +928,16 @@ mod logcat {
         }
 
         fn flush(&self) {}
+    }
+
+    /// A panic, as a fatal line: the thread, where, and its message.
+    pub fn panicked(info: &std::panic::PanicHookInfo) {
+        let thread = std::thread::current();
+        let text = format!("thread '{}' {info}", thread.name().unwrap_or("<unnamed>"));
+        // ANDROID_LOG_FATAL; a NUL in the message would end it early
+        if let Ok(text) = CString::new(text.replace('\0', "\\0")) {
+            write(7, &text);
+        }
     }
 
     #[cfg(target_os = "android")]
