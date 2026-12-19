@@ -10,6 +10,12 @@ Android 10 or newer.
   over the underlying network.
 - `native/`: the JNI bridge, a Rust library on top of the `weft` crate.
 
+A bug in Weft (a panic) ends the process it happens in, the app's or the
+VPN service's, at once. Before that, Weft writes why to a file in the app's
+private storage, and the app shows it, at its next start or, for the VPN
+service, right away, for the user to copy into a bug report; the same goes
+to logcat (tag `weft`).
+
 ## Profiles
 
 A profile is an ordinary Weft configuration, with `certificate`, `key`, `ca`

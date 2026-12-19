@@ -37,8 +37,9 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     os::fd::{FromRawFd, OwnedFd},
+    path::PathBuf,
     sync::{
-        Arc, Mutex, Once,
+        Arc, Mutex, Once, OnceLock,
         atomic::{AtomicI64, Ordering},
     },
 };
@@ -880,10 +881,52 @@ fn init_logging() {
         // first, where Android's stderr (/dev/null) would lose it
         let default = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            logcat::panicked(info);
+            let text = panic_text(info);
+            logcat::panicked(&text);
+            write_crash(&text);
             default(info);
         }));
     });
+}
+
+/// A panic: Weft's version, the thread, where, and its message.
+fn panic_text(info: &std::panic::PanicHookInfo) -> String {
+    let thread = std::thread::current();
+    format!(
+        "Weft {}: thread '{}' {info}",
+        env!("CARGO_PKG_VERSION"),
+        thread.name().unwrap_or("<unnamed>")
+    )
+}
+
+/// Where this process writes a panic for the app to show (see `crashFile`).
+static CRASH_FILE: OnceLock<PathBuf> = OnceLock::new();
+
+/// A panic, into the crash file if there is one: into a temporary file
+/// first, so that the app (watching the directory) never reads half of it.
+fn write_crash(text: &str) {
+    let Some(path) = CRASH_FILE.get() else {
+        return;
+    };
+    let mut temporary = path.clone().into_os_string();
+    temporary.push(".tmp");
+    if std::fs::write(&temporary, text).is_ok() {
+        let _ = std::fs::rename(&temporary, path);
+    }
+}
+
+/// `crashFile(path: String)`: where this process writes a panic, before it
+/// ends, for the app to show; once, at its start.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_nefario_weft_Weft_crashFile<'caller>(
+    mut unowned: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    path: JString<'caller>,
+) {
+    throwing(&mut unowned, |env| {
+        let _ = CRASH_FILE.set(PathBuf::from(string(env, &path)?));
+        Ok(())
+    })
 }
 
 /// A logger for logcat, with the lines Weft logs elsewhere (without the
@@ -930,10 +973,8 @@ mod logcat {
         fn flush(&self) {}
     }
 
-    /// A panic, as a fatal line: the thread, where, and its message.
-    pub fn panicked(info: &std::panic::PanicHookInfo) {
-        let thread = std::thread::current();
-        let text = format!("thread '{}' {info}", thread.name().unwrap_or("<unnamed>"));
+    /// A panic (see `panic_text`), as fatal lines.
+    pub fn panicked(text: &str) {
         // ANDROID_LOG_FATAL; a NUL in the message would end it early
         if let Ok(text) = CString::new(text.replace('\0', "\\0")) {
             write(7, &text);

@@ -42,6 +42,12 @@ object Weft {
      */
     external fun await(handle: Long): String?
 
+    /**
+     * Where this process writes why Weft ended it (a bug: a panic), for
+     * the app to show (see [Crashes]). Once, when the process starts.
+     */
+    external fun crashFile(path: String)
+
     /** What an invite (weft://enroll?...) says; throws IllegalArgumentException if it's invalid. */
     external fun readInvite(invite: String): InviteInfo
 

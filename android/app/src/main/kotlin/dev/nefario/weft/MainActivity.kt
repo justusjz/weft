@@ -112,6 +112,8 @@ private fun App(profiles: Profiles, invite: String?, inviteShown: () -> Unit) {
     var signingIn by remember { mutableStateOf<Profile?>(null) }
     /** Bumped when a profile's files may have changed (notices, signing in). */
     var changes by remember { mutableStateOf(0) }
+    /** Why Weft ended a process of the app, not yet shown. */
+    var crashes by remember { mutableStateOf(Crashes.read(context)) }
 
     LaunchedEffect(invite) {
         if (invite != null) {
@@ -132,6 +134,14 @@ private fun App(profiles: Profiles, invite: String?, inviteShown: () -> Unit) {
         )
         state = State.read(context)
         onDispose { context.unregisterReceiver(receiver) }
+    }
+
+    // the VPN service's process ending while the app is open
+    DisposableEffect(Unit) {
+        val observer = Crashes.watch(context) {
+            context.mainExecutor.execute { crashes = Crashes.read(context) }
+        }
+        onDispose { observer.stopWatching() }
     }
 
     val import = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -255,6 +265,29 @@ private fun App(profiles: Profiles, invite: String?, inviteShown: () -> Unit) {
             onDismissRequest = { message = null },
             confirmButton = { TextButton(onClick = { message = null }) { Text(stringResource(R.string.ok)) } },
             text = { Text(it) },
+        )
+    }
+    crashes.firstOrNull()?.let { crash ->
+        val seen = {
+            crash.file.delete()
+            crashes = Crashes.read(context)
+        }
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text(stringResource(R.string.crash_title)) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(stringResource(if (crash.vpn) R.string.crash_vpn else R.string.crash_app))
+                    SelectionContainer { Text(crash.text, style = MaterialTheme.typography.bodySmall) }
+                }
+            },
+            confirmButton = { TextButton(onClick = seen) { Text(stringResource(R.string.ok)) } },
+            dismissButton = {
+                TextButton(onClick = {
+                    context.getSystemService(ClipboardManager::class.java)
+                        .setPrimaryClip(ClipData.newPlainText("Weft crash", crash.text))
+                }) { Text(stringResource(R.string.copy)) }
+            },
         )
     }
     deleting?.let { profile ->

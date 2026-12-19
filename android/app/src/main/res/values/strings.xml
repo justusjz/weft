@@ -67,4 +67,8 @@
     <string name="close">Close</string>
     <string name="signed_in_again">Signed in again.</string>
     <string name="copy_link">Copy the link</string>
+    <string name="copy">Copy</string>
+    <string name="crash_title">Weft crashed</string>
+    <string name="crash_app">A bug in Weft ended the app. Please report it at github.com/justusjz/weft/issues, with this message (it may contain addresses or names from your network):</string>
+    <string name="crash_vpn">A bug in Weft ended the VPN. Please report it at github.com/justusjz/weft/issues, with this message (it may contain addresses or names from your network):</string>
 </resources>
