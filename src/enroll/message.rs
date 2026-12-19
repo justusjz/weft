@@ -18,7 +18,13 @@ use crate::{
         cert::{Blocklist, CertError, Certificate, Tbs, TrustAnchor, TrustAnchors},
         sign::{Fingerprint, PublicKey, SigningKey},
     },
-    node::config::HostAddr,
+    node::{
+        config::HostAddr,
+        resolver::{
+            self,
+            zones::{self, Forward},
+        },
+    },
     util::{
         cbor::{Fields, Value},
         prefix::Prefix,
@@ -47,6 +53,8 @@ const MAX_TEXT: usize = 1024;
 pub const MAX_CAS: usize = 16;
 pub const MAX_ADDRESSES: usize = 8;
 pub const MAX_HOSTS: usize = 64;
+/// The longest zone name in `dns` (checked further by `zones::validate`).
+const MAX_ZONE_LEN: usize = 253;
 pub const MAX_ENDPOINTS: usize = 8;
 pub const MAX_BLOCKED: usize = 65_536;
 const MAX_NOTICES: usize = 16;
@@ -550,6 +558,10 @@ pub struct Network {
     /// `websocket` field, not in `endpoints`, which nodes up to 0.2.0 check
     /// for UDP addresses only.
     pub hosts: Vec<(Ipv6Addr, Vec<String>)>,
+    /// Split DNS: zones with servers of their own, in the form and limits
+    /// of `[[dns.forward]]` (see `zones::validate`); empty if none. What a
+    /// device uses of them is its own decision (see `node::config`).
+    pub dns_forward: Vec<Forward>,
     pub renew_after: u64,
     pub poll_interval: u64,
 }
@@ -886,6 +898,31 @@ fn encode_bundle(bundle: &Bundle, issuer: &Fingerprint) -> Vec<u8> {
                 });
                 fields.push(("hosts", Value::Array(hosts.collect())));
             }
+            if !n.dns_forward.is_empty() {
+                let forward = n.dns_forward.iter().map(|f| {
+                    let zones = f.zones.iter().map(|z| Value::from(z.as_str()));
+                    let servers = f.servers.iter().map(|s| {
+                        let mapped = match s {
+                            IpAddr::V4(v4) => v4.to_ipv6_mapped(),
+                            IpAddr::V6(v6) => *v6,
+                        };
+                        Value::from(mapped.octets().to_vec())
+                    });
+                    let mut fields = vec![
+                        ("zones", Value::Array(zones.collect())),
+                        ("servers", Value::Array(servers.collect())),
+                    ];
+                    // true by default
+                    if !f.fallback {
+                        fields.push(("fallback", Value::Bool(false)));
+                    }
+                    Value::map(fields)
+                });
+                fields.push((
+                    "dns",
+                    Value::map([("forward", Value::Array(forward.collect()))]),
+                ));
+            }
             fields.push(("renew_after", n.renew_after.into()));
             fields.push(("poll_interval", n.poll_interval.into()));
         }
@@ -1004,6 +1041,25 @@ fn decode_network(f: &Fields) -> Option<Network> {
         }
         Some((address(h.get("address")?)?, endpoints))
     })?;
+    let dns_forward = optional(f, "dns", |v| {
+        let d = v.fields()?;
+        let forward = list(&d, "forward", zones::MAX_FORWARDS, |v| {
+            let f = v.fields()?;
+            Some(Forward {
+                zones: list(&f, "zones", zones::MAX_ZONES, |z| {
+                    bounded_text(z, MAX_ZONE_LEN)
+                })?,
+                servers: list(&f, "servers", zones::MAX_SERVERS, |a| {
+                    Some(IpAddr::V6(address(a)?).to_canonical())
+                })?,
+                fallback: optional(&f, "fallback", Value::as_bool)?.unwrap_or(true),
+            })
+        })?;
+        let resolvers = [IpAddr::V6(resolver::IPV6), IpAddr::V4(resolver::IPV4)];
+        zones::validate(&forward, &resolvers).ok()?;
+        Some(forward)
+    })?
+    .unwrap_or_default();
     Some(Network {
         certificate,
         cas,
@@ -1011,6 +1067,7 @@ fn decode_network(f: &Fields) -> Option<Network> {
         lighthouses: list(f, "lighthouses", MAX_ADDRESSES, address)?,
         relays: list(f, "relays", MAX_ADDRESSES, address)?,
         hosts,
+        dns_forward,
         renew_after: f.get("renew_after")?.as_uint()?,
         poll_interval: f.get("poll_interval")?.as_uint()?,
     })
@@ -1299,6 +1356,7 @@ mod tests {
                     "fd00::1".parse().unwrap(),
                     vec!["192.0.2.1:4242".into(), "lh.example.org:4242".into()],
                 )],
+                dns_forward: Vec::new(),
                 renew_after: 1500,
                 poll_interval: 3600,
             }),
@@ -1502,6 +1560,33 @@ mod tests {
             ..expect(&cas, &keys)
         };
         assert_eq!(decoded.check(&late), Ok(()));
+    }
+
+    #[test]
+    fn bundles_carry_split_dns() {
+        let (ca_key, anchor) = ca();
+        let key = SigningKey::generate();
+        let mut b = bundle(&ca_key, &anchor, key.public_key(), 5);
+        let forward = vec![
+            Forward {
+                zones: vec!["corp.example".into(), "internal".into()],
+                servers: vec!["fd00::10".parse().unwrap(), "10.1.0.53".parse().unwrap()],
+                fallback: true,
+            },
+            Forward {
+                zones: vec!["lab".into()],
+                servers: vec!["fd00::11".parse().unwrap()],
+                fallback: false,
+            },
+        ];
+        b.network.as_mut().unwrap().dns_forward = forward.clone();
+        let issued = SignedBundle::issue(b, &ca_key).unwrap();
+        let decoded = SignedBundle::decode(issued.as_bytes()).unwrap();
+        // IPv4 travels IPv4-mapped, and comes back as IPv4
+        assert_eq!(
+            decoded.bundle().network.as_ref().unwrap().dns_forward,
+            forward
+        );
     }
 
     /// A WebSocket URL travels in its own field, so that nodes that only
@@ -1817,6 +1902,41 @@ mod tests {
             resign(&set("lighthouses", too_many)),
             Err(BundleError::Malformed)
         );
+        // split DNS: in the configuration's form and limits, or the bundle
+        // is malformed
+        let dns = |zones: Vec<&'static str>, servers: Vec<[u8; 16]>| {
+            let zones = Value::Array(zones.into_iter().map(Value::from).collect());
+            let servers = Value::Array(servers.into_iter().map(|s| s.to_vec().into()).collect());
+            Value::map([(
+                "forward",
+                Value::Array(vec![Value::map([("zones", zones), ("servers", servers)])]),
+            )])
+        };
+        let server = "fd00::10".parse::<Ipv6Addr>().unwrap().octets();
+        let resolver = super::resolver::IPV4.to_ipv6_mapped().octets();
+        assert_eq!(resign(&set("dns", dns(vec!["corp"], vec![server]))), Ok(()));
+        for broken in [
+            dns(vec![], vec![server]),
+            dns(vec!["corp"], vec![]),
+            dns(vec!["Corp"], vec![server]),
+            dns(vec!["corp."], vec![server]),
+            dns(vec!["corp", "corp"], vec![server]),
+            dns(vec!["corp"], vec![server; 2]),
+            dns(vec!["corp"], vec![server; 5]),
+            dns(vec!["corp"], vec![resolver]),
+            Value::map([("forward", 1u64.into())]),
+            // a server that isn't 16 bytes
+            Value::map([(
+                "forward",
+                Value::Array(vec![Value::map([
+                    ("zones", Value::Array(vec!["corp".into()])),
+                    ("servers", Value::Array(vec![vec![10u8, 0, 0, 1].into()])),
+                ])]),
+            )]),
+            1u64.into(),
+        ] {
+            assert_eq!(resign(&set("dns", broken)), Err(BundleError::Malformed));
+        }
         let bad_endpoint = Value::Array(vec![Value::map([
             ("address", vec![0u8; 16].into()),
             ("endpoints", Value::Array(vec!["not an endpoint".into()])),

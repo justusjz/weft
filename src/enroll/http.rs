@@ -481,6 +481,7 @@ mod tests {
             lighthouses: vec![],
             relays: vec![],
             hosts: vec![],
+            dns_forward: Vec::new(),
             blocked: vec![],
         };
         let mut server = Server::new(settings, ca, Allow);

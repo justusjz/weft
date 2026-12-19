@@ -934,6 +934,7 @@ impl Node {
                 "[dns] resolver",
                 config.dns.resolver != running.dns.resolver,
             ),
+            ("[[dns.forward]]", config.dns.forward != running.dns.forward),
             (
                 "routes",
                 self.fixed_device && config.routes != running.routes,

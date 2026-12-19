@@ -504,6 +504,7 @@ mod tests {
                     lighthouses: vec!["fd00::1".parse().unwrap()],
                     relays: vec![],
                     hosts: vec![("fd00::1".parse().unwrap(), vec!["192.0.2.1:4242".into()])],
+                    dns_forward: Vec::new(),
                     poll_interval: 3600,
                     renew_after: u64::MAX / 4,
                 }),

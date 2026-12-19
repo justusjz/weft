@@ -224,6 +224,7 @@ Bundle {
     ? lighthouses: [bstr(16)],  // overlay addresses
     ? relays: [bstr(16)],       // overlay addresses
     ? hosts: [Host],
+    ? dns: DNS,                 // split DNS; absent if removed
     renew_after: uint,          // Unix seconds; absent if removed
     poll_interval: uint,        // seconds; absent if removed
     ? notices: [Notice],
@@ -244,6 +245,14 @@ Host {
     endpoints: [text],          // "192.0.2.1:4242", "[2001:db8::1]:4242", "weft.example.org:4242"
     ? websocket: text,          // "wss://weft.example.org/weft", for lighthouses and relays
 }
+DNS {
+    forward: [Forward],
+}
+Forward {
+    zones: [text],              // at least one
+    servers: [bstr(16)],        // at least one, port 53
+    ? fallback: bool,           // default true
+}
 Notice {
     id: uint,                   // increases with every notice for this device
     time: uint,                 // Unix seconds
@@ -257,7 +266,11 @@ everywhere on the wire (IPv4 as IPv4-mapped), and `endpoints` like the values in
 except WebSocket URLs, which go into `websocket` (nodes up to 0.2.0 reject URLs in `endpoints`, and
 ignore `websocket`). A
 bundle may contain at most 16 CAs, 8 lighthouses, 8 relays, 64 hosts with at most 8 endpoints
-each, 65,536 blocklist entries and 16 notices; anything else is malformed.
+each, 65,536 blocklist entries and 16 notices; anything else is malformed. `dns.forward` is the
+configuration's `[[dns.forward]]`, in its form and with its limits: at most 16 forwards, 64 zones
+in all and 4 servers each; zones lowercase, without a trailing dot, internationalized ones as
+A-labels, none twice; no server twice in a forward, and none at the resolver's addresses. A
+`dns` that breaks any of this makes the bundle malformed. Nodes up to 0.2.4 ignore `dns`.
 
 A device accepts a bundle only if:
 
@@ -286,6 +299,22 @@ Bundle expiry is independent of the certificate's: the certificate is renewed th
 
 `removed` means the server removed the device (or its user). The device stops its node, deletes
 its key, keeps the bundle to show why, and stops polling.
+
+### Split DNS
+
+A bundle's `dns.forward` adds zones to the device's own `[[dns.forward]]` (see "Split DNS" in
+[configuration.md](configuration.md)), and turns Weft's resolver on for them; so far only on
+Android, where the resolver runs, and other devices ignore them. What it uses is the device's
+own decision, as with routes: its own zones win over the bundle's, and it leaves out, with a
+warning, an entry whose server is one of its own addresses or is in the overlay without an address
+of its family, what goes beyond the limits together with its own zones, and all of them if an
+overlay network or route covers the resolver's addresses. These aren't reasons to refuse the
+bundle, which would hold back the rest, renewals included.
+
+So far the device takes the zones without asking its user. So whoever can sign bundles (the
+server, or anyone with its CA key) can send the queries for any name, `example.com` as well as
+`internal`, to a server of their choice, on devices that use the resolver. Asking the user to
+confirm zones is planned.
 
 Notices are messages for the user, e.g. "New device *Pixel 9* joined your account". A device
 shows each notice once, i.e. those with an `id` higher than any it has shown. A bundle carries

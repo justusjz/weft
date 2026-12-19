@@ -74,6 +74,8 @@ pub struct Settings {
     pub hosts: Vec<(Ipv6Addr, Vec<String>)>,
     /// Blocklist entries besides those of removed devices.
     pub blocked: Vec<BlockedEntry>,
+    /// Split DNS for the devices (see `Network::dns_forward`).
+    pub dns_forward: Vec<crate::node::resolver::zones::Forward>,
 }
 
 impl Settings {
@@ -97,7 +99,10 @@ impl Settings {
                 return Err(format!("{name}: {len} entries, at most {max}"));
             }
         }
-        Ok(())
+        // what devices take (the resolver's addresses aren't servers)
+        use crate::node::resolver::{IPV4, IPV6, zones};
+        zones::validate(&self.dns_forward, &[IPV6.into(), IPV4.into()])
+            .map_err(|e| format!("[[dns.forward]]: {e}"))
     }
 }
 
@@ -1354,6 +1359,7 @@ impl<D: Directory> Server<D> {
             lighthouses: self.settings.lighthouses.clone(),
             relays: self.settings.relays.clone(),
             hosts: self.settings.hosts.clone(),
+            dns_forward: self.settings.dns_forward.clone(),
             renew_after: renew_after(&device.certificate),
             poll_interval: self.settings.poll_interval,
         });
@@ -1529,6 +1535,7 @@ mod tests {
             relays: vec![],
             hosts: vec![("fd00::1".parse().unwrap(), vec!["192.0.2.1:4242".into()])],
             blocked: vec![],
+            dns_forward: Vec::new(),
         };
         (Server::new(settings, ca, Fake(true)), anchor)
     }

@@ -116,10 +116,21 @@ pub struct ServerConfig {
     /// Blocked certificates and keys, as in a node's `[[blocked]]`.
     #[serde(default)]
     pub blocked: Vec<crate::node::config::Blocked>,
+    /// Split DNS for the devices: `[[dns.forward]]`, as in a node's.
+    #[serde(default)]
+    pub dns: ServerDns,
     /// Signing users in with OpenID Connect (see `oidc`); without it,
     /// devices enroll with enrollment codes only.
     #[serde(default)]
     pub oidc: Option<OidcConfig>,
+}
+
+/// The server's `[dns]`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerDns {
+    #[serde(default)]
+    pub forward: Vec<crate::node::resolver::zones::Forward>,
 }
 
 fn default_admin() -> String {
@@ -259,6 +270,7 @@ impl ServerConfig {
                 .collect::<io::Result<_>>()?,
             hosts,
             blocked,
+            dns_forward: self.dns.forward.clone(),
         };
         settings.check().map_err(invalid)?;
         Ok((settings, key))

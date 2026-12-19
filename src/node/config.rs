@@ -1144,6 +1144,12 @@ impl Config {
             .collect();
         self.lighthouses = network.lighthouses.clone();
         self.relays = network.relays.clone();
+        // the resolver runs only on Android so far
+        self.add_bundle_zones(
+            &network.dns_forward,
+            &network.certificate.tbs().addresses,
+            cfg!(target_os = "android"),
+        );
         for (address, endpoints) in &network.hosts {
             let entries = self.hosts.entry(*address).or_default();
             for endpoint in endpoints {
@@ -1163,6 +1169,69 @@ impl Config {
             new_key,
         });
         Ok(())
+    }
+
+    /// Add the bundle's split-DNS zones (`forwards`) to our own, which win:
+    /// they turn the resolver on, where it's `supported`. Left out, with a
+    /// warning: zones we have ourselves, entries we can't use (a server
+    /// that's one of our `addresses`, or in the overlay without an address
+    /// of ours of its family), what doesn't fit into the limits anymore, and
+    /// all of them if the resolver can't run (an overlay network or route
+    /// covers its addresses).
+    fn add_bundle_zones(
+        &mut self,
+        forwards: &[crate::node::resolver::zones::Forward],
+        addresses: &[Prefix],
+        supported: bool,
+    ) {
+        use crate::node::resolver::{self, zones};
+        if forwards.is_empty() {
+            return;
+        }
+        if !supported {
+            log::debug!("the bundle's split-DNS zones are only used on Android so far");
+            return;
+        }
+        let routes: Vec<Prefix> = self.routes.iter().map(|r| r.prefix).collect();
+        if let Err(e) = resolver::addresses(addresses, &routes) {
+            log::warn!(error:% = e; "left out the bundle's split-DNS zones");
+            return;
+        }
+        let ours: Vec<String> = self
+            .dns
+            .forward
+            .iter()
+            .flat_map(|f| f.zones.clone())
+            .collect();
+        for forward in forwards {
+            let mut forward = forward.clone();
+            forward.zones.retain(|z| !ours.contains(z));
+            if forward.zones.is_empty() {
+                continue;
+            }
+            let zones = self
+                .dns
+                .forward
+                .iter()
+                .map(|f| f.zones.len())
+                .sum::<usize>();
+            let usable = if self.dns.forward.len() >= zones::MAX_FORWARDS
+                || zones + forward.zones.len() > zones::MAX_ZONES
+            {
+                Err("too many zones with the configuration's own".to_string())
+            } else {
+                resolver::overlay_servers(std::slice::from_ref(&forward), addresses, &routes)
+            };
+            match usable {
+                Ok(_) => {
+                    self.dns.forward.push(forward);
+                    self.dns.resolver = true;
+                }
+                Err(e) => {
+                    log::warn!(zones:? = forward.zones, error:% = e; "left out split-DNS zones of the bundle");
+                }
+            }
+        }
     }
 
     /// Whether the configuration itself holds a secret: an inline key or PSK.
@@ -1652,6 +1721,53 @@ ca = ["ca.crt"]
         assert!(parse("am_relay = true").is_ok());
         let e = parse("am_relay = true\nrelays = [\"fd00::5\"]").unwrap_err();
         assert!(e.contains("can't have relays"), "{e}");
+    }
+
+    #[test]
+    fn bundle_zones() {
+        use crate::node::resolver::zones::Forward;
+        let forward = |zones: &[&str], servers: &[&str]| Forward {
+            zones: zones.iter().map(|z| z.to_string()).collect(),
+            servers: servers.iter().map(|s| s.parse().unwrap()).collect(),
+            fallback: true,
+        };
+        let base = |dns: &str| {
+            Config::parse(&format!(
+                "listen = \"0.0.0.0:4242\"\ncertificate = \"a.crt\"\nkey = \"a.key\"\n\
+                 ca = [\"ca.crt\"]\n{dns}"
+            ))
+            .unwrap()
+        };
+        let ours = [Prefix::new("fd42::2".parse().unwrap(), 64).unwrap()];
+        let bundle = [
+            forward(&["corp", "lab"], &["fd42::53"]),
+            // not usable here: our own address
+            forward(&["own"], &["fd42::2"]),
+            forward(&["public"], &["192.0.2.53"]),
+        ];
+        // the profile's own zones win
+        let mut config = base(
+            "[dns]\nresolver = true\n[[dns.forward]]\nzones = [\"lab\"]\nservers = [\"192.0.2.1\"]\n",
+        );
+        config.add_bundle_zones(&bundle, &ours, true);
+        let zones: Vec<Vec<String>> = config.dns.forward.iter().map(|f| f.zones.clone()).collect();
+        assert_eq!(zones, [vec!["lab"], vec!["corp"], vec!["public"]]);
+        // they turn the resolver on
+        let mut config = base("");
+        config.add_bundle_zones(&bundle, &ours, true);
+        assert!(config.dns.resolver && config.dns.forward.len() == 2);
+        // where the resolver doesn't run, or can't: nothing
+        let mut config = base("");
+        config.add_bundle_zones(&bundle, &ours, false);
+        assert!(config.dns.forward.is_empty() && !config.dns.resolver);
+        let mut config = base("");
+        let covering = [Prefix::new("100.100.0.2".parse().unwrap(), 16).unwrap()];
+        config.add_bundle_zones(&bundle, &covering, true);
+        assert!(config.dns.forward.is_empty() && !config.dns.resolver);
+        // none usable: the resolver stays off
+        let mut config = base("");
+        config.add_bundle_zones(&bundle[1..2], &ours, true);
+        assert!(config.dns.forward.is_empty() && !config.dns.resolver);
     }
 
     #[test]

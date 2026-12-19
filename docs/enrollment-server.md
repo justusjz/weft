@@ -64,6 +64,7 @@ weft server run --config /etc/weft/server.toml
 | `lighthouses`, `relays` | none | The network's lighthouses and relays, for the devices' configuration |
 | `[hosts]` | none | Underlay addresses of the lighthouses and relays, as in a node's `[hosts]` |
 | `[[blocked]]` | none | Blocked certificates and keys, as in a node's `[[blocked]]`; the keys of removed devices are added by the server |
+| `[[dns.forward]]` | none | Split DNS for the devices: zones with servers of their own, as in a node's `[[dns.forward]]` (`zones`, `servers`, `fallback`), with its limits; Android devices turn their resolver on for them (see "Split DNS" in [enrollment.md](enrollment.md)) |
 | `[oidc]` | none | Signing in with an identity provider, see below |
 
 Durations are numbers with `s`, `m`, `h` or `d`, e.g. `90d` or `1h30m`. The configuration is read at startup;

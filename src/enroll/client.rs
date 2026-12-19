@@ -476,6 +476,7 @@ pub(crate) mod tests {
             lighthouses: vec![],
             relays: vec![],
             hosts: vec![],
+            dns_forward: Vec::new(),
             blocked: vec![],
         };
         let server = Server::new(settings, ca, Allow);

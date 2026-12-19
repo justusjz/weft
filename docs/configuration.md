@@ -479,7 +479,8 @@ port 53 instead of upstream; a name in several zones goes to the longest one, an
 a zone's own name go where its parent goes (the parent's servers have them). Zones are lowercase
 names without a trailing dot, internationalized ones as A-labels (`xn--...`); a single label
 like `internal` is fine, the root isn't. At most 16 `[[dns.forward]]` entries, 64 zones in all
-and 4 servers per entry; each zone may appear only once. The settings need `resolver = true`.
+and 4 servers per entry; each zone may appear only once. The settings need `resolver = true`. An enrolled device also gets zones from its server's bundles (see "Split DNS"
+in [enrollment.md](enrollment.md)), which add to its own and turn the resolver on.
 
 The servers are asked in turn, over the transport the application used: queries over UDP go
 over UDP, each server getting 1 second at most (a truncated answer goes to the application as

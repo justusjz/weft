@@ -326,6 +326,7 @@ mod tests {
                     lighthouses: vec![],
                     relays: vec![],
                     hosts: vec![],
+                    dns_forward: Vec::new(),
                     renew_after: 50,
                     poll_interval: 3600,
                 }),
