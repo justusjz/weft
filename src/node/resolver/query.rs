@@ -11,6 +11,7 @@ use crate::node::dns::{TYPE_OPT, read_name_as};
 pub const HEADER_LEN: usize = 12;
 
 const FLAG_QR: u16 = 0x8000;
+const FLAG_TC: u16 = 0x0200;
 const FLAG_RD: u16 = 0x0100;
 /// Recursion available: we answer whatever we're asked, through others.
 const FLAG_RA: u16 = 0x0080;
@@ -159,6 +160,26 @@ impl Query {
         })
     }
 
+    /// The client's ID.
+    pub fn id(&self) -> [u8; 2] {
+        [self.msg[0], self.msg[1]]
+    }
+
+    /// The most a UDP reply to this query may hold.
+    pub fn udp_size(&self) -> usize {
+        usize::from(
+            self.edns
+                .map_or(PLAIN_UDP_SIZE, |size| size.min(EDNS_UDP_SIZE)),
+        )
+    }
+
+    /// For a UDP reply that doesn't fit (`udp_size`): an empty one with TC
+    /// set, so that the client asks again over TCP.
+    pub fn truncated(&self, reply: &[u8]) -> Vec<u8> {
+        let flags = Header::parse(reply).map_or(FLAG_RA, |h| h.flags);
+        self.header_only(flags | FLAG_QR | FLAG_TC)
+    }
+
     /// An error reply of our own (e.g. SERVFAIL once upstream failed):
     /// the question, and an OPT record if the client sent one.
     pub fn error(&self, rcode: u16) -> Vec<u8> {
@@ -220,11 +241,11 @@ pub mod tests {
     #[test]
     fn parses_queries() {
         let q = Query::parse(&query(7, "Example.com", Some(4096))).unwrap();
-        assert_eq!(q.edns, Some(4096));
+        assert_eq!((q.id(), q.udp_size()), ([0, 7], 1232));
         let q = Query::parse(&query(7, "example.com", Some(100))).unwrap();
-        assert_eq!(q.edns, Some(512));
+        assert_eq!(q.udp_size(), 512);
         let q = Query::parse(&query(7, "example.com", None)).unwrap();
-        assert_eq!(q.edns, None);
+        assert_eq!(q.udp_size(), 512);
         // the root
         assert!(Query::parse(&query(7, "", None)).is_ok());
     }
@@ -292,6 +313,14 @@ pub mod tests {
         assert_eq!(
             Header::parse(&q.error(RCODE_SERVFAIL)).unwrap().additionals,
             0
+        );
+        // truncated: the upstream reply's flags, and TC
+        let mut reply = q.error(0);
+        reply[3] |= 0x20; // AD
+        let truncated = Header::parse(&q.truncated(&reply)).unwrap();
+        assert_eq!(
+            truncated.flags,
+            FLAG_QR | FLAG_TC | FLAG_RD | FLAG_RA | 0x20
         );
     }
 }

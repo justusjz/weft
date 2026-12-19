@@ -37,6 +37,9 @@ public class Test {
         }
         Weft.networkChanged(42, new String[] {"192.0.2.53"});
         Weft.stop(42);
+        Weft.dnsAnswer(42, 0, new byte[] {1, 2});
+        Weft.dnsAnswer(42, 0, null);
+        check(Weft.dnsQuery(42) == null, "no resolver, no queries");
         check(Weft.await(42) == null, "unknown handles do nothing");
         check(Weft.event(42) == null, "unknown enrollment threads have no events");
         Weft.stored(42, null);

@@ -63,6 +63,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "resolver_query"
+path = "fuzz_targets/resolver_query.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "net"
 path = "fuzz_targets/net.rs"
 test = false

@@ -39,6 +39,7 @@ pub use node::{
     config::Config,
     instance::{Interface, Node, Prepared, Tun, inspect},
     logging::message as log_message,
+    resolver::{Ask, Upstream},
 };
 pub use util::prefix::Prefix;
 // For the Android app: enrolling, with the state kept by the app.

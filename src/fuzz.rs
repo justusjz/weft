@@ -201,6 +201,30 @@ pub fn dns(data: &[u8]) {
     }
 }
 
+/// Applications' queries to Weft's resolver: whatever parses gets error
+/// and truncated replies with its ID and question, and a reply size within
+/// the limits; whatever doesn't, an error reply with its ID, or nothing.
+pub fn resolver_query(data: &[u8]) {
+    use crate::node::resolver::query::{Header, NotForwarded, Query};
+    match Query::parse(data) {
+        Ok(query) => {
+            assert_eq!(query.msg, data);
+            assert!((512..=1232).contains(&query.udp_size()));
+            for reply in [query.error(2), query.truncated(data)] {
+                let header = Header::parse(&reply).expect("a header");
+                assert!(header.is_reply() && header.questions == 1);
+                assert_eq!(header.id.to_be_bytes(), query.id());
+                assert!(reply.len() <= data.len().max(12 + 255 + 4 + 11));
+            }
+        }
+        Err(NotForwarded::Reply(error)) => {
+            let header = Header::parse(&error).expect("a header");
+            assert!(header.is_reply() && header.id.to_be_bytes() == data[..2]);
+        }
+        Err(NotForwarded::Drop) => {}
+    }
+}
+
 /// A reply to an A query for `DNS_NAME`: through a CNAME (with a pointer
 /// back into the question) to an address.
 fn dns_seed() -> Vec<u8> {
@@ -1126,6 +1150,7 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         ("flow", ipv6),
         ("flow", ipv4),
         ("dns", dns_seed()),
+        ("resolver_query", dns::encode_query(0x1234, DNS_NAME, 1)),
         ("websocket", websocket_seed()),
         ("reassembly", vec![1, 0x10, 0x02, 0x00, 0x02, 0, 7, 0, 0, 0, 9, 0, 1, 0, 5, 0, 4, 3, 2, 1, 0, 0x80, 4]),
     ]
@@ -1158,6 +1183,7 @@ mod tests {
                 "message" => message(&input),
                 "flow" => flow(&input),
                 "dns" => dns(&input),
+                "resolver_query" => resolver_query(&input),
                 "respond" => respond(&input),
                 "handshake" => handshake(&input),
                 "files" => files(&input),

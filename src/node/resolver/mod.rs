@@ -7,14 +7,19 @@
 //! answers on the families of our own addresses; either answers queries for
 //! any record type.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    time::{Duration, Instant},
+};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
-use crossbeam_channel::{Receiver, after, never, select};
+use crossbeam_channel::{Receiver, Sender, after, bounded, never, select};
+use smoltcp::socket::udp::UdpMetadata;
 
 use crate::{dataplane::tun::TunDevice, util::prefix::Prefix};
 
-mod query;
+pub(crate) mod query;
 mod stack;
 
 use query::{NotForwarded, Query, RCODE_SERVFAIL};
@@ -55,38 +60,120 @@ pub fn addresses(addresses: &[Prefix], routes: &[Prefix]) -> Result<Vec<IpAddr>,
     Ok(resolvers)
 }
 
+/// Queries waiting for upstream at most; more get SERVFAIL.
+pub const MAX_WAITING: usize = 256;
+/// How long a query waits for upstream at most: the application has given
+/// up long before (Android's resolver tries each server for 5 s at most).
+const WAIT: Duration = Duration::from_secs(10);
+
+/// A query for the underlying network's resolvers, as the application
+/// sent it, under an ID for its answer.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Ask {
+    pub id: u64,
+    pub msg: Vec<u8>,
+}
+
+/// The answer to an `Ask` with its ID: the reply as it came, or `None` if
+/// there's none (the resolvers failed, or none could be reached).
+type Answer = (u64, Option<Vec<u8>>);
+
+/// The resolver's upstream, for whoever asks the underlying network's
+/// resolvers for it (on Android, the app, with `DnsResolver.rawQuery`):
+/// it takes the queries, and hands back the answers.
+#[derive(Clone)]
+pub struct Upstream {
+    queries: Receiver<Ask>,
+    answers: Sender<Answer>,
+}
+
+impl Upstream {
+    /// The next query to ask; blocks until there is one. `None` once the
+    /// resolver has stopped.
+    pub fn next(&self) -> Option<Ask> {
+        self.queries.recv().ok()
+    }
+
+    /// The answer to a query (`None`: failed).
+    pub fn answer(&self, id: u64, reply: Option<Vec<u8>>) {
+        // too many: that query waits until it's given up
+        let _ = self.answers.try_send((id, reply));
+    }
+}
+
+/// The resolver's side of its upstream.
+pub struct Asking {
+    queries: Sender<Ask>,
+    answers: Receiver<Answer>,
+}
+
+/// A new upstream: the resolver's side, and the other.
+pub fn upstream() -> (Asking, Upstream) {
+    let (queries_tx, queries) = bounded(MAX_WAITING);
+    let (answers, answers_rx) = bounded(MAX_WAITING);
+    let asking = Asking {
+        queries: queries_tx,
+        answers: answers_rx,
+    };
+    (asking, Upstream { queries, answers })
+}
+
+/// A query waiting for its answer from upstream.
+struct Waiting {
+    query: Query,
+    meta: UdpMetadata,
+    since: Instant,
+}
+
 /// The resolver's thread: takes its packets from the send path (see
-/// `dataplane::resolver`) into its stack, on its `addresses`, and writes
-/// what it answers into `device` (with `mtu`), until `quit` closes.
+/// `dataplane::resolver`) into its stack, on its `addresses`, sends their
+/// queries upstream, and writes what it answers into `device` (with
+/// `mtu`), until `quit` closes.
 pub fn run(
     addresses: &[IpAddr],
     mtu: u16,
     device: &TunDevice,
     packets: Receiver<Vec<u8>>,
+    upstream: Asking,
     quit: Receiver<()>,
 ) {
     let mut seed = [0; 8];
     // only for TCP's initial sequence numbers and ports
     let _ = SystemRandom::new().fill(&mut seed);
     let mut stack = Stack::new(addresses, mtu, u64::from_ne_bytes(seed));
+    let mut resolver = Resolver {
+        upstream,
+        waiting: HashMap::new(),
+        next_id: 0,
+    };
     loop {
         let now = smoltcp::time::Instant::now();
         let queries = stack.poll(now);
-        if !queries.is_empty() {
-            for query in queries {
-                answer(&mut stack, query);
-            }
-            // send the answers
+        let mut answered = false;
+        for query in queries {
+            answered |= resolver.ask(&mut stack, query);
+        }
+        while let Ok(answer) = resolver.upstream.answers.try_recv() {
+            answered |= resolver.answer(&mut stack, answer);
+        }
+        if answered {
+            // send the replies
             stack.poll(now);
         }
         for packet in stack.output() {
             // e.g. the system's queue is full: the application asks again
             device.write_packet(&packet);
         }
-        let timer = match stack.poll_delay(smoltcp::time::Instant::now()) {
-            Some(delay) => after(delay.into()),
-            None => never(),
+        resolver.expire(Instant::now());
+        let delay = stack
+            .poll_delay(smoltcp::time::Instant::now())
+            .map(Into::into);
+        // check for queries waiting too long every so often
+        let delay = match resolver.waiting.is_empty() {
+            true => delay,
+            false => Some(delay.map_or(WAIT, |d: Duration| d.min(WAIT))),
         };
+        let timer = delay.map_or_else(never, after);
         select! {
             recv(packets) -> packet => {
                 let Ok(packet) = packet else { return };
@@ -98,26 +185,197 @@ pub fn run(
                     }
                 }
             }
+            recv(resolver.upstream.answers) -> answer => {
+                // sent with the next poll
+                if let Ok(answer) = answer {
+                    resolver.answer(&mut stack, answer);
+                }
+            }
             recv(quit) -> _ => return,
             recv(timer) -> _ => {}
         }
     }
 }
 
-/// Answer a query that came in over UDP. Nothing goes upstream yet: every
-/// query fails (SERVFAIL).
-fn answer(stack: &mut Stack, Datagram { msg, meta }: Datagram) {
-    let reply = match Query::parse(&msg) {
-        Ok(query) => query.error(RCODE_SERVFAIL),
-        Err(NotForwarded::Reply(reply)) => reply,
-        Err(NotForwarded::Drop) => return,
-    };
-    stack.reply(&reply, meta);
+/// The queries on their way upstream.
+struct Resolver {
+    upstream: Asking,
+    waiting: HashMap<u64, Waiting>,
+    next_id: u64,
+}
+
+impl Resolver {
+    /// A query that came in over UDP: upstream with it, or an answer of
+    /// our own. Returns whether there's a reply to send.
+    fn ask(&mut self, stack: &mut Stack, Datagram { msg, meta }: Datagram) -> bool {
+        let query = match Query::parse(&msg) {
+            Ok(query) => query,
+            Err(NotForwarded::Reply(reply)) => return stack.reply(&reply, meta),
+            Err(NotForwarded::Drop) => return false,
+        };
+        let id = self.next_id;
+        self.next_id += 1;
+        if self.waiting.len() >= MAX_WAITING
+            || self
+                .upstream
+                .queries
+                .try_send(Ask {
+                    id,
+                    msg: query.msg.clone(),
+                })
+                .is_err()
+        {
+            return stack.reply(&query.error(RCODE_SERVFAIL), meta);
+        }
+        let since = Instant::now();
+        self.waiting.insert(id, Waiting { query, meta, since });
+        false
+    }
+
+    /// An answer from upstream, for its waiting query (if it still
+    /// waits): with the client's ID, cut down to an empty truncated one if
+    /// it doesn't fit into UDP (the client asks again over TCP).
+    fn answer(&mut self, stack: &mut Stack, (id, reply): Answer) -> bool {
+        let Some(Waiting { query, meta, .. }) = self.waiting.remove(&id) else {
+            return false;
+        };
+        let reply = match reply {
+            Some(mut reply) if reply.len() >= query::HEADER_LEN => {
+                reply[..2].copy_from_slice(&query.id());
+                match reply.len() > query.udp_size() {
+                    true => query.truncated(&reply),
+                    false => reply,
+                }
+            }
+            _ => query.error(RCODE_SERVFAIL),
+        };
+        stack.reply(&reply, meta)
+    }
+
+    /// Forget the queries that waited too long.
+    fn expire(&mut self, now: Instant) {
+        self.waiting
+            .retain(|_, waiting| now.duration_since(waiting.since) < WAIT);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use query::tests::query;
+    use stack::tests::packet;
+
+    /// A stack with a resolver, and the upstream's other side.
+    fn resolver() -> (Stack, Resolver, Upstream) {
+        let (asking, upstream) = super::upstream();
+        let resolver = Resolver {
+            upstream: asking,
+            waiting: HashMap::new(),
+            next_id: 0,
+        };
+        (Stack::new(&[IPV6.into()], 1280, 1), resolver, upstream)
+    }
+
+    /// Run `packets` through the stack and the resolver, with `answers`
+    /// from upstream; the DNS messages that come out.
+    fn exchange(
+        stack: &mut Stack,
+        resolver: &mut Resolver,
+        packets: Vec<Vec<u8>>,
+        answers: Vec<Answer>,
+    ) -> Vec<Vec<u8>> {
+        for p in packets {
+            stack.input(p);
+        }
+        let now = smoltcp::time::Instant::now();
+        for query in stack.poll(now) {
+            resolver.ask(stack, query);
+        }
+        for answer in answers {
+            resolver.answer(stack, answer);
+        }
+        stack.poll(now);
+        // IPv6 and UDP headers
+        stack.output().iter().map(|p| p[48..].to_vec()).collect()
+    }
+
+    #[test]
+    fn forwards_queries() {
+        let (mut stack, mut r, upstream) = resolver();
+        let q = query(0x1234, "example.com", Some(1232));
+        let out = exchange(&mut stack, &mut r, vec![packet(17, 4000, 53, &q)], vec![]);
+        assert!(out.is_empty());
+        let ask = upstream.queries.try_recv().unwrap();
+        assert_eq!(ask.msg, q);
+        // the answer gets the client's ID (Android's might have another)
+        let mut reply = q.clone();
+        reply[..2].copy_from_slice(&[9, 9]);
+        reply[2] |= 0x80;
+        let out = exchange(
+            &mut stack,
+            &mut r,
+            vec![],
+            vec![(ask.id, Some(reply.clone()))],
+        );
+        reply[..2].copy_from_slice(&[0x12, 0x34]);
+        assert_eq!(out, vec![reply.clone()]);
+        // only once
+        assert!(exchange(&mut stack, &mut r, vec![], vec![(ask.id, Some(reply))]).is_empty());
+    }
+
+    #[test]
+    fn fails_and_truncates() {
+        let (mut stack, mut r, upstream) = resolver();
+        let small = query(1, "example.com", None);
+        let big = query(2, "example.com", Some(4096));
+        let broken = query(3, "", None)[..5].to_vec();
+        let packets = [&small, &big, &broken]
+            .iter()
+            .map(|q| packet(17, 4000, 53, q))
+            .collect();
+        let out = exchange(&mut stack, &mut r, packets, vec![]);
+        // too short to be a query: dropped
+        assert!(out.is_empty());
+        let (a, b) = (upstream.next().unwrap(), upstream.next().unwrap());
+        let mut long = big.clone();
+        long[2] |= 0x80;
+        long.resize(1300, 0);
+        let out = exchange(
+            &mut stack,
+            &mut r,
+            vec![],
+            vec![(a.id, None), (b.id, Some(long))],
+        );
+        let small_q = Query::parse(&small).unwrap();
+        let big_q = Query::parse(&big).unwrap();
+        assert_eq!(out[0], small_q.error(RCODE_SERVFAIL));
+        // more than the client's 1232 bytes: truncated, empty
+        assert_eq!(out[1][2] & 0x02, 0x02);
+        assert_eq!(out[1].len(), big.len());
+        assert_eq!(out[1][..2], big_q.id());
+    }
+
+    #[test]
+    fn keeps_limits() {
+        let (mut stack, mut r, upstream) = resolver();
+        let packets = (0..=MAX_WAITING as u16)
+            .map(|id| packet(17, 4000, 53, &query(id, "example.com", None)))
+            .collect::<Vec<_>>();
+        // the stack takes a few at a time
+        let mut out = Vec::new();
+        for chunk in packets.chunks(32) {
+            out.extend(exchange(&mut stack, &mut r, chunk.to_vec(), vec![]));
+        }
+        assert_eq!(r.waiting.len(), MAX_WAITING);
+        // the last one: SERVFAIL
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0][3] & 0xf, RCODE_SERVFAIL as u8);
+        // queries waiting too long are forgotten
+        r.expire(Instant::now() + WAIT);
+        assert!(r.waiting.is_empty());
+        let first = upstream.next().unwrap();
+        assert!(exchange(&mut stack, &mut r, vec![], vec![(first.id, None)]).is_empty());
+    }
 
     fn prefixes(list: &[&str]) -> Vec<Prefix> {
         list.iter().map(|p| p.parse().unwrap()).collect()

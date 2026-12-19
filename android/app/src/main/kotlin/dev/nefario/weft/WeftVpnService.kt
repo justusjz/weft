@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.DnsResolver
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -19,6 +20,7 @@ import android.os.Looper
 import android.system.OsConstants
 import android.util.Log
 import java.net.InetAddress
+import java.util.concurrent.Executor
 import kotlin.concurrent.thread
 
 /**
@@ -171,6 +173,9 @@ class WeftVpnService : VpnService() {
             State.write(this, State.Running(name))
             startForeground(getString(R.string.connected_to, name))
             val shown = name
+            if (iface.dns.isNotEmpty()) {
+                thread(name = "weft-dns") { askUpstream(handle) }
+            }
             thread(name = "weft-await") {
                 val reason = Weft.await(handle)
                 // back on the main thread, where `running` lives
@@ -203,6 +208,28 @@ class WeftVpnService : VpnService() {
             startForeground(getString(R.string.signing_in, name))
         }
         return handle
+    }
+
+    /**
+     * Asks the underlying network's resolvers what the apps ask Weft's
+     * resolver, until the node stops. Our own process is excluded from the
+     * VPN, so its default network (null) is the underlying one, with its
+     * Private DNS. The answers come on the main thread.
+     */
+    private fun askUpstream(handle: Long) {
+        val resolver = DnsResolver.getInstance()
+        val inline = Executor { it.run() }
+        while (true) {
+            val query = Weft.dnsQuery(handle) ?: return
+            resolver.rawQuery(null, query.msg, DnsResolver.FLAG_EMPTY, inline, null,
+                object : DnsResolver.Callback<ByteArray> {
+                    override fun onAnswer(answer: ByteArray, rcode: Int) =
+                        Weft.dnsAnswer(handle, query.id, answer)
+
+                    override fun onError(error: DnsResolver.DnsException) =
+                        Weft.dnsAnswer(handle, query.id, null)
+                })
+        }
     }
 
     /** A new state from the enrollment thread alone. */

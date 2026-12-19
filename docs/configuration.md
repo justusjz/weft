@@ -393,6 +393,7 @@ stored one before storing it, so that a compromised node can't change the config
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `dns_servers` | the `nameserver`s in `/etc/resolv.conf` | DNS servers for host names in `[hosts]`: IP addresses, with port 53 unless given (`"192.0.2.53"`, `"[2001:db8::53]:5353"`). Changes need a restart |
+| `resolver` in `[dns]` | `false` | Be the system's DNS resolver (Android only so far; see "DNS Resolver"). Changes need a restart |
 | `[hosts]` | none | Fixed underlay addresses of peers, by any of their addresses (see below): IP addresses or host names, each with a port: `"fd00::2" = ["198.51.100.7:4242", "[2001:db8::7]:4242", "weft.example.org:4242"]`. All addresses of a peer are tried at once |
 | `lighthouses` | none | Addresses of the lighthouses. Each needs an entry in `[hosts]` |
 | `am_lighthouse` | `false` | Whether this node is a lighthouse |
@@ -433,6 +434,30 @@ or after an error, the next one is asked, and a lookup fails once every server w
 DNS answers aren't authenticated, but that doesn't weaken Weft: every handshake authenticates the
 peer by its certificate, so a forged answer can only make a peer unreachable, as anyone who can
 tamper with the traffic could anyway.
+
+### DNS Resolver
+
+With `resolver = true` in `[dns]`, Weft becomes the system's DNS resolver (only on Android so
+far, and off by default):
+
+```toml
+[dns]
+resolver = true
+```
+
+The resolver has fixed addresses outside the overlay: `fd98:fb49:5e44::53` (from a unique local
+prefix of its own) and `100.100.100.53`, only for the families the certificate has addresses
+of, since applications need an address of the family to reach it. Android gets them as the
+VPN's DNS servers, routed into the TUN device, and every application that goes through the VPN
+sends its queries there. Weft takes these packets out before routing, so an overlay network or
+a route (other than a default route) that covers one of the addresses is an error.
+
+So far, the resolver forwards every query to the resolvers of the network the phone is on (on
+Android through `DnsResolver.rawQuery`, which also uses that network's Private DNS), and its
+answer goes back as it came. Queries come over UDP; an answer too large for UDP comes back
+truncated, without records, for the application to ask again over TCP, which the resolver
+doesn't take yet. With Private DNS set to a host name in Android's settings, applications ask
+that server over TLS directly, and the resolver gets nothing.
 
 ### Relays
 

@@ -29,6 +29,10 @@ on whatever network it's on then.
 Host names in `[hosts]` are resolved with the DNS servers of the network the
 phone is on, unless the profile sets `dns_servers`.
 
+With `[dns] resolver = true`, Weft is the phone's DNS resolver while connected
+(see "DNS Resolver" in docs/configuration.md): apps going through the VPN ask
+Weft, which asks the resolvers of the network the phone is on.
+
 ## Joining a network
 
 With an enrollment server (see docs/enrollment-server.md), "Join a network"

@@ -44,7 +44,7 @@ use std::{
 
 use jni::{
     Env, EnvUnowned, JValue, jni_sig, jni_str,
-    objects::{JClass, JObject, JObjectArray, JString},
+    objects::{JByteArray, JClass, JObject, JObjectArray, JString},
     refs::Reference,
     strings::JNIString,
     sys::{jint, jlong},
@@ -344,6 +344,62 @@ pub extern "system" fn Java_dev_nefario_weft_Weft_networkChanged<'caller>(
             };
             // it may have stopped meanwhile: `await` says why
             let _ = running.node.network_changed(servers);
+            Ok(())
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+/// `dnsQuery(handle: Long): DnsQuery?`: with `[dns] resolver`, the next
+/// query for the underlying network's resolvers (Kotlin asks them with
+/// `DnsResolver.rawQuery`, and hands the answer to `dnsAnswer`). Blocks
+/// until there is one (call it from a thread of its own); `null` once the
+/// node has stopped, or without a resolver.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_nefario_weft_Weft_dnsQuery<'caller>(
+    mut unowned: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+) -> JObject<'caller> {
+    let ask = node(handle)
+        .and_then(|node| node.upstream())
+        .and_then(|upstream| upstream.next());
+    unowned
+        .with_env(|env| -> jni::errors::Result<JObject<'caller>> {
+            let Some(ask) = ask else {
+                return Ok(JObject::null());
+            };
+            let msg = env.byte_array_from_slice(&ask.msg)?;
+            env.new_object(
+                jni_str!("dev/nefario/weft/DnsQuery"),
+                jni_sig!((jlong, jbyte[]) -> void),
+                // IDs count up from 0: they stay far below i64::MAX
+                &[JValue::Long(ask.id as jlong), JValue::Object(&msg)],
+            )
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+/// `dnsAnswer(handle: Long, id: Long, answer: ByteArray?)`: the answer to
+/// the query `id` from `dnsQuery`, as `rawQuery` gave it, or `null` if it
+/// failed. Doesn't block.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_nefario_weft_Weft_dnsAnswer<'caller>(
+    mut unowned: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    id: jlong,
+    answer: JByteArray<'caller>,
+) {
+    let Some(upstream) = node(handle).and_then(|node| node.upstream()) else {
+        return;
+    };
+    unowned
+        .with_env(|env| -> jni::errors::Result<()> {
+            let answer = match answer.is_null() {
+                true => None,
+                false => Some(env.convert_byte_array(&answer)?),
+            };
+            upstream.answer(id as u64, answer);
             Ok(())
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()

@@ -147,8 +147,10 @@ pub struct Prepared {
     dns: Option<dns::Client>,
     dns_replies: Receiver<DnsReply>,
     dns_replies_tx: Sender<DnsReply>,
-    /// With `[dns] resolver`: its addresses.
+    /// With `[dns] resolver`: its addresses, and both sides of its
+    /// upstream (see `Node::upstream`).
     resolver: Vec<std::net::IpAddr>,
+    upstream: Option<(resolver::Asking, resolver::Upstream)>,
     stop: Stop,
     /// For the "started" line: getting these may need system calls the
     /// sandbox doesn't allow.
@@ -286,6 +288,7 @@ impl Prepared {
             dns,
             dns_replies,
             dns_replies_tx,
+            upstream: (!resolver.is_empty()).then(resolver::upstream),
             resolver,
             stop: Stop::new()?,
             port,
@@ -353,6 +356,7 @@ impl Prepared {
             _ => None,
         };
         let node = Node {
+            upstream: self.upstream.as_ref().map(|(_, upstream)| upstream.clone()),
             websocket_connected,
             config: self.config.clone(),
             fixed_device: self.fixed_device,
@@ -389,6 +393,7 @@ impl Prepared {
             dns_replies,
             dns_replies_tx,
             resolver,
+            upstream,
             stop,
             websocket_listener,
             websocket_max_connections,
@@ -646,13 +651,13 @@ impl Prepared {
                         .spawn_scoped(scope, move || worker::run(id, work_rx, shared, None))?;
                 }
 
-                if !resolver.is_empty() {
+                if let Some((asking, _)) = upstream {
                     let quit = quit_rx.clone();
                     let (resolver, device, mtu) = (&resolver, &devices[0], config.mtu);
                     thread::Builder::new()
                         .name("resolver".into())
                         .spawn_scoped(scope, move || {
-                            super::resolver::run(resolver, mtu, device, resolver_rx, quit)
+                            super::resolver::run(resolver, mtu, device, resolver_rx, asking, quit)
                         })?;
                 }
                 // without a DNS client, the channel closes right away
@@ -751,6 +756,7 @@ pub struct Node {
     /// Where the answers to the WebSocket thread's requests for
     /// connections go (see `Prepared::set_connector`).
     websocket_connected: Option<WebSocketConnected>,
+    upstream: Option<resolver::Upstream>,
 }
 
 /// The WebSocket thread's answers (see `Node::connected`), and its doorbell
@@ -859,6 +865,13 @@ impl Node {
         self.commands
             .send(Command::Reload(Box::new(reload)))
             .map_err(|_| io::Error::other("the node has stopped"))
+    }
+
+    /// With `[dns] resolver`: where its queries for the underlying
+    /// network's resolvers come out, for whoever asks them (on Android, the
+    /// app).
+    pub fn upstream(&self) -> Option<resolver::Upstream> {
+        self.upstream.clone()
     }
 
     /// The network under the node changed, e.g. a phone moved from Wi-Fi

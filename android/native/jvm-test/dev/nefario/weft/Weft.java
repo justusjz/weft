@@ -20,4 +20,6 @@ public class Weft {
     public static native void stored(long handle, String error);
     public static native String reauth(long handle) throws java.io.IOException;
     public static native Progress reauthCode(long handle, String code);
+    public static native DnsQuery dnsQuery(long handle);
+    public static native void dnsAnswer(long handle, long id, byte[] answer);
 }

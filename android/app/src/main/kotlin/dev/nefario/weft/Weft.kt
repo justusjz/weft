@@ -86,7 +86,21 @@ object Weft {
 
     /** Finishes signing in again with the page's code. Blocks. */
     external fun reauthCode(handle: Long, code: String): Progress
+
+    /**
+     * With `[dns] resolver`: the next query for the underlying network's
+     * resolvers. Blocks until there is one (call it from a thread of its
+     * own); null once the node has stopped.
+     */
+    external fun dnsQuery(handle: Long): DnsQuery?
+
+    /** The answer to [dnsQuery]'s query [id], as `rawQuery` gave it; null if it failed. */
+    external fun dnsAnswer(handle: Long, id: Long, answer: ByteArray?)
 }
+
+/** A query for the underlying network's resolvers, as an app sent it to Weft's. */
+@Suppress("ArrayInDataClass")
+data class DnsQuery(val id: Long, val msg: ByteArray)
 
 /** What a profile's TUN device needs. Prefixes as "fd00::2/64". */
 @Suppress("ArrayInDataClass")

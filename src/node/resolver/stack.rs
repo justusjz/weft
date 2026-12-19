@@ -179,7 +179,7 @@ impl Device for Packets {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::dataplane::segment::{checksum, pseudo_header_sum};
     use std::net::Ipv6Addr;
