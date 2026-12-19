@@ -71,6 +71,8 @@ struct Connection {
     in_flight: usize,
     /// When it last had something to do.
     active: Instant,
+    /// Whether a client has connected (it's no longer listening).
+    connected: bool,
 }
 
 impl Connection {
@@ -217,6 +219,7 @@ impl Stack {
             output: VecDeque::new(),
             in_flight: 0,
             active: now,
+            connected: false,
         });
         self.next_id += 1;
     }
@@ -229,6 +232,11 @@ impl Stack {
             let socket = sockets.get_mut::<tcp::Socket>(c.handle);
             if socket.is_listening() {
                 return true;
+            }
+            // idle from now on, not since it started listening
+            if !c.connected {
+                c.connected = true;
+                c.active = now;
             }
             // complete messages, while there's room for their replies
             while c.in_flight < MAX_IN_FLIGHT {
@@ -607,6 +615,28 @@ pub(super) mod tests {
         s.poll(start + IDLE);
         let out = s.output();
         assert!(out.iter().any(|p| parse_segment(p).0 & FIN != 0));
+    }
+
+    #[test]
+    fn a_late_first_client_is_answered() {
+        let mut s = stack();
+        // listening for a long time before anyone connects
+        let start = Instant::now();
+        s.poll(start);
+        let later = start + IDLE * 2;
+        s.input(segment(5000, SYN, 1000, 0, b""));
+        s.poll(later);
+        let (_, seq, _, _) = parse_segment(&s.output()[0]);
+        s.input(segment(5000, ACK, 1001, seq + 1, b""));
+        s.poll(later);
+        s.input(segment(5000, ACK, 1001, seq + 1, &framed(&[b"query"])));
+        let queries = s.poll(later);
+        assert_eq!(queries.len(), 1);
+        // the reply goes out
+        assert!(s.reply(b"answer", queries[0].from));
+        s.poll(later);
+        let replies: Vec<u8> = s.output().iter().flat_map(|p| parse_segment(p).3).collect();
+        assert_eq!(replies, framed(&[b"answer"]));
     }
 
     #[test]
