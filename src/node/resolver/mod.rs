@@ -180,9 +180,14 @@ pub struct ZoneSockets {
 
 impl ZoneSockets {
     /// Sockets for both families, on random ports (either may fail, e.g.
-    /// without IPv6).
+    /// without IPv6); non-blocking, for `dns::receive`, which drains them
+    /// and then waits for them or the stop.
     pub fn new() -> ZoneSockets {
-        let bind = |addr: &str| UdpSocket::bind(addr).ok().map(Arc::new);
+        let bind = |addr: &str| {
+            let socket = UdpSocket::bind(addr).ok()?;
+            socket.set_nonblocking(true).ok()?;
+            Some(Arc::new(socket))
+        };
         ZoneSockets {
             v4: bind("0.0.0.0:0"),
             v6: bind("[::]:0"),
@@ -797,6 +802,31 @@ mod tests {
         let answer = zone_answer(&q, 0, false);
         r.answer(&mut stack, (ask.id, Some(answer.clone())));
         assert_eq!(replies(&mut stack), vec![answer]);
+    }
+
+    #[test]
+    fn zone_sockets_stop_after_replies() {
+        let sockets = ZoneSockets::new();
+        let ours = sockets.v4.as_ref().unwrap().local_addr().unwrap();
+        let stop = Arc::new(crate::util::stop::Stop::new().unwrap());
+        let (tx, rx) = bounded(4);
+        // not scoped: a thread that doesn't stop fails the test, rather than
+        // keeping it from ending
+        let (all, stopping) = (sockets.all(), stop.clone());
+        let receiving = std::thread::spawn(move || crate::node::dns::receive(&all, &tx, &stopping));
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .send_to(b"reply", ("127.0.0.1", ours.port()))
+            .unwrap();
+        let reply = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(reply.msg, b"reply");
+        // the thread waits for more, or the stop
+        stop.stop();
+        let until = Instant::now() + Duration::from_secs(5);
+        while !receiving.is_finished() {
+            assert!(Instant::now() < until, "still receiving");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
