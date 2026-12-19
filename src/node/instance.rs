@@ -17,7 +17,8 @@ use std::{
 use crossbeam_channel::{Receiver, Sender, bounded};
 
 use super::{
-    SystemInfo, dns, dns_client, invalid, load_identity, settings, warn_overlapping_routes,
+    SystemInfo, dns, dns_client, invalid, load_identity, resolver, settings,
+    warn_overlapping_routes,
 };
 use crate::{
     controlplane::{
@@ -68,6 +69,10 @@ pub struct Interface {
     /// The overlay networks (those of our addresses), and the `routes`.
     pub routes: Vec<Prefix>,
     pub mtu: u16,
+    /// With `[dns] resolver`: the resolver's addresses (see
+    /// `node::resolver`), the system's DNS servers, each with a host route
+    /// into the device.
+    pub dns: Vec<std::net::IpAddr>,
 }
 
 /// Check a configuration as `Prepared::new` would (certificate, key, CAs,
@@ -82,12 +87,30 @@ pub fn inspect(config: &Config) -> io::Result<Interface> {
             routes.push(route);
         }
     }
+    let dns = resolver_addresses(config, &tbs.addresses)?;
     Ok(Interface {
         name: tbs.name.clone(),
         addresses: tbs.addresses.clone(),
         routes,
         mtu: config.mtu,
+        dns,
     })
+}
+
+/// With `[dns] resolver`, the resolver's addresses for our `addresses`
+/// (see `node::resolver`); an error where it can't run (only on Android so
+/// far).
+fn resolver_addresses(config: &Config, addresses: &[Prefix]) -> io::Result<Vec<std::net::IpAddr>> {
+    if !config.dns.resolver {
+        return Ok(Vec::new());
+    }
+    if cfg!(not(target_os = "android")) {
+        return Err(invalid(
+            "[dns] resolver is only supported on Android so far",
+        ));
+    }
+    let routes: Vec<Prefix> = config.routes.iter().map(|r| r.prefix).collect();
+    resolver::addresses(addresses, &routes).map_err(invalid)
 }
 
 /// Where the node's TUN device comes from.
@@ -188,6 +211,7 @@ impl Prepared {
     ) -> io::Result<Prepared> {
         let identity = load_identity(&config)?;
         warn_overlapping_routes(&config, &identity.certificate.tbs().addresses);
+        resolver_addresses(&config, &identity.certificate.tbs().addresses)?;
         // the files' texts (keys among them) aren't needed anymore
         config.forget_files();
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -750,6 +774,7 @@ impl Node {
         }
         let identity = load_identity(&config)?;
         warn_overlapping_routes(&config, &identity.certificate.tbs().addresses);
+        resolver_addresses(&config, &identity.certificate.tbs().addresses)?;
         if identity.certificate.tbs().addresses != self.addresses {
             return Err(invalid(
                 "the new certificate has other addresses; changing them needs a restart",
@@ -774,6 +799,10 @@ impl Node {
             ),
             ("local_api", config.local_api != running.local_api),
             ("dns_servers", config.dns_servers != running.dns_servers),
+            (
+                "[dns] resolver",
+                config.dns.resolver != running.dns.resolver,
+            ),
             (
                 "routes",
                 self.fixed_device && config.routes != running.routes,
@@ -907,6 +936,7 @@ mod tests {
         poll::{PollFd, PollFlags, PollTimeout, poll},
         sys::socket::{AddressFamily, MsgFlags, SockFlag, SockType, recv, send, socketpair},
     };
+    use std::net::IpAddr;
     use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 
     /// A node's configuration, with its certificate and key inline.
@@ -987,8 +1017,21 @@ mod tests {
                     "192.168.1.0/24".parse().unwrap()
                 ],
                 mtu: 1280,
+                dns: vec![],
             }
         );
+        // the resolver: only on Android so far
+        let resolver = inspect(&config(&ca_key, &ca, 2, "[dns]\nresolver = true\n"));
+        if cfg!(target_os = "android") {
+            assert_eq!(resolver.unwrap().dns, vec![IpAddr::V6(resolver::IPV6)]);
+        } else {
+            assert!(
+                resolver
+                    .unwrap_err()
+                    .to_string()
+                    .contains("only supported on Android")
+            );
+        }
         // a key that doesn't belong to the certificate
         let other = config(&ca_key, &ca, 3, "");
         let mut broken = config(&ca_key, &ca, 2, "");

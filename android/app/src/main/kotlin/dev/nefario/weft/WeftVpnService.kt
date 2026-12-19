@@ -148,6 +148,11 @@ class WeftVpnService : VpnService() {
                 val (ip, len) = prefix(route)
                 builder.addRoute(ip, len)
             }
+            // Weft's own resolver: every app's DNS goes to it, through the VPN
+            for (server in iface.dns) {
+                val ip = InetAddress.getByName(server)
+                builder.addDnsServer(ip).addRoute(ip, if (server.contains(':')) 128 else 32)
+            }
             // a family without an address, route or DNS server of ours would
             // be blocked altogether (e.g. all IPv4 with an IPv6-only
             // overlay): let it go to the underlying network instead. Only

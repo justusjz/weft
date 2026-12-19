@@ -95,6 +95,8 @@ data class Interface(
     val addresses: Array<String>,
     val routes: Array<String>,
     val mtu: Int,
+    /** With `[dns] resolver`: Weft's resolver addresses, our DNS servers. */
+    val dns: Array<String>,
 )
 
 /** An invite: the server, the CA's fingerprint, whether it has an enrollment code. */

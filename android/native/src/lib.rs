@@ -151,14 +151,19 @@ pub extern "system" fn Java_dev_nefario_weft_Weft_inspect<'caller>(
             let name = env.new_string(&interface.name)?;
             let addresses = strings(env, interface.addresses.iter().map(ToString::to_string))?;
             let routes = strings(env, interface.routes.iter().map(ToString::to_string))?;
+            let dns = strings(env, interface.dns.iter().map(ToString::to_string))?;
             env.new_object(
                 jni_str!("dev/nefario/weft/Interface"),
-                jni_sig!((java.lang.String, java.lang.String[], java.lang.String[], jint) -> void),
+                jni_sig!(
+                    (java.lang.String, java.lang.String[], java.lang.String[], jint, java.lang.String[])
+                        -> void
+                ),
                 &[
                     JValue::Object(&name),
                     JValue::Object(&addresses),
                     JValue::Object(&routes),
                     JValue::Int(jint::from(interface.mtu)),
+                    JValue::Object(&dns),
                 ],
             )
         })

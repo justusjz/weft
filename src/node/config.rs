@@ -139,6 +139,9 @@ pub struct Config {
     /// given); without any, those in /etc/resolv.conf at startup.
     #[serde(default, deserialize_with = "dns_servers")]
     pub dns_servers: Vec<SocketAddr>,
+    /// Weft's own DNS resolver.
+    #[serde(default)]
+    pub dns: DnsSettings,
     /// Static underlay addresses of peers (all are tried at once): IP
     /// addresses, or host names that are resolved again and again; and for
     /// lighthouses and relays, a WebSocket URL (see docs/wire-format.md,
@@ -529,6 +532,17 @@ fn dns_servers<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<SocketAddr>, D::Er
                 })
         })
         .collect()
+}
+
+/// `[dns]`: Weft's own DNS resolver (see `node::resolver`).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DnsSettings {
+    /// Be the system's DNS resolver, on fixed addresses routed into the TUN
+    /// device, forwarding every query to the underlying network's
+    /// resolvers (Android only, for now).
+    #[serde(default)]
+    pub resolver: bool,
 }
 
 /// A network behind another node: packets for `prefix` go to `via` (any of

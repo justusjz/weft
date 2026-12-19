@@ -21,12 +21,13 @@ public class Test {
         check(Arrays.equals(i.addresses, new String[] {"fd00::2/64"}), "addresses " + Arrays.toString(i.addresses));
         check(Arrays.equals(i.routes, new String[] {"fd00::/64", "192.168.1.0/24"}), "routes " + Arrays.toString(i.routes));
         check(i.mtu == 1280, "mtu " + i.mtu);
+        check(i.dns.length == 0, "dns " + Arrays.toString(i.dns));
 
         try {
             Weft.inspect("this is not TOML", null);
             check(false, "a broken profile is rejected");
         } catch (IllegalArgumentException e) {
-            check(e.getMessage().contains("TOML"), "a broken profile is rejected: " + e.getMessage());
+            check(e.getMessage().contains("line 1"), "a broken profile is rejected: " + e.getMessage());
         }
         try {
             Weft.start(profile, null, -1, new String[] {"192.0.2.53"});

@@ -53,6 +53,7 @@ pub mod status;
     windows
 ))]
 pub mod privsep;
+pub mod resolver;
 #[cfg(target_os = "linux")]
 pub mod sandbox;
 #[cfg(target_os = "macos")]
