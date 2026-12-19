@@ -106,23 +106,29 @@ pub fn overlay_servers(
     Ok(servers)
 }
 
-/// Our addresses that queries to `servers` (in the overlay) come from: the
-/// first of each family they need.
-pub fn overlay_sources(addresses: &[Prefix], servers: &[IpAddr]) -> Vec<IpAddr> {
+/// Our addresses that queries to zones' servers in the overlay come
+/// from: the first of each family.
+pub fn overlay_sources(addresses: &[Prefix]) -> Vec<IpAddr> {
     let mut sources: Vec<IpAddr> = Vec::new();
-    for server in servers {
-        let ours = addresses
-            .iter()
-            .map(|a| a.addr())
-            .find(|a| a.is_ipv6() == server.is_ipv6());
-        if let Some(ours) = ours
-            && !sources.contains(&ours)
-        {
-            sources.push(ours);
+    for address in addresses.iter().map(|a| a.addr()) {
+        if !sources.iter().any(|s| s.is_ipv6() == address.is_ipv6()) {
+            sources.push(address);
         }
     }
     sources
 }
+
+/// The zones (`[[dns.forward]]`), and those of their servers that go
+/// through the overlay (see `overlay_servers`): the resolver's at the
+/// start, and again on a reload.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Zones {
+    pub forwards: Vec<Forward>,
+    pub overlay_servers: Vec<IpAddr>,
+}
+
+/// New zones on their way to the resolver at most.
+pub const ZONES_QUEUE: usize = 4;
 
 /// Queries waiting for upstream at most; more get SERVFAIL.
 pub const MAX_WAITING: usize = 256;
@@ -227,24 +233,21 @@ struct Out {
 }
 
 /// The resolver's way to zones' servers in the overlay: its stack, the way
-/// into the send path, the replies the receive path took out, and the
-/// servers that go there.
+/// into the send path, and the replies the receive path took out.
 pub struct Overlay<'n, 'a> {
     pub client: overlay::Client,
     pub injector: Injector<'n, 'a>,
     pub replies: Receiver<Vec<u8>>,
-    pub servers: Vec<IpAddr>,
     /// The ports the client uses, reserved as long as this lives.
     _reserved: Vec<overlay::Reserved>,
 }
 
 impl<'n, 'a> Overlay<'n, 'a> {
-    /// The way to `servers`, from the addresses and ports of `reserved`,
-    /// for a device with `mtu`.
+    /// The way into the overlay, from the addresses and ports of
+    /// `reserved`, for a device with `mtu`.
     pub fn new(
         injector: Injector<'n, 'a>,
         replies: Receiver<Vec<u8>>,
-        servers: Vec<IpAddr>,
         reserved: Vec<overlay::Reserved>,
         mtu: u16,
     ) -> Overlay<'n, 'a> {
@@ -255,7 +258,6 @@ impl<'n, 'a> Overlay<'n, 'a> {
             client: overlay::Client::new(&reserved, mtu, u64::from_ne_bytes(seed)),
             injector,
             replies,
-            servers,
             _reserved: reserved,
         }
     }
@@ -316,10 +318,11 @@ impl ZoneSockets {
 
 /// The resolver's thread: takes its packets from the send path (see
 /// `dataplane::resolver`) into its stack, on its `addresses`, sends their
-/// queries to the zones' servers (`forwards`: in the overlay through
-/// `overlay`, the others through `zone_sockets`, whose datagrams come in on
-/// `zone_replies`) or upstream, and writes what it answers into `device`
-/// (with `mtu`), until `quit` closes.
+/// queries to the zones' servers (`zones`, and later those from
+/// `new_zones`: in the overlay through `overlay`, the others through
+/// `zone_sockets`, whose datagrams come in on `zone_replies`) or upstream,
+/// and writes what it answers into `device` (with `mtu`), until `quit`
+/// closes.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     addresses: &[IpAddr],
@@ -327,7 +330,8 @@ pub fn run(
     device: &TunDevice,
     packets: Receiver<Vec<u8>>,
     upstream: Asking,
-    forwards: &[Forward],
+    zones: Zones,
+    new_zones: Receiver<Zones>,
     zone_sockets: &ZoneSockets,
     zone_replies: Receiver<DnsReply>,
     mut overlay: Option<Overlay>,
@@ -337,8 +341,7 @@ pub fn run(
     // only for TCP's initial sequence numbers and ports
     let _ = SystemRandom::new().fill(&mut seed);
     let mut stack = Stack::new(addresses, mtu, u64::from_ne_bytes(seed));
-    let overlay_servers = overlay.as_ref().map(|o| o.servers.clone());
-    let mut resolver = Resolver::new(upstream, forwards, overlay_servers.unwrap_or_default());
+    let mut resolver = Resolver::new(upstream, &zones.forwards, zones.overlay_servers);
     let mut tcp = tcp::Pool::new();
     let overlay_replies = overlay.as_ref().map_or_else(never, |o| o.replies.clone());
     loop {
@@ -454,6 +457,12 @@ pub fn run(
                     resolver.tcp_reply(&mut stack, done, Instant::now());
                 }
             }
+            recv(new_zones) -> zones => {
+                // the queries go out with the next round
+                if let Ok(zones) = zones {
+                    resolver.update(&mut stack, zones, Instant::now());
+                }
+            }
             recv(quit) -> _ => return,
             recv(timer) -> _ => {}
         }
@@ -489,6 +498,38 @@ impl Resolver {
             zone_out: Vec::new(),
             overlay_servers,
             random: SystemRandom::new(),
+        }
+    }
+
+    /// New zones (if they are): the queries waiting for zones' servers
+    /// start over under them (those waiting for upstream keep waiting).
+    fn update(&mut self, stack: &mut Stack, zones: Zones, now: Instant) {
+        if zones.forwards == self.forwards && zones.overlay_servers == self.overlay_servers {
+            return;
+        }
+        self.routes = Routes::new(&zones.forwards);
+        self.forwards = zones.forwards;
+        self.overlay_servers = zones.overlay_servers;
+        // late replies to the old queries are dropped
+        self.zone_ids.clear();
+        let mut keys: Vec<u64> = self
+            .waiting
+            .iter()
+            .filter(|(_, w)| w.stage != Stage::Upstream)
+            .map(|(&key, _)| key)
+            .collect();
+        keys.sort_unstable();
+        for key in keys {
+            let Some(waiting) = self.waiting.get_mut(&key) else {
+                continue;
+            };
+            waiting.last = None;
+            // until routed again: nothing refers to the old zones
+            waiting.stage = Stage::Upstream;
+            match self.routes.route(&waiting.query.name, waiting.query.qtype) {
+                Some(forward) => self.try_server(stack, key, forward, 0, now),
+                None => self.ask_upstream(stack, key),
+            }
         }
     }
 
@@ -1130,7 +1171,7 @@ mod tests {
         let expected: Vec<IpAddr> = vec!["fd42::53".parse().unwrap(), "10.0.0.53".parse().unwrap()];
         assert_eq!(servers, expected);
         assert_eq!(
-            overlay_sources(&ours, &servers),
+            overlay_sources(&ours),
             vec![
                 "fd42::2".parse::<IpAddr>().unwrap(),
                 "10.42.0.2".parse().unwrap()
@@ -1163,6 +1204,58 @@ mod tests {
         let second = r.zone_out.remove(0);
         assert!(second.overlay && !second.tcp);
         assert_eq!(second.server, "[fd42::53]:53".parse().unwrap());
+    }
+
+    #[test]
+    fn new_zones_route_waiting_queries_again() {
+        let forwards = [forward(&["corp"], &["192.0.2.53"], true)];
+        let (mut stack, mut r, upstream) = with_forwards(&forwards);
+        let now = Instant::now();
+        let q = query(1, "x.corp", None);
+        let other = query(2, "example.com", None);
+        exchange(
+            &mut stack,
+            &mut r,
+            vec![packet(17, 4000, 53, &q), packet(17, 4001, 53, &other)],
+            vec![],
+        );
+        let (server, up) = sent(&mut r).remove(0);
+        // the same zones: nothing happens
+        let same = Zones {
+            forwards: forwards.to_vec(),
+            overlay_servers: Vec::new(),
+        };
+        r.update(&mut stack, same, now);
+        assert!(r.zone_out.is_empty());
+        // x.corp moves to a server in the overlay
+        let zones = Zones {
+            forwards: vec![forward(&["x.corp"], &["fd42::53"], false)],
+            overlay_servers: vec!["fd42::53".parse().unwrap()],
+        };
+        r.update(&mut stack, zones, now);
+        let moved = r.zone_out.remove(0);
+        assert!(moved.overlay);
+        assert_eq!(moved.server, "[fd42::53]:53".parse().unwrap());
+        // the old server's late reply doesn't count
+        r.zone_reply(&mut stack, server, &zone_answer(&up, 0, false), now);
+        assert_eq!(r.waiting.len(), 2);
+        // the new one's does
+        r.zone_reply(
+            &mut stack,
+            moved.server,
+            &zone_answer(&moved.msg, 0, false),
+            now,
+        );
+        assert_eq!(r.waiting.len(), 1);
+        // without zones, it goes upstream; the query already there stays
+        exchange(&mut stack, &mut r, vec![packet(17, 4002, 53, &q)], vec![]);
+        r.zone_out.clear();
+        r.update(&mut stack, Zones::default(), now);
+        assert!(r.zone_out.is_empty() && r.zone_ids.is_empty());
+        let asked: Vec<Ask> = upstream.queries.try_iter().collect();
+        assert_eq!(asked.len(), 2);
+        assert_eq!(&asked[0].msg[2..], &other[2..]);
+        assert_eq!(&asked[1].msg[2..], &q[2..]);
     }
 
     #[test]

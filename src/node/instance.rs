@@ -152,6 +152,8 @@ pub struct Prepared {
     /// upstream (see `Node::upstream`).
     resolver: Vec<std::net::IpAddr>,
     upstream: Option<(resolver::Asking, resolver::Upstream)>,
+    /// New zones for the resolver, on a reload (see `Node::reload`).
+    zones: (Sender<resolver::Zones>, Receiver<resolver::Zones>),
     /// For the zones' servers (`[[dns.forward]]`), made here, where the
     /// sandbox would still allow it.
     zone_sockets: resolver::ZoneSockets,
@@ -287,7 +289,8 @@ impl Prepared {
         } else {
             None
         };
-        let zone_sockets = match config.dns.forward.is_empty() {
+        // with the resolver, ready for zones that come with a reload
+        let zone_sockets = match resolver.is_empty() {
             true => resolver::ZoneSockets { v4: None, v6: None },
             false => resolver::ZoneSockets::new(),
         };
@@ -299,7 +302,11 @@ impl Prepared {
             false => resolver::overlay_servers(&config.dns.forward, addresses, &routes)
                 .map_err(invalid)?,
         };
-        let overlay_reserved = resolver::overlay_sources(addresses, &overlay_servers)
+        let sources = match resolver.is_empty() {
+            true => Vec::new(),
+            false => resolver::overlay_sources(addresses),
+        };
+        let overlay_reserved = sources
             .into_iter()
             .map(|address| {
                 resolver::overlay::Reserved::new(address).map_err(|e| {
@@ -320,6 +327,7 @@ impl Prepared {
             dns_replies,
             dns_replies_tx,
             upstream: (!resolver.is_empty()).then(resolver::upstream),
+            zones: bounded(resolver::ZONES_QUEUE),
             zone_sockets,
             overlay_servers,
             overlay_reserved,
@@ -391,6 +399,7 @@ impl Prepared {
         };
         let node = Node {
             upstream: self.upstream.as_ref().map(|(_, upstream)| upstream.clone()),
+            zones: self.upstream.is_some().then(|| self.zones.0.clone()),
             websocket_connected,
             config: self.config.clone(),
             fixed_device: self.fixed_device,
@@ -428,6 +437,7 @@ impl Prepared {
             dns_replies_tx,
             resolver,
             upstream,
+            zones: (_, new_zones),
             zone_sockets,
             overlay_servers,
             overlay_reserved,
@@ -725,15 +735,16 @@ impl Prepared {
                     // the zones' servers' replies, from a thread of their own
                     let (zone_tx, zone_rx) = bounded(resolver::MAX_WAITING);
                     let zone_sockets = &zone_sockets;
-                    if !config.dns.forward.is_empty() {
-                        let (sockets, stop) = (zone_sockets.all(), &stop);
-                        thread::Builder::new()
-                            .name("resolver-zones".into())
-                            .spawn_scoped(scope, move || dns::receive(&sockets, &zone_tx, stop))?;
-                    }
+                    let (sockets, stop) = (zone_sockets.all(), &stop);
+                    thread::Builder::new()
+                        .name("resolver-zones".into())
+                        .spawn_scoped(scope, move || dns::receive(&sockets, &zone_tx, stop))?;
                     let quit = quit_rx.clone();
                     let (resolver, device, mtu) = (&resolver, &devices[0], config.mtu);
-                    let forwards = &config.dns.forward;
+                    let zones = resolver::Zones {
+                        forwards: config.dns.forward.clone(),
+                        overlay_servers,
+                    };
                     let overlay = resolver_pipeline
                         .as_ref()
                         .zip(resolver_producer)
@@ -742,7 +753,6 @@ impl Prepared {
                             resolver::Overlay::new(
                                 Injector::new(&recv_pool, pipeline, producer, work),
                                 zone_tap_rx,
-                                overlay_servers,
                                 overlay_reserved,
                                 mtu,
                             )
@@ -756,7 +766,8 @@ impl Prepared {
                                 device,
                                 resolver_rx,
                                 asking,
-                                forwards,
+                                zones,
+                                new_zones,
                                 zone_sockets,
                                 zone_rx,
                                 overlay,
@@ -861,6 +872,8 @@ pub struct Node {
     /// connections go (see `Prepared::set_connector`).
     websocket_connected: Option<WebSocketConnected>,
     upstream: Option<resolver::Upstream>,
+    /// With `[dns] resolver`: where new zones go, on a reload.
+    zones: Option<Sender<resolver::Zones>>,
 }
 
 /// The WebSocket thread's answers (see `Node::connected`), and its doorbell
@@ -906,6 +919,25 @@ impl Node {
         let identity = load_identity(&config)?;
         warn_overlapping_routes(&config, &identity.certificate.tbs().addresses);
         resolver_addresses(&config, &identity.certificate.tbs().addresses)?;
+        // the resolver takes new zones right away (turning it on or off
+        // needs a restart)
+        let zones = match &self.zones {
+            Some(tx) if config.dns.resolver => {
+                let routes: Vec<Prefix> = config.routes.iter().map(|r| r.prefix).collect();
+                let forwards = config.dns.forward.clone();
+                let overlay_servers =
+                    resolver::overlay_servers(&forwards, &self.addresses, &routes)
+                        .map_err(invalid)?;
+                Some((
+                    tx,
+                    resolver::Zones {
+                        forwards,
+                        overlay_servers,
+                    },
+                ))
+            }
+            _ => None,
+        };
         if identity.certificate.tbs().addresses != self.addresses {
             return Err(invalid(
                 "the new certificate has other addresses; changing them needs a restart",
@@ -934,7 +966,6 @@ impl Node {
                 "[dns] resolver",
                 config.dns.resolver != running.dns.resolver,
             ),
-            ("[[dns.forward]]", config.dns.forward != running.dns.forward),
             (
                 "routes",
                 self.fixed_device && config.routes != running.routes,
@@ -969,7 +1000,16 @@ impl Node {
         };
         self.commands
             .send(Command::Reload(Box::new(reload)))
-            .map_err(|_| io::Error::other("the node has stopped"))
+            .map_err(|_| io::Error::other("the node has stopped"))?;
+        if let Some((tx, zones)) = zones
+            && tx.try_send(zones).is_err()
+        {
+            return Err(io::Error::other(
+                "the DNS resolver didn't take the new [[dns.forward]] zones (stopped, or too \
+                 many reloads at once)",
+            ));
+        }
+        Ok(())
     }
 
     /// With `[dns] resolver`: where its queries for the underlying

@@ -394,7 +394,7 @@ stored one before storing it, so that a compromised node can't change the config
 |-----|---------|---------|
 | `dns_servers` | the `nameserver`s in `/etc/resolv.conf` | DNS servers for host names in `[hosts]`: IP addresses, with port 53 unless given (`"192.0.2.53"`, `"[2001:db8::53]:5353"`). Changes need a restart |
 | `resolver` in `[dns]` | `false` | Be the system's DNS resolver (Android only so far; see "DNS Resolver"). Changes need a restart |
-| `[[dns.forward]]` | none | Zones with servers of their own: `zones`, `servers` (IP addresses), `fallback` (default `true`); see "Split DNS". Changes need a restart |
+| `[[dns.forward]]` | none | Zones with servers of their own: `zones`, `servers` (IP addresses), `fallback` (default `true`); see "Split DNS". A reload applies changes to the running resolver: queries waiting for a zone's server start over under the new zones |
 | `[hosts]` | none | Fixed underlay addresses of peers, by any of their addresses (see below): IP addresses or host names, each with a port: `"fd00::2" = ["198.51.100.7:4242", "[2001:db8::7]:4242", "weft.example.org:4242"]`. All addresses of a peer are tried at once |
 | `lighthouses` | none | Addresses of the lighthouses. Each needs an entry in `[hosts]` |
 | `am_lighthouse` | `false` | Whether this node is a lighthouse |
@@ -508,8 +508,11 @@ this, Weft reserves ports on that address (one for UDP, 64 for TCP, which limits
 TCP to 64 at once, each port free again 10 seconds after its connection), so that no
 application gets them, and takes the replies to them out of the tunnels. Replies split into
 IPv4 fragments aren't taken: their servers seem silent. Other servers are asked from Weft's
-own sockets, which use the underlying network (the app is excluded from its own VPN). Changes
-need a restart.
+own sockets, which use the underlying network (the app is excluded from its own VPN).
+
+A reload applies changes to the zones and their servers to the running resolver: the queries
+waiting for a zone's server start over under the new zones, and late replies to them from the
+old servers are dropped. Turning the resolver on or off needs a restart.
 
 ### Relays
 

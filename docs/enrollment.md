@@ -309,7 +309,9 @@ own decision, as with routes: its own zones win over the bundle's, and it leaves
 warning, an entry whose server is one of its own addresses or is in the overlay without an address
 of its family, what goes beyond the limits together with its own zones, and all of them if an
 overlay network or route covers the resolver's addresses. These aren't reasons to refuse the
-bundle, which would hold back the rest, renewals included.
+bundle, which would hold back the rest, renewals included. A renewed bundle's zones replace
+the old ones in the running resolver; when that turns the resolver on or off, the app sets the
+VPN up anew.
 
 So far the device takes the zones without asking its user. So whoever can sign bundles (the
 server, or anyone with its CA key) can send the queries for any name, `example.com` as well as
