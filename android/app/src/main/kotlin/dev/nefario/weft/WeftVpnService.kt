@@ -16,6 +16,7 @@ import android.net.VpnService
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.system.OsConstants
 import android.util.Log
 import java.net.InetAddress
 import kotlin.concurrent.thread
@@ -147,6 +148,11 @@ class WeftVpnService : VpnService() {
                 val (ip, len) = prefix(route)
                 builder.addRoute(ip, len)
             }
+            // a family without an address, route or DNS server of ours would
+            // be blocked altogether (e.g. all IPv4 with an IPv6-only
+            // overlay): let it go to the underlying network instead. Only
+            // the routes above go through the VPN either way
+            builder.allowFamily(OsConstants.AF_INET).allowFamily(OsConstants.AF_INET6)
             val tun = builder.establish() ?: throw IllegalStateException("the VPN isn't allowed (anymore)")
             val handle = Weft.start(profile, state, tun.detachFd(), dns)
             running = Running(handle, id, name, iface, state != null, notAfter)
