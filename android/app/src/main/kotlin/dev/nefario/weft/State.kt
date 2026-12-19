@@ -1,5 +1,6 @@
 package dev.nefario.weft
 
+import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import java.io.File
@@ -7,7 +8,9 @@ import java.io.File
 /**
  * The VPN's state, shared between the VPN service (its own process) and the
  * app: kept in a file, so that the app finds it when it starts, and
- * broadcast within the app when it changes.
+ * broadcast within the app when it changes. Only the VPN service writes the
+ * states it's active in: without its process (a crash, a reboot), they're
+ * stale, and [read] corrects them.
  */
 sealed interface State {
     data object Stopped : State
@@ -24,6 +27,31 @@ sealed interface State {
         private fun file(context: Context) = File(context.filesDir, "state")
 
         fun read(context: Context): State {
+            val state = readFile(context)
+            val profile = when (state) {
+                is Connecting -> state.profile
+                is Running -> state.profile
+                is Waiting -> state.profile
+                else -> return state
+            }
+            if (vpnRunning(context)) return state
+            // ended without saying so: by a bug if it left a crash, else
+            // with the device (a reboot) or killed
+            val ended = if (Crashes.read(context).any { it.vpn }) {
+                Failed(profile, context.getString(R.string.crashed))
+            } else {
+                Stopped
+            }
+            write(context, ended)
+            return ended
+        }
+
+        /** Whether the VPN service's process runs. */
+        fun vpnRunning(context: Context): Boolean =
+            context.getSystemService(ActivityManager::class.java).runningAppProcesses.orEmpty()
+                .any { it.processName == context.packageName + Crashes.VPN_PROCESS }
+
+        private fun readFile(context: Context): State {
             val lines = file(context).takeIf { it.exists() }?.readLines().orEmpty()
             return when (lines.getOrNull(0)) {
                 "connecting" -> Connecting(lines.getOrElse(1) { "" })

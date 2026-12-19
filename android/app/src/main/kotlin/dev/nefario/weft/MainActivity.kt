@@ -136,10 +136,20 @@ private fun App(profiles: Profiles, invite: String?, inviteShown: () -> Unit) {
         onDispose { context.unregisterReceiver(receiver) }
     }
 
-    // the VPN service's process ending while the app is open
+    // the VPN service's process ending while the app is open: its crash
+    // comes just before the process ends, and the state is stale after
+    val scope = rememberCoroutineScope()
     DisposableEffect(Unit) {
         val observer = Crashes.watch(context) {
-            context.mainExecutor.execute { crashes = Crashes.read(context) }
+            context.mainExecutor.execute {
+                crashes = Crashes.read(context)
+                scope.launch {
+                    // at most 5 s
+                    var tries = 50
+                    while (tries-- > 0 && State.vpnRunning(context)) delay(100)
+                    state = State.read(context)
+                }
+            }
         }
         onDispose { observer.stopWatching() }
     }

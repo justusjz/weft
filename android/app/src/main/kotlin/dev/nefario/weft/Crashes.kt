@@ -25,13 +25,15 @@ object Crashes {
     /** A crash: which process ([vpn]: the VPN service's), and the reason. */
     class Crash(val file: File, val vpn: Boolean, val text: String)
 
+    /** The VPN service's process name, after the package's (see the manifest). */
+    const val VPN_PROCESS = ":vpn"
+
     private fun dir(context: Context) = File(context.filesDir, "crashes")
 
     fun register(context: Context) {
         val dir = dir(context)
         dir.mkdirs()
-        // ":vpn", the VPN service's, or the app's
-        val vpn = Application.getProcessName().endsWith(":vpn")
+        val vpn = Application.getProcessName().endsWith(VPN_PROCESS)
         Weft.crashFile(File(dir, if (vpn) "vpn.txt" else "app.txt").path)
     }
 
