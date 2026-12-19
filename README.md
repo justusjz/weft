@@ -194,16 +194,9 @@ scripts/freebsd-vm.sh ssh 'cd weft && cargo test && cargo build --release && scr
 
 ## Roadmap
 
-- [x] Performance optimization and parallelization
-- [x] Explicit Congestion Notification
-- [x] Relays
-- [x] Logging
-- [ ] Metrics and a status command
-- [x] Certificate blocklist
-- [x] Host names in `[hosts]`
-- [x] External routes
-- [x] IPv4 in the overlay
-- [x] Multicast and broadcast in segments (e.g. for LocalSend)
-- [x] Windows, macOS, FreeBSD and Android (experimental)
-- [x] Hardening, fuzzing and a Tamarin model of the handshake
+- [ ] Metrics
+- [ ] Split DNS: the Android app asks before it uses a bundle's zones
+- [ ] Split DNS: the app's details for profiles without an enrollment
+- [ ] Weft's DNS resolver on Linux, Windows, macOS and FreeBSD
+- [ ] DNS over TCP: connections to zones' servers reused across queries
 - [ ] Independent security review
