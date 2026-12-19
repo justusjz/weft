@@ -487,8 +487,13 @@ the next server; any other reply, including "no such name" and truncated ones, i
 and goes to the application with its own query ID and spelling of the name. Once every server
 was asked: with `fallback` (the default), the query goes upstream like any other, so names the
 servers don't know still resolve; without it, the application gets the last server's reply, or
-SERVFAIL if none replied. Answers aren't checked beyond that: DNSSEC records pass through, and
-CNAMEs that leave the zone aren't followed.
+SERVFAIL if none replied. Answers aren't checked beyond that, and DNSSEC records pass through.
+
+The servers should be recursive resolvers (such as a company's internal DNS servers), not
+authoritative-only servers: Weft passes their answers on as they are, and applications don't
+look anything up beyond them. An authoritative server answers a name that is a CNAME pointing
+outside its zone with only the CNAME, so applications can't resolve that name (e.g.
+`www.example.com`, a CNAME to a CDN, from `example.com`'s own servers).
 
 So far, the servers must be outside the overlay: Weft asks them from its own sockets, which use
 the underlying network (the app is excluded from its own VPN), so a server in an overlay network
