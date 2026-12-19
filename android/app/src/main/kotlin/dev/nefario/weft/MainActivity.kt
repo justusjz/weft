@@ -528,6 +528,22 @@ private fun DetailsDialog(profiles: Profiles, profile: Profile, onSignIn: () -> 
     }
     val notices = profiles.notices(profile.id)
     val none = stringResource(R.string.none)
+    val context = LocalContext.current
+    // from the VPN service, while this profile runs
+    var dns by remember { mutableStateOf<DnsStatus?>(null) }
+    DisposableEffect(profile.id) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, intent: Intent) {
+                if (intent.getStringExtra(WeftVpnService.EXTRA_PROFILE) != profile.id) return
+                dns = intent.getStringExtra(WeftVpnService.EXTRA_JSON)?.let { DnsStatus.parse(it) }
+            }
+        }
+        ContextCompat.registerReceiver(
+            context, receiver, IntentFilter(WeftVpnService.ACTION_DNS_STATUS_ANSWER), ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        if (State.read(context) is State.Running) WeftVpnService.dnsStatus(context, profile.id)
+        onDispose { context.unregisterReceiver(receiver) }
+    }
     AlertDialog(
         onDismissRequest = onClose,
         title = { Text(profile.name) },
@@ -554,6 +570,7 @@ private fun DetailsDialog(profiles: Profiles, profile: Profile, onSignIn: () -> 
                 if (profiles.reauth(profile.id)) {
                     Text(stringResource(R.string.needs_sign_in), color = MaterialTheme.colorScheme.error)
                 }
+                dns?.let { DnsDetails(it) }
                 Text(stringResource(R.string.notices), style = MaterialTheme.typography.titleSmall)
                 if (notices.isEmpty()) Text(stringResource(R.string.no_notices))
                 for (notice in notices) {
@@ -569,6 +586,36 @@ private fun DetailsDialog(profiles: Profiles, profile: Profile, onSignIn: () -> 
             }
         },
     )
+}
+
+/** The running resolver's zones, those left out, and how its queries went. */
+@Composable
+private fun DnsDetails(dns: DnsStatus) {
+    Text(stringResource(R.string.dns), style = MaterialTheme.typography.titleSmall)
+    if (dns.zones.isEmpty()) Text(stringResource(R.string.dns_no_zones))
+    for (zone in dns.zones) {
+        val servers = zone.servers.map {
+            if (it.overlay) stringResource(R.string.dns_through_weft, it.address) else it.address
+        }
+        val text = if (zone.fallback) R.string.dns_zone else R.string.dns_zone_no_fallback
+        Text(stringResource(text, zone.zones.joinToString(", "), servers.joinToString(", ")))
+    }
+    for (left in dns.leftOut) {
+        Text(
+            stringResource(R.string.dns_left_out, left.zones.joinToString(", "), left.reason),
+            color = MaterialTheme.colorScheme.error,
+        )
+    }
+    fun n(key: String) = dns.counters[key] ?: 0L
+    if (n("queries") > 0) {
+        Text(
+            stringResource(
+                R.string.dns_counters,
+                n("queries"), n("zone_answers"), n("upstream_answers"), n("fallbacks"), n("servfail"),
+            ),
+            style = MaterialTheme.typography.bodySmall,
+        )
+    }
 }
 
 private fun time(unix: Long): String = DateFormat.getDateTimeInstance().format(Date(unix * 1000))

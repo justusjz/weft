@@ -15,6 +15,7 @@ crate-type = ["cdylib"]
 [dependencies]
 jni = "0.22.5"
 log = "0.4.34"
+serde_json = "1.0.157"
 weft = { path = "../..", version = "0.2.4" }
 
 # not part of a workspace with the main project

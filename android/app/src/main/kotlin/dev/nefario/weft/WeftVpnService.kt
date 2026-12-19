@@ -75,6 +75,7 @@ class WeftVpnService : VpnService() {
             ACTION_REAUTH_CANCEL -> handleFor(intent.getStringExtra(EXTRA_PROFILE) ?: "")?.let { endAlone(it) }
             ACTION_REAUTH_CODE ->
                 reauthCode(intent.getStringExtra(EXTRA_PROFILE) ?: "", intent.getStringExtra(EXTRA_CODE) ?: "")
+            ACTION_DNS_STATUS -> dnsStatus(intent.getStringExtra(EXTRA_PROFILE) ?: "")
             // ours, or the system's for always-on VPN (SERVICE_INTERFACE)
             else -> connect(intent?.getStringExtra(EXTRA_PROFILE))
         }
@@ -329,6 +330,24 @@ class WeftVpnService : VpnService() {
         alone?.takeIf { it.handle == handle && !it.connect }?.let { Weft.stopEnrollment(it.handle) }
     }
 
+    /** Answers the app with the resolver's status, if [id] runs (see [ACTION_DNS_STATUS_ANSWER]). */
+    private fun dnsStatus(id: String) {
+        val handle = running?.takeIf { it.profile == id }?.handle
+        if (handle == null) {
+            // started for this alone
+            if (idle()) stopSelf()
+            return
+        }
+        // it waits for the resolver's thread
+        thread(name = "dns-status") {
+            sendBroadcast(
+                Intent(ACTION_DNS_STATUS_ANSWER).setPackage(packageName)
+                    .putExtra(EXTRA_PROFILE, id)
+                    .putExtra(EXTRA_JSON, Weft.dnsStatus(handle)),
+            )
+        }
+    }
+
     /** Tells the app how signing in again goes (see [ACTION_REAUTH_ANSWER]). */
     private fun answer(id: String, url: String? = null, error: String? = null, again: Boolean = false, done: Boolean = false) {
         sendBroadcast(
@@ -542,6 +561,11 @@ class WeftVpnService : VpnService() {
          * tried), or [EXTRA_DONE].
          */
         const val ACTION_REAUTH_ANSWER = "dev.nefario.weft.REAUTH_ANSWER"
+        /** Asks for the resolver's status, answered with [ACTION_DNS_STATUS_ANSWER] if the profile runs. */
+        const val ACTION_DNS_STATUS = "dev.nefario.weft.DNS_STATUS"
+        /** The resolver's status, for the app only: [EXTRA_JSON], null without a resolver. */
+        const val ACTION_DNS_STATUS_ANSWER = "dev.nefario.weft.DNS_STATUS_ANSWER"
+        const val EXTRA_JSON = "json"
         const val EXTRA_PROFILE = "profile"
         const val EXTRA_CODE = "code"
         const val EXTRA_URL = "url"
@@ -573,6 +597,12 @@ class WeftVpnService : VpnService() {
         fun reauthCancel(context: Context, profile: String) {
             context.startService(
                 Intent(context, WeftVpnService::class.java).setAction(ACTION_REAUTH_CANCEL).putExtra(EXTRA_PROFILE, profile),
+            )
+        }
+
+        fun dnsStatus(context: Context, profile: String) {
+            context.startService(
+                Intent(context, WeftVpnService::class.java).setAction(ACTION_DNS_STATUS).putExtra(EXTRA_PROFILE, profile),
             )
         }
 

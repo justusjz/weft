@@ -1229,6 +1229,7 @@ version = "0.2.4"
 dependencies = [
  "jni",
  "log",
+ "serde_json",
  "weft",
 ]
 

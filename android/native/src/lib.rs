@@ -381,6 +381,29 @@ pub extern "system" fn Java_dev_nefario_weft_Weft_dnsQuery<'caller>(
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
+/// `dnsStatus(handle: Long): String?`: with `[dns] resolver`, its zones,
+/// the bundle's zones left out, and its counters, as the JSON of `weft
+/// status --json`'s `dns`; `null` without a resolver, or once the node has
+/// stopped. Blocks for a moment at most (call it off the main thread).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_nefario_weft_Weft_dnsStatus<'caller>(
+    mut unowned: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+) -> JString<'caller> {
+    let json = node(handle)
+        .and_then(|node| node.dns_status())
+        .and_then(|status| serde_json::to_string(&status).ok());
+    unowned
+        .with_env(|env| -> jni::errors::Result<JString<'caller>> {
+            match json {
+                Some(json) => env.new_string(json),
+                None => Ok(JString::null()),
+            }
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
 /// `dnsAnswer(handle: Long, id: Long, answer: ByteArray?)`: the answer to
 /// the query `id` from `dnsQuery`, as `rawQuery` gave it, or `null` if it
 /// failed. Doesn't block.

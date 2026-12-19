@@ -62,6 +62,13 @@
     <string name="details_expires">Certificate expires: %1$s</string>
     <string name="details_expired">The certificate has expired.</string>
     <string name="details_removed">Removed from the network by its enrollment server.</string>
+    <string name="dns">DNS</string>
+    <string name="dns_no_zones">Every name goes to the network\'s DNS servers.</string>
+    <string name="dns_zone">%1$s: %2$s</string>
+    <string name="dns_zone_no_fallback">%1$s: %2$s, nowhere else</string>
+    <string name="dns_through_weft">%1$s (through Weft)</string>
+    <string name="dns_left_out">Not used: %1$s (%2$s)</string>
+    <string name="dns_counters">%1$d queries: %2$d answered by these servers, %3$d by the network\'s (%4$d after these servers), %5$d failed.</string>
     <string name="notices">Notices</string>
     <string name="no_notices">No notices.</string>
     <string name="none">none</string>

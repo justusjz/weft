@@ -1,5 +1,8 @@
 package dev.nefario.weft
 
+import org.json.JSONArray
+import org.json.JSONObject
+
 /**
  * Weft itself, in libweft_android.so (android/native): the JNI bridge's
  * native methods.
@@ -100,6 +103,13 @@ object Weft {
      */
     external fun dnsQuery(handle: Long): DnsQuery?
 
+    /**
+     * With `[dns] resolver`: its zones, the bundle's zones left out, and its
+     * counters, as JSON (see [DnsStatus]); null without. Blocks for a moment
+     * at most: not on the main thread.
+     */
+    external fun dnsStatus(handle: Long): String?
+
     /** The answer to [dnsQuery]'s query [id], as `rawQuery` gave it; null if it failed. */
     external fun dnsAnswer(handle: Long, id: Long, answer: ByteArray?)
 }
@@ -107,6 +117,39 @@ object Weft {
 /** A query for the underlying network's resolvers, as an app sent it to Weft's. */
 @Suppress("ArrayInDataClass")
 data class DnsQuery(val id: Long, val msg: ByteArray)
+
+/** Weft's DNS resolver: its zones, the bundle's zones left out, and its counters (`weft status dns`). */
+data class DnsStatus(val zones: List<Zone>, val leftOut: List<LeftOut>, val counters: Map<String, Long>) {
+    data class Zone(val zones: List<String>, val servers: List<Server>, val fallback: Boolean)
+
+    /** [overlay]: asked through Weft. */
+    data class Server(val address: String, val overlay: Boolean)
+
+    data class LeftOut(val zones: List<String>, val reason: String)
+
+    companion object {
+        /** From [Weft.dnsStatus]'s JSON; null if it doesn't parse. */
+        fun parse(json: String): DnsStatus? = runCatching {
+            val o = JSONObject(json)
+            fun strings(a: JSONArray?) = (0 until (a?.length() ?: 0)).map { a!!.getString(it) }
+            fun <T> objects(a: JSONArray?, f: (JSONObject) -> T) =
+                (0 until (a?.length() ?: 0)).map { f(a!!.getJSONObject(it)) }
+            val zones = objects(o.optJSONArray("zones")) { z ->
+                Zone(
+                    strings(z.optJSONArray("zones")),
+                    objects(z.optJSONArray("servers")) { Server(it.getString("address"), it.optBoolean("overlay")) },
+                    z.optBoolean("fallback", true),
+                )
+            }
+            val leftOut = objects(o.optJSONArray("left_out")) {
+                LeftOut(strings(it.optJSONArray("zones")), it.optString("reason"))
+            }
+            val c = o.optJSONObject("counters")
+            val counters = c?.keys()?.asSequence()?.associateWith { c.optLong(it) }.orEmpty()
+            DnsStatus(zones, leftOut, counters)
+        }.getOrNull()
+    }
+}
 
 /**
  * What a profile's TUN device needs. Prefixes as "fd00::2/64". Equal if the
