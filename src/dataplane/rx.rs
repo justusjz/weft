@@ -42,6 +42,7 @@ use crate::dataplane::{
     buffer::{self, BufferPool},
     gro::{Coalescer, TunOffload},
     pipeline::{ControlEvent, Drainer, MessageMeta, Output, Work},
+    resolver::ZoneTap,
     table::TunnelTable,
     tunnel::{
         DataTunnel, OUTER_PACKET_TYPE_DATA, OUTER_PACKET_TYPE_PUNCH, RecvError, TunnelId,
@@ -61,6 +62,11 @@ crate::util::counters::counters! {
     /// nothing; published after every work item (see `worker::Counters`).
     pub struct RxStats, shared as SharedRxStats {
         pub delivered: u64,
+        /// Replies from zones' servers in the overlay, handed to Weft's own
+        /// DNS resolver instead of TUN.
+        pub zone_replies: u64,
+        /// Such replies dropped: the resolver's queue was full.
+        pub zone_replies_dropped: u64,
         pub malformed: u64,
         pub unknown_tunnel: u64,
         pub closed: u64,
@@ -138,6 +144,8 @@ pub struct RxContext<'a, 'p> {
     pub peer: PeerCache,
     /// The firewall's last decision, for the next packets of its flow.
     pub inbound_run: InboundRun,
+    /// With zones' servers in the overlay: where their replies go.
+    pub zone_tap: Option<&'a ZoneTap>,
 }
 
 /// A tunnel's sources and firewall rules, loaded once per work item and
@@ -610,6 +618,16 @@ fn deliver_checked(
             return;
         }
     }
+    // replies to Weft's own resolver (never multicast)
+    if let Some(tap) = ctx.zone_tap
+        && let Some(taken) = tap.take(packet)
+    {
+        match taken {
+            true => ctx.stats.zone_replies += 1,
+            false => ctx.stats.zone_replies_dropped += 1,
+        }
+        return;
+    }
     if multicast.is_some() {
         // delivered as it is, never merged with others
         gro.end_superpacket();
@@ -895,6 +913,7 @@ mod tests {
         handshakes_rx: Receiver<ControlEvent>,
         stats: RxStats,
         addressing: &'static Addressing,
+        zone_tap: Option<&'static ZoneTap>,
     }
 
     fn endpoint() -> Endpoint {
@@ -970,6 +989,7 @@ mod tests {
                         Prefix::new(US_V4.into(), 24).unwrap(),
                     ]),
             )),
+            zone_tap: None,
         }
     }
 
@@ -1069,6 +1089,7 @@ mod tests {
             rule_hits: Default::default(),
             peer: Default::default(),
             inbound_run: Default::default(),
+            zone_tap: s.zone_tap,
         };
         handle_udp_work(work, &mut ctx);
     }
@@ -1081,6 +1102,35 @@ mod tests {
         let mut r = vec![0u8; VIRTIO_NET_HDR_LEN];
         r.extend_from_slice(packet);
         r
+    }
+
+    #[test]
+    fn zone_replies_go_to_the_resolver() {
+        use crate::dataplane::resolver::Ports;
+        let mut s = setup();
+        let (tx, rx) = bounded(4);
+        let mut ports = Ports::new();
+        ports.insert(true, false, 40000);
+        s.zone_tap = Some(Box::leak(Box::new(ZoneTap::new(&[US.into()], ports, tx))));
+        let udp = |src_port: u16| {
+            let mut body = src_port.to_be_bytes().to_vec();
+            body.extend(40000u16.to_be_bytes());
+            body.extend([0, 13, 0, 0]);
+            body.extend(b"reply");
+            let mut p = ipv6_packet(PEER, &body);
+            p[6] = 17;
+            p
+        };
+        let (reply, other) = (udp(53), udp(54));
+        let d = [seal(&s, &reply), seal(&s, &other)];
+        run(&mut s, endpoint(), &d, None);
+        assert_eq!(rx.try_recv().unwrap(), reply);
+        assert!(rx.try_recv().is_err());
+        // the other to TUN (with its checksum partial)
+        let delivered = captured(&s);
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0][VIRTIO_NET_HDR_LEN..][..42], other[..42]);
+        assert_eq!((s.stats.zone_replies, s.stats.delivered), (1, 1));
     }
 
     #[test]

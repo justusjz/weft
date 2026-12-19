@@ -33,7 +33,7 @@ use crate::{
         firewall::Conntrack,
         pending::PendingTable,
         pipeline::Pipeline,
-        resolver::ResolverTap,
+        resolver::{Injector, ResolverTap, ZoneTap},
         stream::{self, Doorbell, StreamSender},
         table::TunnelTable,
         tun::{TunDevice, TunInput, TunSink},
@@ -111,7 +111,7 @@ fn resolver_addresses(config: &Config, addresses: &[Prefix]) -> io::Result<Vec<s
         ));
     }
     let routes: Vec<Prefix> = config.routes.iter().map(|r| r.prefix).collect();
-    resolver::check_servers(&config.dns.forward, addresses, &routes).map_err(invalid)?;
+    resolver::overlay_servers(&config.dns.forward, addresses, &routes).map_err(invalid)?;
     resolver::addresses(addresses, &routes).map_err(invalid)
 }
 
@@ -155,6 +155,10 @@ pub struct Prepared {
     /// For the zones' servers (`[[dns.forward]]`), made here, where the
     /// sandbox would still allow it.
     zone_sockets: resolver::ZoneSockets,
+    /// The zones' servers in the overlay, and the ports on our addresses
+    /// that the resolver asks them from.
+    overlay_servers: Vec<std::net::IpAddr>,
+    overlay_reserved: Vec<resolver::overlay::Reserved>,
     stop: Stop,
     /// For the "started" line: getting these may need system calls the
     /// sandbox doesn't allow.
@@ -287,6 +291,25 @@ impl Prepared {
             true => resolver::ZoneSockets { v4: None, v6: None },
             false => resolver::ZoneSockets::new(),
         };
+        // on the TUN device's addresses: only now that it has them
+        let addresses = &identity.certificate.tbs().addresses;
+        let routes: Vec<Prefix> = config.routes.iter().map(|r| r.prefix).collect();
+        let overlay_servers = match resolver.is_empty() {
+            true => Vec::new(),
+            false => resolver::overlay_servers(&config.dns.forward, addresses, &routes)
+                .map_err(invalid)?,
+        };
+        let overlay_reserved = resolver::overlay_sources(addresses, &overlay_servers)
+            .into_iter()
+            .map(|address| {
+                resolver::overlay::Reserved::new(address).map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("can't reserve ports on {address} for the DNS resolver: {e}"),
+                    )
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
         Ok(Prepared {
             config: Arc::new(config),
             identity,
@@ -298,6 +321,8 @@ impl Prepared {
             dns_replies_tx,
             upstream: (!resolver.is_empty()).then(resolver::upstream),
             zone_sockets,
+            overlay_servers,
+            overlay_reserved,
             resolver,
             stop: Stop::new()?,
             port,
@@ -404,6 +429,8 @@ impl Prepared {
             resolver,
             upstream,
             zone_sockets,
+            overlay_servers,
+            overlay_reserved,
             stop,
             websocket_listener,
             websocket_max_connections,
@@ -413,7 +440,12 @@ impl Prepared {
             ..
         } = self;
         // with WebSocket connections, their thread is one more input
-        let inputs = config.udp_sockets + config.tun_queues + usize::from(doorbell.is_some());
+        // and with zones' servers in the overlay, the resolver
+        let overlay = !overlay_reserved.is_empty();
+        let inputs = config.udp_sockets
+            + config.tun_queues
+            + usize::from(doorbell.is_some())
+            + usize::from(overlay);
         // every I/O thread holds up to 32 receive buffers, plus work in
         // flight
         let recv_pool = BufferPool::new(512 + 64 * inputs, RECV_BUF_SIZE);
@@ -462,6 +494,13 @@ impl Prepared {
         // the resolver's packets, from the workers to its thread
         let (resolver_tx, resolver_rx) = bounded(crate::dataplane::resolver::QUEUE);
         let tap = (!resolver.is_empty()).then(|| ResolverTap::new(&resolver, resolver_tx));
+        // the replies of zones' servers in the overlay, from the workers
+        let (zone_tap_tx, zone_tap_rx) = bounded(crate::dataplane::resolver::QUEUE);
+        let sources: Vec<_> = overlay_reserved.iter().map(|r| r.address()).collect();
+        let zone_tap = overlay.then(|| {
+            let ports = resolver::overlay::Reserved::ports(&overlay_reserved);
+            ZoneTap::new(&sources, ports, zone_tap_tx)
+        });
         let shared = Shared {
             table: TunnelTable::new(),
             relay: Default::default(),
@@ -482,6 +521,7 @@ impl Prepared {
             counters: worker::counters(config.threads),
             stream_ids: Default::default(),
             resolver: tap,
+            zone_tap,
         };
 
         // a sender to the WebSocket thread for every pipeline and the
@@ -548,6 +588,24 @@ impl Prepared {
             None => None,
         };
         let (websocket_pipeline, websocket_producer) = websocket_pipeline.unzip();
+        // the resolver's queries to zones' servers in the overlay, like a
+        // TUN queue's packets
+        let resolver_pipeline = match overlay {
+            true => {
+                let sink = UdpSink::new(sockets[0].try_clone()?, gso);
+                let back = TunSink::new(devices[0].clone());
+                udp_sinks.push(sink.stats.clone());
+                tun_sinks.push(back.stats.clone());
+                Some(Pipeline::with_side(
+                    RING_CAPACITY,
+                    Box::new(sink),
+                    Some(Box::new(back)),
+                    stream_sender(),
+                ))
+            }
+            false => None,
+        };
+        let (resolver_pipeline, resolver_producer) = resolver_pipeline.unzip();
         let control_streams = stream_sender();
 
         // after the pipelines: work items borrow them
@@ -649,6 +707,8 @@ impl Prepared {
                             }
                         })?;
                 }
+                let resolver_work =
+                    overlay.then(|| work_txs.next().expect("a work queue per input"));
                 // the workers end once the I/O threads have, and with them
                 // every sender of work
                 drop(work_txs);
@@ -674,6 +734,19 @@ impl Prepared {
                     let quit = quit_rx.clone();
                     let (resolver, device, mtu) = (&resolver, &devices[0], config.mtu);
                     let forwards = &config.dns.forward;
+                    let overlay = resolver_pipeline
+                        .as_ref()
+                        .zip(resolver_producer)
+                        .zip(resolver_work)
+                        .map(|((pipeline, producer), work)| {
+                            resolver::Overlay::new(
+                                Injector::new(&recv_pool, pipeline, producer, work),
+                                zone_tap_rx,
+                                overlay_servers,
+                                overlay_reserved,
+                                mtu,
+                            )
+                        });
                     thread::Builder::new()
                         .name("resolver".into())
                         .spawn_scoped(scope, move || {
@@ -686,6 +759,7 @@ impl Prepared {
                                 forwards,
                                 zone_sockets,
                                 zone_rx,
+                                overlay,
                                 quit,
                             )
                         })?;

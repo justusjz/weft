@@ -369,6 +369,7 @@ pub fn peer(peer: &PeerStatus, now: u64) -> String {
 /// overview's sum.
 const RECEIVE_NOT_DROPS: &[&str] = &[
     "delivered",
+    "zone_replies",
     "coalesced",
     "early",
     "punches",

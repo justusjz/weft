@@ -10,7 +10,7 @@ use std::{collections::VecDeque, net::IpAddr};
 
 use smoltcp::{
     iface::{Config, Interface, PollIngressSingleResult, PollResult, SocketHandle, SocketSet},
-    phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
+    phy::{Checksum, Device, DeviceCapabilities, Medium, RxToken, TxToken},
     socket::{tcp, udp},
     time::{Duration, Instant},
     wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint},
@@ -103,11 +103,7 @@ pub struct Stack {
 impl Stack {
     /// A stack on the resolver's `addresses`, for a device with `mtu`.
     pub fn new(addresses: &[IpAddr], mtu: u16, seed: u64) -> Stack {
-        let mut device = Packets {
-            input: VecDeque::new(),
-            output: Vec::new(),
-            mtu: usize::from(mtu),
-        };
+        let mut device = Packets::new(mtu, false);
         let mut config = Config::new(HardwareAddress::Ip);
         config.random_seed = seed;
         let mut iface = Interface::new(config, &mut device, Instant::now());
@@ -344,14 +340,28 @@ fn listen_endpoint() -> IpListenEndpoint {
     }
 }
 
-/// The stack's device: packets in a queue each way.
-struct Packets {
-    input: VecDeque<Vec<u8>>,
-    output: Vec<Vec<u8>>,
+/// A stack's device: packets in a queue each way.
+pub(super) struct Packets {
+    pub input: VecDeque<Vec<u8>>,
+    pub output: Vec<Vec<u8>>,
     mtu: usize,
+    /// Whether packets that come in were authenticated: then their TCP and
+    /// UDP checksums aren't checked (they may be partial, see `rx`).
+    authenticated: bool,
 }
 
-struct Rx(Vec<u8>);
+impl Packets {
+    pub fn new(mtu: u16, authenticated: bool) -> Packets {
+        Packets {
+            input: VecDeque::new(),
+            output: Vec::new(),
+            mtu: usize::from(mtu),
+            authenticated,
+        }
+    }
+}
+
+pub(super) struct Rx(Vec<u8>);
 
 impl RxToken for Rx {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
@@ -359,7 +369,7 @@ impl RxToken for Rx {
     }
 }
 
-struct Tx<'a>(&'a mut Vec<Vec<u8>>);
+pub(super) struct Tx<'a>(&'a mut Vec<Vec<u8>>);
 
 impl TxToken for Tx<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
@@ -387,6 +397,10 @@ impl Device for Packets {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ip;
         caps.max_transmission_unit = self.mtu;
+        if self.authenticated {
+            caps.checksum.tcp = Checksum::Tx;
+            caps.checksum.udp = Checksum::Tx;
+        }
         caps
     }
 }

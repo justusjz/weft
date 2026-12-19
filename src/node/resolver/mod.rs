@@ -17,8 +17,13 @@ use std::{
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use crossbeam_channel::{Receiver, Sender, after, bounded, never, select};
 
-use crate::{controlplane::hosts::DnsReply, dataplane::tun::TunDevice, util::prefix::Prefix};
+use crate::{
+    controlplane::hosts::DnsReply,
+    dataplane::{resolver::Injector, tun::TunDevice},
+    util::prefix::Prefix,
+};
 
+pub mod overlay;
 pub(crate) mod query;
 mod stack;
 mod tcp;
@@ -63,25 +68,60 @@ pub fn addresses(addresses: &[Prefix], routes: &[Prefix]) -> Result<Vec<IpAddr>,
     Ok(resolvers)
 }
 
-/// Check that the zones' servers are outside the overlay (`addresses`,
-/// ours, with their networks, and `routes`, a default route included): the
-/// resolver can't reach servers in it yet.
-pub fn check_servers(
+/// The zones' servers that go through the overlay, like an application's
+/// packets to them: those in an overlay network (of `addresses`, ours) or
+/// a route (`routes`, a default route included). The others are asked from
+/// the node's own sockets, outside the VPN. An error if one is our own
+/// address, or we have no address of its family to ask it from.
+pub fn overlay_servers(
     forwards: &[Forward],
     addresses: &[Prefix],
     routes: &[Prefix],
-) -> Result<(), String> {
+) -> Result<Vec<IpAddr>, String> {
     let networks = addresses.iter().map(|a| a.network());
     let overlay: Vec<Prefix> = networks.chain(routes.iter().copied()).collect();
-    for server in forwards.iter().flat_map(|f| &f.servers) {
-        if let Some(prefix) = overlay.iter().find(|p| p.contains(*server)) {
+    let mut servers = Vec::new();
+    for &server in forwards.iter().flat_map(|f| &f.servers) {
+        if addresses.iter().any(|a| a.addr() == server) {
             return Err(format!(
-                "[[dns.forward]] server {server} is in {prefix}, which goes to the overlay: \
-                 servers there aren't supported yet"
+                "[[dns.forward]] server {server} is our own address"
             ));
         }
+        let Some(prefix) = overlay.iter().find(|p| p.contains(server)) else {
+            continue;
+        };
+        if !addresses
+            .iter()
+            .any(|a| a.addr().is_ipv6() == server.is_ipv6())
+        {
+            return Err(format!(
+                "[[dns.forward]] server {server} is in {prefix}, which goes to the overlay, \
+                 but we have no address of its family to ask it from"
+            ));
+        }
+        if !servers.contains(&server) {
+            servers.push(server);
+        }
     }
-    Ok(())
+    Ok(servers)
+}
+
+/// Our addresses that queries to `servers` (in the overlay) come from: the
+/// first of each family they need.
+pub fn overlay_sources(addresses: &[Prefix], servers: &[IpAddr]) -> Vec<IpAddr> {
+    let mut sources: Vec<IpAddr> = Vec::new();
+    for server in servers {
+        let ours = addresses
+            .iter()
+            .map(|a| a.addr())
+            .find(|a| a.is_ipv6() == server.is_ipv6());
+        if let Some(ours) = ours
+            && !sources.contains(&ours)
+        {
+            sources.push(ours);
+        }
+    }
+    sources
 }
 
 /// Queries waiting for upstream at most; more get SERVFAIL.
@@ -182,6 +222,57 @@ struct Out {
     msg: Vec<u8>,
     until: Instant,
     tcp: bool,
+    /// Through the overlay (see `overlay`), or from the node's own sockets.
+    overlay: bool,
+}
+
+/// The resolver's way to zones' servers in the overlay: its stack, the way
+/// into the send path, the replies the receive path took out, and the
+/// servers that go there.
+pub struct Overlay<'n, 'a> {
+    pub client: overlay::Client,
+    pub injector: Injector<'n, 'a>,
+    pub replies: Receiver<Vec<u8>>,
+    pub servers: Vec<IpAddr>,
+    /// The ports the client uses, reserved as long as this lives.
+    _reserved: Vec<overlay::Reserved>,
+}
+
+impl<'n, 'a> Overlay<'n, 'a> {
+    /// The way to `servers`, from the addresses and ports of `reserved`,
+    /// for a device with `mtu`.
+    pub fn new(
+        injector: Injector<'n, 'a>,
+        replies: Receiver<Vec<u8>>,
+        servers: Vec<IpAddr>,
+        reserved: Vec<overlay::Reserved>,
+        mtu: u16,
+    ) -> Overlay<'n, 'a> {
+        let mut seed = [0; 8];
+        // only for TCP's initial sequence numbers
+        let _ = SystemRandom::new().fill(&mut seed);
+        Overlay {
+            client: overlay::Client::new(&reserved, mtu, u64::from_ne_bytes(seed)),
+            injector,
+            replies,
+            servers,
+            _reserved: reserved,
+        }
+    }
+
+    /// Hand the stack's packets to the send path; those that don't fit
+    /// are dropped (the stack sends again, or the next server is asked).
+    fn inject(&mut self) {
+        let packets = self.client.output();
+        let mut rest = &packets[..];
+        while !rest.is_empty() {
+            let sent = self.injector.send(rest);
+            if sent == 0 {
+                break;
+            }
+            rest = &rest[sent..];
+        }
+    }
 }
 
 /// The zones' servers (see `zones`): what to send them, and the sockets
@@ -225,9 +316,10 @@ impl ZoneSockets {
 
 /// The resolver's thread: takes its packets from the send path (see
 /// `dataplane::resolver`) into its stack, on its `addresses`, sends their
-/// queries to the zones' servers (`forwards`, through `zone_sockets`, whose
-/// datagrams come in on `zone_replies`) or upstream, and writes what it
-/// answers into `device` (with `mtu`), until `quit` closes.
+/// queries to the zones' servers (`forwards`: in the overlay through
+/// `overlay`, the others through `zone_sockets`, whose datagrams come in on
+/// `zone_replies`) or upstream, and writes what it answers into `device`
+/// (with `mtu`), until `quit` closes.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     addresses: &[IpAddr],
@@ -238,19 +330,25 @@ pub fn run(
     forwards: &[Forward],
     zone_sockets: &ZoneSockets,
     zone_replies: Receiver<DnsReply>,
+    mut overlay: Option<Overlay>,
     quit: Receiver<()>,
 ) {
     let mut seed = [0; 8];
     // only for TCP's initial sequence numbers and ports
     let _ = SystemRandom::new().fill(&mut seed);
     let mut stack = Stack::new(addresses, mtu, u64::from_ne_bytes(seed));
-    let mut resolver = Resolver::new(upstream, forwards);
+    let overlay_servers = overlay.as_ref().map(|o| o.servers.clone());
+    let mut resolver = Resolver::new(upstream, forwards, overlay_servers.unwrap_or_default());
     let mut tcp = tcp::Pool::new();
+    let overlay_replies = overlay.as_ref().map_or_else(never, |o| o.replies.clone());
     loop {
         let now = Instant::now();
         let smol = smoltcp::time::Instant::now();
         for query in stack.poll(smol) {
             resolver.ask(&mut stack, query, now);
+        }
+        if let Some(o) = &mut overlay {
+            resolver.overlay_events(&mut stack, o.client.poll(smol), now);
         }
         while let Ok(answer) = resolver.upstream.answers.try_recv() {
             resolver.answer(&mut stack, answer);
@@ -265,21 +363,32 @@ pub fn run(
         // what can't go fails over to the next at once
         while !resolver.zone_out.is_empty() {
             for out in std::mem::take(&mut resolver.zone_out) {
-                let sent = if out.tcp {
-                    tcp.send(tcp::Job {
-                        key: out.key,
-                        id: out.id,
-                        server: out.server,
-                        msg: out.msg,
-                        until: out.until,
-                    })
-                } else {
-                    zone_sockets.send(out.server, &out.msg)
+                let job = |out: Out| tcp::Job {
+                    key: out.key,
+                    id: out.id,
+                    server: out.server,
+                    msg: out.msg,
+                    until: out.until,
+                };
+                let key = out.key;
+                let sent = match (&mut overlay, out.overlay, out.tcp) {
+                    (Some(o), true, true) => o.client.send_tcp(job(out), now),
+                    (Some(o), true, false) => o.client.send_udp(out.server, &out.msg),
+                    (None, true, _) => false,
+                    (_, false, true) => tcp.send(job(out)),
+                    (_, false, false) => zone_sockets.send(out.server, &out.msg),
                 };
                 if !sent {
-                    resolver.next(&mut stack, out.key, now);
+                    resolver.next(&mut stack, key, now);
                 }
             }
+        }
+        // send the queries into the overlay (it only answers packets that
+        // came in, and those were all taken above)
+        if let Some(o) = &mut overlay {
+            let events = o.client.poll(smol);
+            resolver.overlay_events(&mut stack, events, now);
+            o.inject();
         }
         // send the replies
         stack.poll(smol);
@@ -290,10 +399,22 @@ pub fn run(
         let delay = stack
             .poll_delay(smoltcp::time::Instant::now())
             .map(Duration::from);
-        let delay = match (delay, resolver.next_deadline(Instant::now())) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        let overlay_delay = overlay.as_mut().and_then(|o| {
+            o.client
+                .poll_delay(smoltcp::time::Instant::now())
+                .map(Duration::from)
+        });
+        // queries that came up since they were sent: at once
+        let queued = (!resolver.zone_out.is_empty()).then_some(Duration::ZERO);
+        let delay = [
+            delay,
+            resolver.next_deadline(Instant::now()),
+            overlay_delay,
+            queued,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         let timer = delay.map_or_else(never, after);
         select! {
             recv(packets) -> packet => {
@@ -315,6 +436,17 @@ pub fn run(
             recv(zone_replies) -> reply => {
                 if let Ok(reply) = reply {
                     resolver.zone_reply(&mut stack, reply.from, &reply.msg, Instant::now());
+                }
+            }
+            recv(overlay_replies) -> packet => {
+                // handled with the next poll
+                if let (Ok(packet), Some(o)) = (packet, &mut overlay) {
+                    o.client.input(packet);
+                    while let Ok(packet) = o.replies.try_recv() {
+                        if !o.client.input(packet) {
+                            break;
+                        }
+                    }
                 }
             }
             recv(tcp.done) -> done => {
@@ -340,11 +472,13 @@ struct Resolver {
     zone_ids: HashMap<(SocketAddr, u16), u64>,
     /// Queries to send to zones' servers.
     zone_out: Vec<Out>,
+    /// The servers in the overlay (see `overlay_servers`).
+    overlay_servers: Vec<IpAddr>,
     random: SystemRandom,
 }
 
 impl Resolver {
-    fn new(upstream: Asking, forwards: &[Forward]) -> Resolver {
+    fn new(upstream: Asking, forwards: &[Forward], overlay_servers: Vec<IpAddr>) -> Resolver {
         Resolver {
             upstream,
             forwards: forwards.to_vec(),
@@ -353,6 +487,7 @@ impl Resolver {
             next_id: 0,
             zone_ids: HashMap::new(),
             zone_out: Vec::new(),
+            overlay_servers,
             random: SystemRandom::new(),
         }
     }
@@ -446,6 +581,7 @@ impl Resolver {
             msg: waiting.query.upstream(id),
             until,
             tcp,
+            overlay: self.overlay_servers.contains(&address.ip()),
         });
     }
 
@@ -514,6 +650,16 @@ impl Resolver {
             return;
         };
         self.server_reply(stack, key, reply, now);
+    }
+
+    /// What came back from zones' servers in the overlay.
+    fn overlay_events(&mut self, stack: &mut Stack, events: Vec<overlay::Event>, now: Instant) {
+        for event in events {
+            match event {
+                overlay::Event::Udp { from, msg } => self.zone_reply(stack, from, &msg, now),
+                overlay::Event::Tcp(done) => self.tcp_reply(stack, done, now),
+            }
+        }
     }
 
     /// A zone's server's reply over TCP (`None`: it failed), if the query
@@ -653,7 +799,7 @@ mod tests {
 
     fn with_forwards(forwards: &[Forward]) -> (Stack, Resolver, Upstream) {
         let (asking, upstream) = super::upstream();
-        let resolver = Resolver::new(asking, forwards);
+        let resolver = Resolver::new(asking, forwards, Vec::new());
         (Stack::new(&[IPV6.into()], 1280, 1), resolver, upstream)
     }
 
@@ -969,6 +1115,54 @@ mod tests {
             assert!(Instant::now() < until, "still receiving");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn servers_in_the_overlay() {
+        let ours = prefixes(&["fd42::2/64", "10.42.0.2/24"]);
+        let forwards = [
+            forward(&["a"], &["fd42::53", "192.0.2.53", "10.0.0.53"], true),
+            forward(&["b"], &["fd42::53", "2001:db8::53"], true),
+        ];
+        // our networks, and the routes
+        let routes = prefixes(&["10.0.0.0/8"]);
+        let servers = overlay_servers(&forwards, &ours, &routes).unwrap();
+        let expected: Vec<IpAddr> = vec!["fd42::53".parse().unwrap(), "10.0.0.53".parse().unwrap()];
+        assert_eq!(servers, expected);
+        assert_eq!(
+            overlay_sources(&ours, &servers),
+            vec![
+                "fd42::2".parse::<IpAddr>().unwrap(),
+                "10.42.0.2".parse().unwrap()
+            ]
+        );
+        // a full tunnel takes them all
+        let all = overlay_servers(&forwards, &ours, &prefixes(&["::/0", "0.0.0.0/0"])).unwrap();
+        assert_eq!(all.len(), 4);
+        // without an IPv4 address of ours, an IPv4 server in a route
+        let v6 = prefixes(&["fd42::2/64"]);
+        let error = overlay_servers(&forwards, &v6, &routes).unwrap_err();
+        assert!(error.contains("10.0.0.53"), "{error}");
+        // or our own address
+        let own = [forward(&["c"], &["fd42::2"], true)];
+        assert!(overlay_servers(&own, &ours, &[]).is_err());
+    }
+
+    #[test]
+    fn overlay_servers_are_marked() {
+        let forwards = [forward(&["corp"], &["192.0.2.53", "fd42::53"], true)];
+        let (asking, _upstream) = super::upstream();
+        let mut r = Resolver::new(asking, &forwards, vec!["fd42::53".parse().unwrap()]);
+        let mut stack = Stack::new(&[IPV6.into()], 1280, 1);
+        let q = query(1, "x.corp", None);
+        exchange(&mut stack, &mut r, vec![packet(17, 4000, 53, &q)], vec![]);
+        let now = Instant::now();
+        let first = r.zone_out.remove(0);
+        assert!(!first.overlay);
+        r.expire(&mut stack, now + ZONE_TRY);
+        let second = r.zone_out.remove(0);
+        assert!(second.overlay && !second.tcp);
+        assert_eq!(second.server, "[fd42::53]:53".parse().unwrap());
     }
 
     #[test]

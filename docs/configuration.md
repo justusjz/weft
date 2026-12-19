@@ -498,9 +498,17 @@ look anything up beyond them. An authoritative server answers a name that is a C
 outside its zone with only the CNAME, so applications can't resolve that name (e.g.
 `www.example.com`, a CNAME to a CDN, from `example.com`'s own servers).
 
-So far, the servers must be outside the overlay: Weft asks them from its own sockets, which use
-the underlying network (the app is excluded from its own VPN), so a server in an overlay network
-or a route of the profile is an error. Changes need a restart.
+Servers can be in the overlay, or anywhere else. A server goes through the overlay like an
+application's packets would: if it's in one of the overlay's networks or the profile's routes
+(a default route included), Weft asks it from its own overlay address of the server's family
+(the first one in the certificate), through the tunnels, with the firewall rules applying as
+for any other packet; a server there without an address of ours of its family is an error. For
+this, Weft reserves ports on that address (one for UDP, 64 for TCP, which limits queries over
+TCP to 64 at once, each port free again 10 seconds after its connection), so that no
+application gets them, and takes the replies to them out of the tunnels. Replies split into
+IPv4 fragments aren't taken: their servers seem silent. Other servers are asked from Weft's
+own sockets, which use the underlying network (the app is excluded from its own VPN). Changes
+need a restart.
 
 ### Relays
 

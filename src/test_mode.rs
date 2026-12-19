@@ -204,6 +204,7 @@ pub fn run(args: Args) -> io::Result<()> {
         counters: crate::dataplane::worker::counters(args.threads),
         stream_ids: Default::default(),
         resolver: None,
+        zone_tap: None,
     }));
 
     // UDP socket i writes received packets to TUN queue i % tun_queues,

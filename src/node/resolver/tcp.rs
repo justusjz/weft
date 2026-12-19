@@ -30,6 +30,7 @@ pub struct Job {
 
 /// The server's reply to a `Job`, or `None`: it failed (no connection, a
 /// closed one, or no reply in time).
+#[derive(Debug, PartialEq, Eq)]
 pub struct Done {
     pub key: u64,
     pub id: u16,

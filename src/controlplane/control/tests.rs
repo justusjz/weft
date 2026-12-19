@@ -450,6 +450,7 @@ fn make_node_at(cas: &[SigningKey], spec: NodeSpec, start: Instant, now: Instant
         counters: crate::dataplane::worker::counters(1),
         stream_ids: Default::default(),
         resolver: None,
+        zone_tap: None,
     }));
     let io = TestIo::default();
     let lookups = SentLookups::default();
@@ -918,6 +919,7 @@ impl Sim {
                     rule_hits: Default::default(),
                     peer: Default::default(),
                     inbound_run: Default::default(),
+                    zone_tap: None,
                 };
                 handle_datagram(src, false, &mut datagram, &mut output, &mut gro, &mut ctx);
                 ctx.received.flush(ctx.table);

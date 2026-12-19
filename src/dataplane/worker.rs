@@ -19,7 +19,7 @@ use crate::dataplane::{
     pending::PendingTable,
     pipeline::{ControlEvent, MessageMeta, Work},
     relay::RelayState,
-    resolver::ResolverTap,
+    resolver::{ResolverTap, ZoneTap},
     rx::{RxContext, RxStats, SharedRxStats, handle_udp_work},
     table::TunnelTable,
     tx::{FRAGMENT_SCRATCH, SharedTxStats, TxContext, TxStats, handle_tun_work},
@@ -55,6 +55,8 @@ pub struct Shared<'a> {
     pub stream_ids: StreamIds,
     /// With `[dns] resolver`: where its packets go.
     pub resolver: Option<ResolverTap>,
+    /// With zones' servers in the overlay: where their replies go.
+    pub zone_tap: Option<ZoneTap>,
 }
 
 /// A worker's counters, published after every work item: one writer, plain
@@ -111,6 +113,7 @@ pub fn run<'a>(
                     rule_hits: Default::default(),
                     peer: Default::default(),
                     inbound_run: Default::default(),
+                    zone_tap: shared.zone_tap.as_ref(),
                 },
             ),
             Some(MessageMeta::Tun) => handle_tun_work(

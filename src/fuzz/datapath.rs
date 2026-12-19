@@ -285,6 +285,7 @@ impl Datapath {
             rule_hits: Default::default(),
             peer: Default::default(),
             inbound_run: Default::default(),
+            zone_tap: None,
         };
         handle_datagram(src, false, &mut datagram, &mut output, &mut gro, &mut ctx);
         ctx.received.flush(ctx.table);
