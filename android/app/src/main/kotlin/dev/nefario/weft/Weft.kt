@@ -108,8 +108,11 @@ object Weft {
 @Suppress("ArrayInDataClass")
 data class DnsQuery(val id: Long, val msg: ByteArray)
 
-/** What a profile's TUN device needs. Prefixes as "fd00::2/64". */
-@Suppress("ArrayInDataClass")
+/**
+ * What a profile's TUN device needs. Prefixes as "fd00::2/64". Equal if the
+ * contents are (not the same arrays), so that a new state only sets the VPN
+ * up anew if it needs to.
+ */
 data class Interface(
     val name: String,
     val addresses: Array<String>,
@@ -117,7 +120,19 @@ data class Interface(
     val mtu: Int,
     /** With `[dns] resolver`: Weft's resolver addresses, our DNS servers. */
     val dns: Array<String>,
-)
+) {
+    override fun equals(other: Any?): Boolean =
+        other is Interface &&
+            name == other.name &&
+            addresses.contentEquals(other.addresses) &&
+            routes.contentEquals(other.routes) &&
+            mtu == other.mtu &&
+            dns.contentEquals(other.dns)
+
+    override fun hashCode(): Int =
+        listOf(name, addresses.contentHashCode(), routes.contentHashCode(), mtu, dns.contentHashCode())
+            .hashCode()
+}
 
 /** An invite: the server, the CA's fingerprint, whether it has an enrollment code. */
 data class InviteInfo(val server: String, val ca: String?, val code: Boolean)
