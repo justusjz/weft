@@ -543,6 +543,9 @@ pub struct DnsSettings {
     /// resolvers (Android only, for now).
     #[serde(default)]
     pub resolver: bool,
+    /// Split DNS: zones whose queries go to servers of their own.
+    #[serde(default)]
+    pub forward: Vec<crate::node::resolver::zones::Forward>,
 }
 
 /// A network behind another node: packets for `prefix` go to `via` (any of
@@ -805,6 +808,16 @@ impl Config {
         } else if self.certificate.is_none() || self.key.is_none() {
             return Err("certificate and key are required (or an enrollment)".into());
         }
+        if !self.dns.forward.is_empty() && !self.dns.resolver {
+            return Err(
+                "[[dns.forward]] needs Weft's resolver: set resolver = true in [dns]".into(),
+            );
+        }
+        let resolvers = [
+            crate::node::resolver::IPV6.into(),
+            crate::node::resolver::IPV4.into(),
+        ];
+        crate::node::resolver::zones::validate(&self.dns.forward, &resolvers)?;
         for (peer, entries) in &self.hosts {
             let urls = entries
                 .iter()
@@ -1639,6 +1652,42 @@ ca = ["ca.crt"]
         assert!(parse("am_relay = true").is_ok());
         let e = parse("am_relay = true\nrelays = [\"fd00::5\"]").unwrap_err();
         assert!(e.contains("can't have relays"), "{e}");
+    }
+
+    #[test]
+    fn split_dns() {
+        let parse = |dns: &str| {
+            Config::parse(&format!(
+                "listen = \"0.0.0.0:4242\"\ncertificate = \"a.crt\"\nkey = \"a.key\"\n\
+                 ca = [\"ca.crt\"]\n{dns}"
+            ))
+        };
+        let config = parse(
+            "[dns]\nresolver = true\n[[dns.forward]]\nzones = [\"internal\"]\n\
+             servers = [\"fd42::53\", \"192.0.2.53\"]\n\
+             [[dns.forward]]\nzones = [\"corp.example.com\"]\nservers = [\"10.0.0.53\"]\n\
+             fallback = false\n",
+        )
+        .unwrap();
+        let forward = &config.dns.forward;
+        assert_eq!(forward.len(), 2);
+        assert_eq!(
+            forward[0].servers[1],
+            "192.0.2.53".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert!(forward[0].fallback && !forward[1].fallback);
+        let forward = "[[dns.forward]]\nzones = [\"internal\"]\nservers = [\"fd42::53\"]\n";
+        let e = parse(&format!("[dns]\n{forward}")).unwrap_err();
+        assert!(e.contains("resolver = true"), "{e}");
+        let e =
+            parse("[dns]\nresolver = true\n[[dns.forward]]\nzones = [\"x\"]\nservers = [\"x\"]\n")
+                .unwrap_err();
+        assert!(e.contains("not an IP address"), "{e}");
+        let e = parse(
+            "[dns]\nresolver = true\n[[dns.forward]]\nzones = [\".\"]\nservers = [\"::1\"]\n",
+        )
+        .unwrap_err();
+        assert!(e.contains("not a zone name"), "{e}");
     }
 
     #[test]

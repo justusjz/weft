@@ -11,6 +11,7 @@ use crate::node::dns::{TYPE_OPT, read_name_as};
 pub const HEADER_LEN: usize = 12;
 
 const FLAG_QR: u16 = 0x8000;
+const FLAG_AA: u16 = 0x0400;
 const FLAG_TC: u16 = 0x0200;
 const FLAG_RD: u16 = 0x0100;
 /// Recursion available: we answer whatever we're asked, through others.
@@ -19,6 +20,10 @@ const FLAG_RA: u16 = 0x0080;
 pub const RCODE_FORMERR: u16 = 1;
 pub const RCODE_SERVFAIL: u16 = 2;
 pub const RCODE_NOTIMP: u16 = 4;
+pub const RCODE_REFUSED: u16 = 5;
+
+const TYPE_NS: u16 = 2;
+const CLASS_IN: u16 = 1;
 
 /// The size of UDP replies without EDNS (RFC 1035).
 const PLAIN_UDP_SIZE: u16 = 512;
@@ -67,7 +72,10 @@ impl Header {
 /// The first question of a message (right after the header).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Question {
+    /// As it was written (printable ASCII, see `read_name_as`).
     name: Vec<u8>,
+    qtype: u16,
+    class: u16,
     /// Where the question ends.
     end: usize,
 }
@@ -75,8 +83,13 @@ struct Question {
 impl Question {
     fn read(msg: &[u8]) -> Option<Question> {
         let (name, pos) = read_name_as(msg, HEADER_LEN, false)?;
-        msg.get(pos..pos + 4)?;
-        let question = Question { name, end: pos + 4 };
+        let field = |at: usize| Some(u16::from_be_bytes(msg.get(at..at + 2)?.try_into().ok()?));
+        let question = Question {
+            name,
+            qtype: field(pos)?,
+            class: field(pos + 2)?,
+            end: pos + 4,
+        };
         // the name written out: compression could only point into the
         // header, which no client does
         let wire = match question.name.len() {
@@ -105,6 +118,10 @@ fn read_record(msg: &[u8], pos: usize) -> Option<(u16, u16, usize)> {
 pub struct Query {
     /// As the application sent it.
     pub msg: Vec<u8>,
+    /// The question's name, lowercase, without a trailing dot (empty for
+    /// the root), and its type.
+    pub name: String,
+    pub qtype: u16,
     /// The UDP payload size the client takes, from its EDNS OPT record (if
     /// it sent one; at least 512).
     edns: Option<u16>,
@@ -153,8 +170,12 @@ impl Query {
         if pos != msg.len() {
             return Err(formerr());
         }
+        // printable ASCII (see `read_name_as`)
+        let name = String::from_utf8(question.name.to_ascii_lowercase()).map_err(|_| formerr())?;
         Ok(Query {
             msg: msg.to_vec(),
+            name,
+            qtype: question.qtype,
             edns,
             question_end: question.end,
         })
@@ -163,6 +184,52 @@ impl Query {
     /// The client's ID.
     pub fn id(&self) -> [u8; 2] {
         [self.msg[0], self.msg[1]]
+    }
+
+    /// The query to send to a zone's server: the client's, under our `id`.
+    pub fn upstream(&self, id: u16) -> Vec<u8> {
+        let mut msg = self.msg.clone();
+        msg[..2].copy_from_slice(&id.to_be_bytes());
+        msg
+    }
+
+    /// A zone's server's reply to this query, sent under our `id`: the
+    /// reply for the client (with its ID, and the question as it spelled
+    /// it), and why to ask elsewhere instead, if so. None if it isn't a
+    /// well-formed reply to it (it may be forged, or late).
+    pub fn reply(&self, msg: &[u8], id: u16) -> Option<Reply> {
+        let header = Header::parse(msg)?;
+        if header.id != id || !header.is_reply() || header.opcode() != 0 || header.questions != 1 {
+            return None;
+        }
+        let question = Question::read(msg)?;
+        let ours = Question::read(&self.msg)?;
+        if !question.name.eq_ignore_ascii_case(&ours.name)
+            || (question.qtype, question.class) != (ours.qtype, ours.class)
+            || question.end != self.question_end
+        {
+            return None;
+        }
+        // a truncated reply's records may be cut short (the client asks
+        // again over TCP)
+        let referral = match header.flags & FLAG_TC != 0 {
+            true => false,
+            false => referral(msg, &header, question.end)?,
+        };
+        let fallback = match header.flags & 0xf {
+            RCODE_REFUSED => Some(Fallback::Refused),
+            RCODE_SERVFAIL => Some(Fallback::Failed),
+            0 if referral => Some(Fallback::Referral),
+            _ => None,
+        };
+        let mut client = msg.to_vec();
+        client[..2].copy_from_slice(&self.msg[..2]);
+        client[HEADER_LEN..self.question_end]
+            .copy_from_slice(&self.msg[HEADER_LEN..self.question_end]);
+        Some(Reply {
+            msg: client,
+            fallback,
+        })
     }
 
     /// The most a UDP reply to this query may hold.
@@ -204,6 +271,45 @@ impl Query {
         }
         msg
     }
+}
+
+/// Whether a reply (well-formed, or None) is a referral: not
+/// authoritative, no answer, and NS records in the authority section.
+fn referral(msg: &[u8], header: &Header, question_end: usize) -> Option<bool> {
+    let mut pos = question_end;
+    let mut delegates = false;
+    let sections = [header.answers, header.authorities, header.additionals];
+    for (section, count) in sections.into_iter().enumerate() {
+        for _ in 0..count {
+            let (rtype, class, next) = read_record(msg, pos)?;
+            delegates |= section == 1 && rtype == TYPE_NS && class == CLASS_IN;
+            pos = next;
+        }
+    }
+    Some(header.flags & FLAG_AA == 0 && header.answers == 0 && delegates)
+}
+
+/// A zone's server's reply, for the client.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Reply {
+    /// The reply with the client's ID and question.
+    pub msg: Vec<u8>,
+    /// Why to ask elsewhere instead, if so.
+    pub fallback: Option<Fallback>,
+}
+
+/// Why a zone's server didn't answer: it doesn't know the name, as far as
+/// we can tell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fallback {
+    /// REFUSED: not a zone it serves.
+    Refused,
+    /// SERVFAIL.
+    Failed,
+    /// It sent us to the name's servers elsewhere: not authoritative, no
+    /// answer, and NS records for the name (a public name a private server
+    /// doesn't have, in a split horizon).
+    Referral,
 }
 
 /// A header-only error reply, to a query whose question we can't use.
@@ -284,6 +390,84 @@ pub mod tests {
             Query::parse(&compressed),
             Err(NotForwarded::Reply(_))
         ));
+    }
+
+    /// A reply to `q` (under `id`) with `flags` and these sections, each
+    /// record as (type, data), owned by the root.
+    fn server_reply(q: &[u8], id: u16, flags: u16, sections: [&[(u16, &[u8])]; 3]) -> Vec<u8> {
+        let question = Question::read(q).unwrap();
+        let mut msg = id.to_be_bytes().to_vec();
+        msg.extend_from_slice(&flags.to_be_bytes());
+        msg.extend_from_slice(&[0, 1]);
+        for section in sections {
+            msg.extend_from_slice(&(section.len() as u16).to_be_bytes());
+        }
+        msg.extend_from_slice(&q[HEADER_LEN..question.end]);
+        for section in sections {
+            for (rtype, data) in section {
+                msg.push(0);
+                msg.extend_from_slice(&rtype.to_be_bytes());
+                msg.extend_from_slice(&[0, 1, 0, 0, 0, 60]);
+                msg.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                msg.extend_from_slice(data);
+            }
+        }
+        msg
+    }
+
+    #[test]
+    fn classifies_server_replies() {
+        let msg = query(0x1234, "Host.Corp.Example", None);
+        let q = Query::parse(&msg).unwrap();
+        assert_eq!((q.name.as_str(), q.qtype), ("host.corp.example", 1));
+        let up = q.upstream(0x4242);
+        assert_eq!(&up[..2], &[0x42, 0x42]);
+        assert_eq!(up[2..], msg[2..]);
+        let a: &[(u16, &[u8])] = &[(1, &[192, 0, 2, 1])];
+        let ns: &[(u16, &[u8])] = &[(2, &[0])];
+        let answer = server_reply(&up, 0x4242, 0x8580, [a, &[], &[]]);
+        let reply = q.reply(&answer, 0x4242).unwrap();
+        assert_eq!(reply.fallback, None);
+        // the client's ID and spelling
+        assert_eq!(&reply.msg[..2], &[0x12, 0x34]);
+        assert_eq!(
+            reply.msg[HEADER_LEN..q.question_end],
+            msg[HEADER_LEN..q.question_end]
+        );
+        // another ID, or not a reply: not ours
+        assert!(q.reply(&answer, 0x4243).is_none());
+        assert!(q.reply(&up, 0x4242).is_none());
+        // another question
+        let other = query(0x4242, "other.corp.example", None);
+        assert!(
+            q.reply(&server_reply(&other, 0x4242, 0x8180, [a, &[], &[]]), 0x4242)
+                .is_none()
+        );
+        // the server doesn't know the name
+        let refused = server_reply(&up, 0x4242, 0x8185, [&[], &[], &[]]);
+        assert_eq!(
+            q.reply(&refused, 0x4242).unwrap().fallback,
+            Some(Fallback::Refused)
+        );
+        let failed = server_reply(&up, 0x4242, 0x8182, [&[], &[], &[]]);
+        assert_eq!(
+            q.reply(&failed, 0x4242).unwrap().fallback,
+            Some(Fallback::Failed)
+        );
+        let referral = server_reply(&up, 0x4242, 0x8180, [&[], ns, &[]]);
+        assert_eq!(
+            q.reply(&referral, 0x4242).unwrap().fallback,
+            Some(Fallback::Referral)
+        );
+        // authoritative, or NXDOMAIN, or truncated: an answer
+        for flags in [0x8580, 0x8183, 0x8380] {
+            let r = server_reply(&up, 0x4242, flags, [&[], ns, &[]]);
+            assert_eq!(q.reply(&r, 0x4242).unwrap().fallback, None, "{flags:#x}");
+        }
+        // broken records: not a reply
+        let mut broken = referral.clone();
+        broken.pop();
+        assert!(q.reply(&broken, 0x4242).is_none());
     }
 
     #[test]

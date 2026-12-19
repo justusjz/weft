@@ -394,6 +394,7 @@ stored one before storing it, so that a compromised node can't change the config
 |-----|---------|---------|
 | `dns_servers` | the `nameserver`s in `/etc/resolv.conf` | DNS servers for host names in `[hosts]`: IP addresses, with port 53 unless given (`"192.0.2.53"`, `"[2001:db8::53]:5353"`). Changes need a restart |
 | `resolver` in `[dns]` | `false` | Be the system's DNS resolver (Android only so far; see "DNS Resolver"). Changes need a restart |
+| `[[dns.forward]]` | none | Zones with servers of their own: `zones`, `servers` (IP addresses), `fallback` (default `true`); see "Split DNS". Changes need a restart |
 | `[hosts]` | none | Fixed underlay addresses of peers, by any of their addresses (see below): IP addresses or host names, each with a port: `"fd00::2" = ["198.51.100.7:4242", "[2001:db8::7]:4242", "weft.example.org:4242"]`. All addresses of a peer are tried at once |
 | `lighthouses` | none | Addresses of the lighthouses. Each needs an entry in `[hosts]` |
 | `am_lighthouse` | `false` | Whether this node is a lighthouse |
@@ -461,6 +462,37 @@ once, with up to 16 queries each waiting for answers, and closes a connection af
 with nothing to do; at most 256 queries wait for upstream at once, each for 10 seconds at most,
 and more fail (SERVFAIL). With Private DNS set to a host name in Android's settings, applications ask
 that server over TLS directly, and the resolver gets nothing.
+
+#### Split DNS
+
+Zones can have servers of their own, e.g. a company's internal names:
+
+```toml
+[[dns.forward]]
+zones = ["corp.example", "internal"]
+servers = ["198.51.100.53", "2001:db8::53"]
+fallback = true
+```
+
+Queries for a zone's names (the zone's own name and every name below it) go to its servers on
+port 53 instead of upstream; a name in several zones goes to the longest one, and DS queries for
+a zone's own name go where its parent goes (the parent's servers have them). Zones are lowercase
+names without a trailing dot, internationalized ones as A-labels (`xn--...`); a single label
+like `internal` is fine, the root isn't. At most 16 `[[dns.forward]]` entries, 64 zones in all
+and 4 servers per entry; each zone may appear only once. The settings need `resolver = true`.
+
+The servers are asked in turn, over UDP, each for 1 second at most. A reply that refuses
+(REFUSED), fails (SERVFAIL) or refers elsewhere (a delegation instead of an answer) moves on to
+the next server; any other reply, including "no such name" and truncated ones, is the answer,
+and goes to the application with its own query ID and spelling of the name. Once every server
+was asked: with `fallback` (the default), the query goes upstream like any other, so names the
+servers don't know still resolve; without it, the application gets the last server's reply, or
+SERVFAIL if none replied. Answers aren't checked beyond that: DNSSEC records pass through, and
+CNAMEs that leave the zone aren't followed.
+
+So far, the servers must be outside the overlay: Weft asks them from its own sockets, which use
+the underlying network (the app is excluded from its own VPN), so a server in an overlay network
+or a route of the profile is an error. Changes need a restart.
 
 ### Relays
 

@@ -1,0 +1,254 @@
+//! Split DNS: zones whose queries go to servers of their own
+//! (`[[dns.forward]]`), instead of to the underlying network's resolvers.
+
+use std::{collections::HashMap, net::IpAddr};
+
+use serde::{Deserialize, Deserializer, de::Error};
+
+/// At most this many `[[dns.forward]]` entries.
+pub const MAX_FORWARDS: usize = 16;
+/// At most this many zones, in all forwards together.
+pub const MAX_ZONES: usize = 64;
+/// At most this many servers per forward.
+pub const MAX_SERVERS: usize = 4;
+
+const MAX_NAME_LEN: usize = 253;
+const MAX_LABEL_LEN: usize = 63;
+
+/// What `is_valid` expects, for error messages.
+pub const SYNTAX: &str = "lowercase labels of letters, digits, hyphens and underscores, \
+                          internationalized ones as A-labels (xn--...), no trailing dot";
+
+/// Zones whose queries go to their own servers.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Forward {
+    /// Well-formed zone names (see `is_valid`), each with everything
+    /// below it.
+    pub zones: Vec<String>,
+    /// Tried in turn, on port 53.
+    #[serde(deserialize_with = "servers")]
+    pub servers: Vec<IpAddr>,
+    /// When none of the servers knows a name (they refuse, fail, refer us
+    /// elsewhere, or stay silent): ask the underlying network's resolvers
+    /// instead. Otherwise the client gets the last reply, or SERVFAIL.
+    #[serde(default = "yes")]
+    pub fallback: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn servers<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<IpAddr>, D::Error> {
+    Vec::<String>::deserialize(d)?
+        .iter()
+        .map(|s| {
+            s.parse()
+                .map_err(|_| D::Error::custom(format!("server {s:?} is not an IP address")))
+        })
+        .collect()
+}
+
+/// Whether `name` is a well-formed zone name: lowercase ASCII labels of
+/// letters, digits, hyphens and underscores (some internal zones have
+/// them), not starting or ending with a hyphen, separated by dots, at most
+/// 63 characters each and 253 in total, without a trailing dot. So the
+/// root (`""` or `"."`), which would be all of DNS, isn't one;
+/// internationalized names are given as A-labels. A single label
+/// (`internal`, `lan`) is fine.
+pub fn is_valid(name: &str) -> bool {
+    name.len() <= MAX_NAME_LEN
+        && name.split('.').all(|label| {
+            (1..=MAX_LABEL_LEN).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        })
+}
+
+/// Checks the form of `forwards`: within the limits, each with at least one
+/// zone and server; well-formed zones, none twice (in all forwards); no
+/// server twice in a forward, and none of them `resolvers` (ours).
+pub fn validate(forwards: &[Forward], resolvers: &[IpAddr]) -> Result<(), String> {
+    if forwards.len() > MAX_FORWARDS {
+        return Err(format!("more than {MAX_FORWARDS} [[dns.forward]] entries"));
+    }
+    let zones = forwards.iter().map(|f| f.zones.len()).sum::<usize>();
+    if zones > MAX_ZONES {
+        return Err(format!("more than {MAX_ZONES} zones in [[dns.forward]]"));
+    }
+    let mut seen = Vec::new();
+    for forward in forwards {
+        if forward.zones.is_empty() || forward.servers.is_empty() {
+            return Err("each [[dns.forward]] needs at least one zone and one server".into());
+        }
+        if forward.servers.len() > MAX_SERVERS {
+            return Err(format!(
+                "a [[dns.forward]] has more than {MAX_SERVERS} servers"
+            ));
+        }
+        for zone in &forward.zones {
+            if !is_valid(zone) {
+                return Err(format!("zone {zone:?} is not a zone name ({SYNTAX})"));
+            }
+            if seen.contains(&zone) {
+                return Err(format!("zone {zone} is listed twice"));
+            }
+            seen.push(zone);
+        }
+        for (i, server) in forward.servers.iter().enumerate() {
+            if forward.servers[..i].contains(server) {
+                return Err(format!("server {server} is listed twice"));
+            }
+            if resolvers.contains(server) {
+                return Err(format!("server {server} is Weft's own resolver"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The DS type: its records belong to the zone above.
+const TYPE_DS: u16 = 43;
+
+/// Which forward a query's name belongs to: the one with its longest zone.
+#[derive(Debug, Default)]
+pub struct Routes {
+    zones: HashMap<String, usize>,
+}
+
+impl Routes {
+    /// The routes of validated `forwards` (zones are lowercase, and none is
+    /// listed twice).
+    pub fn new(forwards: &[Forward]) -> Routes {
+        let zones = forwards
+            .iter()
+            .enumerate()
+            .flat_map(|(i, forward)| forward.zones.iter().map(move |zone| (zone.clone(), i)))
+            .collect();
+        Routes { zones }
+    }
+
+    /// The forward `name` (lowercase, without a trailing dot) goes to, or
+    /// none: then to the underlying network's resolvers. A DS record
+    /// belongs to the zone above the one it's at (the parent signs it), so
+    /// DS queries for a zone's own name go where that zone's parent goes.
+    pub fn route(&self, name: &str, qtype: u16) -> Option<usize> {
+        let mut suffix = Some(name);
+        if qtype == TYPE_DS {
+            suffix = parent(name);
+        }
+        while let Some(name) = suffix {
+            if let Some(&i) = self.zones.get(name) {
+                return Some(i);
+            }
+            suffix = parent(name);
+        }
+        None
+    }
+}
+
+/// The name one label up, if there is one.
+fn parent(name: &str) -> Option<&str> {
+    name.split_once('.').map(|(_, parent)| parent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn forward(zones: &[&str], servers: &[&str]) -> Forward {
+        Forward {
+            zones: zones.iter().map(|z| z.to_string()).collect(),
+            servers: servers.iter().map(|s| s.parse().unwrap()).collect(),
+            fallback: true,
+        }
+    }
+
+    #[test]
+    fn zone_names() {
+        for good in [
+            "internal",
+            "corp.example.com",
+            "_msdcs.example.org",
+            "xn--bcher-kva.de",
+        ] {
+            assert!(is_valid(good), "{good}");
+        }
+        let long = format!("{}.com", "a".repeat(64));
+        for bad in [
+            "",
+            ".",
+            "Example.com",
+            "example.com.",
+            "-x.com",
+            "a..b",
+            "a b",
+            &long,
+        ] {
+            assert!(!is_valid(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn checks_forwards() {
+        let ours: IpAddr = "fd98:fb49:5e44::53".parse().unwrap();
+        assert!(validate(&[forward(&["internal"], &["fd42::53"])], &[ours]).is_ok());
+        let cases = [
+            (vec![forward(&[], &["fd42::53"])], "at least one zone"),
+            (vec![forward(&["internal"], &[])], "at least one zone"),
+            (
+                vec![forward(&["Internal"], &["fd42::53"])],
+                "not a zone name",
+            ),
+            (
+                vec![
+                    forward(&["a"], &["fd42::53"]),
+                    forward(&["a"], &["fd42::54"]),
+                ],
+                "listed twice",
+            ),
+            (
+                vec![forward(&["a"], &["fd42::53", "fd42::53"])],
+                "listed twice",
+            ),
+            (
+                vec![forward(&["a"], &["fd98:fb49:5e44::53"])],
+                "own resolver",
+            ),
+            (
+                vec![forward(&["a"], &["::1", "::2", "::3", "::4", "::5"])],
+                "more than 4 servers",
+            ),
+        ];
+        for (forwards, error) in cases {
+            let e = validate(&forwards, &[ours]).unwrap_err();
+            assert!(e.contains(error), "{e}");
+        }
+    }
+
+    #[test]
+    fn routes_by_the_longest_zone() {
+        let routes = Routes::new(&[
+            forward(&["example.com"], &["fd42::1"]),
+            forward(&["corp.example.com", "internal"], &["fd42::2"]),
+        ]);
+        assert_eq!(routes.route("example.com", 1), Some(0));
+        assert_eq!(routes.route("www.example.com", 1), Some(0));
+        assert_eq!(routes.route("corp.example.com", 1), Some(1));
+        assert_eq!(routes.route("a.b.corp.example.com", 28), Some(1));
+        assert_eq!(routes.route("x.internal", 1), Some(1));
+        assert_eq!(routes.route("example.org", 1), None);
+        assert_eq!(routes.route("com", 1), None);
+        // not a suffix by labels
+        assert_eq!(routes.route("myexample.com", 1), None);
+        // DS at a zone's apex: the parent's
+        assert_eq!(routes.route("corp.example.com", TYPE_DS), Some(0));
+        assert_eq!(routes.route("example.com", TYPE_DS), None);
+        assert_eq!(routes.route("internal", TYPE_DS), None);
+        assert_eq!(routes.route("x.corp.example.com", TYPE_DS), Some(1));
+    }
+}

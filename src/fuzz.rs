@@ -201,14 +201,43 @@ pub fn dns(data: &[u8]) {
     }
 }
 
-/// Applications' queries to Weft's resolver: whatever parses gets error
-/// and truncated replies with its ID and question, and a reply size within
-/// the limits; whatever doesn't, an error reply with its ID, or nothing.
+/// The name the resolver target's server replies answer, as the client
+/// spelled it.
+const RESOLVER_NAME: &str = "Host.Corp.Example";
+
+/// Weft's resolver. The first byte picks what the rest is. Even: an
+/// application's query; whatever parses gets error and truncated replies
+/// with its ID and question, goes to zones' servers unchanged but for the
+/// ID, and has a reply size within the limits; whatever doesn't, an error
+/// reply with its ID, or nothing. Odd: a zone's server's reply to a query
+/// for `RESOLVER_NAME` (with any ID); whatever is one reaches the client
+/// unchanged but for the ID and the question's spelling.
 pub fn resolver_query(data: &[u8]) {
     use crate::node::resolver::query::{Header, NotForwarded, Query};
+    let Some((&kind, data)) = data.split_first() else {
+        return;
+    };
+    if kind % 2 == 1 {
+        let query = Query::parse(&dns::encode_query(0x1234, RESOLVER_NAME, 1)).expect("a query");
+        let id = data
+            .get(..2)
+            .map_or(0, |b| u16::from_be_bytes([b[0], b[1]]));
+        if let Some(reply) = query.reply(data, id) {
+            assert_eq!(reply.msg.len(), data.len());
+            assert_eq!(&reply.msg[..2], &[0x12, 0x34]);
+            let name = 12..12 + RESOLVER_NAME.len() + 2;
+            assert_eq!(reply.msg[name.clone()], query.msg[name]);
+            assert_eq!(
+                reply.msg[12 + RESOLVER_NAME.len() + 6..],
+                data[12 + RESOLVER_NAME.len() + 6..]
+            );
+        }
+        return;
+    }
     match Query::parse(data) {
         Ok(query) => {
             assert_eq!(query.msg, data);
+            assert_eq!(query.upstream(0x4242)[2..], data[2..]);
             assert!((512..=1232).contains(&query.udp_size()));
             for reply in [query.error(2), query.truncated(data)] {
                 let header = Header::parse(&reply).expect("a header");
@@ -223,6 +252,18 @@ pub fn resolver_query(data: &[u8]) {
         }
         Err(NotForwarded::Drop) => {}
     }
+}
+
+/// Seeds for `resolver_query`: an application's query, and a server's
+/// answer.
+fn resolver_seeds() -> [Vec<u8>; 2] {
+    let mut query = vec![0];
+    query.extend(dns::encode_query(0x1234, RESOLVER_NAME, 1));
+    let mut reply = vec![1];
+    let mut msg = dns::encode_query(0x4242, &RESOLVER_NAME.to_ascii_lowercase(), 1);
+    msg[2] |= 0x80;
+    reply.extend(msg);
+    [query, reply]
 }
 
 /// A reply to an A query for `DNS_NAME`: through a CNAME (with a pointer
@@ -1150,7 +1191,8 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         ("flow", ipv6),
         ("flow", ipv4),
         ("dns", dns_seed()),
-        ("resolver_query", dns::encode_query(0x1234, DNS_NAME, 1)),
+        ("resolver_query", resolver_seeds()[0].clone()),
+        ("resolver_query", resolver_seeds()[1].clone()),
         ("websocket", websocket_seed()),
         ("reassembly", vec![1, 0x10, 0x02, 0x00, 0x02, 0, 7, 0, 0, 0, 9, 0, 1, 0, 5, 0, 4, 3, 2, 1, 0, 0x80, 4]),
     ]

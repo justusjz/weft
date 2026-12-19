@@ -9,20 +9,23 @@
 
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use crossbeam_channel::{Receiver, Sender, after, bounded, never, select};
 
-use crate::{dataplane::tun::TunDevice, util::prefix::Prefix};
+use crate::{controlplane::hosts::DnsReply, dataplane::tun::TunDevice, util::prefix::Prefix};
 
 pub(crate) mod query;
 mod stack;
+pub mod zones;
 
 use query::{NotForwarded, Query, RCODE_SERVFAIL};
 use stack::{From, Incoming, Stack};
+use zones::{Forward, Routes};
 
 /// The resolver's IPv6 address: in a unique local prefix of its own
 /// (random global ID 98fb495e44, RFC 4193), so that it collides with no
@@ -57,6 +60,27 @@ pub fn addresses(addresses: &[Prefix], routes: &[Prefix]) -> Result<Vec<IpAddr>,
         resolvers.push(resolver);
     }
     Ok(resolvers)
+}
+
+/// Check that the zones' servers are outside the overlay (`addresses`,
+/// ours, with their networks, and `routes`, a default route included): the
+/// resolver can't reach servers in it yet.
+pub fn check_servers(
+    forwards: &[Forward],
+    addresses: &[Prefix],
+    routes: &[Prefix],
+) -> Result<(), String> {
+    let networks = addresses.iter().map(|a| a.network());
+    let overlay: Vec<Prefix> = networks.chain(routes.iter().copied()).collect();
+    for server in forwards.iter().flat_map(|f| &f.servers) {
+        if let Some(prefix) = overlay.iter().find(|p| p.contains(*server)) {
+            return Err(format!(
+                "[[dns.forward]] server {server} is in {prefix}, which goes to the overlay: \
+                 servers there aren't supported yet"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Queries waiting for upstream at most; more get SERVFAIL.
@@ -117,65 +141,125 @@ pub fn upstream() -> (Asking, Upstream) {
     (asking, Upstream { queries, answers })
 }
 
-/// A query waiting for its answer from upstream.
+/// How long each of a zone's servers gets to answer, before the next one
+/// is asked (or the underlying network's resolvers).
+const ZONE_TRY: Duration = Duration::from_secs(1);
+
+/// A query waiting for its answer.
 struct Waiting {
     query: Query,
     from: From,
     since: Instant,
+    stage: Stage,
+    /// The last reply from a zone's server that didn't know the name, for
+    /// the client if nobody else answers.
+    last: Option<Vec<u8>>,
+}
+
+/// Who a waiting query waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    /// The underlying network's resolvers.
+    Upstream,
+    /// The `server`th server of the `forward`th forward, under our `id`,
+    /// until `until`.
+    Zone {
+        forward: usize,
+        server: usize,
+        id: u16,
+        until: Instant,
+    },
+}
+
+/// The zones' servers (see `zones`): what to send them, and the sockets
+/// for those outside the overlay.
+pub struct ZoneSockets {
+    pub v4: Option<Arc<UdpSocket>>,
+    pub v6: Option<Arc<UdpSocket>>,
+}
+
+impl ZoneSockets {
+    /// Sockets for both families, on random ports (either may fail, e.g.
+    /// without IPv6).
+    pub fn new() -> ZoneSockets {
+        let bind = |addr: &str| UdpSocket::bind(addr).ok().map(Arc::new);
+        ZoneSockets {
+            v4: bind("0.0.0.0:0"),
+            v6: bind("[::]:0"),
+        }
+    }
+
+    pub fn all(&self) -> Vec<Arc<UdpSocket>> {
+        self.v4.iter().chain(&self.v6).cloned().collect()
+    }
+
+    /// Send a query to a zone's server; `false` if it can't go.
+    fn send(&self, server: SocketAddr, msg: &[u8]) -> bool {
+        let socket = match server {
+            SocketAddr::V4(_) => &self.v4,
+            SocketAddr::V6(_) => &self.v6,
+        };
+        socket
+            .as_ref()
+            .is_some_and(|s| s.send_to(msg, server).is_ok())
+    }
 }
 
 /// The resolver's thread: takes its packets from the send path (see
 /// `dataplane::resolver`) into its stack, on its `addresses`, sends their
-/// queries upstream, and writes what it answers into `device` (with
-/// `mtu`), until `quit` closes.
+/// queries to the zones' servers (`forwards`, through `zone_sockets`, whose
+/// datagrams come in on `zone_replies`) or upstream, and writes what it
+/// answers into `device` (with `mtu`), until `quit` closes.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     addresses: &[IpAddr],
     mtu: u16,
     device: &TunDevice,
     packets: Receiver<Vec<u8>>,
     upstream: Asking,
+    forwards: &[Forward],
+    zone_sockets: &ZoneSockets,
+    zone_replies: Receiver<DnsReply>,
     quit: Receiver<()>,
 ) {
     let mut seed = [0; 8];
     // only for TCP's initial sequence numbers and ports
     let _ = SystemRandom::new().fill(&mut seed);
     let mut stack = Stack::new(addresses, mtu, u64::from_ne_bytes(seed));
-    let mut resolver = Resolver {
-        upstream,
-        waiting: HashMap::new(),
-        next_id: 0,
-    };
+    let mut resolver = Resolver::new(upstream, forwards);
     loop {
-        let now = smoltcp::time::Instant::now();
-        let queries = stack.poll(now);
-        let mut answered = false;
-        for query in queries {
-            answered |= resolver.ask(&mut stack, query);
+        let now = Instant::now();
+        let smol = smoltcp::time::Instant::now();
+        for query in stack.poll(smol) {
+            resolver.ask(&mut stack, query, now);
         }
         while let Ok(answer) = resolver.upstream.answers.try_recv() {
-            answered |= resolver.answer(&mut stack, answer);
+            resolver.answer(&mut stack, answer);
         }
-        if answered {
-            // send the replies
-            stack.poll(now);
+        while let Ok(reply) = zone_replies.try_recv() {
+            resolver.zone_reply(&mut stack, reply.from, &reply.msg, now);
         }
+        resolver.expire(&mut stack, now);
+        // what can't go fails over to the next at once
+        while !resolver.zone_out.is_empty() {
+            for (key, server, msg) in std::mem::take(&mut resolver.zone_out) {
+                if !zone_sockets.send(server, &msg) {
+                    resolver.next(&mut stack, key, now);
+                }
+            }
+        }
+        // send the replies
+        stack.poll(smol);
         for packet in stack.output() {
             // e.g. the system's queue is full: the application asks again
             device.write_packet(&packet);
         }
-        if resolver.expire(&mut stack, Instant::now()) {
-            stack.poll(smoltcp::time::Instant::now());
-            for packet in stack.output() {
-                device.write_packet(&packet);
-            }
-        }
         let delay = stack
             .poll_delay(smoltcp::time::Instant::now())
-            .map(Into::into);
-        // check for queries waiting too long every so often
-        let delay = match resolver.waiting.is_empty() {
-            true => delay,
-            false => Some(delay.map_or(WAIT, |d: Duration| d.min(WAIT))),
+            .map(Duration::from);
+        let delay = match (delay, resolver.next_deadline(Instant::now())) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         };
         let timer = delay.map_or_else(never, after);
         select! {
@@ -195,57 +279,229 @@ pub fn run(
                     resolver.answer(&mut stack, answer);
                 }
             }
+            recv(zone_replies) -> reply => {
+                if let Ok(reply) = reply {
+                    resolver.zone_reply(&mut stack, reply.from, &reply.msg, Instant::now());
+                }
+            }
             recv(quit) -> _ => return,
             recv(timer) -> _ => {}
         }
     }
 }
 
-/// The queries on their way upstream.
+/// The queries on their way to their answers.
 struct Resolver {
     upstream: Asking,
+    forwards: Vec<Forward>,
+    routes: Routes,
     waiting: HashMap<u64, Waiting>,
     next_id: u64,
+    /// Queries waiting for zones' servers, by the server and our ID.
+    zone_ids: HashMap<(SocketAddr, u16), u64>,
+    /// Queries to send to zones' servers: for which waiting query, where,
+    /// and what.
+    zone_out: Vec<(u64, SocketAddr, Vec<u8>)>,
+    random: SystemRandom,
 }
 
 impl Resolver {
-    /// A query that came in: upstream with it, or an answer of our own.
-    /// Returns whether there's a reply to send.
-    fn ask(&mut self, stack: &mut Stack, Incoming { msg, from }: Incoming) -> bool {
-        let query = match Query::parse(&msg) {
-            Ok(query) => query,
-            Err(NotForwarded::Reply(reply)) => return stack.reply(&reply, from),
-            Err(NotForwarded::Drop) => {
-                stack.forget(from);
-                return false;
-            }
-        };
-        let id = self.next_id;
-        self.next_id += 1;
-        if self.waiting.len() >= MAX_WAITING
-            || self
-                .upstream
-                .queries
-                .try_send(Ask {
-                    id,
-                    msg: query.msg.clone(),
-                })
-                .is_err()
-        {
-            return stack.reply(&query.error(RCODE_SERVFAIL), from);
+    fn new(upstream: Asking, forwards: &[Forward]) -> Resolver {
+        Resolver {
+            upstream,
+            forwards: forwards.to_vec(),
+            routes: Routes::new(forwards),
+            waiting: HashMap::new(),
+            next_id: 0,
+            zone_ids: HashMap::new(),
+            zone_out: Vec::new(),
+            random: SystemRandom::new(),
         }
-        let since = Instant::now();
-        self.waiting.insert(id, Waiting { query, from, since });
-        false
     }
 
-    /// An answer from upstream, for its waiting query (if it still
-    /// waits): with the client's ID; over UDP, cut down to an empty
-    /// truncated one if it doesn't fit (the client asks again over TCP).
-    fn answer(&mut self, stack: &mut Stack, (id, reply): Answer) -> bool {
-        let Some(Waiting { query, from, .. }) = self.waiting.remove(&id) else {
-            return false;
+    /// A query that came in: to its zone's servers or upstream, or an
+    /// answer of our own.
+    fn ask(&mut self, stack: &mut Stack, Incoming { msg, from }: Incoming, now: Instant) {
+        let query = match Query::parse(&msg) {
+            Ok(query) => query,
+            Err(NotForwarded::Reply(reply)) => {
+                stack.reply(&reply, from);
+                return;
+            }
+            Err(NotForwarded::Drop) => {
+                stack.forget(from);
+                return;
+            }
         };
+        if self.waiting.len() >= MAX_WAITING {
+            stack.reply(&query.error(RCODE_SERVFAIL), from);
+            return;
+        }
+        let key = self.next_id;
+        self.next_id += 1;
+        let forward = self.routes.route(&query.name, query.qtype);
+        self.waiting.insert(
+            key,
+            Waiting {
+                query,
+                from,
+                since: now,
+                stage: Stage::Upstream,
+                last: None,
+            },
+        );
+        match forward {
+            Some(forward) => self.try_server(stack, key, forward, 0, now),
+            None => self.ask_upstream(stack, key),
+        }
+    }
+
+    /// Ask the underlying network's resolvers.
+    fn ask_upstream(&mut self, stack: &mut Stack, key: u64) {
+        let Some(waiting) = self.waiting.get_mut(&key) else {
+            return;
+        };
+        waiting.stage = Stage::Upstream;
+        let ask = Ask {
+            id: key,
+            msg: waiting.query.msg.clone(),
+        };
+        if self.upstream.queries.try_send(ask).is_err() {
+            self.answer(stack, (key, None));
+        }
+    }
+
+    /// Ask the `server`th server of the `forward`th forward.
+    fn try_server(
+        &mut self,
+        stack: &mut Stack,
+        key: u64,
+        forward: usize,
+        server: usize,
+        now: Instant,
+    ) {
+        let address = SocketAddr::new(self.forwards[forward].servers[server], 53);
+        let Some(id) = self.random_id(address) else {
+            self.answer(stack, (key, None));
+            return;
+        };
+        let Some(waiting) = self.waiting.get_mut(&key) else {
+            return;
+        };
+        waiting.stage = Stage::Zone {
+            forward,
+            server,
+            id,
+            until: now + ZONE_TRY,
+        };
+        self.zone_ids.insert((address, id), key);
+        self.zone_out
+            .push((key, address, waiting.query.upstream(id)));
+    }
+
+    /// A query ID for `server` that no waiting query has.
+    fn random_id(&self, server: SocketAddr) -> Option<u16> {
+        for _ in 0..16 {
+            let mut id = [0; 2];
+            self.random.fill(&mut id).ok()?;
+            let id = u16::from_ne_bytes(id);
+            if !self.zone_ids.contains_key(&(server, id)) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    /// After a zone's server didn't know the name (or stayed silent):
+    /// the next server, or the underlying network's resolvers, or the last
+    /// reply (or SERVFAIL).
+    fn next(&mut self, stack: &mut Stack, key: u64, now: Instant) {
+        let Some(waiting) = self.waiting.get(&key) else {
+            return;
+        };
+        let Stage::Zone {
+            forward,
+            server,
+            id,
+            ..
+        } = waiting.stage
+        else {
+            return;
+        };
+        let forward_entry = &self.forwards[forward];
+        let address = SocketAddr::new(forward_entry.servers[server], 53);
+        self.zone_ids.remove(&(address, id));
+        if server + 1 < forward_entry.servers.len() {
+            self.try_server(stack, key, forward, server + 1, now);
+        } else if forward_entry.fallback {
+            self.ask_upstream(stack, key);
+        } else {
+            let last = waiting.last.clone();
+            self.finish(stack, key, last);
+        }
+    }
+
+    /// A datagram from a zone's server.
+    fn zone_reply(&mut self, stack: &mut Stack, from: SocketAddr, msg: &[u8], now: Instant) {
+        let Some(&[high, low]) = msg.first_chunk::<2>() else {
+            return;
+        };
+        let id = u16::from_be_bytes([high, low]);
+        let from = SocketAddr::new(from.ip().to_canonical(), from.port());
+        let Some(&key) = self.zone_ids.get(&(from, id)) else {
+            return;
+        };
+        let Some(waiting) = self.waiting.get_mut(&key) else {
+            return;
+        };
+        // forged, or broken: the server still has its time
+        let Some(reply) = waiting.query.reply(msg, id) else {
+            return;
+        };
+        match reply.fallback {
+            None => {
+                self.zone_ids.remove(&(from, id));
+                self.finish(stack, key, Some(reply.msg));
+            }
+            Some(_) => {
+                waiting.last = Some(reply.msg);
+                self.next(stack, key, now);
+            }
+        }
+    }
+
+    /// An answer from upstream, for its waiting query (if it still waits
+    /// for upstream).
+    fn answer(&mut self, stack: &mut Stack, (key, reply): Answer) {
+        if self
+            .waiting
+            .get(&key)
+            .is_some_and(|w| w.stage == Stage::Upstream)
+        {
+            self.finish(stack, key, reply);
+        }
+    }
+
+    /// The end of a waiting query: `reply` (`None`: SERVFAIL) goes to the
+    /// client with its ID; over UDP, cut down to an empty truncated one if
+    /// it doesn't fit (the client asks again over TCP).
+    fn finish(&mut self, stack: &mut Stack, key: u64, reply: Option<Vec<u8>>) {
+        let Some(Waiting {
+            query, from, stage, ..
+        }) = self.waiting.remove(&key)
+        else {
+            return;
+        };
+        if let Stage::Zone {
+            forward,
+            server,
+            id,
+            ..
+        } = stage
+        {
+            let address = SocketAddr::new(self.forwards[forward].servers[server], 53);
+            self.zone_ids.remove(&(address, id));
+        }
         let reply = match reply {
             Some(mut reply) if reply.len() >= query::HEADER_LEN => {
                 reply[..2].copy_from_slice(&query.id());
@@ -256,22 +512,41 @@ impl Resolver {
             }
             _ => query.error(RCODE_SERVFAIL),
         };
-        stack.reply(&reply, from)
+        stack.reply(&reply, from);
     }
 
-    /// Fail the queries that waited too long (SERVFAIL); returns whether
-    /// there were any.
-    fn expire(&mut self, stack: &mut Stack, now: Instant) -> bool {
-        let expired: Vec<u64> = self
-            .waiting
-            .iter()
-            .filter(|(_, waiting)| now.duration_since(waiting.since) >= WAIT)
-            .map(|(&id, _)| id)
-            .collect();
-        for &id in &expired {
-            self.answer(stack, (id, None));
+    /// Fail the queries that waited too long (SERVFAIL), and pass those
+    /// whose zone's server stayed silent on.
+    fn expire(&mut self, stack: &mut Stack, now: Instant) {
+        let mut silent = Vec::new();
+        let mut expired = Vec::new();
+        for (&key, waiting) in &self.waiting {
+            if now.duration_since(waiting.since) >= WAIT {
+                expired.push(key);
+            } else if let Stage::Zone { until, .. } = waiting.stage
+                && now >= until
+            {
+                silent.push(key);
+            }
         }
-        !expired.is_empty()
+        for key in expired {
+            self.finish(stack, key, None);
+        }
+        for key in silent {
+            self.next(stack, key, now);
+        }
+    }
+
+    /// How soon `expire` has something to do.
+    fn next_deadline(&self, now: Instant) -> Option<Duration> {
+        self.waiting
+            .values()
+            .map(|w| match w.stage {
+                Stage::Zone { until, .. } => until.min(w.since + WAIT),
+                Stage::Upstream => w.since + WAIT,
+            })
+            .min()
+            .map(|deadline| deadline.saturating_duration_since(now))
     }
 }
 
@@ -283,12 +558,12 @@ mod tests {
 
     /// A stack with a resolver, and the upstream's other side.
     fn resolver() -> (Stack, Resolver, Upstream) {
+        with_forwards(&[])
+    }
+
+    fn with_forwards(forwards: &[Forward]) -> (Stack, Resolver, Upstream) {
         let (asking, upstream) = super::upstream();
-        let resolver = Resolver {
-            upstream: asking,
-            waiting: HashMap::new(),
-            next_id: 0,
-        };
+        let resolver = Resolver::new(asking, forwards);
         (Stack::new(&[IPV6.into()], 1280, 1), resolver, upstream)
     }
 
@@ -305,7 +580,7 @@ mod tests {
         }
         let now = smoltcp::time::Instant::now();
         for query in stack.poll(now) {
-            resolver.ask(stack, query);
+            resolver.ask(stack, query, Instant::now());
         }
         for answer in answers {
             resolver.answer(stack, answer);
@@ -387,7 +662,7 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0][3] & 0xf, RCODE_SERVFAIL as u8);
         // queries waiting too long fail
-        assert!(r.expire(&mut stack, Instant::now() + WAIT));
+        r.expire(&mut stack, Instant::now() + WAIT);
         assert!(r.waiting.is_empty());
         stack.poll(smoltcp::time::Instant::now());
         let failed = stack.output();
@@ -427,5 +702,129 @@ mod tests {
         assert!(addresses(&ours, &prefixes(&["fd98::/16"])).is_err());
         // a full tunnel, or a route of the other family, doesn't matter
         assert!(addresses(&ours, &prefixes(&["::/0", "100.64.0.0/10"])).is_ok());
+    }
+
+    const ZONE_SERVER: &str = "192.0.2.53:53";
+    const OTHER_SERVER: &str = "192.0.2.54:53";
+
+    fn forward(zones: &[&str], servers: &[&str], fallback: bool) -> Forward {
+        Forward {
+            zones: zones.iter().map(|z| z.to_string()).collect(),
+            servers: servers.iter().map(|s| s.parse().unwrap()).collect(),
+            fallback,
+        }
+    }
+
+    /// A zone's server's reply to `up` (as it was sent) with `rcode`, and
+    /// NS records in the authority section if `referral`.
+    fn zone_answer(up: &[u8], rcode: u8, referral: bool) -> Vec<u8> {
+        let mut msg = up.to_vec();
+        msg[2] |= 0x80;
+        msg[3] = 0x80 | rcode;
+        if referral {
+            msg[9] = 1;
+            msg.extend_from_slice(&[0, 0, 2, 0, 1, 0, 0, 0, 60, 0, 1, 0]);
+        }
+        msg
+    }
+
+    /// What the resolver sends the zones' servers: (server, message).
+    fn sent(r: &mut Resolver) -> Vec<(SocketAddr, Vec<u8>)> {
+        std::mem::take(&mut r.zone_out)
+            .into_iter()
+            .map(|(_, server, msg)| (server, msg))
+            .collect()
+    }
+
+    /// The DNS messages the stack sends the applications.
+    fn replies(stack: &mut Stack) -> Vec<Vec<u8>> {
+        stack.poll(smoltcp::time::Instant::now());
+        stack.output().iter().map(|p| p[48..].to_vec()).collect()
+    }
+
+    #[test]
+    fn zones_go_to_their_servers() {
+        let forwards = [forward(&["internal"], &["192.0.2.53"], true)];
+        let (mut stack, mut r, upstream) = with_forwards(&forwards);
+        let q = query(0x1234, "Host.Internal", None);
+        assert!(exchange(&mut stack, &mut r, vec![packet(17, 4000, 53, &q)], vec![]).is_empty());
+        let out = sent(&mut r);
+        assert_eq!(out.len(), 1);
+        let (server, up) = &out[0];
+        assert_eq!(*server, ZONE_SERVER.parse().unwrap());
+        assert_eq!(up[2..], q[2..]);
+        assert!(upstream.queries.try_recv().is_err());
+        // another source, or a broken reply: ignored
+        let now = Instant::now();
+        let answer = zone_answer(up, 0, false);
+        r.zone_reply(&mut stack, OTHER_SERVER.parse().unwrap(), &answer, now);
+        r.zone_reply(&mut stack, *server, &answer[..20], now);
+        assert!(replies(&mut stack).is_empty());
+        r.zone_reply(&mut stack, *server, &answer, now);
+        let mut expected = answer.clone();
+        expected[..2].copy_from_slice(&[0x12, 0x34]);
+        assert_eq!(replies(&mut stack), vec![expected]);
+        assert!(r.waiting.is_empty() && r.zone_ids.is_empty());
+        // names outside the zones go upstream
+        let q = query(7, "example.com", None);
+        exchange(&mut stack, &mut r, vec![packet(17, 4000, 53, &q)], vec![]);
+        assert!(sent(&mut r).is_empty());
+        assert_eq!(upstream.queries.try_recv().unwrap().msg, q);
+    }
+
+    #[test]
+    fn falls_back() {
+        let forwards = [forward(
+            &["example.com"],
+            &["192.0.2.53", "192.0.2.54"],
+            true,
+        )];
+        let (mut stack, mut r, upstream) = with_forwards(&forwards);
+        let q = query(1, "www.example.com", None);
+        exchange(&mut stack, &mut r, vec![packet(17, 4000, 53, &q)], vec![]);
+        let now = Instant::now();
+        // the first sends us to the public servers, the second is silent
+        let (server, up) = sent(&mut r).remove(0);
+        r.zone_reply(&mut stack, server, &zone_answer(&up, 0, true), now);
+        let (second, _) = sent(&mut r).remove(0);
+        assert_eq!(second, OTHER_SERVER.parse().unwrap());
+        assert_eq!(r.next_deadline(now), Some(ZONE_TRY));
+        r.expire(&mut stack, now + ZONE_TRY);
+        assert!(sent(&mut r).is_empty());
+        // then the underlying network's resolvers
+        let ask = upstream.queries.try_recv().unwrap();
+        assert_eq!(ask.msg, q);
+        let answer = zone_answer(&q, 0, false);
+        r.answer(&mut stack, (ask.id, Some(answer.clone())));
+        assert_eq!(replies(&mut stack), vec![answer]);
+    }
+
+    #[test]
+    fn without_fallback_the_last_reply() {
+        let forwards = [forward(&["corp"], &["192.0.2.53", "192.0.2.54"], false)];
+        let (mut stack, mut r, upstream) = with_forwards(&forwards);
+        let q = query(1, "x.corp", None);
+        exchange(&mut stack, &mut r, vec![packet(17, 4000, 53, &q)], vec![]);
+        let now = Instant::now();
+        let (server, up) = sent(&mut r).remove(0);
+        let refused = zone_answer(&up, 5, false);
+        r.zone_reply(&mut stack, server, &refused, now);
+        // the second is silent: the first's REFUSED
+        sent(&mut r);
+        r.expire(&mut stack, now + ZONE_TRY);
+        let mut expected = refused;
+        expected[..2].copy_from_slice(&[0, 1]);
+        assert_eq!(replies(&mut stack), vec![expected]);
+        assert!(upstream.queries.try_recv().is_err());
+        // both silent: SERVFAIL
+        exchange(&mut stack, &mut r, vec![packet(17, 4000, 53, &q)], vec![]);
+        let now = Instant::now();
+        sent(&mut r);
+        r.expire(&mut stack, now + ZONE_TRY);
+        sent(&mut r);
+        r.expire(&mut stack, now + ZONE_TRY * 2);
+        let out = replies(&mut stack);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0][3] & 0xf, RCODE_SERVFAIL as u8);
     }
 }

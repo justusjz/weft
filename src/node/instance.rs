@@ -111,6 +111,7 @@ fn resolver_addresses(config: &Config, addresses: &[Prefix]) -> io::Result<Vec<s
         ));
     }
     let routes: Vec<Prefix> = config.routes.iter().map(|r| r.prefix).collect();
+    resolver::check_servers(&config.dns.forward, addresses, &routes).map_err(invalid)?;
     resolver::addresses(addresses, &routes).map_err(invalid)
 }
 
@@ -151,6 +152,9 @@ pub struct Prepared {
     /// upstream (see `Node::upstream`).
     resolver: Vec<std::net::IpAddr>,
     upstream: Option<(resolver::Asking, resolver::Upstream)>,
+    /// For the zones' servers (`[[dns.forward]]`), made here, where the
+    /// sandbox would still allow it.
+    zone_sockets: resolver::ZoneSockets,
     stop: Stop,
     /// For the "started" line: getting these may need system calls the
     /// sandbox doesn't allow.
@@ -279,6 +283,10 @@ impl Prepared {
         } else {
             None
         };
+        let zone_sockets = match config.dns.forward.is_empty() {
+            true => resolver::ZoneSockets { v4: None, v6: None },
+            false => resolver::ZoneSockets::new(),
+        };
         Ok(Prepared {
             config: Arc::new(config),
             identity,
@@ -289,6 +297,7 @@ impl Prepared {
             dns_replies,
             dns_replies_tx,
             upstream: (!resolver.is_empty()).then(resolver::upstream),
+            zone_sockets,
             resolver,
             stop: Stop::new()?,
             port,
@@ -394,6 +403,7 @@ impl Prepared {
             dns_replies_tx,
             resolver,
             upstream,
+            zone_sockets,
             stop,
             websocket_listener,
             websocket_max_connections,
@@ -652,12 +662,32 @@ impl Prepared {
                 }
 
                 if let Some((asking, _)) = upstream {
+                    // the zones' servers' replies, from a thread of their own
+                    let (zone_tx, zone_rx) = bounded(resolver::MAX_WAITING);
+                    let zone_sockets = &zone_sockets;
+                    if !config.dns.forward.is_empty() {
+                        let (sockets, stop) = (zone_sockets.all(), &stop);
+                        thread::Builder::new()
+                            .name("resolver-zones".into())
+                            .spawn_scoped(scope, move || dns::receive(&sockets, &zone_tx, stop))?;
+                    }
                     let quit = quit_rx.clone();
                     let (resolver, device, mtu) = (&resolver, &devices[0], config.mtu);
+                    let forwards = &config.dns.forward;
                     thread::Builder::new()
                         .name("resolver".into())
                         .spawn_scoped(scope, move || {
-                            super::resolver::run(resolver, mtu, device, resolver_rx, asking, quit)
+                            super::resolver::run(
+                                resolver,
+                                mtu,
+                                device,
+                                resolver_rx,
+                                asking,
+                                forwards,
+                                zone_sockets,
+                                zone_rx,
+                                quit,
+                            )
                         })?;
                 }
                 // without a DNS client, the channel closes right away
