@@ -454,9 +454,12 @@ a route (other than a default route) that covers one of the addresses is an erro
 
 So far, the resolver forwards every query to the resolvers of the network the phone is on (on
 Android through `DnsResolver.rawQuery`, which also uses that network's Private DNS), and its
-answer goes back as it came. Queries come over UDP; an answer too large for UDP comes back
-truncated, without records, for the application to ask again over TCP, which the resolver
-doesn't take yet. With Private DNS set to a host name in Android's settings, applications ask
+answer goes back as it came. Queries come over UDP or TCP; over UDP, an answer too large for
+the application (512 bytes, or what it offers with EDNS, up to 1232) comes back truncated,
+without records, for it to ask again over TCP. The resolver takes up to 64 TCP connections at
+once, with up to 16 queries each waiting for answers, and closes a connection after 10 seconds
+with nothing to do; at most 256 queries wait for upstream at once, each for 10 seconds at most,
+and more fail (SERVFAIL). With Private DNS set to a host name in Android's settings, applications ask
 that server over TLS directly, and the resolver gets nothing.
 
 ### Relays

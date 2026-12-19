@@ -15,7 +15,6 @@ use std::{
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use crossbeam_channel::{Receiver, Sender, after, bounded, never, select};
-use smoltcp::socket::udp::UdpMetadata;
 
 use crate::{dataplane::tun::TunDevice, util::prefix::Prefix};
 
@@ -23,7 +22,7 @@ pub(crate) mod query;
 mod stack;
 
 use query::{NotForwarded, Query, RCODE_SERVFAIL};
-use stack::{Datagram, Stack};
+use stack::{From, Incoming, Stack};
 
 /// The resolver's IPv6 address: in a unique local prefix of its own
 /// (random global ID 98fb495e44, RFC 4193), so that it collides with no
@@ -121,7 +120,7 @@ pub fn upstream() -> (Asking, Upstream) {
 /// A query waiting for its answer from upstream.
 struct Waiting {
     query: Query,
-    meta: UdpMetadata,
+    from: From,
     since: Instant,
 }
 
@@ -164,7 +163,12 @@ pub fn run(
             // e.g. the system's queue is full: the application asks again
             device.write_packet(&packet);
         }
-        resolver.expire(Instant::now());
+        if resolver.expire(&mut stack, Instant::now()) {
+            stack.poll(smoltcp::time::Instant::now());
+            for packet in stack.output() {
+                device.write_packet(&packet);
+            }
+        }
         let delay = stack
             .poll_delay(smoltcp::time::Instant::now())
             .map(Into::into);
@@ -205,13 +209,16 @@ struct Resolver {
 }
 
 impl Resolver {
-    /// A query that came in over UDP: upstream with it, or an answer of
-    /// our own. Returns whether there's a reply to send.
-    fn ask(&mut self, stack: &mut Stack, Datagram { msg, meta }: Datagram) -> bool {
+    /// A query that came in: upstream with it, or an answer of our own.
+    /// Returns whether there's a reply to send.
+    fn ask(&mut self, stack: &mut Stack, Incoming { msg, from }: Incoming) -> bool {
         let query = match Query::parse(&msg) {
             Ok(query) => query,
-            Err(NotForwarded::Reply(reply)) => return stack.reply(&reply, meta),
-            Err(NotForwarded::Drop) => return false,
+            Err(NotForwarded::Reply(reply)) => return stack.reply(&reply, from),
+            Err(NotForwarded::Drop) => {
+                stack.forget(from);
+                return false;
+            }
         };
         let id = self.next_id;
         self.next_id += 1;
@@ -225,37 +232,46 @@ impl Resolver {
                 })
                 .is_err()
         {
-            return stack.reply(&query.error(RCODE_SERVFAIL), meta);
+            return stack.reply(&query.error(RCODE_SERVFAIL), from);
         }
         let since = Instant::now();
-        self.waiting.insert(id, Waiting { query, meta, since });
+        self.waiting.insert(id, Waiting { query, from, since });
         false
     }
 
     /// An answer from upstream, for its waiting query (if it still
-    /// waits): with the client's ID, cut down to an empty truncated one if
-    /// it doesn't fit into UDP (the client asks again over TCP).
+    /// waits): with the client's ID; over UDP, cut down to an empty
+    /// truncated one if it doesn't fit (the client asks again over TCP).
     fn answer(&mut self, stack: &mut Stack, (id, reply): Answer) -> bool {
-        let Some(Waiting { query, meta, .. }) = self.waiting.remove(&id) else {
+        let Some(Waiting { query, from, .. }) = self.waiting.remove(&id) else {
             return false;
         };
         let reply = match reply {
             Some(mut reply) if reply.len() >= query::HEADER_LEN => {
                 reply[..2].copy_from_slice(&query.id());
-                match reply.len() > query.udp_size() {
-                    true => query.truncated(&reply),
-                    false => reply,
+                match from {
+                    From::Udp(_) if reply.len() > query.udp_size() => query.truncated(&reply),
+                    _ => reply,
                 }
             }
             _ => query.error(RCODE_SERVFAIL),
         };
-        stack.reply(&reply, meta)
+        stack.reply(&reply, from)
     }
 
-    /// Forget the queries that waited too long.
-    fn expire(&mut self, now: Instant) {
-        self.waiting
-            .retain(|_, waiting| now.duration_since(waiting.since) < WAIT);
+    /// Fail the queries that waited too long (SERVFAIL); returns whether
+    /// there were any.
+    fn expire(&mut self, stack: &mut Stack, now: Instant) -> bool {
+        let expired: Vec<u64> = self
+            .waiting
+            .iter()
+            .filter(|(_, waiting)| now.duration_since(waiting.since) >= WAIT)
+            .map(|(&id, _)| id)
+            .collect();
+        for &id in &expired {
+            self.answer(stack, (id, None));
+        }
+        !expired.is_empty()
     }
 }
 
@@ -370,9 +386,17 @@ mod tests {
         // the last one: SERVFAIL
         assert_eq!(out.len(), 1);
         assert_eq!(out[0][3] & 0xf, RCODE_SERVFAIL as u8);
-        // queries waiting too long are forgotten
-        r.expire(Instant::now() + WAIT);
+        // queries waiting too long fail
+        assert!(r.expire(&mut stack, Instant::now() + WAIT));
         assert!(r.waiting.is_empty());
+        stack.poll(smoltcp::time::Instant::now());
+        let failed = stack.output();
+        assert_eq!(failed.len(), MAX_WAITING);
+        assert!(
+            failed
+                .iter()
+                .all(|p| p[48 + 3] & 0xf == RCODE_SERVFAIL as u8)
+        );
         let first = upstream.next().unwrap();
         assert!(exchange(&mut stack, &mut r, vec![], vec![(first.id, None)]).is_empty());
     }
