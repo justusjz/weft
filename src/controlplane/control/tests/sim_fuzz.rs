@@ -290,6 +290,7 @@ impl Harness {
             tick,
             stats: &mut node.tx,
             rule_hits: Default::default(),
+            resolver: None,
         };
         process_tun_message(&mut message, &mut output, &mut ctx);
         if let Some(side) = ctx.side.take() {

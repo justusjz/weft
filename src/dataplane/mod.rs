@@ -10,6 +10,7 @@ pub mod multicast;
 pub mod pending;
 pub mod pipeline;
 pub mod relay;
+pub mod resolver;
 pub mod rx;
 pub mod segment;
 // the WebSocket thread, which receives, is being built (branch websocket)

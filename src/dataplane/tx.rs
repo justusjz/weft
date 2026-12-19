@@ -23,6 +23,7 @@ use crate::dataplane::{
     icmp::{self, IPV6_MIN_MTU},
     multicast::{MAX_MEMBERS, udp_port},
     relay::{FORWARD, Hop, seal_for_relay, with_hop},
+    resolver::ResolverTap,
 };
 use crate::{controlplane::cert::MAX_SEGMENTS as MAX_OWN_SEGMENTS, util::prefix::to_mapped};
 
@@ -190,6 +191,11 @@ crate::util::counters::counters! {
         pub fragmented: u64,
         /// Rejections answered (also counted as `firewall`).
         pub rejected: u64,
+        /// Packets to Weft's own DNS resolver, handed to it.
+        pub resolver: u64,
+        /// Packets to the resolver dropped: its queue was full, or they
+        /// were superpackets or had a broken partial checksum.
+        pub resolver_dropped: u64,
     }
 }
 
@@ -213,6 +219,8 @@ pub struct TxContext<'a, 'p> {
     pub stats: &'a mut TxStats,
     /// What the firewall rules let out.
     pub rule_hits: RuleHits,
+    /// With `[dns] resolver`: the resolver's packets go there.
+    pub resolver: Option<&'a ResolverTap>,
 }
 
 /// Size of `TxContext::scratch`: a superpacket of 64 KiB, plus the headers
@@ -493,6 +501,18 @@ pub fn process_tun_message_to(
     };
     if !ctx.addressing.is_local(src) {
         ctx.stats.bad_source += 1;
+        return;
+    }
+    // Weft's own resolver, before any routing (and the firewall, which is
+    // for the overlay)
+    if let Some(resolver) = ctx.resolver
+        && resolver.is_for(dst)
+    {
+        if resolver.take(&hdr, packet) {
+            ctx.stats.resolver += 1;
+        } else {
+            ctx.stats.resolver_dropped += 1;
+        }
         return;
     }
     // the overlay has no multicast or broadcast, except UDP to what our
@@ -1102,6 +1122,7 @@ mod tests {
         control_rx: Receiver<ControlEvent>,
         stats: TxStats,
         addressing: &'static Addressing,
+        resolver: Option<&'static ResolverTap>,
     }
 
     fn udp_endpoint() -> UdpEndpoint {
@@ -1173,6 +1194,7 @@ mod tests {
                 Addressing::own(PrefixSet::new([Prefix::host(US), Prefix::host(US_V4)]))
                     .with_networks(&[Prefix::new(US_V4.into(), 24).unwrap()]),
             )),
+            resolver: None,
         }
     }
 
@@ -1351,6 +1373,7 @@ mod tests {
             tick: 3,
             stats: &mut s.stats,
             rule_hits: Default::default(),
+            resolver: s.resolver,
         };
         handle_tun_work(work, &mut ctx);
     }
@@ -2185,6 +2208,7 @@ mod tests {
                 tick: 3,
                 stats: &mut s.stats,
                 rule_hits: Default::default(),
+                resolver: None,
             };
             process_tun_message_to(message, &mut output, &mut ctx, Some(only));
             output.records().count()
@@ -2232,6 +2256,39 @@ mod tests {
             s.table.with_overlay(&PEER, |t| t.reserve_counters(1)),
             Some(Some(0))
         );
+    }
+
+    #[test]
+    fn the_resolvers_packets_go_to_it() {
+        let mut s = setup();
+        let resolver: Ipv6Addr = "fd98:fb49:5e44::53".parse().unwrap();
+        let (tx, rx) = bounded(1);
+        s.resolver = Some(Box::leak(Box::new(ResolverTap::new(
+            &[resolver.into()],
+            tx,
+        ))));
+        let query = ipv6(US, resolver, 17, b"query");
+        let spoofed = ipv6("fd00::66".parse().unwrap(), resolver, 17, b"x");
+        let p = ipv6(US, PEER, 59, b"y");
+        run(
+            &mut s,
+            &[
+                (no_offload(), query.clone()),
+                (no_offload(), spoofed),
+                // the queue is full
+                (no_offload(), query.clone()),
+                (no_offload(), p.clone()),
+            ],
+        );
+        assert_eq!(rx.try_recv().unwrap(), query);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(s.stats.resolver, 1);
+        assert_eq!(s.stats.resolver_dropped, 1);
+        assert_eq!(s.stats.bad_source, 1);
+        // everything else goes on as before
+        let sent = received(&s);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1, p);
     }
 
     #[test]

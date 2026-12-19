@@ -449,6 +449,7 @@ fn make_node_at(cas: &[SigningKey], spec: NodeSpec, start: Instant, now: Instant
         epoch: start,
         counters: crate::dataplane::worker::counters(1),
         stream_ids: Default::default(),
+        resolver: None,
     }));
     let io = TestIo::default();
     let lookups = SentLookups::default();
@@ -864,6 +865,7 @@ impl Sim {
             tick,
             stats: &mut node.tx,
             rule_hits: Default::default(),
+            resolver: None,
         };
         process_tun_message(&mut message, &mut output, &mut ctx);
         if let Some(side) = ctx.side.take() {

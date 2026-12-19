@@ -2953,6 +2953,8 @@ impl<'n, 'a> Control<'n, 'a> {
                 tick,
                 stats: &mut self.tx_stats,
                 rule_hits: Default::default(),
+                // queued packets were for the overlay
+                resolver: None,
             };
             process_tun_message_to(&mut buf, &mut output, &mut ctx, Some(peer));
             let side = ctx.side.take();

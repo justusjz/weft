@@ -338,6 +338,15 @@ fn write_plain(device: &Device, record: &[u8]) -> bool {
     if hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM == 0 {
         return device.write(&[packet]);
     }
+    let Some((at, sum)) = partial_checksum(&hdr, packet) else {
+        return false;
+    };
+    device.write(&[&packet[..at], &sum, &packet[at + 2..]])
+}
+
+/// For a packet with a partial checksum (`NEEDS_CSUM`): where the complete
+/// one goes, and what it is; `None` if that's outside the packet.
+pub(crate) fn partial_checksum(hdr: &VirtioNetHdr, packet: &[u8]) -> Option<(usize, [u8; 2])> {
     // The checksum field holds the pseudo-header sum: summing from
     // csum_start over the rest of the packet includes it. Like the kernel,
     // write 0xffff for a result of 0, which for UDP would mean "no
@@ -345,13 +354,13 @@ fn write_plain(device: &Device, record: &[u8]) -> bool {
     let start = usize::from(hdr.csum_start);
     let at = start + usize::from(hdr.csum_offset);
     if at + 2 > packet.len() {
-        return false;
+        return None;
     }
     let sum = match checksum(&packet[start..], 0) {
         0 => 0xffff,
         sum => sum,
     };
-    device.write(&[&packet[..at], &sum.to_be_bytes(), &packet[at + 2..]])
+    Some((at, sum.to_be_bytes()))
 }
 
 // The tests use a socket pair as a device without headers.

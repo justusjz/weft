@@ -33,6 +33,7 @@ use crate::{
         firewall::Conntrack,
         pending::PendingTable,
         pipeline::Pipeline,
+        resolver::ResolverTap,
         stream::{self, Doorbell, StreamSender},
         table::TunnelTable,
         tun::{TunDevice, TunInput, TunSink},
@@ -146,6 +147,8 @@ pub struct Prepared {
     dns: Option<dns::Client>,
     dns_replies: Receiver<DnsReply>,
     dns_replies_tx: Sender<DnsReply>,
+    /// With `[dns] resolver`: its addresses.
+    resolver: Vec<std::net::IpAddr>,
     stop: Stop,
     /// For the "started" line: getting these may need system calls the
     /// sandbox doesn't allow.
@@ -211,7 +214,7 @@ impl Prepared {
     ) -> io::Result<Prepared> {
         let identity = load_identity(&config)?;
         warn_overlapping_routes(&config, &identity.certificate.tbs().addresses);
-        resolver_addresses(&config, &identity.certificate.tbs().addresses)?;
+        let resolver = resolver_addresses(&config, &identity.certificate.tbs().addresses)?;
         // the files' texts (keys among them) aren't needed anymore
         config.forget_files();
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -283,6 +286,7 @@ impl Prepared {
             dns,
             dns_replies,
             dns_replies_tx,
+            resolver,
             stop: Stop::new()?,
             port,
             tun_name,
@@ -384,6 +388,7 @@ impl Prepared {
             dns,
             dns_replies,
             dns_replies_tx,
+            resolver,
             stop,
             websocket_listener,
             websocket_max_connections,
@@ -439,6 +444,9 @@ impl Prepared {
         // ICMP errors, which anyone can send, in a channel of their own
         let (errors_tx, errors_rx) = bounded(crate::controlplane::control::ERRORS_CAPACITY);
         let addresses = &identity.certificate.tbs().addresses;
+        // the resolver's packets, from the workers to its thread
+        let (resolver_tx, resolver_rx) = bounded(crate::dataplane::resolver::QUEUE);
+        let tap = (!resolver.is_empty()).then(|| ResolverTap::new(&resolver, resolver_tx));
         let shared = Shared {
             table: TunnelTable::new(),
             relay: Default::default(),
@@ -458,6 +466,7 @@ impl Prepared {
             epoch: Instant::now(),
             counters: worker::counters(config.threads),
             stream_ids: Default::default(),
+            resolver: tap,
         };
 
         // a sender to the WebSocket thread for every pipeline and the
@@ -542,6 +551,8 @@ impl Prepared {
 
         // Every thread borrows the pools, pipelines and shared state above,
         // so they all end with the scope.
+        // the resolver thread waits on channels: it ends when this closes
+        let (quit_tx, quit_rx) = bounded::<()>(0);
         thread::scope(|scope| {
             let mut control_running = false;
             let result: io::Result<()> = (|| {
@@ -635,6 +646,12 @@ impl Prepared {
                         .spawn_scoped(scope, move || worker::run(id, work_rx, shared, None))?;
                 }
 
+                if !resolver.is_empty() {
+                    let quit = quit_rx.clone();
+                    thread::Builder::new()
+                        .name("resolver".into())
+                        .spawn_scoped(scope, move || super::resolver::run(resolver_rx, quit))?;
+                }
                 // without a DNS client, the channel closes right away
                 let lookups: Option<Box<dyn Lookups>> = match dns {
                     Some(client) => {
@@ -697,6 +714,7 @@ impl Prepared {
             }
             // this ends the other threads, which the scope then waits for
             stop.stop();
+            drop(quit_tx);
             result
         })
     }

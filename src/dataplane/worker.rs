@@ -19,6 +19,7 @@ use crate::dataplane::{
     pending::PendingTable,
     pipeline::{ControlEvent, MessageMeta, Work},
     relay::RelayState,
+    resolver::ResolverTap,
     rx::{RxContext, RxStats, SharedRxStats, handle_udp_work},
     table::TunnelTable,
     tx::{FRAGMENT_SCRATCH, SharedTxStats, TxContext, TxStats, handle_tun_work},
@@ -52,6 +53,8 @@ pub struct Shared<'a> {
     /// IDs for WebSocket connections, from the WebSocket thread (accepted
     /// ones) and the control thread (those it opens).
     pub stream_ids: StreamIds,
+    /// With `[dns] resolver`: where its packets go.
+    pub resolver: Option<ResolverTap>,
 }
 
 /// A worker's counters, published after every work item: one writer, plain
@@ -124,6 +127,7 @@ pub fn run<'a>(
                     tick,
                     stats: &mut tx,
                     rule_hits: Default::default(),
+                    resolver: shared.resolver.as_ref(),
                 },
             ),
             None => item.pipeline.complete(item.ticket, None),

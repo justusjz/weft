@@ -203,6 +203,7 @@ pub fn run(args: Args) -> io::Result<()> {
         epoch: Instant::now(),
         counters: crate::dataplane::worker::counters(args.threads),
         stream_ids: Default::default(),
+        resolver: None,
     }));
 
     // UDP socket i writes received packets to TUN queue i % tun_queues,

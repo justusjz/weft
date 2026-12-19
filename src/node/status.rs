@@ -388,6 +388,7 @@ const SEND_NOT_DROPS: &[&str] = &[
     "rejected",
     "bad_source",
     "not_unicast",
+    "resolver",
 ];
 
 /// A counter struct's fields (sorted by name), from its JSON.

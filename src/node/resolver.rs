@@ -9,6 +9,8 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use crossbeam_channel::{Receiver, select};
+
 use crate::util::prefix::Prefix;
 
 /// The resolver's IPv6 address: in a unique local prefix of its own
@@ -44,6 +46,21 @@ pub fn addresses(addresses: &[Prefix], routes: &[Prefix]) -> Result<Vec<IpAddr>,
         resolvers.push(resolver);
     }
     Ok(resolvers)
+}
+
+/// The resolver's thread: takes its packets from the send path (see
+/// `dataplane::resolver`), until `quit` closes.
+pub fn run(packets: Receiver<Vec<u8>>, quit: Receiver<()>) {
+    loop {
+        select! {
+            recv(packets) -> packet => match packet {
+                // nothing answers yet
+                Ok(packet) => log::debug!(len = packet.len(); "a packet for the resolver"),
+                Err(_) => return,
+            },
+            recv(quit) -> _ => return,
+        }
+    }
 }
 
 #[cfg(test)]
