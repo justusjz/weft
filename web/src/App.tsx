@@ -1,5 +1,6 @@
 import { Match, Switch, createResource } from "solid-js";
 import { ApiError, Session, get, post, setCsrf } from "./api";
+import Setup from "./Setup";
 
 async function loadSession(): Promise<Session | null> {
   try {
@@ -47,6 +48,9 @@ export default function App() {
       </Match>
       <Match when={session() === null}>
         <SignedOut />
+      </Match>
+      <Match when={session()?.configured === false}>
+        <Setup done={refetch} />
       </Match>
       <Match when={session()}>
         {(s) => (

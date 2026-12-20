@@ -28,6 +28,9 @@
 #           the one configured by hand; a second device (in namespace A)
 #           finds the first through it. Certificates live 2 minutes: the
 #           server renews the lighthouse's, and the devices still connect
+#   setup   as builtin, but the server starts with an empty database, and
+#           the network is set up in its web interface (curl plays the
+#           browser) instead of imported
 #
 # With SERVER_NAME set, the server is reached by that name: weft enroll
 # from a hosts file mounted over /etc/hosts, the node through dnsd.py
@@ -50,8 +53,13 @@ case $SCENARIO in
   oidc) CERT_LIFETIME=1d POLL=1m ;;
   proxy) CERT_LIFETIME=1d POLL=1m ;;
   builtin) CERT_LIFETIME=2m POLL=1m ;;
+  setup) CERT_LIFETIME=30d POLL=1h ;;
   *) echo "unknown scenario $SCENARIO"; exit 2 ;;
 esac
+
+# the server's own lighthouse
+BUILTIN=
+case $SCENARIO in builtin | setup) BUILTIN=1 ;; esac
 
 HOST=10.9.0.1
 SAN=IP:10.9.0.1
@@ -96,7 +104,7 @@ networks = ["fd00::/64", "10.42.0.0/24"]
 certificate_lifetime = "$CERT_LIFETIME"
 poll_interval = "$POLL"
 CONF
-if [ "$SCENARIO" != builtin ]; then
+if [ -z "$BUILTIN" ]; then
   cat >> server.toml <<CONF
 lighthouses = ["fd00::1"]
 # the lighthouse's IPv4 address, which the server doesn't know about
@@ -159,7 +167,7 @@ ip link set vb netns $BPID
 ip addr add 10.9.0.1/24 dev va; ip link set va up; ip link set lo up
 inb ip addr add 10.9.0.2/24 dev vb; inb ip link set vb up; inb ip link set lo up
 inc() { nsenter -t $CPID -n -- "$@"; }
-if [ "$SCENARIO" = builtin ]; then
+if [ -n "$BUILTIN" ]; then
   # namespace C for the second device (A has the lighthouse's TUN, whose
   # route covers the overlay), routed to B through A
   unshare -n sleep 1000 &
@@ -188,10 +196,12 @@ fi
 # the configuration into the database, once; the CA key encrypted with
 # the secret
 head -c 32 /dev/urandom | base64 > secret
-"$BIN" server import --config server.toml --state "$WORK/server" --secret-file "$WORK/secret"
+if [ "$SCENARIO" != setup ]; then
+  "$BIN" server import --config server.toml --state "$WORK/server" --secret-file "$WORK/secret"
+fi
 export WEFT_SERVER_ADMIN="$WORK/server.sock"
 LIGHTHOUSE=
-if [ "$SCENARIO" = builtin ]; then
+if [ -n "$BUILTIN" ]; then
   LIGHTHOUSE="--lighthouse --lighthouse-endpoint 10.9.0.1:4242 --lighthouse-lock-memory false
     --lighthouse-local-api $WORK/lh.sock"
 fi
@@ -204,7 +214,7 @@ server() {
 }
 server 2>server.log &
 SERVER=$!
-if [ "$SCENARIO" = builtin ]; then
+if [ -n "$BUILTIN" ]; then
   # the server's: its log goes to server.log
   : > lh.log
 else
@@ -219,6 +229,40 @@ sleep 0.5
 # the server derives its data key first (Argon2, a second or more)
 for i in $(seq 1 300); do [ -S server.sock ] && break; sleep 0.1; done
 [ -S server.sock ] || fail "the server didn't start: $(cat server.log)"
+
+if [ "$SCENARIO" = setup ]; then
+  # the empty database's network, set up in the web interface: a link
+  # without the server's address (which it doesn't know yet), a session,
+  # and the setup, with the session's CSRF token
+  ORIGIN="https://$HOST:8443"
+  LINK=$("$BIN" server login --name e2e-setup 2>/dev/null)
+  case $LINK in /admin/login#?*) ;; *) fail "not a link before the setup: $LINK" ;; esac
+  curl -s --cacert tls-ca.pem -D setup.head -o /dev/null -H "Origin: $ORIGIN" \
+    --data "token=${LINK#*#}" "$ORIGIN/admin/login"
+  COOKIE=$(sed -n 's/^Set-Cookie: \([^;]*\);.*/\1/p' setup.head | tr -d '\r')
+  curl -s --cacert tls-ca.pem -H "Cookie: $COOKIE" "$ORIGIN/admin/api/session" > session.json
+  grep -q '"configured":false' session.json || fail "set up already: $(cat session.json)"
+  CSRF=$(sed 's/.*"csrf":"\([^"]*\)".*/\1/' session.json)
+  # enrolling devices isn't possible yet
+  curl -s --cacert tls-ca.pem -o /dev/null -w '%{http_code}' "$ORIGIN/sign-in/00" | grep -q 503 ||
+    fail "a page other than the web interface's before the setup"
+  # without the CSRF token: refused
+  curl -s --cacert tls-ca.pem -o /dev/null -w '%{http_code}' -H "Cookie: $COOKIE" \
+    -H "Origin: $ORIGIN" -H "Content-Type: application/json" --data '{}' \
+    "$ORIGIN/admin/api/setup" | grep -q 403 || fail "a setup without the CSRF token"
+  curl -s --cacert tls-ca.pem -H "Cookie: $COOKIE" -H "Origin: $ORIGIN" \
+    -H "X-CSRF-Token: $CSRF" -H "Content-Type: application/json" \
+    --data "{\"name\": \"e2e network\", \"url\": \"$ORIGIN\", \"networks\": [\"fd00::/64\", \"10.42.0.0/24\"]}" \
+    "$ORIGIN/admin/api/setup" > setup.json
+  [ "$(cat setup.json)" = "{}" ] || fail "the setup failed: $(cat setup.json)"
+  for i in $(seq 1 100); do grep -q "serving its network" server.log && break; sleep 0.1; done
+  grep -q "serving its network" server.log || fail "the server didn't start serving: $(cat server.log)"
+  "$BIN" server audit | grep -q 'e2e-setup set the network up: CA "e2e network"' ||
+    fail "the setup isn't in the audit log"
+  # the session goes on
+  curl -s --cacert tls-ca.pem -H "Cookie: $COOKIE" "$ORIGIN/admin/api/session" |
+    grep -q '"configured":true' || fail "not configured after the setup"
+fi
 
 # a browser: sign in at the URL in file $1, and enter the code the page
 # shows on file descriptor $2
@@ -250,7 +294,7 @@ else
   echo "$INVITE" | inb "$BIN" enroll --state "$WORK/dev" --yes
 fi
 "$BIN" print "$WORK/dev/bundle" | head -4
-if [ "$SCENARIO" = builtin ]; then
+if [ -n "$BUILTIN" ]; then
   # a second device, in namespace C
   sed -e "s|$WORK/dev\"|$WORK/dev2\"|; s|dev.sock|dev2.sock|" dev.toml > dev2.toml
   "$BIN" server code --name laptop | inc "$BIN" enroll --state "$WORK/dev2" --yes
@@ -281,7 +325,7 @@ fi
 audit() { "$BIN" server audit; }
 serial() { "$BIN" print "$WORK/dev/bundle" | awk '/serial:/ {print $2}'; }
 pings() {
-  if [ "$SCENARIO" = builtin ]; then
+  if [ -n "$BUILTIN" ]; then
     # the built-in lighthouse answers no pings (no [[inbound]]): the
     # devices find each other through it
     inb ping -6 -c 3 -i 0.2 -w 5 fd00::3 >/dev/null || fail "$1: no ping to the second device"
@@ -314,7 +358,7 @@ fi
 nsenter -t $BPID -n -- env HTTPS_PROXY=http://10.9.0.1:9 "$BIN" run --config dev.toml 2>dev.log &
 DEV=$!
 DEV2=
-if [ "$SCENARIO" = builtin ]; then
+if [ -n "$BUILTIN" ]; then
   nsenter -t $CPID -n -- "$BIN" run --config dev2.toml 2>dev2.log &
   DEV2=$!
 fi

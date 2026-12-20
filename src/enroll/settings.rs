@@ -231,23 +231,89 @@ pub fn read_secret(path: &Path) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
     Ok(secret)
 }
 
-/// Open the database's data key with `secret` (see `seal`): false if it
-/// has none yet. Argon2 takes its time, outside of any transaction.
-pub fn unlock(store: &mut Store, secret: &[u8]) -> io::Result<bool> {
-    let wrapped = store.begin()?.meta("data_key")?;
-    let Some(wrapped) = wrapped else {
-        return Ok(false);
-    };
-    store.set_sealer(Sealer::unlock(&wrapped, secret)?);
-    Ok(true)
+/// Open the database's data key with `secret` (see `seal`), or make one
+/// if it has none yet (as the first replica does, or `import`). Argon2
+/// takes its time, outside of any transaction.
+pub fn open_data_key(store: &mut Store, secret: &[u8]) -> io::Result<()> {
+    let existing = store.begin()?.meta("data_key")?;
+    if let Some(wrapped) = existing {
+        store.set_sealer(Sealer::unlock(&wrapped, secret)?);
+        return Ok(());
+    }
+    let (sealer, wrapped) = Sealer::create(secret, KdfParams::DEFAULT)?;
+    let tx = store.begin()?;
+    match tx.meta("data_key")? {
+        // another replica got there first: its key
+        Some(theirs) => {
+            drop(tx);
+            store.set_sealer(Sealer::unlock(&theirs, secret)?);
+        }
+        None => {
+            tx.set_meta("data_key", &wrapped)?;
+            tx.commit()?;
+            store.set_sealer(sealer);
+        }
+    }
+    Ok(())
 }
 
-/// A new data key for the database, sealed under `secret`: for `tx` to
-/// store (`store_data_key`), and set in `store`.
-pub fn new_data_key(store: &mut Store, secret: &[u8]) -> io::Result<Vec<u8>> {
-    let (sealer, wrapped) = Sealer::create(secret, KdfParams::DEFAULT)?;
-    store.set_sealer(sealer);
-    Ok(wrapped)
+/// Whether the database has the network's configuration.
+pub fn configured(tx: &Tx) -> io::Result<bool> {
+    Ok(tx.meta("settings")?.is_some())
+}
+
+/// Networks to suggest for a new one: a random unique local /64
+/// (RFC 4193: fd, a random 40-bit global ID, subnet 0), and a random /24 in
+/// 10.0.0.0/8.
+pub fn suggested_networks() -> Vec<String> {
+    let mut random = [0u8; 7];
+    aws_lc_rs::rand::fill(&mut random).expect("system randomness unavailable");
+    let ula = format!(
+        "fd{:02x}:{:02x}{:02x}:{:02x}{:02x}::/64",
+        random[0], random[1], random[2], random[3], random[4]
+    );
+    let ipv4 = format!("10.{}.{}.0/24", random[5], random[6]);
+    vec![ula, ipv4]
+}
+
+/// A new network: a new CA called `name` (its key made here), and settings
+/// with `url` and `networks` and the defaults otherwise, checked.
+pub fn new_network(
+    name: &str,
+    url: &str,
+    networks: Vec<String>,
+) -> io::Result<(NetworkSettings, TrustAnchor, SigningKey)> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
+        return Err(invalid(
+            "the CA's name: at most 64 characters, not empty, no control characters",
+        ));
+    }
+    let settings = NetworkSettings {
+        url: url.trim().trim_end_matches('/').to_owned(),
+        networks: networks.iter().map(|n| n.trim().to_owned()).collect(),
+        reserved: Vec::new(),
+        certificate_lifetime: default_certificate_lifetime(),
+        bundle_lifetime: default_bundle_lifetime(),
+        poll_interval: default_poll_interval(),
+        lighthouses: Vec::new(),
+        relays: Vec::new(),
+        extra_cas: Vec::new(),
+        oidc: None,
+        dns: ServerDns::default(),
+        hosts: BTreeMap::new(),
+        blocked: Vec::new(),
+    };
+    // as `weft ca` by default
+    let key = SigningKey::generate_for(crate::controlplane::sign::MLDSA65_P384)
+        .expect("a known algorithm");
+    let ca = TrustAnchor {
+        public_key: key.public_key().clone(),
+        name: Some(name.to_owned()),
+        not_after: None,
+    };
+    settings.settings(ca.clone())?;
+    Ok((settings, ca, key))
 }
 
 const CA_KEY: &[u8] = b"ca key";

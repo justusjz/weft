@@ -83,3 +83,66 @@ button.link {
 code {
   font-family: ui-monospace, monospace;
 }
+
+.muted,
+small {
+  color: var(--muted);
+}
+
+form.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 1.2em;
+}
+
+label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25em;
+}
+
+label > span,
+legend {
+  font-weight: 600;
+}
+
+input:not([type="checkbox"]) {
+  font: inherit;
+  padding: 0.4em 0.6em;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--fg);
+}
+
+fieldset {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 0.6em 1em 0.9em;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5em;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 0.6em;
+}
+
+.row input:not([type="checkbox"]) {
+  flex: 1;
+}
+
+.mono {
+  font-family: ui-monospace, monospace;
+}
+
+.error {
+  color: var(--danger);
+}
+
+button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}

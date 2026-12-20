@@ -22,8 +22,30 @@ secret). A database without the secret, e.g. a backup, doesn't give them away; w
 SQLite, the database and the secret are usually on the same machine, though, where they protect
 each other little.
 
-Until the web interface does it, the network's settings come from a configuration file, which
-`weft server import` takes into a new database once (its keys are below):
+The simplest way: start the server with an empty database, and set the network up in its web
+interface (see "The Web Interface"):
+
+```
+# the secret for the database (any text; its first line counts)
+head -c 32 /dev/urandom | base64 > /etc/weft/server.secret
+weft server run --secret-file /etc/weft/server.secret --listen '[::]:443' \
+  --tls-certificate /etc/weft/tls/fullchain.pem --tls-key /etc/weft/tls/privkey.pem \
+  --lighthouse --lighthouse-endpoint weft.example.com:4242
+# on the same machine: a link to the web interface
+weft server login --name alice
+```
+
+Until the network is set up, the server answers only its web interface, where the first page
+asks for the network's name (the CA's), the server's URL (as devices reach it) and the address
+ranges (random private ones suggested: a unique local IPv6 /64 and an IPv4 /24 in 10.0.0.0/8).
+The server makes the CA then (`mldsa65-p384`, as `weft ca` by default), and starts serving the
+network; other replicas waiting on the same database follow within seconds. The other settings
+get their defaults.
+
+Alternatively, the settings come from a configuration file, which `weft server import` takes into
+a new database once (its keys are below), e.g. to keep a CA made with `weft ca`, or for settings
+the web interface doesn't have yet (lighthouses and relays of your own, `[hosts]`, `extra_cas`,
+`[oidc]`, `[[dns.forward]]`):
 
 ```
 # the CA (asks for a passphrase to encrypt its key; put it into a file for passphrase_file)
@@ -150,24 +172,29 @@ the last entries of the audit log (`--last`, default 100).
 
 ## The Web Interface
 
-The server has a web interface at `<url>/admin` (for now, it only signs in and out; managing
-the network there comes next). Signing in takes a link from the server's own machine:
+The server has a web interface at `<url>/admin/`: for now, it sets the network up; managing it
+there comes next. It's a small app (in `web/`, built into the binary), which talks to the server's
+JSON API under `/admin/api/`. Signing in takes a link from the server's own machine:
 
 ```
 weft server login --name alice
 ```
 
-prints `https://weft.example.com/admin/login#...`, valid once, for 15 minutes. The secret part is
+prints `https://weft.example.com/admin/login#...`, valid once, for 15 minutes (before the network
+is set up, the server doesn't know its URL yet: then only the path, to open at the server's
+address). The secret part is
 after `#`, which browsers don't send, so it shows up in no proxy's log; the page sends it with a
 button (the page's only script), so a chat app's link preview doesn't use it up. The name is for
 the audit log, which records each link, sign-in and sign-out. With a container,
 `docker compose exec weft weft server login --name alice`.
 
-A sign-in starts a session: a cookie (`HttpOnly`, `SameSite=Strict`, and over HTTPS `Secure`,
-named `__Host-weft-admin`), which ends after 2 hours unused, or 12 hours at most, or when signing
-out. The database only keeps SHA-256 hashes of the links' and sessions' secrets, so a copy of it
-signs no one in. Forms carry a token of their session, and the server refuses a POST that doesn't
-come from its own origin (the `Origin` header has to match `url`).
+A sign-in starts a session: a cookie (`HttpOnly`, `SameSite=Strict`, and with TLS or behind a
+reverse proxy (`--forwarded`) `Secure`, named `__Host-weft-admin`), which ends after 2 hours
+unused, or 12 hours at most, or when signing out. The database only keeps SHA-256 hashes of the
+links' and sessions' secrets, so a copy of it signs no one in. Requests that change something
+carry a token of their session (`X-CSRF-Token`), and the server refuses a POST that doesn't come
+from its own origin (the `Origin` header has to match `url`, or before the setup, the `Host` the
+request went to).
 
 ## Signing In With OIDC
 

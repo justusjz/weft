@@ -42,7 +42,9 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
 export const get = <T>(path: string) => call<T>("GET", path);
 export const post = <T>(path: string, body: unknown = {}) => call<T>("POST", path, body);
 
+
 export interface Session {
   name: string;
   csrf: string;
+  configured: boolean;
 }

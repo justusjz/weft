@@ -43,6 +43,8 @@ pub struct Request {
     /// The `Cookie` header, and `Origin` (for the web interface).
     pub cookie: Option<String>,
     pub origin: Option<String>,
+    /// `Host`, for checking `Origin` before the server knows its URL.
+    pub host: Option<String>,
     /// `X-CSRF-Token`, which the web interface's app sends.
     pub csrf: Option<String>,
 }
@@ -310,6 +312,7 @@ fn read_request(
                     ip,
                     cookie: header("cookie").map(str::to_owned),
                     origin: header("origin").map(str::to_owned),
+                    host: header("host").map(str::to_owned),
                     csrf: header("x-csrf-token").map(str::to_owned),
                 };
                 let mut body = buffer[head..].to_vec();

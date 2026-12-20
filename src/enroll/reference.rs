@@ -112,17 +112,13 @@ pub fn import(
     let old_state = file.state.clone();
     let (network, ca, key) = file.read()?;
     let mut store = open_store(state, database)?;
-    if store.begin()?.meta("data_key")?.is_some() {
+    settings::open_data_key(&mut store, &secret)?;
+    let tx = store.begin()?;
+    if settings::configured(&tx)? {
         return Err(invalid(
             "the database has a configuration already: import only into a new one",
         ));
     }
-    let data_key = settings::new_data_key(&mut store, &secret)?;
-    let tx = store.begin()?;
-    if tx.meta("data_key")?.is_some() {
-        return Err(invalid("another import got there first"));
-    }
-    tx.set_meta("data_key", &data_key)?;
     settings::store_settings(&tx, &network, &ca)?;
     settings::store_ca(&tx, &ca, &key)?;
     let issuer = network.oidc.as_ref().map(|oidc| oidc.issuer.as_str());
@@ -241,14 +237,59 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
     crate::node::logging::init();
     let secret = settings::read_secret(&config.secret_file)?;
     let mut store = open_store(&config.state, config.database.as_deref())?;
-    let none =
-        || invalid("the database has no configuration yet: import one with weft server import");
-    if !settings::unlock(&mut store, &secret)? {
-        return Err(none());
-    }
+    settings::open_data_key(&mut store, &secret)?;
     drop(secret);
+    let tls = match (&config.tls_certificate, &config.tls_key) {
+        (Some(certificate), Some(key)) => Some(http::tls_config(&files::read(certificate)?, &{
+            files::warn_if_exposed_path(key);
+            files::read_secret(key)?
+        })?),
+        (None, None) => None,
+        _ => return Err(invalid("--tls-certificate and --tls-key go together")),
+    };
+    // browsers come over HTTPS: to us, or to the reverse proxy
+    let secure = tls.is_some() || config.forwarded;
+    let listener = TcpListener::bind(config.listen)
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", config.listen)))?;
+    let admin_listener = Listener::bind(&config.admin)
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", config.admin)))?;
+    let mut signals = Signals::new()?;
+    let (stop, stops) = bounded::<&'static str>(1);
+    let signals_handle = signals.handle();
+    thread::spawn(move || {
+        for signal in signals.forever() {
+            if let Signal::Stop(name) = signal {
+                let _ = stop.try_send(name);
+            }
+        }
+    });
+    let (jobs, http_jobs) = unbounded::<Job>();
+    let (sign_in_jobs, sign_in_requests) = unbounded::<SignInJob>();
+    let web = Web {
+        jobs,
+        sign_ins: sign_in_jobs,
+    };
+    let forwarded = config.forwarded;
+    let tls_on = tls.is_some();
+    thread::spawn(move || http::serve(listener, tls, forwarded, Arc::new(move |r| web.handle(r))));
+    let (admin_jobs, admin_requests) = unbounded::<AdminJob>();
+    thread::spawn(move || serve_admin(&admin_listener, &admin_jobs));
+    log::info!(listen:% = config.listen, tls = tls_on; "enrollment server running");
+
+    let waiting = Waiting {
+        http_jobs: &http_jobs,
+        admin_requests: &admin_requests,
+        sign_in_requests: &sign_in_requests,
+        stops: &stops,
+        secure,
+    };
+    if !waiting.wait_for_setup(&mut store)? {
+        signals_handle.close();
+        return Ok(());
+    }
+
     let tx = store.begin()?;
-    let (network, ca, key) = settings::load(&tx)?.ok_or_else(none)?;
+    let (network, ca, key) = settings::load(&tx)?.ok_or_else(|| invalid("no configuration"))?;
     tx.commit()?;
     let settings = network.settings(ca)?;
     let ca_fingerprint = key.public_key().fingerprint();
@@ -259,7 +300,6 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
     server
         .transaction(|_, tx| Users::check_issuer(tx, issuer.as_deref()))?
         .map_err(invalid)?;
-    let mut signals = Signals::new()?;
     let mut lighthouse = match config.lighthouse.take() {
         Some(lighthouse) => Some(Lighthouse::new(
             lighthouse,
@@ -268,7 +308,7 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
             now(),
         )?),
         None => {
-            // without [lighthouse] anymore: its keys on everyone's
+            // without --lighthouse anymore: its keys on everyone's
             // blocklist, its addresses free once its certificate expired
             if let Some(id) = server.managed(&lighthouse::replica_id(&config.state)?)? {
                 server.remove(id, now())?;
@@ -296,26 +336,12 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
         )?)),
         None => None,
     };
-    let tls = match (&config.tls_certificate, &config.tls_key) {
-        (Some(certificate), Some(key)) => Some(http::tls_config(&files::read(certificate)?, &{
-            files::warn_if_exposed_path(key);
-            files::read_secret(key)?
-        })?),
-        (None, None) => None,
-        _ => return Err(invalid("--tls-certificate and --tls-key go together")),
-    };
-    let listener = TcpListener::bind(config.listen)
-        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", config.listen)))?;
-    let admin_listener = Listener::bind(&config.admin)
-        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", config.admin)))?;
+    let redirect = format!("{}/oidc/callback", url.trim_end_matches('/'));
     log::info!(
         url = url.as_str(),
-        listen:% = config.listen,
-        tls = tls.is_some(),
         oidc = provider.is_some();
-        "enrollment server running"
+        "the enrollment server is serving its network"
     );
-
     if server
         .transaction(|_, tx| tx.meta("admin_signed_in"))?
         .is_none()
@@ -328,33 +354,12 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
     if let Some(lighthouse) = &mut lighthouse {
         lighthouse.start()?;
     }
-    let (stop, stops) = bounded::<&'static str>(1);
-    let signals_handle = signals.handle();
-    thread::spawn(move || {
-        for signal in signals.forever() {
-            if let Signal::Stop(name) = signal {
-                let _ = stop.try_send(name);
-            }
-        }
-    });
-
-    let (jobs, http_jobs) = unbounded::<Job>();
-    let (sign_in_jobs, sign_in_requests) = unbounded::<SignInJob>();
-    let web = Web {
-        redirect: format!("{}/oidc/callback", url.trim_end_matches('/')),
-        provider: provider.clone(),
-        jobs,
-        sign_ins: sign_in_jobs,
-    };
-    let forwarded = config.forwarded;
-    thread::spawn(move || http::serve(listener, tls, forwarded, Arc::new(move |r| web.handle(r))));
-    let (admin_jobs, admin_requests) = unbounded::<AdminJob>();
-    thread::spawn(move || serve_admin(&admin_listener, &admin_jobs));
     let signs_in = provider.is_some();
     let (checks, check_jobs) = unbounded();
     let (results, check_results) = unbounded();
-    let ticks = match provider {
+    let ticks = match &provider {
         Some(provider) => {
+            let provider = provider.clone();
             thread::spawn(move || users::checker(&provider, &check_jobs, &results));
             tick(CHECK_TICK)
         }
@@ -365,6 +370,10 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
         Some(_) => tick(CHECK_TICK),
         None => never(),
     };
+    let site = web::Site {
+        url: Some(&url),
+        secure,
+    };
     loop {
         // answers go out once what they say is stored: a server that
         // crashed after answering a Renew, say, would otherwise come back
@@ -373,7 +382,7 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
         select! {
             recv(http_jobs) -> job => {
                 let Ok((request, reply)) = job else { break };
-                let response = route(&mut server, &url, &request);
+                let response = route(&mut server, &site, &request);
                 answer = Some(Box::new(move || { let _ = reply.send(response); }));
             }
             recv(admin_requests) -> job => {
@@ -383,7 +392,13 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
             }
             recv(sign_in_requests) -> job => {
                 let Ok(job) = job else { break };
-                answer = Some(handle_sign_in(&mut server, job, now()));
+                answer = match job {
+                    SignInJob::Provider { reply } => {
+                        let found = provider.clone().map(|p| (p, redirect.clone()));
+                        Some(Box::new(move || { let _ = reply.send(found); }))
+                    }
+                    job => Some(handle_sign_in(&mut server, job, now())),
+                };
             }
             recv(check_results) -> result => {
                 let Ok((user, claim, outcome)) = result else { break };
@@ -420,9 +435,114 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
     Err(io::Error::other("the enrollment server stopped"))
 }
 
+/// The server's channels while it waits for the network to be set up.
+struct Waiting<'a> {
+    http_jobs: &'a crossbeam_channel::Receiver<Job>,
+    admin_requests: &'a crossbeam_channel::Receiver<AdminJob>,
+    sign_in_requests: &'a crossbeam_channel::Receiver<SignInJob>,
+    stops: &'a crossbeam_channel::Receiver<&'static str>,
+    secure: bool,
+}
+
+/// How often a server that waits for the setup looks whether another
+/// replica did it.
+const SETUP_TICK: Duration = Duration::from_secs(5);
+
+impl Waiting<'_> {
+    /// Until the network is set up (in the web interface, here or at
+    /// another replica), answer only the web interface's sign-in and setup:
+    /// true once it's set up, false if told to stop.
+    fn wait_for_setup(&self, store: &mut Store) -> io::Result<bool> {
+        let configured = |store: &mut Store| -> io::Result<bool> {
+            let tx = store.begin()?;
+            settings::configured(&tx)
+        };
+        if configured(store)? {
+            return Ok(true);
+        }
+        log::info!(
+            "the network isn't set up yet: weft server login --name <you> prints a link to the \
+             web interface, which sets it up"
+        );
+        let site = web::Site {
+            url: None,
+            secure: self.secure,
+        };
+        let ticks = tick(SETUP_TICK);
+        loop {
+            select! {
+                recv(self.http_jobs) -> job => {
+                    let Ok((request, reply)) = job else { break };
+                    let path = request.target.split('?').next().unwrap_or_default();
+                    let response = if path == "/admin" || path.starts_with("/admin/") {
+                        web::handle(store, &site, &request, now())
+                    } else if path.starts_with("/v1/") {
+                        let answer = crate::enroll::message::Answer::error(
+                            crate::enroll::message::ErrorCode::Internal,
+                        );
+                        Response::new(200, "application/cbor", answer.encode_with(None))
+                    } else {
+                        page(503, "Not set up yet", "<p>This server's network isn't set up yet.</p>")
+                    };
+                    let _ = reply.send(response);
+                }
+                recv(self.admin_requests) -> job => {
+                    let Ok((request, reply)) = job else { break };
+                    let response = match request {
+                        AdminRequest::Login { name } => login(store, "", &name),
+                        _ => AdminResponse::error(
+                            "the network isn't set up yet: weft server login --name <you> prints \
+                             a link to the web interface, which sets it up",
+                        ),
+                    };
+                    let _ = reply.send(response);
+                }
+                recv(self.sign_in_requests) -> job => {
+                    // only asks for the provider: there's none yet
+                    if let Ok(SignInJob::Provider { reply }) = job {
+                        let _ = reply.send(None);
+                    }
+                }
+                recv(self.stops) -> name => {
+                    log::info!(signal = name.unwrap_or("?"); "the enrollment server is stopping");
+                    return Ok(false);
+                }
+                recv(ticks) -> _ => {}
+            }
+            if configured(store)? {
+                return Ok(true);
+            }
+        }
+        Err(io::Error::other("the enrollment server stopped"))
+    }
+}
+
+/// A sign-in link for the web interface (see `web`).
+fn login(db: &mut impl web::Db, url: &str, name: &str) -> AdminResponse {
+    if !web::valid_name(name) {
+        return AdminResponse::error(format!(
+            "the name: at most {} characters, not empty, no control characters",
+            web::MAX_NAME
+        ));
+    }
+    match web::create_link(db, url, name, now()) {
+        Ok(link) => AdminResponse {
+            ok: true,
+            link: Some(link),
+            ..AdminResponse::default()
+        },
+        Err(e) => AdminResponse::error(e.to_string()),
+    }
+}
+
 /// What a connection's thread asks the server's thread while signing a
 /// user in with OIDC.
 enum SignInJob {
+    /// The network's provider, and where it sends browsers back; None
+    /// without one.
+    Provider {
+        reply: Sender<Option<(Arc<Provider>, String)>>,
+    },
     /// The browser goes to the provider for this enrollment, with this
     /// `state` and PKCE verifier: false if the enrollment is unknown.
     Begin {
@@ -461,6 +581,10 @@ enum Begun {
 fn handle_sign_in(server: &mut Server<Users>, job: SignInJob, now: u64) -> Box<dyn FnOnce()> {
     let before = now.saturating_sub(SIGN_IN_LIFETIME);
     match job {
+        // answered by the loop, which has the provider
+        SignInJob::Provider { reply } => Box::new(move || {
+            let _ = reply.send(None);
+        }),
         SignInJob::Begin {
             enrollment,
             state,
@@ -524,9 +648,6 @@ fn handle_sign_in(server: &mut Server<Users>, job: SignInJob, now: u64) -> Box<d
 /// to the provider from there; everything else goes to the server's
 /// thread.
 struct Web {
-    /// Where the provider sends the browser back.
-    redirect: String,
-    provider: Option<Arc<Provider>>,
     jobs: Sender<Job>,
     sign_ins: Sender<SignInJob>,
 }
@@ -560,23 +681,25 @@ impl Web {
                 crate::enroll::message::Answer::error(crate::enroll::message::ErrorCode::Malformed);
             return Response::new(200, "application/cbor", answer.encode_with(None));
         }
-        let Some(provider) = &self.provider else {
+        let oidc = path.starts_with("/sign-in/") || path == "/oidc/callback";
+        if request.method != "GET" || !oidc {
+            return http::ask(&self.jobs, request);
+        }
+        // the provider, if the network has one (by message: it's the server
+        // thread's)
+        let Some((provider, redirect)) =
+            ask_owner(&self.sign_ins, |reply| SignInJob::Provider { reply }).flatten()
+        else {
             return http::ask(&self.jobs, request);
         };
-        if request.method != "GET" {
-            return http::ask(&self.jobs, request);
-        }
         if let Some(id) = path.strip_prefix("/sign-in/") {
-            return self.begin(provider, id);
+            return self.begin(&provider, &redirect, id);
         }
-        if path == "/oidc/callback" {
-            return self.callback(provider, &request.target);
-        }
-        http::ask(&self.jobs, request)
+        self.callback(&provider, &redirect, &request.target)
     }
 
     /// Send the browser to the provider.
-    fn begin(&self, provider: &Provider, id: &str) -> Response {
+    fn begin(&self, provider: &Provider, redirect: &str, id: &str) -> Response {
         let Some(enrollment) = crate::enroll::message::parse_hex_bytes(id) else {
             return unknown_enrollment();
         };
@@ -601,11 +724,11 @@ impl Web {
             }
             _ => return unknown_enrollment(),
         }
-        Response::redirect(provider.authorize_url(&self.redirect, &state, &challenge))
+        Response::redirect(provider.authorize_url(redirect, &state, &challenge))
     }
 
     /// The browser is back from the provider: show the hand-back code.
-    fn callback(&self, provider: &Provider, target: &str) -> Response {
+    fn callback(&self, provider: &Provider, redirect: &str, target: &str) -> Response {
         let failed = |status, text: &str| {
             page(
                 status,
@@ -630,7 +753,7 @@ impl Web {
             );
         };
         let user = provider
-            .exchange(&code, &verifier, &self.redirect)
+            .exchange(&code, &verifier, redirect)
             .and_then(|tokens| Ok((provider.userinfo(&tokens.access)?, tokens.refresh)));
         let (info, refresh) = match user {
             Ok(user) => user,
@@ -852,22 +975,7 @@ fn administer(
                 ..AdminResponse::default()
             }
         }
-        AdminRequest::Login { name } => {
-            if !web::valid_name(&name) {
-                return AdminResponse::error(format!(
-                    "the name: at most {} characters, not empty, no control characters",
-                    web::MAX_NAME
-                ));
-            }
-            match web::create_link(server, url, &name, now()) {
-                Ok(link) => AdminResponse {
-                    ok: true,
-                    link: Some(link),
-                    ..AdminResponse::default()
-                },
-                Err(e) => AdminResponse::error(e.to_string()),
-            }
-        }
+        AdminRequest::Login { name } => login(server, url, &name),
         AdminRequest::Audit { last } => match server.audit_log(last) {
             Ok(audit) => AdminResponse {
                 ok: true,
@@ -932,10 +1040,10 @@ fn administer(
 }
 
 /// Answer an HTTP request.
-fn route(server: &mut Server<Users>, url: &str, request: &http::Request) -> Response {
+fn route(server: &mut Server<Users>, site: &web::Site, request: &http::Request) -> Response {
     let path = request.target.split('?').next().unwrap_or_default();
     if path == "/admin" || path.starts_with("/admin/") {
-        return web::handle(server, &web::Site { url }, request, now());
+        return web::handle(server, site, request, now());
     }
     if let Some(name) = path.strip_prefix("/v1/") {
         if request.method != "POST" {

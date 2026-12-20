@@ -530,7 +530,14 @@ pub fn server(args: ServerArgs) -> io::Result<()> {
         }
         ServerCommand::Login { server, name } => {
             let response = reference::admin(&server.admin()?, &AdminRequest::Login { name })?;
-            safe_println!("{}", response.link.unwrap_or_default());
+            let link = response.link.unwrap_or_default();
+            if link.starts_with('/') {
+                // before the setup, the server doesn't know its URL yet
+                eprintln!(
+                    "open this path at the server's address, e.g. https://weft.example.com{link}"
+                );
+            }
+            safe_println!("{link}");
             Ok(())
         }
         ServerCommand::Audit { server, last } => {

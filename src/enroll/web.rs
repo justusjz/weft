@@ -22,8 +22,42 @@ use crate::enroll::{
     message::percent_decode,
     reference::page,
     server::{Directory, Server},
-    store::{AdminSession, Result},
+    settings,
+    store::{AdminSession, Result, Store, StoreError, Tx},
 };
+
+/// The database, with or without the server around it: before the network
+/// is set up, there's only the store.
+pub trait Db {
+    /// Run `f` in a transaction, committed if it succeeds.
+    fn tx<T>(&mut self, f: impl FnOnce(&Tx) -> Result<T>) -> Result<T>;
+    /// Log `text`, and put it into the audit log.
+    fn note(&mut self, now: u64, text: String) -> Result<()>;
+}
+
+impl<D: Directory> Db for Server<D> {
+    fn tx<T>(&mut self, f: impl FnOnce(&Tx) -> Result<T>) -> Result<T> {
+        self.transaction(|_, tx| f(tx))
+    }
+
+    fn note(&mut self, now: u64, text: String) -> Result<()> {
+        Server::note(self, now, text)
+    }
+}
+
+impl Db for Store {
+    fn tx<T>(&mut self, f: impl FnOnce(&Tx) -> Result<T>) -> Result<T> {
+        let tx = self.begin()?;
+        let value = f(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    fn note(&mut self, now: u64, text: String) -> Result<()> {
+        log::info!(event = text.as_str(); "enrollment server");
+        self.tx(|tx| tx.audit(now, &text))
+    }
+}
 
 /// How long a sign-in link is valid.
 pub const LINK_LIFETIME: u64 = 15 * 60;
@@ -59,15 +93,11 @@ pub fn valid_name(name: &str) -> bool {
     !name.trim().is_empty() && name.len() <= MAX_NAME && !name.chars().any(char::is_control)
 }
 
-/// A sign-in link for `name`.
-pub fn create_link(
-    server: &mut Server<impl Directory>,
-    url: &str,
-    name: &str,
-    now: u64,
-) -> Result<String> {
+/// A sign-in link for `name`: below `url`, or (before the network is set
+/// up, without one) only its path.
+pub fn create_link(db: &mut impl Db, url: &str, name: &str, now: u64) -> Result<String> {
     let token = token();
-    server.transaction(|_, tx| {
+    db.tx(|tx| {
         tx.clean_admin(
             now,
             now.saturating_sub(SESSION_LIFETIME),
@@ -75,7 +105,7 @@ pub fn create_link(
         )?;
         tx.put_admin_link(&hash(&token), name, now + LINK_LIFETIME)
     })?;
-    server.note(now, format!("a sign-in link for {name} was made"))?;
+    db.note(now, format!("a sign-in link for {name} was made"))?;
     Ok(format!("{}/admin/login#{token}", url.trim_end_matches('/')))
 }
 
@@ -91,19 +121,23 @@ fn cookie_name(secure: bool) -> &'static str {
 
 /// What the web interface knows about where it is.
 pub struct Site<'a> {
-    pub url: &'a str,
+    /// The network's URL; None before it's set up.
+    pub url: Option<&'a str>,
+    /// Whether browsers reach it over HTTPS (TLS here, or at a reverse
+    /// proxy): for the cookie's `Secure` and `__Host-`.
+    pub secure: bool,
+}
+
+/// The scheme, host and port of `url`, as browsers send in `Origin`.
+fn origin(url: &str) -> &str {
+    let rest = url.split_once("://").map_or("", |(_, rest)| rest);
+    let host = rest.split('/').next().unwrap_or_default();
+    &url[..url.len() - rest.len() + host.len()]
 }
 
 impl Site<'_> {
     fn secure(&self) -> bool {
-        self.url.starts_with("https://")
-    }
-
-    /// The scheme, host and port of `url`, as browsers send in `Origin`.
-    fn origin(&self) -> &str {
-        let rest = self.url.split_once("://").map_or("", |(_, rest)| rest);
-        let host = rest.split('/').next().unwrap_or_default();
-        &self.url[..self.url.len() - rest.len() + host.len()]
+        self.secure
     }
 
     fn session_cookie(&self, token: &str) -> String {
@@ -134,9 +168,19 @@ impl Site<'_> {
             .map(|(_, value)| value)
     }
 
-    /// Whether a POST comes from our own pages.
+    /// Whether a POST comes from our own pages: from the network's URL, or
+    /// before there is one, from the host it was sent to.
     fn same_origin(&self, request: &Request) -> bool {
-        request.origin.as_deref() == Some(self.origin())
+        let Some(sender) = request.origin.as_deref() else {
+            return false;
+        };
+        match self.url {
+            Some(url) => sender == origin(url),
+            None => {
+                let sender = sender.split_once("://").map(|(_, host)| host);
+                sender.is_some() && sender == request.host.as_deref()
+            }
+        }
     }
 }
 
@@ -152,7 +196,7 @@ fn form_field(body: &[u8], name: &str) -> Option<String> {
 
 /// The session of `request`, if it has a valid one (and so, it was used).
 fn session(
-    server: &mut Server<impl Directory>,
+    db: &mut impl Db,
     site: &Site,
     request: &Request,
     now: u64,
@@ -161,7 +205,7 @@ fn session(
         return Ok(None);
     };
     let hash = hash(token);
-    server.transaction(|_, tx| {
+    db.tx(|tx| {
         let Some(mut session) = tx.admin_session(&hash)? else {
             return Ok(None);
         };
@@ -189,13 +233,8 @@ fn forbidden() -> Response {
 }
 
 /// Answer a request for `/admin` or below.
-pub fn handle(
-    server: &mut Server<impl Directory>,
-    site: &Site,
-    request: &Request,
-    now: u64,
-) -> Response {
-    match answer(server, site, request, now) {
+pub fn handle(db: &mut impl Db, site: &Site, request: &Request, now: u64) -> Response {
+    match answer(db, site, request, now) {
         Ok(response) => response,
         Err(e) => {
             log::warn!(error:% = e; "web interface: the database failed");
@@ -208,12 +247,7 @@ pub fn handle(
     }
 }
 
-fn answer(
-    server: &mut Server<impl Directory>,
-    site: &Site,
-    request: &Request,
-    now: u64,
-) -> Result<Response> {
+fn answer(db: &mut impl Db, site: &Site, request: &Request, now: u64) -> Result<Response> {
     let path = request.target.split('?').next().unwrap_or_default();
     let post = request.method == "POST";
     if !post && request.method != "GET" {
@@ -236,7 +270,7 @@ fn answer(
         }
         ("/admin/login", true) => {
             let link = form_field(&request.body, "token").unwrap_or_default();
-            let name = server.transaction(|_, tx| tx.take_admin_link(&hash(&link), now))?;
+            let name = db.tx(|tx| tx.take_admin_link(&hash(&link), now))?;
             let Some(name) = name else {
                 return Ok(page(
                     403,
@@ -255,11 +289,11 @@ fn answer(
                 created: now,
                 seen: now,
             };
-            server.transaction(|_, tx| {
+            db.tx(|tx| {
                 tx.put_admin_session(&hash(&token), &session)?;
                 tx.set_meta("admin_signed_in", &[1])
             })?;
-            server.note(
+            db.note(
                 now,
                 format!(
                     "{name} signed in to the web interface with a link (from {})",
@@ -271,7 +305,7 @@ fn answer(
             response
         }
         _ if path.starts_with("/admin/api/") => {
-            return api(server, site, request, &path["/admin/api/".len()..], now);
+            return api(db, site, request, &path["/admin/api/".len()..], now);
         }
         (_, false) => match path.strip_prefix("/admin/assets/") {
             Some(name) => asset(&format!("assets/{name}")),
@@ -324,14 +358,8 @@ fn api_error(status: u16, message: &str) -> Response {
 /// Answer a request of the JSON API (`/admin/api/<path>`): all of them for
 /// a session only, and those that change something with its CSRF token in
 /// `X-CSRF-Token` too.
-fn api(
-    server: &mut Server<impl Directory>,
-    site: &Site,
-    request: &Request,
-    path: &str,
-    now: u64,
-) -> Result<Response> {
-    let Some((hash, session)) = session(server, site, request, now)? else {
+fn api(db: &mut impl Db, site: &Site, request: &Request, path: &str, now: u64) -> Result<Response> {
+    let Some((hash, session)) = session(db, site, request, now)? else {
         return Ok(api_error(401, "not signed in"));
     };
     let post = request.method == "POST";
@@ -346,16 +374,64 @@ fn api(
         }
     }
     Ok(match (path, post) {
-        ("session", false) => json(
+        ("session", false) => {
+            let configured = db.tx(|tx| Ok(tx.meta("settings")?.is_some()))?;
+            json(
+                200,
+                &serde_json::json!({
+                    "name": session.name,
+                    "csrf": URL_SAFE_NO_PAD.encode(&session.csrf),
+                    "configured": configured,
+                }),
+            )
+        }
+        ("setup", false) => json(
             200,
-            &serde_json::json!({
-                "name": session.name,
-                "csrf": URL_SAFE_NO_PAD.encode(&session.csrf),
-            }),
+            &serde_json::json!({ "networks": settings::suggested_networks() }),
         ),
+        ("setup", true) => {
+            #[derive(serde::Deserialize)]
+            struct Setup {
+                name: String,
+                url: String,
+                networks: Vec<String>,
+            }
+            let Ok(setup) = serde_json::from_slice::<Setup>(&request.body) else {
+                return Ok(api_error(400, "malformed request"));
+            };
+            let (network, ca, key) =
+                match settings::new_network(&setup.name, &setup.url, setup.networks) {
+                    Ok(new) => new,
+                    Err(e) => return Ok(api_error(400, &e.to_string())),
+                };
+            let done = db.tx(|tx| {
+                if tx.meta("settings")?.is_some() {
+                    return Ok(false);
+                }
+                let failed = |e: std::io::Error| StoreError(e.to_string());
+                settings::store_settings(tx, &network, &ca).map_err(failed)?;
+                settings::store_ca(tx, &ca, &key).map_err(failed)?;
+                Ok(true)
+            })?;
+            if !done {
+                return Ok(api_error(409, "the network is set up already"));
+            }
+            db.note(
+                now,
+                format!(
+                    "{} set the network up: CA {:?} (fingerprint {}), URL {}, networks {}",
+                    session.name,
+                    ca.name.as_deref().unwrap_or_default(),
+                    crate::enroll::message::hex(&ca.public_key.fingerprint()),
+                    network.url,
+                    network.networks.join(", ")
+                ),
+            )?;
+            json(200, &serde_json::json!({}))
+        }
         ("logout", true) => {
-            server.transaction(|_, tx| tx.delete_admin_session(&hash))?;
-            server.note(
+            db.tx(|tx| tx.delete_admin_session(&hash))?;
+            db.note(
                 now,
                 format!("{} signed out of the web interface", session.name),
             )?;
@@ -382,8 +458,30 @@ mod tests {
             ),
             ("http://127.0.0.1:8080", "http://127.0.0.1:8080"),
         ] {
-            assert_eq!(Site { url }.origin(), origin);
+            assert_eq!(super::origin(url), origin);
         }
+    }
+
+    #[test]
+    fn origins_before_the_setup() {
+        let site = Site {
+            url: None,
+            secure: true,
+        };
+        let mut request = request("POST", "/admin/login", "", None);
+        request.host = Some("weft.example.com:8443".into());
+        for (origin, same) in [
+            (Some("https://weft.example.com:8443"), true),
+            (Some("https://evil.example"), false),
+            (Some("https://weft.example.com"), false),
+            (None, false),
+        ] {
+            request.origin = origin.map(str::to_owned);
+            assert_eq!(site.same_origin(&request), same, "{origin:?}");
+        }
+        request.origin = Some("https://weft.example.com:8443".into());
+        request.host = None;
+        assert!(!site.same_origin(&request));
     }
 
     #[test]
@@ -411,6 +509,7 @@ mod tests {
             ip: "192.0.2.9".parse().unwrap(),
             cookie: cookie.map(str::to_owned),
             origin: Some(URL.into()),
+            host: Some("weft.example.com".into()),
             csrf: None,
         }
     }
@@ -430,7 +529,10 @@ mod tests {
     #[test]
     fn sign_in_and_out() {
         let (mut server, _) = crate::enroll::server::tests::server();
-        let site = Site { url: URL };
+        let site = Site {
+            url: Some(URL),
+            secure: true,
+        };
         let link = create_link(&mut server, URL, "alice", 1000).unwrap();
         let token = link
             .strip_prefix("https://weft.example.com/admin/login#")
@@ -513,7 +615,10 @@ mod tests {
     #[test]
     fn serves_the_app() {
         let (mut server, _) = crate::enroll::server::tests::server();
-        let site = Site { url: URL };
+        let site = Site {
+            url: Some(URL),
+            secure: true,
+        };
         let get = |server: &mut Server<_>, path: &str| {
             handle(server, &site, &request("GET", path, "", None), 1000)
         };
@@ -541,7 +646,10 @@ mod tests {
     #[test]
     fn links_and_sessions_expire() {
         let (mut server, _) = crate::enroll::server::tests::server();
-        let site = Site { url: URL };
+        let site = Site {
+            url: Some(URL),
+            secure: true,
+        };
         let token = |link: String| link.rsplit('#').next().unwrap().to_owned();
         let old = token(create_link(&mut server, URL, "alice", 1000).unwrap());
         let login = |t: &str| request("POST", "/admin/login", &format!("token={t}"), None);
