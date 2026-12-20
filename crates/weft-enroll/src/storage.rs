@@ -179,6 +179,30 @@ pub struct Holder {
     pub keys: Vec<(Fingerprint, u64)>,
 }
 
+/// What a request reads first, of its key (see `Transaction::key_state`).
+#[derive(Clone, Debug)]
+pub struct KeyState {
+    /// The nonces seen with it (`Transaction::nonces`).
+    pub nonces: Vec<Vec<u8>>,
+    /// Its use (`Transaction::key_use`), and the device it belongs to.
+    pub key_use: Option<KeyUse>,
+    pub device: Option<Device>,
+    /// The network generation (`Transaction::generation`).
+    pub generation: u64,
+}
+
+/// What a new bundle needs besides its device (see
+/// `Transaction::bundle_inputs`).
+#[derive(Clone, Debug)]
+pub struct BundleInputs {
+    /// `Transaction::managed`.
+    pub managed: Vec<(DeviceId, Device)>,
+    /// `Transaction::revoked_keys`.
+    pub revoked: Vec<(Fingerprint, DeviceId, u64)>,
+    /// `Transaction::removed_keys`.
+    pub removed: Vec<(Fingerprint, u64)>,
+}
+
 /// A database for the server.
 pub trait Storage {
     type Tx<'a>: Transaction
@@ -310,8 +334,25 @@ pub trait Transaction {
     fn add_nonce(&self, fingerprint: &Fingerprint, nonce: &[u8], now: u64) -> Result<()>;
 
     /// Forget pending enrollments started before `started`, and nonces
-    /// seen before `seen`.
+    /// seen before `seen` (see `Server::maintain`).
     fn clean(&self, started: u64, seen: u64) -> Result<()>;
+
+    // coarser reads: what the server reads together, for databases with
+    // round trips (a remote one), which can get them in one query. The
+    // defaults call the methods above.
+
+    /// What every request reads first: `fingerprint`'s nonces, its use,
+    /// the device it belongs to, and the generation.
+    fn key_state(&self, fingerprint: &Fingerprint) -> Result<KeyState> {
+        key_state(self, fingerprint)
+    }
+
+    /// What every new bundle needs besides its device: the managed
+    /// devices, the revoked keys in effect at `now`, and removed devices'
+    /// keys.
+    fn bundle_inputs(&self, now: u64) -> Result<BundleInputs> {
+        bundle_inputs(self, now)
+    }
 
     // the audit log
 
@@ -319,6 +360,30 @@ pub trait Transaction {
     fn audit(&self, at: u64, text: &str) -> Result<()>;
     /// The last `limit` entries, oldest first.
     fn audit_log(&self, limit: usize) -> Result<Vec<(u64, String)>>;
+}
+
+/// `Transaction::key_state`, from the finer methods.
+pub fn key_state<T: Transaction + ?Sized>(tx: &T, fingerprint: &Fingerprint) -> Result<KeyState> {
+    let key_use = tx.key_use(fingerprint)?;
+    let device = match key_use {
+        Some(KeyUse::Current(id) | KeyUse::Replaced(id)) => tx.device(&id)?,
+        None => None,
+    };
+    Ok(KeyState {
+        nonces: tx.nonces(fingerprint)?,
+        key_use,
+        device,
+        generation: tx.generation()?,
+    })
+}
+
+/// `Transaction::bundle_inputs`, from the finer methods.
+pub fn bundle_inputs<T: Transaction + ?Sized>(tx: &T, now: u64) -> Result<BundleInputs> {
+    Ok(BundleInputs {
+        managed: tx.managed()?,
+        revoked: tx.revoked_keys(now)?,
+        removed: tx.removed_keys()?,
+    })
 }
 
 /// A `Storage` in memory: for tests, and as an example. A transaction
@@ -354,7 +419,8 @@ impl MemoryStorage {
     }
 
     /// How many calls of `Transaction` methods (but `commit`) its
-    /// transactions had so far: what a database would get as queries.
+    /// transactions had so far: what a database would get as queries (its
+    /// own `key_state` and `bundle_inputs` count as one each).
     pub fn calls(&self) -> usize {
         self.calls.get()
     }
@@ -393,6 +459,14 @@ impl MemoryTx<'_> {
     /// How many nonces there are (for tests).
     pub fn count_nonces(&self) -> Result<usize> {
         Ok(self.contents.borrow().nonces.len())
+    }
+
+    /// `f`, counted as one call (as a database does it in one query).
+    fn one_call<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let calls = self.storage.calls.get();
+        let result = f();
+        self.storage.calls.set(calls + 1);
+        result
     }
 
     fn with<T>(&self, f: impl FnOnce(&mut Contents) -> T) -> Result<T> {
@@ -588,6 +662,17 @@ impl Transaction for MemoryTx<'_> {
                 .map(|(_, nonce)| nonce.clone())
                 .collect()
         })
+    }
+
+    // in one call, like a database with round trips: so that
+    // `MemoryStorage::calls` counts those
+
+    fn key_state(&self, fingerprint: &Fingerprint) -> Result<KeyState> {
+        self.one_call(|| key_state(self, fingerprint))
+    }
+
+    fn bundle_inputs(&self, now: u64) -> Result<BundleInputs> {
+        self.one_call(|| bundle_inputs(self, now))
     }
 
     fn add_nonce(&self, fingerprint: &Fingerprint, nonce: &[u8], now: u64) -> Result<()> {
@@ -858,6 +943,23 @@ pub fn conformance<S: Storage>(mut open: impl FnMut() -> S) {
     assert_eq!(tx.nonces(&key2.fingerprint()).unwrap(), [b"n1".to_vec()]);
     assert!(tx.pending(b"p4").unwrap().is_none());
     assert!(tx.pending(b"p5").unwrap().is_some());
+
+    // the coarser reads: what the finer ones say
+    tx.add_nonce(&key, b"n3", 300).unwrap();
+    let state = tx.key_state(&key).unwrap();
+    assert_eq!(state.key_use, Some(KeyUse::Replaced(a)));
+    assert!(same(
+        &state.device.unwrap(),
+        &tx.device(&a).unwrap().unwrap()
+    ));
+    assert_eq!(state.nonces, tx.nonces(&key).unwrap());
+    assert_eq!(state.generation, tx.generation().unwrap());
+    let unknown = tx.key_state(&[9; 32]).unwrap();
+    assert!(unknown.key_use.is_none() && unknown.device.is_none() && unknown.nonces.is_empty());
+    let inputs = tx.bundle_inputs(250).unwrap();
+    assert_eq!(ids(inputs.managed), ids(tx.managed().unwrap()));
+    assert_eq!(inputs.revoked, tx.revoked_keys(250).unwrap());
+    assert_eq!(inputs.removed, tx.removed_keys().unwrap());
 
     // the audit log: the last ones, oldest first
     for (at, text) in [(1, "one"), (2, "two"), (2, "three")] {

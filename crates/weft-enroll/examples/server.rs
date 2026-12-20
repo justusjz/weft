@@ -116,5 +116,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
     for device in server.devices()? {
         println!("device {}: {:?}", device.name, device.addresses);
     }
+    // and every minute or so, upkeep
+    server.maintain(now)?;
     Ok(())
 }

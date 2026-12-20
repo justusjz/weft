@@ -26,7 +26,10 @@ use super::{
     },
     prefix::{Prefix, to_mapped},
     sign::{PublicKey, SigningKey},
-    storage::{Device, KeyUse, Kind, Pending, Result, SignIn, Storage, StoreError, Transaction},
+    storage::{
+        BundleInputs, Device, KeyUse, Kind, Pending, Result, SignIn, Storage, StoreError,
+        Transaction,
+    },
     text::escaped,
     zones,
 };
@@ -288,9 +291,6 @@ pub struct Server<D, S> {
     ca: SigningKey,
     directory: D,
     store: S,
-    /// When expired nonces and pending enrollments were last dropped (at
-    /// most once a second, not on every request).
-    cleaned: u64,
     /// The last bundle couldn't be issued (beyond the limits): logged.
     too_large: bool,
     challenges: Challenges,
@@ -366,14 +366,13 @@ fn random<const N: usize>() -> [u8; N] {
 }
 
 /// One transaction's view of the server (see `Server::op`). What it
-/// changes outside the database (`cleaned`, `too_large`, the log) takes
+/// changes outside the database (`too_large`, the log) takes
 /// effect once the transaction commits.
 struct Op<'a, D, T> {
     settings: &'a Settings,
     ca: &'a SigningKey,
     directory: &'a mut D,
     tx: &'a T,
-    cleaned: u64,
     too_large: bool,
     /// Lines for the log, written once committed (a transaction that
     /// conflicted didn't do what they say).
@@ -381,7 +380,12 @@ struct Op<'a, D, T> {
     challenges: &'a Challenges,
     /// The network generation, once read (see `Op::generation`).
     generation: Option<u64>,
-    /// The request's key belongs to a device (see `current`).
+    /// The request's key's use when it came (see `KeyState`), and the
+    /// device it belongs to, until `current` takes it.
+    key_use: Option<KeyUse>,
+    key_device: Option<Device>,
+    /// The request's key belongs to a device: it did when the request
+    /// came, or the request enrolled one with it.
     key_known: bool,
 }
 
@@ -415,7 +419,6 @@ where
             ca,
             directory,
             store,
-            cleaned: 0,
             too_large: false,
             challenges: Challenges {
                 key: aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, &key),
@@ -452,17 +455,17 @@ where
             ca: &self.ca,
             directory: &mut self.directory,
             tx: &tx,
-            cleaned: self.cleaned,
             too_large: self.too_large,
             log: Vec::new(),
             challenges: &self.challenges,
             generation: None,
+            key_use: None,
+            key_device: None,
             key_known: false,
         };
         let result = f(&mut op)?;
-        let (cleaned, too_large, log) = (op.cleaned, op.too_large, op.log);
+        let (too_large, log) = (op.too_large, op.log);
         tx.commit()?;
-        self.cleaned = cleaned;
         self.too_large = too_large;
         for text in log {
             log::info!(event = text.as_str(); "enrollment server");
@@ -700,10 +703,19 @@ where
         })
     }
 
-    /// Every device's next bundle, once revoked keys (see `change_groups`)
-    /// take effect: they're in the blocklist from then on.
-    pub fn apply_revocations(&mut self, now: u64) -> Result<()> {
+    /// Upkeep: call it every minute or so (the reference server does).
+    /// It forgets expired pending enrollments and nonces (requests don't,
+    /// to keep their transactions small), and once revoked keys take
+    /// effect (see `set_groups`), it makes every bundle stale: they're in
+    /// the blocklist from then on. Without it, expired pending
+    /// enrollments pile up until new ones get `busy`, and devices whose
+    /// groups changed stay in the network with the old ones.
+    pub fn maintain(&mut self, now: u64) -> Result<()> {
         self.op(|op| {
+            op.tx.clean(
+                now.saturating_sub(PENDING_LIFETIME),
+                now.saturating_sub(NONCE_LIFETIME),
+            )?;
             let applied = op
                 .tx
                 .meta("revocations_applied")?
@@ -928,29 +940,27 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
                 retry_after: None,
             });
         }
-        if ctx.now != self.cleaned {
-            self.cleaned = ctx.now;
-            self.tx.clean(
-                ctx.now.saturating_sub(PENDING_LIFETIME),
-                ctx.now.saturating_sub(NONCE_LIFETIME),
-            )?;
-        }
         let fingerprint = request.key.fingerprint();
-        let seen = self.tx.nonces(&fingerprint)?;
-        if seen.iter().any(|nonce| nonce[..] == request.nonce[..]) {
+        let state = self.tx.key_state(&fingerprint)?;
+        self.generation = Some(state.generation);
+        if state
+            .nonces
+            .iter()
+            .any(|nonce| nonce[..] == request.nonce[..])
+        {
             return Ok(Answer::error(ErrorCode::Replayed));
         }
-        if seen.len() >= MAX_NONCES_PER_KEY {
+        if state.nonces.len() >= MAX_NONCES_PER_KEY {
             return Ok(busy("too many requests"));
         }
+        self.key_use = state.key_use;
+        self.key_device = state.device;
+        self.key_known = state.key_use.is_some();
         let answer = self.dispatch(&request, ctx)?;
         // remembered once the key is known (a device's, or a pending
         // enrollment's, possibly this one's): requests from keys that stay
         // unknown take no space, and replaying them does nothing
-        if self.key_known
-            || self.tx.key_use(&fingerprint)?.is_some()
-            || self.tx.has_pending(&request.key)?
-        {
+        if self.key_known || self.tx.has_pending(&request.key)? {
             self.tx.add_nonce(&fingerprint, &request.nonce, ctx.now)?;
         }
         Ok(answer)
@@ -981,7 +991,7 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         ctx: &Context,
     ) -> Result<Answer> {
         // a key is only ever used for one device
-        if self.tx.key_use(&request.key.fingerprint())?.is_some() {
+        if self.key_use.is_some() {
             return Ok(Answer::error(ErrorCode::Malformed));
         }
         // the device chose them, and they end up in certificates, on
@@ -1039,6 +1049,7 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
             // used up only once it worked
             return match id {
                 Some(id) => {
+                    self.key_known = true;
                     self.tx.delete_code(code)?;
                     let text = match &grant.user {
                         Some(user) => format!(
@@ -1108,10 +1119,12 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         code: Option<&str>,
         ctx: &Context,
     ) -> Result<Answer> {
+        // (expired ones stay until `maintain` drops them)
         let Some(mut pending) = self
             .tx
             .pending(enrollment)?
             .filter(|p| p.key == request.key)
+            .filter(|p| ctx.now.saturating_sub(p.started) <= PENDING_LIFETIME)
         else {
             return Ok(Answer::error(ErrorCode::Expired));
         };
@@ -1140,10 +1153,9 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         self.tx.delete_pending(enrollment)?;
         let user = pending.sign_in.unwrap().user;
         match pending.kind {
-            // a key is only ever used for one device
-            Kind::New { .. } if self.tx.key_use(&pending.key.fingerprint())?.is_some() => {
-                Ok(Answer::error(ErrorCode::Malformed))
-            }
+            // a key is only ever used for one device (the pending
+            // enrollment's is the request's)
+            Kind::New { .. } if self.key_use.is_some() => Ok(Answer::error(ErrorCode::Malformed)),
             Kind::New { name, platform } => {
                 let user_id = user.id.clone();
                 // one user can't take all of the network's addresses
@@ -1179,6 +1191,7 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
                 else {
                     return Ok(Answer::error(ErrorCode::Internal));
                 };
+                self.key_known = true;
                 self.log(
                     ctx.now,
                     format!("{} enrolled {name} ({platform})", user.display),
@@ -1237,13 +1250,15 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         request: &Request,
         ctx: &Context,
     ) -> Result<std::result::Result<(DeviceId, Device), Answer>> {
-        let key_use = self.tx.key_use(&request.key.fingerprint())?;
+        let key_use = self.key_use;
         let id = match key_use {
             None => return Ok(Err(Answer::error(ErrorCode::Unknown))),
             Some(KeyUse::Current(id) | KeyUse::Replaced(id)) => id,
         };
-        self.key_known = true;
-        let device = self.device(&id)?;
+        let device = match self.key_device.take() {
+            Some(device) => device,
+            None => self.device(&id)?,
+        };
         // a replica's own node never asks: its keys are only in the
         // replica's process (and its state directory), so a request with
         // one comes from wherever they leaked to, e.g. the lighthouse's
@@ -1799,8 +1814,9 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
             }
         }
         // not its own revoked keys: it renews, and has the new one
-        let blocked = self.blocklist_for(now, Some(id))?;
-        let (lighthouses, relays, hosts) = self.lighthouses()?;
+        let inputs = self.tx.bundle_inputs(now)?;
+        let blocked = self.blocklist_for(&inputs, now, Some(id));
+        let (lighthouses, relays, hosts) = self.lighthouses(inputs.managed);
         let serial = device.bundle.as_ref().map_or(1, |b| b.bundle().serial + 1);
         let network = (!device.removed).then(|| Network {
             certificate: device.certificate.clone(),
@@ -1858,11 +1874,14 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
     /// The lighthouses, relays and hosts bundles list: the configured
     /// ones, and every replica's own node.
     #[allow(clippy::type_complexity)]
-    fn lighthouses(&self) -> Result<(Vec<Ipv6Addr>, Vec<Ipv6Addr>, Vec<(Ipv6Addr, Vec<String>)>)> {
+    fn lighthouses(
+        &self,
+        managed: Vec<(DeviceId, Device)>,
+    ) -> (Vec<Ipv6Addr>, Vec<Ipv6Addr>, Vec<(Ipv6Addr, Vec<String>)>) {
         let mut lighthouses = self.settings.lighthouses.clone();
         let mut relays = self.settings.relays.clone();
         let mut hosts = self.settings.hosts.clone();
-        for (_, node) in self.tx.managed()? {
+        for (_, node) in managed {
             let address = to_mapped(node.addresses[0].addr());
             lighthouses.push(address);
             if node.relay {
@@ -1873,19 +1892,25 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
                 hosts.push((address, vec![endpoint]));
             }
         }
-        Ok((lighthouses, relays, hosts))
+        (lighthouses, relays, hosts)
     }
 
     /// The configured entries, and the keys of removed devices whose
     /// certificates haven't expired yet.
     fn blocklist(&self, now: u64) -> Result<Vec<BlockedEntry>> {
-        self.blocklist_for(now, None)
+        let inputs = self.tx.bundle_inputs(now)?;
+        Ok(self.blocklist_for(&inputs, now, None))
     }
 
     /// The blocklist, for `device`'s bundle: without its own revoked keys.
-    fn blocklist_for(&self, now: u64, device: Option<DeviceId>) -> Result<Vec<BlockedEntry>> {
+    fn blocklist_for(
+        &self,
+        inputs: &BundleInputs,
+        now: u64,
+        device: Option<DeviceId>,
+    ) -> Vec<BlockedEntry> {
         let mut entries = self.settings.blocked.clone();
-        for (fingerprint, owner, not_after) in self.tx.revoked_keys(now)? {
+        for &(fingerprint, owner, not_after) in &inputs.revoked {
             if Some(owner) != device {
                 entries.push(BlockedEntry {
                     what: Blocked::Key(fingerprint),
@@ -1893,7 +1918,7 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
                 });
             }
         }
-        for (fingerprint, not_after) in self.tx.removed_keys()? {
+        for &(fingerprint, not_after) in &inputs.removed {
             if not_after >= now {
                 entries.push(BlockedEntry {
                     what: Blocked::Key(fingerprint),
@@ -1901,7 +1926,7 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
                 });
             }
         }
-        Ok(entries)
+        entries
     }
 }
 
@@ -2459,11 +2484,11 @@ mod tests {
         assert!(network.renew_after > 220 + 86400);
 
         // the old key: not blocked yet
-        server.apply_revocations(300).unwrap();
+        server.maintain(300).unwrap();
         assert!(!blocks(&current_bundle(&mut server, &other, 300), &key));
         // a poll interval after the change, for everyone but the device
         // itself
-        server.apply_revocations(200 + 3600).unwrap();
+        server.maintain(200 + 3600).unwrap();
         assert!(blocks(&current_bundle(&mut server, &other, 3900), &key));
         assert!(!blocks(&current_bundle(&mut server, &new_key, 3900), &key));
 
@@ -2993,6 +3018,7 @@ mod tests {
             Answer::Pending { .. }
         ));
         let later = 101 + PENDING_LIFETIME;
+        server.maintain(later).unwrap();
         assert!(matches!(
             send(
                 &mut server,
@@ -3038,6 +3064,7 @@ mod tests {
         assert!(!busy(&answer), "{answer:?}");
         // and the attacker's own limit ends with its nonces' lifetime
         let later = 131 + NONCE_LIFETIME;
+        server.maintain(later).unwrap();
         let answer = send(&mut server, &attacker, None, config, later);
         assert!(!busy(&answer), "{answer:?}");
     }
@@ -3677,7 +3704,7 @@ mod tests {
         };
         let (answer, renewal) = calls(&mut server, &key, Some(&new_key), renew, 400);
         assert!(matches!(answer, Answer::Ok { .. }));
-        assert_eq!((enroll, unchanged, changed, renewal), (19, 6, 10, 14));
+        assert_eq!((enroll, unchanged, changed, renewal), (13, 2, 4, 8));
     }
 
     /// A transaction that conflicts runs again, and the client only gets

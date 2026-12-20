@@ -368,7 +368,7 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
 
     // revoked keys taking effect (see `Server::set_groups`), and the
     // lighthouse's renewal (after the loop's step)
-    let revocation_ticks = tick(CHECK_TICK);
+    let maintenance_ticks = tick(CHECK_TICK);
     let site = web::Site {
         url: Some(&url),
         secure,
@@ -415,7 +415,7 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
                 // the lighthouse stops when it's dropped
                 return Ok(());
             }
-            recv(revocation_ticks) -> _ => server.apply_revocations(now())?,
+            recv(maintenance_ticks) -> _ => server.maintain(now())?,
             recv(ticks) -> _ => {
                 for job in server.transaction(|users, tx| users.due(tx, now()))? {
                     let _ = checks.send(job);

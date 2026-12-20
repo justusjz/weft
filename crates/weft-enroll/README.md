@@ -69,8 +69,10 @@ replicas) work together: give each worker its own.
   fine); `invite` makes the `weft://enroll?...` link with or without a code.
 - `devices`, `set_groups`, `remove`, `require_reauth` (a user has to sign in again on all of
   their devices, e.g. when the identity provider says so), `audit_log`, `note`.
-- Call `apply_revocations` regularly (the reference server: every minute): the old keys of
-  devices whose groups changed go into every bundle's blocklist once they're due.
+- Call `maintain` every minute or so (the reference server does): it forgets expired pending
+  enrollments and nonces (requests don't, to keep their transactions small and free of
+  conflicts), and puts the old keys of devices whose groups changed into every bundle's
+  blocklist once they're due. Once per minute across all replicas is enough; more is harmless.
 - `transaction` runs a closure with the directory in one of the storage's transactions.
 - Settings changes: `set_settings`. If anything bundles carry changed (URL, CAs, lighthouses,
   relays, hosts, blocklist entries, split DNS, poll interval), every device gets a new bundle at
@@ -92,6 +94,14 @@ answers `busy`, which devices retry after 2 seconds. Only for errors that certai
 nothing: a commit with an unknown outcome (a lost connection) is an ordinary `StoreError::new`.
 The `Directory` and closures passed to `Server::transaction` may run more than once for that
 reason.
+
+Each `Transaction` method is a query, and against a remote database a round trip. The server
+keeps them few (`MemoryStorage::calls` counts them, and a test pins the numbers): two for an
+unchanged poll (`key_state`, `add_nonce`), four for a poll with a new bundle (`bundle_inputs`
+and `put_device` too), eight for a renewal, plus `begin` and `commit`, and whatever the
+`Directory` reads. That's with a storage that implements the coarser reads `key_state` and
+`bundle_inputs` itself, in one query each; their defaults call the finer methods (four and three
+calls).
 
 `storage::MemoryStorage` keeps everything in memory (for tests, and as an example); Weft keeps
 it in SQLite (`src/enroll/store.rs` in the Weft repository, with the feature `rusqlite` for its
