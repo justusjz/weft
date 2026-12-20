@@ -18,6 +18,9 @@ use std::{net::IpAddr, path::Path, time::Duration};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use zeroize::Zeroizing;
 
+pub use crate::weft_enroll::storage::{
+    Device, Holder, KeyUse, Kind, Pending, Result, SignIn, Storage, StoreError, Transaction,
+};
 use crate::{
     controlplane::{
         cert::Certificate,
@@ -31,31 +34,13 @@ use crate::{
     util::{cbor::Value, prefix::Prefix},
 };
 
-/// Something went wrong with the database (or a row in it is malformed).
-#[derive(Debug)]
-pub struct StoreError(pub String);
+/// The enrollment server (weft-enroll's), on this database.
+pub type Server<D> = crate::weft_enroll::server::Server<D, Store>;
 
-impl std::fmt::Display for StoreError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "database: {}", self.0)
-    }
-}
-
-impl std::error::Error for StoreError {}
-
-impl From<rusqlite::Error> for StoreError {
-    fn from(e: rusqlite::Error) -> StoreError {
-        StoreError(e.to_string())
-    }
-}
-
-impl From<StoreError> for std::io::Error {
-    fn from(e: StoreError) -> std::io::Error {
-        std::io::Error::other(e.to_string())
-    }
-}
-
-pub type Result<T> = std::result::Result<T, StoreError>;
+/// A `Directory` for it: one that checks users in this database's
+/// transactions.
+pub trait Directory: for<'a> crate::weft_enroll::server::Directory<Tx<'a>> {}
+impl<D: for<'a> crate::weft_enroll::server::Directory<Tx<'a>>> Directory for D {}
 
 fn malformed(what: &str) -> StoreError {
     StoreError(format!("malformed {what}"))
@@ -250,7 +235,9 @@ impl Store {
         tx.commit()?;
         Ok(Store { conn, sealer: None })
     }
+}
 
+impl Store {
     /// A transaction: everything in it happens at once, or (dropped
     /// without `commit`) not at all.
     pub fn begin(&mut self) -> Result<Tx<'_>> {
@@ -259,6 +246,14 @@ impl Store {
                 .transaction_with_behavior(TransactionBehavior::Immediate)?,
             self.sealer.as_ref(),
         ))
+    }
+}
+
+impl Storage for Store {
+    type Tx<'a> = Tx<'a>;
+
+    fn begin(&mut self) -> Result<Tx<'_>> {
+        Store::begin(self)
     }
 }
 
@@ -279,72 +274,6 @@ fn set_meta(conn: &Connection, name: &str, value: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// A device, as the server keeps it.
-#[derive(Clone)]
-pub struct Device {
-    pub name: String,
-    pub platform: String,
-    pub user: Option<String>,
-    pub addresses: Vec<Prefix>,
-    pub groups: Vec<String>,
-    pub key: PublicKey,
-    pub certificate: Certificate,
-    /// Every key the device had, and until when its certificate was valid.
-    pub keys: Vec<(Fingerprint, u64)>,
-    /// The last renewal: the replaced key, and the new one.
-    pub renewal: Option<(Fingerprint, Fingerprint)>,
-    /// When it was (unknown in a state from before this was kept).
-    pub renewed_at: Option<u64>,
-    pub bundle: Option<SignedBundle>,
-    /// The network generation of its bundle.
-    pub generation: u64,
-    /// The bundle needs to be issued again (e.g. a new notice).
-    pub dirty: bool,
-    pub notices: Vec<Notice>,
-    pub next_notice: u64,
-    pub removed: bool,
-    pub reauth: bool,
-    /// The server's own node (a replica's lighthouse): the server issues
-    /// its certificates itself, and refuses the protocol's requests with
-    /// its keys (see `Server::create_managed`).
-    pub managed: bool,
-    /// For a managed device: the replica that runs it, where devices
-    /// reach it (`[hosts]`), and whether it relays for them.
-    pub replica: Option<String>,
-    pub endpoint: Option<String>,
-    pub relay: bool,
-    /// Its groups changed: it's asked to renew now (see `renew_after` in
-    /// its bundle), for a certificate with the new ones.
-    pub renew_requested: bool,
-}
-
-pub enum Kind {
-    New { name: String, platform: String },
-    Reauth(DeviceId),
-}
-
-pub struct Pending {
-    pub kind: Kind,
-    pub key: PublicKey,
-    pub started: u64,
-    pub ip: Option<IpAddr>,
-    pub sign_in: Option<SignIn>,
-    pub tries: u32,
-}
-
-pub struct SignIn {
-    pub user: User,
-    pub code: String,
-    pub expires: u64,
-}
-
-/// Who a key belongs to.
-#[derive(Clone, Copy)]
-pub enum KeyUse {
-    Current(DeviceId),
-    Replaced(DeviceId),
-}
-
 /// A user signed in with OIDC (see `users`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UserRecord {
@@ -358,13 +287,6 @@ pub struct UserRecord {
     /// its outcome counts, not one of a check from before the user signed
     /// in again (whose refresh token is stale).
     pub claim: Option<(u64, u64)>,
-}
-
-/// What `taken` needs of a device.
-pub struct Holder {
-    pub addresses: Vec<Prefix>,
-    pub removed: bool,
-    pub keys: Vec<(Fingerprint, u64)>,
 }
 
 fn int(value: u64) -> i64 {
@@ -545,10 +467,6 @@ fn device_row(row: &Row, skip: usize) -> rusqlite::Result<Result<Device>> {
 pub struct Tx<'c>(rusqlite::Transaction<'c>, Option<&'c Sealer>);
 
 impl Tx<'_> {
-    pub fn commit(self) -> Result<()> {
-        Ok(self.0.commit()?)
-    }
-
     /// The data key (see `Store::set_sealer`).
     pub fn sealer(&self) -> Result<&Sealer> {
         self.1
@@ -558,36 +476,24 @@ impl Tx<'_> {
     fn refresh_purpose(id: &str) -> Vec<u8> {
         [b"oidc refresh token\0".as_slice(), id.as_bytes()].concat()
     }
+}
 
-    pub fn meta(&self, name: &str) -> Result<Option<Vec<u8>>> {
+impl Transaction for Tx<'_> {
+    fn commit(self) -> Result<()> {
+        Ok(self.0.commit()?)
+    }
+
+    fn meta(&self, name: &str) -> Result<Option<Vec<u8>>> {
         get_meta(&self.0, name)
     }
 
-    pub fn set_meta(&self, name: &str, value: &[u8]) -> Result<()> {
+    fn set_meta(&self, name: &str, value: &[u8]) -> Result<()> {
         set_meta(&self.0, name, value)
-    }
-
-    /// Increases whenever every device needs a new bundle.
-    pub fn generation(&self) -> Result<u64> {
-        Ok(self
-            .meta("generation")?
-            .map(|v| v.try_into().map(u64::from_be_bytes))
-            .transpose()
-            .map_err(|_| malformed("generation"))?
-            .unwrap_or(0))
-    }
-
-    pub fn set_generation(&self, generation: u64) -> Result<()> {
-        self.set_meta("generation", &generation.to_be_bytes())
-    }
-
-    pub fn bump_generation(&self) -> Result<()> {
-        self.set_generation(self.generation()? + 1)
     }
 
     // devices
 
-    pub fn device(&self, id: &DeviceId) -> Result<Option<Device>> {
+    fn device(&self, id: &DeviceId) -> Result<Option<Device>> {
         self.0
             .query_row(
                 &format!("SELECT {DEVICE_COLUMNS} FROM devices WHERE id = ?1"),
@@ -599,7 +505,7 @@ impl Tx<'_> {
     }
 
     /// Insert or replace a device.
-    pub fn put_device(&self, id: &DeviceId, d: &Device) -> Result<()> {
+    fn put_device(&self, id: &DeviceId, d: &Device) -> Result<()> {
         let renewal = d.renewal.map(|(old, new)| [old, new].concat());
         self.0.execute(
             &format!(
@@ -636,7 +542,7 @@ impl Tx<'_> {
     }
 
     /// Every device, in the order of their IDs.
-    pub fn devices(&self) -> Result<Vec<(DeviceId, Device)>> {
+    fn devices(&self) -> Result<Vec<(DeviceId, Device)>> {
         let mut statement = self.0.prepare(&format!(
             "SELECT id, {DEVICE_COLUMNS} FROM devices ORDER BY id"
         ))?;
@@ -652,7 +558,7 @@ impl Tx<'_> {
     }
 
     /// The devices of `user` that aren't removed.
-    pub fn user_devices(&self, user: &str) -> Result<Vec<(DeviceId, Device)>> {
+    fn user_devices(&self, user: &str) -> Result<Vec<(DeviceId, Device)>> {
         let mut statement = self.0.prepare(&format!(
             "SELECT id, {DEVICE_COLUMNS} FROM devices
              WHERE owner = ?1 AND NOT removed ORDER BY id"
@@ -669,7 +575,7 @@ impl Tx<'_> {
     }
 
     /// The managed devices that aren't removed (every replica's node).
-    pub fn managed(&self) -> Result<Vec<(DeviceId, Device)>> {
+    fn managed(&self) -> Result<Vec<(DeviceId, Device)>> {
         let mut statement = self.0.prepare(&format!(
             "SELECT id, {DEVICE_COLUMNS} FROM devices WHERE managed AND NOT removed ORDER BY id"
         ))?;
@@ -685,7 +591,7 @@ impl Tx<'_> {
     }
 
     /// What allocating addresses needs of every device.
-    pub fn holders(&self) -> Result<Vec<Holder>> {
+    fn holders(&self) -> Result<Vec<Holder>> {
         let mut statement = self
             .0
             .prepare("SELECT address_list, removed, key_history FROM devices")?;
@@ -709,7 +615,7 @@ impl Tx<'_> {
     }
 
     /// The keys of removed devices, and until when they were valid.
-    pub fn removed_keys(&self) -> Result<Vec<(Fingerprint, u64)>> {
+    fn removed_keys(&self) -> Result<Vec<(Fingerprint, u64)>> {
         let mut statement = self
             .0
             .prepare("SELECT key_history FROM devices WHERE removed ORDER BY id")?;
@@ -723,7 +629,7 @@ impl Tx<'_> {
 
     /// Block `fingerprint` (a key of `device`, whose certificate is valid
     /// until `not_after`) from `effective` on; an earlier time stays.
-    pub fn revoke_key(
+    fn revoke_key(
         &self,
         fingerprint: &Fingerprint,
         device: &DeviceId,
@@ -745,7 +651,7 @@ impl Tx<'_> {
 
     /// The revoked keys in effect at `now` whose certificates haven't
     /// expired: key, device, until when. Expired ones are forgotten.
-    pub fn revoked_keys(&self, now: u64) -> Result<Vec<(Fingerprint, DeviceId, u64)>> {
+    fn revoked_keys(&self, now: u64) -> Result<Vec<(Fingerprint, DeviceId, u64)>> {
         self.0
             .execute("DELETE FROM revoked_keys WHERE not_after < ?1", [int(now)])?;
         let mut statement = self.0.prepare(
@@ -771,7 +677,7 @@ impl Tx<'_> {
     }
 
     /// Whether a revocation takes effect after `after`, up to `until`.
-    pub fn revocations_between(&self, after: u64, until: u64) -> Result<bool> {
+    fn revocations_between(&self, after: u64, until: u64) -> Result<bool> {
         Ok(self.0.query_row(
             "SELECT count(*) FROM revoked_keys WHERE effective > ?1 AND effective <= ?2",
             params![int(after), int(until)],
@@ -780,7 +686,7 @@ impl Tx<'_> {
     }
 
     /// How many devices `user` has that aren't removed.
-    pub fn count_user_devices(&self, user: &str) -> Result<usize> {
+    fn count_user_devices(&self, user: &str) -> Result<usize> {
         Ok(self.0.query_row(
             "SELECT count(*) FROM devices WHERE owner = ?1 AND NOT removed",
             [user],
@@ -790,7 +696,7 @@ impl Tx<'_> {
 
     // keys
 
-    pub fn key_use(&self, fingerprint: &Fingerprint) -> Result<Option<KeyUse>> {
+    fn key_use(&self, fingerprint: &Fingerprint) -> Result<Option<KeyUse>> {
         let row = self
             .0
             .query_row(
@@ -806,7 +712,7 @@ impl Tx<'_> {
         })
     }
 
-    pub fn set_key_use(&self, fingerprint: &Fingerprint, key_use: KeyUse) -> Result<()> {
+    fn set_key_use(&self, fingerprint: &Fingerprint, key_use: KeyUse) -> Result<()> {
         let (id, current) = match key_use {
             KeyUse::Current(id) => (id, true),
             KeyUse::Replaced(id) => (id, false),
@@ -821,7 +727,7 @@ impl Tx<'_> {
 
     // enrollment codes
 
-    pub fn code(&self, code: &str) -> Result<Option<Grant>> {
+    fn code(&self, code: &str) -> Result<Option<Grant>> {
         self.0
             .query_row(
                 "SELECT name, group_list, address_list, expires FROM codes WHERE code = ?1",
@@ -850,7 +756,7 @@ impl Tx<'_> {
             .transpose()
     }
 
-    pub fn put_code(&self, code: &str, grant: &Grant) -> Result<()> {
+    fn put_code(&self, code: &str, grant: &Grant) -> Result<()> {
         self.0.execute(
             "INSERT OR REPLACE INTO codes (code, name, group_list, address_list, expires)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -865,14 +771,14 @@ impl Tx<'_> {
         Ok(())
     }
 
-    pub fn delete_code(&self, code: &str) -> Result<()> {
+    fn delete_code(&self, code: &str) -> Result<()> {
         self.0
             .execute("DELETE FROM codes WHERE code = ?1", [code])?;
         Ok(())
     }
 
     /// The addresses unexpired enrollment codes fix.
-    pub fn code_addresses(&self, now: u64) -> Result<Vec<Prefix>> {
+    fn code_addresses(&self, now: u64) -> Result<Vec<Prefix>> {
         let mut statement = self.0.prepare(
             "SELECT address_list FROM codes WHERE address_list IS NOT NULL AND expires >= ?1",
         )?;
@@ -886,7 +792,7 @@ impl Tx<'_> {
 
     // pending enrollments
 
-    pub fn pending(&self, id: &[u8]) -> Result<Option<Pending>> {
+    fn pending(&self, id: &[u8]) -> Result<Option<Pending>> {
         self.0
             .query_row(
                 "SELECT device, name, platform, key_algorithm, public_key, started, ip,
@@ -954,7 +860,7 @@ impl Tx<'_> {
             .transpose()
     }
 
-    pub fn put_pending(&self, id: &[u8], p: &Pending) -> Result<()> {
+    fn put_pending(&self, id: &[u8], p: &Pending) -> Result<()> {
         let (device, name, platform) = match &p.kind {
             Kind::New { name, platform } => (None, Some(name.as_str()), Some(platform.as_str())),
             Kind::Reauth(id) => (Some(id.as_slice()), None, None),
@@ -986,13 +892,13 @@ impl Tx<'_> {
         Ok(())
     }
 
-    pub fn delete_pending(&self, id: &[u8]) -> Result<()> {
+    fn delete_pending(&self, id: &[u8]) -> Result<()> {
         self.0.execute("DELETE FROM pending WHERE id = ?1", [id])?;
         Ok(())
     }
 
     /// Drop the pending enrollments of `key`.
-    pub fn delete_pending_of(&self, key: &PublicKey) -> Result<()> {
+    fn delete_pending_of(&self, key: &PublicKey) -> Result<()> {
         self.0.execute(
             "DELETE FROM pending WHERE key_fingerprint = ?1",
             [key.fingerprint().as_slice()],
@@ -1001,7 +907,7 @@ impl Tx<'_> {
     }
 
     /// Whether `key` has a pending enrollment.
-    pub fn has_pending(&self, key: &PublicKey) -> Result<bool> {
+    fn has_pending(&self, key: &PublicKey) -> Result<bool> {
         Ok(self.0.query_row(
             "SELECT count(*) FROM pending WHERE key_fingerprint = ?1",
             [key.fingerprint().as_slice()],
@@ -1010,7 +916,7 @@ impl Tx<'_> {
     }
 
     /// Pending enrollments of new devices: all, and from `ip`.
-    pub fn count_new_pending(&self, ip: Option<IpAddr>) -> Result<(usize, usize)> {
+    fn count_new_pending(&self, ip: Option<IpAddr>) -> Result<(usize, usize)> {
         let all: i64 = self.0.query_row(
             "SELECT count(*) FROM pending WHERE device IS NULL",
             [],
@@ -1029,7 +935,7 @@ impl Tx<'_> {
 
     /// Forget pending enrollments started before `started`, and nonces
     /// seen before `seen`.
-    pub fn clean(&self, started: u64, seen: u64) -> Result<()> {
+    fn clean(&self, started: u64, seen: u64) -> Result<()> {
         self.0
             .execute("DELETE FROM pending WHERE started < ?1", [int(started)])?;
         self.0
@@ -1040,7 +946,7 @@ impl Tx<'_> {
     // nonces
 
     /// The nonces seen with `fingerprint`'s key.
-    pub fn nonces(&self, fingerprint: &Fingerprint) -> Result<Vec<Vec<u8>>> {
+    fn nonces(&self, fingerprint: &Fingerprint) -> Result<Vec<Vec<u8>>> {
         let mut statement = self
             .0
             .prepare("SELECT nonce FROM nonces WHERE fingerprint = ?1")?;
@@ -1048,7 +954,7 @@ impl Tx<'_> {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn add_nonce(&self, fingerprint: &Fingerprint, nonce: &[u8], now: u64) -> Result<()> {
+    fn add_nonce(&self, fingerprint: &Fingerprint, nonce: &[u8], now: u64) -> Result<()> {
         self.0.execute(
             "INSERT OR IGNORE INTO nonces (fingerprint, nonce, seen) VALUES (?1, ?2, ?3)",
             params![fingerprint.as_slice(), nonce, int(now)],
@@ -1056,23 +962,9 @@ impl Tx<'_> {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub fn pending_ids(&self) -> Result<Vec<Vec<u8>>> {
-        let mut statement = self.0.prepare("SELECT id FROM pending")?;
-        let rows = statement.query_map([], |row| row.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    #[cfg(test)]
-    pub fn count_nonces(&self) -> Result<usize> {
-        Ok(self.0.query_row("SELECT count(*) FROM nonces", [], |row| {
-            row.get::<_, i64>(0)
-        })? as usize)
-    }
-
     // the audit log
 
-    pub fn audit(&self, at: u64, text: &str) -> Result<()> {
+    fn audit(&self, at: u64, text: &str) -> Result<()> {
         self.0.execute(
             "INSERT INTO audit (at, text) VALUES (?1, ?2)",
             params![int(at), text],
@@ -1081,7 +973,7 @@ impl Tx<'_> {
     }
 
     /// The audit log's last `limit` entries, oldest first.
-    pub fn audit_log(&self, limit: usize) -> Result<Vec<(u64, String)>> {
+    fn audit_log(&self, limit: usize) -> Result<Vec<(u64, String)>> {
         let mut statement = self
             .0
             .prepare("SELECT at, text FROM audit ORDER BY seq DESC LIMIT ?1")?;
@@ -1092,7 +984,9 @@ impl Tx<'_> {
         entries.reverse();
         Ok(entries)
     }
+}
 
+impl Tx<'_> {
     // users
 
     pub fn user(&self, id: &str) -> Result<Option<UserRecord>> {
@@ -1349,6 +1243,25 @@ impl Tx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conforms() {
+        crate::weft_enroll::storage::conformance(Store::memory);
+    }
+
+    /// Everything is in the database: another server on it (a restart,
+    /// or another replica) carries on.
+    #[test]
+    fn another_server_on_the_same_database() {
+        let dir = std::env::temp_dir().join(format!("weft-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("server.db");
+        crate::weft_enroll::server::testing::another_server_on_the_same_storage(|| {
+            Store::open(&path).unwrap()
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn refresh_tokens_are_sealed() {

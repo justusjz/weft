@@ -18,15 +18,16 @@
 use aws_lc_rs::{constant_time, digest, rand};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
+use crate::enroll::store::Transaction as _;
 use crate::util::prefix::Prefix;
 
 use crate::enroll::{
     http::{Request, Response},
     message::hex,
     reference::page,
-    server::{DeviceId, DeviceSummary, Directory, Grant, Server},
+    server::{DeviceId, DeviceSummary, Grant},
     settings,
-    store::{AdminSession, Result, Store, StoreError, Tx},
+    store::{AdminSession, Directory, Result, Server, Store, StoreError, Tx},
 };
 
 /// The database, with or without the server around it: before the network
@@ -697,6 +698,12 @@ const MAX_AUDIT: usize = 500;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::weft_enroll::{cert::TrustAnchor, server::testing::Fake, sign::SigningKey};
+
+    /// weft-enroll's test server, on this database.
+    fn test_server() -> (Server<Fake>, TrustAnchor) {
+        crate::weft_enroll::server::testing::server_on(SigningKey::generate(), Store::memory())
+    }
 
     #[test]
     fn origins() {
@@ -770,7 +777,7 @@ mod tests {
 
     #[test]
     fn sign_in_and_out() {
-        let (mut server, _) = crate::enroll::server::tests::server();
+        let (mut server, _) = test_server();
         let site = Site {
             url: Some(URL),
             secure: true,
@@ -864,7 +871,7 @@ mod tests {
 
     #[test]
     fn serves_the_app() {
-        let (mut server, _) = crate::enroll::server::tests::server();
+        let (mut server, _) = test_server();
         let site = Site {
             url: Some(URL),
             secure: true,
@@ -984,7 +991,7 @@ mod tests {
 
     #[test]
     fn manages_the_network() {
-        let (mut server, _) = crate::enroll::server::tests::server();
+        let (mut server, _) = test_server();
         let site = Site {
             url: Some(URL),
             secure: true,
@@ -1058,7 +1065,7 @@ mod tests {
 
     #[test]
     fn links_and_sessions_expire() {
-        let (mut server, _) = crate::enroll::server::tests::server();
+        let (mut server, _) = test_server();
         let site = Site {
             url: Some(URL),
             secure: true,

@@ -420,7 +420,8 @@ pub(crate) mod tests {
     use super::*;
     use crate::{
         controlplane::cert::TrustAnchor,
-        enroll::server::{Check, Context, Directory, Server, Settings, User},
+        enroll::server::{Check, Context, Directory, Settings, User},
+        enroll::store::Server,
     };
     use std::{cell::RefCell, rc::Rc};
 
@@ -428,12 +429,8 @@ pub(crate) mod tests {
 
     pub(crate) struct Allow;
 
-    impl Directory for Allow {
-        fn check(
-            &mut self,
-            _: &crate::enroll::store::Tx,
-            _: &str,
-        ) -> crate::enroll::store::Result<Check> {
+    impl<T> Directory<T> for Allow {
+        fn check(&mut self, _: &T, _: &str) -> crate::enroll::store::Result<Check> {
             Ok(Check::Allowed { groups: vec![] })
         }
     }

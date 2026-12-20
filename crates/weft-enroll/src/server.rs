@@ -16,20 +16,19 @@ use std::{
 
 use aws_lc_rs::rand;
 
-use crate::{
-    controlplane::{
-        cert::{Certificate, MAX_CERTIFICATE_LEN, Tbs, TrustAnchor, valid_addresses},
-        sign::{PublicKey, SigningKey},
+use super::{
+    cert::{Certificate, MAX_CERTIFICATE_LEN, Tbs, TrustAnchor, valid_addresses},
+    log_limit::limited,
+    message::{
+        Answer, Blocked, BlockedEntry, Body, Bundle, ErrorCode, Invite, MAX_ADDRESSES, MAX_BLOCKED,
+        MAX_BUNDLE, MAX_CAS, MAX_CLOCK_SKEW, MAX_ENDPOINTS, MAX_HOSTS, Network, Notice, Request,
+        SignedBundle, hex, new_handback_code,
     },
-    enroll::{
-        message::{
-            Answer, Blocked, BlockedEntry, Body, Bundle, ErrorCode, MAX_ADDRESSES, MAX_BLOCKED,
-            MAX_BUNDLE, MAX_CAS, MAX_CLOCK_SKEW, MAX_ENDPOINTS, MAX_HOSTS, Network, Notice,
-            Request, SignedBundle, hex, new_handback_code,
-        },
-        store::{Device, KeyUse, Kind, Pending, Result, SignIn, Store, StoreError, Tx},
-    },
-    util::prefix::Prefix,
+    prefix::{Prefix, to_mapped},
+    sign::{PublicKey, SigningKey},
+    storage::{Device, KeyUse, Kind, Pending, Result, SignIn, Storage, StoreError, Transaction},
+    text::escaped,
+    zones,
 };
 
 /// How long a nonce is remembered (and so, a request can't be replayed),
@@ -80,7 +79,7 @@ pub struct Settings {
     /// Blocklist entries besides those of removed devices.
     pub blocked: Vec<BlockedEntry>,
     /// Split DNS for the devices (see `Network::dns_forward`).
-    pub dns_forward: Vec<crate::node::resolver::zones::Forward>,
+    pub dns_forward: Vec<zones::Forward>,
 }
 
 impl Settings {
@@ -105,8 +104,7 @@ impl Settings {
             }
         }
         // what devices take (the resolver's addresses aren't servers)
-        use crate::node::resolver::{IPV4, IPV6, zones};
-        zones::validate(&self.dns_forward, &[IPV6.into(), IPV4.into()])
+        zones::validate(&self.dns_forward, &[zones::IPV6.into(), zones::IPV4.into()])
             .map_err(|e| format!("[[dns.forward]]: {e}"))
     }
 }
@@ -131,9 +129,9 @@ pub enum Check {
 }
 
 /// Checks users again, e.g. with the identity provider (in the request's
-/// transaction).
-pub trait Directory {
-    fn check(&mut self, tx: &Tx, user: &str) -> Result<Check>;
+/// transaction `tx`, of the server's `Storage`).
+pub trait Directory<T> {
+    fn check(&mut self, tx: &T, user: &str) -> Result<Check>;
 }
 
 /// What an enrollment code gives a device.
@@ -209,11 +207,11 @@ pub struct DeviceSummary {
     pub managed: bool,
 }
 
-pub struct Server<D> {
+pub struct Server<D, S> {
     settings: Settings,
     ca: SigningKey,
     directory: D,
-    store: Store,
+    store: S,
     /// When expired nonces and pending enrollments were last dropped (at
     /// most once a second, not on every request).
     cleaned: u64,
@@ -292,23 +290,27 @@ fn random<const N: usize>() -> [u8; N] {
 }
 
 /// One transaction's view of the server (see `Server::op`).
-struct Op<'a, D> {
+struct Op<'a, D, T> {
     settings: &'a Settings,
     ca: &'a SigningKey,
     directory: &'a mut D,
-    tx: &'a Tx<'a>,
+    tx: &'a T,
     cleaned: &'a mut u64,
     too_large: &'a mut bool,
     challenges: &'a Challenges,
 }
 
-impl<D: Directory> Server<D> {
+impl<D, S> Server<D, S>
+where
+    S: Storage,
+    D: for<'a> Directory<S::Tx<'a>>,
+{
     pub fn new(
         settings: Settings,
         ca: SigningKey,
         directory: D,
-        mut store: Store,
-    ) -> Result<Server<D>> {
+        mut store: S,
+    ) -> Result<Server<D, S>> {
         let fingerprint = ca.public_key().fingerprint();
         assert!(
             settings
@@ -342,7 +344,7 @@ impl<D: Directory> Server<D> {
 
     /// Run `f` in a transaction: committed if it returns Ok, otherwise
     /// rolled back.
-    fn op<T>(&mut self, f: impl FnOnce(&mut Op<'_, D>) -> Result<T>) -> Result<T> {
+    fn op<T>(&mut self, f: impl FnOnce(&mut Op<'_, D, S::Tx<'_>>) -> Result<T>) -> Result<T> {
         let tx = self.store.begin()?;
         let result = f(&mut Op {
             settings: &self.settings,
@@ -363,14 +365,14 @@ impl<D: Directory> Server<D> {
     }
 
     /// The whole audit log (tests).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn audit(&mut self) -> Vec<(u64, String)> {
         self.audit_log(usize::MAX >> 1).unwrap()
     }
 
     /// Run `f` with the directory in a transaction of the database:
     /// committed if it returns Ok.
-    pub fn transaction<T>(&mut self, f: impl FnOnce(&mut D, &Tx) -> Result<T>) -> Result<T> {
+    pub fn transaction<T>(&mut self, f: impl FnOnce(&mut D, &S::Tx<'_>) -> Result<T>) -> Result<T> {
         self.op(|op| f(op.directory, op.tx))
     }
 
@@ -536,8 +538,8 @@ impl<D: Directory> Server<D> {
 
     /// An invite to this server's network, with `code` or without one
     /// (for signing in).
-    pub fn invite(&self, code: Option<String>) -> crate::enroll::message::Invite {
-        crate::enroll::message::Invite {
+    pub fn invite(&self, code: Option<String>) -> Invite {
+        Invite {
             server: self.settings.url.clone(),
             ca: self
                 .settings
@@ -684,13 +686,13 @@ impl<D: Directory> Server<D> {
     }
 
     /// Run `f` in a transaction of the server's database (tests).
-    #[cfg(test)]
-    pub fn with_tx<T>(&mut self, f: impl FnOnce(&Tx<'_>) -> Result<T>) -> T {
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_tx<T>(&mut self, f: impl FnOnce(&S::Tx<'_>) -> Result<T>) -> T {
         self.op(|op| f(op.tx)).unwrap()
     }
 }
 
-impl<D: Directory> Op<'_, D> {
+impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
     /// A device that has to be there (its ID came from the database).
     fn device(&self, id: &DeviceId) -> Result<Device> {
         self.tx
@@ -776,7 +778,7 @@ impl<D: Directory> Op<'_, D> {
         // formatting characters (newlines could forge audit lines)
         let printable = |text: &str| -> String {
             text.chars()
-                .filter(|&c| !crate::util::text::escaped(c))
+                .filter(|&c| !escaped(c))
                 .take(MAX_NAME)
                 .collect()
         };
@@ -814,7 +816,7 @@ impl<D: Directory> Op<'_, D> {
         // anyone can start one: so many at once, and from one address
         let (new, from_ip) = self.tx.count_new_pending(ctx.ip)?;
         if (ctx.ip.is_some() && from_ip >= MAX_PENDING_PER_IP) || new >= MAX_PENDING {
-            crate::limited!(
+            limited!(
                 log::Level::Warn,
                 ip:? = ctx.ip;
                 "too many pending enrollments: answering busy"
@@ -995,7 +997,7 @@ impl<D: Directory> Op<'_, D> {
         // one comes from wherever they leaked to, e.g. the lighthouse's
         // sandboxed node; it must not get certificates for keys of its own
         if device.managed {
-            crate::limited!(
+            limited!(
                 log::Level::Warn,
                 device = device.name.as_str();
                 "a request with a key of the server's own node: refused"
@@ -1381,7 +1383,7 @@ impl<D: Directory> Op<'_, D> {
         let taken = self.taken(now, true)?;
         let settings = self.settings;
         let known = |addr: IpAddr| {
-            let mapped = crate::util::prefix::to_mapped(addr);
+            let mapped = to_mapped(addr);
             settings.lighthouses.contains(&mapped)
                 || settings.relays.contains(&mapped)
                 || settings.hosts.iter().any(|(a, _)| *a == mapped)
@@ -1510,7 +1512,7 @@ impl<D: Directory> Op<'_, D> {
         let mut relays = self.settings.relays.clone();
         let mut hosts = self.settings.hosts.clone();
         for (_, node) in self.tx.managed()? {
-            let address = crate::util::prefix::to_mapped(node.addresses[0].addr());
+            let address = to_mapped(node.addresses[0].addr());
             lighthouses.push(address);
             if node.relay {
                 relays.push(address);
@@ -1626,21 +1628,22 @@ fn hosts(network: Prefix) -> Box<dyn Iterator<Item = IpAddr>> {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+/// Helpers for tests of servers, also on other storage (with the feature
+/// `testing`): a server for `https://weft.example.com` with a fake
+/// directory, and devices that enroll with it.
+#[cfg(any(test, feature = "testing"))]
+pub mod testing {
     use super::*;
-    use crate::{
-        enroll::message::{Expect, Networks, Signers},
-        util::prefix::to_mapped,
-    };
+    use crate::storage::MemoryStorage;
 
-    const URL: &str = "https://weft.example.com";
+    pub const URL: &str = "https://weft.example.com";
 
-    /// A directory that answers what the test says.
-    pub(crate) struct Fake(pub bool);
+    /// A directory that answers what the test says: allowed (in group
+    /// "staff"), or reauth.
+    pub struct Fake(pub bool);
 
-    impl Directory for Fake {
-        fn check(&mut self, _: &Tx, _user: &str) -> Result<Check> {
+    impl<T> Directory<T> for Fake {
+        fn check(&mut self, _: &T, _user: &str) -> Result<Check> {
             Ok(if self.0 {
                 Check::Allowed {
                     groups: vec!["staff".into()],
@@ -1651,17 +1654,31 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn server() -> (Server<Fake>, TrustAnchor) {
-        server_with(SigningKey::generate())
+    pub type TestServer<S = MemoryStorage> = Server<Fake, S>;
+
+    /// A server on a new `MemoryStorage`, with a new CA.
+    pub fn server() -> (TestServer, TrustAnchor) {
+        server_on(SigningKey::generate(), MemoryStorage::new())
     }
 
-    fn server_with(ca: SigningKey) -> (Server<Fake>, TrustAnchor) {
+    /// A server with `ca` on `storage`.
+    pub fn server_on<S: Storage>(ca: SigningKey, storage: S) -> (TestServer<S>, TrustAnchor)
+    where
+        Fake: for<'a> Directory<S::Tx<'a>>,
+    {
         let anchor = TrustAnchor {
             public_key: ca.public_key().clone(),
             name: Some("net".into()),
             not_after: None,
         };
-        let settings = Settings {
+        (
+            Server::new(settings(&anchor), ca, Fake(true), storage).unwrap(),
+            anchor,
+        )
+    }
+
+    pub fn settings(anchor: &TrustAnchor) -> Settings {
+        Settings {
             url: URL.into(),
             cas: vec![anchor.clone()],
             networks: vec!["fd00::/64".parse().unwrap(), "10.0.0.0/24".parse().unwrap()],
@@ -1675,22 +1692,18 @@ pub(crate) mod tests {
             hosts: vec![("fd00::1".parse().unwrap(), vec!["192.0.2.1:4242".into()])],
             blocked: vec![],
             dns_forward: Vec::new(),
-        };
-        (
-            Server::new(settings, ca, Fake(true), Store::memory()).unwrap(),
-            anchor,
-        )
+        }
     }
 
-    fn ctx(now: u64) -> Context {
+    pub fn ctx(now: u64) -> Context {
         Context {
             now,
             ip: Some("192.0.2.9".parse().unwrap()),
         }
     }
 
-    fn send(
-        server: &mut Server<Fake>,
+    pub fn send<S: Storage>(
+        server: &mut TestServer<S>,
         key: &SigningKey,
         new_key: Option<&SigningKey>,
         body: Body,
@@ -1715,7 +1728,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn user(id: &str) -> User {
+    pub fn user(id: &str) -> User {
         User {
             id: id.into(),
             display: format!("{id}@example.com"),
@@ -1723,7 +1736,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn enroll_body() -> Body {
+    pub fn enroll_body() -> Body {
         Body::Enroll {
             name: "laptop".into(),
             platform: "linux".into(),
@@ -1732,7 +1745,11 @@ pub(crate) mod tests {
     }
 
     /// Enroll by signing in as `user`; the device's first bundle.
-    fn enroll(server: &mut Server<Fake>, key: &SigningKey, user_id: &str) -> SignedBundle {
+    pub fn enroll<S: Storage>(
+        server: &mut TestServer<S>,
+        key: &SigningKey,
+        user_id: &str,
+    ) -> SignedBundle {
         let answer = enroll_at(server, key, user_id, 100);
         let Answer::Ok { bundle } = answer else {
             panic!("{answer:?}")
@@ -1741,7 +1758,12 @@ pub(crate) mod tests {
     }
 
     /// Enroll by signing in as `user`, starting at `t`: the last answer.
-    fn enroll_at(server: &mut Server<Fake>, key: &SigningKey, user_id: &str, t: u64) -> Answer {
+    pub fn enroll_at<S: Storage>(
+        server: &mut TestServer<S>,
+        key: &SigningKey,
+        user_id: &str,
+        t: u64,
+    ) -> Answer {
         let Answer::Pending {
             enrollment,
             url: Some(url),
@@ -1765,12 +1787,78 @@ pub(crate) mod tests {
         )
     }
 
+    /// Everything is in the storage: another server on it (a restart, or
+    /// another replica) carries on, with renewal retries and old keys.
+    /// `open` opens the same storage each time.
+    pub fn another_server_on_the_same_storage<S: Storage>(open: impl Fn() -> S)
+    where
+        Fake: for<'a> Directory<S::Tx<'a>>,
+    {
+        let ca = SigningKey::generate();
+        let open = |ca: &SigningKey| {
+            let ca = SigningKey::from_seeds(ca.public_key().algorithm(), ca.seeds()).unwrap();
+            server_on(ca, open())
+        };
+        let (mut server, _) = open(&ca);
+        let key = SigningKey::generate();
+        enroll(&mut server, &key, "alice");
+        let new_key = SigningKey::generate();
+        let renew = Body::Renew {
+            new_key: new_key.public_key().clone(),
+        };
+        assert!(matches!(
+            send(&mut server, &key, Some(&new_key), renew.clone(), 200),
+            Answer::Ok { .. }
+        ));
+        server
+            .create_code(Grant {
+                name: "printer".into(),
+                groups: vec![],
+                addresses: Some(vec!["fd00::99/64".parse().unwrap()]),
+                expires: 1000,
+            })
+            .unwrap();
+        // a second server at the same time: it sees everything at once
+        let (mut other, _) = open(&ca);
+        assert_eq!(other.devices().unwrap().len(), 1);
+        assert_eq!(
+            other
+                .in_use(&["fd00::99/64".parse().unwrap()], 300, true)
+                .unwrap(),
+            Some("fd00::99".parse().unwrap())
+        );
+        // the retry still works there, and the old key is still known
+        assert!(matches!(
+            send(&mut other, &key, Some(&new_key), renew, 201),
+            Answer::Ok { .. }
+        ));
+        // challenges are the same everywhere: one from the first server
+        // counts on the second
+        assert!(matches!(
+            send(&mut other, &key, None, Body::Config { serial: 1 }, 202),
+            Answer::Removed { .. }
+        ));
+        drop((server, other));
+        let (mut restarted, _) = open(&ca);
+        assert!(restarted.devices().unwrap()[0].removed);
+        assert!(restarted.audit().iter().any(|(_, t)| t.contains("old key")));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{testing::*, *};
+    use crate::{
+        message::{Expect, Networks, Signers},
+        storage::MemoryStorage,
+    };
+
     /// A key has one pending enrollment at a time, and makes one device.
     #[test]
     fn one_key_one_pending_enrollment() {
         let (mut server, _) = server();
         let key = SigningKey::generate();
-        let start = |server: &mut Server<Fake>, t| {
+        let start = |server: &mut TestServer, t| {
             let Answer::Pending { enrollment, .. } = send(server, &key, None, enroll_body(), t)
             else {
                 panic!()
@@ -1912,7 +2000,7 @@ pub(crate) mod tests {
     /// A device enrolled with a code for `name` (group staff) at `t`: its
     /// first bundle.
     fn enroll_with_code(
-        server: &mut Server<Fake>,
+        server: &mut TestServer,
         key: &SigningKey,
         name: &str,
         t: u64,
@@ -1937,7 +2025,7 @@ pub(crate) mod tests {
     }
 
     /// The device's current bundle (serial 0: whatever it has).
-    fn current_bundle(server: &mut Server<Fake>, key: &SigningKey, t: u64) -> Bundle {
+    fn current_bundle(server: &mut TestServer, key: &SigningKey, t: u64) -> Bundle {
         let answer = send(server, key, None, Body::Config { serial: 0 }, t);
         let Answer::Ok { bundle } = answer else {
             panic!("{answer:?}")
@@ -2027,7 +2115,7 @@ pub(crate) mod tests {
             panic!()
         };
         // before signing in, any code is wrong
-        let collect = |server: &mut Server<Fake>, code: &str, now| {
+        let collect = |server: &mut TestServer, code: &str, now| {
             send(
                 server,
                 &key,
@@ -2158,7 +2246,7 @@ pub(crate) mod tests {
         let other_address =
             to_mapped(server.certificate(&other).unwrap().unwrap().tbs().addresses[0].addr());
         // the devices' next poll gets both (a new generation)
-        let config = |server: &mut Server<Fake>, serial, t| {
+        let config = |server: &mut TestServer, serial, t| {
             let Answer::Ok { bundle } = send(server, &device, None, Body::Config { serial }, t)
             else {
                 panic!()
@@ -2396,7 +2484,7 @@ pub(crate) mod tests {
             "{answer:?}"
         );
         // only the pending ones' nonces are kept
-        let kept = |server: &mut Server<_>| server.with_tx(|tx| tx.count_nonces());
+        let kept = |server: &mut TestServer| server.with_tx(|tx| tx.count_nonces());
         assert_eq!(kept(&mut server), MAX_PENDING_PER_IP);
         send(
             &mut server,
@@ -2943,67 +3031,9 @@ pub(crate) mod tests {
         assert_eq!(v6, ["fd00::1".parse::<IpAddr>().unwrap()]);
     }
 
-    /// Everything is in the database: another server on it (a restart,
-    /// or another replica) carries on, with renewal retries and old keys.
     #[test]
-    fn another_server_on_the_same_database() {
-        let dir = std::env::temp_dir().join(format!("weft-store-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("server.db");
-        let ca = SigningKey::generate();
-        let open = |ca: &SigningKey| {
-            let (memory, anchor) = server_with(
-                SigningKey::from_seeds(ca.public_key().algorithm(), ca.seeds()).unwrap(),
-            );
-            let settings = memory.settings;
-            let server =
-                Server::new(settings, memory.ca, Fake(true), Store::open(&path).unwrap()).unwrap();
-            (server, anchor)
-        };
-        let (mut server, _) = open(&ca);
-        let key = SigningKey::generate();
-        enroll(&mut server, &key, "alice");
-        let new_key = SigningKey::generate();
-        let renew = Body::Renew {
-            new_key: new_key.public_key().clone(),
-        };
-        assert!(matches!(
-            send(&mut server, &key, Some(&new_key), renew.clone(), 200),
-            Answer::Ok { .. }
-        ));
-        server
-            .create_code(Grant {
-                name: "printer".into(),
-                groups: vec![],
-                addresses: Some(vec!["fd00::99/64".parse().unwrap()]),
-                expires: 1000,
-            })
-            .unwrap();
-        // a second server at the same time: it sees everything at once
-        let (mut other, _) = open(&ca);
-        assert_eq!(other.devices().unwrap().len(), 1);
-        assert_eq!(
-            other
-                .in_use(&["fd00::99/64".parse().unwrap()], 300, true)
-                .unwrap(),
-            Some("fd00::99".parse().unwrap())
-        );
-        // the retry still works there, and the old key is still known
-        assert!(matches!(
-            send(&mut other, &key, Some(&new_key), renew, 201),
-            Answer::Ok { .. }
-        ));
-        // challenges are the same everywhere: one from the first server
-        // counts on the second
-        assert!(matches!(
-            send(&mut other, &key, None, Body::Config { serial: 1 }, 202),
-            Answer::Removed { .. }
-        ));
-        drop((server, other));
-        let (mut restarted, _) = open(&ca);
-        assert!(restarted.devices().unwrap()[0].removed);
-        assert!(restarted.audit().iter().any(|(_, t)| t.contains("old key")));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn another_server_on_the_same_storage() {
+        let storage = MemoryStorage::new();
+        super::testing::another_server_on_the_same_storage(|| storage.clone());
     }
 }

@@ -9,13 +9,20 @@
 //! - `host`: host addresses (`[hosts]`, lighthouses and relays).
 //! - `zones`: split DNS (`[[dns.forward]]`), as bundles carry it.
 //! - `message`: the protocol's messages, their encoding and checks.
+//! - `server`: the server side, without HTTP: a state machine on a
+//!   database.
+//! - `storage`: that database's records, and the traits it implements.
 //!
 //! The API is not stable: depend on a pinned revision.
 
 pub mod cbor;
 pub mod cert;
 pub mod host;
+pub mod log_limit;
 pub mod message;
 pub mod prefix;
+pub mod server;
 pub mod sign;
+pub mod storage;
+pub mod text;
 pub mod zones;

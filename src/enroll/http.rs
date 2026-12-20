@@ -475,16 +475,13 @@ mod tests {
                 client::{Client, Enrollment},
                 https::Https,
                 message::Invite,
-                server::{Check, Context, Directory, Grant, Server, Settings},
+                server::{Check, Context, Directory, Grant, Settings},
+                store::Server,
             },
         };
         struct Allow;
-        impl Directory for Allow {
-            fn check(
-                &mut self,
-                _: &crate::enroll::store::Tx,
-                _: &str,
-            ) -> crate::enroll::store::Result<Check> {
+        impl<T> Directory<T> for Allow {
+            fn check(&mut self, _: &T, _: &str) -> crate::enroll::store::Result<Check> {
                 Ok(Check::Allowed { groups: vec![] })
             }
         }

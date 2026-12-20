@@ -5,15 +5,7 @@
 
 use std::borrow::Cow;
 
-/// Whether `c` is escaped: control characters (`for_terminal` keeps
-/// newline and tab), and invisible formatting characters (bidirectional controls,
-/// zero-width characters, tags).
-pub fn escaped(c: char) -> bool {
-    c.is_control()
-        || matches!(c,
-            '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
-}
+pub use crate::weft_enroll::text::escaped;
 
 /// A TOML error in `text` as "line L, column C: message", without the
 /// excerpt of the file the error's own text shows: configuration files

@@ -12,6 +12,7 @@
 use crossbeam_channel::{Receiver, Sender};
 use zeroize::Zeroizing;
 
+use crate::enroll::store::Transaction as _;
 use crate::enroll::{
     oidc::{Provider, RefreshError},
     server::{Check, Directory, User},
@@ -54,8 +55,8 @@ pub enum Outcome {
     },
 }
 
-impl Directory for Users {
-    fn check(&mut self, tx: &Tx, user: &str) -> Result<Check> {
+impl<'a> Directory<Tx<'a>> for Users {
+    fn check(&mut self, tx: &Tx<'a>, user: &str) -> Result<Check> {
         Ok(match tx.user(user)? {
             Some(record) if !record.reauth => Check::Allowed {
                 groups: record.groups,

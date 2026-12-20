@@ -2,9 +2,10 @@
 //! network, renew their certificates and get the network's part of their
 //! configuration (a bundle) from a server.
 //!
-//! - `message`: the messages, their encoding and their checks.
-//! - `server`: the server side, without HTTP.
-//! - `store`: its database (not on Android).
+//! - `message`: the messages, their encoding and their checks (from the
+//!   weft-enroll crate, crates/weft-enroll).
+//! - `server`: the server side, without HTTP (also from weft-enroll).
+//! - `store`: its database in SQLite (not on Android).
 //! - `settings`: the reference server's configuration in it.
 //! - `seal`: the secrets in it.
 //! - `legacy`: the state files of servers before it, for the import.
@@ -41,7 +42,7 @@ pub mod reference;
 #[cfg(not(target_os = "android"))]
 pub mod seal;
 #[cfg(not(target_os = "android"))]
-pub mod server;
+pub use crate::weft_enroll::server;
 #[cfg(not(target_os = "android"))]
 pub mod settings;
 pub mod state;

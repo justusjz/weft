@@ -1221,6 +1221,8 @@ name = "weft-enroll"
 version = "0.2.4"
 dependencies = [
  "aws-lc-rs",
+ "log",
+ "serde",
  "slh-dsa",
  "zeroize",
 ]

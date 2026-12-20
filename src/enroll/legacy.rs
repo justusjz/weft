@@ -7,6 +7,7 @@ use std::{io, path::Path};
 
 use zeroize::Zeroizing;
 
+use crate::enroll::store::Transaction as _;
 use crate::{
     controlplane::{cert::Certificate, sign::Fingerprint},
     enroll::{

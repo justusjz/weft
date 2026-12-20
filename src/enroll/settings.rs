@@ -20,6 +20,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::enroll::store::Transaction as _;
 use crate::{
     controlplane::{cert::TrustAnchor, sign::SigningKey},
     enroll::{

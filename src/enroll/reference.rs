@@ -21,6 +21,7 @@ use crossbeam_channel::{Sender, bounded, never, select, tick, unbounded};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::enroll::store::Transaction as _;
 use crate::{
     controlplane::sign::Fingerprint,
     enroll::{
@@ -29,9 +30,9 @@ use crate::{
         lighthouse::{self, Lighthouse, LighthouseConfig},
         message::{Invite, hex},
         oidc::{Provider, pkce, query_param},
-        server::{Context, PendingInfo, Server, SignInError, User},
+        server::{Context, PendingInfo, SignInError, User},
         settings,
-        store::Store,
+        store::{Server, Store},
         users::{self, Users},
         web,
     },

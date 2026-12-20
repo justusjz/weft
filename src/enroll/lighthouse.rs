@@ -30,7 +30,8 @@ use crate::{
     controlplane::sign::{MLDSA65_P384, SigningKey},
     enroll::{
         message::{Blocked, BlockedEntry, hex},
-        server::{DeviceId, Directory, ManagedNode, Server, renew_after},
+        server::{DeviceId, ManagedNode, renew_after},
+        store::{Directory, Server},
     },
     node::{
         api,
