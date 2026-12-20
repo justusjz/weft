@@ -1,0 +1,62 @@
+# Weft's enrollment server, with the network's lighthouse, behind Caddy
+# (which gets a TLS certificate from Let's Encrypt). See
+# https://weft.nefario.dev/quick-start.html for the steps:
+#
+#   1. Replace weft.example.com (twice) with your domain, whose DNS record
+#      points at this machine. Open TCP ports 80 and 443 and UDP ports 443
+#      and 4242 in the firewall.
+#   2. Make the secret that encrypts the CA key in the database:
+#        (umask 077; head -c 32 /dev/urandom | base64 > server.secret)
+#   3. docker compose up -d
+#   4. docker compose exec weft /weft server login --name <you>
+#      and open the path it prints at https://<your domain>.
+#
+# The options are in the environment; see
+# https://weft.nefario.dev/enrollment-server.html for all of them.
+
+services:
+  weft:
+    image: ghcr.io/justusjz/weft:0.3
+    command: ["server", "run"]
+    restart: unless-stopped
+    environment:
+      WEFT_SERVER_SECRET_FILE: /run/secrets/server.secret
+      # plain HTTP behind Caddy, which sets X-Forwarded-For
+      WEFT_SERVER_LISTEN: "[::]:8080"
+      WEFT_SERVER_FORWARDED: "true"
+      # the network's lighthouse, also a relay (for devices behind NATs
+      # that can't reach each other directly)
+      WEFT_SERVER_LIGHTHOUSE: "true"
+      WEFT_SERVER_LIGHTHOUSE_ENDPOINT: weft.example.com:4242
+      WEFT_SERVER_LIGHTHOUSE_RELAY: "true"
+    secrets:
+      - server.secret
+    volumes:
+      - weft-state:/var/lib/weft-server
+    ports:
+      - "4242:4242/udp"
+    # for the lighthouse: its TUN device, and its memory locked
+    cap_add:
+      - NET_ADMIN
+      - IPC_LOCK
+    devices:
+      - /dev/net/tun
+
+  caddy:
+    image: caddy:2
+    command: ["caddy", "reverse-proxy", "--from", "weft.example.com", "--to", "weft:8080"]
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - caddy-data:/data
+
+secrets:
+  server.secret:
+    file: ./server.secret
+
+volumes:
+  weft-state:
+  caddy-data:

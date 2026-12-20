@@ -169,6 +169,11 @@ With the host's network, the node can be reached on its own port. When publishin
 instead, publish the same port Weft listens on (e.g. `-p 4242:4242/udp`): otherwise, outgoing
 packets may leave from a different port than the one peers send to.
 
+The enrollment server runs from the same image: the
+[quick start](https://weft.nefario.dev/quick-start.html) has a compose file with it and Caddy
+([docs/compose/compose.yaml](docs/compose/compose.yaml)), which `scripts/compose-test.sh` tests
+with Podman.
+
 ## Testing
 
 ```

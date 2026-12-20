@@ -22,7 +22,8 @@ secret). A database without the secret, e.g. a backup, doesn't give them away; w
 SQLite, the database and the secret are usually on the same machine, though, where they protect
 each other little.
 
-The simplest way: start the server with an empty database, and set the network up in its web
+The simplest way is the [quick start](quick-start.md): a compose file with the server and Caddy.
+Without containers: start the server with an empty database, and set the network up in its web
 interface (see "The Web Interface"):
 
 ```
@@ -190,8 +191,8 @@ address). The secret part is
 after `#`, which browsers don't send, so it shows up in no proxy's log; the app sends it to the
 server (`/admin/api/login`) when the button is pressed, so a chat app's link preview doesn't use
 it up. The name is for
-the audit log, which records each link, sign-in and sign-out. With a container,
-`docker compose exec weft weft server login --name alice`.
+the audit log, which records each link, sign-in and sign-out. With the quick start's compose
+file, `docker compose exec weft /weft server login --name alice`.
 
 A sign-in starts a session: a cookie (`HttpOnly`, `SameSite=Strict`, and with TLS or behind a
 reverse proxy (`--forwarded`) `Secure`, named `__Host-weft-admin`), which ends after 2 hours

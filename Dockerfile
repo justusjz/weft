@@ -9,6 +9,11 @@
 # listens on, or better, use the host's network (--network host): with a
 # different published port, outgoing packets may leave from a different
 # port than the one peers send to.
+#
+# The enrollment server (weft server run) runs from the same image; see
+# docs/compose/compose.yaml and docs/quick-start.md. Its state directory,
+# /var/lib/weft-server, is only root's (mode 0700), and so is a new named
+# volume mounted there.
 
 # On Alpine, Rust targets musl natively, so the binary is static. The base
 # image is pinned by digest (the multi-architecture index), so a moved tag
@@ -30,8 +35,12 @@ COPY vendor vendor
 COPY web/package.json web/package-lock.json web/index.html web/tsconfig.json web/vite.config.ts web/
 COPY web/src web/src
 RUN cargo auditable build --release --locked && cp target/release/weft /weft
+# the enrollment server's state directory, only root's: a named volume
+# mounted there starts as a copy of it, mode included
+RUN mkdir -p /rootfs/var/lib/weft-server && chmod 700 /rootfs/var/lib/weft-server
 
 FROM scratch
+COPY --from=build /rootfs/ /
 COPY --from=build /weft /weft
 ENTRYPOINT ["/weft"]
 CMD ["run", "--config", "/etc/weft/config.toml"]

@@ -125,8 +125,10 @@ themselves before deciding.
 
 ## Getting Started
 
-The [README](https://github.com/justusjz/weft#readme) explains how to build or download Weft and
-set up a network: create a CA, generate keys, sign certificates and run nodes. From there:
+The [quick start](quick-start.md) sets a network up with the enrollment server, in Docker: a
+web interface for the network and its devices, which enroll with invites and renew their
+certificates by themselves. The [README](https://github.com/justusjz/weft#readme) explains how to build or download Weft and
+set up a network by hand: create a CA, generate keys, sign certificates and run nodes. From there:
 
 - [Configuration](configuration.md): every setting, the firewall, lighthouses, relays,
   external routes, reloading and logs.
