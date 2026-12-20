@@ -1,11 +1,22 @@
 [package]
 name = "weft"
-version = "0.2.4"
+version.workspace = true
 edition = "2024"
 license = "Apache-2.0"
 publish = false
 
+# weft-enroll: the enrollment protocol as a library of its own, for other
+# enrollment servers (see crates/weft-enroll/README.md). Both are default
+# members: plain `cargo test` and `cargo clippy` cover both.
+[workspace]
+members = [".", "crates/weft-enroll"]
+default-members = [".", "crates/weft-enroll"]
+
+[workspace.package]
+version = "0.2.4"
+
 [dependencies]
+weft-enroll = { path = "crates/weft-enroll" }
 arc-swap = "1.9.5"
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 arrayvec = "0.7.9"
@@ -98,5 +109,8 @@ opt-level = 3
 
 # model checking of the work queue's wake-ups: RUSTFLAGS="--cfg loom"
 # cargo test --release --lib work_queue
+[dev-dependencies]
+weft-enroll = { path = "crates/weft-enroll", features = ["testing"] }
+
 [target.'cfg(loom)'.dev-dependencies]
 loom = "0.7.3"

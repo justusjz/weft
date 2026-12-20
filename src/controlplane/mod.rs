@@ -1,4 +1,4 @@
-pub mod cert;
+pub use crate::weft_enroll::cert;
 pub mod claims;
 pub mod control;
 pub mod frodo;
@@ -12,7 +12,7 @@ pub mod message;
 pub mod packet;
 pub mod pmtu;
 pub mod psk;
-pub mod sign;
+pub use crate::weft_enroll::sign;
 pub mod sntrup;
 pub mod status;
 pub mod token;

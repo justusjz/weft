@@ -1340,7 +1340,17 @@ dependencies = [
  "socket2",
  "toml",
  "ureq",
+ "weft-enroll",
  "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "weft-enroll"
+version = "0.2.4"
+dependencies = [
+ "aws-lc-rs",
+ "slh-dsa",
  "zeroize",
 ]
 

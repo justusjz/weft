@@ -129,14 +129,14 @@ impl<'a> Value<'a> {
 
     /// For tests: encode maps in their order, without checking for
     /// duplicate keys, e.g. as ciborium wrote them, or malformed.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn encode_as_is(&self) -> Vec<u8> {
         let mut out = Vec::new();
         self.encode_as_is_into(&mut out);
         out
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     fn encode_as_is_into(&self, out: &mut Vec<u8>) {
         match self {
             Value::Array(items) => {
@@ -256,7 +256,7 @@ impl<'a> Value<'a> {
     }
 
     /// A copy that borrows nothing.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn into_owned(self) -> Value<'static> {
         match self {
             Value::Uint(n) => Value::Uint(n),

@@ -44,9 +44,9 @@ const canonical: bitstring.
 reduc forall sk: bitstring, ctx: bitstring, d: bitstring, variant: bitstring;
   sig_ok(spk(sk), ctx, d, sigpair(sigma(sk, ctx, d), variant)) = True().
 
-letfun weft__controlplane__sign__Impl_1__sign(sk: bitstring, ctx: bitstring, d: bitstring) =
+letfun weft__weft_enroll__sign__Impl_1__sign(sk: bitstring, ctx: bitstring, d: bitstring) =
   sigpair(sigma(sk, ctx, d), canonical).
-letfun weft__controlplane__sign__Impl__verify(pk: bitstring, ctx: bitstring, d: bitstring, s: bitstring) =
+letfun weft__weft_enroll__sign__Impl__verify(pk: bitstring, ctx: bitstring, d: bitstring, s: bitstring) =
   let r = sig_ok(pk, ctx, d, s) in r else False().
 
 (* --------------------------------------------------------- Certificates *)
@@ -59,18 +59,18 @@ letfun ca_certify(ca: bitstring, addr: bitstring, pk: bitstring) =
   mkcert(addr, pk, sigpair(sigma(ca, cert_context, (addr, pk)), canonical)).
 
 const tbs_other: bitstring.
-letfun weft__controlplane__cert__Impl_3__decode(b: bitstring) = b.
-letfun weft__controlplane__cert__Impl_3__as_bytes(c: bitstring) = c.
-letfun weft__controlplane__cert__Impl_3__tbs(c: bitstring) =
+letfun weft__weft_enroll__cert__Impl_3__decode(b: bitstring) = b.
+letfun weft__weft_enroll__cert__Impl_3__as_bytes(c: bitstring) = c.
+letfun weft__weft_enroll__cert__Impl_3__tbs(c: bitstring) =
   let mkcert(addr, pk, s) = c in
-  weft__controlplane__cert__Tbs__Tbs(tbs_other, addr, tbs_other, tbs_other, tbs_other, tbs_other, pk).
+  weft__weft_enroll__cert__Tbs__Tbs(tbs_other, addr, tbs_other, tbs_other, tbs_other, tbs_other, pk).
 (* anchors are the CA's public key; an Err ends the trace *)
-letfun weft__controlplane__cert__Impl_3__verify(c: bitstring, anchors: bitstring, now: bitstring) =
+letfun weft__weft_enroll__cert__Impl_3__verify(c: bitstring, anchors: bitstring, now: bitstring) =
   let mkcert(addr, pk, s) = c in
   let (=True()) = sig_ok(anchors, cert_context, (addr, pk), s) in
-  weft__controlplane__cert__Impl_3__tbs(c).
-letfun weft__controlplane__cert__Impl_2__has_address(tbs: bitstring, a: bitstring) =
-  if weft__controlplane__cert__Tbs__Tbs__addresses(tbs) = a then True() else False().
+  weft__weft_enroll__cert__Impl_3__tbs(c).
+letfun weft__weft_enroll__cert__Impl_2__has_address(tbs: bitstring, a: bitstring) =
+  if weft__weft_enroll__cert__Tbs__Tbs__addresses(tbs) = a then True() else False().
 
 (* ------------------------------------------------------------------ KEM *)
 

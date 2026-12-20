@@ -20,12 +20,10 @@ use std::{
 
 use aws_lc_rs::digest;
 
-use crate::{
-    controlplane::sign::{Fingerprint, PublicKey, SigningKey},
-    util::{
-        cbor::Value,
-        prefix::{Prefix, to_mapped},
-    },
+use super::{
+    cbor::Value,
+    prefix::{Prefix, to_mapped},
+    sign::{Fingerprint, PublicKey, SigningKey},
 };
 
 pub const CERTIFICATE_CONTEXT: &[u8] = b"weft certificate v1";
@@ -622,8 +620,7 @@ mod tests {
         Tbs {
             name: "node-a".into(),
             addresses: vec![
-                crate::util::prefix::Prefix::new("fd00::1".parse::<Ipv6Addr>().unwrap().into(), 64)
-                    .unwrap(),
+                Prefix::new("fd00::1".parse::<Ipv6Addr>().unwrap().into(), 64).unwrap(),
             ],
             groups: vec!["servers".into(), "ssh".into()],
             segments: vec![],
@@ -941,7 +938,7 @@ mod tests {
     /// largest honest ones fit easily.
     #[test]
     fn size_limit() {
-        use crate::controlplane::sign::{MLDSA65_P384, SLHDSA128F_P384};
+        use super::super::sign::{MLDSA65_P384, SLHDSA128F_P384};
         // the largest signature (by the CA) and the largest key
         let ca = SigningKey::generate_for(SLHDSA128F_P384).unwrap();
         let node = SigningKey::generate_for(MLDSA65_P384).unwrap();

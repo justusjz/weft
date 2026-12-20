@@ -18,6 +18,18 @@
 // issuing certificates, ...) is unused: Linux builds still catch dead code.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+// The enrollment protocol's crate (crates/weft-enroll), which Weft's own
+// modules re-export. For hax (verification/hax), whose ProVerif backend
+// can't read the fields of other crates' structs, its source is a module
+// of this crate instead: so it uses `super::`, never `crate::`, for its own
+// modules.
+#[cfg(not(hax))]
+use ::weft_enroll;
+#[cfg(hax)]
+#[allow(unexpected_cfgs)]
+#[path = "../crates/weft-enroll/src/lib.rs"]
+mod weft_enroll;
+
 mod controlplane;
 mod dataplane;
 mod enroll;

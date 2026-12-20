@@ -31,6 +31,7 @@ RUN cargo install --locked cargo-auditable@0.7.8
 WORKDIR /src
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY src src
+COPY crates crates
 COPY vendor vendor
 COPY web/package.json web/package-lock.json web/index.html web/tsconfig.json web/vite.config.ts web/
 COPY web/src web/src

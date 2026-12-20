@@ -252,7 +252,7 @@ enum Inner {
 
 impl SigningKey {
     /// Generate a new key for algorithm 1 (small and fast, for tests).
-    #[cfg(any(test, fuzzing))]
+    #[cfg(any(test, fuzzing, feature = "testing"))]
     pub fn generate() -> SigningKey {
         Self::generate_for(MLDSA44_ED25519).expect("algorithm 1 is known")
     }

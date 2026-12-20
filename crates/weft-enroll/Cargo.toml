@@ -1,0 +1,24 @@
+# Weft's enrollment protocol as a library, for enrollment servers other
+# than the reference one (`weft server`): the messages, certificates,
+# signatures and the server's state machine, without HTTP, storage or
+# sign-in (see README.md). Weft itself uses it too. Not on crates.io:
+# depend on it through git, pinned to a revision; the API isn't stable.
+[package]
+name = "weft-enroll"
+version.workspace = true
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+aws-lc-rs = "1.20.0"
+slh-dsa = { version = "0.2.0", features = ["zeroize"] }
+zeroize = "1.9.2"
+
+[features]
+# Helpers for tests (e.g. `SigningKey::generate`): never in a real build.
+testing = []
+
+[lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)", "cfg(hax)"] }

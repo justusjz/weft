@@ -126,6 +126,11 @@ PSKs, or leaked ephemeral keys. What it adds is the link to the code.
 - hax's ProVerif backend is experimental, and hax pins an older nightly
   Rust: `src/lib.rs` enables a few since-stabilized library features under
   `cfg(hax)` for it.
+- Certificates and signatures live in the `weft-enroll` crate
+  (crates/weft-enroll). The backend can't read the fields of another
+  crate's structs, so under `cfg(hax)` `src/lib.rs` compiles that crate's
+  source as the module `weft::weft_enroll` instead: hence the names
+  `weft__weft_enroll__cert__...` in `weft.pvl`.
 
 ## Running
 

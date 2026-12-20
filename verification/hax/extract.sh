@@ -13,7 +13,7 @@ for item in 'wire::**' 'callbacks::**' respond aead_ids choose_aead address \
   I="$I -$H::$item"
 done
 # types of other modules whose fields the core reads
-I="$I +:weft::controlplane::psk::PskConfig +:weft::controlplane::cert::Tbs"
+I="$I +:weft::controlplane::psk::PskConfig +:weft::weft_enroll::cert::Tbs"
 I="$I +:weft::controlplane::kem::DataKeys"
 cargo hax -C --lib \; into -i "$I" --output-dir "$out" proverif \
   --keep-trait-calls "$H::ResponderPolicy::**"

@@ -1,9 +1,9 @@
-pub mod cbor;
+pub use crate::weft_enroll::cbor;
 pub mod connector;
 pub mod counters;
 pub mod lifo;
 pub mod log_limit;
-pub mod prefix;
+pub use crate::weft_enroll::prefix;
 pub mod reorder;
 pub mod replay;
 #[cfg_attr(not(windows), allow(dead_code))]
