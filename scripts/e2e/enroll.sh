@@ -24,7 +24,7 @@
 #           back, renews and starts
 #   proxy   the device's node reaches the server only through its `proxy`
 #           (connect_proxy.py), and ignores HTTPS_PROXY
-#   builtin the server runs its own lighthouse ([lighthouse]) instead of
+#   builtin the server runs its own lighthouse (--lighthouse) instead of
 #           the one configured by hand; a second device (in namespace A)
 #           finds the first through it. Certificates live 2 minutes: the
 #           server renews the lighthouse's, and the devices still connect
@@ -96,15 +96,7 @@ networks = ["fd00::/64", "10.42.0.0/24"]
 certificate_lifetime = "$CERT_LIFETIME"
 poll_interval = "$POLL"
 CONF
-if [ "$SCENARIO" = builtin ]; then
-  cat >> server.toml <<CONF
-
-[lighthouse]
-endpoint = "10.9.0.1:4242"
-lock_memory = false
-local_api = "$WORK/lh.sock"
-CONF
-else
+if [ "$SCENARIO" != builtin ]; then
   cat >> server.toml <<CONF
 lighthouses = ["fd00::1"]
 # the lighthouse's IPv4 address, which the server doesn't know about
@@ -193,7 +185,24 @@ if [ "$SCENARIO" = proxy ]; then
   python3 -I "$DIR/connect_proxy.py" 10.9.0.1 3128 "$WORK/proxy.log" &
   PROXY=$!
 fi
-"$BIN" server run --config server.toml 2>server.log &
+# the configuration into the database, once; the CA key encrypted with
+# the secret
+head -c 32 /dev/urandom | base64 > secret
+"$BIN" server import --config server.toml --state "$WORK/server" --secret-file "$WORK/secret"
+export WEFT_SERVER_ADMIN="$WORK/server.sock"
+LIGHTHOUSE=
+if [ "$SCENARIO" = builtin ]; then
+  LIGHTHOUSE="--lighthouse --lighthouse-endpoint 10.9.0.1:4242 --lighthouse-lock-memory false
+    --lighthouse-local-api $WORK/lh.sock"
+fi
+server() {
+  # a subshell (&) of its own: exec, so that $! is the server
+  # shellcheck disable=SC2086
+  exec "$BIN" server run --state "$WORK/server" --secret-file "$WORK/secret" \
+    --listen 10.9.0.1:8443 --tls-certificate "$WORK/tls.pem" --tls-key "$WORK/tls.key" \
+    $LIGHTHOUSE
+}
+server 2>server.log &
 SERVER=$!
 if [ "$SCENARIO" = builtin ]; then
   # the server's: its log goes to server.log
@@ -219,11 +228,11 @@ browse() {
   echo "$CODE" >&"$2"
 }
 
-INVITE=$("$BIN" server code --config server.toml --name phone --groups staff)
+INVITE=$("$BIN" server code --name phone --groups staff)
 echo "invite: $INVITE"
 if [ "$SCENARIO" = oidc ]; then
   # signing in instead of the code
-  INVITE=$("$BIN" server invite --config server.toml)
+  INVITE=$("$BIN" server invite)
   echo "invite: $INVITE"
   mkfifo code.fifo
   exec 3<>code.fifo
@@ -241,15 +250,15 @@ fi
 if [ "$SCENARIO" = builtin ]; then
   # a second device, in namespace C
   sed -e "s|$WORK/dev\"|$WORK/dev2\"|; s|dev.sock|dev2.sock|" dev.toml > dev2.toml
-  "$BIN" server code --config server.toml --name laptop | inc "$BIN" enroll --state "$WORK/dev2" --yes
+  "$BIN" server code --name laptop | inc "$BIN" enroll --state "$WORK/dev2" --yes
 fi
-"$BIN" server devices --config server.toml
+"$BIN" server devices
 if [ -n "$SERVER_NAME" ]; then
   # from here on, the name only resolves through DNS
   umount /etc/hosts /etc/nsswitch.conf
 fi
 
-audit() { "$BIN" server audit --config server.toml; }
+audit() { "$BIN" server audit; }
 serial() { "$BIN" print "$WORK/dev/bundle" | awk '/serial:/ {print $2}'; }
 pings() {
   if [ "$SCENARIO" = builtin ]; then
@@ -293,7 +302,7 @@ sleep 1
 if [ "$SCENARIO" = expired ]; then
   inb "$BIN" status --local-api "$WORK/dev.sock" 2>&1 | grep -q "waiting for a new certificate" ||
     fail "weft status doesn't say it's waiting"
-  "$BIN" server run --config server.toml 2>>server.log &
+  server 2>>server.log &
   SERVER=$!
   # the next try comes a minute later (plus up to 10%), then the node starts
   for i in $(seq 1 90); do grep -q "tunnel established" dev.log && break; sleep 1; done
@@ -353,7 +362,7 @@ case $SCENARIO in
     ;;
   builtin)
     audit | grep -q "new device lighthouse" || fail "no lighthouse device"
-    "$BIN" server remove --config server.toml lighthouse 2>remove.out &&
+    "$BIN" server remove lighthouse 2>remove.out &&
       fail "the lighthouse could be removed"
     grep -q "own lighthouse" remove.out || fail "removing the lighthouse: $(cat remove.out)"
     KEY=$(cat server/lighthouse.key)
@@ -371,8 +380,8 @@ case $SCENARIO in
     pings "after the lighthouse's renewal"
     ;;
   remove)
-    ID=$("$BIN" server devices --config server.toml | awk '{print $1}')
-    "$BIN" server remove --config server.toml "$ID"
+    ID=$("$BIN" server devices | awk '{print $1}')
+    "$BIN" server remove "$ID"
     # the next poll comes within a minute (plus up to 10%)
     for i in $(seq 1 90); do kill -0 $DEV 2>/dev/null || break; sleep 1; done
     if kill -0 $DEV 2>/dev/null; then

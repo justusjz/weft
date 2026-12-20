@@ -277,7 +277,7 @@ impl fmt::Debug for Enrolled {
 
 /// A blocklist entry: a certificate ID or a key fingerprint (both as shown
 /// by `weft print`), and optionally when the blocked certificate expires.
-#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Blocked {
     pub certificate: Option<String>,

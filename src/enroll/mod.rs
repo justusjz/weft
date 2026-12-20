@@ -5,6 +5,7 @@
 //! - `message`: the messages, their encoding and their checks.
 //! - `server`: the server side, without HTTP.
 //! - `store`: its database (not on Android).
+//! - `settings`: the reference server's configuration in it.
 //! - `client`: the device side, over any transport.
 //! - `state`: an enrolled device's files.
 //! - `https`: the client's transport.
@@ -34,6 +35,8 @@ pub mod oidc;
 pub mod reference;
 #[cfg(not(target_os = "android"))]
 pub mod server;
+#[cfg(not(target_os = "android"))]
+pub mod settings;
 pub mod state;
 #[cfg(not(target_os = "android"))]
 pub mod store;

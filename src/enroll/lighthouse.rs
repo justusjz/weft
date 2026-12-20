@@ -24,7 +24,7 @@ use std::{
 };
 
 use crossbeam_channel::{Receiver, Sender, select, unbounded};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::{
     controlplane::sign::{MLDSA65_P384, SigningKey},
@@ -63,35 +63,20 @@ pub const DEFAULT_LOCAL_API: &str = if cfg!(windows) {
     "/run/weft/server-lighthouse.sock"
 };
 
-/// The server configuration's `[lighthouse]`.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// A replica's lighthouse (`weft server run --lighthouse ...`).
+#[derive(Debug)]
 pub struct LighthouseConfig {
     /// UDP address and port to listen on.
-    #[serde(default = "default_listen")]
     pub listen: SocketAddr,
     /// Where devices reach it, as in a node's `[hosts]` (a host name or IP
     /// address, and a port): every device gets every replica's.
     pub endpoint: String,
     /// Also relay for the devices (all of them use it).
-    #[serde(default)]
     pub relay: bool,
     /// As a node's `lock_memory`.
-    #[serde(default = "default_true")]
     pub lock_memory: bool,
     /// The lighthouse's local API (each node on a machine needs its own).
-    #[serde(default = "default_local_api")]
     pub local_api: String,
-}
-
-fn default_listen() -> SocketAddr {
-    "[::]:4242".parse().unwrap()
-}
-fn default_true() -> bool {
-    true
-}
-fn default_local_api() -> String {
-    DEFAULT_LOCAL_API.into()
 }
 
 /// The lighthouse's configuration file, as the server writes it.

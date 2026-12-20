@@ -19,7 +19,7 @@
 use std::{io, path::PathBuf};
 
 use base64::Engine;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ureq::Agent;
 use zeroize::Zeroizing;
@@ -33,15 +33,20 @@ use crate::{
 };
 
 /// `[oidc]` in the reference server's configuration.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OidcConfig {
     /// The provider's issuer URL; its discovery document is at
     /// `<issuer>/.well-known/openid-configuration`.
     pub issuer: String,
     pub client_id: String,
-    /// A file with the client secret (first line).
-    pub client_secret_file: PathBuf,
+    /// The client secret (in the database's configuration).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    /// A file with the client secret (first line): in a configuration
+    /// file to import (see `settings`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret_file: Option<PathBuf>,
     #[serde(default = "default_scopes")]
     pub scopes: Vec<String>,
     /// The userinfo claim with the user's groups.
@@ -126,6 +131,15 @@ fn text(value: &Value, key: &str) -> Option<String> {
     value.get(key)?.as_str().map(str::to_owned)
 }
 
+/// The client secret in `path` (its first line).
+pub fn client_secret(path: &std::path::Path) -> io::Result<Zeroizing<String>> {
+    files::warn_if_exposed_path(path);
+    let secret = files::read_secret(path)?;
+    Ok(Zeroizing::new(
+        secret.lines().next().unwrap_or_default().trim().to_owned(),
+    ))
+}
+
 impl Provider {
     /// Fetch the provider's discovery document.
     pub fn discover(config: &OidcConfig, roots: &[Vec<u8>]) -> io::Result<Provider> {
@@ -136,14 +150,13 @@ impl Provider {
                 config.issuer
             )));
         }
-        files::warn_if_exposed_path(&config.client_secret_file);
-        let secret = files::read_secret(&config.client_secret_file)?;
-        let secret = Zeroizing::new(secret.lines().next().unwrap_or_default().trim().to_owned());
+        let secret = match (&config.client_secret, &config.client_secret_file) {
+            (Some(secret), _) => Zeroizing::new(secret.trim().to_owned()),
+            (None, Some(path)) => client_secret(path)?,
+            (None, None) => Zeroizing::new(String::new()),
+        };
         if secret.is_empty() {
-            return Err(invalid(format!(
-                "{}: no client secret",
-                config.client_secret_file.display()
-            )));
+            return Err(invalid("no client secret".into()));
         }
         let agent = crate::enroll::https::agent(roots, None);
         let url = format!(

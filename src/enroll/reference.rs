@@ -8,10 +8,9 @@
 //! clients send it their requests and wait for its answers.
 
 use std::{
-    collections::BTreeMap,
     fs,
     io::{self, Write},
-    net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener},
+    net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
     sync::Arc,
     thread,
@@ -23,26 +22,23 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::{
-    controlplane::sign::{Fingerprint, SigningKey},
+    controlplane::sign::Fingerprint,
     enroll::{
         http::{self, Job, Response},
         lighthouse::{self, Lighthouse, LighthouseConfig},
-        message::{Blocked, BlockedEntry, Invite, hex, parse_hex},
-        oidc::{OidcConfig, Provider, pkce, query_param},
-        server::{Context, Grant, PendingInfo, Server, Settings, SignInError, User},
+        message::{Invite, hex},
+        oidc::{Provider, pkce, query_param},
+        server::{Context, Grant, PendingInfo, Server, SignInError, User},
+        settings,
         store::Store,
         users::{self, Users},
     },
-    node::{
-        cli::{load_ca_key, parse_duration},
-        config::HostAddr,
-        files, now,
-    },
+    node::{files, now},
     sys::{
         api::{Client, Listener},
         signals::{Signal, Signals},
     },
-    util::prefix::{Prefix, to_mapped},
+    util::prefix::Prefix,
 };
 
 pub const DEFAULT_ADMIN: &str = if cfg!(windows) {
@@ -65,12 +61,15 @@ const SIGN_IN_LIFETIME: u64 = 600;
 /// How often the server looks for users to check with the provider.
 const CHECK_TICK: Duration = Duration::from_secs(60);
 
-/// The reference server's configuration file.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ServerConfig {
-    /// The server's URL, exactly as in invites.
-    pub url: String,
+/// How `weft server run` runs (its command-line options): what only
+/// matters to this replica. The network's settings are in the database.
+pub struct RunOptions {
+    /// The replica's own directory: the database (unless `database`),
+    /// the lighthouse's files and the replica's ID.
+    pub state: PathBuf,
+    pub database: Option<PathBuf>,
+    /// The secret that encrypts the CA key in the database.
+    pub secret_file: PathBuf,
     pub listen: SocketAddr,
     /// TLS certificate chain and key (PEM files); without them, plain HTTP
     /// (behind a reverse proxy that does TLS).
@@ -78,210 +77,59 @@ pub struct ServerConfig {
     pub tls_key: Option<PathBuf>,
     /// Take the client's address from `X-Forwarded-For` (only behind a
     /// reverse proxy that sets it).
-    #[serde(default)]
     pub forwarded: bool,
-    /// The CA (its `weft ca` .crt file) and its key, which sign
-    /// certificates and bundles.
-    pub ca: PathBuf,
-    pub ca_key: PathBuf,
-    /// For an encrypted CA key: a file with the passphrase (first line).
-    pub passphrase_file: Option<PathBuf>,
-    /// Further CAs that devices trust (e.g. an offline one for servers).
-    #[serde(default)]
-    pub extra_cas: Vec<PathBuf>,
-    /// Where the server keeps its state and audit log.
-    pub state: PathBuf,
     /// The admin socket (named pipe on Windows).
-    #[serde(default = "default_admin")]
     pub admin: String,
-    /// Networks to allocate addresses from, e.g. ["fd00::/64",
-    /// "10.42.0.0/24"]: each device gets one address in each.
-    pub networks: Vec<String>,
-    /// Addresses or prefixes never allocated, e.g. nodes configured
-    /// outside the server (lighthouses, relays and hosts are skipped
-    /// anyway).
-    #[serde(default)]
-    pub reserved: Vec<String>,
-    #[serde(default = "default_certificate_lifetime")]
-    pub certificate_lifetime: String,
-    #[serde(default = "default_bundle_lifetime")]
-    pub bundle_lifetime: String,
-    #[serde(default = "default_poll_interval")]
-    pub poll_interval: String,
-    #[serde(default)]
-    pub lighthouses: Vec<String>,
-    #[serde(default)]
-    pub relays: Vec<String>,
-    /// Underlay addresses of hosts (lighthouses, relays), as in a node's
-    /// `[hosts]`.
-    #[serde(default)]
-    pub hosts: BTreeMap<String, Vec<String>>,
-    /// Blocked certificates and keys, as in a node's `[[blocked]]`.
-    #[serde(default)]
-    pub blocked: Vec<crate::node::config::Blocked>,
-    /// Split DNS for the devices: `[[dns.forward]]`, as in a node's.
-    #[serde(default)]
-    pub dns: ServerDns,
-    /// Signing users in with OpenID Connect (see `oidc`); without it,
-    /// devices enroll with enrollment codes only.
-    #[serde(default)]
-    pub oidc: Option<OidcConfig>,
-    /// The server's own lighthouse, run as a child process (see
-    /// `lighthouse`); without it, none.
-    #[serde(default)]
+    /// This replica's lighthouse, if it runs one.
     pub lighthouse: Option<LighthouseConfig>,
 }
 
-/// The server's `[dns]`.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ServerDns {
-    #[serde(default)]
-    pub forward: Vec<crate::node::resolver::zones::Forward>,
-}
-
-fn default_admin() -> String {
-    DEFAULT_ADMIN.into()
-}
-fn default_certificate_lifetime() -> String {
-    "30d".into()
-}
-fn default_bundle_lifetime() -> String {
-    "3d".into()
-}
-fn default_poll_interval() -> String {
-    "1h".into()
-}
-
 fn invalid(msg: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, msg.into())
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
-fn overlay_address(text: &str) -> io::Result<Ipv6Addr> {
-    text.parse::<IpAddr>()
-        .map(to_mapped)
-        .map_err(|_| invalid(format!("{text:?} is not an IP address")))
+/// The database: `database`, or `server.db` in `state`.
+fn open_store(state: &Path, database: Option<&Path>) -> io::Result<Store> {
+    create_state_dir(state)?;
+    let path = database.map_or_else(|| state.join(DATABASE_FILE), Path::to_owned);
+    Ok(Store::open(&path)?)
 }
 
-impl ServerConfig {
-    pub fn load(path: &Path) -> io::Result<ServerConfig> {
-        let text = files::read(path)?;
-        toml::from_str(&text).map_err(|e| {
-            let e = crate::util::text::toml_error(&text, &e);
-            invalid(format!("{}: {e}", path.display()))
-        })
+/// Take a configuration file of the old form (`server.toml`) into a new
+/// database, the CA key encrypted with the secret in `secret_file`. What
+/// are command-line options now, it prints.
+pub fn import(
+    config: &Path,
+    state: &Path,
+    database: Option<&Path>,
+    secret_file: &Path,
+) -> io::Result<()> {
+    let secret = settings::read_secret(secret_file)?;
+    let file = settings::ConfigFile::load(config)?;
+    let options = settings::local_options(&file);
+    let (network, ca, key) = file.read()?;
+    let mut store = open_store(state, database)?;
+    let tx = store.begin()?;
+    if tx.meta("settings")?.is_some() {
+        return Err(invalid(
+            "the database has a configuration already: import only into a new one",
+        ));
     }
-
-    /// The settings for `Server`, and the signing CA's key.
-    fn settings(&self) -> io::Result<(Settings, SigningKey)> {
-        if !crate::enroll::message::valid_server(&self.url) {
-            return Err(invalid(format!(
-                "url {:?}: must be an https URL (http only for loopback addresses)",
-                self.url
-            )));
-        }
-        let ca = files::decode_ca(&files::read(&self.ca)?)?;
-        files::warn_if_exposed_path(&self.ca_key);
-        if let Some(path) = &self.passphrase_file {
-            files::warn_if_exposed_path(path);
-        }
-        let key = load_ca_key(&self.ca_key, self.passphrase_file.as_deref())?;
-        if key.public_key() != &ca.public_key {
-            return Err(invalid(format!(
-                "{} isn't the key of {}",
-                self.ca_key.display(),
-                self.ca.display()
-            )));
-        }
-        let mut cas = vec![ca];
-        for path in &self.extra_cas {
-            cas.push(files::decode_ca(&files::read(path)?)?);
-        }
-        let networks = self
-            .networks
-            .iter()
-            .map(|n| {
-                n.parse::<Prefix>()
-                    .map_err(|e| invalid(format!("networks: {n:?}: {e}")))
-            })
-            .collect::<io::Result<Vec<_>>>()?;
-        let reserved = self
-            .reserved
-            .iter()
-            .map(|n| {
-                n.parse::<Prefix>()
-                    .or_else(|_| n.parse::<IpAddr>().map(Prefix::host))
-                    .map_err(|_| invalid(format!("reserved: {n:?} is no address or prefix")))
-            })
-            .collect::<io::Result<Vec<_>>>()?;
-        if networks.is_empty() {
-            return Err(invalid("networks: at least one is needed"));
-        }
-        let duration = |name: &str, text: &str| {
-            parse_duration(text).map_err(|e| invalid(format!("{name}: {e}")))
-        };
-        let hosts = self
-            .hosts
-            .iter()
-            .map(|(address, endpoints)| {
-                let mut urls = 0;
-                for endpoint in endpoints {
-                    let entry =
-                        HostAddr::parse(endpoint).map_err(|e| invalid(format!("hosts: {e}")))?;
-                    urls += usize::from(matches!(entry, HostAddr::WebSocket(_)));
-                }
-                if urls > 1 {
-                    return Err(invalid(format!(
-                        "hosts: more than one WebSocket URL for {address}"
-                    )));
-                }
-                Ok((overlay_address(address)?, endpoints.clone()))
-            })
-            .collect::<io::Result<Vec<_>>>()?;
-        let blocked = self
-            .blocked
-            .iter()
-            .map(|b| {
-                let hash = |text: &str| {
-                    parse_hex(text)
-                        .ok_or_else(|| invalid(format!("blocked: {text:?} isn't 64 hex digits")))
-                };
-                let what = match (&b.certificate, &b.key) {
-                    (Some(id), None) => Blocked::Certificate(hash(id)?),
-                    (None, Some(key)) => Blocked::Key(hash(key)?),
-                    _ => return Err(invalid("blocked: each entry has certificate or key")),
-                };
-                Ok(BlockedEntry {
-                    what,
-                    not_after: None,
-                })
-            })
-            .collect::<io::Result<Vec<_>>>()?;
-        let settings = Settings {
-            url: self.url.clone(),
-            cas,
-            networks,
-            reserved,
-            certificate_lifetime: duration("certificate_lifetime", &self.certificate_lifetime)?,
-            bundle_lifetime: duration("bundle_lifetime", &self.bundle_lifetime)?,
-            poll_interval: duration("poll_interval", &self.poll_interval)?.max(60),
-            lighthouses: self
-                .lighthouses
-                .iter()
-                .map(|a| overlay_address(a))
-                .collect::<io::Result<_>>()?,
-            relays: self
-                .relays
-                .iter()
-                .map(|a| overlay_address(a))
-                .collect::<io::Result<_>>()?,
-            hosts,
-            blocked,
-            dns_forward: self.dns.forward.clone(),
-        };
-        settings.check().map_err(invalid)?;
-        Ok((settings, key))
+    settings::store_settings(&tx, &network, &ca)?;
+    settings::store_ca(&tx, &ca, &key, &secret)?;
+    tx.audit(
+        now(),
+        &format!("imported the configuration from {}", config.display()),
+    )?;
+    tx.commit()?;
+    crate::util::text::safe_println!("imported {}", config.display());
+    if !options.is_empty() {
+        crate::util::text::safe_println!(
+            "these are options of weft server run now: {}",
+            options.join(" ")
+        );
     }
+    Ok(())
 }
 
 /// An admin command, as a line of JSON.
@@ -357,21 +205,24 @@ pub fn admin(name: &str, request: &AdminRequest) -> io::Result<AdminResponse> {
 
 type AdminJob = (AdminRequest, Sender<AdminResponse>);
 
-/// Run the server until it fails.
-pub fn run(path: &Path) -> io::Result<()> {
+/// Run the server until it fails, or is told to stop.
+pub fn run(mut config: RunOptions) -> io::Result<()> {
     crate::node::logging::init();
-    let mut config = ServerConfig::load(path)?;
-    let (settings, key) = config.settings()?;
+    let secret = settings::read_secret(&config.secret_file)?;
+    let mut store = open_store(&config.state, config.database.as_deref())?;
+    let tx = store.begin()?;
+    let Some((network, ca, key)) = settings::load(&tx, &secret)? else {
+        return Err(invalid(
+            "the database has no configuration yet: import one with weft server import",
+        ));
+    };
+    tx.commit()?;
+    drop(secret);
+    let settings = network.settings(ca)?;
     let ca_fingerprint = key.public_key().fingerprint();
     let url = settings.url.clone();
-    let check_interval = match &config.oidc {
-        Some(oidc) => parse_duration(&oidc.check_interval)
-            .map_err(|e| invalid(format!("oidc.check_interval: {e}")))?,
-        None => 3600,
-    };
-    create_state_dir(&config.state)?;
-    let issuer = config.oidc.as_ref().map(|oidc| oidc.issuer.clone());
-    let store = Store::open(&config.state.join(DATABASE_FILE))?;
+    let check_interval = network.check_interval()?;
+    let issuer = network.oidc.as_ref().map(|oidc| oidc.issuer.clone());
     let mut server = Server::new(settings, key, Users::new(check_interval), store)?;
     server
         .transaction(|_, tx| Users::check_issuer(tx, issuer.as_deref()))?
@@ -396,7 +247,7 @@ pub fn run(path: &Path) -> io::Result<()> {
     if let Some(lighthouse) = &mut lighthouse {
         lighthouse.update(&mut server, now())?;
     }
-    if let Some(oidc) = &config.oidc
+    if let Some(oidc) = &network.oidc
         && oidc.allowed_groups.is_empty()
         && oidc.allowed_domains.is_empty()
     {
@@ -406,7 +257,7 @@ pub fn run(path: &Path) -> io::Result<()> {
              allowed_domains)"
         );
     }
-    let provider = match &config.oidc {
+    let provider = match &network.oidc {
         Some(oidc) => Some(Arc::new(Provider::discover(
             oidc,
             &crate::enroll::https::system_roots()?,
@@ -419,7 +270,7 @@ pub fn run(path: &Path) -> io::Result<()> {
             files::read_secret(key)?
         })?),
         (None, None) => None,
-        _ => return Err(invalid("tls_certificate and tls_key go together")),
+        _ => return Err(invalid("--tls-certificate and --tls-key go together")),
     };
     let listener = TcpListener::bind(config.listen)
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", config.listen)))?;

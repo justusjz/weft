@@ -20,7 +20,7 @@ pub const SYNTAX: &str = "lowercase labels of letters, digits, hyphens and under
                           internationalized ones as A-labels (xn--...), no trailing dot";
 
 /// Zones whose queries go to their own servers.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Forward {
     /// Well-formed zone names (see `is_valid`), each with everything
