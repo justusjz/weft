@@ -184,8 +184,9 @@ weft server login --name alice
 prints `https://weft.example.com/admin/login#...`, valid once, for 15 minutes (before the network
 is set up, the server doesn't know its URL yet: then only the path, to open at the server's
 address). The secret part is
-after `#`, which browsers don't send, so it shows up in no proxy's log; the page sends it with a
-button (the page's only script), so a chat app's link preview doesn't use it up. The name is for
+after `#`, which browsers don't send, so it shows up in no proxy's log; the app sends it to the
+server (`/admin/api/login`) when the button is pressed, so a chat app's link preview doesn't use
+it up. The name is for
 the audit log, which records each link, sign-in and sign-out. With a container,
 `docker compose exec weft weft server login --name alice`.
 

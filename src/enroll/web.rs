@@ -5,8 +5,9 @@
 //! `weft server login --name <who>` (over the admin socket, so only root
 //! on the server's machine) makes a link, `<url>/admin/login#<token>`:
 //! valid once, for `LINK_LIFETIME`. The token is in the fragment, which
-//! browsers don't send, so it's in no proxy's log; the page sends it with
-//! a button (a few lines of script), which link previews don't press. A
+//! browsers don't send, so it's in no proxy's log; the app's sign-in page
+//! sends it (`/admin/api/login`) with a button, which link previews don't
+//! press. A
 //! sign-in makes a session: a cookie (HttpOnly, SameSite=Strict, Secure
 //! over HTTPS) that ends after `SESSION_IDLE` unused, or `SESSION_LIFETIME`
 //! at most. The database keeps only SHA-256 hashes of the tokens (so that
@@ -22,7 +23,6 @@ use crate::util::prefix::Prefix;
 use crate::enroll::{
     http::{Request, Response},
     message::hex,
-    message::percent_decode,
     reference::page,
     server::{DeviceId, DeviceSummary, Directory, Grant, Server},
     settings,
@@ -192,12 +192,6 @@ const SEEN_GRANULARITY: u64 = 60;
 /// Longest name of who signs in.
 pub const MAX_NAME: usize = 64;
 
-const LOGIN_SCRIPT: &str = "\
-const form = document.getElementById('login');
-form.token.value = location.hash.slice(1);
-history.replaceState(null, '', location.pathname);
-";
-
 /// A new random token, as text.
 fn token() -> String {
     let mut bytes = [0u8; 32];
@@ -307,16 +301,6 @@ impl Site<'_> {
     }
 }
 
-/// A field of a form (`application/x-www-form-urlencoded`).
-fn form_field(body: &[u8], name: &str) -> Option<String> {
-    std::str::from_utf8(body)
-        .ok()?
-        .split('&')
-        .filter_map(|pair| pair.split_once('='))
-        .find(|(key, _)| *key == name)
-        .and_then(|(_, value)| percent_decode(&value.replace('+', " ")))
-}
-
 /// The session of `request`, if it has a valid one (and so, it was used).
 fn session(
     db: &mut impl Db,
@@ -346,15 +330,6 @@ fn session(
     })
 }
 
-fn forbidden() -> Response {
-    page(
-        403,
-        "Refused",
-        "<p>This request didn't come from this server's own page. Go back, reload the page and \
-         try again.</p>",
-    )
-}
-
 /// Answer a request for `/admin` or below.
 pub fn handle(db: &mut impl Db, site: &Site, request: &Request, now: u64) -> Response {
     match answer(db, site, request, now) {
@@ -376,57 +351,7 @@ fn answer(db: &mut impl Db, site: &Site, request: &Request, now: u64) -> Result<
     if !post && request.method != "GET" {
         return Ok(Response::text(405, "use GET or POST"));
     }
-    if post && !site.same_origin(request) {
-        return Ok(forbidden());
-    }
     Ok(match (path, post) {
-        ("/admin/login", false) => page(
-            200,
-            "Sign in",
-            "<form id=\"login\" method=\"post\" action=\"/admin/login\">\
-             <input type=\"hidden\" name=\"token\">\
-             <p><button type=\"submit\">Sign in</button></p></form>\
-             <script src=\"/admin/login.js\"></script>",
-        ),
-        ("/admin/login.js", false) => {
-            Response::new(200, "text/javascript; charset=utf-8", LOGIN_SCRIPT)
-        }
-        ("/admin/login", true) => {
-            let link = form_field(&request.body, "token").unwrap_or_default();
-            let name = db.tx(|tx| tx.take_admin_link(&hash(&link), now))?;
-            let Some(name) = name else {
-                return Ok(page(
-                    403,
-                    "This link doesn't work",
-                    "<p>It was used already, or it expired, or it's incomplete. Run \
-                     <code>weft server login --name &lt;your name&gt;</code> on the server again \
-                     for a new one.</p>",
-                ));
-            };
-            let token = token();
-            let mut csrf = [0u8; 32];
-            rand::fill(&mut csrf).expect("system randomness unavailable");
-            let session = AdminSession {
-                name: name.clone(),
-                csrf: csrf.to_vec(),
-                created: now,
-                seen: now,
-            };
-            db.tx(|tx| {
-                tx.put_admin_session(&hash(&token), &session)?;
-                tx.set_meta("admin_signed_in", &[1])
-            })?;
-            db.note(
-                now,
-                format!(
-                    "{name} signed in to the web interface with a link (from {})",
-                    request.ip
-                ),
-            )?;
-            let mut response = Response::redirect("/admin/".into());
-            response.cookies.push(site.session_cookie(&token));
-            response
-        }
         _ if path.starts_with("/admin/api/") => {
             return api(db, site, request, &path["/admin/api/".len()..], now);
         }
@@ -442,7 +367,7 @@ fn answer(db: &mut impl Db, site: &Site, request: &Request, now: u64) -> Result<
                 ),
             },
         },
-        _ => Response::text(404, "not found"),
+        _ => api_error(404, "not found"),
     })
 }
 
@@ -478,14 +403,66 @@ fn api_error(status: u16, message: &str) -> Response {
     json(status, &serde_json::json!({ "error": message }))
 }
 
+/// Sign in with the token of a link (`{"token": ...}`): a session.
+fn login(db: &mut impl Db, site: &Site, request: &Request, now: u64) -> Result<Response> {
+    #[derive(serde::Deserialize)]
+    struct Login {
+        token: String,
+    }
+    let Ok(login) = serde_json::from_slice::<Login>(&request.body) else {
+        return Ok(api_error(400, "malformed request"));
+    };
+    let name = db.tx(|tx| tx.take_admin_link(&hash(&login.token), now))?;
+    let Some(name) = name else {
+        return Ok(api_error(
+            403,
+            "this link was used already, or it expired, or it's incomplete: run weft server \
+             login --name <your name> on the server again for a new one",
+        ));
+    };
+    let token = token();
+    let mut csrf = [0u8; 32];
+    rand::fill(&mut csrf).expect("system randomness unavailable");
+    let session = AdminSession {
+        name: name.clone(),
+        csrf: csrf.to_vec(),
+        created: now,
+        seen: now,
+    };
+    db.tx(|tx| {
+        tx.put_admin_session(&hash(&token), &session)?;
+        tx.set_meta("admin_signed_in", &[1])
+    })?;
+    db.note(
+        now,
+        format!(
+            "{name} signed in to the web interface with a link (from {})",
+            request.ip
+        ),
+    )?;
+    let mut response = json(200, &serde_json::json!({}));
+    response.cookies.push(site.session_cookie(&token));
+    Ok(response)
+}
+
 /// Answer a request of the JSON API (`/admin/api/<path>`): all of them for
 /// a session only, and those that change something with its CSRF token in
 /// `X-CSRF-Token` too.
 fn api(db: &mut impl Db, site: &Site, request: &Request, path: &str, now: u64) -> Result<Response> {
+    let post = request.method == "POST";
+    // from our own pages only: the app's requests always say where from
+    if post && !site.same_origin(request) {
+        return Ok(api_error(
+            403,
+            "the request didn't come from this server's page",
+        ));
+    }
+    if (path, post) == ("login", true) {
+        return login(db, site, request, now);
+    }
     let Some((hash, session)) = session(db, site, request, now)? else {
         return Ok(api_error(401, "not signed in"));
     };
-    let post = request.method == "POST";
     if post {
         let csrf = request
             .csrf
@@ -685,7 +662,7 @@ mod tests {
             url: None,
             secure: true,
         };
-        let mut request = request("POST", "/admin/login", "", None);
+        let mut request = request("POST", "/admin/api/login", "", None);
         request.host = Some("weft.example.com:8443".into());
         for (origin, same) in [
             (Some("https://weft.example.com:8443"), true),
@@ -707,15 +684,6 @@ mod tests {
         assert!(!valid_name(" "));
         assert!(!valid_name("a\nb"));
         assert!(!valid_name(&"a".repeat(MAX_NAME + 1)));
-    }
-
-    #[test]
-    fn forms() {
-        assert_eq!(
-            form_field(b"a=1&token=x%2By+z", "token").as_deref(),
-            Some("x+y z")
-        );
-        assert_eq!(form_field(b"a=1", "token"), None);
     }
 
     fn request(method: &str, target: &str, body: &str, cookie: Option<&str>) -> Request {
@@ -754,27 +722,35 @@ mod tests {
         let token = link
             .strip_prefix("https://weft.example.com/admin/login#")
             .unwrap();
-        assert_eq!(
-            handle(
-                &mut server,
-                &site,
-                &request("GET", "/admin/login", "", None),
-                1000
-            )
-            .status,
-            200
+        // the app's page
+        let page = handle(
+            &mut server,
+            &site,
+            &request("GET", "/admin/login", "", None),
+            1000,
         );
+        assert_eq!(page.content_type, "text/html; charset=utf-8");
 
         // from elsewhere: refused, and the link still works
-        let mut foreign = request("POST", "/admin/login", &format!("token={token}"), None);
+        let mut foreign = request(
+            "POST",
+            "/admin/api/login",
+            &format!(r#"{{"token": "{token}"}}"#),
+            None,
+        );
         foreign.origin = Some("https://evil.example".into());
         assert_eq!(handle(&mut server, &site, &foreign, 1000).status, 403);
         foreign.origin = None;
         assert_eq!(handle(&mut server, &site, &foreign, 1000).status, 403);
 
-        let login = request("POST", "/admin/login", &format!("token={token}"), None);
+        let login = request(
+            "POST",
+            "/admin/api/login",
+            &format!(r#"{{"token": "{token}"}}"#),
+            None,
+        );
         let response = handle(&mut server, &site, &login, 1001);
-        assert_eq!(response.status, 303);
+        assert_eq!(response.status, 200);
         let cookie = session_cookie(&response);
         assert!(cookie.starts_with("__Host-weft-admin="));
         assert!(response.cookies[0].contains("HttpOnly; SameSite=Strict"));
@@ -864,7 +840,12 @@ mod tests {
     fn sign_in(db: &mut impl Db, site: &Site, now: u64) -> (String, String) {
         let link = create_link(db, "", "alice", now).unwrap();
         let token = link.rsplit('#').next().unwrap();
-        let login = request("POST", "/admin/login", &format!("token={token}"), None);
+        let login = request(
+            "POST",
+            "/admin/api/login",
+            &format!(r#"{{"token": "{token}"}}"#),
+            None,
+        );
         let cookie = session_cookie(&handle(db, site, &login, now));
         let session = handle(
             db,
@@ -1027,7 +1008,14 @@ mod tests {
         };
         let token = |link: String| link.rsplit('#').next().unwrap().to_owned();
         let old = token(create_link(&mut server, URL, "alice", 1000).unwrap());
-        let login = |t: &str| request("POST", "/admin/login", &format!("token={t}"), None);
+        let login = |t: &str| {
+            request(
+                "POST",
+                "/admin/api/login",
+                &format!(r#"{{"token": "{t}"}}"#),
+                None,
+            )
+        };
         assert_eq!(
             handle(&mut server, &site, &login(&old), 1000 + LINK_LIFETIME + 1).status,
             403

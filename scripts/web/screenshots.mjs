@@ -83,7 +83,7 @@ await send("Page.enable");
 await send("Runtime.enable");
 await send("Log.enable");
 await goto(link.startsWith("/") ? origin + link : link);
-await evaluate(`document.querySelector("#login button").click()`);
+await evaluate(`document.querySelector("#sign-in").click()`);
 await sleep(1500);
 for (const step of steps) {
   if (step === "setup") {

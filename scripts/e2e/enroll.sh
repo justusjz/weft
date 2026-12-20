@@ -238,7 +238,8 @@ if [ "$SCENARIO" = setup ]; then
   LINK=$("$BIN" server login --name e2e-setup 2>/dev/null)
   case $LINK in /admin/login#?*) ;; *) fail "not a link before the setup: $LINK" ;; esac
   curl -s --cacert tls-ca.pem -D setup.head -o /dev/null -H "Origin: $ORIGIN" \
-    --data "token=${LINK#*#}" "$ORIGIN/admin/login"
+    -H "Content-Type: application/json" --data "{\"token\": \"${LINK#*#}\"}" \
+    "$ORIGIN/admin/api/login"
   COOKIE=$(sed -n 's/^Set-Cookie: \([^;]*\);.*/\1/p' setup.head | tr -d '\r')
   curl -s --cacert tls-ca.pem -H "Cookie: $COOKIE" "$ORIGIN/admin/api/session" > session.json
   grep -q '"configured":false' session.json || fail "set up already: $(cat session.json)"
@@ -306,15 +307,16 @@ fi
 LINK=$("$BIN" server login --name e2e-admin)
 ORIGIN=${LINK%%/admin/*}
 TOKEN=${LINK#*#}
-curl -s --cacert tls-ca.pem "${LINK%%#*}" | grep -q 'name="token"' || fail "no sign-in page"
+curl -s --cacert tls-ca.pem "${LINK%%#*}" | grep -q '<div id="root">' || fail "no sign-in page"
 curl -s --cacert tls-ca.pem -D web.head -o /dev/null -H "Origin: $ORIGIN" \
-  --data "token=$TOKEN" "$ORIGIN/admin/login"
+  -H "Content-Type: application/json" --data "{\"token\": \"$TOKEN\"}" "$ORIGIN/admin/api/login"
 COOKIE=$(sed -n 's/^Set-Cookie: \([^;]*\);.*/\1/p' web.head | tr -d '\r')
 case $COOKIE in __Host-weft-admin=?*) ;; *) fail "no session cookie: $(cat web.head)" ;; esac
 curl -s --cacert tls-ca.pem -H "Cookie: $COOKIE" "$ORIGIN/admin/api/session" | grep -q "\"name\":\"e2e-admin\"" ||
   fail "not signed in with the session"
 curl -s --cacert tls-ca.pem -o /dev/null -w '%{http_code}' -H "Origin: $ORIGIN" \
-  --data "token=$TOKEN" "$ORIGIN/admin/login" | grep -q 403 || fail "a link worked twice"
+  -H "Content-Type: application/json" --data "{\"token\": \"$TOKEN\"}" "$ORIGIN/admin/api/login" |
+  grep -q 403 || fail "a link worked twice"
 "$BIN" server audit | grep -q "e2e-admin signed in to the web interface" || fail "no audit entry"
 
 if [ -n "$SERVER_NAME" ]; then

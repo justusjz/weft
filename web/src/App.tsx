@@ -2,7 +2,8 @@ import { Match, Switch, createResource } from "solid-js";
 import Audit from "./Audit";
 import Devices from "./Devices";
 import Invite from "./Invite";
-import { onLink, path } from "./router";
+import Login from "./Login";
+import { navigate, onLink, path } from "./router";
 import { ApiError, Session, get, post, setCsrf } from "./api";
 import Setup from "./Setup";
 
@@ -32,13 +33,18 @@ function SignedOut() {
 }
 
 export default function App() {
-  const [session, { refetch }] = createResource(loadSession);
+  // not on the sign-in page, which makes the session first
+  const [session, { refetch }] = createResource(() => path() !== "/login", loadSession);
   const signOut = async () => {
     await post("logout");
     refetch();
   };
+  const signedIn = () => navigate("/");
   return (
     <Switch>
+      <Match when={path() === "/login"}>
+        <Login done={signedIn} />
+      </Match>
       <Match when={session.error}>
         <main class="narrow">
           <h1>Error</h1>
