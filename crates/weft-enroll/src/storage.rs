@@ -15,7 +15,7 @@
 //! goes out next may carry a certificate the client relies on.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, btree_map::Entry},
     net::IpAddr,
     rc::Rc,
@@ -299,7 +299,11 @@ pub trait Transaction {
 /// with many devices. Clones share their contents, like servers sharing a
 /// database.
 #[derive(Clone, Default)]
-pub struct MemoryStorage(Rc<RefCell<Contents>>);
+pub struct MemoryStorage {
+    contents: Rc<RefCell<Contents>>,
+    /// Calls of `Transaction` methods (but `commit`) so far.
+    calls: Rc<Cell<usize>>,
+}
 
 #[derive(Clone, Default)]
 struct Contents {
@@ -319,13 +323,19 @@ impl MemoryStorage {
     pub fn new() -> MemoryStorage {
         MemoryStorage::default()
     }
+
+    /// How many calls of `Transaction` methods (but `commit`) its
+    /// transactions had so far: what a database would get as queries.
+    pub fn calls(&self) -> usize {
+        self.calls.get()
+    }
 }
 
 impl Storage for MemoryStorage {
     type Tx<'a> = MemoryTx<'a>;
 
     fn begin(&mut self) -> Result<MemoryTx<'_>> {
-        let copy = self.0.borrow().clone();
+        let copy = self.contents.borrow().clone();
         Ok(MemoryTx {
             storage: self,
             contents: RefCell::new(copy),
@@ -351,6 +361,7 @@ impl MemoryTx<'_> {
     }
 
     fn with<T>(&self, f: impl FnOnce(&mut Contents) -> T) -> Result<T> {
+        self.storage.calls.set(self.storage.calls.get() + 1);
         Ok(f(&mut self.contents.borrow_mut()))
     }
 
@@ -367,7 +378,7 @@ impl MemoryTx<'_> {
 
 impl Transaction for MemoryTx<'_> {
     fn commit(self) -> Result<()> {
-        *self.storage.0.borrow_mut() = self.contents.into_inner();
+        *self.storage.contents.borrow_mut() = self.contents.into_inner();
         Ok(())
     }
 

@@ -298,6 +298,10 @@ struct Op<'a, D, T> {
     cleaned: &'a mut u64,
     too_large: &'a mut bool,
     challenges: &'a Challenges,
+    /// The network generation, once read (see `Op::generation`).
+    generation: Option<u64>,
+    /// The request's key belongs to a device (see `current`).
+    key_known: bool,
 }
 
 impl<D, S> Server<D, S>
@@ -354,6 +358,8 @@ where
             cleaned: &mut self.cleaned,
             too_large: &mut self.too_large,
             challenges: &self.challenges,
+            generation: None,
+            key_known: false,
         })?;
         tx.commit()?;
         Ok(result)
@@ -530,7 +536,7 @@ where
                 .and_then(|v| Some(u64::from_be_bytes(v.try_into().ok()?)))
                 .unwrap_or(0);
             if op.tx.revocations_between(applied, now)? {
-                op.tx.bump_generation()?;
+                op.bump_generation()?;
             }
             op.tx.set_meta("revocations_applied", &now.to_be_bytes())
         })
@@ -605,7 +611,7 @@ where
             device.endpoint = Some(node.endpoint.clone());
             device.relay = node.relay;
             op.tx.put_device(&id, &device)?;
-            op.tx.bump_generation()?;
+            op.bump_generation()?;
             Ok(Some(id))
         })
     }
@@ -633,7 +639,7 @@ where
                 device.endpoint = Some(node.endpoint.clone());
                 device.relay = node.relay;
                 op.tx.put_device(&id, &device)?;
-                op.tx.bump_generation()?;
+                op.bump_generation()?;
             }
             Ok(())
         })
@@ -653,9 +659,10 @@ where
             {
                 return Ok(false);
             }
-            let renewed = op.replace_key(id, new_key, now)?;
+            let mut device = op.device(&id)?;
+            let renewed = op.replace_key(id, &mut device, new_key, now)?;
             if renewed {
-                let name = op.device(&id)?.name;
+                let name = device.name;
                 op.log(
                     now,
                     format!(
@@ -700,6 +707,26 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
             .ok_or_else(|| StoreError(format!("device {} is gone", hex(id))))
     }
 
+    /// The network generation, read once per transaction.
+    fn generation(&mut self) -> Result<u64> {
+        match self.generation {
+            Some(generation) => Ok(generation),
+            None => {
+                let generation = self.tx.generation()?;
+                self.generation = Some(generation);
+                Ok(generation)
+            }
+        }
+    }
+
+    /// Every device needs a new bundle.
+    fn bump_generation(&mut self) -> Result<()> {
+        let generation = self.generation()? + 1;
+        self.tx.set_generation(generation)?;
+        self.generation = Some(generation);
+        Ok(())
+    }
+
     fn log(&mut self, now: u64, text: String) -> Result<()> {
         log::info!(event = text.as_str(); "enrollment server");
         self.tx.audit(now, &text)
@@ -739,7 +766,10 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         // remembered once the key is known (a device's, or a pending
         // enrollment's, possibly this one's): requests from keys that stay
         // unknown take no space, and replaying them does nothing
-        if self.tx.key_use(&fingerprint)?.is_some() || self.tx.has_pending(&request.key)? {
+        if self.key_known
+            || self.tx.key_use(&fingerprint)?.is_some()
+            || self.tx.has_pending(&request.key)?
+        {
             self.tx.add_nonce(&fingerprint, &request.nonce, ctx.now)?;
         }
         Ok(answer)
@@ -985,12 +1015,13 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         &mut self,
         request: &Request,
         ctx: &Context,
-    ) -> Result<std::result::Result<DeviceId, Answer>> {
+    ) -> Result<std::result::Result<(DeviceId, Device), Answer>> {
         let key_use = self.tx.key_use(&request.key.fingerprint())?;
         let id = match key_use {
             None => return Ok(Err(Answer::error(ErrorCode::Unknown))),
             Some(KeyUse::Current(id) | KeyUse::Replaced(id)) => id,
         };
+        self.key_known = true;
         let device = self.device(&id)?;
         // a replica's own node never asks: its keys are only in the
         // replica's process (and its state directory), so a request with
@@ -1005,8 +1036,8 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
             return Ok(Err(Answer::error(ErrorCode::Denied)));
         }
         match key_use.unwrap() {
-            KeyUse::Current(id) if device.removed => Ok(Err(self.removed(id, ctx)?)),
-            KeyUse::Current(id) => Ok(Ok(id)),
+            KeyUse::Current(id) if device.removed => Ok(Err(self.removed(id, device, ctx)?)),
+            KeyUse::Current(id) => Ok(Ok((id, device))),
             KeyUse::Replaced(id) => {
                 // a retry of the renewal that replaced it is fine
                 if let (Body::Renew { new_key }, Some((old, new))) = (&request.body, device.renewal)
@@ -1015,7 +1046,7 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
                     && device.key == *new_key
                     && !device.removed
                 {
-                    return Ok(Err(self.ok(id, ctx.now)?));
+                    return Ok(Err(self.ok_with(id, device, ctx.now)?));
                 }
                 // a removal needs a fresh request: one kept from before (or
                 // dated ahead by an interceptor's forged `time` error, see
@@ -1065,7 +1096,8 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
                         )?;
                     }
                 }
-                Ok(Err(self.removed(id, ctx)?))
+                let device = self.device(&id)?;
+                Ok(Err(self.removed(id, device, ctx)?))
             }
         }
     }
@@ -1078,8 +1110,12 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
     /// anything else (another device, say, or a link someone sent) admits
     /// the user again, but no device that was told to sign in: a stolen
     /// one stays out.
-    fn check_user(&mut self, id: DeviceId, ctx: &Context) -> Result<Option<Answer>> {
-        let mut device = self.device(&id)?;
+    fn check_user(
+        &mut self,
+        id: DeviceId,
+        device: &mut Device,
+        ctx: &Context,
+    ) -> Result<Option<Answer>> {
         let Some(user) = device.user.clone() else {
             return Ok(None);
         };
@@ -1092,7 +1128,7 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
                         list(&groups),
                         list(&device.groups)
                     );
-                    self.change_groups(id, &mut device, groups, ctx.now)?;
+                    self.change_groups(id, device, groups, ctx.now)?;
                     self.log(ctx.now, text)?;
                 }
                 Ok(None)
@@ -1121,17 +1157,16 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
     }
 
     fn config(&mut self, request: &Request, serial: u64, ctx: &Context) -> Result<Answer> {
-        let id = match self.current(request, ctx)? {
-            Ok(id) => id,
+        let (id, mut device) = match self.current(request, ctx)? {
+            Ok(current) => current,
             Err(answer) => return Ok(answer),
         };
-        if let Some(answer) = self.check_user(id, ctx)? {
+        if let Some(answer) = self.check_user(id, &mut device, ctx)? {
             return Ok(answer);
         }
-        let device = self.device(&id)?;
         let current = device.bundle.as_ref().map_or(0, |b| b.bundle().serial);
         let stale = device.dirty
-            || device.generation != self.tx.generation()?
+            || device.generation != self.generation()?
             || device.bundle.as_ref().is_none_or(|b| {
                 let b = b.bundle();
                 ctx.now >= b.issued_at + (b.expires - b.issued_at) / 2
@@ -1139,12 +1174,12 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         if serial == current && !stale {
             return Ok(Answer::Unchanged);
         }
-        self.ok(id, ctx.now)
+        self.ok_with(id, device, ctx.now)
     }
 
     fn renew(&mut self, request: &Request, new_key: &PublicKey, ctx: &Context) -> Result<Answer> {
-        let id = match self.current(request, ctx)? {
-            Ok(id) => id,
+        let (id, mut device) = match self.current(request, ctx)? {
+            Ok(current) => current,
             Err(answer) => return Ok(answer),
         };
         if self.tx.key_use(&new_key.fingerprint())?.is_some() {
@@ -1154,7 +1189,6 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         // devices do: otherwise one device could renew in a loop, and as
         // each removed device's keys go on the blocklist, grow everyone's
         // bundles beyond what devices accept
-        let device = self.device(&id)?;
         let renew_after = renew_after(&device.certificate);
         if !device.renew_requested && ctx.now.saturating_add(MAX_CLOCK_SKEW) < renew_after {
             return Ok(Answer::Error {
@@ -1164,19 +1198,24 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
                 retry_after: Some(renew_after - ctx.now),
             });
         }
-        if let Some(answer) = self.check_user(id, ctx)? {
+        if let Some(answer) = self.check_user(id, &mut device, ctx)? {
             return Ok(answer);
         }
-        if !self.replace_key(id, new_key, ctx.now)? {
+        if !self.replace_key(id, &mut device, new_key, ctx.now)? {
             return Ok(Answer::error(ErrorCode::Internal));
         }
-        self.ok(id, ctx.now)
+        self.ok_with(id, device, ctx.now)
     }
 
     /// Give device `id` a certificate for `new_key`, replacing its key;
     /// false if the certificate can't be issued (logged).
-    fn replace_key(&mut self, id: DeviceId, new_key: &PublicKey, now: u64) -> Result<bool> {
-        let mut device = self.device(&id)?;
+    fn replace_key(
+        &mut self,
+        id: DeviceId,
+        device: &mut Device,
+        new_key: &PublicKey,
+        now: u64,
+    ) -> Result<bool> {
         let Some(certificate) = issue(
             self.ca,
             self.settings,
@@ -1204,7 +1243,7 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         device.renewed_at = Some(now);
         device.renew_requested = false;
         device.dirty = true;
-        self.tx.put_device(&id, &device)?;
+        self.tx.put_device(&id, device)?;
         self.tx.set_key_use(&old, KeyUse::Replaced(id))?;
         self.tx
             .set_key_use(&new_key.fingerprint(), KeyUse::Current(id))?;
@@ -1236,11 +1275,11 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
     }
 
     fn reauth(&mut self, request: &Request, ctx: &Context) -> Result<Answer> {
-        let id = match self.current(request, ctx)? {
-            Ok(id) => id,
+        let (id, device) = match self.current(request, ctx)? {
+            Ok(current) => current,
             Err(answer) => return Ok(answer),
         };
-        if self.device(&id)?.user.is_none() {
+        if device.user.is_none() {
             return Ok(Answer::error(ErrorCode::Denied));
         }
         let enrollment = random::<16>().to_vec();
@@ -1333,7 +1372,7 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
             renewal: None,
             renewed_at: None,
             bundle: None,
-            generation: self.tx.generation()?,
+            generation: self.generation()?,
             dirty: true,
             notices: Vec::new(),
             next_notice: 0,
@@ -1406,14 +1445,14 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         {
             device.removed = true;
             self.tx.put_device(&id, &device)?;
-            self.tx.bump_generation()?;
+            self.bump_generation()?;
             self.log(now, format!("removed {}", device.name))?;
         }
         Ok(())
     }
 
-    fn removed(&mut self, id: DeviceId, ctx: &Context) -> Result<Answer> {
-        Ok(match self.bundle(id, ctx.now)? {
+    fn removed(&mut self, id: DeviceId, device: Device, ctx: &Context) -> Result<Answer> {
+        Ok(match self.bundle(id, device, ctx.now)? {
             Some(bundle) => Answer::Removed {
                 bundle: bundle.as_bytes().to_vec(),
             },
@@ -1423,7 +1462,13 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
 
     /// An answer with the device's bundle, Internal if it can't be issued.
     fn ok(&mut self, id: DeviceId, now: u64) -> Result<Answer> {
-        Ok(match self.bundle(id, now)? {
+        let device = self.device(&id)?;
+        self.ok_with(id, device, now)
+    }
+
+    /// `ok`, with the device as it's stored.
+    fn ok_with(&mut self, id: DeviceId, device: Device, now: u64) -> Result<Answer> {
+        Ok(match self.bundle(id, device, now)? {
             Some(bundle) => Answer::Ok {
                 bundle: bundle.as_bytes().to_vec(),
             },
@@ -1434,9 +1479,13 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
     /// The device's bundle: the current one if it's up to date, otherwise
     /// a new one. None if it would be beyond the limits devices accept
     /// (logged once until a bundle can be issued again).
-    fn bundle(&mut self, id: DeviceId, now: u64) -> Result<Option<SignedBundle>> {
-        let generation = self.tx.generation()?;
-        let mut device = self.device(&id)?;
+    fn bundle(
+        &mut self,
+        id: DeviceId,
+        mut device: Device,
+        now: u64,
+    ) -> Result<Option<SignedBundle>> {
+        let generation = self.generation()?;
         if let Some(bundle) = &device.bundle {
             let b = bundle.bundle();
             let fresh = now < b.issued_at + (b.expires - b.issued_at) / 2;
@@ -3045,5 +3094,50 @@ mod tests {
     fn another_server_on_the_same_storage() {
         let storage = MemoryStorage::new();
         super::testing::another_server_on_the_same_storage(|| storage.clone());
+    }
+
+    /// Calls of the storage per request (each a query, or a round trip
+    /// to a remote database): they don't grow unnoticed.
+    #[test]
+    fn storage_calls_per_request() {
+        let storage = MemoryStorage::new();
+        let (mut server, _) = server_on(SigningKey::generate(), storage.clone());
+        for user in ["alice", "bob"] {
+            enroll(&mut server, &SigningKey::generate(), user);
+        }
+        let calls = |server: &mut TestServer, key: &SigningKey, new_key, body, t| {
+            let before = storage.calls();
+            let answer = send(server, key, new_key, body, t);
+            (answer, storage.calls() - before)
+        };
+        let key = SigningKey::generate();
+        let code = server
+            .create_code(Grant {
+                name: "printer".into(),
+                groups: vec![],
+                addresses: None,
+                expires: 1000,
+            })
+            .unwrap();
+        let body = Body::Enroll {
+            name: "printer".into(),
+            platform: "linux".into(),
+            code: Some(code),
+        };
+        let (answer, enroll) = calls(&mut server, &key, None, body, 200);
+        assert!(matches!(answer, Answer::Ok { .. }));
+        let config = Body::Config { serial: 1 };
+        let (answer, unchanged) = calls(&mut server, &key, None, config.clone(), 201);
+        assert_eq!(answer, Answer::Unchanged);
+        server.with_tx(|tx| tx.bump_generation());
+        let (answer, changed) = calls(&mut server, &key, None, config, 202);
+        assert!(matches!(answer, Answer::Ok { .. }));
+        let new_key = SigningKey::generate();
+        let renew = Body::Renew {
+            new_key: new_key.public_key().clone(),
+        };
+        let (answer, renewal) = calls(&mut server, &key, Some(&new_key), renew, 400);
+        assert!(matches!(answer, Answer::Ok { .. }));
+        assert_eq!((enroll, unchanged, changed, renewal), (19, 6, 10, 14));
     }
 }
