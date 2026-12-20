@@ -33,7 +33,7 @@ pub mod https;
 pub mod legacy;
 #[cfg(not(target_os = "android"))]
 pub mod lighthouse;
-pub mod message;
+pub use crate::weft_enroll::message;
 #[cfg(not(target_os = "android"))]
 pub mod oidc;
 #[cfg(not(target_os = "android"))]

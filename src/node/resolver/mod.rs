@@ -9,7 +9,7 @@
 
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+    net::{IpAddr, SocketAddr, UdpSocket},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -27,7 +27,7 @@ pub mod overlay;
 pub(crate) mod query;
 mod stack;
 mod tcp;
-pub mod zones;
+pub use crate::weft_enroll::zones;
 
 use query::{NotForwarded, Query, RCODE_SERVFAIL};
 use stack::{From, Incoming, Stack};
@@ -37,13 +37,7 @@ use crate::controlplane::status::{
     DnsCounters, DnsStatus, LeftOutStatus, ZoneServerStatus, ZoneStatus,
 };
 
-/// The resolver's IPv6 address: in a unique local prefix of its own
-/// (random global ID 98fb495e44, RFC 4193), so that it collides with no
-/// overlay.
-pub const IPV6: Ipv6Addr = Ipv6Addr::new(0xfd98, 0xfb49, 0x5e44, 0, 0, 0, 0, 0x53);
-/// The resolver's IPv4 address, in the shared address space (RFC 6598),
-/// where it hardly collides with anything either.
-pub const IPV4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 53);
+pub use crate::weft_enroll::zones::{IPV4, IPV6};
 
 /// The resolver's addresses, for the families of `addresses` (ours, from
 /// the certificate), IPv6 first; or an error if an overlay network or a

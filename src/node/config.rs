@@ -14,15 +14,14 @@ use crate::{
     controlplane::{
         cert::{Blocklist, MAX_SEGMENT_NAME, valid_segments},
         control::{DEFAULT_REPORT_INTERVAL, MAX_REPORT_INTERVAL},
-        hosts::{Hosts, Name},
+        hosts::Hosts,
         kem::Suite,
         message::{MAX_ADDRS, is_usable},
     },
     dataplane::aead::AeadAlgorithm,
     dataplane::firewall::{self, Peers, PortRange, Rule, Rules},
     dataplane::multicast::Forward,
-    dataplane::websocket::client::WsUrl,
-    node::{dns, files},
+    node::files,
     util::prefix::{Prefix, to_mapped},
 };
 
@@ -436,58 +435,7 @@ fn port_range<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<PortRange
     d.deserialize_any(Visitor).map(Some)
 }
 
-/// An entry in `[hosts]`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HostAddr {
-    Ip(SocketAddr),
-    /// A host name and port, `"name:port"`.
-    Name(Name),
-    /// A `wss://` (or `ws://`) URL, for lighthouses and relays.
-    WebSocket(WsUrl),
-}
-
-impl HostAddr {
-    pub fn parse(text: &str) -> Result<HostAddr, String> {
-        if text.starts_with("wss://") || text.starts_with("ws://") {
-            return WsUrl::parse(text).map(HostAddr::WebSocket);
-        }
-        Self::parse_udp(text)
-    }
-
-    /// An IP address or host name, with port.
-    pub fn parse_udp(text: &str) -> Result<HostAddr, String> {
-        if let Ok(addr) = text.parse() {
-            return Ok(HostAddr::Ip(addr));
-        }
-        let invalid = || {
-            format!(
-                "{text:?} is neither an IP address with port (\"192.0.2.1:4242\", \
-                 \"[2001:db8::1]:4242\"), a host name with port (\"weft.example.org:4242\") \
-                 nor a WebSocket URL (\"wss://weft.example.org/path\")"
-            )
-        };
-        let (name, port) = text.rsplit_once(':').ok_or_else(invalid)?;
-        let port: u16 = port.parse().map_err(|_| invalid())?;
-        // names made of digits and dots are mistyped IPv4 addresses
-        if !dns::is_valid_name(name)
-            || port == 0
-            || name.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        {
-            return Err(invalid());
-        }
-        Ok(HostAddr::Name((name.to_ascii_lowercase(), port)))
-    }
-}
-
-impl fmt::Display for HostAddr {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            HostAddr::Ip(addr) => write!(f, "{addr}"),
-            HostAddr::Name((name, port)) => write!(f, "{name}:{port}"),
-            HostAddr::WebSocket(url) => write!(f, "{url}"),
-        }
-    }
-}
+pub use crate::weft_enroll::host::HostAddr;
 
 /// The `websocket` setting (see docs/wire-format.md, Using WebSocket
 /// Paths).
@@ -1488,7 +1436,9 @@ groups = ["databases"]
         assert_eq!(ok("localhost:1"), HostAddr::Name(("localhost".into(), 1)));
         assert_eq!(
             ok("wss://Relay.Example.org/weft"),
-            HostAddr::WebSocket(WsUrl::parse("wss://relay.example.org/weft").unwrap())
+            HostAddr::WebSocket(
+                crate::weft_enroll::host::WsUrl::parse("wss://relay.example.org/weft").unwrap()
+            )
         );
         assert!(HostAddr::parse("wss://relay example/").is_err());
         assert!(HostAddr::parse_udp("wss://relay.example.org/").is_err());

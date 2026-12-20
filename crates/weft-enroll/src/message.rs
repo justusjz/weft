@@ -13,22 +13,13 @@ use std::{
 
 use aws_lc_rs::rand;
 
-use crate::{
-    controlplane::{
-        cert::{Blocklist, CertError, Certificate, Tbs, TrustAnchor, TrustAnchors},
-        sign::{Fingerprint, PublicKey, SigningKey},
-    },
-    node::{
-        config::HostAddr,
-        resolver::{
-            self,
-            zones::{self, Forward},
-        },
-    },
-    util::{
-        cbor::{Fields, Value},
-        prefix::Prefix,
-    },
+use super::{
+    cbor::{Fields, Value},
+    cert::{Blocklist, CertError, Certificate, Tbs, TrustAnchor, TrustAnchors},
+    host::HostAddr,
+    prefix::Prefix,
+    sign::{Fingerprint, PublicKey, SigningKey},
+    zones::{self, Forward},
 };
 
 pub const REQUEST_CONTEXT: &[u8] = b"weft enrollment v1 request";
@@ -420,7 +411,6 @@ impl Answer {
         }
     }
 
-    #[cfg(test)]
     pub fn encode(&self) -> Vec<u8> {
         self.encode_with(None)
     }
@@ -475,7 +465,6 @@ impl Answer {
         Value::map(fields).encode()
     }
 
-    #[cfg(test)]
     pub fn decode(bytes: &[u8]) -> Result<Answer, MessageError> {
         Answer::decode_with(bytes).map(|(answer, _)| answer)
     }
@@ -1055,7 +1044,7 @@ fn decode_network(f: &Fields) -> Option<Network> {
                 fallback: optional(&f, "fallback", Value::as_bool)?.unwrap_or(true),
             })
         })?;
-        let resolvers = [IpAddr::V6(resolver::IPV6), IpAddr::V4(resolver::IPV4)];
+        let resolvers = [IpAddr::V6(zones::IPV6), IpAddr::V4(zones::IPV4)];
         zones::validate(&forward, &resolvers).ok()?;
         Some(forward)
     })?
@@ -1307,7 +1296,6 @@ pub fn normalize_handback_code(input: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{controlplane::cert::Tbs, util::prefix::Prefix};
 
     const SERVER: &str = "https://weft.example.com";
 
@@ -1913,7 +1901,7 @@ mod tests {
             )])
         };
         let server = "fd00::10".parse::<Ipv6Addr>().unwrap().octets();
-        let resolver = super::resolver::IPV4.to_ipv6_mapped().octets();
+        let resolver = zones::IPV4.to_ipv6_mapped().octets();
         assert_eq!(resign(&set("dns", dns(vec!["corp"], vec![server]))), Ok(()));
         for broken in [
             dns(vec![], vec![server]),

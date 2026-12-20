@@ -37,7 +37,6 @@ use crate::util::stop::Stop;
 
 /// Longest host name (in its text form, without a trailing dot).
 const MAX_NAME_LEN: usize = 253;
-const MAX_LABEL_LEN: usize = 63;
 /// The UDP payload size we announce with EDNS0 (the usual safe value).
 const UDP_SIZE: u16 = 1232;
 /// How long one try waits for an answer.
@@ -58,18 +57,7 @@ const TYPE_AAAA: u16 = 28;
 pub(crate) const TYPE_OPT: u16 = 41;
 const CLASS_IN: u16 = 1;
 
-/// Whether `name` is a host name we look up: labels of letters, digits,
-/// hyphens and underscores (some internal names have them), separated by
-/// dots, at most 63 characters each and 253 in total.
-pub fn is_valid_name(name: &str) -> bool {
-    name.len() <= MAX_NAME_LEN
-        && name.split('.').all(|label| {
-            (1..=MAX_LABEL_LEN).contains(&label.len())
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        })
-}
+pub use crate::weft_enroll::host::is_valid_name;
 
 // --- messages ---------------------------------------------------------------
 

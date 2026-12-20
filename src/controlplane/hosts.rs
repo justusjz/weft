@@ -28,8 +28,7 @@ const RETRY: Duration = Duration::from_secs(5);
 /// is at least this old.
 const MIN_REFRESH: Duration = Duration::from_secs(30);
 
-/// A host name and the port to use with its addresses.
-pub type Name = (String, u16);
+pub use crate::weft_enroll::host::Name;
 
 /// The `[hosts]` section: per peer, IP addresses and host names.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

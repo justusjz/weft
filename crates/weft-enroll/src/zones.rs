@@ -1,9 +1,20 @@
 //! Split DNS: zones whose queries go to servers of their own
 //! (`[[dns.forward]]`), instead of to the underlying network's resolvers.
 
-use std::{collections::HashMap, net::IpAddr};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+};
 
 use serde::{Deserialize, Deserializer, de::Error};
+
+/// The node's DNS resolver's IPv6 address: in a unique local prefix of its own
+/// (random global ID 98fb495e44, RFC 4193), so that it collides with no
+/// overlay.
+pub const IPV6: Ipv6Addr = Ipv6Addr::new(0xfd98, 0xfb49, 0x5e44, 0, 0, 0, 0, 0x53);
+/// The node's DNS resolver's IPv4 address, in the shared address space (RFC 6598),
+/// where it hardly collides with anything either.
+pub const IPV4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 53);
 
 /// At most this many `[[dns.forward]]` entries.
 pub const MAX_FORWARDS: usize = 16;
