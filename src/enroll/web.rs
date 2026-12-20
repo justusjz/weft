@@ -34,7 +34,7 @@ use crate::enroll::{
 /// is set up, there's only the store.
 pub trait Db {
     /// Run `f` in a transaction, committed if it succeeds.
-    fn tx<T>(&mut self, f: impl FnOnce(&Tx) -> Result<T>) -> Result<T>;
+    fn tx<T>(&mut self, f: impl FnMut(&Tx) -> Result<T>) -> Result<T>;
     /// Log `text`, and put it into the audit log.
     fn note(&mut self, now: u64, text: String) -> Result<()>;
     /// The network, to manage; None before it's set up.
@@ -44,7 +44,7 @@ pub trait Db {
 }
 
 impl<D: Directory> Db for Server<D> {
-    fn tx<T>(&mut self, f: impl FnOnce(&Tx) -> Result<T>) -> Result<T> {
+    fn tx<T>(&mut self, mut f: impl FnMut(&Tx) -> Result<T>) -> Result<T> {
         self.transaction(|_, tx| f(tx))
     }
 
@@ -364,7 +364,7 @@ fn session(
             session.seen = now;
             tx.put_admin_session(&hash, &session)?;
         }
-        Ok(Some((hash, session)))
+        Ok(Some((hash.clone(), session)))
     })
 }
 
@@ -546,7 +546,7 @@ fn api(db: &mut impl Db, site: &Site, request: &Request, path: &str, now: u64) -
                 if tx.meta("settings")?.is_some() {
                     return Ok(false);
                 }
-                let failed = |e: std::io::Error| StoreError(e.to_string());
+                let failed = |e: std::io::Error| StoreError::new(e);
                 settings::store_settings(tx, &network, &ca).map_err(failed)?;
                 settings::store_ca(tx, &ca, &key).map_err(failed)?;
                 Ok(true)

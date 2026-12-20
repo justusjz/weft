@@ -37,7 +37,7 @@ pub struct Users {
 pub type CheckJob = (String, Zeroizing<String>, u64);
 
 /// What a check found.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Outcome {
     Allowed {
         groups: Vec<String>,

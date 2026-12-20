@@ -43,7 +43,7 @@ pub trait Directory: for<'a> crate::weft_enroll::server::Directory<Tx<'a>> {}
 impl<D: for<'a> crate::weft_enroll::server::Directory<Tx<'a>>> Directory for D {}
 
 fn malformed(what: &str) -> StoreError {
-    StoreError(format!("malformed {what}"))
+    StoreError::new(format!("malformed {what}"))
 }
 
 /// The schema, one migration per version: the database's version is the
@@ -181,8 +181,8 @@ impl Store {
     /// The database at `path` (created if it's not there), migrated to the
     /// current schema.
     pub fn open(path: &Path) -> Result<Store> {
-        let conn =
-            Connection::open(path).map_err(|e| StoreError(format!("{}: {e}", path.display())))?;
+        let conn = Connection::open(path)
+            .map_err(|e| StoreError::new(format!("{}: {e}", path.display())))?;
         // WAL: readers don't wait for writers; FULL: a commit is on disk
         // before an answer goes out (see `Server`)
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -221,7 +221,7 @@ impl Store {
         };
         let known = MIGRATIONS.len() as u64;
         if version > known {
-            return Err(StoreError(format!(
+            return Err(StoreError::new(format!(
                 "its schema (version {version}) is newer than this server's ({known}): \
                  run a newer weft"
             )));
@@ -470,7 +470,7 @@ impl Tx<'_> {
     /// The data key (see `Store::set_sealer`).
     pub fn sealer(&self) -> Result<&Sealer> {
         self.1
-            .ok_or_else(|| StoreError("the database's data key isn't open".into()))
+            .ok_or_else(|| StoreError::new("the database's data key isn't open"))
     }
 
     fn refresh_purpose(id: &str) -> Vec<u8> {

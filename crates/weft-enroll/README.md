@@ -73,6 +73,13 @@ writes in one. The traits' documentation says what each method must do, and what
 must guarantee: serializable (two requests interleaving could e.g. enroll two devices with one
 key), nothing changed unless committed, and durable once `commit` returns.
 
+A transaction that conflicts with another and was rolled back (PostgreSQL's serialization
+failure, say) returns `StoreError::conflict`: the server runs it again, up to 4 times, and then
+answers `busy`, which devices retry after 2 seconds. Only for errors that certainly stored
+nothing: a commit with an unknown outcome (a lost connection) is an ordinary `StoreError::new`.
+The `Directory` and closures passed to `Server::transaction` may run more than once for that
+reason.
+
 `storage::MemoryStorage` keeps everything in memory (for tests, and as an example); Weft keeps
 it in SQLite (`src/enroll/store.rs` in the Weft repository, with the feature `rusqlite` for its
 errors). With the feature `testing`, `storage::conformance` checks a storage against the traits'

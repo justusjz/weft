@@ -8,8 +8,9 @@
 //! transaction has to be serializable: the server reads, decides, and
 //! writes (e.g. checks that a key is unused and then stores it), and two
 //! requests interleaving would e.g. let one key enroll two devices. SQLite
-//! gets that with `BEGIN IMMEDIATE`, PostgreSQL with `SERIALIZABLE` (and
-//! retrying on serialization failures). A transaction dropped without
+//! gets that with `BEGIN IMMEDIATE`, PostgreSQL with `SERIALIZABLE`: a
+//! serialization failure is a `StoreError::conflict`, and the server runs
+//! the request again in a new transaction. A transaction dropped without
 //! `commit` must change nothing: the server returns early on errors. And
 //! once `commit` returns, what it wrote must be durable: the answer that
 //! goes out next may carry a certificate the client relies on.
@@ -33,17 +34,43 @@ use super::{
 /// malformed). With the feature `rusqlite`, rusqlite's errors convert into
 /// it.
 #[derive(Debug)]
-pub struct StoreError(pub String);
+pub struct StoreError {
+    message: String,
+    conflict: bool,
+}
 
 impl StoreError {
     pub fn new(error: impl std::fmt::Display) -> StoreError {
-        StoreError(error.to_string())
+        StoreError {
+            message: error.to_string(),
+            conflict: false,
+        }
+    }
+
+    /// The transaction conflicted with another one (e.g. PostgreSQL's
+    /// serialization failure) and was rolled back: the server tries the
+    /// request again (see `Server`). Only for errors where it's certain
+    /// that the transaction stored nothing: not for a commit whose outcome
+    /// is unknown (a lost connection, say).
+    pub fn conflict(error: impl std::fmt::Display) -> StoreError {
+        StoreError {
+            message: error.to_string(),
+            conflict: true,
+        }
+    }
+
+    pub fn is_conflict(&self) -> bool {
+        self.conflict
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
     }
 }
 
 impl std::fmt::Display for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "database: {}", self.0)
+        write!(f, "database: {}", self.message)
     }
 }
 
@@ -183,7 +210,7 @@ pub trait Transaction {
             .meta("generation")?
             .map(|v| v.try_into().map(u64::from_be_bytes))
             .transpose()
-            .map_err(|_| StoreError("malformed generation".into()))?
+            .map_err(|_| StoreError::new("malformed generation"))?
             .unwrap_or(0))
     }
 
@@ -303,6 +330,8 @@ pub struct MemoryStorage {
     contents: Rc<RefCell<Contents>>,
     /// Calls of `Transaction` methods (but `commit`) so far.
     calls: Rc<Cell<usize>>,
+    /// Commits that are to conflict (see `conflict_next`).
+    conflicts: Rc<Cell<usize>>,
 }
 
 #[derive(Clone, Default)]
@@ -328,6 +357,12 @@ impl MemoryStorage {
     /// transactions had so far: what a database would get as queries.
     pub fn calls(&self) -> usize {
         self.calls.get()
+    }
+
+    /// The next `commits` commits fail with a conflict, storing nothing
+    /// (for tests).
+    pub fn conflict_next(&self, commits: usize) {
+        self.conflicts.set(commits);
     }
 }
 
@@ -378,6 +413,10 @@ impl MemoryTx<'_> {
 
 impl Transaction for MemoryTx<'_> {
     fn commit(self) -> Result<()> {
+        if self.storage.conflicts.get() > 0 {
+            self.storage.conflicts.set(self.storage.conflicts.get() - 1);
+            return Err(StoreError::conflict("a test's conflict"));
+        }
         *self.storage.contents.borrow_mut() = self.contents.into_inner();
         Ok(())
     }

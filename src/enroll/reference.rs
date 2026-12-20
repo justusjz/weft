@@ -402,7 +402,7 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
             recv(check_results) -> result => {
                 let Ok((user, claim, outcome)) = result else { break };
                 let now = now();
-                let text = server.transaction(|users, tx| users.checked(tx, &user, claim, outcome, now))?;
+                let text = server.transaction(|users, tx| users.checked(tx, &user, claim, outcome.clone(), now))?;
                 // a refused user: every device of theirs signs in again
                 if let Some(text) = text {
                     server.note(now, text)?;
@@ -633,7 +633,9 @@ fn handle_sign_in(server: &mut Server<Users>, job: SignInJob, now: u64) -> Box<d
                 .and_then(|info| info.ok_or(SignInError::Unknown))
                 .and_then(|info| {
                     let code = server.signed_in(&enrollment, user.clone(), now)?;
-                    server.transaction(|users, tx| users.signed_in(tx, &user, refresh, now))?;
+                    server.transaction(|users, tx| {
+                        users.signed_in(tx, &user, refresh.clone(), now)
+                    })?;
                     Ok((code, info))
                 });
             Box::new(move || {

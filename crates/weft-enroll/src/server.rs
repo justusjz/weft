@@ -50,6 +50,10 @@ const MAX_PENDING_PER_IP: usize = 64;
 const MAX_NONCES_PER_KEY: usize = 64;
 /// How long a client waits after `busy` for too many requests.
 const BUSY_RETRY: u64 = 60;
+/// How often a transaction runs at most, if it conflicts with others (see
+/// `Server::op`), and how long a client waits if it still does.
+const ATTEMPTS: u64 = 4;
+const CONFLICT_RETRY: u64 = 2;
 /// How long a hand-back code is valid, and how many tries it gets.
 const HANDBACK_LIFETIME: u64 = 10 * 60;
 const HANDBACK_TRIES: u32 = 5;
@@ -129,7 +133,9 @@ pub enum Check {
 }
 
 /// Checks users again, e.g. with the identity provider (in the request's
-/// transaction `tx`, of the server's `Storage`).
+/// transaction `tx`, of the server's `Storage`). A request whose
+/// transaction conflicts runs again (see `StoreError::conflict`), and asks
+/// again: what the directory keeps belongs into `tx`.
 pub trait Directory<T> {
     fn check(&mut self, tx: &T, user: &str) -> Result<Check>;
 }
@@ -174,7 +180,7 @@ pub enum SignInError {
 
 impl From<StoreError> for SignInError {
     fn from(e: StoreError) -> SignInError {
-        SignInError::Store(e.0)
+        SignInError::Store(e.message().into())
     }
 }
 
@@ -289,14 +295,19 @@ fn random<const N: usize>() -> [u8; N] {
     out
 }
 
-/// One transaction's view of the server (see `Server::op`).
+/// One transaction's view of the server (see `Server::op`). What it
+/// changes outside the database (`cleaned`, `too_large`, the log) takes
+/// effect once the transaction commits.
 struct Op<'a, D, T> {
     settings: &'a Settings,
     ca: &'a SigningKey,
     directory: &'a mut D,
     tx: &'a T,
-    cleaned: &'a mut u64,
-    too_large: &'a mut bool,
+    cleaned: u64,
+    too_large: bool,
+    /// Lines for the log, written once committed (a transaction that
+    /// conflicted didn't do what they say).
+    log: Vec<String>,
     challenges: &'a Challenges,
     /// The network generation, once read (see `Op::generation`).
     generation: Option<u64>,
@@ -347,21 +358,49 @@ where
     }
 
     /// Run `f` in a transaction: committed if it returns Ok, otherwise
-    /// rolled back.
-    fn op<T>(&mut self, f: impl FnOnce(&mut Op<'_, D, S::Tx<'_>>) -> Result<T>) -> Result<T> {
+    /// rolled back. On a conflict (`StoreError::is_conflict`), `f` runs
+    /// again in a new transaction, up to `ATTEMPTS` times in all: the
+    /// failed one stored nothing.
+    fn op<T>(&mut self, mut f: impl FnMut(&mut Op<'_, D, S::Tx<'_>>) -> Result<T>) -> Result<T> {
+        let mut attempt = 1;
+        loop {
+            match self.attempt(&mut f) {
+                Err(e) if e.is_conflict() && attempt < ATTEMPTS => {
+                    // apart, so that the same requests don't meet again
+                    let wait = 1 + u64::from(random::<1>()[0] % 4);
+                    std::thread::sleep(std::time::Duration::from_millis(wait * attempt));
+                    attempt += 1;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn attempt<T>(
+        &mut self,
+        f: &mut impl FnMut(&mut Op<'_, D, S::Tx<'_>>) -> Result<T>,
+    ) -> Result<T> {
         let tx = self.store.begin()?;
-        let result = f(&mut Op {
+        let mut op = Op {
             settings: &self.settings,
             ca: &self.ca,
             directory: &mut self.directory,
             tx: &tx,
-            cleaned: &mut self.cleaned,
-            too_large: &mut self.too_large,
+            cleaned: self.cleaned,
+            too_large: self.too_large,
+            log: Vec::new(),
             challenges: &self.challenges,
             generation: None,
             key_known: false,
-        })?;
+        };
+        let result = f(&mut op)?;
+        let (cleaned, too_large, log) = (op.cleaned, op.too_large, op.log);
         tx.commit()?;
+        self.cleaned = cleaned;
+        self.too_large = too_large;
+        for text in log {
+            log::info!(event = text.as_str(); "enrollment server");
+        }
         Ok(result)
     }
 
@@ -377,14 +416,18 @@ where
     }
 
     /// Run `f` with the directory in a transaction of the database:
-    /// committed if it returns Ok.
-    pub fn transaction<T>(&mut self, f: impl FnOnce(&mut D, &S::Tx<'_>) -> Result<T>) -> Result<T> {
+    /// committed if it returns Ok. Like every transaction of the server,
+    /// it runs again on a conflict (see `StoreError::conflict`).
+    pub fn transaction<T>(
+        &mut self,
+        mut f: impl FnMut(&mut D, &S::Tx<'_>) -> Result<T>,
+    ) -> Result<T> {
         self.op(|op| f(op.directory, op.tx))
     }
 
     /// Log `text`, and put it into the audit log.
     pub fn note(&mut self, now: u64, text: String) -> Result<()> {
-        self.op(|op| op.log(now, text))
+        self.op(|op| op.log(now, text.clone()))
     }
 
     /// A new enrollment code for `grant`.
@@ -395,11 +438,29 @@ where
     }
 
     /// Answer a SignedRequest. A failing database answers `internal`
-    /// (logged), with nothing of the request stored.
+    /// (logged), with nothing of the request stored; one that still
+    /// conflicts after `ATTEMPTS` answers `busy`, with a short wait.
     pub fn handle(&mut self, bytes: &[u8], ctx: &Context) -> Vec<u8> {
         let answer = self.op(|op| op.answer(bytes, ctx)).unwrap_or_else(|e| {
-            log::error!(error:% = e; "enrollment server: a request failed");
-            Answer::error(ErrorCode::Internal)
+            match e.is_conflict() {
+                true => {
+                    limited!(
+                        log::Level::Warn,
+                        error:% = e;
+                        "enrollment server: a request conflicted {ATTEMPTS} times: answering busy"
+                    );
+                    Answer::Error {
+                        error: ErrorCode::Busy,
+                        message: Some("the server is busy".into()),
+                        time: None,
+                        retry_after: Some(CONFLICT_RETRY),
+                    }
+                }
+                false => {
+                    log::error!(error:% = e; "enrollment server: a request failed");
+                    Answer::error(ErrorCode::Internal)
+                }
+            }
         });
         answer.encode_with(Some(&self.challenges.issue(ctx.now)))
     }
@@ -454,7 +515,7 @@ where
             }
             let code = new_handback_code();
             pending.sign_in = Some(SignIn {
-                user,
+                user: user.clone(),
                 code: code.clone(),
                 expires: now + HANDBACK_LIFETIME,
             });
@@ -520,7 +581,7 @@ where
                 list(&groups),
                 list(&device.groups)
             );
-            op.change_groups(id, &mut device, groups, now)?;
+            op.change_groups(id, &mut device, groups.clone(), now)?;
             op.log(now, text)?;
             Ok(Ok(()))
         })
@@ -599,7 +660,7 @@ where
                 None,
                 Vec::new(),
                 None,
-                key,
+                key.clone(),
                 now,
             )?
             else {
@@ -694,7 +755,7 @@ where
 
     /// Run `f` in a transaction of the server's database (tests).
     #[cfg(any(test, feature = "testing"))]
-    pub fn with_tx<T>(&mut self, f: impl FnOnce(&S::Tx<'_>) -> Result<T>) -> T {
+    pub fn with_tx<T>(&mut self, mut f: impl FnMut(&S::Tx<'_>) -> Result<T>) -> T {
         self.op(|op| f(op.tx)).unwrap()
     }
 }
@@ -704,7 +765,7 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
     fn device(&self, id: &DeviceId) -> Result<Device> {
         self.tx
             .device(id)?
-            .ok_or_else(|| StoreError(format!("device {} is gone", hex(id))))
+            .ok_or_else(|| StoreError::new(format!("device {} is gone", hex(id))))
     }
 
     /// The network generation, read once per transaction.
@@ -727,9 +788,11 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         Ok(())
     }
 
+    /// Put `text` into the audit log, and (once committed) the log.
     fn log(&mut self, now: u64, text: String) -> Result<()> {
-        log::info!(event = text.as_str(); "enrollment server");
-        self.tx.audit(now, &text)
+        self.tx.audit(now, &text)?;
+        self.log.push(text);
+        Ok(())
     }
 
     fn answer(&mut self, bytes: &[u8], ctx: &Context) -> Result<Answer> {
@@ -747,8 +810,8 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
                 retry_after: None,
             });
         }
-        if ctx.now != *self.cleaned {
-            *self.cleaned = ctx.now;
+        if ctx.now != self.cleaned {
+            self.cleaned = ctx.now;
             self.tx.clean(
                 ctx.now.saturating_sub(PENDING_LIFETIME),
                 ctx.now.saturating_sub(NONCE_LIFETIME),
@@ -1530,8 +1593,8 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         let bundle = match bundle {
             Ok(bundle) => bundle,
             Err(_) => {
-                if !*self.too_large {
-                    *self.too_large = true;
+                if !self.too_large {
+                    self.too_large = true;
                     let blocked = self.blocklist(now)?.len();
                     self.log(
                         now,
@@ -1545,7 +1608,7 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
                 return Ok(None);
             }
         };
-        *self.too_large = false;
+        self.too_large = false;
         device.bundle = Some(bundle.clone());
         device.generation = generation;
         device.dirty = false;
@@ -3139,5 +3202,51 @@ mod tests {
         let (answer, renewal) = calls(&mut server, &key, Some(&new_key), renew, 400);
         assert!(matches!(answer, Answer::Ok { .. }));
         assert_eq!((enroll, unchanged, changed, renewal), (19, 6, 10, 14));
+    }
+
+    /// A transaction that conflicts runs again, and the client only gets
+    /// `busy` if it keeps conflicting; nothing of a failed one is stored
+    /// or logged.
+    #[test]
+    fn conflicts_are_retried() {
+        let storage = MemoryStorage::new();
+        let (mut server, _) = server_on(SigningKey::generate(), storage.clone());
+        let code = server
+            .create_code(Grant {
+                name: "printer".into(),
+                groups: vec![],
+                addresses: None,
+                expires: 1000,
+            })
+            .unwrap();
+        let body = Body::Enroll {
+            name: "printer".into(),
+            platform: "linux".into(),
+            code: Some(code),
+        };
+        let key = SigningKey::generate();
+        storage.conflict_next(ATTEMPTS as usize);
+        let answer = send(&mut server, &key, None, body.clone(), 100);
+        assert_eq!(
+            answer,
+            Answer::Error {
+                error: ErrorCode::Busy,
+                message: Some("the server is busy".into()),
+                time: None,
+                retry_after: Some(CONFLICT_RETRY),
+            }
+        );
+        assert!(server.devices().unwrap().is_empty());
+        // the code is still there
+        storage.conflict_next(ATTEMPTS as usize - 1);
+        let answer = send(&mut server, &key, None, body, 101);
+        assert!(matches!(answer, Answer::Ok { .. }), "{answer:?}");
+        assert_eq!(server.devices().unwrap().len(), 1);
+        let enrolled = server
+            .audit()
+            .into_iter()
+            .filter(|(_, text)| text.contains("enrolled"))
+            .count();
+        assert_eq!(enrolled, 1);
     }
 }
