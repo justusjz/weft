@@ -103,6 +103,9 @@ pub struct ServerDns {
     pub forward: Vec<crate::node::resolver::zones::Forward>,
 }
 
+/// Devices a user may enroll by signing in, at once.
+const MAX_DEVICES_PER_USER: usize = 16;
+
 fn default_certificate_lifetime() -> String {
     "30d".into()
 }
@@ -195,6 +198,7 @@ impl NetworkSettings {
             certificate_lifetime: duration("certificate_lifetime", &self.certificate_lifetime)?,
             bundle_lifetime: duration("bundle_lifetime", &self.bundle_lifetime)?,
             poll_interval: duration("poll_interval", &self.poll_interval)?.max(60),
+            max_devices_per_user: MAX_DEVICES_PER_USER,
             lighthouses: self
                 .lighthouses
                 .iter()

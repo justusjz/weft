@@ -476,6 +476,7 @@ pub(crate) mod tests {
             certificate_lifetime: 86400,
             bundle_lifetime: 3 * 86400,
             poll_interval: 3600,
+            max_devices_per_user: 16,
             lighthouses: vec![],
             relays: vec![],
             hosts: vec![],
@@ -577,6 +578,7 @@ pub(crate) mod tests {
                     crate::enroll::server::Grant {
                         name: "printer".into(),
                         groups: vec![],
+                        user: None,
                         addresses: None,
                         expires: 2000,
                     },

@@ -165,6 +165,10 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX revoked_keys_effective ON revoked_keys (effective);
     ",
+    // 4: enrollment codes for a user (see `Grant::user`)
+    "
+    ALTER TABLE codes ADD COLUMN owner TEXT;
+    ",
 ];
 
 /// How long a transaction waits for another process's (another replica's
@@ -730,7 +734,7 @@ impl Transaction for Tx<'_> {
     fn code(&self, code: &str) -> Result<Option<Grant>> {
         self.0
             .query_row(
-                "SELECT name, group_list, address_list, expires FROM codes WHERE code = ?1",
+                "SELECT name, group_list, address_list, expires, owner FROM codes WHERE code = ?1",
                 [code],
                 |row| {
                     Ok((
@@ -738,14 +742,16 @@ impl Transaction for Tx<'_> {
                         row.get::<_, Vec<u8>>(1)?,
                         row.get::<_, Option<Vec<u8>>>(2)?,
                         uint(row, 3)?,
+                        row.get::<_, Option<String>>(4)?,
                     ))
                 },
             )
             .optional()?
-            .map(|(name, groups, addresses, expires)| {
+            .map(|(name, groups, addresses, expires, user)| {
                 Ok(Grant {
                     name,
                     groups: decode_texts(&groups).ok_or_else(|| malformed("groups"))?,
+                    user,
                     addresses: match addresses {
                         None => None,
                         Some(a) => Some(decode_prefixes(&a).ok_or_else(|| malformed("addresses"))?),
@@ -758,14 +764,15 @@ impl Transaction for Tx<'_> {
 
     fn put_code(&self, code: &str, grant: &Grant) -> Result<()> {
         self.0.execute(
-            "INSERT OR REPLACE INTO codes (code, name, group_list, address_list, expires)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT OR REPLACE INTO codes (code, name, group_list, address_list, expires, owner)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 code,
                 grant.name,
                 encode_texts(&grant.groups),
                 grant.addresses.as_deref().map(encode_prefixes),
                 int(grant.expires),
+                grant.user,
             ],
         )?;
         Ok(())

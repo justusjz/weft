@@ -78,6 +78,11 @@ pub struct Settings {
     pub certificate_lifetime: u64,
     pub bundle_lifetime: u64,
     pub poll_interval: u64,
+    /// Devices a user may enroll by signing in, at once (removed ones
+    /// don't count, those enrolled with codes do): so that one user can't
+    /// take all of the network's addresses. Enrollment codes for a user
+    /// aren't limited (the admin made them).
+    pub max_devices_per_user: usize,
     pub lighthouses: Vec<Ipv6Addr>,
     pub relays: Vec<Ipv6Addr>,
     pub hosts: Vec<(Ipv6Addr, Vec<String>)>,
@@ -180,7 +185,15 @@ pub trait Directory<T> {
 #[derive(Clone, Debug)]
 pub struct Grant {
     pub name: String,
+    /// Its groups, unless it has a `user`.
     pub groups: Vec<String>,
+    /// The user it belongs to (`User::id`), as if they had signed in for
+    /// it: its groups are the user's, from the `Directory` (asked when it
+    /// enrolls, and at each renewal), it renews only while the directory
+    /// allows the user, and the user can sign in again for it. The code
+    /// enrolls nothing while the directory doesn't allow the user. None:
+    /// the device belongs to nobody, and has `groups`.
+    pub user: Option<String>,
     /// Fixed addresses; None: allocated.
     pub addresses: Option<Vec<Prefix>>,
     /// Unix seconds.
@@ -617,7 +630,7 @@ where
             }
             if device.user.is_some() {
                 return Ok(Err(
-                    "its user signed in with the identity provider, whose groups it has".into(),
+                    "it belongs to a user, whose groups it has (from the directory)".into(),
                 ));
             }
             if device.groups == groups {
@@ -929,11 +942,39 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
                 Some(grant) if ctx.now <= grant.expires => grant,
                 _ => return Ok(Answer::error(ErrorCode::Code)),
             };
+            // a user's device has the user's groups now (otherwise its
+            // first poll would change them, and renew)
+            let groups = match &grant.user {
+                None => grant.groups,
+                Some(user) => match self.directory.check(self.tx, user)? {
+                    Check::Allowed { groups } => groups,
+                    Check::Reauth => {
+                        self.log(
+                            ctx.now,
+                            format!(
+                                "{} can't enroll with an enrollment code: its user {user} may \
+                                 not, for now",
+                                grant.name
+                            ),
+                        )?;
+                        return Ok(Answer::Error {
+                            error: ErrorCode::Denied,
+                            message: Some(
+                                "The user this enrollment code is for may not enroll devices \
+                                 now."
+                                    .into(),
+                            ),
+                            time: None,
+                            retry_after: None,
+                        });
+                    }
+                },
+            };
             let id = self.create_device(
                 grant.name.clone(),
-                platform,
-                None,
-                grant.groups,
+                platform.clone(),
+                grant.user.clone(),
+                groups,
                 grant.addresses,
                 request.key.clone(),
                 ctx.now,
@@ -942,10 +983,22 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
             return match id {
                 Some(id) => {
                     self.tx.delete_code(code)?;
-                    self.log(
-                        ctx.now,
-                        format!("{} enrolled with an enrollment code", grant.name),
-                    )?;
+                    let text = match &grant.user {
+                        Some(user) => format!(
+                            "{} enrolled with an enrollment code, for {user}",
+                            grant.name
+                        ),
+                        None => format!("{} enrolled with an enrollment code", grant.name),
+                    };
+                    self.log(ctx.now, text)?;
+                    if let Some(user) = &grant.user {
+                        self.notify_user(
+                            user,
+                            id,
+                            format!("New device {} ({platform}) joined your account", grant.name),
+                            ctx.now,
+                        )?;
+                    }
                     self.ok(id, ctx.now)
                 }
                 None => Ok(Answer::error(ErrorCode::Internal)),
@@ -1038,7 +1091,7 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
                 let user_id = user.id.clone();
                 // one user can't take all of the network's addresses
                 let devices = self.tx.count_user_devices(&user_id)?;
-                if devices >= MAX_DEVICES_PER_USER {
+                if devices >= self.settings.max_devices_per_user {
                     self.log(
                         ctx.now,
                         format!(
@@ -1814,9 +1867,6 @@ pub fn renew_after(certificate: &Certificate) -> u64 {
 /// removed), newest first.
 const MAX_KEYS_PER_DEVICE: usize = 4;
 
-/// Devices a user may have at once (removed ones don't count).
-const MAX_DEVICES_PER_USER: usize = 16;
-
 /// A certificate, unless it would be too large (`MAX_CERTIFICATE_LEN`):
 /// with too many groups, say.
 fn issue(
@@ -1935,6 +1985,7 @@ pub mod testing {
             certificate_lifetime: 400,
             bundle_lifetime: 3 * 86400,
             poll_interval: 3600,
+            max_devices_per_user: 16,
             lighthouses: vec!["fd00::1".parse().unwrap()],
             relays: vec![],
             hosts: vec![("fd00::1".parse().unwrap(), vec!["192.0.2.1:4242".into()])],
@@ -2063,6 +2114,7 @@ pub mod testing {
                 Grant {
                     name: "printer".into(),
                     groups: vec![],
+                    user: None,
                     addresses: Some(vec!["fd00::99/64".parse().unwrap()]),
                     expires: 1000,
                 },
@@ -2147,7 +2199,7 @@ mod tests {
     #[test]
     fn users_have_a_limited_number_of_devices() {
         let (mut server, _) = server();
-        for _ in 0..MAX_DEVICES_PER_USER {
+        for _ in 0..16 {
             enroll(&mut server, &SigningKey::generate(), "alice");
         }
         let answer = enroll_at(&mut server, &SigningKey::generate(), "alice", 100);
@@ -2272,6 +2324,7 @@ mod tests {
                 Grant {
                     name: name.into(),
                     groups: vec!["staff".into()],
+                    user: None,
                     addresses: None,
                     expires: t + 1000,
                 },
@@ -2442,6 +2495,7 @@ mod tests {
                 Grant {
                     name: "printer".into(),
                     groups: vec!["devices".into()],
+                    user: None,
                     addresses: Some(vec!["fd00::99/64".parse().unwrap()]),
                     expires: 1000,
                 },
@@ -2469,6 +2523,98 @@ mod tests {
             send(&mut server, &other, None, body(&code), 101),
             Answer::error(ErrorCode::Code)
         );
+    }
+
+    /// A code for a user: the device is theirs, with their groups from
+    /// the directory, renewing only while it allows them; codes aren't
+    /// limited by `max_devices_per_user`.
+    #[test]
+    fn codes_for_a_user() {
+        let (mut server, _) = server();
+        let laptop = SigningKey::generate();
+        enroll(&mut server, &laptop, "alice");
+        server.settings_mut().max_devices_per_user = 1;
+        let code = |server: &mut TestServer| {
+            let grant = Grant {
+                name: "box".into(),
+                groups: vec!["ignored".into()],
+                user: Some("alice".into()),
+                addresses: None,
+                expires: 1000,
+            };
+            server.create_code(grant, 100).unwrap().unwrap()
+        };
+        let body = |code: String| Body::Enroll {
+            name: "x".into(),
+            platform: "linux".into(),
+            code: Some(code),
+        };
+        // the directory doesn't allow alice: nothing enrolls, the code stays
+        let allow = |server: &mut TestServer, allowed| {
+            server
+                .transaction(|d, _| {
+                    d.0 = allowed;
+                    Ok(())
+                })
+                .unwrap()
+        };
+        allow(&mut server, false);
+        let first = code(&mut server);
+        let key = SigningKey::generate();
+        let answer = send(&mut server, &key, None, body(first.clone()), 110);
+        assert!(
+            matches!(
+                answer,
+                Answer::Error {
+                    error: ErrorCode::Denied,
+                    ..
+                }
+            ),
+            "{answer:?}"
+        );
+        allow(&mut server, true);
+        let Answer::Ok { bundle } = send(&mut server, &key, None, body(first), 120) else {
+            panic!()
+        };
+        let bundle = SignedBundle::decode(&bundle).unwrap();
+        let tbs = bundle.bundle().network.as_ref().unwrap().certificate.tbs();
+        assert_eq!(tbs.groups, ["staff"]);
+        let id: DeviceId = bundle.bundle().device.clone().try_into().unwrap();
+        let device = server.with_tx(|tx| tx.device(&id)).unwrap();
+        assert_eq!(device.user.as_deref(), Some("alice"));
+        // beyond the limit for signing in, with another code
+        let second = code(&mut server);
+        let answer = send(
+            &mut server,
+            &SigningKey::generate(),
+            None,
+            body(second),
+            130,
+        );
+        assert!(matches!(answer, Answer::Ok { .. }), "{answer:?}");
+        // alice's laptop hears of it
+        let Answer::Ok { bundle } =
+            send(&mut server, &laptop, None, Body::Config { serial: 1 }, 140)
+        else {
+            panic!()
+        };
+        let notices = SignedBundle::decode(&bundle)
+            .unwrap()
+            .bundle()
+            .notices
+            .clone();
+        assert!(notices.iter().any(|n| n.text.contains("New device box")));
+        // its groups follow the directory, not the admin
+        let refused = server
+            .set_groups(id, vec!["x".into()], "admin", 150)
+            .unwrap();
+        assert!(refused.unwrap_err().contains("belongs to a user"));
+        // and it renews only while the directory allows alice
+        allow(&mut server, false);
+        assert!(matches!(
+            send(&mut server, &key, None, Body::Config { serial: 1 }, 160),
+            Answer::Reauth { .. }
+        ));
     }
 
     /// A replica's own node: the first free addresses (fd00::1 is a
@@ -2610,6 +2756,7 @@ mod tests {
                 Grant {
                     name: "printer".into(),
                     groups: (0..3000).map(|i| format!("group-{i:04}")).collect(),
+                    user: None,
                     addresses: None,
                     expires: 1000,
                 },
@@ -2649,6 +2796,7 @@ mod tests {
                 Grant {
                     name: "printer".into(),
                     groups: vec![],
+                    user: None,
                     addresses: Some(fixed.clone()),
                     expires: 1000,
                 },
@@ -2682,6 +2830,7 @@ mod tests {
         let clash = Grant {
             name: "clash".into(),
             groups: vec![],
+            user: None,
             addresses: Some(alice.clone()),
             expires: 1000,
         };
@@ -3351,6 +3500,7 @@ mod tests {
             let grant = Grant {
                 name: "printer".into(),
                 groups: vec![],
+                user: None,
                 addresses: Some(addresses.iter().map(|a| a.parse().unwrap()).collect()),
                 expires: 1000,
             };
@@ -3399,6 +3549,7 @@ mod tests {
                 Grant {
                     name: "printer".into(),
                     groups: vec![],
+                    user: None,
                     addresses: None,
                     expires: 1000,
                 },
@@ -3440,6 +3591,7 @@ mod tests {
                 Grant {
                     name: "printer".into(),
                     groups: vec![],
+                    user: None,
                     addresses: None,
                     expires: 1000,
                 },

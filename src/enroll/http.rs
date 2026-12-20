@@ -503,6 +503,7 @@ mod tests {
             certificate_lifetime: 86400,
             bundle_lifetime: 86400,
             poll_interval: 60,
+            max_devices_per_user: 16,
             lighthouses: vec![],
             relays: vec![],
             hosts: vec![],
@@ -516,6 +517,7 @@ mod tests {
                 Grant {
                     name: "printer".into(),
                     groups: vec![],
+                    user: None,
                     addresses: None,
                     expires: u64::MAX,
                 },

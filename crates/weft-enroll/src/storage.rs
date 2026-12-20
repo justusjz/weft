@@ -760,6 +760,7 @@ pub fn conformance<S: Storage>(mut open: impl FnMut() -> S) {
     let grant = |expires, addresses: Option<&str>| Grant {
         name: "printer".into(),
         groups: vec!["devices".into()],
+        user: None,
         addresses: addresses.map(|a| vec![a.parse().unwrap()]),
         expires,
     };
@@ -776,6 +777,17 @@ pub fn conformance<S: Storage>(mut open: impl FnMut() -> S) {
         )
     );
     assert_eq!(tx.code("c2").unwrap().unwrap().addresses, None);
+    assert_eq!(tx.code("c2").unwrap().unwrap().user, None);
+    let owned = Grant {
+        user: Some("alice".into()),
+        ..grant(300, None)
+    };
+    tx.put_code("c3", &owned).unwrap();
+    assert_eq!(
+        tx.code("c3").unwrap().unwrap().user.as_deref(),
+        Some("alice")
+    );
+    tx.delete_code("c3").unwrap();
     assert_eq!(
         tx.code_addresses(100).unwrap(),
         ["fd00::9/64".parse().unwrap()]

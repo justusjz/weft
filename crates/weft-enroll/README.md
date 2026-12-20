@@ -38,6 +38,9 @@ weft-enroll = { git = "https://github.com/justusjz/weft", rev = "<commit>" }
 4. **A `server::Directory`**: asked at every renewal whether a user may still renew, and with
    which groups (`Check::Allowed { groups }`), or has to sign in again (`Check::Reauth`). It
    gets the request's transaction, so a directory can keep its users in the same database.
+   Devices enrolled with a code that has a `Grant::user` belong to that user too: the directory
+   gives them their groups when they enroll, and decides at their renewals, so that removing a
+   user's access in the directory stops all of their devices.
 5. `Server::new(settings, ca_key, directory, storage)`.
 
 A `Server` takes `&mut self` and isn't `Sync`. Everything it knows is in the storage (even the
@@ -60,8 +63,8 @@ replicas) work together: give each worker its own.
 
 ### Administration and upkeep
 
-- `create_code` makes an enrollment code for a `Grant` (name, groups, fixed addresses or not,
-  expiry), or says what's wrong with its fixed addresses (each in another network, in their
+- `create_code` makes an enrollment code for a `Grant` (name, groups or a user, fixed addresses
+  or not, expiry), or says what's wrong with its fixed addresses (each in another network, in their
   order, with its prefix length, and free; reserved ones and those outside the pools are
   fine); `invite` makes the `weft://enroll?...` link with or without a code.
 - `devices`, `set_groups`, `remove`, `require_reauth` (a user has to sign in again on all of

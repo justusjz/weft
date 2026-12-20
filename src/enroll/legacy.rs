@@ -203,6 +203,7 @@ fn import_server(tx: &Tx, bytes: &[u8]) -> io::Result<(usize, usize)> {
                 Grant {
                     name: c.get("name")?.as_text()?.to_owned(),
                     groups: texts(c.get("groups")?)?,
+                    user: None,
                     addresses: match c.get("addresses") {
                         None => None,
                         Some(a) => Some(prefixes(a)?),

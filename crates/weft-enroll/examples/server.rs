@@ -62,6 +62,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
         certificate_lifetime: 30 * 86400,
         bundle_lifetime: 7 * 86400,
         poll_interval: 3600,
+        max_devices_per_user: 16,
         lighthouses: vec!["fd00:1::1".parse()?],
         relays: vec![],
         hosts: vec![(
@@ -78,6 +79,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
     let grant = Grant {
         name: "printer".into(),
         groups: vec!["devices".into()],
+        user: None,
         addresses: None,
         expires: now + 86400,
     };

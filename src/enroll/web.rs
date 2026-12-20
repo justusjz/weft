@@ -142,6 +142,7 @@ impl<D: Directory> Network for Server<D> {
         let grant = Grant {
             name: name.to_owned(),
             groups,
+            user: None,
             addresses,
             expires: now.saturating_add(code.valid_for),
         };
