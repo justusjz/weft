@@ -66,7 +66,7 @@ weft server run --config /etc/weft/server.toml
 | `ca`, `ca_key` | (required) | The CA's certificate and key, from `weft ca` |
 | `passphrase_file` | none | A file with the CA key's passphrase (first line), for an encrypted key |
 | `extra_cas` | none | Further CAs devices trust, e.g. the one of nodes configured by hand |
-| `state` | (required) | The directory for the server's database (`server.db`, SQLite), its users with `[oidc]` (`users.state`, with their refresh tokens) and its lighthouse's files. Unix: created with mode 0700 (an existing one is used as it is, with a warning if others may read it). Windows: it gets access rights for SYSTEM and Administrators only, and the server refuses to start if it or a file in it belongs to anyone else |
+| `state` | (required) | The directory for the server's database (`server.db`, SQLite) and its lighthouse's files. Unix: created with mode 0700 (an existing one is used as it is, with a warning if others may read it). Windows: it gets access rights for SYSTEM and Administrators only, and the server refuses to start if it or a file in it belongs to anyone else |
 | `admin` | `"/run/weft/server.sock"`, on macOS `"/var/run/weft/server.sock"`, on Windows `'\\.\pipe\weft-server'` | The admin socket (named pipe), for `weft server code`, `invite`, `devices` and `remove` |
 | `networks` | (required) | Prefixes to allocate addresses from: each device gets one address in each, e.g. `["fd00::/64", "10.42.0.0/24"]`. A removed device's addresses are allocated again once its last certificate expired. A user may have at most 16 devices (removed ones don't count), so that no user can take all addresses. Devices only accept private ones (unique local IPv6, private or shared IPv4) unless their users allow others, and never accept a change later (see "Networks" in [enrollment.md](enrollment.md)) |
 | `reserved` | none | Addresses or prefixes never allocated, e.g. those of nodes configured by hand (the addresses of `lighthouses`, `relays` and `[hosts]` are skipped anyway) |
@@ -138,7 +138,7 @@ the provider with TLS 1.3 only, trusting the system's roots.
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `issuer` | (required) | The provider's issuer URL, exactly as in its discovery document. Users are known by the provider's subject (`sub`), which is only unique per issuer: the users' state remembers the issuer, and the server doesn't start with another one (move `users.state` away to switch providers; every user then signs in again) |
+| `issuer` | (required) | The provider's issuer URL, exactly as in its discovery document. Users are known by the provider's subject (`sub`), which is only unique per issuer: the database remembers the first issuer, and the server doesn't start with another one |
 | `client_id` | (required) | The server's client ID at the provider |
 | `client_secret_file` | (required) | A file with the client secret (first line) |
 | `scopes` | `["openid", "email", "profile", "offline_access"]` | The scopes asked for; `offline_access` gives the refresh token for the checks below |
@@ -207,14 +207,17 @@ keeps the CA key away from UDP altogether; configure it by hand then (see "Setti
 ## State and Audit Log
 
 The server keeps everything in a database, `server.db` (SQLite) in the state directory: devices,
-enrollment codes and enrollments in progress, and the audit log of what happened (enrollments,
+enrollment codes and enrollments in progress, users signed in with OIDC (with their refresh
+tokens) and sign-ins in progress, and the audit log of what happened (enrollments,
 sign-ins, removals, conflicts), which `weft server audit` shows. Every request is one transaction,
 written to disk before the answer goes out. Back up the database with the CA key (SQLite's `.backup`
 or `VACUUM INTO` copies it while the server runs); without it, devices can't renew, and have to
 enroll again.
 
 Several servers on the same database (replicas, on one machine for now) work as one: whatever one
-of them answered, every other one knows.
+of them answered, every other one knows. A sign-in can start at one and end at another, and each
+user's check with the provider is claimed by one of them, so that a provider that rotates refresh
+tokens never sees one used twice.
 
 A renewal sends a new key; if two different new keys come for the same old one, someone else has
 the device's key: the server blocks all of the device's certificates (see "Conflicts" in

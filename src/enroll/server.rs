@@ -130,9 +130,10 @@ pub enum Check {
     Reauth,
 }
 
-/// Checks users again, e.g. with the identity provider.
+/// Checks users again, e.g. with the identity provider (in the request's
+/// transaction).
 pub trait Directory {
-    fn check(&mut self, user: &str) -> Check;
+    fn check(&mut self, tx: &Tx, user: &str) -> Result<Check>;
 }
 
 /// What an enrollment code gives a device.
@@ -361,12 +362,10 @@ impl<D: Directory> Server<D> {
         self.audit_log(usize::MAX >> 1).unwrap()
     }
 
-    pub fn directory(&self) -> &D {
-        &self.directory
-    }
-
-    pub fn directory_mut(&mut self) -> &mut D {
-        &mut self.directory
+    /// Run `f` with the directory in a transaction of the database:
+    /// committed if it returns Ok.
+    pub fn transaction<T>(&mut self, f: impl FnOnce(&mut D, &Tx) -> Result<T>) -> Result<T> {
+        self.op(|op| f(op.directory, op.tx))
     }
 
     /// Log `text`, and put it into the audit log.
@@ -487,11 +486,6 @@ impl<D: Directory> Server<D> {
                 })
                 .collect())
         })
-    }
-
-    /// The users that have devices (not removed).
-    pub fn active_users(&mut self) -> Result<Vec<String>> {
-        self.op(|op| op.tx.active_users())
     }
 
     /// A device for a replica's own node (its lighthouse), with `key`,
@@ -1005,7 +999,7 @@ impl<D: Directory> Op<'_, D> {
         let Some(user) = device.user.clone() else {
             return Ok(None);
         };
-        match self.directory.check(&user) {
+        match self.directory.check(self.tx, &user)? {
             Check::Allowed { groups } if !device.reauth => {
                 if device.groups != groups {
                     device.groups = groups;
@@ -1504,21 +1498,20 @@ mod tests {
     struct Fake(bool);
 
     impl Directory for Fake {
-        fn check(&mut self, _user: &str) -> Check {
-            if self.0 {
+        fn check(&mut self, _: &Tx, _user: &str) -> Result<Check> {
+            Ok(if self.0 {
                 Check::Allowed {
                     groups: vec!["staff".into()],
                 }
             } else {
                 Check::Reauth
-            }
+            })
         }
     }
 
     fn server() -> (Server<Fake>, TrustAnchor) {
         server_with(SigningKey::generate())
     }
-
 
     fn server_with(ca: SigningKey) -> (Server<Fake>, TrustAnchor) {
         let anchor = TrustAnchor {

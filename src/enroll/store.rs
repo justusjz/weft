@@ -16,6 +16,7 @@
 use std::{net::IpAddr, path::Path, time::Duration};
 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use zeroize::Zeroizing;
 
 use crate::{
     controlplane::{
@@ -133,6 +134,21 @@ const MIGRATIONS: &[&str] = &[
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         at BIGINT NOT NULL,
         text TEXT NOT NULL
+    );
+    CREATE TABLE users (
+        id TEXT PRIMARY KEY,
+        group_list BLOB NOT NULL,
+        refresh_token TEXT,
+        checked BIGINT NOT NULL,
+        reauth BOOLEAN NOT NULL,
+        claim BIGINT,
+        claimed_until BIGINT
+    );
+    CREATE TABLE oidc_sign_ins (
+        state TEXT PRIMARY KEY,
+        enrollment BLOB NOT NULL,
+        verifier TEXT NOT NULL,
+        started BIGINT NOT NULL
     );
     ",
 ];
@@ -284,6 +300,21 @@ pub struct SignIn {
 pub enum KeyUse {
     Current(DeviceId),
     Replaced(DeviceId),
+}
+
+/// A user signed in with OIDC (see `users`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserRecord {
+    pub groups: Vec<String>,
+    pub refresh: Option<Zeroizing<String>>,
+    /// When the provider last answered about the user.
+    pub checked: u64,
+    /// The user has to sign in again.
+    pub reauth: bool,
+    /// The check in progress, if any, and until when it's claimed: only
+    /// its outcome counts, not one of a check from before the user signed
+    /// in again (whose refresh token is stale).
+    pub claim: Option<(u64, u64)>,
 }
 
 /// What `taken` needs of a device.
@@ -642,15 +673,6 @@ impl Tx<'_> {
         )? as usize)
     }
 
-    /// The users that have devices (not removed).
-    pub fn active_users(&self) -> Result<Vec<String>> {
-        let mut statement = self.0.prepare(
-            "SELECT DISTINCT owner FROM devices WHERE owner IS NOT NULL AND NOT removed",
-        )?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
     // keys
 
     pub fn key_use(&self, fingerprint: &Fingerprint) -> Result<Option<KeyUse>> {
@@ -954,5 +976,147 @@ impl Tx<'_> {
         let mut entries: Vec<_> = rows.collect::<rusqlite::Result<_>>()?;
         entries.reverse();
         Ok(entries)
+    }
+
+    // users
+
+    pub fn user(&self, id: &str) -> Result<Option<UserRecord>> {
+        self.0
+            .query_row(
+                "SELECT group_list, refresh_token, checked, reauth, claim, claimed_until
+                 FROM users WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        uint(row, 2)?,
+                        row.get::<_, bool>(3)?,
+                        row.get::<_, Option<i64>>(4)?,
+                        row.get::<_, Option<i64>>(5)?,
+                    ))
+                },
+            )
+            .optional()?
+            .map(|(groups, refresh, checked, reauth, claim, until)| {
+                Ok(UserRecord {
+                    groups: decode_texts(&groups).ok_or_else(|| malformed("groups"))?,
+                    refresh: refresh.map(Zeroizing::new),
+                    checked,
+                    reauth,
+                    claim: match (claim, until) {
+                        (Some(claim), Some(until)) => Some((claim as u64, until.max(0) as u64)),
+                        _ => None,
+                    },
+                })
+            })
+            .transpose()
+    }
+
+    pub fn put_user(&self, id: &str, user: &UserRecord) -> Result<()> {
+        self.0.execute(
+            "INSERT OR REPLACE INTO users (id, group_list, refresh_token, checked, reauth, claim,
+                claimed_until)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                id,
+                encode_texts(&user.groups),
+                user.refresh.as_deref().map(String::as_str),
+                int(user.checked),
+                user.reauth,
+                // all 64 bits, as a signed number
+                user.claim.map(|(claim, _)| claim as i64),
+                user.claim.map(|(_, until)| int(until)),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The users with devices due for a check at `now` (last checked at
+    /// `checked_before` or earlier), with a refresh token, not claimed by
+    /// a check in progress.
+    pub fn due_users(&self, now: u64, checked_before: u64) -> Result<Vec<String>> {
+        let mut statement = self.0.prepare(
+            "SELECT id FROM users
+             WHERE NOT reauth AND refresh_token IS NOT NULL AND checked <= ?2
+               AND (claimed_until IS NULL OR claimed_until < ?1)
+               AND id IN (SELECT owner FROM devices WHERE owner IS NOT NULL AND NOT removed)
+             ORDER BY id",
+        )?;
+        let rows = statement.query_map([int(now), int(checked_before)], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Forget users without devices last checked at `before` or earlier.
+    pub fn forget_users(&self, before: u64) -> Result<()> {
+        self.0.execute(
+            "DELETE FROM users WHERE checked <= ?1
+               AND id NOT IN (SELECT owner FROM devices WHERE owner IS NOT NULL AND NOT removed)",
+            [int(before)],
+        )?;
+        Ok(())
+    }
+
+    // sign-ins at the OIDC provider in progress
+
+    /// Drop those started before `before`; then how many there are, and
+    /// how many for `enrollment`.
+    pub fn count_sign_ins(&self, before: u64, enrollment: &[u8]) -> Result<(usize, usize)> {
+        self.0.execute(
+            "DELETE FROM oidc_sign_ins WHERE started < ?1",
+            [int(before)],
+        )?;
+        let all: i64 = self
+            .0
+            .query_row("SELECT count(*) FROM oidc_sign_ins", [], |row| row.get(0))?;
+        let for_it: i64 = self.0.query_row(
+            "SELECT count(*) FROM oidc_sign_ins WHERE enrollment = ?1",
+            [enrollment],
+            |row| row.get(0),
+        )?;
+        Ok((all as usize, for_it as usize))
+    }
+
+    pub fn put_sign_in(
+        &self,
+        state: &str,
+        enrollment: &[u8],
+        verifier: &str,
+        now: u64,
+    ) -> Result<()> {
+        self.0.execute(
+            "INSERT OR REPLACE INTO oidc_sign_ins (state, enrollment, verifier, started)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![state, enrollment, verifier, int(now)],
+        )?;
+        Ok(())
+    }
+
+    /// Take the sign-in with `state` (once), unless it started before
+    /// `before`: its enrollment and PKCE verifier.
+    pub fn take_sign_in(
+        &self,
+        state: &str,
+        before: u64,
+    ) -> Result<Option<(Vec<u8>, Zeroizing<String>)>> {
+        let found = self
+            .0
+            .query_row(
+                "SELECT enrollment, verifier, started FROM oidc_sign_ins WHERE state = ?1",
+                [state],
+                |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        Zeroizing::new(row.get::<_, String>(1)?),
+                        uint(row, 2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        self.0
+            .execute("DELETE FROM oidc_sign_ins WHERE state = ?1", [state])?;
+        Ok(found
+            .filter(|(.., started)| *started >= before)
+            .map(|(enrollment, verifier, _)| (enrollment, verifier)))
     }
 }

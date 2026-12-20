@@ -429,8 +429,12 @@ pub(crate) mod tests {
     pub(crate) struct Allow;
 
     impl Directory for Allow {
-        fn check(&mut self, _user: &str) -> Check {
-            Check::Allowed { groups: vec![] }
+        fn check(
+            &mut self,
+            _: &crate::enroll::store::Tx,
+            _: &str,
+        ) -> crate::enroll::store::Result<Check> {
+            Ok(Check::Allowed { groups: vec![] })
         }
     }
 

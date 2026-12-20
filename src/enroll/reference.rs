@@ -8,7 +8,7 @@
 //! clients send it their requests and wait for its answers.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::BTreeMap,
     fs,
     io::{self, Write},
     net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener},
@@ -55,8 +55,6 @@ pub const DEFAULT_ADMIN: &str = if cfg!(windows) {
 
 /// The database, unless another one is configured.
 const DATABASE_FILE: &str = "server.db";
-/// The users signed in with OIDC, with their refresh tokens.
-const USERS_FILE: &str = "users.state";
 /// Sign-ins in progress at the OIDC provider: at most this many, each for
 /// at most this long (seconds).
 const MAX_SIGN_INS: usize = 1024;
@@ -374,14 +372,10 @@ pub fn run(path: &Path) -> io::Result<()> {
     create_state_dir(&config.state)?;
     let issuer = config.oidc.as_ref().map(|oidc| oidc.issuer.clone());
     let store = Store::open(&config.state.join(DATABASE_FILE))?;
-    let mut server = Server::new(settings, key, Users::new(check_interval, issuer), store)?;
-    let users_path = config.state.join(USERS_FILE);
-    if let Some(bytes) = read_optional(&users_path)? {
-        server
-            .directory_mut()
-            .restore(&bytes)
-            .map_err(|e| invalid(format!("{}: {e}", users_path.display())))?;
-    }
+    let mut server = Server::new(settings, key, Users::new(check_interval), store)?;
+    server
+        .transaction(|_, tx| Users::check_issuer(tx, issuer.as_deref()))?
+        .map_err(invalid)?;
     let mut signals = Signals::new()?;
     let mut lighthouse = match config.lighthouse.take() {
         Some(lighthouse) => Some(Lighthouse::new(
@@ -479,8 +473,6 @@ pub fn run(path: &Path) -> io::Result<()> {
         Some(_) => tick(CHECK_TICK),
         None => never(),
     };
-    let mut sign_ins = SignIns::default();
-    let mut saved = server.directory().save();
     loop {
         // answers go out once what they say is stored: a server that
         // crashed after answering a Renew, say, would otherwise come back
@@ -499,13 +491,14 @@ pub fn run(path: &Path) -> io::Result<()> {
             }
             recv(sign_in_requests) -> job => {
                 let Ok(job) = job else { break };
-                answer = Some(sign_ins.handle(&mut server, job, now()));
+                answer = Some(handle_sign_in(&mut server, job, now()));
             }
             recv(check_results) -> result => {
-                let Ok((user, number, outcome)) = result else { break };
+                let Ok((user, claim, outcome)) = result else { break };
                 let now = now();
+                let text = server.transaction(|users, tx| users.checked(tx, &user, claim, outcome, now))?;
                 // a refused user: every device of theirs signs in again
-                if let Some(text) = server.directory_mut().checked(&user, number, outcome, now) {
+                if let Some(text) = text {
                     server.note(now, text)?;
                     server.require_reauth(&user, now)?;
                 }
@@ -518,8 +511,7 @@ pub fn run(path: &Path) -> io::Result<()> {
             }
             recv(lighthouse_ticks) -> _ => {}
             recv(ticks) -> _ => {
-                let active: BTreeSet<String> = server.active_users()?.into_iter().collect();
-                for job in server.directory_mut().due(&active, now()) {
+                for job in server.transaction(|users, tx| users.due(tx, now()))? {
                     let _ = checks.send(job);
                 }
             }
@@ -529,24 +521,11 @@ pub fn run(path: &Path) -> io::Result<()> {
         if let Some(lighthouse) = &mut lighthouse {
             lighthouse.update(&mut server, now())?;
         }
-        let users = server.directory().save();
-        if users != saved {
-            write_state(&users_path, &users)?;
-        }
-        saved = users;
         if let Some(answer) = answer {
             answer();
         }
     }
     Err(io::Error::other("the enrollment server stopped"))
-}
-
-fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
-    }
 }
 
 /// What a connection's thread asks the server's thread while signing a
@@ -585,69 +564,66 @@ enum Begun {
     Busy,
 }
 
-/// Sign-ins at the provider, by their `state`: the enrollment, the PKCE
-/// verifier, and when they started.
-#[derive(Default)]
-struct SignIns(HashMap<String, (Vec<u8>, Zeroizing<String>, u64)>);
-
-impl SignIns {
-    /// Handle `job`: its answer, to send once the state is stored.
-    fn handle(
-        &mut self,
-        server: &mut Server<Users>,
-        job: SignInJob,
-        now: u64,
-    ) -> Box<dyn FnOnce()> {
-        self.0
-            .retain(|_, (.., started)| now.saturating_sub(*started) <= SIGN_IN_LIFETIME);
-        match job {
-            SignInJob::Begin {
-                enrollment,
-                state,
-                verifier,
-                reply,
-            } => {
-                let for_it = || self.0.values().filter(|(e, ..)| *e == enrollment).count();
-                let begun = if !matches!(server.pending_info(&enrollment, now), Ok(Some(_))) {
-                    Begun::Unknown
-                } else if self.0.len() >= MAX_SIGN_INS || for_it() >= MAX_SIGN_INS_PER_ENROLLMENT {
-                    Begun::Busy
-                } else {
-                    self.0.insert(state, (enrollment, verifier, now));
-                    Begun::Started
-                };
-                Box::new(move || {
-                    let _ = reply.send(begun);
+/// Handle `job`, a step of signing in at the provider (in the database,
+/// see `store`, so that every replica can take each step): its answer.
+fn handle_sign_in(server: &mut Server<Users>, job: SignInJob, now: u64) -> Box<dyn FnOnce()> {
+    let before = now.saturating_sub(SIGN_IN_LIFETIME);
+    match job {
+        SignInJob::Begin {
+            enrollment,
+            state,
+            verifier,
+            reply,
+        } => {
+            let begun = if !matches!(server.pending_info(&enrollment, now), Ok(Some(_))) {
+                Ok(Begun::Unknown)
+            } else {
+                server.transaction(|_, tx| {
+                    let (all, for_it) = tx.count_sign_ins(before, &enrollment)?;
+                    if all >= MAX_SIGN_INS || for_it >= MAX_SIGN_INS_PER_ENROLLMENT {
+                        return Ok(Begun::Busy);
+                    }
+                    tx.put_sign_in(&state, &enrollment, &verifier, now)?;
+                    Ok(Begun::Started)
                 })
-            }
-            SignInJob::Take { state, reply } => {
-                let taken = self
-                    .0
-                    .remove(&state)
-                    .map(|(enrollment, verifier, _)| (enrollment, verifier));
-                Box::new(move || {
-                    let _ = reply.send(taken);
-                })
-            }
-            SignInJob::Done {
-                enrollment,
-                user,
-                refresh,
-                reply,
-            } => {
-                let result = server
-                    .pending_info(&enrollment, now)
-                    .map_err(SignInError::from)
-                    .and_then(|info| info.ok_or(SignInError::Unknown))
-                    .and_then(|info| {
-                        let code = server.signed_in(&enrollment, user.clone(), now)?;
-                        server.directory_mut().signed_in(&user, refresh, now);
-                        Ok((code, info))
-                    });
-                Box::new(move || {
-                    let _ = reply.send(result);
-                })
-            }
+            };
+            let begun = begun.unwrap_or_else(|e| {
+                log::error!(error:% = e; "enrollment server: a sign-in failed");
+                Begun::Busy
+            });
+            Box::new(move || {
+                let _ = reply.send(begun);
+            })
+        }
+        SignInJob::Take { state, reply } => {
+            let taken = server
+                .transaction(|_, tx| tx.take_sign_in(&state, before))
+                .unwrap_or_else(|e| {
+                    log::error!(error:% = e; "enrollment server: a sign-in failed");
+                    None
+                });
+            Box::new(move || {
+                let _ = reply.send(taken);
+            })
+        }
+        SignInJob::Done {
+            enrollment,
+            user,
+            refresh,
+            reply,
+        } => {
+            let result = server
+                .pending_info(&enrollment, now)
+                .map_err(SignInError::from)
+                .and_then(|info| info.ok_or(SignInError::Unknown))
+                .and_then(|info| {
+                    let code = server.signed_in(&enrollment, user.clone(), now)?;
+                    server.transaction(|users, tx| users.signed_in(tx, &user, refresh, now))?;
+                    Ok((code, info))
+                });
+            Box::new(move || {
+                let _ = reply.send(result);
+            })
         }
     }
 }
@@ -871,7 +847,6 @@ fn create_state_dir(dir: &Path) -> io::Result<()> {
         dir,
         &[
             DATABASE_FILE,
-            USERS_FILE,
             super::lighthouse::KEY_FILE,
             super::lighthouse::CONFIG_FILE,
         ],

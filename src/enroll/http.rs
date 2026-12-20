@@ -458,8 +458,12 @@ mod tests {
         };
         struct Allow;
         impl Directory for Allow {
-            fn check(&mut self, _: &str) -> Check {
-                Check::Allowed { groups: vec![] }
+            fn check(
+                &mut self,
+                _: &crate::enroll::store::Tx,
+                _: &str,
+            ) -> crate::enroll::store::Result<Check> {
+                Ok(Check::Allowed { groups: vec![] })
             }
         }
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
