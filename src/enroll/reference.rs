@@ -26,6 +26,7 @@ use crate::{
     controlplane::sign::{Fingerprint, SigningKey},
     enroll::{
         http::{self, Job, Response},
+        lighthouse::{Lighthouse, LighthouseConfig},
         message::{Blocked, BlockedEntry, Invite, hex, parse_hex},
         oidc::{OidcConfig, Provider, pkce, query_param},
         server::{Context, Grant, PendingInfo, Server, Settings, SignInError, User},
@@ -36,7 +37,10 @@ use crate::{
         config::HostAddr,
         files, now,
     },
-    sys::api::{Client, Listener},
+    sys::{
+        api::{Client, Listener},
+        signals::{Signal, Signals},
+    },
     util::prefix::{Prefix, to_mapped},
 };
 
@@ -123,6 +127,10 @@ pub struct ServerConfig {
     /// devices enroll with enrollment codes only.
     #[serde(default)]
     pub oidc: Option<OidcConfig>,
+    /// The server's own lighthouse, run as a child process (see
+    /// `lighthouse`); without it, none.
+    #[serde(default)]
+    pub lighthouse: Option<LighthouseConfig>,
 }
 
 /// The server's `[dns]`.
@@ -346,7 +354,7 @@ type AdminJob = (AdminRequest, Sender<AdminResponse>);
 /// Run the server until it fails.
 pub fn run(path: &Path) -> io::Result<()> {
     crate::node::logging::init();
-    let config = ServerConfig::load(path)?;
+    let mut config = ServerConfig::load(path)?;
     let (settings, key) = config.settings()?;
     let ca_fingerprint = key.public_key().fingerprint();
     let url = settings.url.clone();
@@ -360,9 +368,10 @@ pub fn run(path: &Path) -> io::Result<()> {
     let mut server = Server::new(settings, key, Users::new(check_interval, issuer));
     let state_path = config.state.join(STATE_FILE);
     let users_path = config.state.join(USERS_FILE);
-    if let Some(bytes) = read_optional(&state_path)? {
+    let restored = read_optional(&state_path)?;
+    if let Some(bytes) = &restored {
         server
-            .restore(&bytes)
+            .restore(bytes)
             .map_err(|e| invalid(format!("{}: {e}", state_path.display())))?;
     }
     if let Some(bytes) = read_optional(&users_path)? {
@@ -370,6 +379,36 @@ pub fn run(path: &Path) -> io::Result<()> {
             .directory_mut()
             .restore(&bytes)
             .map_err(|e| invalid(format!("{}: {e}", users_path.display())))?;
+    }
+    let mut signals = Signals::new()?;
+    let mut lighthouse = match config.lighthouse.take() {
+        Some(lighthouse) => Some(Lighthouse::new(
+            lighthouse,
+            &config.state,
+            &mut server,
+            &url,
+            now(),
+        )?),
+        None => {
+            // without [lighthouse] anymore: its keys on everyone's
+            // blocklist, its addresses free once its certificate expired
+            if let Some(id) = server.managed() {
+                server.remove(id, now());
+            }
+            None
+        }
+    };
+    if let Some(lighthouse) = &mut lighthouse {
+        lighthouse.update(&mut server, now())?;
+    }
+    // what the lighthouse's start changed (a new device, a renewal, a
+    // removal), stored before anything is answered
+    let audit = server.take_audit();
+    if !audit.is_empty() {
+        append_audit(&config.state, &audit)?;
+    }
+    if restored.as_deref() != Some(server.save().as_slice()) {
+        write_state(&state_path, &server.save())?;
     }
     if let Some(oidc) = &config.oidc
         && oidc.allowed_groups.is_empty()
@@ -408,6 +447,19 @@ pub fn run(path: &Path) -> io::Result<()> {
         "enrollment server running"
     );
 
+    if let Some(lighthouse) = &mut lighthouse {
+        lighthouse.start()?;
+    }
+    let (stop, stops) = bounded::<&'static str>(1);
+    let signals_handle = signals.handle();
+    thread::spawn(move || {
+        for signal in signals.forever() {
+            if let Signal::Stop(name) = signal {
+                let _ = stop.try_send(name);
+            }
+        }
+    });
+
     let (jobs, http_jobs) = unbounded::<Job>();
     let (sign_in_jobs, sign_in_requests) = unbounded::<SignInJob>();
     let web = Web {
@@ -431,6 +483,10 @@ pub fn run(path: &Path) -> io::Result<()> {
         None => never(),
     };
 
+    let lighthouse_ticks = match lighthouse {
+        Some(_) => tick(CHECK_TICK),
+        None => never(),
+    };
     let mut sign_ins = SignIns::default();
     let mut saved = (server.save(), server.directory().save());
     loop {
@@ -462,6 +518,13 @@ pub fn run(path: &Path) -> io::Result<()> {
                     server.require_reauth(&user, now);
                 }
             }
+            recv(stops) -> name => {
+                log::info!(signal = name.unwrap_or("?"); "the enrollment server is stopping");
+                signals_handle.close();
+                // the lighthouse stops when it's dropped
+                return Ok(());
+            }
+            recv(lighthouse_ticks) -> _ => {}
             recv(ticks) -> _ => {
                 let active: BTreeSet<String> = server
                     .devices()
@@ -472,6 +535,11 @@ pub fn run(path: &Path) -> io::Result<()> {
                     let _ = checks.send(job);
                 }
             }
+        }
+        // renewed, or with a new blocklist (e.g. a device removed), before
+        // the state that says so is stored
+        if let Some(lighthouse) = &mut lighthouse {
+            lighthouse.update(&mut server, now())?;
         }
         let audit = server.take_audit();
         if !audit.is_empty() {
@@ -770,7 +838,7 @@ fn code_page(code: &str, info: &PendingInfo) -> Response {
     )
 }
 
-fn write_state(path: &Path, state: &[u8]) -> io::Result<()> {
+pub(super) fn write_state(path: &Path, state: &[u8]) -> io::Result<()> {
     let temporary = path.with_extension("tmp");
     // a fresh file, never one that is there already: on Windows, one
     // someone else created would stay theirs (owner rights), and on Unix, a
@@ -817,7 +885,16 @@ fn create_state_dir(dir: &Path) -> io::Result<()> {
         Ok(())
     }
     #[cfg(not(unix))]
-    crate::sys::system::secure_state(dir, &[STATE_FILE, USERS_FILE, AUDIT_FILE])
+    crate::sys::system::secure_state(
+        dir,
+        &[
+            STATE_FILE,
+            USERS_FILE,
+            AUDIT_FILE,
+            super::lighthouse::KEY_FILE,
+            super::lighthouse::CONFIG_FILE,
+        ],
+    )
 }
 
 fn append_audit(dir: &Path, entries: &[(u64, String)]) -> io::Result<()> {
@@ -965,6 +1042,10 @@ fn administer(
                 by_id
             };
             match matches[..] {
+                [id] if server.is_managed(&id) => AdminResponse::error(format!(
+                    "{device:?} is the server's own lighthouse: remove [lighthouse] from the \
+                     configuration instead"
+                )),
                 [id] => {
                     server.remove(id, now());
                     AdminResponse {

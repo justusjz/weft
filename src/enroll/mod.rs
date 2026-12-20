@@ -9,6 +9,7 @@
 //! - `https`: the client's transport.
 //! - `http`: the reference server's HTTP (not on Android).
 //! - `reference`: the reference server, `weft server` (not on Android).
+//! - `lighthouse`: its own lighthouse, a child process (not on Android).
 //! - `oidc`, `users`: its sign-in with OpenID Connect, and its users.
 //! - `cli`: `weft enroll` and `weft server`.
 //! - `agent`: the enrolled node's thread that polls and renews.
@@ -23,6 +24,8 @@ pub mod embedded;
 #[cfg(not(target_os = "android"))]
 pub mod http;
 pub mod https;
+#[cfg(not(target_os = "android"))]
+pub mod lighthouse;
 pub mod message;
 #[cfg(not(target_os = "android"))]
 pub mod oidc;

@@ -24,6 +24,10 @@
 #           back, renews and starts
 #   proxy   the device's node reaches the server only through its `proxy`
 #           (connect_proxy.py), and ignores HTTPS_PROXY
+#   builtin the server runs its own lighthouse ([lighthouse]) instead of
+#           the one configured by hand; a second device (in namespace A)
+#           finds the first through it. Certificates live 2 minutes: the
+#           server renews the lighthouse's, and the devices still connect
 #
 # With SERVER_NAME set, the server is reached by that name: weft enroll
 # from a hosts file mounted over /etc/hosts, the node through dnsd.py
@@ -45,6 +49,7 @@ case $SCENARIO in
   expired) CERT_LIFETIME=2m POLL=1m ;;
   oidc) CERT_LIFETIME=1d POLL=1m ;;
   proxy) CERT_LIFETIME=1d POLL=1m ;;
+  builtin) CERT_LIFETIME=2m POLL=1m ;;
   *) echo "unknown scenario $SCENARIO"; exit 2 ;;
 esac
 
@@ -90,6 +95,16 @@ admin = "$WORK/server.sock"
 networks = ["fd00::/64", "10.42.0.0/24"]
 certificate_lifetime = "$CERT_LIFETIME"
 poll_interval = "$POLL"
+CONF
+if [ "$SCENARIO" = builtin ]; then
+  cat >> server.toml <<CONF
+
+[lighthouse]
+lock_memory = false
+local_api = "$WORK/lh.sock"
+CONF
+else
+  cat >> server.toml <<CONF
 lighthouses = ["fd00::1"]
 # the lighthouse's IPv4 address, which the server doesn't know about
 reserved = ["10.42.0.1"]
@@ -97,6 +112,7 @@ reserved = ["10.42.0.1"]
 [hosts]
 "fd00::1" = ["10.9.0.1:4242"]
 CONF
+fi
 if [ "$SCENARIO" = oidc ]; then
   echo "secret-1" > client.secret
   echo '{"sub": "u-1", "email": "alice@example.com", "email_verified": true, "groups": ["staff", "everyone"]}' > user.json
@@ -140,15 +156,30 @@ CONF
 
 unshare -n sleep 1000 &
 BPID=$!
-DEV= LH= SERVER= DNSD=
+DEV= DEV2= CPID= LH= SERVER= DNSD=
 # also when a step fails (set -e)
-trap 'kill $DEV $LH $SERVER $DNSD $IDP $PROXY $BPID 2>/dev/null || true' EXIT
+trap 'kill $DEV $DEV2 $LH $SERVER $DNSD $IDP $PROXY $BPID $CPID 2>/dev/null || true' EXIT
 sleep 0.2
 inb() { nsenter -t $BPID -n -- "$@"; }
 ip link add va type veth peer name vb
 ip link set vb netns $BPID
 ip addr add 10.9.0.1/24 dev va; ip link set va up; ip link set lo up
 inb ip addr add 10.9.0.2/24 dev vb; inb ip link set vb up; inb ip link set lo up
+inc() { nsenter -t $CPID -n -- "$@"; }
+if [ "$SCENARIO" = builtin ]; then
+  # namespace C for the second device (A has the lighthouse's TUN, whose
+  # route covers the overlay), routed to B through A
+  unshare -n sleep 1000 &
+  CPID=$!
+  sleep 0.2
+  ip link add vc type veth peer name vd
+  ip link set vd netns $CPID
+  ip addr add 10.9.1.1/24 dev vc; ip link set vc up
+  inc ip addr add 10.9.1.2/24 dev vd; inc ip link set vd up; inc ip link set lo up
+  inc ip route add default via 10.9.1.1
+  inb ip route add 10.9.1.0/24 via 10.9.0.1
+  sysctl -qw net.ipv4.ip_forward=1
+fi
 
 IDP=
 if [ "$SCENARIO" = oidc ]; then
@@ -163,8 +194,13 @@ if [ "$SCENARIO" = proxy ]; then
 fi
 "$BIN" server run --config server.toml 2>server.log &
 SERVER=$!
-"$BIN" run --config lh.toml 2>lh.log &
-LH=$!
+if [ "$SCENARIO" = builtin ]; then
+  # the server's: its log goes to server.log
+  : > lh.log
+else
+  "$BIN" run --config lh.toml 2>lh.log &
+  LH=$!
+fi
 if [ -n "$SERVER_NAME" ]; then
   python3 -I "$DIR/dnsd.py" 10.9.0.1 5353 "$WORK/hosts" &
   DNSD=$!
@@ -201,6 +237,11 @@ else
   echo "$INVITE" | inb "$BIN" enroll --state "$WORK/dev" --yes
 fi
 "$BIN" print "$WORK/dev/bundle" | head -4
+if [ "$SCENARIO" = builtin ]; then
+  # a second device, in namespace C
+  sed -e "s|$WORK/dev\"|$WORK/dev2\"|; s|dev.sock|dev2.sock|" dev.toml > dev2.toml
+  "$BIN" server code --config server.toml --name laptop | inc "$BIN" enroll --state "$WORK/dev2" --yes
+fi
 "$BIN" server devices --config server.toml
 if [ -n "$SERVER_NAME" ]; then
   # from here on, the name only resolves through DNS
@@ -209,6 +250,13 @@ fi
 
 serial() { "$BIN" print "$WORK/dev/bundle" | awk '/serial:/ {print $2}'; }
 pings() {
+  if [ "$SCENARIO" = builtin ]; then
+    # the built-in lighthouse answers no pings (no [[inbound]]): the
+    # devices find each other through it
+    inb ping -6 -c 3 -i 0.2 -w 5 fd00::3 >/dev/null || fail "$1: no ping to the second device"
+    inc ping -6 -c 3 -i 0.2 -w 5 fd00::2 >/dev/null || fail "$1: no ping to the first device"
+    return
+  fi
   # the device finds the lighthouse through the bundle's hosts
   inb ping -6 -c 3 -i 0.2 -w 5 fd00::1 >/dev/null || fail "$1: no ping to the lighthouse"
   ping -6 -c 3 -i 0.2 -w 5 fd00::2 >/dev/null || fail "$1: no ping to the device"
@@ -234,6 +282,11 @@ fi
 # environment (port 9: nothing there) must make no difference
 nsenter -t $BPID -n -- env HTTPS_PROXY=http://10.9.0.1:9 "$BIN" run --config dev.toml 2>dev.log &
 DEV=$!
+DEV2=
+if [ "$SCENARIO" = builtin ]; then
+  nsenter -t $CPID -n -- "$BIN" run --config dev2.toml 2>dev2.log &
+  DEV2=$!
+fi
 sleep 1
 if [ "$SCENARIO" = expired ]; then
   inb "$BIN" status --local-api "$WORK/dev.sock" 2>&1 | grep -q "waiting for a new certificate" ||
@@ -296,6 +349,25 @@ case $SCENARIO in
       fail "polling failed: $(grep "enrollment server" dev.log)"
     fi
     ;;
+  builtin)
+    grep -q "new device lighthouse" server/audit.log || fail "no lighthouse device"
+    "$BIN" server remove --config server.toml lighthouse 2>remove.out &&
+      fail "the lighthouse could be removed"
+    grep -q "own lighthouse" remove.out || fail "removing the lighthouse: $(cat remove.out)"
+    KEY=$(cat server/lighthouse.key)
+    # the server renews it at half the lifetime, within a minute (its tick)
+    for i in $(seq 1 150); do grep -q "renewed lighthouse" server/audit.log && break; sleep 1; done
+    grep -q "renewed lighthouse" server/audit.log || fail "the lighthouse wasn't renewed"
+    [ "$(cat server/lighthouse.key)" != "$KEY" ] || fail "the lighthouse's key didn't change"
+    if grep -q "didn't reload" server.log; then fail "the lighthouse didn't reload"; fi
+    # the devices' tunnels to it are gone with the old certificate's
+    # handshakes: new ones, through the lighthouse again
+    kill $DEV2; wait $DEV2 2>/dev/null || true
+    nsenter -t $CPID -n -- "$BIN" run --config dev2.toml 2>>dev2.log &
+    DEV2=$!
+    sleep 2
+    pings "after the lighthouse's renewal"
+    ;;
   remove)
     ID=$("$BIN" server devices --config server.toml | awk '{print $1}')
     "$BIN" server remove --config server.toml "$ID"
@@ -313,12 +385,13 @@ case $SCENARIO in
     ;;
 esac
 
-kill $DEV $LH $SERVER $DNSD $IDP $PROXY 2>/dev/null || true
-kill $BPID 2>/dev/null || true
+kill $DEV $DEV2 $LH $SERVER $DNSD $IDP $PROXY 2>/dev/null || true
+kill $BPID $CPID 2>/dev/null || true
 wait 2>/dev/null || true
 echo "--- server.log"; cat server.log
 echo "--- lh.log"; cat lh.log
 echo "--- dev.log"; cat dev.log
+[ -z "$DEV2" ] || { echo "--- dev2.log"; cat dev2.log; }
 if [ -n "$FAILED" ]; then
   echo "--- FAILED ($SCENARIO)"
   exit 1

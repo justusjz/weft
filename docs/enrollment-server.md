@@ -11,16 +11,13 @@ per connection hands it the requests.
 
 ## Setting Up
 
-The server's CA signs the devices' certificates and bundles, so it's an online CA: keep it on a
-machine of its own. Devices trust it like any CA; nodes configured by hand (e.g. lighthouses) can
-have certificates from it or from another CA (`extra_cas`, so that devices trust that one too).
+The server's CA signs the devices' certificates and bundles, so it's an online CA. The simplest
+setup runs the network's lighthouse with the server (`[lighthouse]`, see "The Server's Own
+Lighthouse"): one machine, one configuration.
 
 ```
 # the CA (asks for a passphrase to encrypt its key; put it into a file for passphrase_file)
 weft ca --name "example online CA" --out ca
-# a lighthouse configured by hand, with a certificate from the same CA
-weft keygen --out lighthouse
-weft sign --ca-key ca.key --public-key lighthouse.pub --name lighthouse --addresses fd00::1/64 --groups infra --valid-for 365d
 ```
 
 `/etc/weft/server.toml`:
@@ -35,6 +32,20 @@ ca_key = "/etc/weft/ca.key"
 passphrase_file = "/etc/weft/ca.passphrase"
 state = "/var/lib/weft-server"
 networks = ["fd00::/64"]
+
+[lighthouse]
+```
+
+Lighthouses and relays can also be configured by hand, on machines of their own, with
+certificates from the same CA or from another one (`extra_cas`, so that devices trust that one
+too):
+
+```
+weft keygen --out lighthouse
+weft sign --ca-key ca.key --public-key lighthouse.pub --name lighthouse --addresses fd00::1/64 --groups infra --valid-for 365d
+```
+
+```toml
 lighthouses = ["fd00::1"]
 
 [hosts]
@@ -66,6 +77,7 @@ weft server run --config /etc/weft/server.toml
 | `[[blocked]]` | none | Blocked certificates and keys, as in a node's `[[blocked]]`; the keys of removed devices are added by the server |
 | `[[dns.forward]]` | none | Split DNS for the devices: zones with servers of their own, as in a node's `[[dns.forward]]` (`zones`, `servers`, `fallback`), with its limits; Android devices turn their resolver on for them (see "Split DNS" in [enrollment.md](enrollment.md)) |
 | `[oidc]` | none | Signing in with an identity provider, see below |
+| `[lighthouse]` | none | The server's own lighthouse, see below |
 
 Durations are numbers with `s`, `m`, `h` or `d`, e.g. `90d` or `1h30m`. The configuration is read at startup;
 changes need a restart. Devices get changes with their next bundle.
@@ -147,9 +159,50 @@ them, `allowed_groups` and `groups` find no groups.
 
 Devices enrolled with a code have no user: they aren't checked, and can't sign in again.
 
+## The Server's Own Lighthouse
+
+With `[lighthouse]`, the server runs the network's lighthouse itself: as a child process, `weft
+run` with a configuration the server writes (`lighthouse.toml` in the state directory, with its
+key in `lighthouse.key`; changes to them are overwritten). The lighthouse is a device of the
+server's, called `lighthouse`, with the first free address in each of the `networks` (usually
+the first one, e.g. `fd00::1`) and no groups. Devices get it in their bundles as a lighthouse
+(and as a relay, with `relay = true`), at the host of the server's `url` and the lighthouse's
+port: `weft.example.com:4242` above.
+
+The server issues the lighthouse's certificates itself, without the protocol: halfway through
+each certificate's lifetime (`certificate_lifetime`), it makes a new key, and the lighthouse
+reloads; so it does when the blocklist changes (e.g. a device was removed). The server refuses
+the protocol's requests with the lighthouse's keys. If the lighthouse stops, the server starts
+it again, after a second at first, then waiting up to a minute. When the server stops (SIGINT or
+SIGTERM), it stops the lighthouse first. `weft server remove` can't remove the lighthouse:
+without `[lighthouse]` in the configuration, the next start removes it, like any device.
+
+```toml
+[lighthouse]
+listen = "[::]:4242"
+relay = false
+```
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `listen` | `"[::]:4242"` | UDP address and port to listen on; the port is also the one devices reach it at |
+| `relay` | `false` | Also relay for the devices: every device gets it as a relay |
+| `lock_memory` | `true` | As a node's `lock_memory` (see [configuration.md](configuration.md)) |
+| `local_api` | `"/run/weft/server-lighthouse.sock"`, on macOS `"/var/run/weft/server-lighthouse.sock"`, on Windows `'\\.\pipe\weft-server-lighthouse'` | The lighthouse's local API, e.g. for `weft status hostmap --local-api ...`; the server reloads it through it |
+
+The lighthouse's log goes to the server's standard error. It's an ordinary node, with the sandbox (see `sandbox` in
+[configuration.md](configuration.md)), so it needs what any node needs, e.g. in a
+container `NET_ADMIN`, `IPC_LOCK` and `/dev/net/tun`, and its UDP port published.
+
+The CA key and the lighthouse share a machine then, and the lighthouse takes UDP packets from
+anyone. That's acceptable: the CA key stays in the server's process, which already takes HTTPS
+requests from anyone; the lighthouse's node, which parses the packets, runs in its own sandboxed
+process and only ever has the lighthouse's own key. A lighthouse on a machine of its own still
+keeps the CA key away from UDP altogether; configure it by hand then (see "Setting Up").
+
 ## State and Audit Log
 
-The server writes `server.state` (and `users.state`) after every change (atomically: a new file renamed over the old
+The server writes `server.state` (and `users.state`, and the lighthouse's files) after every change (atomically: a new file renamed over the old
 one), and appends what happened to `audit.log`: enrollments, sign-ins, removals, and conflicts. Back
 up the state directory with the CA key; without it, devices can't renew, and have to enroll
 again.

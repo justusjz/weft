@@ -191,6 +191,10 @@ struct Device {
     next_notice: u64,
     removed: bool,
     reauth: bool,
+    /// The server's own node (its lighthouse): the server issues its
+    /// certificates itself, and refuses the protocol's requests with its
+    /// keys (see `create_managed`).
+    managed: bool,
 }
 
 enum Kind {
@@ -419,6 +423,9 @@ impl<D: Directory> Server<D> {
             if let Some(bundle) = &d.bundle {
                 fields.push(("bundle", bundle.as_bytes().into()));
             }
+            if d.managed {
+                fields.push(("managed", true.into()));
+            }
             Value::map(fields)
         });
         let codes = self.codes.iter().map(|(code, g)| {
@@ -542,6 +549,10 @@ impl<D: Directory> Server<D> {
                         // applies, see `check_user`).
                         reauth: match d.get("device_reauth") {
                             Some(r) => r.as_bool()?,
+                            None => false,
+                        },
+                        managed: match d.get("managed") {
+                            Some(m) => m.as_bool()?,
                             None => false,
                         },
                     },
@@ -946,6 +957,21 @@ impl<D: Directory> Server<D> {
     /// The device a request's key belongs to, if it's its current key.
     /// Otherwise the answer: unknown, or removed (a replaced key).
     fn current(&mut self, request: &Request, ctx: &Context) -> Result<DeviceId, Answer> {
+        // the server's own node never asks: its keys are only in its
+        // process (and the server's state directory), so a request with
+        // one comes from wherever they leaked to, e.g. the lighthouse's
+        // sandboxed node; it must not get certificates for keys of its own
+        if let Some(KeyUse::Current(id) | KeyUse::Replaced(id)) =
+            self.keys.get(&request.key.fingerprint()).copied()
+            && self.devices[&id].managed
+        {
+            crate::limited!(
+                log::Level::Warn,
+                device = self.devices[&id].name.as_str();
+                "a request with a key of the server's own node: refused"
+            );
+            return Err(Answer::error(ErrorCode::Denied));
+        }
         match self.keys.get(&request.key.fingerprint()).copied() {
             None => Err(Answer::error(ErrorCode::Unknown)),
             Some(KeyUse::Current(id)) if self.devices[&id].removed => Err(self.removed(id, ctx)),
@@ -1102,6 +1128,15 @@ impl<D: Directory> Server<D> {
         if let Some(answer) = self.check_user(id, ctx) {
             return answer;
         }
+        if !self.replace_key(id, new_key, ctx.now) {
+            return Answer::error(ErrorCode::Internal);
+        }
+        self.ok(id, ctx.now)
+    }
+
+    /// Give device `id` a certificate for `new_key`, replacing its key;
+    /// false if the certificate can't be issued (logged).
+    fn replace_key(&mut self, id: DeviceId, new_key: &PublicKey, now: u64) -> bool {
         let device = &self.devices[&id];
         let Some(certificate) = issue(
             &self.ca,
@@ -1110,11 +1145,11 @@ impl<D: Directory> Server<D> {
             &device.addresses,
             &device.groups,
             new_key,
-            ctx.now,
+            now,
         ) else {
             let message = too_large(&device.name);
-            self.log(ctx.now, message);
-            return Answer::error(ErrorCode::Internal);
+            self.log(now, message);
+            return false;
         };
         let device = self.devices.get_mut(&id).unwrap();
         let old = device.key.fingerprint();
@@ -1128,11 +1163,106 @@ impl<D: Directory> Server<D> {
         device.key = new_key.clone();
         device.certificate = certificate;
         device.renewal = Some((old, new_key.fingerprint()));
-        device.renewed_at = Some(ctx.now);
+        device.renewed_at = Some(now);
         device.dirty = true;
         self.keys.insert(old, KeyUse::Replaced(id));
         self.keys.insert(new_key.fingerprint(), KeyUse::Current(id));
-        self.ok(id, ctx.now)
+        true
+    }
+
+    /// A device for the server's own node (its lighthouse), with `key`,
+    /// the first free addresses, and no groups. It's managed: the server
+    /// renews it itself (`renew_managed`), and refuses requests with its
+    /// keys. Every device gets a new bundle (with the node in it, once
+    /// it's in the settings, see `add_lighthouse`). None if there's no
+    /// free address, or the certificate can't be issued (logged).
+    pub fn create_managed(
+        &mut self,
+        name: &str,
+        platform: &str,
+        key: PublicKey,
+        now: u64,
+    ) -> Option<DeviceId> {
+        let id = self.create_device(
+            name.into(),
+            platform.into(),
+            None,
+            Vec::new(),
+            None,
+            key,
+            now,
+        )?;
+        self.devices.get_mut(&id).unwrap().managed = true;
+        self.generation += 1;
+        Some(id)
+    }
+
+    /// The server's own node (see `create_managed`), unless removed.
+    pub fn managed(&self) -> Option<DeviceId> {
+        self.devices
+            .iter()
+            .find(|(_, d)| d.managed && !d.removed)
+            .map(|(id, _)| *id)
+    }
+
+    /// Whether `id` is the server's own node.
+    pub fn is_managed(&self, id: &DeviceId) -> bool {
+        self.devices.get(id).is_some_and(|d| d.managed)
+    }
+
+    /// A managed device's current certificate.
+    pub fn certificate(&self, id: &DeviceId) -> Option<&Certificate> {
+        self.devices.get(id).map(|d| &d.certificate)
+    }
+
+    /// A new certificate for a managed device's `new_key`, whenever the
+    /// server likes (no `renew_after`): false if it can't be issued.
+    pub fn renew_managed(&mut self, id: DeviceId, new_key: &PublicKey, now: u64) -> bool {
+        if !self.is_managed(&id) || self.keys.contains_key(&new_key.fingerprint()) {
+            return false;
+        }
+        let renewed = self.replace_key(id, new_key, now);
+        if renewed {
+            let name = self.devices[&id].name.clone();
+            self.log(
+                now,
+                format!(
+                    "renewed {name} (the server's own), key {}",
+                    hex(&new_key.fingerprint())
+                ),
+            );
+        }
+        renewed
+    }
+
+    /// Add a lighthouse at `address` (and a relay, with `relay`), reached
+    /// at `endpoint`, to what bundles list: the server's own node.
+    pub fn add_lighthouse(
+        &mut self,
+        address: Ipv6Addr,
+        endpoint: String,
+        relay: bool,
+    ) -> Result<(), String> {
+        let settings = &mut self.settings;
+        if settings.hosts.iter().any(|(a, _)| *a == address) {
+            return Err(format!(
+                "hosts: the lighthouse's address {} is there already",
+                address.to_canonical()
+            ));
+        }
+        if !settings.lighthouses.contains(&address) {
+            settings.lighthouses.push(address);
+        }
+        if relay && !settings.relays.contains(&address) {
+            settings.relays.push(address);
+        }
+        settings.hosts.push((address, vec![endpoint]));
+        settings.check()
+    }
+
+    /// The CAs every bundle lists.
+    pub fn cas(&self) -> &[TrustAnchor] {
+        &self.settings.cas
     }
 
     fn reauth(&mut self, request: &Request, ctx: &Context) -> Answer {
@@ -1242,6 +1372,7 @@ impl<D: Directory> Server<D> {
                 next_notice: 0,
                 removed: false,
                 reauth: false,
+                managed: false,
             },
         );
         Some(id)
@@ -1403,7 +1534,7 @@ impl<D: Directory> Server<D> {
 
     /// The configured entries, and the keys of removed devices whose
     /// certificates haven't expired yet.
-    fn blocklist(&self, now: u64) -> Vec<BlockedEntry> {
+    pub fn blocklist(&self, now: u64) -> Vec<BlockedEntry> {
         let mut entries = self.settings.blocked.clone();
         for device in self.devices.values().filter(|d| d.removed) {
             for &(fingerprint, not_after) in &device.keys {
@@ -1420,7 +1551,7 @@ impl<D: Directory> Server<D> {
 }
 
 /// When a device may renew `certificate`: halfway through its lifetime.
-fn renew_after(certificate: &Certificate) -> u64 {
+pub fn renew_after(certificate: &Certificate) -> u64 {
     let tbs = certificate.tbs();
     tbs.issued_at + (tbs.not_after - tbs.issued_at) / 2
 }
@@ -1487,7 +1618,10 @@ fn hosts(network: Prefix) -> Box<dyn Iterator<Item = IpAddr>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::enroll::message::{Expect, Networks, Signers};
+    use crate::{
+        enroll::message::{Expect, Networks, Signers},
+        util::prefix::to_mapped,
+    };
 
     const URL: &str = "https://weft.example.com";
 
@@ -1855,6 +1989,103 @@ mod tests {
         assert_eq!(
             send(&mut server, &other, None, body(&code), 101),
             Answer::error(ErrorCode::Code)
+        );
+    }
+
+    /// The server's own node: the first free addresses (fd00::1 is a
+    /// configured lighthouse), no groups, in every bundle once added,
+    /// renewed by the server alone, and kept over a restart.
+    #[test]
+    fn managed_node() {
+        let (mut server, _) = server();
+        let device = SigningKey::generate();
+        let before = enroll(&mut server, &device, "u1");
+        let key = SigningKey::generate();
+        let id = server
+            .create_managed("lighthouse", "own", key.public_key().clone(), 200)
+            .unwrap();
+        assert_eq!(server.managed(), Some(id));
+        let tbs = server.certificate(&id).unwrap().tbs().clone();
+        assert_eq!(tbs.addresses[0].to_string(), "fd00::3/64");
+        assert_eq!(tbs.addresses[1].to_string(), "10.0.0.2/24");
+        assert!(tbs.groups.is_empty());
+        let address = to_mapped(tbs.addresses[0].addr());
+        server
+            .add_lighthouse(address, "weft.example.com:4242".into(), true)
+            .unwrap();
+        // once more: the hosts entry is there
+        assert!(server.add_lighthouse(address, "x:1".into(), false).is_err());
+        // the devices' next poll gets it (a new generation)
+        let serial = before.bundle().serial;
+        let Answer::Ok { bundle } = send(&mut server, &device, None, Body::Config { serial }, 300)
+        else {
+            panic!()
+        };
+        let bundle = SignedBundle::decode(&bundle).unwrap();
+        let network = bundle.bundle().network.as_ref().unwrap();
+        assert!(network.lighthouses.contains(&address));
+        assert_eq!(network.relays, vec![address]);
+        assert!(
+            network
+                .hosts
+                .iter()
+                .any(|(a, e)| *a == address && e == &["weft.example.com:4242".to_string()])
+        );
+        // its keys get nothing over the protocol, not even a renewal
+        let new = SigningKey::generate();
+        assert_eq!(
+            send(
+                &mut server,
+                &key,
+                Some(&new),
+                Body::Renew {
+                    new_key: new.public_key().clone()
+                },
+                400
+            ),
+            Answer::error(ErrorCode::Denied)
+        );
+        assert_eq!(
+            send(&mut server, &key, None, Body::Config { serial: 0 }, 400),
+            Answer::error(ErrorCode::Denied)
+        );
+        // the server renews it whenever it likes, never to a known key
+        assert!(!server.renew_managed(id, device.public_key(), 400));
+        assert!(server.renew_managed(id, new.public_key(), 400));
+        assert_eq!(
+            server.certificate(&id).unwrap().tbs().public_key,
+            *new.public_key()
+        );
+        assert_eq!(
+            server.certificate(&id).unwrap().tbs().addresses,
+            tbs.addresses
+        );
+        // the old key is refused too, and removes nothing
+        assert_eq!(
+            send(&mut server, &key, None, Body::Config { serial: 0 }, 401),
+            Answer::error(ErrorCode::Denied)
+        );
+        assert_eq!(server.managed(), Some(id));
+        // not for other devices
+        let device_id = *server.devices().find(|(i, ..)| **i != id).unwrap().0;
+        assert!(!server.is_managed(&device_id));
+        assert!(!server.renew_managed(device_id, SigningKey::generate().public_key(), 400));
+
+        let (mut restored, _) = server_with(server.ca_copy());
+        restored.restore(&server.save()).unwrap();
+        assert_eq!(restored.managed(), Some(id));
+        assert_eq!(
+            send(&mut restored, &new, None, Body::Config { serial: 0 }, 402),
+            Answer::error(ErrorCode::Denied)
+        );
+        // removed: no longer the server's node, its keys blocked
+        restored.remove(id, 403);
+        assert_eq!(restored.managed(), None);
+        let blocked = restored.blocklist(403);
+        assert!(
+            blocked
+                .iter()
+                .any(|b| b.what == Blocked::Key(new.public_key().fingerprint()))
         );
     }
 
