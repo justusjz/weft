@@ -63,6 +63,7 @@ const MAX_NOTICES: usize = 16;
 const MAX_NAME: usize = 64;
 
 /// What the server hands out, and how.
+#[derive(Clone, Debug)]
 pub struct Settings {
     /// The server's URL, exactly as in invites.
     pub url: String,
@@ -151,6 +152,26 @@ impl Settings {
         // what devices take (the resolver's addresses aren't servers)
         zones::validate(&self.dns_forward, &[zones::IPV6.into(), zones::IPV4.into()])
             .map_err(|e| format!("[[dns.forward]]: {e}"))
+    }
+
+    fn signed_by(&self, ca: &SigningKey) -> bool {
+        let fingerprint = ca.public_key().fingerprint();
+        self.cas
+            .iter()
+            .any(|c| c.public_key.fingerprint() == fingerprint)
+    }
+
+    /// Whether bundles made with `self` and `other` would differ (the
+    /// lifetimes aside: they change at the next bundle anyway).
+    fn same_bundles(&self, other: &Settings) -> bool {
+        self.url == other.url
+            && self.cas == other.cas
+            && self.poll_interval == other.poll_interval
+            && self.lighthouses == other.lighthouses
+            && self.relays == other.relays
+            && self.hosts == other.hosts
+            && self.blocked == other.blocked
+            && self.dns_forward == other.dns_forward
     }
 }
 
@@ -375,12 +396,8 @@ where
         directory: D,
         mut store: S,
     ) -> Result<Server<D, S>> {
-        let fingerprint = ca.public_key().fingerprint();
         assert!(
-            settings
-                .cas
-                .iter()
-                .any(|c| c.public_key.fingerprint() == fingerprint),
+            settings.signed_by(&ca),
             "the signing CA must be among the CAs"
         );
         let tx = store.begin()?;
@@ -451,6 +468,41 @@ where
             log::info!(event = text.as_str(); "enrollment server");
         }
         Ok(result)
+    }
+
+    /// The settings, from now on (e.g. edited, or reloaded). If what
+    /// bundles carry changed (the URL, CAs, lighthouses, relays, hosts,
+    /// blocklist entries, split DNS, poll interval), every device gets a
+    /// new bundle at its next poll (see `settings_changed`). Err with
+    /// what's wrong with them (`Settings::check`, or the signing CA isn't
+    /// among the CAs), and nothing changes.
+    ///
+    /// With several servers (replicas), each calls it once it has the new
+    /// settings. Until the last one has, devices may get bundles from old
+    /// ones; but each call makes every bundle stale again, so the last
+    /// one's comes once every replica has the new settings, and no bundle
+    /// made from old ones stays.
+    pub fn set_settings(&mut self, settings: Settings) -> Result<std::result::Result<(), String>> {
+        if let Err(e) = settings.check() {
+            return Ok(Err(e));
+        }
+        if !settings.signed_by(&self.ca) {
+            return Ok(Err("the signing CA must be among the CAs".into()));
+        }
+        let same = settings.same_bundles(&self.settings);
+        if !same {
+            self.settings_changed()?;
+        }
+        self.settings = settings;
+        Ok(Ok(()))
+    }
+
+    /// Every device gets a new bundle at its next poll. Settings changed
+    /// while no server ran (a restart with others): `Server::new` doesn't
+    /// know the last ones, so whoever does calls this. `set_settings`
+    /// calls it itself.
+    pub fn settings_changed(&mut self) -> Result<()> {
+        self.op(|op| op.bump_generation())
     }
 
     /// The audit log's last `limit` entries, oldest first.
@@ -795,6 +847,11 @@ where
             }
             Ok(renewed)
         })
+    }
+
+    /// The settings (see `set_settings`).
+    pub fn settings(&self) -> &Settings {
+        &self.settings
     }
 
     /// The CAs every bundle lists.
@@ -3521,6 +3578,50 @@ mod tests {
         check(&["fd00::105/64", "10.0.0.6/24"]).unwrap();
         // but not twice
         refused(check(&["fd00::105/64"]), "is taken");
+    }
+
+    /// New settings make every bundle stale, if bundles carry what
+    /// changed; with replicas, once each has them.
+    #[test]
+    fn settings_changes_reach_the_devices() {
+        let storage = MemoryStorage::new();
+        let ca = SigningKey::generate();
+        let copy = || SigningKey::from_seeds(ca.public_key().algorithm(), ca.seeds()).unwrap();
+        let (mut a, _) = server_on(copy(), storage.clone());
+        let (mut b, _) = server_on(copy(), storage.clone());
+        let key = SigningKey::generate();
+        enroll(&mut a, &key, "alice");
+        let mut serial = 1;
+        let mut poll =
+            |server: &mut TestServer, t| match send(server, &key, None, Body::Config { serial }, t)
+            {
+                Answer::Unchanged => None,
+                Answer::Ok { bundle } => {
+                    let bundle = SignedBundle::decode(&bundle).unwrap().bundle().clone();
+                    serial = bundle.serial;
+                    Some(bundle.network.unwrap().lighthouses)
+                }
+                answer => panic!("{answer:?}"),
+            };
+        // the lifetimes only: nothing to do
+        let mut settings = a.settings().clone();
+        settings.certificate_lifetime += 1;
+        a.set_settings(settings).unwrap().unwrap();
+        assert_eq!(poll(&mut a, 110), None);
+        // a new lighthouse on replica a: b still has the old one
+        let mut settings = a.settings().clone();
+        settings.lighthouses.push("fd00::77".parse().unwrap());
+        a.set_settings(settings.clone()).unwrap().unwrap();
+        assert_eq!(poll(&mut b, 120).unwrap().len(), 1);
+        assert_eq!(poll(&mut a, 130), None);
+        // until b has it too
+        b.set_settings(settings).unwrap().unwrap();
+        assert_eq!(poll(&mut a, 140).unwrap().len(), 2);
+        assert_eq!(poll(&mut b, 150), None);
+        // settings without the signing CA are refused
+        let mut settings = a.settings().clone();
+        settings.cas.clear();
+        assert!(a.set_settings(settings).unwrap().is_err());
     }
 
     #[test]

@@ -500,7 +500,7 @@ impl Certificate {
 }
 
 /// A CA, configured locally.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrustAnchor {
     pub public_key: PublicKey,
     pub name: Option<String>,

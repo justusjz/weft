@@ -72,6 +72,12 @@ replicas) work together: give each worker its own.
 - Call `apply_revocations` regularly (the reference server: every minute): the old keys of
   devices whose groups changed go into every bundle's blocklist once they're due.
 - `transaction` runs a closure with the directory in one of the storage's transactions.
+- Settings changes: `set_settings`. If anything bundles carry changed (URL, CAs, lighthouses,
+  relays, hosts, blocklist entries, split DNS, poll interval), every device gets a new bundle at
+  its next poll; otherwise they'd keep the old one until it's half expired. With replicas, each
+  one calls it once it has the new settings (the last call makes sure no bundle from old ones
+  stays current). If the settings changed while no server ran, call `settings_changed`: a new
+  `Server` doesn't know what the last one had.
 
 ## Storage
 
