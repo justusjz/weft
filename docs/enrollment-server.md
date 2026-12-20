@@ -85,7 +85,10 @@ Each option can also be an environment variable, e.g. `WEFT_SERVER_SECRET_FILE` 
 already. The settings are read at a replica's start; changes need a restart (devices get them
 with their next bundle). Keys of the file that are options of `weft server run` now (`listen`,
 `tls_certificate`, `tls_key`, `forwarded`, `admin`, `[lighthouse]`) aren't imported: `import`
-prints them as options.
+prints them as options. With the key `state` (a server of v0.2.x), `import` also takes that
+directory's state files into the database: its devices, enrollment codes, users and audit log
+(`server.state`, `users.state`, `audit.log`; afterwards, nothing reads them). A v0.2.x server
+upgrades so, with no change on the devices.
 
 | Key | Default | Meaning |
 |-----|---------|---------|

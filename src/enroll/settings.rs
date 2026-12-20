@@ -289,9 +289,7 @@ pub struct ConfigFile {
     pub passphrase_file: Option<PathBuf>,
     #[serde(default)]
     pub extra_cas: Vec<PathBuf>,
-    /// The state directory: `--state` now (and its `server.state`,
-    /// `users.state` and `audit.log`, which `import` doesn't take).
-    #[allow(dead_code)]
+    /// The old state directory: `import` takes its files (see `legacy`).
     pub state: Option<PathBuf>,
     pub admin: Option<String>,
     pub networks: Vec<String>,

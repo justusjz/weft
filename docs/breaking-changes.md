@@ -28,6 +28,16 @@ An entry leaves this list when a release makes the change; the release notes say
   malformed, and the reference server would refuse to start with one. `ws://` in a node's own
   configuration stays allowed.
 
+## Enrollment Server
+
+- **The reference server keeps its state in a database (already on `main`).** `weft server run`
+  no longer reads `server.toml` or the state files (`server.state`, `users.state`, `audit.log`):
+  the network's settings, the CA and its key (encrypted with `--secret-file`), the devices, users
+  and the audit log live in SQLite, and what's about one server is a command-line option (see
+  [enrollment-server.md](enrollment-server.md)). Upgrading takes one `weft server import --config
+  server.toml --secret-file <file>`, which also takes the old state files from the configuration's
+  `state` directory, and the old configuration's local keys as options. Devices see no change.
+
 ## Defaults
 
 - **The XOR key schedule becomes the default.** Suites 6 to 9 (suites 2 to 5 with the XOR key

@@ -6,6 +6,7 @@
 //! - `server`: the server side, without HTTP.
 //! - `store`: its database (not on Android).
 //! - `settings`: the reference server's configuration in it.
+//! - `legacy`: the state files of servers before it, for the import.
 //! - `client`: the device side, over any transport.
 //! - `state`: an enrolled device's files.
 //! - `https`: the client's transport.
@@ -26,6 +27,8 @@ pub mod embedded;
 #[cfg(not(target_os = "android"))]
 pub mod http;
 pub mod https;
+#[cfg(not(target_os = "android"))]
+pub mod legacy;
 #[cfg(not(target_os = "android"))]
 pub mod lighthouse;
 pub mod message;

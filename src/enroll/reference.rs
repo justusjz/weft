@@ -25,6 +25,7 @@ use crate::{
     controlplane::sign::Fingerprint,
     enroll::{
         http::{self, Job, Response},
+        legacy,
         lighthouse::{self, Lighthouse, LighthouseConfig},
         message::{Invite, hex},
         oidc::{Provider, pkce, query_param},
@@ -107,6 +108,7 @@ pub fn import(
     let secret = settings::read_secret(secret_file)?;
     let file = settings::ConfigFile::load(config)?;
     let options = settings::local_options(&file);
+    let old_state = file.state.clone();
     let (network, ca, key) = file.read()?;
     let mut store = open_store(state, database)?;
     let tx = store.begin()?;
@@ -117,12 +119,28 @@ pub fn import(
     }
     settings::store_settings(&tx, &network, &ca)?;
     settings::store_ca(&tx, &ca, &key, &secret)?;
+    let issuer = network.oidc.as_ref().map(|oidc| oidc.issuer.as_str());
+    let imported = match &old_state {
+        Some(dir) => Some(legacy::import(&tx, dir, issuer)?),
+        None => None,
+    };
     tx.audit(
         now(),
         &format!("imported the configuration from {}", config.display()),
     )?;
     tx.commit()?;
     crate::util::text::safe_println!("imported {}", config.display());
+    if let (Some(dir), Some(i)) = (&old_state, imported) {
+        crate::util::text::safe_println!(
+            "and from {}: {} devices, {} enrollment codes, {} users, {} audit log entries \
+             (its files aren't read anymore)",
+            dir.display(),
+            i.devices,
+            i.codes,
+            i.users,
+            i.audit
+        );
+    }
     if !options.is_empty() {
         crate::util::text::safe_println!(
             "these are options of weft server run now: {}",
