@@ -355,6 +355,14 @@ enum ServerCommand {
         server: AdminArgs,
         device: String,
     },
+    /// Print the audit log's last entries
+    Audit {
+        #[command(flatten)]
+        server: AdminArgs,
+        /// How many
+        #[arg(long, default_value_t = 100)]
+        last: usize,
+    },
 }
 
 pub fn server(args: ServerArgs) -> io::Result<()> {
@@ -400,6 +408,13 @@ pub fn server(args: ServerArgs) -> io::Result<()> {
         ServerCommand::Remove { server, device } => {
             reference::admin(&server.admin()?, &AdminRequest::Remove { device })?;
             safe_println!("removed");
+            Ok(())
+        }
+        ServerCommand::Audit { server, last } => {
+            let response = reference::admin(&server.admin()?, &AdminRequest::Audit { last })?;
+            for (time, text) in response.audit {
+                safe_println!("{}\t{}", files::format_time(time), for_terminal(&text));
+            }
             Ok(())
         }
     }

@@ -1,5 +1,5 @@
-//! The reference server's own lighthouse (`[lighthouse]`): a node it runs
-//! as a child process (`weft run`, with its own sandboxed node), with a
+//! A replica's own lighthouse (`[lighthouse]`): a node the reference
+//! server runs as a child process (`weft run`, with its own sandboxed node), with a
 //! configuration the server writes itself. The server issues the
 //! lighthouse's certificates from its CA, without the protocol: it makes
 //! a new key about halfway through each certificate's lifetime, and keeps
@@ -11,8 +11,8 @@
 //! Server's Own Lighthouse" in docs/enrollment-server.md).
 //!
 //! The lighthouse is a device of the server's (managed, see
-//! `Server::create_managed`): devices get it in their bundles, and its
-//! addresses are never allocated to others.
+//! `Server::create_managed`), one per replica: devices get every replica's
+//! in their bundles, and their addresses are never allocated to others.
 
 use std::{
     io,
@@ -29,19 +29,20 @@ use serde::{Deserialize, Serialize};
 use crate::{
     controlplane::sign::{MLDSA65_P384, SigningKey},
     enroll::{
-        message::{Blocked, BlockedEntry, hex, server_host_port},
-        server::{DeviceId, Directory, Server, renew_after},
+        message::{Blocked, BlockedEntry, hex},
+        server::{DeviceId, Directory, ManagedNode, Server, renew_after},
     },
     node::{
         api,
         files::{self, LABEL_PRIVATE_KEY},
     },
-    util::prefix::to_mapped,
 };
 
 /// The lighthouse's files in the server's state directory.
 pub const KEY_FILE: &str = "lighthouse.key";
 pub const CONFIG_FILE: &str = "lighthouse.toml";
+/// The replica's ID, which tells its own lighthouse from the others'.
+pub const REPLICA_FILE: &str = "replica";
 /// Its name, in its certificate and the device list.
 const NAME: &str = "lighthouse";
 const PLATFORM: &str = "the server's own lighthouse";
@@ -66,10 +67,12 @@ pub const DEFAULT_LOCAL_API: &str = if cfg!(windows) {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LighthouseConfig {
-    /// UDP address and port to listen on; the port is also the one in
-    /// the devices' `[hosts]`, with the host of the server's URL.
+    /// UDP address and port to listen on.
     #[serde(default = "default_listen")]
     pub listen: SocketAddr,
+    /// Where devices reach it, as in a node's `[hosts]` (a host name or IP
+    /// address, and a port): every device gets every replica's.
+    pub endpoint: String,
     /// Also relay for the devices (all of them use it).
     #[serde(default)]
     pub relay: bool,
@@ -129,49 +132,75 @@ fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
+/// This replica's ID, in the state directory: made at its first start.
+pub fn replica_id(dir: &Path) -> io::Result<String> {
+    let path = dir.join(REPLICA_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let id = text.trim();
+            if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(invalid(format!("{}: not a replica ID", path.display())));
+            }
+            Ok(id.to_owned())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut bytes = [0u8; 16];
+            aws_lc_rs::rand::fill(&mut bytes).expect("system randomness unavailable");
+            let id = hex(&bytes);
+            super::reference::write_state(&path, format!("{id}\n").as_bytes())?;
+            Ok(id)
+        }
+        Err(e) => Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+    }
+}
+
 impl Lighthouse {
-    /// The server's lighthouse: the device it had, or a new one, in what
-    /// bundles list. Not running yet (see `start`).
+    /// This replica's lighthouse: the device it had, or a new one, with
+    /// its endpoint and relay setting (in every bundle). Not running yet
+    /// (see `start`).
     pub fn new<D: Directory>(
         config: LighthouseConfig,
         dir: &Path,
         server: &mut Server<D>,
-        url: &str,
         now: u64,
     ) -> io::Result<Lighthouse> {
-        let (host, _) = server_host_port(url).ok_or_else(|| invalid("url: no host"))?;
-        let endpoint = format!("{host}:{}", config.listen.port());
+        crate::node::config::HostAddr::parse(&config.endpoint)
+            .map_err(|e| invalid(format!("lighthouse endpoint: {e}")))?;
+        let node = ManagedNode {
+            replica: replica_id(dir)?,
+            endpoint: config.endpoint.clone(),
+            relay: config.relay,
+        };
         // the key on disk, if it's the device's: otherwise (e.g. a crash
-        // after a new key, before the state with its certificate) the
-        // next `update` makes a new one
+        // after a renewal, before the new key was written) the next
+        // `update` makes a new one
         let key = match files::read_secret(&dir.join(KEY_FILE)) {
             Ok(text) => Some(files::decode_key(LABEL_PRIVATE_KEY, &text)?),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        let (id, key) = match server.managed() {
-            Some(id) => (id, key),
+        let (id, key) = match server.managed(&node.replica)? {
+            Some(id) => {
+                server.set_managed(id, &node)?;
+                (id, key)
+            }
             None => {
                 let key = SigningKey::generate_for(MLDSA65_P384).expect("known algorithm");
-                let id = server
-                    .create_managed(NAME, PLATFORM, key.public_key().clone(), now)
-                    .ok_or_else(|| invalid("no certificate for the lighthouse (see the log)"))?;
+                // written first: a device without its key gets a new one
                 write_key(dir, &key)?;
+                let id = server
+                    .create_managed(NAME, PLATFORM, &node, key.public_key().clone(), now)?
+                    .ok_or_else(|| invalid("no certificate for the lighthouse (see the log)"))?;
                 (id, Some(key))
             }
         };
-        let certificate = server.certificate(&id).expect("the managed device");
+        let certificate = server.certificate(&id)?.expect("the managed device");
         let key = key.filter(|k| *k.public_key() == certificate.tbs().public_key);
-        let shown = certificate.tbs().addresses[0].addr();
-        let address = to_mapped(shown);
-        server
-            .add_lighthouse(address, endpoint.clone(), config.relay)
-            .map_err(invalid)?;
         log::info!(
-            address:% = shown,
-            endpoint = endpoint.as_str(),
-            relay = config.relay;
-            "the server's own lighthouse"
+            address:% = certificate.tbs().addresses[0].addr(),
+            endpoint = node.endpoint.as_str(),
+            relay = node.relay;
+            "this replica's lighthouse"
         );
         Ok(Lighthouse {
             config,
@@ -184,23 +213,21 @@ impl Lighthouse {
     }
 
     /// Renew the lighthouse's certificate if it's time (or its key is
-    /// missing), and write its configuration if anything in it changed:
-    /// before the server's state is stored, so that a crash in between
-    /// leaves a key the state doesn't know, never the other way around
-    /// (the next start makes a new one). A running lighthouse reloads.
+    /// missing), and write its configuration if anything in it changed. A
+    /// crash between the renewal and writing its key leaves a key that
+    /// isn't the device's: the next start makes a new one. A running
+    /// lighthouse reloads.
     pub fn update<D: Directory>(&mut self, server: &mut Server<D>, now: u64) -> io::Result<()> {
-        let certificate = server.certificate(&self.id).expect("the managed device");
-        if self.key.is_none() || now >= renew_after(certificate) {
+        let certificate = server.certificate(&self.id)?.expect("the managed device");
+        if self.key.is_none() || now >= renew_after(&certificate) {
             let key = SigningKey::generate_for(MLDSA65_P384).expect("known algorithm");
-            if !server.renew_managed(self.id, key.public_key(), now) {
-                // logged; tried again with the next update
-                if self.key.is_none() {
-                    return Err(invalid("no certificate for the lighthouse (see the log)"));
-                }
-            } else {
+            if server.renew_managed(self.id, key.public_key(), now)? {
                 write_key(&self.dir, &key)?;
                 self.key = Some(key);
+            } else if self.key.is_none() {
+                return Err(invalid("no certificate for the lighthouse (see the log)"));
             }
+            // otherwise logged, and tried again with the next update
         }
         let text = self.config_text(server, now)?;
         if self.written.as_deref() == Some(text.as_bytes()) {
@@ -214,10 +241,10 @@ impl Lighthouse {
         Ok(())
     }
 
-    fn config_text<D: Directory>(&self, server: &Server<D>, now: u64) -> io::Result<String> {
-        let certificate = server.certificate(&self.id).expect("the managed device");
+    fn config_text<D: Directory>(&self, server: &mut Server<D>, now: u64) -> io::Result<String> {
+        let certificate = server.certificate(&self.id)?.expect("the managed device");
         let blocked = server
-            .blocklist(now)
+            .blocklist(now)?
             .into_iter()
             .map(|BlockedEntry { what, .. }| match what {
                 Blocked::Certificate(id) => NodeBlocked {
@@ -233,7 +260,7 @@ impl Lighthouse {
         let config = NodeConfig {
             listen: self.config.listen.to_string(),
             key: self.dir.join(KEY_FILE).display().to_string(),
-            certificate: files::encode_certificate(certificate),
+            certificate: files::encode_certificate(&certificate),
             ca: server.cas().iter().map(files::encode_ca).collect(),
             am_lighthouse: true,
             am_relay: self.config.relay,

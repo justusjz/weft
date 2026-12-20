@@ -484,13 +484,16 @@ mod tests {
             dns_forward: Vec::new(),
             blocked: vec![],
         };
-        let mut server = Server::new(settings, ca, Allow);
-        let code = server.create_code(Grant {
-            name: "printer".into(),
-            groups: vec![],
-            addresses: None,
-            expires: u64::MAX,
-        });
+        let mut server =
+            Server::new(settings, ca, Allow, crate::enroll::store::Store::memory()).unwrap();
+        let code = server
+            .create_code(Grant {
+                name: "printer".into(),
+                groups: vec![],
+                addresses: None,
+                expires: u64::MAX,
+            })
+            .unwrap();
         let (jobs, requests) = crossbeam_channel::unbounded::<Job>();
         thread::spawn(move || serve(listener, None, false, forward(jobs)));
         thread::spawn(move || {

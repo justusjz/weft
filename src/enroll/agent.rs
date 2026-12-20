@@ -624,8 +624,8 @@ mod tests {
         // until removed
         {
             let (server, now) = &mut *shared.borrow_mut();
-            let id = *server.devices().next().unwrap().0;
-            server.remove(id, *now);
+            let id = server.devices().unwrap()[0].id;
+            server.remove(id, *now).unwrap();
         }
         assert!(!run_until(
             &mut state,
@@ -726,8 +726,8 @@ mod tests {
         // renewed (twice: the certificate lives a day)
         assert!(store.new_keys.len() >= 2);
         assert_eq!(Some(state.key.public_key()), store.new_keys.last());
-        let (server, _) = &*shared.borrow();
-        assert!(server.devices().all(|(_, _, _, removed)| !removed));
+        let (server, _) = &mut *shared.borrow_mut();
+        assert!(server.devices().unwrap().iter().all(|d| !d.removed));
     }
 
     /// The same, when the user signs in again before the next request:
@@ -758,8 +758,8 @@ mod tests {
         assert!(url.starts_with(crate::enroll::client::tests::URL), "{url}");
         assert!(state.new_key.is_none());
         assert_eq!(state.key.public_key(), &store.new_keys[0]);
-        let (server, _) = &*shared.borrow();
-        assert!(server.devices().all(|(_, _, _, removed)| !removed));
+        let (server, _) = &mut *shared.borrow_mut();
+        assert!(server.devices().unwrap().iter().all(|d| !d.removed));
     }
 
     #[test]

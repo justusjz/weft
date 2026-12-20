@@ -100,6 +100,7 @@ if [ "$SCENARIO" = builtin ]; then
   cat >> server.toml <<CONF
 
 [lighthouse]
+endpoint = "10.9.0.1:4242"
 lock_memory = false
 local_api = "$WORK/lh.sock"
 CONF
@@ -248,6 +249,7 @@ if [ -n "$SERVER_NAME" ]; then
   umount /etc/hosts /etc/nsswitch.conf
 fi
 
+audit() { "$BIN" server audit --config server.toml; }
 serial() { "$BIN" print "$WORK/dev/bundle" | awk '/serial:/ {print $2}'; }
 pings() {
   if [ "$SCENARIO" = builtin ]; then
@@ -326,7 +328,7 @@ case $SCENARIO in
     grep -q "Signed in again" reauth.out || fail "weft reauth: $(cat reauth.out)"
     kill $REAUTH 2>/dev/null || true
     grep -q "signed in again" dev.log || fail "the node didn't sign in again"
-    grep -q "signed in again for phone" server/audit.log || fail "not in the audit log"
+    audit | grep -q "signed in again for phone" || fail "not in the audit log"
     pings "after signing in again"
     ;;
   renew)
@@ -350,14 +352,14 @@ case $SCENARIO in
     fi
     ;;
   builtin)
-    grep -q "new device lighthouse" server/audit.log || fail "no lighthouse device"
+    audit | grep -q "new device lighthouse" || fail "no lighthouse device"
     "$BIN" server remove --config server.toml lighthouse 2>remove.out &&
       fail "the lighthouse could be removed"
     grep -q "own lighthouse" remove.out || fail "removing the lighthouse: $(cat remove.out)"
     KEY=$(cat server/lighthouse.key)
     # the server renews it at half the lifetime, within a minute (its tick)
-    for i in $(seq 1 150); do grep -q "renewed lighthouse" server/audit.log && break; sleep 1; done
-    grep -q "renewed lighthouse" server/audit.log || fail "the lighthouse wasn't renewed"
+    for i in $(seq 1 150); do audit | grep -q "renewed lighthouse" && break; sleep 1; done
+    audit | grep -q "renewed lighthouse" || fail "the lighthouse wasn't renewed"
     [ "$(cat server/lighthouse.key)" != "$KEY" ] || fail "the lighthouse's key didn't change"
     if grep -q "didn't reload" server.log; then fail "the lighthouse didn't reload"; fi
     # the devices' tunnels to it are gone with the old certificate's

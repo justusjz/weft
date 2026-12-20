@@ -1,14 +1,16 @@
 //! The server side of the enrollment protocol (see docs/enrollment.md),
 //! without HTTP: devices, enrollments, renewals, conflicts and bundles.
 //!
-//! `Server` is a plain state machine, owned by one thread: requests go in
-//! as bytes and answers come out as bytes. Signing users in is up to whoever
-//! runs it (the reference server, with OIDC): it calls `signed_in` once a
-//! user signed in for a pending enrollment, and shows the hand-back code
-//! that returns. Checking a user again at renewal goes through `Directory`.
+//! `Server` is a state machine on a database (see `store`): requests go in
+//! as bytes and answers come out as bytes, each one in a transaction of
+//! its own, so that any number of servers (replicas) can share the
+//! database. Signing users in is up to whoever runs it (the reference
+//! server, with OIDC): it calls `signed_in` once a user signed in for a
+//! pending enrollment, and shows the hand-back code that returns. Checking
+//! a user again at renewal goes through `Directory`.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashSet,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
@@ -17,14 +19,17 @@ use aws_lc_rs::rand;
 use crate::{
     controlplane::{
         cert::{Certificate, MAX_CERTIFICATE_LEN, Tbs, TrustAnchor, valid_addresses},
-        sign::{Fingerprint, PublicKey, SigningKey},
+        sign::{PublicKey, SigningKey},
     },
-    enroll::message::{
-        Answer, Blocked, BlockedEntry, Body, Bundle, ErrorCode, MAX_ADDRESSES, MAX_BLOCKED,
-        MAX_BUNDLE, MAX_CAS, MAX_CLOCK_SKEW, MAX_ENDPOINTS, MAX_HOSTS, Network, Notice, Request,
-        SignedBundle, hex, new_handback_code,
+    enroll::{
+        message::{
+            Answer, Blocked, BlockedEntry, Body, Bundle, ErrorCode, MAX_ADDRESSES, MAX_BLOCKED,
+            MAX_BUNDLE, MAX_CAS, MAX_CLOCK_SKEW, MAX_ENDPOINTS, MAX_HOSTS, Network, Notice,
+            Request, SignedBundle, hex, new_handback_code,
+        },
+        store::{Device, KeyUse, Kind, Pending, Result, SignIn, Store, StoreError, Tx},
     },
-    util::{cbor::Value, prefix::Prefix},
+    util::prefix::Prefix,
 };
 
 /// How long a nonce is remembered (and so, a request can't be replayed),
@@ -39,7 +44,7 @@ const MAX_PENDING_PER_IP: usize = 64;
 /// Nonces remembered per key at most (within `NONCE_LIFETIME`): beyond,
 /// that key's requests get `busy`. Only those of keys the server knows (a
 /// device's, or a pending enrollment's) are remembered, so requests from
-/// fresh keys take no memory. The limit is per key, not overall: anyone can
+/// fresh keys take no space. The limit is per key, not overall: anyone can
 /// start a pending enrollment, and a table shared by all keys would let
 /// them get `busy` answers for everyone. Honest clients send a few requests
 /// a minute at most (a poll, or a collect, and their retries).
@@ -82,7 +87,7 @@ impl Settings {
     /// Whether the lists fit into bundles (devices reject longer ones).
     /// Their total size is only known per bundle: the server refuses to
     /// issue bundles beyond `MAX_BUNDLE`.
-    pub fn check(&self) -> Result<(), String> {
+    pub fn check(&self) -> std::result::Result<(), String> {
         let lists = [
             ("cas", self.cas.len(), MAX_CAS),
             ("lighthouses", self.lighthouses.len(), MAX_ADDRESSES),
@@ -158,88 +163,53 @@ pub struct PendingInfo {
     pub reauth_of: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SignInError {
     /// No such enrollment, or it expired.
     Unknown,
     /// Signing in again as another user than the device's.
     WrongUser,
+    /// The database failed.
+    Store(String),
+}
+
+impl From<StoreError> for SignInError {
+    fn from(e: StoreError) -> SignInError {
+        SignInError::Store(e.0)
+    }
 }
 
 pub type DeviceId = [u8; 16];
 
-struct Device {
-    name: String,
-    platform: String,
-    user: Option<String>,
-    addresses: Vec<Prefix>,
-    groups: Vec<String>,
-    key: PublicKey,
-    certificate: Certificate,
-    /// Every key the device had, and until when its certificate was valid.
-    keys: Vec<(Fingerprint, u64)>,
-    /// The last renewal: the replaced key, and the new one.
-    renewal: Option<(Fingerprint, Fingerprint)>,
-    /// When it was (unknown in a state from before this was kept).
-    renewed_at: Option<u64>,
-    bundle: Option<SignedBundle>,
-    /// The network generation of its bundle.
-    generation: u64,
-    /// The bundle needs to be issued again (e.g. a new notice).
-    dirty: bool,
-    notices: Vec<Notice>,
-    next_notice: u64,
-    removed: bool,
-    reauth: bool,
-    /// The server's own node (its lighthouse): the server issues its
-    /// certificates itself, and refuses the protocol's requests with its
-    /// keys (see `create_managed`).
-    managed: bool,
+/// A replica's own node (its lighthouse, see `Server::create_managed`).
+#[derive(Clone, Debug)]
+pub struct ManagedNode {
+    /// The replica that runs it.
+    pub replica: String,
+    /// Where devices reach it, as in `[hosts]`.
+    pub endpoint: String,
+    /// Whether it relays for the devices.
+    pub relay: bool,
 }
 
-enum Kind {
-    New { name: String, platform: String },
-    Reauth(DeviceId),
-}
-
-struct Pending {
-    kind: Kind,
-    key: PublicKey,
-    started: u64,
-    ip: Option<IpAddr>,
-    sign_in: Option<SignIn>,
-    tries: u32,
-}
-
-struct SignIn {
-    user: User,
-    code: String,
-    expires: u64,
-}
-
-/// Who a key belongs to.
-#[derive(Clone, Copy)]
-enum KeyUse {
-    Current(DeviceId),
-    Replaced(DeviceId),
+/// A device, as the admin sees it.
+#[derive(Clone, Debug)]
+pub struct DeviceSummary {
+    pub id: DeviceId,
+    pub name: String,
+    pub user: Option<String>,
+    pub removed: bool,
+    pub managed: bool,
 }
 
 pub struct Server<D> {
     settings: Settings,
     ca: SigningKey,
     directory: D,
-    devices: BTreeMap<DeviceId, Device>,
-    keys: HashMap<Fingerprint, KeyUse>,
-    pending: HashMap<Vec<u8>, Pending>,
-    codes: HashMap<String, Grant>,
-    /// Per key: nonces seen, and when.
-    nonces: HashMap<Fingerprint, Vec<([u8; 16], u64)>>,
+    store: Store,
     /// When expired nonces and pending enrollments were last dropped (at
     /// most once a second, not on every request).
     cleaned: u64,
-    /// Increases whenever every device needs a new bundle.
-    generation: u64,
-    audit: Vec<(u64, String)>,
     /// The last bundle couldn't be issued (beyond the limits): logged.
     too_large: bool,
     challenges: Challenges,
@@ -254,9 +224,9 @@ const CHALLENGE_LIFETIME: u64 = 5 * 60;
 /// request's own time can't prove that: the client takes the server's
 /// time from unauthenticated `time` errors, so a TLS interceptor could
 /// have it sign requests dated weeks ahead, and replay one after the next
-/// renewal. Stateless: the server's time and a MAC over it, with a key
-/// that lives as long as the process (after a restart, clients just get
-/// a new one).
+/// renewal. Stateless: the server's time and a MAC over it, with a key in
+/// the database (made by the first server), so that every replica accepts
+/// every other's challenges.
 struct Challenges {
     key: aws_lc_rs::hmac::Key,
 }
@@ -264,6 +234,7 @@ struct Challenges {
 impl Challenges {
     const MAC_LEN: usize = 16;
 
+    #[cfg(test)]
     fn new() -> Challenges {
         Challenges {
             key: aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, &random::<32>()),
@@ -313,8 +284,24 @@ fn random<const N: usize>() -> [u8; N] {
     out
 }
 
+/// One transaction's view of the server (see `Server::op`).
+struct Op<'a, D> {
+    settings: &'a Settings,
+    ca: &'a SigningKey,
+    directory: &'a mut D,
+    tx: &'a Tx<'a>,
+    cleaned: &'a mut u64,
+    too_large: &'a mut bool,
+    challenges: &'a Challenges,
+}
+
 impl<D: Directory> Server<D> {
-    pub fn new(settings: Settings, ca: SigningKey, directory: D) -> Server<D> {
+    pub fn new(
+        settings: Settings,
+        ca: SigningKey,
+        directory: D,
+        mut store: Store,
+    ) -> Result<Server<D>> {
         let fingerprint = ca.public_key().fingerprint();
         assert!(
             settings
@@ -323,259 +310,55 @@ impl<D: Directory> Server<D> {
                 .any(|c| c.public_key.fingerprint() == fingerprint),
             "the signing CA must be among the CAs"
         );
-        Server {
+        let tx = store.begin()?;
+        let key = match tx.meta("challenge_key")? {
+            Some(key) => key,
+            None => {
+                let key = random::<32>().to_vec();
+                tx.set_meta("challenge_key", &key)?;
+                key
+            }
+        };
+        tx.commit()?;
+        Ok(Server {
             settings,
             ca,
             directory,
-            devices: BTreeMap::new(),
-            keys: HashMap::new(),
-            pending: HashMap::new(),
-            codes: HashMap::new(),
-            nonces: HashMap::new(),
+            store,
             cleaned: 0,
-            generation: 0,
-            audit: Vec::new(),
             too_large: false,
-            challenges: Challenges::new(),
-        }
+            challenges: Challenges {
+                key: aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, &key),
+            },
+        })
     }
 
-    /// The audit log: when, and what.
+    /// Run `f` in a transaction: committed if it returns Ok, otherwise
+    /// rolled back.
+    fn op<T>(&mut self, f: impl FnOnce(&mut Op<'_, D>) -> Result<T>) -> Result<T> {
+        let tx = self.store.begin()?;
+        let result = f(&mut Op {
+            settings: &self.settings,
+            ca: &self.ca,
+            directory: &mut self.directory,
+            tx: &tx,
+            cleaned: &mut self.cleaned,
+            too_large: &mut self.too_large,
+            challenges: &self.challenges,
+        })?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    /// The audit log's last `limit` entries, oldest first.
+    pub fn audit_log(&mut self, limit: usize) -> Result<Vec<(u64, String)>> {
+        self.op(|op| op.tx.audit_log(limit))
+    }
+
+    /// The whole audit log (tests).
     #[cfg(test)]
-    pub fn audit(&self) -> &[(u64, String)] {
-        &self.audit
-    }
-
-    /// The audit log's entries since the last call, e.g. to append to a
-    /// file.
-    pub fn take_audit(&mut self) -> Vec<(u64, String)> {
-        std::mem::take(&mut self.audit)
-    }
-
-    /// What has to survive a restart: devices, enrollment codes and the
-    /// network generation. Pending enrollments and nonces don't: an
-    /// enrollment can be started again, and a request replayed after a
-    /// restart can only repeat what it asked for.
-    pub fn save(&self) -> Vec<u8> {
-        fn prefixes(list: &[Prefix]) -> Value<'static> {
-            Value::Array(
-                list.iter()
-                    .map(|p| Value::from(p.to_wire().to_vec()))
-                    .collect(),
-            )
-        }
-        fn texts(list: &[String]) -> Value<'_> {
-            Value::Array(list.iter().map(|t| Value::from(t.as_str())).collect())
-        }
-        let devices = self.devices.iter().map(|(id, d)| {
-            let mut fields = vec![
-                ("id", Value::from(id.as_slice())),
-                ("name", d.name.as_str().into()),
-                ("platform", d.platform.as_str().into()),
-                ("addresses", prefixes(&d.addresses)),
-                ("groups", texts(&d.groups)),
-                ("certificate", d.certificate.as_bytes().into()),
-                (
-                    "keys",
-                    Value::Array(
-                        d.keys
-                            .iter()
-                            .map(|(f, t)| Value::Array(vec![f.as_slice().into(), (*t).into()]))
-                            .collect(),
-                    ),
-                ),
-                ("generation", d.generation.into()),
-                ("dirty", d.dirty.into()),
-                (
-                    "notices",
-                    Value::Array(
-                        d.notices
-                            .iter()
-                            .map(|n| {
-                                Value::Array(vec![
-                                    n.id.into(),
-                                    n.time.into(),
-                                    n.text.as_str().into(),
-                                ])
-                            })
-                            .collect(),
-                    ),
-                ),
-                ("next_notice", d.next_notice.into()),
-                ("removed", d.removed.into()),
-                // what a v0.2.2 server reads (and ignores); this one reads
-                // `device_reauth` only (see `restore`)
-                ("reauth", d.reauth.into()),
-                ("device_reauth", d.reauth.into()),
-            ];
-            if let Some(user) = &d.user {
-                fields.push(("user", user.as_str().into()));
-            }
-            if let Some((old, new)) = &d.renewal {
-                fields.push((
-                    "renewal",
-                    Value::Array(vec![old.as_slice().into(), new.as_slice().into()]),
-                ));
-            }
-            if let Some(at) = d.renewed_at {
-                fields.push(("renewed_at", at.into()));
-            }
-            if let Some(bundle) = &d.bundle {
-                fields.push(("bundle", bundle.as_bytes().into()));
-            }
-            if d.managed {
-                fields.push(("managed", true.into()));
-            }
-            Value::map(fields)
-        });
-        let codes = self.codes.iter().map(|(code, g)| {
-            let mut fields = vec![
-                ("code", Value::from(code.as_str())),
-                ("name", g.name.as_str().into()),
-                ("groups", texts(&g.groups)),
-                ("expires", g.expires.into()),
-            ];
-            if let Some(addresses) = &g.addresses {
-                fields.push(("addresses", prefixes(addresses)));
-            }
-            Value::map(fields)
-        });
-        Value::map([
-            ("version", 1u64.into()),
-            ("generation", self.generation.into()),
-            ("devices", Value::Array(devices.collect())),
-            ("codes", Value::Array(codes.collect())),
-        ])
-        .encode()
-    }
-
-    /// Restore what `save` wrote, into a server without devices.
-    pub fn restore(&mut self, bytes: &[u8]) -> Result<(), String> {
-        let malformed = || "the server's state is malformed".to_owned();
-        let value = Value::decode(bytes).ok_or_else(malformed)?;
-        let f = value.fields().ok_or_else(malformed)?;
-        if f.get("version").and_then(Value::as_uint::<u64>) != Some(1) {
-            return Err("the server's state has an unknown version".into());
-        }
-        let prefixes = |v: &Value| -> Option<Vec<Prefix>> {
-            v.as_array()?
-                .iter()
-                .map(|p| Prefix::from_wire(p.as_bytes()?))
-                .collect()
-        };
-        let texts = |v: &Value| -> Option<Vec<String>> {
-            v.as_array()?
-                .iter()
-                .map(|t| t.as_text().map(str::to_owned))
-                .collect()
-        };
-        let fingerprint = |v: &Value| -> Option<Fingerprint> { v.as_bytes()?.try_into().ok() };
-        let mut read = || -> Option<()> {
-            self.generation = f.get("generation")?.as_uint()?;
-            for device in f.get("devices")?.as_array()? {
-                let d = device.fields()?;
-                let id: DeviceId = d.get("id")?.as_bytes()?.try_into().ok()?;
-                let certificate = Certificate::decode(d.get("certificate")?.as_bytes()?).ok()?;
-                let keys = d
-                    .get("keys")?
-                    .as_array()?
-                    .iter()
-                    .map(|k| {
-                        let k = k.as_array()?;
-                        Some((fingerprint(k.first()?)?, k.get(1)?.as_uint()?))
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                let renewal = match d.get("renewal") {
-                    None => None,
-                    Some(r) => {
-                        let r = r.as_array()?;
-                        Some((fingerprint(r.first()?)?, fingerprint(r.get(1)?)?))
-                    }
-                };
-                let bundle = match d.get("bundle") {
-                    None => None,
-                    Some(b) => Some(SignedBundle::decode(b.as_bytes()?).ok()?),
-                };
-                let notices = d
-                    .get("notices")?
-                    .as_array()?
-                    .iter()
-                    .map(|n| {
-                        let n = n.as_array()?;
-                        Some(Notice {
-                            id: n.first()?.as_uint()?,
-                            time: n.get(1)?.as_uint()?,
-                            text: n.get(2)?.as_text()?.to_owned(),
-                        })
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                let key = certificate.tbs().public_key.clone();
-                for (f, _) in &keys {
-                    self.keys.insert(*f, KeyUse::Replaced(id));
-                }
-                self.keys.insert(key.fingerprint(), KeyUse::Current(id));
-                self.devices.insert(
-                    id,
-                    Device {
-                        name: d.get("name")?.as_text()?.to_owned(),
-                        platform: d.get("platform")?.as_text()?.to_owned(),
-                        user: match d.get("user") {
-                            None => None,
-                            Some(u) => Some(u.as_text()?.to_owned()),
-                        },
-                        addresses: prefixes(d.get("addresses")?)?,
-                        groups: texts(d.get("groups")?)?,
-                        key,
-                        certificate,
-                        keys,
-                        renewal,
-                        renewed_at: match d.get("renewed_at") {
-                            Some(at) => Some(at.as_uint()?),
-                            None => None,
-                        },
-                        bundle,
-                        generation: d.get("generation")?.as_uint()?,
-                        dirty: d.get("dirty")?.as_bool()?,
-                        notices,
-                        next_notice: d.get("next_notice")?.as_uint()?,
-                        removed: d.get("removed")?.as_bool()?,
-                        // v0.2.2 set `reauth` on a device that asked while
-                        // its user had to sign in, and cleared it only by
-                        // the device's own Reauth, but never read it: the
-                        // user's record decided. Devices whose user signed
-                        // in again elsewhere still have it set, so a state
-                        // without `device_reauth` starts without the flag
-                        // (the user's record sets it again where it still
-                        // applies, see `check_user`).
-                        reauth: match d.get("device_reauth") {
-                            Some(r) => r.as_bool()?,
-                            None => false,
-                        },
-                        managed: match d.get("managed") {
-                            Some(m) => m.as_bool()?,
-                            None => false,
-                        },
-                    },
-                );
-            }
-            for code in f.get("codes")?.as_array()? {
-                let c = code.fields()?;
-                self.codes.insert(
-                    c.get("code")?.as_text()?.to_owned(),
-                    Grant {
-                        name: c.get("name")?.as_text()?.to_owned(),
-                        groups: texts(c.get("groups")?)?,
-                        addresses: match c.get("addresses") {
-                            None => None,
-                            Some(a) => Some(prefixes(a)?),
-                        },
-                        expires: c.get("expires")?.as_uint()?,
-                    },
-                );
-            }
-            Some(())
-        };
-        read().ok_or_else(malformed)
+    pub fn audit(&mut self) -> Vec<(u64, String)> {
+        self.audit_log(usize::MAX >> 1).unwrap()
     }
 
     pub fn directory(&self) -> &D {
@@ -587,77 +370,304 @@ impl<D: Directory> Server<D> {
     }
 
     /// Log `text`, and put it into the audit log.
-    pub fn note(&mut self, now: u64, text: String) {
-        self.log(now, text);
-    }
-
-    fn log(&mut self, now: u64, text: String) {
-        log::info!(event = text.as_str(); "enrollment server");
-        self.audit.push((now, text));
+    pub fn note(&mut self, now: u64, text: String) -> Result<()> {
+        self.op(|op| op.log(now, text))
     }
 
     /// A new enrollment code for `grant`.
-    pub fn create_code(&mut self, grant: Grant) -> String {
+    pub fn create_code(&mut self, grant: Grant) -> Result<String> {
         let code = hex(&random::<12>());
-        self.codes.insert(code.clone(), grant);
-        code
+        self.op(|op| op.tx.put_code(&code, &grant))?;
+        Ok(code)
     }
 
-    /// Answer a SignedRequest.
+    /// Answer a SignedRequest. A failing database answers `internal`
+    /// (logged), with nothing of the request stored.
     pub fn handle(&mut self, bytes: &[u8], ctx: &Context) -> Vec<u8> {
-        let answer = self.answer(bytes, ctx);
+        let answer = self.op(|op| op.answer(bytes, ctx)).unwrap_or_else(|e| {
+            log::error!(error:% = e; "enrollment server: a request failed");
+            Answer::error(ErrorCode::Internal)
+        });
         answer.encode_with(Some(&self.challenges.issue(ctx.now)))
     }
 
-    fn answer(&mut self, bytes: &[u8], ctx: &Context) -> Answer {
+    /// What the sign-in page shows about a pending enrollment.
+    pub fn pending_info(&mut self, enrollment: &[u8], now: u64) -> Result<Option<PendingInfo>> {
+        self.op(|op| {
+            let Some(pending) = op
+                .tx
+                .pending(enrollment)?
+                .filter(|p| now.saturating_sub(p.started) <= PENDING_LIFETIME)
+            else {
+                return Ok(None);
+            };
+            let (name, platform, reauth_of) = match pending.kind {
+                Kind::New { name, platform } => (name, platform, None),
+                Kind::Reauth(id) => {
+                    let device = op.device(&id)?;
+                    (device.name, device.platform, device.user)
+                }
+            };
+            Ok(Some(PendingInfo {
+                name,
+                platform,
+                started: pending.started,
+                ip: pending.ip,
+                reauth_of,
+            }))
+        })
+    }
+
+    /// A user signed in for a pending enrollment (whoever runs the server
+    /// checked that they may enroll): the hand-back code to show them.
+    pub fn signed_in(
+        &mut self,
+        enrollment: &[u8],
+        user: User,
+        now: u64,
+    ) -> std::result::Result<String, SignInError> {
+        self.op(|op| {
+            let Some(mut pending) = op
+                .tx
+                .pending(enrollment)?
+                .filter(|p| now.saturating_sub(p.started) <= PENDING_LIFETIME)
+            else {
+                return Ok(Err(SignInError::Unknown));
+            };
+            if let Kind::Reauth(id) = &pending.kind
+                && op.device(id)?.user.as_ref() != Some(&user.id)
+            {
+                return Ok(Err(SignInError::WrongUser));
+            }
+            let code = new_handback_code();
+            pending.sign_in = Some(SignIn {
+                user,
+                code: code.clone(),
+                expires: now + HANDBACK_LIFETIME,
+            });
+            op.tx.put_pending(enrollment, &pending)?;
+            Ok(Ok(code))
+        })?
+    }
+
+    /// `user` has to sign in again (the directory says so): on each of
+    /// their devices, now, not only on those that ask while it does.
+    pub fn require_reauth(&mut self, user: &str, now: u64) -> Result<()> {
+        self.op(|op| op.require_reauth(user, now))
+    }
+
+    /// The first of `addresses` that's taken (see `taken`), if any.
+    pub fn in_use(
+        &mut self,
+        addresses: &[Prefix],
+        now: u64,
+        codes: bool,
+    ) -> Result<Option<IpAddr>> {
+        self.op(|op| op.in_use(addresses, now, codes))
+    }
+
+    /// Remove a device: no more renewals, its keys on everyone's blocklist.
+    pub fn remove(&mut self, id: DeviceId, now: u64) -> Result<()> {
+        self.op(|op| op.remove(id, now))
+    }
+
+    /// The devices, for the admin.
+    pub fn devices(&mut self) -> Result<Vec<DeviceSummary>> {
+        self.op(|op| {
+            Ok(op
+                .tx
+                .devices()?
+                .into_iter()
+                .map(|(id, d)| DeviceSummary {
+                    id,
+                    name: d.name,
+                    user: d.user,
+                    removed: d.removed,
+                    managed: d.managed,
+                })
+                .collect())
+        })
+    }
+
+    /// The users that have devices (not removed).
+    pub fn active_users(&mut self) -> Result<Vec<String>> {
+        self.op(|op| op.tx.active_users())
+    }
+
+    /// A device for a replica's own node (its lighthouse), with `key`,
+    /// the first free addresses, and no groups. It's managed: the server
+    /// renews it itself (`renew_managed`), and refuses requests with its
+    /// keys. Every device gets a new bundle (with the node in it, once
+    /// it's in the settings, see `add_lighthouse`). None if there's no
+    /// free address, or the certificate can't be issued (logged).
+    pub fn create_managed(
+        &mut self,
+        name: &str,
+        platform: &str,
+        node: &ManagedNode,
+        key: PublicKey,
+        now: u64,
+    ) -> Result<Option<DeviceId>> {
+        self.op(|op| {
+            let Some(id) = op.create_device(
+                name.into(),
+                platform.into(),
+                None,
+                Vec::new(),
+                None,
+                key,
+                now,
+            )?
+            else {
+                return Ok(None);
+            };
+            let mut device = op.device(&id)?;
+            device.managed = true;
+            device.replica = Some(node.replica.clone());
+            device.endpoint = Some(node.endpoint.clone());
+            device.relay = node.relay;
+            op.tx.put_device(&id, &device)?;
+            op.tx.bump_generation()?;
+            Ok(Some(id))
+        })
+    }
+
+    /// `replica`'s own node (see `create_managed`), unless removed.
+    pub fn managed(&mut self, replica: &str) -> Result<Option<DeviceId>> {
+        self.op(|op| {
+            Ok(op
+                .tx
+                .devices()?
+                .into_iter()
+                .find(|(_, d)| d.managed && !d.removed && d.replica.as_deref() == Some(replica))
+                .map(|(id, _)| id))
+        })
+    }
+
+    /// Where devices reach managed device `id`, and whether it relays:
+    /// every device gets a new bundle if that changed.
+    pub fn set_managed(&mut self, id: DeviceId, node: &ManagedNode) -> Result<()> {
+        self.op(|op| {
+            let mut device = op.device(&id)?;
+            if device.endpoint.as_deref() != Some(node.endpoint.as_str())
+                || device.relay != node.relay
+            {
+                device.endpoint = Some(node.endpoint.clone());
+                device.relay = node.relay;
+                op.tx.put_device(&id, &device)?;
+                op.tx.bump_generation()?;
+            }
+            Ok(())
+        })
+    }
+
+    /// A device's current certificate.
+    pub fn certificate(&mut self, id: &DeviceId) -> Result<Option<Certificate>> {
+        self.op(|op| Ok(op.tx.device(id)?.map(|d| d.certificate)))
+    }
+
+    /// A new certificate for a managed device's `new_key`, whenever the
+    /// server likes (no `renew_after`): false if it can't be issued.
+    pub fn renew_managed(&mut self, id: DeviceId, new_key: &PublicKey, now: u64) -> Result<bool> {
+        self.op(|op| {
+            if !op.tx.device(&id)?.is_some_and(|d| d.managed)
+                || op.tx.key_use(&new_key.fingerprint())?.is_some()
+            {
+                return Ok(false);
+            }
+            let renewed = op.replace_key(id, new_key, now)?;
+            if renewed {
+                let name = op.device(&id)?.name;
+                op.log(
+                    now,
+                    format!(
+                        "renewed {name} (the server's own), key {}",
+                        hex(&new_key.fingerprint())
+                    ),
+                )?;
+            }
+            Ok(renewed)
+        })
+    }
+
+    /// The CAs every bundle lists.
+    pub fn cas(&self) -> &[TrustAnchor] {
+        &self.settings.cas
+    }
+
+    /// The configured entries, and the keys of removed devices whose
+    /// certificates haven't expired yet.
+    pub fn blocklist(&mut self, now: u64) -> Result<Vec<BlockedEntry>> {
+        self.op(|op| op.blocklist(now))
+    }
+
+    /// The database, for whoever runs the server (e.g. its users).
+    #[cfg(test)]
+    pub fn settings_mut(&mut self) -> &mut Settings {
+        &mut self.settings
+    }
+
+    /// Run `f` in a transaction of the server's database (tests).
+    #[cfg(test)]
+    pub fn with_tx<T>(&mut self, f: impl FnOnce(&Tx<'_>) -> Result<T>) -> T {
+        self.op(|op| f(op.tx)).unwrap()
+    }
+}
+
+impl<D: Directory> Op<'_, D> {
+    /// A device that has to be there (its ID came from the database).
+    fn device(&self, id: &DeviceId) -> Result<Device> {
+        self.tx
+            .device(id)?
+            .ok_or_else(|| StoreError(format!("device {} is gone", hex(id))))
+    }
+
+    fn log(&mut self, now: u64, text: String) -> Result<()> {
+        log::info!(event = text.as_str(); "enrollment server");
+        self.tx.audit(now, &text)
+    }
+
+    fn answer(&mut self, bytes: &[u8], ctx: &Context) -> Result<Answer> {
         let Ok(request) = Request::verify(bytes) else {
-            return Answer::error(ErrorCode::Malformed);
+            return Ok(Answer::error(ErrorCode::Malformed));
         };
         if request.server != self.settings.url {
-            return Answer::error(ErrorCode::Malformed);
+            return Ok(Answer::error(ErrorCode::Malformed));
         }
         if request.time.abs_diff(ctx.now) > MAX_CLOCK_SKEW {
-            return Answer::Error {
+            return Ok(Answer::Error {
                 error: ErrorCode::Time,
                 message: None,
                 time: Some(ctx.now),
                 retry_after: None,
-            };
-        }
-        if ctx.now != self.cleaned {
-            self.cleaned = ctx.now;
-            self.nonces.retain(|_, seen| {
-                seen.retain(|&(_, at)| ctx.now.saturating_sub(at) <= NONCE_LIFETIME);
-                !seen.is_empty()
             });
-            self.pending
-                .retain(|_, p| ctx.now.saturating_sub(p.started) <= PENDING_LIFETIME);
+        }
+        if ctx.now != *self.cleaned {
+            *self.cleaned = ctx.now;
+            self.tx.clean(
+                ctx.now.saturating_sub(PENDING_LIFETIME),
+                ctx.now.saturating_sub(NONCE_LIFETIME),
+            )?;
         }
         let fingerprint = request.key.fingerprint();
-        if let Some(seen) = self.nonces.get(&fingerprint) {
-            if seen.iter().any(|(nonce, _)| *nonce == request.nonce) {
-                return Answer::error(ErrorCode::Replayed);
-            }
-            if seen.len() >= MAX_NONCES_PER_KEY {
-                return busy("too many requests");
-            }
+        let seen = self.tx.nonces(&fingerprint)?;
+        if seen.iter().any(|nonce| nonce[..] == request.nonce[..]) {
+            return Ok(Answer::error(ErrorCode::Replayed));
         }
-        let answer = self.dispatch(&request, ctx);
+        if seen.len() >= MAX_NONCES_PER_KEY {
+            return Ok(busy("too many requests"));
+        }
+        let answer = self.dispatch(&request, ctx)?;
         // remembered once the key is known (a device's, or a pending
         // enrollment's, possibly this one's): requests from keys that stay
-        // unknown take no memory, and replaying them does nothing
-        if self.keys.contains_key(&fingerprint)
-            || self.pending.values().any(|p| p.key == request.key)
-        {
-            self.nonces
-                .entry(fingerprint)
-                .or_default()
-                .push((request.nonce, ctx.now));
+        // unknown take no space, and replaying them does nothing
+        if self.tx.key_use(&fingerprint)?.is_some() || self.tx.has_pending(&request.key)? {
+            self.tx.add_nonce(&fingerprint, &request.nonce, ctx.now)?;
         }
-        answer
+        Ok(answer)
     }
 
-    fn dispatch(&mut self, request: &Request, ctx: &Context) -> Answer {
+    fn dispatch(&mut self, request: &Request, ctx: &Context) -> Result<Answer> {
         match &request.body {
             Body::Enroll {
                 name,
@@ -680,10 +690,10 @@ impl<D: Directory> Server<D> {
         platform: &str,
         code: Option<&str>,
         ctx: &Context,
-    ) -> Answer {
+    ) -> Result<Answer> {
         // a key is only ever used for one device
-        if self.keys.contains_key(&request.key.fingerprint()) {
-            return Answer::error(ErrorCode::Malformed);
+        if self.tx.key_use(&request.key.fingerprint())?.is_some() {
+            return Ok(Answer::error(ErrorCode::Malformed));
         }
         // the device chose them, and they end up in certificates, on
         // terminals and in the audit log: no control or invisible
@@ -696,9 +706,9 @@ impl<D: Directory> Server<D> {
         };
         let (name, platform) = (printable(name), printable(platform));
         if let Some(code) = code {
-            let grant = match self.codes.get(code) {
-                Some(grant) if ctx.now <= grant.expires => grant.clone(),
-                _ => return Answer::error(ErrorCode::Code),
+            let grant = match self.tx.code(code)? {
+                Some(grant) if ctx.now <= grant.expires => grant,
+                _ => return Ok(Answer::error(ErrorCode::Code)),
             };
             let id = self.create_device(
                 grant.name.clone(),
@@ -708,49 +718,38 @@ impl<D: Directory> Server<D> {
                 grant.addresses,
                 request.key.clone(),
                 ctx.now,
-            );
+            )?;
             // used up only once it worked
             return match id {
                 Some(id) => {
-                    self.codes.remove(code);
+                    self.tx.delete_code(code)?;
                     self.log(
                         ctx.now,
                         format!("{} enrolled with an enrollment code", grant.name),
-                    );
+                    )?;
                     self.ok(id, ctx.now)
                 }
-                None => Answer::error(ErrorCode::Internal),
+                None => Ok(Answer::error(ErrorCode::Internal)),
             };
         }
         // one pending enrollment per key: a new one replaces the last,
         // which could otherwise make a second device with the same key
-        self.pending.retain(|_, p| p.key != request.key);
+        self.tx.delete_pending_of(&request.key)?;
         // anyone can start one: so many at once, and from one address
-        let from_ip = || {
-            self.pending
-                .values()
-                .filter(|p| matches!(p.kind, Kind::New { .. }) && p.ip == ctx.ip)
-                .count()
-        };
-        let new = || {
-            self.pending
-                .values()
-                .filter(|p| matches!(p.kind, Kind::New { .. }))
-                .count()
-        };
-        if (ctx.ip.is_some() && from_ip() >= MAX_PENDING_PER_IP) || new() >= MAX_PENDING {
+        let (new, from_ip) = self.tx.count_new_pending(ctx.ip)?;
+        if (ctx.ip.is_some() && from_ip >= MAX_PENDING_PER_IP) || new >= MAX_PENDING {
             crate::limited!(
                 log::Level::Warn,
                 ip:? = ctx.ip;
                 "too many pending enrollments: answering busy"
             );
-            return busy("too many enrollments in progress");
+            return Ok(busy("too many enrollments in progress"));
         }
         let id = random::<16>().to_vec();
         let url = self.sign_in_url(&id);
-        self.pending.insert(
-            id.clone(),
-            Pending {
+        self.tx.put_pending(
+            &id,
+            &Pending {
                 kind: Kind::New { name, platform },
                 key: request.key.clone(),
                 started: ctx.now,
@@ -758,11 +757,11 @@ impl<D: Directory> Server<D> {
                 sign_in: None,
                 tries: 0,
             },
-        );
-        Answer::Pending {
+        )?;
+        Ok(Answer::Pending {
             enrollment: id,
             url: Some(url),
-        }
+        })
     }
 
     fn sign_in_url(&self, enrollment: &[u8]) -> String {
@@ -773,72 +772,19 @@ impl<D: Directory> Server<D> {
         )
     }
 
-    /// What the sign-in page shows about a pending enrollment.
-    pub fn pending_info(&self, enrollment: &[u8], now: u64) -> Option<PendingInfo> {
-        let pending = self
-            .pending
-            .get(enrollment)
-            .filter(|p| now.saturating_sub(p.started) <= PENDING_LIFETIME)?;
-        let (name, platform, reauth_of) = match &pending.kind {
-            Kind::New { name, platform } => (name.clone(), platform.clone(), None),
-            Kind::Reauth(id) => {
-                let device = &self.devices[id];
-                (
-                    device.name.clone(),
-                    device.platform.clone(),
-                    device.user.clone(),
-                )
-            }
-        };
-        Some(PendingInfo {
-            name,
-            platform,
-            started: pending.started,
-            ip: pending.ip,
-            reauth_of,
-        })
-    }
-
-    /// A user signed in for a pending enrollment (whoever runs the server
-    /// checked that they may enroll): the hand-back code to show them.
-    pub fn signed_in(
-        &mut self,
-        enrollment: &[u8],
-        user: User,
-        now: u64,
-    ) -> Result<String, SignInError> {
-        let pending = self
-            .pending
-            .get_mut(enrollment)
-            .filter(|p| now.saturating_sub(p.started) <= PENDING_LIFETIME)
-            .ok_or(SignInError::Unknown)?;
-        if let Kind::Reauth(id) = &pending.kind
-            && self.devices[id].user.as_ref() != Some(&user.id)
-        {
-            return Err(SignInError::WrongUser);
-        }
-        let code = new_handback_code();
-        pending.sign_in = Some(SignIn {
-            user,
-            code: code.clone(),
-            expires: now + HANDBACK_LIFETIME,
-        });
-        Ok(code)
-    }
-
     fn collect(
         &mut self,
         request: &Request,
         enrollment: &[u8],
         code: Option<&str>,
         ctx: &Context,
-    ) -> Answer {
-        let Some(pending) = self
-            .pending
-            .get_mut(enrollment)
+    ) -> Result<Answer> {
+        let Some(mut pending) = self
+            .tx
+            .pending(enrollment)?
             .filter(|p| p.key == request.key)
         else {
-            return Answer::error(ErrorCode::Expired);
+            return Ok(Answer::error(ErrorCode::Expired));
         };
         let matches = match (&pending.sign_in, code) {
             (Some(sign_in), Some(code)) => sign_in.code == code && ctx.now <= sign_in.expires,
@@ -847,11 +793,12 @@ impl<D: Directory> Server<D> {
         if !matches {
             pending.tries += 1;
             if pending.tries >= HANDBACK_TRIES {
-                self.pending.remove(enrollment);
-                return Answer::error(ErrorCode::Expired);
+                self.tx.delete_pending(enrollment)?;
+                return Ok(Answer::error(ErrorCode::Expired));
             }
+            self.tx.put_pending(enrollment, &pending)?;
             let left = HANDBACK_TRIES - pending.tries;
-            return Answer::Error {
+            return Ok(Answer::Error {
                 error: ErrorCode::Code,
                 message: Some(format!(
                     "Wrong code: {left} {} left.",
@@ -859,23 +806,19 @@ impl<D: Directory> Server<D> {
                 )),
                 time: None,
                 retry_after: None,
-            };
+            });
         }
-        let pending = self.pending.remove(enrollment).unwrap();
+        self.tx.delete_pending(enrollment)?;
         let user = pending.sign_in.unwrap().user;
         match pending.kind {
             // a key is only ever used for one device
-            Kind::New { .. } if self.keys.contains_key(&pending.key.fingerprint()) => {
-                Answer::error(ErrorCode::Malformed)
+            Kind::New { .. } if self.tx.key_use(&pending.key.fingerprint())?.is_some() => {
+                Ok(Answer::error(ErrorCode::Malformed))
             }
             Kind::New { name, platform } => {
                 let user_id = user.id.clone();
                 // one user can't take all of the network's addresses
-                let devices = self
-                    .devices
-                    .values()
-                    .filter(|d| !d.removed && d.user.as_ref() == Some(&user_id))
-                    .count();
+                let devices = self.tx.count_user_devices(&user_id)?;
                 if devices >= MAX_DEVICES_PER_USER {
                     self.log(
                         ctx.now,
@@ -883,8 +826,8 @@ impl<D: Directory> Server<D> {
                             "{} can't enroll {name}: already {devices} devices",
                             user.display
                         ),
-                    );
-                    return Answer::Error {
+                    )?;
+                    return Ok(Answer::Error {
                         error: ErrorCode::Denied,
                         message: Some(format!(
                             "You have {devices} devices already, the most allowed: remove one \
@@ -892,7 +835,7 @@ impl<D: Directory> Server<D> {
                         )),
                         time: None,
                         retry_after: None,
-                    };
+                    });
                 }
                 let groups = user.groups.clone();
                 let Some(id) = self.create_device(
@@ -903,43 +846,45 @@ impl<D: Directory> Server<D> {
                     None,
                     pending.key,
                     ctx.now,
-                ) else {
-                    return Answer::error(ErrorCode::Internal);
+                )?
+                else {
+                    return Ok(Answer::error(ErrorCode::Internal));
                 };
                 self.log(
                     ctx.now,
                     format!("{} enrolled {name} ({platform})", user.display),
-                );
+                )?;
                 self.notify_user(
                     &user_id,
                     id,
                     format!("New device {name} ({platform}) joined your account"),
                     ctx.now,
-                );
+                )?;
                 self.ok(id, ctx.now)
             }
             Kind::Reauth(id) => {
-                let device = self.devices.get_mut(&id).unwrap();
+                let mut device = self.device(&id)?;
                 if device.removed || device.key != request.key {
-                    return Answer::error(ErrorCode::Expired);
+                    return Ok(Answer::error(ErrorCode::Expired));
                 }
                 device.reauth = false;
                 device.groups = user.groups;
                 device.dirty = true;
                 let name = device.name.clone();
+                self.tx.put_device(&id, &device)?;
                 self.log(
                     ctx.now,
                     format!("{} signed in again for {name}", user.display),
-                );
+                )?;
                 self.ok(id, ctx.now)
             }
         }
     }
 
     /// Tell a user's other devices, through their bundles.
-    fn notify_user(&mut self, user: &str, except: DeviceId, text: String, now: u64) {
-        for (id, device) in &mut self.devices {
-            if *id == except || device.removed || device.user.as_deref() != Some(user) {
+    fn notify_user(&mut self, user: &str, except: DeviceId, text: String, now: u64) -> Result<()> {
+        for (id, mut device) in self.tx.user_devices(user)? {
+            if id == except {
                 continue;
             }
             device.next_notice += 1;
@@ -951,41 +896,48 @@ impl<D: Directory> Server<D> {
             let excess = device.notices.len().saturating_sub(MAX_NOTICES);
             device.notices.drain(..excess);
             device.dirty = true;
+            self.tx.put_device(&id, &device)?;
         }
+        Ok(())
     }
 
     /// The device a request's key belongs to, if it's its current key.
     /// Otherwise the answer: unknown, or removed (a replaced key).
-    fn current(&mut self, request: &Request, ctx: &Context) -> Result<DeviceId, Answer> {
-        // the server's own node never asks: its keys are only in its
-        // process (and the server's state directory), so a request with
+    fn current(
+        &mut self,
+        request: &Request,
+        ctx: &Context,
+    ) -> Result<std::result::Result<DeviceId, Answer>> {
+        let key_use = self.tx.key_use(&request.key.fingerprint())?;
+        let id = match key_use {
+            None => return Ok(Err(Answer::error(ErrorCode::Unknown))),
+            Some(KeyUse::Current(id) | KeyUse::Replaced(id)) => id,
+        };
+        let device = self.device(&id)?;
+        // a replica's own node never asks: its keys are only in the
+        // replica's process (and its state directory), so a request with
         // one comes from wherever they leaked to, e.g. the lighthouse's
         // sandboxed node; it must not get certificates for keys of its own
-        if let Some(KeyUse::Current(id) | KeyUse::Replaced(id)) =
-            self.keys.get(&request.key.fingerprint()).copied()
-            && self.devices[&id].managed
-        {
+        if device.managed {
             crate::limited!(
                 log::Level::Warn,
-                device = self.devices[&id].name.as_str();
+                device = device.name.as_str();
                 "a request with a key of the server's own node: refused"
             );
-            return Err(Answer::error(ErrorCode::Denied));
+            return Ok(Err(Answer::error(ErrorCode::Denied)));
         }
-        match self.keys.get(&request.key.fingerprint()).copied() {
-            None => Err(Answer::error(ErrorCode::Unknown)),
-            Some(KeyUse::Current(id)) if self.devices[&id].removed => Err(self.removed(id, ctx)),
-            Some(KeyUse::Current(id)) => Ok(id),
-            Some(KeyUse::Replaced(id)) => {
+        match key_use.unwrap() {
+            KeyUse::Current(id) if device.removed => Ok(Err(self.removed(id, ctx)?)),
+            KeyUse::Current(id) => Ok(Ok(id)),
+            KeyUse::Replaced(id) => {
                 // a retry of the renewal that replaced it is fine
-                let device = &self.devices[&id];
                 if let (Body::Renew { new_key }, Some((old, new))) = (&request.body, device.renewal)
                     && old == request.key.fingerprint()
                     && new == new_key.fingerprint()
                     && device.key == *new_key
                     && !device.removed
                 {
-                    return Err(self.ok(id, ctx.now));
+                    return Ok(Err(self.ok(id, ctx.now)?));
                 }
                 // a removal needs a fresh request: one kept from before (or
                 // dated ahead by an interceptor's forged `time` error, see
@@ -1005,8 +957,8 @@ impl<D: Directory> Server<D> {
                         format!(
                             "an old key of {name} was used without a fresh challenge: asked for one"
                         ),
-                    );
-                    return Err(Answer::error(ErrorCode::Challenge));
+                    )?;
+                    return Ok(Err(Answer::error(ErrorCode::Challenge)));
                 }
                 if !device.removed {
                     let name = device.name.clone();
@@ -1019,8 +971,8 @@ impl<D: Directory> Server<D> {
                             hex(&request.key.fingerprint()),
                             ctx.ip.map_or("?".into(), |ip| ip.to_string())
                         ),
-                    );
-                    self.remove(id, ctx.now);
+                    )?;
+                    self.remove(id, ctx.now)?;
                     // the user's other devices tell them: it may be theft
                     if let Some(user) = user {
                         self.notify_user(
@@ -1032,10 +984,10 @@ impl<D: Directory> Server<D> {
                                  if it was yours"
                             ),
                             ctx.now,
-                        );
+                        )?;
                     }
                 }
-                Err(self.removed(id, ctx))
+                Ok(Err(self.removed(id, ctx)?))
             }
         }
     }
@@ -1048,99 +1000,101 @@ impl<D: Directory> Server<D> {
     /// anything else (another device, say, or a link someone sent) admits
     /// the user again, but no device that was told to sign in: a stolen
     /// one stays out.
-    fn check_user(&mut self, id: DeviceId, ctx: &Context) -> Option<Answer> {
-        let user = self.devices[&id].user.clone()?;
-        match self.directory.check(&user) {
-            Check::Allowed { groups } if !self.devices[&id].reauth => {
-                self.devices.get_mut(&id).unwrap().groups = groups;
-                None
-            }
-            Check::Allowed { .. } => Some(Answer::Reauth {
-                url: self.settings.url.clone(),
-            }),
-            Check::Reauth => {
-                self.require_reauth(&user, ctx.now);
-                Some(Answer::Reauth {
-                    url: self.settings.url.clone(),
-                })
-            }
-        }
-    }
-
-    /// `user` has to sign in again (the directory says so): on each of
-    /// their devices, now, not only on those that ask while it does.
-    pub fn require_reauth(&mut self, user: &str, now: u64) {
-        let mut names = Vec::new();
-        for device in self.devices.values_mut() {
-            if device.user.as_deref() == Some(user) && !device.removed && !device.reauth {
-                device.reauth = true;
-                names.push(device.name.clone());
-            }
-        }
-        for name in names {
-            self.log(now, format!("{name} has to sign in again"));
-        }
-    }
-
-    fn config(&mut self, request: &Request, serial: u64, ctx: &Context) -> Answer {
-        let id = match self.current(request, ctx) {
-            Ok(id) => id,
-            Err(answer) => return answer,
+    fn check_user(&mut self, id: DeviceId, ctx: &Context) -> Result<Option<Answer>> {
+        let mut device = self.device(&id)?;
+        let Some(user) = device.user.clone() else {
+            return Ok(None);
         };
-        if let Some(answer) = self.check_user(id, ctx) {
-            return answer;
+        match self.directory.check(&user) {
+            Check::Allowed { groups } if !device.reauth => {
+                if device.groups != groups {
+                    device.groups = groups;
+                    self.tx.put_device(&id, &device)?;
+                }
+                Ok(None)
+            }
+            Check::Allowed { .. } => Ok(Some(Answer::Reauth {
+                url: self.settings.url.clone(),
+            })),
+            Check::Reauth => {
+                self.require_reauth(&user, ctx.now)?;
+                Ok(Some(Answer::Reauth {
+                    url: self.settings.url.clone(),
+                }))
+            }
         }
-        let device = &self.devices[&id];
+    }
+
+    fn require_reauth(&mut self, user: &str, now: u64) -> Result<()> {
+        for (id, mut device) in self.tx.user_devices(user)? {
+            if !device.reauth {
+                device.reauth = true;
+                self.tx.put_device(&id, &device)?;
+                self.log(now, format!("{} has to sign in again", device.name))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn config(&mut self, request: &Request, serial: u64, ctx: &Context) -> Result<Answer> {
+        let id = match self.current(request, ctx)? {
+            Ok(id) => id,
+            Err(answer) => return Ok(answer),
+        };
+        if let Some(answer) = self.check_user(id, ctx)? {
+            return Ok(answer);
+        }
+        let device = self.device(&id)?;
         let current = device.bundle.as_ref().map_or(0, |b| b.bundle().serial);
         let stale = device.dirty
-            || device.generation != self.generation
+            || device.generation != self.tx.generation()?
             || device.bundle.as_ref().is_none_or(|b| {
                 let b = b.bundle();
                 ctx.now >= b.issued_at + (b.expires - b.issued_at) / 2
             });
         if serial == current && !stale {
-            return Answer::Unchanged;
+            return Ok(Answer::Unchanged);
         }
         self.ok(id, ctx.now)
     }
 
-    fn renew(&mut self, request: &Request, new_key: &PublicKey, ctx: &Context) -> Answer {
-        let id = match self.current(request, ctx) {
+    fn renew(&mut self, request: &Request, new_key: &PublicKey, ctx: &Context) -> Result<Answer> {
+        let id = match self.current(request, ctx)? {
             Ok(id) => id,
-            Err(answer) => return answer,
+            Err(answer) => return Ok(answer),
         };
-        if self.keys.contains_key(&new_key.fingerprint()) {
-            return Answer::error(ErrorCode::Malformed);
+        if self.tx.key_use(&new_key.fingerprint())?.is_some() {
+            return Ok(Answer::error(ErrorCode::Malformed));
         }
         // not before `renew_after` (allowing for the device's clock), as
         // devices do: otherwise one device could renew in a loop, and as
         // each removed device's keys go on the blocklist, grow everyone's
         // bundles beyond what devices accept
-        let renew_after = renew_after(&self.devices[&id].certificate);
+        let renew_after = renew_after(&self.device(&id)?.certificate);
         if ctx.now.saturating_add(MAX_CLOCK_SKEW) < renew_after {
-            return Answer::Error {
+            return Ok(Answer::Error {
                 error: ErrorCode::Busy,
                 message: Some("not time to renew yet".into()),
                 time: None,
                 retry_after: Some(renew_after - ctx.now),
-            };
+            });
         }
-        if let Some(answer) = self.check_user(id, ctx) {
-            return answer;
+        if let Some(answer) = self.check_user(id, ctx)? {
+            return Ok(answer);
         }
-        if !self.replace_key(id, new_key, ctx.now) {
-            return Answer::error(ErrorCode::Internal);
+        if !self.replace_key(id, new_key, ctx.now)? {
+            return Ok(Answer::error(ErrorCode::Internal));
         }
         self.ok(id, ctx.now)
     }
 
     /// Give device `id` a certificate for `new_key`, replacing its key;
     /// false if the certificate can't be issued (logged).
-    fn replace_key(&mut self, id: DeviceId, new_key: &PublicKey, now: u64) -> bool {
-        let device = &self.devices[&id];
+    fn replace_key(&mut self, id: DeviceId, new_key: &PublicKey, now: u64) -> Result<bool> {
+        let mut device = self.device(&id)?;
         let Some(certificate) = issue(
-            &self.ca,
-            &self.settings,
+            self.ca,
+            self.settings,
             &device.name,
             &device.addresses,
             &device.groups,
@@ -1148,10 +1102,9 @@ impl<D: Directory> Server<D> {
             now,
         ) else {
             let message = too_large(&device.name);
-            self.log(now, message);
-            return false;
+            self.log(now, message)?;
+            return Ok(false);
         };
-        let device = self.devices.get_mut(&id).unwrap();
         let old = device.key.fingerprint();
         device
             .keys
@@ -1165,120 +1118,27 @@ impl<D: Directory> Server<D> {
         device.renewal = Some((old, new_key.fingerprint()));
         device.renewed_at = Some(now);
         device.dirty = true;
-        self.keys.insert(old, KeyUse::Replaced(id));
-        self.keys.insert(new_key.fingerprint(), KeyUse::Current(id));
-        true
+        self.tx.put_device(&id, &device)?;
+        self.tx.set_key_use(&old, KeyUse::Replaced(id))?;
+        self.tx
+            .set_key_use(&new_key.fingerprint(), KeyUse::Current(id))?;
+        Ok(true)
     }
 
-    /// A device for the server's own node (its lighthouse), with `key`,
-    /// the first free addresses, and no groups. It's managed: the server
-    /// renews it itself (`renew_managed`), and refuses requests with its
-    /// keys. Every device gets a new bundle (with the node in it, once
-    /// it's in the settings, see `add_lighthouse`). None if there's no
-    /// free address, or the certificate can't be issued (logged).
-    pub fn create_managed(
-        &mut self,
-        name: &str,
-        platform: &str,
-        key: PublicKey,
-        now: u64,
-    ) -> Option<DeviceId> {
-        let id = self.create_device(
-            name.into(),
-            platform.into(),
-            None,
-            Vec::new(),
-            None,
-            key,
-            now,
-        )?;
-        self.devices.get_mut(&id).unwrap().managed = true;
-        self.generation += 1;
-        Some(id)
-    }
-
-    /// The server's own node (see `create_managed`), unless removed.
-    pub fn managed(&self) -> Option<DeviceId> {
-        self.devices
-            .iter()
-            .find(|(_, d)| d.managed && !d.removed)
-            .map(|(id, _)| *id)
-    }
-
-    /// Whether `id` is the server's own node.
-    pub fn is_managed(&self, id: &DeviceId) -> bool {
-        self.devices.get(id).is_some_and(|d| d.managed)
-    }
-
-    /// A managed device's current certificate.
-    pub fn certificate(&self, id: &DeviceId) -> Option<&Certificate> {
-        self.devices.get(id).map(|d| &d.certificate)
-    }
-
-    /// A new certificate for a managed device's `new_key`, whenever the
-    /// server likes (no `renew_after`): false if it can't be issued.
-    pub fn renew_managed(&mut self, id: DeviceId, new_key: &PublicKey, now: u64) -> bool {
-        if !self.is_managed(&id) || self.keys.contains_key(&new_key.fingerprint()) {
-            return false;
-        }
-        let renewed = self.replace_key(id, new_key, now);
-        if renewed {
-            let name = self.devices[&id].name.clone();
-            self.log(
-                now,
-                format!(
-                    "renewed {name} (the server's own), key {}",
-                    hex(&new_key.fingerprint())
-                ),
-            );
-        }
-        renewed
-    }
-
-    /// Add a lighthouse at `address` (and a relay, with `relay`), reached
-    /// at `endpoint`, to what bundles list: the server's own node.
-    pub fn add_lighthouse(
-        &mut self,
-        address: Ipv6Addr,
-        endpoint: String,
-        relay: bool,
-    ) -> Result<(), String> {
-        let settings = &mut self.settings;
-        if settings.hosts.iter().any(|(a, _)| *a == address) {
-            return Err(format!(
-                "hosts: the lighthouse's address {} is there already",
-                address.to_canonical()
-            ));
-        }
-        if !settings.lighthouses.contains(&address) {
-            settings.lighthouses.push(address);
-        }
-        if relay && !settings.relays.contains(&address) {
-            settings.relays.push(address);
-        }
-        settings.hosts.push((address, vec![endpoint]));
-        settings.check()
-    }
-
-    /// The CAs every bundle lists.
-    pub fn cas(&self) -> &[TrustAnchor] {
-        &self.settings.cas
-    }
-
-    fn reauth(&mut self, request: &Request, ctx: &Context) -> Answer {
-        let id = match self.current(request, ctx) {
+    fn reauth(&mut self, request: &Request, ctx: &Context) -> Result<Answer> {
+        let id = match self.current(request, ctx)? {
             Ok(id) => id,
-            Err(answer) => return answer,
+            Err(answer) => return Ok(answer),
         };
-        if self.devices[&id].user.is_none() {
-            return Answer::error(ErrorCode::Denied);
+        if self.device(&id)?.user.is_none() {
+            return Ok(Answer::error(ErrorCode::Denied));
         }
         let enrollment = random::<16>().to_vec();
         let url = self.sign_in_url(&enrollment);
-        self.pending.retain(|_, p| p.key != request.key);
-        self.pending.insert(
-            enrollment.clone(),
-            Pending {
+        self.tx.delete_pending_of(&request.key)?;
+        self.tx.put_pending(
+            &enrollment,
+            &Pending {
                 kind: Kind::Reauth(id),
                 key: request.key.clone(),
                 started: ctx.now,
@@ -1286,11 +1146,11 @@ impl<D: Directory> Server<D> {
                 sign_in: None,
                 tries: 0,
             },
-        );
-        Answer::Pending {
+        )?;
+        Ok(Answer::Pending {
             enrollment,
             url: Some(url),
-        }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1303,44 +1163,43 @@ impl<D: Directory> Server<D> {
         addresses: Option<Vec<Prefix>>,
         key: PublicKey,
         now: u64,
-    ) -> Option<DeviceId> {
+    ) -> Result<Option<DeviceId>> {
         let addresses = match addresses {
             // fixed by an enrollment code: unless a device has one already
             Some(addresses) => {
-                if let Some(addr) = self.in_use(&addresses, now, false) {
+                if let Some(addr) = self.in_use(&addresses, now, false)? {
                     self.log(
                         now,
                         format!("{name} can't enroll: its address {addr} is taken"),
-                    );
-                    return None;
+                    )?;
+                    return Ok(None);
                 }
                 addresses
             }
             None => {
-                let Some(addresses) = self.allocate(now) else {
-                    self.log(now, format!("no free address for {name}"));
-                    return None;
+                let Some(addresses) = self.allocate(now)? else {
+                    self.log(now, format!("no free address for {name}"))?;
+                    return Ok(None);
                 };
                 addresses
             }
         };
         if !valid_addresses(&addresses) {
-            return None;
+            return Ok(None);
         }
         let Some(certificate) = issue(
-            &self.ca,
-            &self.settings,
+            self.ca,
+            self.settings,
             &name,
             &addresses,
             &groups,
             &key,
             now,
         ) else {
-            self.log(now, too_large(&name));
-            return None;
+            self.log(now, too_large(&name))?;
+            return Ok(None);
         };
         let id = random::<16>();
-        self.keys.insert(key.fingerprint(), KeyUse::Current(id));
         // what an audit needs to match the device to the network
         let listed: Vec<String> = addresses.iter().map(ToString::to_string).collect();
         self.log(
@@ -1351,127 +1210,122 @@ impl<D: Directory> Server<D> {
                 hex(&key.fingerprint()),
                 listed.join(",")
             ),
-        );
-        self.devices.insert(
-            id,
-            Device {
-                name,
-                platform,
-                user,
-                addresses,
-                groups,
-                keys: vec![(key.fingerprint(), certificate.tbs().not_after)],
-                key,
-                certificate,
-                renewal: None,
-                renewed_at: None,
-                bundle: None,
-                generation: self.generation,
-                dirty: true,
-                notices: Vec::new(),
-                next_notice: 0,
-                removed: false,
-                reauth: false,
-                managed: false,
-            },
-        );
-        Some(id)
+        )?;
+        let device = Device {
+            name,
+            platform,
+            user,
+            addresses,
+            groups,
+            keys: vec![(key.fingerprint(), certificate.tbs().not_after)],
+            key,
+            certificate,
+            renewal: None,
+            renewed_at: None,
+            bundle: None,
+            generation: self.tx.generation()?,
+            dirty: true,
+            notices: Vec::new(),
+            next_notice: 0,
+            removed: false,
+            reauth: false,
+            managed: false,
+            replica: None,
+            endpoint: None,
+            relay: false,
+        };
+        // the device first: its keys refer to it
+        self.tx.put_device(&id, &device)?;
+        self.tx
+            .set_key_use(&device.key.fingerprint(), KeyUse::Current(id))?;
+        Ok(Some(id))
     }
 
     /// The addresses devices have, and with `codes`, those unexpired
     /// enrollment codes fix. A removed device's addresses become free once
     /// its last certificate expired: nobody accepts them anymore.
-    fn taken(&self, now: u64, codes: bool) -> std::collections::HashSet<IpAddr> {
-        let devices = self
-            .devices
-            .values()
+    fn taken(&self, now: u64, codes: bool) -> Result<HashSet<IpAddr>> {
+        let mut taken: HashSet<IpAddr> = self
+            .tx
+            .holders()?
+            .into_iter()
             .filter(|d| !d.removed || d.keys.iter().any(|&(_, until)| until >= now))
-            .flat_map(|d| d.addresses.iter().map(|a| a.addr()));
-        let codes = self
-            .codes
-            .values()
-            .filter(|g| codes && now <= g.expires)
-            .flat_map(|g| g.addresses.iter().flatten().map(|a| a.addr()));
-        devices.chain(codes).collect()
+            .flat_map(|d| d.addresses.into_iter().map(|a| a.addr()))
+            .collect();
+        if codes {
+            taken.extend(self.tx.code_addresses(now)?.iter().map(|a| a.addr()));
+        }
+        Ok(taken)
     }
 
-    /// The first of `addresses` that's taken (see `taken`), if any.
-    pub fn in_use(&self, addresses: &[Prefix], now: u64, codes: bool) -> Option<IpAddr> {
-        let taken = self.taken(now, codes);
-        addresses
+    fn in_use(&self, addresses: &[Prefix], now: u64, codes: bool) -> Result<Option<IpAddr>> {
+        let taken = self.taken(now, codes)?;
+        Ok(addresses
             .iter()
             .map(|a| a.addr())
-            .find(|a| taken.contains(a))
+            .find(|a| taken.contains(a)))
     }
 
     /// One free address in each network: none a device has or an
     /// enrollment code fixes (see `taken`), nor one the settings name.
-    fn allocate(&self, now: u64) -> Option<Vec<Prefix>> {
-        let taken = self.taken(now, true);
-        self.settings
+    fn allocate(&self, now: u64) -> Result<Option<Vec<Prefix>>> {
+        let taken = self.taken(now, true)?;
+        let settings = self.settings;
+        let known = |addr: IpAddr| {
+            let mapped = crate::util::prefix::to_mapped(addr);
+            settings.lighthouses.contains(&mapped)
+                || settings.relays.contains(&mapped)
+                || settings.hosts.iter().any(|(a, _)| *a == mapped)
+                || settings.reserved.iter().any(|r| r.contains(addr))
+        };
+        Ok(settings
             .networks
             .iter()
             .map(|network| {
-                let settings = &self.settings;
-                let known = |addr: IpAddr| {
-                    let mapped = crate::util::prefix::to_mapped(addr);
-                    settings.lighthouses.contains(&mapped)
-                        || settings.relays.contains(&mapped)
-                        || settings.hosts.iter().any(|(a, _)| *a == mapped)
-                        || settings.reserved.iter().any(|r| r.contains(addr))
-                };
                 let addr = hosts(*network).find(|&addr| !known(addr) && !taken.contains(&addr))?;
                 Prefix::new(addr, network.len())
             })
             .collect::<Option<Vec<_>>>()
-            .filter(|a| !a.is_empty())
+            .filter(|a| !a.is_empty()))
     }
 
-    /// Remove a device: no more renewals, its keys on everyone's blocklist.
-    pub fn remove(&mut self, id: DeviceId, now: u64) {
-        if let Some(device) = self.devices.get_mut(&id)
+    fn remove(&mut self, id: DeviceId, now: u64) -> Result<()> {
+        if let Some(mut device) = self.tx.device(&id)?
             && !device.removed
         {
             device.removed = true;
-            self.generation += 1;
-            let name = device.name.clone();
-            self.log(now, format!("removed {name}"));
+            self.tx.put_device(&id, &device)?;
+            self.tx.bump_generation()?;
+            self.log(now, format!("removed {}", device.name))?;
         }
+        Ok(())
     }
 
-    /// The devices, for the admin: ID, name, user, removed.
-    pub fn devices(&self) -> impl Iterator<Item = (&DeviceId, &str, Option<&str>, bool)> {
-        self.devices
-            .iter()
-            .map(|(id, d)| (id, d.name.as_str(), d.user.as_deref(), d.removed))
-    }
-
-    fn removed(&mut self, id: DeviceId, ctx: &Context) -> Answer {
-        match self.bundle(id, ctx.now) {
+    fn removed(&mut self, id: DeviceId, ctx: &Context) -> Result<Answer> {
+        Ok(match self.bundle(id, ctx.now)? {
             Some(bundle) => Answer::Removed {
                 bundle: bundle.as_bytes().to_vec(),
             },
             None => Answer::error(ErrorCode::Internal),
-        }
+        })
     }
 
     /// An answer with the device's bundle, Internal if it can't be issued.
-    fn ok(&mut self, id: DeviceId, now: u64) -> Answer {
-        match self.bundle(id, now) {
+    fn ok(&mut self, id: DeviceId, now: u64) -> Result<Answer> {
+        Ok(match self.bundle(id, now)? {
             Some(bundle) => Answer::Ok {
                 bundle: bundle.as_bytes().to_vec(),
             },
             None => Answer::error(ErrorCode::Internal),
-        }
+        })
     }
 
     /// The device's bundle: the current one if it's up to date, otherwise
     /// a new one. None if it would be beyond the limits devices accept
     /// (logged once until a bundle can be issued again).
-    fn bundle(&mut self, id: DeviceId, now: u64) -> Option<SignedBundle> {
-        let blocked = self.blocklist(now);
-        let generation = self.generation;
-        let device = self.devices.get_mut(&id).unwrap();
+    fn bundle(&mut self, id: DeviceId, now: u64) -> Result<Option<SignedBundle>> {
+        let generation = self.tx.generation()?;
+        let mut device = self.device(&id)?;
         if let Some(bundle) = &device.bundle {
             let b = bundle.bundle();
             let fresh = now < b.issued_at + (b.expires - b.issued_at) / 2;
@@ -1479,17 +1333,19 @@ impl<D: Directory> Server<D> {
             if (fresh && !device.dirty && device.generation == generation && !device.removed)
                 || removal_sent
             {
-                return Some(bundle.clone());
+                return Ok(Some(bundle.clone()));
             }
         }
+        let blocked = self.blocklist(now)?;
+        let (lighthouses, relays, hosts) = self.lighthouses()?;
         let serial = device.bundle.as_ref().map_or(1, |b| b.bundle().serial + 1);
         let network = (!device.removed).then(|| Network {
             certificate: device.certificate.clone(),
             cas: self.settings.cas.clone(),
             blocked,
-            lighthouses: self.settings.lighthouses.clone(),
-            relays: self.settings.relays.clone(),
-            hosts: self.settings.hosts.clone(),
+            lighthouses,
+            relays,
+            hosts,
             dns_forward: self.settings.dns_forward.clone(),
             renew_after: renew_after(&device.certificate),
             poll_interval: self.settings.poll_interval,
@@ -1504,14 +1360,14 @@ impl<D: Directory> Server<D> {
                 network,
                 notices: device.notices.clone(),
             },
-            &self.ca,
+            self.ca,
         );
         let bundle = match bundle {
             Ok(bundle) => bundle,
             Err(_) => {
-                if !self.too_large {
-                    self.too_large = true;
-                    let blocked = self.blocklist(now).len();
+                if !*self.too_large {
+                    *self.too_large = true;
+                    let blocked = self.blocklist(now)?.len();
                     self.log(
                         now,
                         format!(
@@ -1519,34 +1375,53 @@ impl<D: Directory> Server<D> {
                              limits ({blocked} blocklist entries)",
                             MAX_BUNDLE >> 10
                         ),
-                    );
+                    )?;
                 }
-                return None;
+                return Ok(None);
             }
         };
-        self.too_large = false;
-        let device = self.devices.get_mut(&id).unwrap();
+        *self.too_large = false;
         device.bundle = Some(bundle.clone());
         device.generation = generation;
         device.dirty = false;
-        Some(bundle)
+        self.tx.put_device(&id, &device)?;
+        Ok(Some(bundle))
+    }
+
+    /// The lighthouses, relays and hosts bundles list: the configured
+    /// ones, and every replica's own node.
+    #[allow(clippy::type_complexity)]
+    fn lighthouses(&self) -> Result<(Vec<Ipv6Addr>, Vec<Ipv6Addr>, Vec<(Ipv6Addr, Vec<String>)>)> {
+        let mut lighthouses = self.settings.lighthouses.clone();
+        let mut relays = self.settings.relays.clone();
+        let mut hosts = self.settings.hosts.clone();
+        for (_, node) in self.tx.managed()? {
+            let address = crate::util::prefix::to_mapped(node.addresses[0].addr());
+            lighthouses.push(address);
+            if node.relay {
+                relays.push(address);
+            }
+            if let Some(endpoint) = node.endpoint {
+                hosts.retain(|(a, _)| *a != address);
+                hosts.push((address, vec![endpoint]));
+            }
+        }
+        Ok((lighthouses, relays, hosts))
     }
 
     /// The configured entries, and the keys of removed devices whose
     /// certificates haven't expired yet.
-    pub fn blocklist(&self, now: u64) -> Vec<BlockedEntry> {
+    fn blocklist(&self, now: u64) -> Result<Vec<BlockedEntry>> {
         let mut entries = self.settings.blocked.clone();
-        for device in self.devices.values().filter(|d| d.removed) {
-            for &(fingerprint, not_after) in &device.keys {
-                if not_after >= now {
-                    entries.push(BlockedEntry {
-                        what: Blocked::Key(fingerprint),
-                        not_after: Some(not_after),
-                    });
-                }
+        for (fingerprint, not_after) in self.tx.removed_keys()? {
+            if not_after >= now {
+                entries.push(BlockedEntry {
+                    what: Blocked::Key(fingerprint),
+                    not_after: Some(not_after),
+                });
             }
         }
-        entries
+        Ok(entries)
     }
 }
 
@@ -1644,11 +1519,6 @@ mod tests {
         server_with(SigningKey::generate())
     }
 
-    impl Server<Fake> {
-        fn ca_copy(&self) -> SigningKey {
-            SigningKey::from_seeds(self.ca.public_key().algorithm(), self.ca.seeds()).unwrap()
-        }
-    }
 
     fn server_with(ca: SigningKey) -> (Server<Fake>, TrustAnchor) {
         let anchor = TrustAnchor {
@@ -1671,7 +1541,10 @@ mod tests {
             blocked: vec![],
             dns_forward: Vec::new(),
         };
-        (Server::new(settings, ca, Fake(true)), anchor)
+        (
+            Server::new(settings, ca, Fake(true), Store::memory()).unwrap(),
+            anchor,
+        )
     }
 
     fn ctx(now: u64) -> Context {
@@ -1771,7 +1644,7 @@ mod tests {
         };
         let first = start(&mut server, 100);
         let second = start(&mut server, 101);
-        assert!(server.pending_info(&first, 102).is_none());
+        assert!(server.pending_info(&first, 102).unwrap().is_none());
         let code = server.signed_in(&second, user("alice"), 103).unwrap();
         let answer = send(
             &mut server,
@@ -1805,12 +1678,14 @@ mod tests {
         );
         // others still can, and alice once she removed one
         enroll(&mut server, &SigningKey::generate(), "bob");
-        let id = *server
+        let id = server
             .devices()
-            .find(|(_, _, user, _)| *user == Some("alice"))
             .unwrap()
-            .0;
-        server.remove(id, 130);
+            .into_iter()
+            .find(|d| d.user.as_deref() == Some("alice"))
+            .unwrap()
+            .id;
+        server.remove(id, 130).unwrap();
         enroll(&mut server, &SigningKey::generate(), "alice");
     }
 
@@ -1830,8 +1705,8 @@ mod tests {
                 .address()
         };
         let first = enroll(&mut server, &SigningKey::generate(), "alice");
-        let id = *server.devices().next().unwrap().0;
-        server.remove(id, 130);
+        let id = server.devices().unwrap()[0].id;
+        server.remove(id, 130).unwrap();
         // still valid (certificates live 400 s here): another address
         let Answer::Ok { bundle } = enroll_at(&mut server, &SigningKey::generate(), "bob", 200)
         else {
@@ -1964,12 +1839,14 @@ mod tests {
     #[test]
     fn enrolls_with_a_code() {
         let (mut server, anchor) = server();
-        let code = server.create_code(Grant {
-            name: "printer".into(),
-            groups: vec!["devices".into()],
-            addresses: Some(vec!["fd00::99/64".parse().unwrap()]),
-            expires: 1000,
-        });
+        let code = server
+            .create_code(Grant {
+                name: "printer".into(),
+                groups: vec!["devices".into()],
+                addresses: Some(vec!["fd00::99/64".parse().unwrap()]),
+                expires: 1000,
+            })
+            .unwrap();
         let key = SigningKey::generate();
         let body = |code: &str| Body::Enroll {
             name: "x".into(),
@@ -1992,44 +1869,80 @@ mod tests {
         );
     }
 
-    /// The server's own node: the first free addresses (fd00::1 is a
-    /// configured lighthouse), no groups, in every bundle once added,
-    /// renewed by the server alone, and kept over a restart.
+    /// A replica's own node: the first free addresses (fd00::1 is a
+    /// configured lighthouse), no groups, in every bundle, renewed by the
+    /// server alone; every replica's is listed.
     #[test]
-    fn managed_node() {
+    fn managed_nodes() {
         let (mut server, _) = server();
         let device = SigningKey::generate();
         let before = enroll(&mut server, &device, "u1");
         let key = SigningKey::generate();
+        let node = |replica: &str, endpoint: &str, relay| ManagedNode {
+            replica: replica.into(),
+            endpoint: endpoint.into(),
+            relay,
+        };
         let id = server
-            .create_managed("lighthouse", "own", key.public_key().clone(), 200)
+            .create_managed(
+                "lighthouse",
+                "own",
+                &node("a", "lh1.example.com:4242", true),
+                key.public_key().clone(),
+                200,
+            )
+            .unwrap()
             .unwrap();
-        assert_eq!(server.managed(), Some(id));
-        let tbs = server.certificate(&id).unwrap().tbs().clone();
+        assert_eq!(server.managed("a").unwrap(), Some(id));
+        assert_eq!(server.managed("b").unwrap(), None);
+        let tbs = server.certificate(&id).unwrap().unwrap().tbs().clone();
         assert_eq!(tbs.addresses[0].to_string(), "fd00::3/64");
         assert_eq!(tbs.addresses[1].to_string(), "10.0.0.2/24");
         assert!(tbs.groups.is_empty());
         let address = to_mapped(tbs.addresses[0].addr());
-        server
-            .add_lighthouse(address, "weft.example.com:4242".into(), true)
+        let other_key = SigningKey::generate();
+        let other = server
+            .create_managed(
+                "lighthouse",
+                "own",
+                &node("b", "lh2.example.com:4242", false),
+                other_key.public_key().clone(),
+                200,
+            )
+            .unwrap()
             .unwrap();
-        // once more: the hosts entry is there
-        assert!(server.add_lighthouse(address, "x:1".into(), false).is_err());
-        // the devices' next poll gets it (a new generation)
-        let serial = before.bundle().serial;
-        let Answer::Ok { bundle } = send(&mut server, &device, None, Body::Config { serial }, 300)
-        else {
-            panic!()
+        let other_address =
+            to_mapped(server.certificate(&other).unwrap().unwrap().tbs().addresses[0].addr());
+        // the devices' next poll gets both (a new generation)
+        let config = |server: &mut Server<Fake>, serial, t| {
+            let Answer::Ok { bundle } = send(server, &device, None, Body::Config { serial }, t)
+            else {
+                panic!()
+            };
+            SignedBundle::decode(&bundle).unwrap()
         };
-        let bundle = SignedBundle::decode(&bundle).unwrap();
+        let bundle = config(&mut server, before.bundle().serial, 300);
         let network = bundle.bundle().network.as_ref().unwrap();
         assert!(network.lighthouses.contains(&address));
+        assert!(network.lighthouses.contains(&other_address));
         assert_eq!(network.relays, vec![address]);
         assert!(
             network
                 .hosts
                 .iter()
-                .any(|(a, e)| *a == address && e == &["weft.example.com:4242".to_string()])
+                .any(|(a, e)| *a == address && e == &["lh1.example.com:4242".to_string()])
+        );
+        // a changed endpoint: again a new bundle
+        server
+            .set_managed(other, &node("b", "lh3.example.com:4242", false))
+            .unwrap();
+        let bundle = config(&mut server, bundle.bundle().serial, 301);
+        let network = bundle.bundle().network.as_ref().unwrap();
+        assert!(
+            network
+                .hosts
+                .iter()
+                .any(|(a, e)| *a == other_address && e == &["lh3.example.com:4242".to_string()])
         );
         // its keys get nothing over the protocol, not even a renewal
         let new = SigningKey::generate();
@@ -2050,38 +1963,34 @@ mod tests {
             Answer::error(ErrorCode::Denied)
         );
         // the server renews it whenever it likes, never to a known key
-        assert!(!server.renew_managed(id, device.public_key(), 400));
-        assert!(server.renew_managed(id, new.public_key(), 400));
-        assert_eq!(
-            server.certificate(&id).unwrap().tbs().public_key,
-            *new.public_key()
-        );
-        assert_eq!(
-            server.certificate(&id).unwrap().tbs().addresses,
-            tbs.addresses
-        );
+        assert!(!server.renew_managed(id, device.public_key(), 400).unwrap());
+        assert!(server.renew_managed(id, new.public_key(), 400).unwrap());
+        let renewed = server.certificate(&id).unwrap().unwrap();
+        assert_eq!(renewed.tbs().public_key, *new.public_key());
+        assert_eq!(renewed.tbs().addresses, tbs.addresses);
         // the old key is refused too, and removes nothing
         assert_eq!(
             send(&mut server, &key, None, Body::Config { serial: 0 }, 401),
             Answer::error(ErrorCode::Denied)
         );
-        assert_eq!(server.managed(), Some(id));
+        assert_eq!(server.managed("a").unwrap(), Some(id));
         // not for other devices
-        let device_id = *server.devices().find(|(i, ..)| **i != id).unwrap().0;
-        assert!(!server.is_managed(&device_id));
-        assert!(!server.renew_managed(device_id, SigningKey::generate().public_key(), 400));
-
-        let (mut restored, _) = server_with(server.ca_copy());
-        restored.restore(&server.save()).unwrap();
-        assert_eq!(restored.managed(), Some(id));
-        assert_eq!(
-            send(&mut restored, &new, None, Body::Config { serial: 0 }, 402),
-            Answer::error(ErrorCode::Denied)
+        let device_id = server
+            .devices()
+            .unwrap()
+            .iter()
+            .find(|d| !d.managed)
+            .unwrap()
+            .id;
+        assert!(
+            !server
+                .renew_managed(device_id, SigningKey::generate().public_key(), 400)
+                .unwrap()
         );
-        // removed: no longer the server's node, its keys blocked
-        restored.remove(id, 403);
-        assert_eq!(restored.managed(), None);
-        let blocked = restored.blocklist(403);
+        // removed: no longer the replica's node, its keys blocked
+        server.remove(id, 403).unwrap();
+        assert_eq!(server.managed("a").unwrap(), None);
+        let blocked = server.blocklist(403).unwrap();
         assert!(
             blocked
                 .iter()
@@ -2094,12 +2003,14 @@ mod tests {
     #[test]
     fn too_large_certificates_are_refused() {
         let (mut server, _) = server();
-        let code = server.create_code(Grant {
-            name: "printer".into(),
-            groups: (0..3000).map(|i| format!("group-{i:04}")).collect(),
-            addresses: None,
-            expires: 1000,
-        });
+        let code = server
+            .create_code(Grant {
+                name: "printer".into(),
+                groups: (0..3000).map(|i| format!("group-{i:04}")).collect(),
+                addresses: None,
+                expires: 1000,
+            })
+            .unwrap();
         let body = Body::Enroll {
             name: "x".into(),
             platform: "linux".into(),
@@ -2110,7 +2021,7 @@ mod tests {
             send(&mut server, &key, None, body, 100),
             Answer::error(ErrorCode::Internal)
         );
-        let (_, last) = server.audit().last().unwrap();
+        let (_, last) = server.audit().pop().unwrap();
         assert!(last.contains("larger than 32 KiB"), "{last}");
     }
 
@@ -2121,26 +2032,35 @@ mod tests {
     fn fixed_addresses_dont_collide() {
         let (mut server, _) = server();
         enroll(&mut server, &SigningKey::generate(), "alice");
-        let alice: Vec<Prefix> = server.devices.values().next().unwrap().addresses.clone();
+        let alice: Vec<Prefix> = server.with_tx(|tx| tx.devices())[0].1.addresses.clone();
         assert_eq!(alice[0].to_string(), "fd00::2/64");
         let fixed: Vec<Prefix> = vec![
             "fd00::3/64".parse().unwrap(),
             "10.0.0.2/24".parse().unwrap(),
         ];
-        server.create_code(Grant {
-            name: "printer".into(),
-            groups: vec![],
-            addresses: Some(fixed.clone()),
-            expires: 1000,
-        });
-        assert_eq!(server.in_use(&fixed, 100, true), Some(fixed[0].addr()));
-        assert_eq!(server.in_use(&fixed, 100, false), None);
-        assert_eq!(server.in_use(&alice, 100, false), Some(alice[0].addr()));
+        server
+            .create_code(Grant {
+                name: "printer".into(),
+                groups: vec![],
+                addresses: Some(fixed.clone()),
+                expires: 1000,
+            })
+            .unwrap();
+        assert_eq!(
+            server.in_use(&fixed, 100, true).unwrap(),
+            Some(fixed[0].addr())
+        );
+        assert_eq!(server.in_use(&fixed, 100, false).unwrap(), None);
+        assert_eq!(
+            server.in_use(&alice, 100, false).unwrap(),
+            Some(alice[0].addr())
+        );
         // the next allocation skips the code's addresses
         enroll(&mut server, &SigningKey::generate(), "bob");
         let bob = server
-            .devices
-            .values()
+            .with_tx(|tx| tx.devices())
+            .into_iter()
+            .map(|(_, d)| d)
             .find(|d| d.user.as_deref() == Some("bob"))
             .unwrap();
         assert!(
@@ -2149,12 +2069,14 @@ mod tests {
                 .all(|a| !fixed.iter().any(|f| f.addr() == a.addr()))
         );
         // a code fixing alice's address: nothing enrolls, the code stays
-        let code = server.create_code(Grant {
-            name: "clash".into(),
-            groups: vec![],
-            addresses: Some(alice.clone()),
-            expires: 1000,
-        });
+        let code = server
+            .create_code(Grant {
+                name: "clash".into(),
+                groups: vec![],
+                addresses: Some(alice.clone()),
+                expires: 1000,
+            })
+            .unwrap();
         let body = || Body::Enroll {
             name: "x".into(),
             platform: "linux".into(),
@@ -2166,7 +2088,7 @@ mod tests {
                 Answer::error(ErrorCode::Internal)
             );
         }
-        let (_, last) = server.audit().last().unwrap();
+        let (_, last) = server.audit().pop().unwrap();
         assert!(last.contains("is taken"), "{last}");
     }
 
@@ -2184,7 +2106,11 @@ mod tests {
             send(&mut server, &SigningKey::generate(), None, body, 100),
             Answer::Pending { .. }
         ));
-        let Kind::New { name, platform } = &server.pending.values().next().unwrap().kind else {
+        let pending = server.with_tx(|tx| {
+            let ids: Vec<Vec<u8>> = tx.pending_ids()?;
+            tx.pending(&ids[0])
+        });
+        let Kind::New { name, platform } = &pending.unwrap().kind else {
             panic!()
         };
         assert_eq!((name.as_str(), platform.as_str()), ("laptop[2J", "linux"));
@@ -2226,8 +2152,8 @@ mod tests {
             "{answer:?}"
         );
         // only the pending ones' nonces are kept
-        let kept = |server: &Server<_>| server.nonces.values().map(Vec::len).sum::<usize>();
-        assert_eq!(kept(&server), MAX_PENDING_PER_IP);
+        let kept = |server: &mut Server<_>| server.with_tx(|tx| tx.count_nonces());
+        assert_eq!(kept(&mut server), MAX_PENDING_PER_IP);
         send(
             &mut server,
             &SigningKey::generate(),
@@ -2235,7 +2161,7 @@ mod tests {
             Body::Config { serial: 1 },
             100,
         );
-        assert_eq!(kept(&server), MAX_PENDING_PER_IP);
+        assert_eq!(kept(&mut server), MAX_PENDING_PER_IP);
         // from another address it works, and once they expired, again
         let other = Context {
             now: 100,
@@ -2333,8 +2259,8 @@ mod tests {
                 not_after: Some(u64::MAX / 2),
             }
         });
-        server.settings.blocked.extend(entries);
-        server.generation += 1;
+        server.settings_mut().blocked.extend(entries);
+        server.with_tx(|tx| tx.bump_generation());
         let logged = server.audit().len();
         for serial in [1, 1] {
             assert_eq!(
@@ -2343,7 +2269,7 @@ mod tests {
             );
         }
         assert_eq!(server.audit().len(), logged + 1);
-        let (_, last) = server.audit().last().unwrap();
+        let (_, last) = server.audit().pop().unwrap();
         assert!(last.contains("30000 blocklist entries"), "{last}");
         server.settings.blocked.truncate(10);
         let answer = send(&mut server, &key, None, Body::Config { serial: 1 }, 140);
@@ -2395,9 +2321,9 @@ mod tests {
             assert!(matches!(answer, Answer::Ok { .. }), "{answer:?}");
             key = new_key;
         }
-        let id = *server.devices().next().unwrap().0;
-        server.remove(id, 210);
-        let blocked = server.blocklist(210);
+        let id = server.devices().unwrap()[0].id;
+        server.remove(id, 210).unwrap();
+        let blocked = server.blocklist(210).unwrap();
         assert_eq!(blocked.len(), MAX_KEYS_PER_DEVICE);
         let newest = Blocked::Key(key.public_key().fingerprint());
         assert!(blocked.iter().any(|b| b.what == newest));
@@ -2456,7 +2382,7 @@ mod tests {
         ));
         assert!(server.audit().iter().any(|(_, t)| t.contains("old key")));
         // alice hears of it on her other device
-        assert!(server.devices.values().any(|d| {
+        assert!(server.with_tx(|tx| tx.devices()).iter().any(|(_, d)| {
             !d.removed
                 && d.notices
                     .iter()
@@ -2565,7 +2491,7 @@ mod tests {
             ),
             "{answer:?}"
         );
-        assert!(!server.devices.values().next().unwrap().removed);
+        assert!(!server.devices().unwrap()[0].removed);
     }
 
     #[test]
@@ -2773,9 +2699,25 @@ mod tests {
         assert_eq!(v6, ["fd00::1".parse::<IpAddr>().unwrap()]);
     }
 
+    /// Everything is in the database: another server on it (a restart,
+    /// or another replica) carries on, with renewal retries and old keys.
     #[test]
-    fn save_and_restore() {
-        let (mut server, _) = server();
+    fn another_server_on_the_same_database() {
+        let dir = std::env::temp_dir().join(format!("weft-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("server.db");
+        let ca = SigningKey::generate();
+        let open = |ca: &SigningKey| {
+            let (memory, anchor) = server_with(
+                SigningKey::from_seeds(ca.public_key().algorithm(), ca.seeds()).unwrap(),
+            );
+            let settings = memory.settings;
+            let server =
+                Server::new(settings, memory.ca, Fake(true), Store::open(&path).unwrap()).unwrap();
+            (server, anchor)
+        };
+        let (mut server, _) = open(&ca);
         let key = SigningKey::generate();
         enroll(&mut server, &key, "alice");
         let new_key = SigningKey::generate();
@@ -2786,47 +2728,38 @@ mod tests {
             send(&mut server, &key, Some(&new_key), renew.clone(), 200),
             Answer::Ok { .. }
         ));
-        server.create_code(Grant {
-            name: "printer".into(),
-            groups: vec![],
-            addresses: Some(vec!["fd00::99/64".parse().unwrap()]),
-            expires: 1000,
-        });
-        let saved = server.save();
-        let (mut restored, _) = server_with(server.ca_copy());
-        restored.restore(&saved).unwrap();
-        assert_eq!(restored.save(), saved);
-        // a device's own reauth flag survives a restart
-        server.devices.values_mut().next().unwrap().reauth = true;
-        let (mut again, _) = server_with(server.ca_copy());
-        again.restore(&server.save()).unwrap();
-        assert!(again.devices.values().next().unwrap().reauth);
-        // a v0.2.2 state (`reauth` only) starts without it
-        let mut legacy = Value::decode(&server.save()).unwrap().into_owned();
-        let Value::Map(top) = &mut legacy else {
-            panic!()
-        };
-        for (k, v) in top.iter_mut() {
-            if *k != Value::from("devices") {
-                continue;
-            }
-            let Value::Array(devices) = v else { panic!() };
-            for device in devices {
-                let Value::Map(fields) = device else { panic!() };
-                fields.retain(|(k, _)| *k != Value::from("device_reauth"));
-            }
-        }
-        let (mut old, _) = server_with(server.ca_copy());
-        old.restore(&legacy.encode()).unwrap();
-        assert!(!old.devices.values().next().unwrap().reauth);
-        // the retry still works, and the old key is still recognized
+        server
+            .create_code(Grant {
+                name: "printer".into(),
+                groups: vec![],
+                addresses: Some(vec!["fd00::99/64".parse().unwrap()]),
+                expires: 1000,
+            })
+            .unwrap();
+        // a second server at the same time: it sees everything at once
+        let (mut other, _) = open(&ca);
+        assert_eq!(other.devices().unwrap().len(), 1);
+        assert_eq!(
+            other
+                .in_use(&["fd00::99/64".parse().unwrap()], 300, true)
+                .unwrap(),
+            Some("fd00::99".parse().unwrap())
+        );
+        // the retry still works there, and the old key is still known
         assert!(matches!(
-            send(&mut restored, &key, Some(&new_key), renew, 201),
+            send(&mut other, &key, Some(&new_key), renew, 201),
             Answer::Ok { .. }
         ));
+        // challenges are the same everywhere: one from the first server
+        // counts on the second
         assert!(matches!(
-            send(&mut restored, &key, None, Body::Config { serial: 1 }, 202),
+            send(&mut other, &key, None, Body::Config { serial: 1 }, 202),
             Answer::Removed { .. }
         ));
+        drop((server, other));
+        let (mut restarted, _) = open(&ca);
+        assert!(restarted.devices().unwrap()[0].removed);
+        assert!(restarted.audit().iter().any(|(_, t)| t.contains("old key")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

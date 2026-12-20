@@ -479,7 +479,8 @@ pub(crate) mod tests {
             dns_forward: Vec::new(),
             blocked: vec![],
         };
-        let server = Server::new(settings, ca, Allow);
+        let server =
+            Server::new(settings, ca, Allow, crate::enroll::store::Store::memory()).unwrap();
         (Rc::new(RefCell::new((server, server_clock))), invite)
     }
 
@@ -568,12 +569,14 @@ pub(crate) mod tests {
         let (shared, mut invite) = setup(1000);
         let code = {
             let (server, _) = &mut *shared.borrow_mut();
-            server.create_code(crate::enroll::server::Grant {
-                name: "printer".into(),
-                groups: vec![],
-                addresses: None,
-                expires: 2000,
-            })
+            server
+                .create_code(crate::enroll::server::Grant {
+                    name: "printer".into(),
+                    groups: vec![],
+                    addresses: None,
+                    expires: 2000,
+                })
+                .unwrap()
         };
         invite.ca = Some([1; 32]);
         invite.code = Some(code);

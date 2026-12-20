@@ -34,6 +34,7 @@ state = "/var/lib/weft-server"
 networks = ["fd00::/64"]
 
 [lighthouse]
+endpoint = "weft.example.com:4242"
 ```
 
 Lighthouses and relays can also be configured by hand, on machines of their own, with
@@ -65,7 +66,7 @@ weft server run --config /etc/weft/server.toml
 | `ca`, `ca_key` | (required) | The CA's certificate and key, from `weft ca` |
 | `passphrase_file` | none | A file with the CA key's passphrase (first line), for an encrypted key |
 | `extra_cas` | none | Further CAs devices trust, e.g. the one of nodes configured by hand |
-| `state` | (required) | The directory for the server's state (`server.state`), its users with `[oidc]` (`users.state`, with their refresh tokens) and the audit log (`audit.log`). Unix: created with mode 0700 (an existing one is used as it is, with a warning if others may read it). Windows: it gets access rights for SYSTEM and Administrators only, and the server refuses to start if it or a file in it belongs to anyone else |
+| `state` | (required) | The directory for the server's database (`server.db`, SQLite), its users with `[oidc]` (`users.state`, with their refresh tokens) and its lighthouse's files. Unix: created with mode 0700 (an existing one is used as it is, with a warning if others may read it). Windows: it gets access rights for SYSTEM and Administrators only, and the server refuses to start if it or a file in it belongs to anyone else |
 | `admin` | `"/run/weft/server.sock"`, on macOS `"/var/run/weft/server.sock"`, on Windows `'\\.\pipe\weft-server'` | The admin socket (named pipe), for `weft server code`, `invite`, `devices` and `remove` |
 | `networks` | (required) | Prefixes to allocate addresses from: each device gets one address in each, e.g. `["fd00::/64", "10.42.0.0/24"]`. A removed device's addresses are allocated again once its last certificate expired. A user may have at most 16 devices (removed ones don't count), so that no user can take all addresses. Devices only accept private ones (unique local IPv6, private or shared IPv4) unless their users allow others, and never accept a change later (see "Networks" in [enrollment.md](enrollment.md)) |
 | `reserved` | none | Addresses or prefixes never allocated, e.g. those of nodes configured by hand (the addresses of `lighthouses`, `relays` and `[hosts]` are skipped anyway) |
@@ -166,8 +167,9 @@ run` with a configuration the server writes (`lighthouse.toml` in the state dire
 key in `lighthouse.key`; changes to them are overwritten). The lighthouse is a device of the
 server's, called `lighthouse`, with the first free address in each of the `networks` (usually
 the first one, e.g. `fd00::1`) and no groups. Devices get it in their bundles as a lighthouse
-(and as a relay, with `relay = true`), at the host of the server's `url` and the lighthouse's
-port: `weft.example.com:4242` above.
+(and as a relay, with `relay = true`), at its `endpoint`. With several replicas of the server,
+each one runs a lighthouse of its own (each one a device, told apart by the replica's ID in
+`replica` in its state directory), and devices get every one of them.
 
 The server issues the lighthouse's certificates itself, without the protocol: halfway through
 each certificate's lifetime (`certificate_lifetime`), it makes a new key, and the lighthouse
@@ -180,12 +182,14 @@ without `[lighthouse]` in the configuration, the next start removes it, like any
 ```toml
 [lighthouse]
 listen = "[::]:4242"
+endpoint = "weft.example.com:4242"
 relay = false
 ```
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `listen` | `"[::]:4242"` | UDP address and port to listen on; the port is also the one devices reach it at |
+| `listen` | `"[::]:4242"` | UDP address and port to listen on |
+| `endpoint` | (required) | Where devices reach it, as in a node's `[hosts]`: a host name or IP address with the port, e.g. `"weft.example.com:4242"`. With several replicas, each one's own |
 | `relay` | `false` | Also relay for the devices: every device gets it as a relay |
 | `lock_memory` | `true` | As a node's `lock_memory` (see [configuration.md](configuration.md)) |
 | `local_api` | `"/run/weft/server-lighthouse.sock"`, on macOS `"/var/run/weft/server-lighthouse.sock"`, on Windows `'\\.\pipe\weft-server-lighthouse'` | The lighthouse's local API, e.g. for `weft status hostmap --local-api ...`; the server reloads it through it |
@@ -202,10 +206,15 @@ keeps the CA key away from UDP altogether; configure it by hand then (see "Setti
 
 ## State and Audit Log
 
-The server writes `server.state` (and `users.state`, and the lighthouse's files) after every change (atomically: a new file renamed over the old
-one), and appends what happened to `audit.log`: enrollments, sign-ins, removals, and conflicts. Back
-up the state directory with the CA key; without it, devices can't renew, and have to enroll
-again.
+The server keeps everything in a database, `server.db` (SQLite) in the state directory: devices,
+enrollment codes and enrollments in progress, and the audit log of what happened (enrollments,
+sign-ins, removals, conflicts), which `weft server audit` shows. Every request is one transaction,
+written to disk before the answer goes out. Back up the database with the CA key (SQLite's `.backup`
+or `VACUUM INTO` copies it while the server runs); without it, devices can't renew, and have to
+enroll again.
+
+Several servers on the same database (replicas, on one machine for now) work as one: whatever one
+of them answered, every other one knows.
 
 A renewal sends a new key; if two different new keys come for the same old one, someone else has
 the device's key: the server blocks all of the device's certificates (see "Conflicts" in

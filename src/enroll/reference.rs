@@ -26,10 +26,11 @@ use crate::{
     controlplane::sign::{Fingerprint, SigningKey},
     enroll::{
         http::{self, Job, Response},
-        lighthouse::{Lighthouse, LighthouseConfig},
+        lighthouse::{self, Lighthouse, LighthouseConfig},
         message::{Blocked, BlockedEntry, Invite, hex, parse_hex},
         oidc::{OidcConfig, Provider, pkce, query_param},
         server::{Context, Grant, PendingInfo, Server, Settings, SignInError, User},
+        store::Store,
         users::{self, Users},
     },
     node::{
@@ -52,7 +53,8 @@ pub const DEFAULT_ADMIN: &str = if cfg!(windows) {
     "/run/weft/server.sock"
 };
 
-const STATE_FILE: &str = "server.state";
+/// The database, unless another one is configured.
+const DATABASE_FILE: &str = "server.db";
 /// The users signed in with OIDC, with their refresh tokens.
 const USERS_FILE: &str = "users.state";
 /// Sign-ins in progress at the OIDC provider: at most this many, each for
@@ -64,7 +66,6 @@ const MAX_SIGN_INS_PER_ENROLLMENT: usize = 8;
 const SIGN_IN_LIFETIME: u64 = 600;
 /// How often the server looks for users to check with the provider.
 const CHECK_TICK: Duration = Duration::from_secs(60);
-const AUDIT_FILE: &str = "audit.log";
 
 /// The reference server's configuration file.
 #[derive(Debug, Deserialize)]
@@ -306,6 +307,10 @@ pub enum AdminRequest {
     Remove {
         device: String,
     },
+    /// The audit log's `last` entries.
+    Audit {
+        last: usize,
+    },
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -317,6 +322,9 @@ pub struct AdminResponse {
     pub invite: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub devices: Vec<DeviceInfo>,
+    /// The audit log's entries: when, and what.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audit: Vec<(u64, String)>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -365,15 +373,9 @@ pub fn run(path: &Path) -> io::Result<()> {
     };
     create_state_dir(&config.state)?;
     let issuer = config.oidc.as_ref().map(|oidc| oidc.issuer.clone());
-    let mut server = Server::new(settings, key, Users::new(check_interval, issuer));
-    let state_path = config.state.join(STATE_FILE);
+    let store = Store::open(&config.state.join(DATABASE_FILE))?;
+    let mut server = Server::new(settings, key, Users::new(check_interval, issuer), store)?;
     let users_path = config.state.join(USERS_FILE);
-    let restored = read_optional(&state_path)?;
-    if let Some(bytes) = &restored {
-        server
-            .restore(bytes)
-            .map_err(|e| invalid(format!("{}: {e}", state_path.display())))?;
-    }
     if let Some(bytes) = read_optional(&users_path)? {
         server
             .directory_mut()
@@ -386,29 +388,19 @@ pub fn run(path: &Path) -> io::Result<()> {
             lighthouse,
             &config.state,
             &mut server,
-            &url,
             now(),
         )?),
         None => {
             // without [lighthouse] anymore: its keys on everyone's
             // blocklist, its addresses free once its certificate expired
-            if let Some(id) = server.managed() {
-                server.remove(id, now());
+            if let Some(id) = server.managed(&lighthouse::replica_id(&config.state)?)? {
+                server.remove(id, now())?;
             }
             None
         }
     };
     if let Some(lighthouse) = &mut lighthouse {
         lighthouse.update(&mut server, now())?;
-    }
-    // what the lighthouse's start changed (a new device, a renewal, a
-    // removal), stored before anything is answered
-    let audit = server.take_audit();
-    if !audit.is_empty() {
-        append_audit(&config.state, &audit)?;
-    }
-    if restored.as_deref() != Some(server.save().as_slice()) {
-        write_state(&state_path, &server.save())?;
     }
     if let Some(oidc) = &config.oidc
         && oidc.allowed_groups.is_empty()
@@ -488,7 +480,7 @@ pub fn run(path: &Path) -> io::Result<()> {
         None => never(),
     };
     let mut sign_ins = SignIns::default();
-    let mut saved = (server.save(), server.directory().save());
+    let mut saved = server.directory().save();
     loop {
         // answers go out once what they say is stored: a server that
         // crashed after answering a Renew, say, would otherwise come back
@@ -514,8 +506,8 @@ pub fn run(path: &Path) -> io::Result<()> {
                 let now = now();
                 // a refused user: every device of theirs signs in again
                 if let Some(text) = server.directory_mut().checked(&user, number, outcome, now) {
-                    server.note(now, text);
-                    server.require_reauth(&user, now);
+                    server.note(now, text)?;
+                    server.require_reauth(&user, now)?;
                 }
             }
             recv(stops) -> name => {
@@ -526,11 +518,7 @@ pub fn run(path: &Path) -> io::Result<()> {
             }
             recv(lighthouse_ticks) -> _ => {}
             recv(ticks) -> _ => {
-                let active: BTreeSet<String> = server
-                    .devices()
-                    .filter(|(.., removed)| !removed)
-                    .filter_map(|(_, _, user, _)| user.map(str::to_owned))
-                    .collect();
+                let active: BTreeSet<String> = server.active_users()?.into_iter().collect();
                 for job in server.directory_mut().due(&active, now()) {
                     let _ = checks.send(job);
                 }
@@ -541,18 +529,11 @@ pub fn run(path: &Path) -> io::Result<()> {
         if let Some(lighthouse) = &mut lighthouse {
             lighthouse.update(&mut server, now())?;
         }
-        let audit = server.take_audit();
-        if !audit.is_empty() {
-            append_audit(&config.state, &audit)?;
+        let users = server.directory().save();
+        if users != saved {
+            write_state(&users_path, &users)?;
         }
-        let state = (server.save(), server.directory().save());
-        if state.0 != saved.0 {
-            write_state(&state_path, &state.0)?;
-        }
-        if state.1 != saved.1 {
-            write_state(&users_path, &state.1)?;
-        }
-        saved = state;
+        saved = users;
         if let Some(answer) = answer {
             answer();
         }
@@ -627,7 +608,7 @@ impl SignIns {
                 reply,
             } => {
                 let for_it = || self.0.values().filter(|(e, ..)| *e == enrollment).count();
-                let begun = if server.pending_info(&enrollment, now).is_none() {
+                let begun = if !matches!(server.pending_info(&enrollment, now), Ok(Some(_))) {
                     Begun::Unknown
                 } else if self.0.len() >= MAX_SIGN_INS || for_it() >= MAX_SIGN_INS_PER_ENROLLMENT {
                     Begun::Busy
@@ -656,7 +637,8 @@ impl SignIns {
             } => {
                 let result = server
                     .pending_info(&enrollment, now)
-                    .ok_or(SignInError::Unknown)
+                    .map_err(SignInError::from)
+                    .and_then(|info| info.ok_or(SignInError::Unknown))
                     .and_then(|info| {
                         let code = server.signed_in(&enrollment, user.clone(), now)?;
                         server.directory_mut().signed_in(&user, refresh, now);
@@ -888,29 +870,12 @@ fn create_state_dir(dir: &Path) -> io::Result<()> {
     crate::sys::system::secure_state(
         dir,
         &[
-            STATE_FILE,
+            DATABASE_FILE,
             USERS_FILE,
-            AUDIT_FILE,
             super::lighthouse::KEY_FILE,
             super::lighthouse::CONFIG_FILE,
         ],
     )
-}
-
-fn append_audit(dir: &Path, entries: &[(u64, String)]) -> io::Result<()> {
-    let mut options = fs::OpenOptions::new();
-    options.append(true).create(true);
-    // users' email addresses and IP addresses
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(dir.join(AUDIT_FILE))?;
-    for (time, text) in entries {
-        // one line each, whatever a name or a provider's user name holds
-        let text = text.replace('\n', "\\n").replace('\t', "\\t");
-        let text = crate::util::text::for_terminal(&text);
-        writeln!(file, "{}\t{text}", files::format_time(*time))?;
-    }
-    file.sync_all()
 }
 
 fn serve_admin(listener: &Listener, jobs: &Sender<AdminJob>) {
@@ -969,21 +934,29 @@ fn administer(
                     _ => return AdminResponse::error("invalid addresses"),
                 }
             };
-            if let Some(addr) = addresses
-                .as_deref()
-                .and_then(|list| server.in_use(list, now(), true))
-            {
+            let in_use = match addresses.as_deref() {
+                Some(list) => server.in_use(list, now(), true),
+                None => Ok(None),
+            };
+            let in_use = match in_use {
+                Ok(in_use) => in_use,
+                Err(e) => return AdminResponse::error(e.to_string()),
+            };
+            if let Some(addr) = in_use {
                 return AdminResponse::error(format!(
                     "{addr} is taken: a device has it (or had it, with a certificate that's still \
                      valid), or another enrollment code fixes it"
                 ));
             }
-            let code = server.create_code(Grant {
+            let code = match server.create_code(Grant {
                 name,
                 groups,
                 addresses,
                 expires: now().saturating_add(valid_for),
-            });
+            }) {
+                Ok(code) => code,
+                Err(e) => return AdminResponse::error(e.to_string()),
+            };
             let invite = Invite {
                 server: url.to_owned(),
                 ca: Some(ca),
@@ -1012,47 +985,60 @@ fn administer(
                 ..AdminResponse::default()
             }
         }
-        AdminRequest::Devices => AdminResponse {
-            ok: true,
-            devices: server
-                .devices()
-                .map(|(id, name, user, removed)| DeviceInfo {
-                    id: hex(id),
-                    name: name.to_owned(),
-                    user: user.map(str::to_owned),
-                    removed,
-                })
-                .collect(),
-            ..AdminResponse::default()
+        AdminRequest::Audit { last } => match server.audit_log(last) {
+            Ok(audit) => AdminResponse {
+                ok: true,
+                audit,
+                ..AdminResponse::default()
+            },
+            Err(e) => AdminResponse::error(e.to_string()),
+        },
+        AdminRequest::Devices => match server.devices() {
+            Ok(devices) => AdminResponse {
+                ok: true,
+                devices: devices
+                    .into_iter()
+                    .map(|d| DeviceInfo {
+                        id: hex(&d.id),
+                        name: d.name,
+                        user: d.user,
+                        removed: d.removed,
+                    })
+                    .collect(),
+                ..AdminResponse::default()
+            },
+            Err(e) => AdminResponse::error(e.to_string()),
         },
         AdminRequest::Remove { device } => {
+            let devices = match server.devices() {
+                Ok(devices) => devices,
+                Err(e) => return AdminResponse::error(e.to_string()),
+            };
             // an ID first: a device may call itself like another's ID
-            let by_id: Vec<_> = server
-                .devices()
-                .filter(|(id, _, _, removed)| !removed && hex(*id) == device)
-                .map(|(id, ..)| *id)
+            let by_id: Vec<_> = devices
+                .iter()
+                .filter(|d| !d.removed && hex(&d.id) == device)
                 .collect();
             let matches: Vec<_> = if by_id.is_empty() {
-                server
-                    .devices()
-                    .filter(|(_, name, _, removed)| !removed && *name == device)
-                    .map(|(id, ..)| *id)
+                devices
+                    .iter()
+                    .filter(|d| !d.removed && d.name == device)
                     .collect()
             } else {
                 by_id
             };
             match matches[..] {
-                [id] if server.is_managed(&id) => AdminResponse::error(format!(
-                    "{device:?} is the server's own lighthouse: remove [lighthouse] from the \
+                [d] if d.managed => AdminResponse::error(format!(
+                    "{device:?} is a replica's own lighthouse: remove [lighthouse] from its \
                      configuration instead"
                 )),
-                [id] => {
-                    server.remove(id, now());
-                    AdminResponse {
+                [d] => match server.remove(d.id, now()) {
+                    Ok(()) => AdminResponse {
                         ok: true,
                         ..AdminResponse::default()
-                    }
-                }
+                    },
+                    Err(e) => AdminResponse::error(e.to_string()),
+                },
                 [] => AdminResponse::error(format!("no device {device:?}")),
                 _ => AdminResponse::error(format!(
                     "several devices are called {device:?}: give the ID"
@@ -1081,7 +1067,7 @@ fn route(server: &mut Server<Users>, request: &http::Request) -> Response {
     }
     if let Some(id) = path.strip_prefix("/sign-in/") {
         let info = crate::enroll::message::parse_hex_bytes(id)
-            .and_then(|id| server.pending_info(&id, now()));
+            .and_then(|id| server.pending_info(&id, now()).ok().flatten());
         return match info {
             Some(_) => page(
                 403,
