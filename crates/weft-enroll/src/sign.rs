@@ -410,6 +410,16 @@ fn sign_p384(key: &EcdsaKeyPair, message: &[u8]) -> Vec<u8> {
     signature.as_ref().to_vec()
 }
 
+// After every inherent impl: hax names those by their position (see
+// verification/hax/README.md).
+impl std::fmt::Display for KeyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self, f)
+    }
+}
+
+impl std::error::Error for KeyError {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1293,6 +1293,24 @@ pub fn normalize_handback_code(input: &str) -> Option<String> {
         .then_some(code)
 }
 
+// After every inherent impl: hax names those by their position (see
+// verification/hax/README.md).
+impl std::fmt::Display for MessageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self, f)
+    }
+}
+
+impl std::error::Error for MessageError {}
+
+impl std::fmt::Display for BundleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self, f)
+    }
+}
+
+impl std::error::Error for BundleError {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

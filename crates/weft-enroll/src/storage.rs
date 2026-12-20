@@ -30,10 +30,16 @@ use super::{
 };
 
 /// Something went wrong with the database (or a record in it is
-/// malformed). Not a `std::error::Error` itself, so that every error
-/// converts into one with `?` (as with `anyhow`).
+/// malformed). With the feature `rusqlite`, rusqlite's errors convert into
+/// it.
 #[derive(Debug)]
 pub struct StoreError(pub String);
+
+impl StoreError {
+    pub fn new(error: impl std::fmt::Display) -> StoreError {
+        StoreError(error.to_string())
+    }
+}
 
 impl std::fmt::Display for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -41,9 +47,14 @@ impl std::fmt::Display for StoreError {
     }
 }
 
-impl<E: std::error::Error> From<E> for StoreError {
-    fn from(e: E) -> StoreError {
-        StoreError(e.to_string())
+impl std::error::Error for StoreError {}
+
+// (Weft compiles this crate as a module of its own for hax, see its
+// src/lib.rs, and uses rusqlite.)
+#[cfg(any(feature = "rusqlite", hax))]
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> StoreError {
+        StoreError::new(e)
     }
 }
 

@@ -4,6 +4,7 @@
 //!
 //! - `sign`: signature algorithms, keys.
 //! - `cert`: certificates and trust anchors.
+//! - `files`: key, CA and certificate files (e.g. the CA's key).
 //! - `cbor`: the strict CBOR codec everything is encoded with.
 //! - `prefix`: IP prefixes.
 //! - `host`: host addresses (`[hosts]`, lighthouses and relays).
@@ -17,7 +18,10 @@
 
 pub mod cbor;
 pub mod cert;
+pub mod files;
 pub mod host;
+// for Weft's own `limited!`, not part of the API
+#[doc(hidden)]
 pub mod log_limit;
 pub mod message;
 pub mod prefix;

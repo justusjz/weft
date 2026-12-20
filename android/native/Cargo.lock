@@ -1287,8 +1287,11 @@ dependencies = [
 name = "weft-enroll"
 version = "0.2.4"
 dependencies = [
+ "argon2",
  "aws-lc-rs",
+ "base64",
  "log",
+ "rusqlite",
  "serde",
  "slh-dsa",
  "zeroize",

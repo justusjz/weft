@@ -396,15 +396,13 @@ fn algorithm_name(algorithm: u16) -> String {
 /// with a warning.
 pub fn load_ca_key(path: &Path, passphrase_file: Option<&Path>) -> io::Result<SigningKey> {
     let text = files::read_secret(path)?;
-    if files::is_encrypted_key(&text) {
-        let passphrase = passphrase::existing(passphrase_file)?;
-        return files::decrypt_key(&text, &passphrase);
+    if !files::is_encrypted_key(&text) {
+        eprintln!(
+            "warning: {} isn't encrypted; `weft encrypt-key --key {0} --out <new file>` encrypts it",
+            path.display()
+        );
     }
-    eprintln!(
-        "warning: {} isn't encrypted; `weft encrypt-key --key {0} --out <new file>` encrypts it",
-        path.display()
-    );
-    files::decode_key(LABEL_CA_PRIVATE_KEY, &text)
+    files::decode_ca_key(&text, || passphrase::existing(passphrase_file))
 }
 
 /// Pretty-printed, with a final newline.

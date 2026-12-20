@@ -11,13 +11,19 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 aws-lc-rs = "1.20.0"
+base64 = "0.23.1"
 log = { version = "0.4.35", features = ["kv", "std"] }
+# only for `From<rusqlite::Error> for StoreError` (the feature `rusqlite`)
+rusqlite = { version = "0.44.0", default-features = false, optional = true }
 serde = { version = "1.0.230", features = ["derive"] }
 slh-dsa = { version = "0.2.0", features = ["zeroize"] }
 zeroize = "1.9.2"
 
 [features]
+# Errors of rusqlite convert into StoreError (for storage in SQLite).
+rusqlite = ["dep:rusqlite"]
 # Helpers for tests (e.g. `SigningKey::generate`): never in a real build.
 testing = []
 

@@ -1,6 +1,6 @@
 //! Rate limiting for log messages that others can trigger (e.g. failed
-//! handshakes, which anyone can send): each call site of [`limited!`] logs
-//! at most [`MAX_PER_WINDOW`] messages per [`WINDOW`], and then says how
+//! handshakes, which anyone can send): each call site of `limited!` logs
+//! at most `MAX_PER_WINDOW` messages per `WINDOW`, and then says how
 //! many it suppressed.
 
 use std::{
