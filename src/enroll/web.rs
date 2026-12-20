@@ -68,6 +68,14 @@ pub trait Network {
         now: u64,
     ) -> Result<std::result::Result<String, String>>;
     fn audit_log(&mut self, limit: usize) -> Result<Vec<(u64, String)>>;
+    /// Give a device new groups (by `who`); Err with what's wrong.
+    fn set_groups(
+        &mut self,
+        id: DeviceId,
+        groups: Vec<String>,
+        who: &str,
+        now: u64,
+    ) -> Result<std::result::Result<(), String>>;
     /// Log `text`, and put it into the audit log.
     fn note(&mut self, now: u64, text: String) -> Result<()>;
 }
@@ -112,20 +120,10 @@ impl<D: Directory> Network for Server<D> {
         if code.valid_for == 0 || code.valid_for > MAX_CODE_VALIDITY {
             return Ok(Err("a code is valid for up to 30 days".into()));
         }
-        let groups: Vec<String> = code
-            .groups
-            .iter()
-            .map(|g| g.trim().to_owned())
-            .filter(|g| !g.is_empty())
-            .collect();
-        if groups
-            .iter()
-            .any(|g| g.len() > 64 || g.chars().any(|c| c.is_control() || c == ','))
-        {
-            return Ok(Err(
-                "groups: at most 64 characters each, no commas or control characters".into(),
-            ));
-        }
+        let groups = match clean_groups(&code.groups) {
+            Ok(groups) => groups,
+            Err(e) => return Ok(Err(e)),
+        };
         let addresses = if code.addresses.is_empty() {
             None
         } else {
@@ -166,7 +164,46 @@ impl<D: Directory> Network for Server<D> {
     fn note(&mut self, now: u64, text: String) -> Result<()> {
         Server::note(self, now, text)
     }
+
+    fn set_groups(
+        &mut self,
+        id: DeviceId,
+        groups: Vec<String>,
+        who: &str,
+        now: u64,
+    ) -> Result<std::result::Result<(), String>> {
+        match clean_groups(&groups) {
+            Ok(groups) => Server::set_groups(self, id, groups, who, now),
+            Err(e) => Ok(Err(e)),
+        }
+    }
 }
+
+/// Groups as given (trimmed, without empty ones, sorted, each once), if
+/// they'll do.
+pub fn clean_groups(groups: &[String]) -> std::result::Result<Vec<String>, String> {
+    let mut groups: Vec<String> = groups
+        .iter()
+        .map(|g| g.trim().to_owned())
+        .filter(|g| !g.is_empty())
+        .collect();
+    if groups
+        .iter()
+        .any(|g| g.len() > 64 || g.chars().any(|c| c.is_control() || c == ','))
+    {
+        return Err("groups: at most 64 characters each, no commas or control characters".into());
+    }
+    if groups.len() > MAX_GROUPS {
+        return Err(format!("at most {MAX_GROUPS} groups"));
+    }
+    groups.sort();
+    groups.dedup();
+    Ok(groups)
+}
+
+/// Groups a device may have at most here (its certificate has to stay
+/// small).
+const MAX_GROUPS: usize = 32;
 
 impl Db for Store {
     fn tx<T>(&mut self, f: impl FnOnce(&Tx) -> Result<T>) -> Result<T> {
@@ -604,6 +641,26 @@ fn manage(
             network.remove(id, now)?;
             network.note(now, format!("{} removed {}", session.name, device.name))?;
             json(200, &serde_json::json!({}))
+        }
+        ("devices/groups", true) => {
+            #[derive(serde::Deserialize)]
+            struct Groups {
+                id: String,
+                groups: Vec<String>,
+            }
+            let Some((id, groups)) = serde_json::from_slice::<Groups>(&request.body)
+                .ok()
+                .and_then(|g| {
+                    let id = crate::enroll::message::parse_hex_bytes(&g.id)?;
+                    Some((DeviceId::try_from(id.as_slice()).ok()?, g.groups))
+                })
+            else {
+                return Ok(api_error(400, "malformed request"));
+            };
+            match network.set_groups(id, groups, &session.name, now)? {
+                Ok(()) => json(200, &serde_json::json!({})),
+                Err(e) => api_error(409, &e),
+            }
         }
         ("codes", true) => {
             let Ok(code) = serde_json::from_slice::<NewCode>(&request.body) else {

@@ -168,6 +168,18 @@ const MIGRATIONS: &[&str] = &[
         seen BIGINT NOT NULL
     );
     ",
+    // 3: changing a device's groups (see `Server::set_groups`): it's asked
+    // to renew, and its old key is blocked a while later
+    "
+    ALTER TABLE devices ADD COLUMN renew_requested BOOLEAN NOT NULL DEFAULT FALSE;
+    CREATE TABLE revoked_keys (
+        fingerprint BLOB PRIMARY KEY,
+        device BLOB NOT NULL REFERENCES devices (id),
+        effective BIGINT NOT NULL,
+        not_after BIGINT NOT NULL
+    );
+    CREATE INDEX revoked_keys_effective ON revoked_keys (effective);
+    ",
 ];
 
 /// How long a transaction waits for another process's (another replica's
@@ -301,6 +313,9 @@ pub struct Device {
     pub replica: Option<String>,
     pub endpoint: Option<String>,
     pub relay: bool,
+    /// Its groups changed: it's asked to renew now (see `renew_after` in
+    /// its bundle), for a certificate with the new ones.
+    pub renew_requested: bool,
 }
 
 pub enum Kind {
@@ -445,7 +460,7 @@ fn device_id(bytes: Vec<u8>) -> Result<DeviceId> {
 const DEVICE_COLUMNS: &str = "name, platform, owner, address_list, group_list, certificate, \
                               key_history, renewal, renewed_at, bundle, generation, dirty, \
                               notices, next_notice, removed, reauth, managed, replica, \
-                              endpoint, relay";
+                              endpoint, relay, renew_requested";
 
 /// A device from a row of `DEVICE_COLUMNS` (after `skip` others).
 fn device_row(row: &Row, skip: usize) -> rusqlite::Result<Result<Device>> {
@@ -468,6 +483,7 @@ fn device_row(row: &Row, skip: usize) -> rusqlite::Result<Result<Device>> {
         row.get::<_, Option<String>>(skip + 17)?,
         row.get::<_, Option<String>>(skip + 18)?,
         row.get::<_, bool>(skip + 19)?,
+        row.get::<_, bool>(skip + 20)?,
     );
     let (
         name,
@@ -482,6 +498,7 @@ fn device_row(row: &Row, skip: usize) -> rusqlite::Result<Result<Device>> {
         replica,
         endpoint,
         relay,
+        renew_requested,
     ) = fields;
     Ok((|| {
         let certificate =
@@ -519,6 +536,7 @@ fn device_row(row: &Row, skip: usize) -> rusqlite::Result<Result<Device>> {
             replica,
             endpoint,
             relay,
+            renew_requested,
         })
     })())
 }
@@ -587,7 +605,7 @@ impl Tx<'_> {
             &format!(
                 "INSERT OR REPLACE INTO devices (id, {DEVICE_COLUMNS})
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                         ?16, ?17, ?18, ?19, ?20, ?21)"
+                         ?16, ?17, ?18, ?19, ?20, ?21, ?22)"
             ),
             params![
                 id.as_slice(),
@@ -611,6 +629,7 @@ impl Tx<'_> {
                 d.replica,
                 d.endpoint,
                 d.relay,
+                d.renew_requested,
             ],
         )?;
         Ok(())
@@ -700,6 +719,64 @@ impl Tx<'_> {
             keys.extend(decode_keys(&row?).ok_or_else(|| malformed("keys"))?);
         }
         Ok(keys)
+    }
+
+    /// Block `fingerprint` (a key of `device`, whose certificate is valid
+    /// until `not_after`) from `effective` on; an earlier time stays.
+    pub fn revoke_key(
+        &self,
+        fingerprint: &Fingerprint,
+        device: &DeviceId,
+        effective: u64,
+        not_after: u64,
+    ) -> Result<()> {
+        self.0.execute(
+            "INSERT OR IGNORE INTO revoked_keys (fingerprint, device, effective, not_after)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                fingerprint.as_slice(),
+                device.as_slice(),
+                int(effective),
+                int(not_after)
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The revoked keys in effect at `now` whose certificates haven't
+    /// expired: key, device, until when. Expired ones are forgotten.
+    pub fn revoked_keys(&self, now: u64) -> Result<Vec<(Fingerprint, DeviceId, u64)>> {
+        self.0
+            .execute("DELETE FROM revoked_keys WHERE not_after < ?1", [int(now)])?;
+        let mut statement = self.0.prepare(
+            "SELECT fingerprint, device, not_after FROM revoked_keys
+             WHERE effective <= ?1 ORDER BY fingerprint",
+        )?;
+        let rows = statement.query_map([int(now)], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                uint(row, 2)?,
+            ))
+        })?;
+        let mut keys = Vec::new();
+        for row in rows {
+            let (fingerprint, device, not_after) = row?;
+            let fingerprint = fingerprint
+                .try_into()
+                .map_err(|_| malformed("revoked key"))?;
+            keys.push((fingerprint, device_id(device)?, not_after));
+        }
+        Ok(keys)
+    }
+
+    /// Whether a revocation takes effect after `after`, up to `until`.
+    pub fn revocations_between(&self, after: u64, until: u64) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT count(*) FROM revoked_keys WHERE effective > ?1 AND effective <= ?2",
+            params![int(after), int(until)],
+            |row| row.get::<_, i64>(0),
+        )? > 0)
     }
 
     /// How many devices `user` has that aren't removed.

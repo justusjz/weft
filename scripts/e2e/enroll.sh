@@ -13,8 +13,9 @@
 #   basic   pings both ways (the default)
 #   renew   certificates live 2 minutes: the device renews twice, with new
 #           keys, and stays reachable
-#   remove  the device is removed on the server: it learns that at its next
-#           poll and stops with an error, its keys deleted
+#   remove  the device gets new groups in the web interface, and renews with
+#           them; then it's removed on the server: it learns that at its
+#           next poll and stops with an error, its keys deleted
 #   oidc    the device enrolls by signing in, at a fake OIDC provider
 #           (oidc.py; curl plays the browser); then the provider ends the
 #           session, the device is asked to sign in again, and does, with
@@ -447,6 +448,23 @@ case $SCENARIO in
     ;;
   remove)
     ID=$("$BIN" server devices | awk '{print $1}')
+    # first new groups, from the web interface: the device renews at its
+    # next poll (within a minute), with them in its certificate
+    CSRF=$(curl -s --cacert tls-ca.pem -H "Cookie: $COOKIE" "$ORIGIN/admin/api/session" |
+      sed 's/.*"csrf":"\([^"]*\)".*/\1/')
+    KEY=$(cat dev/key)
+    curl -s --cacert tls-ca.pem -H "Cookie: $COOKIE" -H "Origin: $ORIGIN" -H "X-CSRF-Token: $CSRF" \
+      -H "Content-Type: application/json" --data "{\"id\": \"$ID\", \"groups\": [\"admins\"]}" \
+      "$ORIGIN/admin/api/devices/groups" > groups.json
+    [ "$(cat groups.json)" = "{}" ] || fail "changing the groups: $(cat groups.json)"
+    groups() { "$BIN" print "$WORK/dev/bundle" | awk '/groups:/ {print $2}'; }
+    for i in $(seq 1 90); do [ "$(groups)" = admins ] && break; sleep 1; done
+    [ "$(groups)" = admins ] || fail "the device didn't get its new groups ($(groups))"
+    [ "$(cat dev/key)" != "$KEY" ] || fail "the key didn't change with the groups"
+    audit | grep -q "e2e-admin changed phone's groups: admins instead of staff" ||
+      fail "the group change isn't in the audit log"
+    sleep 1
+    pings "after the new groups"
     "$BIN" server remove "$ID"
     # the next poll comes within a minute (plus up to 10%)
     for i in $(seq 1 90); do kill -0 $DEV 2>/dev/null || break; sleep 1; done

@@ -566,8 +566,9 @@ pub fn describe_bundle(text: &str) -> io::Result<String> {
         None => out.push_str("  removed\n"),
         Some(n) => {
             out.push_str(&format!(
-                "  certificate: {}\n  CAs:        {}\n  blocked:    {}\n  lighthouses: {}\n  relays:     {}\n  renew at:   {}\n",
+                "  certificate: {}\n  groups:     {}\n  CAs:        {}\n  blocked:    {}\n  lighthouses: {}\n  relays:     {}\n  renew at:   {}\n",
                 n.certificate.tbs().name,
+                for_terminal(&n.certificate.tbs().groups.join(", ")),
                 n.cas.len(),
                 n.blocked.len(),
                 n.lighthouses.len(),

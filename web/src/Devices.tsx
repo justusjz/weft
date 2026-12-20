@@ -25,6 +25,10 @@ export default function DevicesPage() {
   const [data, { refetch }] = createResource(() => get<Devices>("devices"));
   const [showRemoved, setShowRemoved] = createSignal(false);
   const [error, setError] = createSignal("");
+  const [notice, setNotice] = createSignal("");
+  // the device whose groups are being edited, and the text
+  const [editing, setEditing] = createSignal<string | null>(null);
+  const [groupsText, setGroupsText] = createSignal("");
 
   const shown = () =>
     (data()?.devices ?? [])
@@ -46,6 +50,35 @@ export default function DevicesPage() {
     refetch();
   };
 
+  const edit = (device: Device) => {
+    setEditing(device.id);
+    setGroupsText(device.groups.join(", "));
+    setError("");
+  };
+
+  const saveGroups = async (device: Device) => {
+    setError("");
+    const groups = groupsText()
+      .split(",")
+      .map((g) => g.trim())
+      .filter((g) => g !== "");
+    try {
+      await post("devices/groups", { id: device.id, groups });
+      setEditing(null);
+      setNotice(
+        `${device.name} gets its new groups when it next asks the server, within the poll ` +
+          "interval (an hour by default). Its current certificate, with the old groups, is " +
+          "blocked one poll interval from now.",
+      );
+      refetch();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  // groups come from the identity provider for users' devices
+  const editable = (device: Device) => !device.removed && !device.managed && !device.user;
+
   return (
     <>
       <div class="title">
@@ -56,6 +89,9 @@ export default function DevicesPage() {
       </div>
       <Show when={error()}>
         <p class="error">{error()}</p>
+      </Show>
+      <Show when={notice()}>
+        <p class="notice">{notice()}</p>
       </Show>
       <Show when={data.error}>
         <p class="error">{String(data.error)}</p>
@@ -94,9 +130,45 @@ export default function DevicesPage() {
                       <For each={device.addresses}>{(a) => <div>{a}</div>}</For>
                     </td>
                     <td>
-                      <For each={device.groups} fallback={<span class="muted">none</span>}>
-                        {(g) => <span class="tag">{g}</span>}
-                      </For>
+                      <Show
+                        when={editing() === device.id}
+                        fallback={
+                          <>
+                            <For
+                              each={device.groups}
+                              fallback={<span class="muted">none</span>}
+                            >
+                              {(g) => <span class="tag">{g}</span>}
+                            </For>
+                            <Show when={editable(device)}>
+                              <button class="link small" onClick={() => edit(device)}>
+                                Edit
+                              </button>
+                            </Show>
+                          </>
+                        }
+                      >
+                        <form
+                          class="inline-edit"
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            saveGroups(device);
+                          }}
+                        >
+                          <input
+                            value={groupsText()}
+                            placeholder="comma-separated"
+                            onInput={(e) => setGroupsText(e.currentTarget.value)}
+                            ref={(el) => setTimeout(() => el.focus())}
+                          />
+                          <button class="primary" type="submit">
+                            Save
+                          </button>
+                          <button type="button" onClick={() => setEditing(null)}>
+                            Cancel
+                          </button>
+                        </form>
+                      </Show>
                     </td>
                     <td>
                       <Show when={!device.removed} fallback={<span class="muted">removed</span>}>

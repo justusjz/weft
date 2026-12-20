@@ -8,7 +8,8 @@
 //   node scripts/web/screenshots.mjs <origin> <link> <out dir> [steps...]
 //
 // Steps: setup (fills the setup form, submits), invite (creates an
-// invite), devices, audit; each writes <out dir>/<step>.png.
+// invite), groups (edits the first editable device's groups), devices,
+// audit; each writes <out dir>/<step>.png.
 import { spawn } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -101,6 +102,15 @@ for (const step of steps) {
     await sleep(1000);
     await shot("invite");
     console.log(await evaluate(`document.querySelector("textarea")?.value ?? ""`));
+  } else if (step === "groups") {
+    await goto(`${origin}/admin/`);
+    await evaluate(`[...document.querySelectorAll("button")].find((b) => b.textContent === "Edit").click()`);
+    await sleep(300);
+    await fill("form.inline-edit input", "staff, servers");
+    await shot("groups-edit");
+    await evaluate(`document.querySelector("form.inline-edit button.primary").click()`);
+    await sleep(1000);
+    await shot("groups");
   } else {
     await goto(`${origin}/admin/${step === "devices" ? "" : step}`);
     await shot(step);

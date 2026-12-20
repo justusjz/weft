@@ -415,7 +415,10 @@ in wire-format.md).
 
 ## Renewal
 
-1. At `renew_after`, the device generates a new key pair and **stores it** (next to the current
+1. At `renew_after` (plus up to 10% of half the certificate's lifetime, at random, so that a
+   network's devices don't all renew at once; plus up to 10% of `poll_interval` instead, if
+   `renew_after` had passed already when the bundle came), the device generates a new key pair
+   and **stores it** (next to the current
    key, which it keeps), then sends Renew with the new public key, signed with both keys.
 2. The server checks that the device isn't removed, that `key` is its current key, that it's
    time (`renew_after` of the current certificate, less the 5 minutes of clock difference
@@ -447,6 +450,17 @@ each of its keys whose certificate hasn't expired goes on everyone's blocklist, 
 renewing in a loop (then removing itself, by using an old key) would otherwise grow every
 bundle beyond what devices accept. The server keeps a device's 4 newest keys; older ones'
 certificates have long expired.
+
+### Changing Groups
+
+A device's groups are in its certificate. When they change (the administrator edits them, or the
+identity provider reports others), the server asks the device to renew right away: the device's
+next bundle has `renew_after` set to the time it's issued, and the server accepts a Renew before
+the current certificate's `renew_after`. The new certificate has the new groups. The device's key
+from before the change goes on everyone else's blocklist one `poll_interval` after the change
+(not in the device's own bundle), whether the device renewed by then or not: its certificate
+still has the old groups. A device that couldn't renew by then can't reach its peers until it
+does. Such keys stay on the blocklist until their certificates expire.
 
 Renewal doesn't depend on the certificate: a device whose certificate expired (e.g. a phone that
 was off for weeks) renews like any other, as long as the identity provider still accepts its user.
@@ -546,7 +560,7 @@ only be used to enroll a new device, so this is where they show.
 |-------|-------------|
 | `poll_interval` | 1 hour; clients treat values below 60 seconds as 60 |
 | Bundle lifetime (`expires` − `issued_at`) | 3 days |
-| `renew_after` | half the certificate's lifetime |
+| `renew_after` | half the certificate's lifetime; the time the bundle is issued, when the groups changed |
 | Pending enrollment | 30 minutes |
 | Hand-back code | 10 minutes, 5 tries |
 

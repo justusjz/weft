@@ -173,8 +173,11 @@ the last entries of the audit log (`--last`, default 100).
 ## The Web Interface
 
 The server has a web interface at `<url>/admin/`: it sets the network up, and then shows its
-devices (and removes them), makes invites with enrollment codes (valid for up to 30 days, as
-with `weft server code`), and shows the audit log. It's a small app (in `web/`, built into the binary), which talks to the server's
+devices (removes them, and changes the groups of those enrolled with codes), makes invites with
+enrollment codes (valid for up to 30 days, as with `weft server code`), and shows the audit log.
+A device with new groups renews at its next poll, for a certificate with them, and its old key is
+blocked a poll interval after the change (see "Changing Groups" in [enrollment.md](enrollment.md));
+the groups of users' devices come from the identity provider. It's a small app (in `web/`, built into the binary), which talks to the server's
 JSON API under `/admin/api/`. Signing in takes a link from the server's own machine:
 
 ```

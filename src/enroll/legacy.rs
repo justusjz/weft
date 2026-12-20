@@ -157,6 +157,7 @@ fn import_server(tx: &Tx, bytes: &[u8]) -> io::Result<(usize, usize)> {
                 replica: None,
                 endpoint: None,
                 relay: false,
+                renew_requested: false,
             },
         ))
     };

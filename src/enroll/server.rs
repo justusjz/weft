@@ -477,6 +477,63 @@ impl<D: Directory> Server<D> {
     }
 
     /// The devices, for the admin.
+    /// Give the device `id` new groups (by `who`, for the audit log): see
+    /// `change_groups`. Err with what's wrong, if it can't have them.
+    pub fn set_groups(
+        &mut self,
+        id: DeviceId,
+        groups: Vec<String>,
+        who: &str,
+        now: u64,
+    ) -> Result<std::result::Result<(), String>> {
+        self.op(|op| {
+            let Some(mut device) = op.tx.device(&id)? else {
+                return Ok(Err("no such device".into()));
+            };
+            if device.removed {
+                return Ok(Err("it's removed".into()));
+            }
+            if device.managed {
+                return Ok(Err(
+                    "it's a server's own lighthouse, which has no groups".into()
+                ));
+            }
+            if device.user.is_some() {
+                return Ok(Err(
+                    "its user signed in with the identity provider, whose groups it has".into(),
+                ));
+            }
+            if device.groups == groups {
+                return Ok(Ok(()));
+            }
+            let text = format!(
+                "{who} changed {}'s groups: {} instead of {}",
+                device.name,
+                list(&groups),
+                list(&device.groups)
+            );
+            op.change_groups(id, &mut device, groups, now)?;
+            op.log(now, text)?;
+            Ok(Ok(()))
+        })
+    }
+
+    /// Every device's next bundle, once revoked keys (see `change_groups`)
+    /// take effect: they're in the blocklist from then on.
+    pub fn apply_revocations(&mut self, now: u64) -> Result<()> {
+        self.op(|op| {
+            let applied = op
+                .tx
+                .meta("revocations_applied")?
+                .and_then(|v| Some(u64::from_be_bytes(v.try_into().ok()?)))
+                .unwrap_or(0);
+            if op.tx.revocations_between(applied, now)? {
+                op.tx.bump_generation()?;
+            }
+            op.tx.set_meta("revocations_applied", &now.to_be_bytes())
+        })
+    }
+
     /// An invite to this server's network, with `code` or without one
     /// (for signing in).
     pub fn invite(&self, code: Option<String>) -> crate::enroll::message::Invite {
@@ -1027,8 +1084,14 @@ impl<D: Directory> Op<'_, D> {
         match self.directory.check(self.tx, &user)? {
             Check::Allowed { groups } if !device.reauth => {
                 if device.groups != groups {
-                    device.groups = groups;
-                    self.tx.put_device(&id, &device)?;
+                    let text = format!(
+                        "{}'s groups changed at the provider: {} instead of {}",
+                        device.name,
+                        list(&groups),
+                        list(&device.groups)
+                    );
+                    self.change_groups(id, &mut device, groups, ctx.now)?;
+                    self.log(ctx.now, text)?;
                 }
                 Ok(None)
             }
@@ -1089,8 +1152,9 @@ impl<D: Directory> Op<'_, D> {
         // devices do: otherwise one device could renew in a loop, and as
         // each removed device's keys go on the blocklist, grow everyone's
         // bundles beyond what devices accept
-        let renew_after = renew_after(&self.device(&id)?.certificate);
-        if ctx.now.saturating_add(MAX_CLOCK_SKEW) < renew_after {
+        let device = self.device(&id)?;
+        let renew_after = renew_after(&device.certificate);
+        if !device.renew_requested && ctx.now.saturating_add(MAX_CLOCK_SKEW) < renew_after {
             return Ok(Answer::Error {
                 error: ErrorCode::Busy,
                 message: Some("not time to renew yet".into()),
@@ -1136,12 +1200,37 @@ impl<D: Directory> Op<'_, D> {
         device.certificate = certificate;
         device.renewal = Some((old, new_key.fingerprint()));
         device.renewed_at = Some(now);
+        device.renew_requested = false;
         device.dirty = true;
         self.tx.put_device(&id, &device)?;
         self.tx.set_key_use(&old, KeyUse::Replaced(id))?;
         self.tx
             .set_key_use(&new_key.fingerprint(), KeyUse::Current(id))?;
         Ok(true)
+    }
+
+    /// Give the device `groups`: it's asked to renew (at its next poll),
+    /// for a certificate with them, and its current key is blocked once
+    /// it had a poll interval to do so (its certificate has the old
+    /// groups). A device that can't renew by then is cut off until it
+    /// does.
+    fn change_groups(
+        &mut self,
+        id: DeviceId,
+        device: &mut Device,
+        groups: Vec<String>,
+        now: u64,
+    ) -> Result<()> {
+        device.groups = groups;
+        device.renew_requested = true;
+        device.dirty = true;
+        self.tx.put_device(&id, device)?;
+        self.tx.revoke_key(
+            &device.key.fingerprint(),
+            &id,
+            now.saturating_add(self.settings.poll_interval),
+            device.certificate.tbs().not_after,
+        )
     }
 
     fn reauth(&mut self, request: &Request, ctx: &Context) -> Result<Answer> {
@@ -1252,6 +1341,7 @@ impl<D: Directory> Op<'_, D> {
             replica: None,
             endpoint: None,
             relay: false,
+            renew_requested: false,
         };
         // the device first: its keys refer to it
         self.tx.put_device(&id, &device)?;
@@ -1355,7 +1445,8 @@ impl<D: Directory> Op<'_, D> {
                 return Ok(Some(bundle.clone()));
             }
         }
-        let blocked = self.blocklist(now)?;
+        // not its own revoked keys: it renews, and has the new one
+        let blocked = self.blocklist_for(now, Some(id))?;
         let (lighthouses, relays, hosts) = self.lighthouses()?;
         let serial = device.bundle.as_ref().map_or(1, |b| b.bundle().serial + 1);
         let network = (!device.removed).then(|| Network {
@@ -1366,7 +1457,11 @@ impl<D: Directory> Op<'_, D> {
             relays,
             hosts,
             dns_forward: self.settings.dns_forward.clone(),
-            renew_after: renew_after(&device.certificate),
+            renew_after: if device.renew_requested {
+                now
+            } else {
+                renew_after(&device.certificate)
+            },
             poll_interval: self.settings.poll_interval,
         });
         let bundle = SignedBundle::issue(
@@ -1431,7 +1526,20 @@ impl<D: Directory> Op<'_, D> {
     /// The configured entries, and the keys of removed devices whose
     /// certificates haven't expired yet.
     fn blocklist(&self, now: u64) -> Result<Vec<BlockedEntry>> {
+        self.blocklist_for(now, None)
+    }
+
+    /// The blocklist, for `device`'s bundle: without its own revoked keys.
+    fn blocklist_for(&self, now: u64, device: Option<DeviceId>) -> Result<Vec<BlockedEntry>> {
         let mut entries = self.settings.blocked.clone();
+        for (fingerprint, owner, not_after) in self.tx.revoked_keys(now)? {
+            if Some(owner) != device {
+                entries.push(BlockedEntry {
+                    what: Blocked::Key(fingerprint),
+                    not_after: Some(not_after),
+                });
+            }
+        }
         for (fingerprint, not_after) in self.tx.removed_keys()? {
             if not_after >= now {
                 entries.push(BlockedEntry {
@@ -1441,6 +1549,15 @@ impl<D: Directory> Op<'_, D> {
             }
         }
         Ok(entries)
+    }
+}
+
+/// Groups, for the audit log.
+fn list(groups: &[String]) -> String {
+    if groups.is_empty() {
+        "none".into()
+    } else {
+        groups.join(", ")
     }
 }
 
@@ -1789,6 +1906,115 @@ pub(crate) mod tests {
         assert_eq!(
             send(&mut server, &key, None, Body::Config { serial: 2 }, 140),
             Answer::Unchanged
+        );
+    }
+
+    /// A device enrolled with a code for `name` (group staff) at `t`: its
+    /// first bundle.
+    fn enroll_with_code(
+        server: &mut Server<Fake>,
+        key: &SigningKey,
+        name: &str,
+        t: u64,
+    ) -> SignedBundle {
+        let code = server
+            .create_code(Grant {
+                name: name.into(),
+                groups: vec!["staff".into()],
+                addresses: None,
+                expires: t + 1000,
+            })
+            .unwrap();
+        let body = Body::Enroll {
+            name: name.into(),
+            platform: "linux".into(),
+            code: Some(code),
+        };
+        let Answer::Ok { bundle } = send(server, key, None, body, t) else {
+            panic!()
+        };
+        SignedBundle::decode(&bundle).unwrap()
+    }
+
+    /// The device's current bundle (serial 0: whatever it has).
+    fn current_bundle(server: &mut Server<Fake>, key: &SigningKey, t: u64) -> Bundle {
+        let answer = send(server, key, None, Body::Config { serial: 0 }, t);
+        let Answer::Ok { bundle } = answer else {
+            panic!("{answer:?}")
+        };
+        SignedBundle::decode(&bundle).unwrap().bundle().clone()
+    }
+
+    fn blocks(bundle: &Bundle, key: &SigningKey) -> bool {
+        let fingerprint = key.public_key().fingerprint();
+        bundle
+            .network
+            .as_ref()
+            .unwrap()
+            .blocked
+            .iter()
+            .any(|e| e.what == Blocked::Key(fingerprint))
+    }
+
+    /// New groups: the device is asked to renew right away, gets them in
+    /// its new certificate, and its old key is blocked for everyone else
+    /// a poll interval later.
+    #[test]
+    fn group_changes_renew_and_revoke() {
+        let (mut server, _) = server();
+        server.settings.certificate_lifetime = 30 * 86400;
+        let (key, other) = (SigningKey::generate(), SigningKey::generate());
+        let phone = enroll_with_code(&mut server, &key, "phone", 100);
+        enroll_with_code(&mut server, &other, "laptop", 100);
+        let id: DeviceId = phone.bundle().device.as_slice().try_into().unwrap();
+        let groups = vec!["admins".to_string()];
+        assert_eq!(
+            server.set_groups(id, groups.clone(), "root", 200).unwrap(),
+            Ok(())
+        );
+        let audit = server.audit().pop().unwrap().1;
+        assert_eq!(
+            audit,
+            "root changed phone's groups: admins instead of staff"
+        );
+
+        let bundle = current_bundle(&mut server, &key, 210);
+        assert_eq!(bundle.network.as_ref().unwrap().renew_after, 210);
+        let new_key = SigningKey::generate();
+        let renew = Body::Renew {
+            new_key: new_key.public_key().clone(),
+        };
+        let answer = send(&mut server, &key, Some(&new_key), renew, 220);
+        let Answer::Ok { bundle } = answer else {
+            panic!("{answer:?}")
+        };
+        let bundle = SignedBundle::decode(&bundle).unwrap();
+        let network = bundle.bundle().network.as_ref().unwrap();
+        assert_eq!(network.certificate.tbs().groups, groups);
+        // and back to renewing halfway
+        assert!(network.renew_after > 220 + 86400);
+
+        // the old key: not blocked yet
+        server.apply_revocations(300).unwrap();
+        assert!(!blocks(&current_bundle(&mut server, &other, 300), &key));
+        // a poll interval after the change, for everyone but the device
+        // itself
+        server.apply_revocations(200 + 3600).unwrap();
+        assert!(blocks(&current_bundle(&mut server, &other, 3900), &key));
+        assert!(!blocks(&current_bundle(&mut server, &new_key, 3900), &key));
+
+        // what isn't allowed
+        assert_eq!(
+            server.set_groups(id, groups.clone(), "root", 4000).unwrap(),
+            Ok(())
+        );
+        let signed_in = enroll(&mut server, &SigningKey::generate(), "alice");
+        let user_device = signed_in.bundle().device.as_slice().try_into().unwrap();
+        assert!(
+            server
+                .set_groups(user_device, vec![], "root", 4000)
+                .unwrap()
+                .is_err()
         );
     }
 

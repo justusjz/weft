@@ -365,10 +365,9 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
         None => never(),
     };
 
-    let lighthouse_ticks = match lighthouse {
-        Some(_) => tick(CHECK_TICK),
-        None => never(),
-    };
+    // revoked keys taking effect (see `Server::set_groups`), and the
+    // lighthouse's renewal (after the loop's step)
+    let revocation_ticks = tick(CHECK_TICK);
     let site = web::Site {
         url: Some(&url),
         secure,
@@ -415,7 +414,7 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
                 // the lighthouse stops when it's dropped
                 return Ok(());
             }
-            recv(lighthouse_ticks) -> _ => {}
+            recv(revocation_ticks) -> _ => server.apply_revocations(now())?,
             recv(ticks) -> _ => {
                 for job in server.transaction(|users, tx| users.due(tx, now()))? {
                     let _ = checks.send(job);

@@ -288,6 +288,7 @@ mod tests {
                 replica: None,
                 endpoint: None,
                 relay: false,
+                renew_requested: false,
             },
         )
         .unwrap();
