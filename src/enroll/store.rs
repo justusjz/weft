@@ -25,6 +25,7 @@ use crate::{
     },
     enroll::{
         message::{Notice, SignedBundle},
+        seal::Sealer,
         server::{DeviceId, Grant, User},
     },
     util::{cbor::Value, prefix::Prefix},
@@ -138,7 +139,7 @@ const MIGRATIONS: &[&str] = &[
     CREATE TABLE users (
         id TEXT PRIMARY KEY,
         group_list BLOB NOT NULL,
-        refresh_token TEXT,
+        refresh_token BLOB,
         checked BIGINT NOT NULL,
         reauth BOOLEAN NOT NULL,
         claim BIGINT,
@@ -159,6 +160,8 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Store {
     conn: Connection,
+    /// Seals and opens the secrets in it (see `seal`): the refresh tokens.
+    sealer: Option<Sealer>,
 }
 
 impl Store {
@@ -177,7 +180,14 @@ impl Store {
     /// A database in memory, for tests.
     #[cfg(test)]
     pub fn memory() -> Store {
-        Store::setup(Connection::open_in_memory().unwrap()).unwrap()
+        let mut store = Store::setup(Connection::open_in_memory().unwrap()).unwrap();
+        store.set_sealer(Sealer::random());
+        store
+    }
+
+    /// The data key, for the secrets in the database (see `seal`).
+    pub fn set_sealer(&mut self, sealer: Sealer) {
+        self.sealer = Some(sealer);
     }
 
     fn setup(mut conn: Connection) -> Result<Store> {
@@ -210,15 +220,17 @@ impl Store {
             set_meta(&tx, "schema_version", &known.to_be_bytes())?;
         }
         tx.commit()?;
-        Ok(Store { conn })
+        Ok(Store { conn, sealer: None })
     }
 
     /// A transaction: everything in it happens at once, or (dropped
     /// without `commit`) not at all.
     pub fn begin(&mut self) -> Result<Tx<'_>> {
-        Ok(Tx(self.conn.transaction_with_behavior(
-            TransactionBehavior::Immediate,
-        )?))
+        Ok(Tx(
+            self.conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?,
+            self.sealer.as_ref(),
+        ))
     }
 }
 
@@ -496,11 +508,21 @@ fn device_row(row: &Row, skip: usize) -> rusqlite::Result<Result<Device>> {
 }
 
 /// A transaction (see `Store::begin`).
-pub struct Tx<'c>(rusqlite::Transaction<'c>);
+pub struct Tx<'c>(rusqlite::Transaction<'c>, Option<&'c Sealer>);
 
 impl Tx<'_> {
     pub fn commit(self) -> Result<()> {
         Ok(self.0.commit()?)
+    }
+
+    /// The data key (see `Store::set_sealer`).
+    pub fn sealer(&self) -> Result<&Sealer> {
+        self.1
+            .ok_or_else(|| StoreError("the database's data key isn't open".into()))
+    }
+
+    fn refresh_purpose(id: &str) -> Vec<u8> {
+        [b"oidc refresh token\0".as_slice(), id.as_bytes()].concat()
     }
 
     pub fn meta(&self, name: &str) -> Result<Option<Vec<u8>>> {
@@ -989,7 +1011,7 @@ impl Tx<'_> {
                 |row| {
                     Ok((
                         row.get::<_, Vec<u8>>(0)?,
-                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<Vec<u8>>>(1)?,
                         uint(row, 2)?,
                         row.get::<_, bool>(3)?,
                         row.get::<_, Option<i64>>(4)?,
@@ -1001,7 +1023,19 @@ impl Tx<'_> {
             .map(|(groups, refresh, checked, reauth, claim, until)| {
                 Ok(UserRecord {
                     groups: decode_texts(&groups).ok_or_else(|| malformed("groups"))?,
-                    refresh: refresh.map(Zeroizing::new),
+                    refresh: match refresh {
+                        None => None,
+                        Some(sealed) => {
+                            let plain = self
+                                .sealer()?
+                                .open(&Tx::refresh_purpose(id), &sealed)
+                                .ok_or_else(|| malformed("refresh token"))?;
+                            Some(Zeroizing::new(
+                                String::from_utf8(plain.to_vec())
+                                    .map_err(|_| malformed("refresh token"))?,
+                            ))
+                        }
+                    },
                     checked,
                     reauth,
                     claim: match (claim, until) {
@@ -1014,6 +1048,13 @@ impl Tx<'_> {
     }
 
     pub fn put_user(&self, id: &str, user: &UserRecord) -> Result<()> {
+        let refresh = match &user.refresh {
+            None => None,
+            Some(token) => Some(
+                self.sealer()?
+                    .seal(&Tx::refresh_purpose(id), token.as_bytes()),
+            ),
+        };
         self.0.execute(
             "INSERT OR REPLACE INTO users (id, group_list, refresh_token, checked, reauth, claim,
                 claimed_until)
@@ -1021,7 +1062,7 @@ impl Tx<'_> {
             params![
                 id,
                 encode_texts(&user.groups),
-                user.refresh.as_deref().map(String::as_str),
+                refresh,
                 int(user.checked),
                 user.reauth,
                 // all 64 bits, as a signed number
@@ -1118,5 +1159,51 @@ impl Tx<'_> {
         Ok(found
             .filter(|(.., started)| *started >= before)
             .map(|(enrollment, verifier, _)| (enrollment, verifier)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_tokens_are_sealed() {
+        let mut store = Store::memory();
+        let tx = store.begin().unwrap();
+        let record = |refresh: &str| UserRecord {
+            groups: vec!["staff".into()],
+            refresh: Some(Zeroizing::new(refresh.into())),
+            checked: 1,
+            reauth: false,
+            claim: None,
+        };
+        tx.put_user("alice", &record("token-a")).unwrap();
+        tx.put_user("bob", &record("token-b")).unwrap();
+        let raw = |id: &str| -> Vec<u8> {
+            tx.0.query_row(
+                "SELECT refresh_token FROM users WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        let alice = raw("alice");
+        assert!(!alice.windows(7).any(|w| w == b"token-a"));
+        assert_eq!(
+            tx.user("alice")
+                .unwrap()
+                .unwrap()
+                .refresh
+                .as_deref()
+                .map(String::as_str),
+            Some("token-a")
+        );
+        // bound to its user: alice's token isn't bob's
+        tx.0.execute(
+            "UPDATE users SET refresh_token = ?1 WHERE id = 'bob'",
+            [&alice],
+        )
+        .unwrap();
+        assert!(tx.user("bob").is_err());
     }
 }

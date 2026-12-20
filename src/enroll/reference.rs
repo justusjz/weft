@@ -111,14 +111,19 @@ pub fn import(
     let old_state = file.state.clone();
     let (network, ca, key) = file.read()?;
     let mut store = open_store(state, database)?;
-    let tx = store.begin()?;
-    if tx.meta("settings")?.is_some() {
+    if store.begin()?.meta("data_key")?.is_some() {
         return Err(invalid(
             "the database has a configuration already: import only into a new one",
         ));
     }
+    let data_key = settings::new_data_key(&mut store, &secret)?;
+    let tx = store.begin()?;
+    if tx.meta("data_key")?.is_some() {
+        return Err(invalid("another import got there first"));
+    }
+    tx.set_meta("data_key", &data_key)?;
     settings::store_settings(&tx, &network, &ca)?;
-    settings::store_ca(&tx, &ca, &key, &secret)?;
+    settings::store_ca(&tx, &ca, &key)?;
     let issuer = network.oidc.as_ref().map(|oidc| oidc.issuer.as_str());
     let imported = match &old_state {
         Some(dir) => Some(legacy::import(&tx, dir, issuer)?),
@@ -228,14 +233,15 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
     crate::node::logging::init();
     let secret = settings::read_secret(&config.secret_file)?;
     let mut store = open_store(&config.state, config.database.as_deref())?;
-    let tx = store.begin()?;
-    let Some((network, ca, key)) = settings::load(&tx, &secret)? else {
-        return Err(invalid(
-            "the database has no configuration yet: import one with weft server import",
-        ));
-    };
-    tx.commit()?;
+    let none =
+        || invalid("the database has no configuration yet: import one with weft server import");
+    if !settings::unlock(&mut store, &secret)? {
+        return Err(none());
+    }
     drop(secret);
+    let tx = store.begin()?;
+    let (network, ca, key) = settings::load(&tx)?.ok_or_else(none)?;
+    tx.commit()?;
     let settings = network.settings(ca)?;
     let ca_fingerprint = key.public_key().fingerprint();
     let url = settings.url.clone();

@@ -35,7 +35,7 @@ pub const LABEL_PSK: &str = "WEFT PRE-SHARED KEY";
 /// Append a private key file to `out`: the algorithm and the seeds the key
 /// derives from, written straight from the key, so that the seeds are only
 /// copied into `out`.
-fn encode_key_file(key: &SigningKey, out: &mut Vec<u8>) {
+pub(crate) fn encode_key_file(key: &SigningKey, out: &mut Vec<u8>) {
     Value::map([
         ("algorithm", u64::from(key.public_key().algorithm()).into()),
         ("seeds", key.seeds().into()),
@@ -44,7 +44,7 @@ fn encode_key_file(key: &SigningKey, out: &mut Vec<u8>) {
 }
 
 /// The key in a private key file, made straight from the seeds in `bytes`.
-fn decode_key_file(bytes: &[u8]) -> io::Result<SigningKey> {
+pub(crate) fn decode_key_file(bytes: &[u8]) -> io::Result<SigningKey> {
     let value = parse(bytes, &["algorithm", "seeds"], "private key")?;
     let f = fields(&value);
     let read = || Some((f.get("algorithm")?.as_uint()?, f.get("seeds")?.as_bytes()?));
@@ -133,13 +133,13 @@ impl KdfParams {
 
     /// Whether decrypting with these parameters is reasonable, so that a
     /// broken or malicious file can't make us allocate unbounded memory.
-    fn plausible(&self) -> bool {
+    pub(crate) fn plausible(&self) -> bool {
         self.memory_kib <= 4 * 1024 * 1024 && self.iterations <= 64 && self.parallelism <= 16
     }
 
     /// Derive the encryption key from a passphrase. Argon2's memory is ours,
     /// so that it's wiped afterwards: the key can be computed from it.
-    fn derive(&self, passphrase: &[u8], salt: &[u8]) -> io::Result<Zeroizing<[u8; 32]>> {
+    pub(crate) fn derive(&self, passphrase: &[u8], salt: &[u8]) -> io::Result<Zeroizing<[u8; 32]>> {
         let params =
             argon2::Params::new(self.memory_kib, self.iterations, self.parallelism, Some(32))
                 .map_err(|e| invalid(format!("invalid Argon2 parameters: {e}")))?;
@@ -247,7 +247,7 @@ pub fn decrypt_key(text: &str, passphrase: &[u8]) -> io::Result<SigningKey> {
 
 /// Room for an encoded `KeyFile` (the longest seeds are 96 bytes), so that
 /// encoding never reallocates and leaves copies of the seeds behind.
-const KEY_FILE_CAPACITY: usize = 256;
+pub(crate) const KEY_FILE_CAPACITY: usize = 256;
 
 fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())

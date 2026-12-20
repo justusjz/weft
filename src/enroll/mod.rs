@@ -6,6 +6,7 @@
 //! - `server`: the server side, without HTTP.
 //! - `store`: its database (not on Android).
 //! - `settings`: the reference server's configuration in it.
+//! - `seal`: the secrets in it.
 //! - `legacy`: the state files of servers before it, for the import.
 //! - `client`: the device side, over any transport.
 //! - `state`: an enrolled device's files.
@@ -36,6 +37,8 @@ pub mod message;
 pub mod oidc;
 #[cfg(not(target_os = "android"))]
 pub mod reference;
+#[cfg(not(target_os = "android"))]
+pub mod seal;
 #[cfg(not(target_os = "android"))]
 pub mod server;
 #[cfg(not(target_os = "android"))]

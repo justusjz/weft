@@ -14,9 +14,11 @@ only with what's about itself: command-line options (or environment variables).
 ## Setting Up
 
 The server's CA signs the devices' certificates and bundles, so it's an online CA. Its key is in
-the database, encrypted with a secret that each replica reads from a file (`--secret-file`, e.g.
-a container secret): Weft's encrypted key format, Argon2id and ChaCha20-Poly1305, with the secret
-as the passphrase. A database without the secret, e.g. a backup, doesn't give the key away; with
+the database, encrypted, as are the OIDC client secret and the users' refresh tokens: each one
+with ChaCha20-Poly1305 under a random data key, bound to what it is (and whose). The data key is
+in the database too, encrypted under a key derived with Argon2id (256 MiB, so about a second at
+each start) from a secret that each replica reads from a file (`--secret-file`, e.g. a container
+secret). A database without the secret, e.g. a backup, doesn't give them away; with
 SQLite, the database and the secret are usually on the same machine, though, where they protect
 each other little.
 
@@ -71,7 +73,7 @@ Each option can also be an environment variable, e.g. `WEFT_SERVER_SECRET_FILE` 
 |--------|---------|---------|
 | `--state` | `/var/lib/weft-server`, on Windows `C:\ProgramData\weft-server` | This replica's own directory: the database (unless `--database`), its lighthouse's files and its ID (`replica`). Unix: created with mode 0700 (an existing one is used as it is, with a warning if others may read it). Windows: it gets access rights for SYSTEM and Administrators only, and the server refuses to start if it or a file in it belongs to anyone else |
 | `--database` | `server.db` in `--state` | The database (SQLite). Replicas share it |
-| `--secret-file` | (required) | A file with the secret that encrypts the CA key in the database (its first line); the same for every replica |
+| `--secret-file` | (required) | A file with the secret that encrypts the CA key and the other secrets in the database (its first line); the same for every replica |
 | `--listen` | `[::]:8080` | TCP address and port for HTTP(S) |
 | `--tls-certificate`, `--tls-key` | none | The TLS certificate chain and key (PEM), e.g. from Let's Encrypt; TLS 1.3 only. Without them, plain HTTP: only behind a reverse proxy that does TLS |
 | `--forwarded` | off | Take the client's address from `X-Forwarded-For` (only behind a reverse proxy that sets it): for the audit log |
@@ -167,7 +169,7 @@ the provider with TLS 1.3 only, trusting the system's roots.
 |-----|---------|---------|
 | `issuer` | (required) | The provider's issuer URL, exactly as in its discovery document. Users are known by the provider's subject (`sub`), which is only unique per issuer: the database remembers the first issuer, and the server doesn't start with another one |
 | `client_id` | (required) | The server's client ID at the provider |
-| `client_secret_file` | (required) | A file with the client secret (first line); `import` puts the secret into the database (like the refresh tokens, not encrypted) |
+| `client_secret_file` | (required) | A file with the client secret (first line); `import` puts the secret into the database, encrypted |
 | `scopes` | `["openid", "email", "profile", "offline_access"]` | The scopes asked for; `offline_access` gives the refresh token for the checks below |
 | `groups_claim` | `"groups"` | The userinfo claim with the user's groups |
 | `allowed_groups` | none | Who may sign in: members of one of these groups (anyone, if none) |
@@ -235,10 +237,9 @@ keeps the CA key away from UDP altogether; configure it by hand then (see "Setti
 ## State and Audit Log
 
 The server keeps everything in a database, `server.db` (SQLite) in the state directory unless
-`--database` says otherwise: the network's settings, the CA's certificate and its key (encrypted
-with the secret file), devices,
-enrollment codes and enrollments in progress, users signed in with OIDC (with their refresh
-tokens) and sign-ins in progress, and the audit log of what happened (enrollments,
+`--database` says otherwise: the network's settings, the CA's certificate and its key (encrypted,
+see "Setting Up"), devices, enrollment codes and enrollments in progress, users signed in with OIDC (with their refresh
+tokens, encrypted) and sign-ins in progress, and the audit log of what happened (enrollments,
 sign-ins, removals, conflicts), which `weft server audit` shows. Every request is one transaction,
 written to disk before the answer goes out. Back up the database, and the secret file
 separately (SQLite's `.backup` or `VACUUM INTO` copies the database while the server runs);

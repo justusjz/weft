@@ -1,9 +1,8 @@
 //! The reference server's configuration, in its database (see `store`):
 //! the network's settings (`NetworkSettings`, a TOML document, as the
-//! keys were in the old configuration file), the CA, and the CA's key,
-//! encrypted with the secret from `--secret-file` (Weft's encrypted key
-//! format: Argon2id and ChaCha20-Poly1305, as `weft ca` writes them, the
-//! secret as the passphrase). Every replica reads them at its start.
+//! keys were in the old configuration file, but the OIDC client secret),
+//! the CA, and, sealed (see `seal`), the CA's key and the OIDC client
+//! secret. Every replica reads them at its start.
 //!
 //! What only matters to one replica (where it listens, its TLS files, its
 //! lighthouse) are command-line options instead (see `cli`).
@@ -19,14 +18,16 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::{
     controlplane::{cert::TrustAnchor, sign::SigningKey},
     enroll::{
         message::{Blocked, BlockedEntry, parse_hex, valid_server},
         oidc::OidcConfig,
+        seal::Sealer,
         server::Settings,
-        store::Tx,
+        store::{Store, Tx},
     },
     node::{
         cli::{load_ca_key, parse_duration},
@@ -230,45 +231,95 @@ pub fn read_secret(path: &Path) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
     Ok(secret)
 }
 
-/// The network's configuration in the database: its settings, CA and the
-/// CA's key (decrypted with `secret`). None if there is none yet.
-pub fn load(
-    tx: &Tx,
-    secret: &[u8],
-) -> io::Result<Option<(NetworkSettings, TrustAnchor, SigningKey)>> {
+/// Open the database's data key with `secret` (see `seal`): false if it
+/// has none yet. Argon2 takes its time, outside of any transaction.
+pub fn unlock(store: &mut Store, secret: &[u8]) -> io::Result<bool> {
+    let wrapped = store.begin()?.meta("data_key")?;
+    let Some(wrapped) = wrapped else {
+        return Ok(false);
+    };
+    store.set_sealer(Sealer::unlock(&wrapped, secret)?);
+    Ok(true)
+}
+
+/// A new data key for the database, sealed under `secret`: for `tx` to
+/// store (`store_data_key`), and set in `store`.
+pub fn new_data_key(store: &mut Store, secret: &[u8]) -> io::Result<Vec<u8>> {
+    let (sealer, wrapped) = Sealer::create(secret, KdfParams::DEFAULT)?;
+    store.set_sealer(sealer);
+    Ok(wrapped)
+}
+
+const CA_KEY: &[u8] = b"ca key";
+const CLIENT_SECRET: &[u8] = b"oidc client secret";
+
+/// The network's configuration in the database: its settings (with the
+/// OIDC client secret), CA and the CA's key. None if there is none yet.
+pub fn load(tx: &Tx) -> io::Result<Option<(NetworkSettings, TrustAnchor, SigningKey)>> {
     let (Some(settings), Some(ca), Some(key)) =
         (tx.meta("settings")?, tx.meta("ca")?, tx.meta("ca_key")?)
     else {
         return Ok(None);
     };
+    let sealer = tx.sealer()?;
     let text = String::from_utf8(settings).map_err(|_| invalid("settings: not UTF-8"))?;
-    let settings: NetworkSettings =
+    let mut settings: NetworkSettings =
         toml::from_str(&text).map_err(|e| invalid(format!("the settings: {e}")))?;
+    if let Some(oidc) = &mut settings.oidc {
+        let sealed = tx
+            .meta("oidc_client_secret")?
+            .ok_or_else(|| invalid("the settings have no OIDC client secret"))?;
+        let secret = sealer
+            .open(CLIENT_SECRET, &sealed)
+            .ok_or_else(|| invalid("the OIDC client secret is malformed"))?;
+        oidc.client_secret = Some(
+            String::from_utf8(secret.to_vec())
+                .map_err(|_| invalid("the OIDC client secret: not UTF-8"))?,
+        );
+    }
     let ca = files::decode_ca(&String::from_utf8_lossy(&ca))?;
-    let key = files::decrypt_key(&String::from_utf8_lossy(&key), secret).map_err(|e| {
-        invalid(format!(
-            "the CA key: {e} (is --secret-file the one it was stored with?)"
-        ))
-    })?;
+    let key = sealer
+        .open(CA_KEY, &key)
+        .ok_or_else(|| invalid("the CA key is malformed"))?;
+    let key = files::decode_key_file(&key)?;
     if key.public_key() != &ca.public_key {
         return Err(invalid("the CA key isn't the CA's"));
     }
     Ok(Some((settings, ca, key)))
 }
 
-/// Store the network's settings, checked.
+/// Store the network's settings, checked; the OIDC client secret sealed,
+/// apart from them.
 pub fn store_settings(tx: &Tx, settings: &NetworkSettings, ca: &TrustAnchor) -> io::Result<()> {
     settings.settings(ca.clone())?;
-    let text = toml::to_string(settings).map_err(io::Error::other)?;
-    tx.set_meta("settings", text.as_bytes())?;
+    let mut value = toml::Table::try_from(settings).map_err(io::Error::other)?;
+    if let Some(toml::Value::Table(oidc)) = value.get_mut("oidc") {
+        oidc.remove("client_secret");
+    }
+    tx.set_meta(
+        "settings",
+        toml::to_string(&value)
+            .map_err(io::Error::other)?
+            .as_bytes(),
+    )?;
+    if let Some(secret) = settings
+        .oidc
+        .as_ref()
+        .and_then(|o| o.client_secret.as_ref())
+    {
+        let sealed = tx.sealer()?.seal(CLIENT_SECRET, secret.as_bytes());
+        tx.set_meta("oidc_client_secret", &sealed)?;
+    }
     Ok(())
 }
 
-/// Store the CA, and its key encrypted with `secret`.
-pub fn store_ca(tx: &Tx, ca: &TrustAnchor, key: &SigningKey, secret: &[u8]) -> io::Result<()> {
-    let encrypted = files::encrypt_key(key, secret, KdfParams::DEFAULT)?;
+/// Store the CA, and its key sealed.
+pub fn store_ca(tx: &Tx, ca: &TrustAnchor, key: &SigningKey) -> io::Result<()> {
+    let mut encoded = Zeroizing::new(Vec::with_capacity(files::KEY_FILE_CAPACITY));
+    files::encode_key_file(key, &mut encoded);
+    let sealed = tx.sealer()?.seal(CA_KEY, &encoded);
     tx.set_meta("ca", files::encode_ca(ca).as_bytes())?;
-    tx.set_meta("ca_key", encrypted.as_bytes())?;
+    tx.set_meta("ca_key", &sealed)?;
     Ok(())
 }
 
