@@ -1,0 +1,85 @@
+:root {
+  color-scheme: light dark;
+  --fg: #1d2125;
+  --muted: #5f6b76;
+  --bg: #ffffff;
+  --panel: #f4f6f8;
+  --line: #d9dee3;
+  --accent: #2563eb;
+  --danger: #b42318;
+  font-family: system-ui, sans-serif;
+  line-height: 1.5;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --fg: #e6e9ec;
+    --muted: #9aa5b1;
+    --bg: #15181b;
+    --panel: #1e2226;
+    --line: #333a41;
+    --accent: #6ea0ff;
+    --danger: #ff7a6e;
+  }
+}
+
+body {
+  margin: 0;
+  color: var(--fg);
+  background: var(--bg);
+}
+
+header {
+  display: flex;
+  align-items: center;
+  gap: 1em;
+  padding: 0.6em 1.5em;
+  border-bottom: 1px solid var(--line);
+}
+
+header .brand {
+  font-weight: 700;
+  margin-right: auto;
+}
+
+header .who {
+  color: var(--muted);
+}
+
+main {
+  max-width: 60em;
+  margin: 2em auto;
+  padding: 0 1.5em;
+}
+
+main.narrow {
+  max-width: 32em;
+  margin-top: 3em;
+}
+
+button {
+  font: inherit;
+  padding: 0.35em 0.9em;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--fg);
+  cursor: pointer;
+}
+
+button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+button.link {
+  border: none;
+  background: none;
+  color: var(--accent);
+  padding: 0;
+}
+
+code {
+  font-family: ui-monospace, monospace;
+}

@@ -116,6 +116,11 @@ sync() {
 	git ls-files -z --cached --others --exclude-standard |
 		xargs -0 tar -cf - --no-recursion -- |
 		vm_ssh 'tar -xf - -C /root/weft'
+	# the web interface, built here (scripts/build-web.sh): for
+	# WEFT_WEB_DIST=/root/weft/web/dist
+	if [ -d web/dist ]; then
+		tar -cf - web/dist | vm_ssh 'tar -xf - -C /root/weft'
+	fi
 }
 
 case "${1:-}" in

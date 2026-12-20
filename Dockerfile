@@ -16,7 +16,8 @@
 # version: Alpine keeps only the newest one per branch, and the digest fixes
 # the branch (3.24), which only gets security updates.
 FROM rust:1.100.1-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS build
-RUN apk add --no-cache musl-dev
+# Node.js for the server's web interface (web/, see build.rs)
+RUN apk add --no-cache musl-dev nodejs npm
 # cargo-auditable embeds the dependency list (from Cargo.lock) in the binary,
 # so that deployed binaries and images can be checked against advisories
 # published later, e.g. with `cargo audit bin`, Trivy or Grype. Built from
@@ -26,6 +27,8 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY src src
 COPY vendor vendor
+COPY web/package.json web/package-lock.json web/index.html web/tsconfig.json web/vite.config.ts web/
+COPY web/src web/src
 RUN cargo auditable build --release --locked && cp target/release/weft /weft
 
 FROM scratch

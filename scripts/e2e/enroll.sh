@@ -216,6 +216,9 @@ if [ -n "$SERVER_NAME" ]; then
   DNSD=$!
 fi
 sleep 0.5
+# the server derives its data key first (Argon2, a second or more)
+for i in $(seq 1 300); do [ -S server.sock ] && break; sleep 0.1; done
+[ -S server.sock ] || fail "the server didn't start: $(cat server.log)"
 
 # a browser: sign in at the URL in file $1, and enter the code the page
 # shows on file descriptor $2
@@ -264,7 +267,7 @@ curl -s --cacert tls-ca.pem -D web.head -o /dev/null -H "Origin: $ORIGIN" \
   --data "token=$TOKEN" "$ORIGIN/admin/login"
 COOKIE=$(sed -n 's/^Set-Cookie: \([^;]*\);.*/\1/p' web.head | tr -d '\r')
 case $COOKIE in __Host-weft-admin=?*) ;; *) fail "no session cookie: $(cat web.head)" ;; esac
-curl -s --cacert tls-ca.pem -H "Cookie: $COOKIE" "$ORIGIN/admin" | grep -q "Signed in as e2e-admin" ||
+curl -s --cacert tls-ca.pem -H "Cookie: $COOKIE" "$ORIGIN/admin/api/session" | grep -q "\"name\":\"e2e-admin\"" ||
   fail "not signed in with the session"
 curl -s --cacert tls-ca.pem -o /dev/null -w '%{http_code}' -H "Origin: $ORIGIN" \
   --data "token=$TOKEN" "$ORIGIN/admin/login" | grep -q 403 || fail "a link worked twice"

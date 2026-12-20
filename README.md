@@ -61,8 +61,12 @@ and protocol in [docs/wire-format.md](docs/wire-format.md).
 
 ## Building
 
-Weft needs a current stable Rust and a C compiler (for aws-lc and the vendored post-quantum code
-in `vendor/`). For a static binary, build for
+Weft needs a current stable Rust, a C compiler (for aws-lc and the vendored post-quantum code
+in `vendor/`) and Node.js 20.19 or later with npm, for the enrollment server's web interface
+(`web/`, which `build.rs` builds with npm and embeds in the binary; `npm ci` fetches the
+packages pinned in `web/package-lock.json`, without running their install scripts). Without
+Node.js, `WEFT_WEB_DIST=<dir>` takes an interface built elsewhere (`scripts/build-web.sh` builds
+one into `web/dist`), or `WEFT_WEB=none` builds the server without it. For a static binary, build for
 musl (with rustup: `rustup target add x86_64-unknown-linux-musl`, or `aarch64-unknown-linux-musl`
 on arm64):
 
@@ -188,8 +192,9 @@ as root (in CI). `freebsd.sh` runs two nodes on FreeBSD, one in a vnet jail, as 
 tests run in a VM (`scripts/freebsd-vm.sh`, QEMU with KVM, here and in CI):
 
 ```
+scripts/build-web.sh   # the web interface, built here (no npm in the VM)
 scripts/freebsd-vm.sh start && scripts/freebsd-vm.sh setup && scripts/freebsd-vm.sh sync
-scripts/freebsd-vm.sh ssh 'cd weft && cargo test && cargo build --release && scripts/e2e/freebsd.sh target/release/weft'
+scripts/freebsd-vm.sh ssh 'cd weft && export WEFT_WEB_DIST=/root/weft/web/dist && cargo test && cargo build --release && scripts/e2e/freebsd.sh target/release/weft'
 ```
 
 ## Roadmap

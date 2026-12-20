@@ -1,4 +1,5 @@
-//! Builds the vendored C code (see `vendor/README.md`).
+//! Builds the vendored C code (see `vendor/README.md`), and the reference
+//! server's web interface (see `web/`).
 
 use std::{
     env,
@@ -21,6 +22,104 @@ fn main() {
     frodo();
     hqc();
     ntruprime();
+    web();
+}
+
+/// The reference server's web interface (`web/`, Solid and Vite): built
+/// with npm into OUT_DIR, and listed in `web_assets.rs` for
+/// `src/enroll/web.rs` to embed. `WEFT_WEB_DIST` takes a built one instead
+/// (e.g. from CI); `WEFT_WEB=none` builds the server without it, as for
+/// Android (no server there).
+fn web() {
+    println!("cargo::rerun-if-env-changed=WEFT_WEB");
+    println!("cargo::rerun-if-env-changed=WEFT_WEB_DIST");
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let android = env::var("CARGO_CFG_TARGET_OS").unwrap() == "android";
+    let dist = if android || env::var("WEFT_WEB").is_ok_and(|v| v == "none") {
+        None
+    } else if let Some(dist) = env::var_os("WEFT_WEB_DIST") {
+        let dist = PathBuf::from(dist);
+        println!("cargo::rerun-if-changed={}", dist.display());
+        Some(dist)
+    } else {
+        Some(build_web(&out))
+    };
+    let mut files = Vec::new();
+    if let Some(dist) = &dist {
+        list_files(dist, dist, &mut files);
+        if !files.iter().any(|(name, _)| name == "index.html") {
+            panic!("{}: no index.html", dist.display());
+        }
+    }
+    files.sort();
+    let mut code = String::from(
+        "/// The web interface's files: path below /admin/, and content.\n\
+         pub static ASSETS: &[(&str, &[u8])] = &[\n",
+    );
+    for (name, path) in &files {
+        code.push_str(&format!(
+            "    ({name:?}, include_bytes!({:?})),\n",
+            path.display().to_string()
+        ));
+    }
+    code.push_str("];\n");
+    std::fs::write(out.join("web_assets.rs"), code).unwrap();
+}
+
+/// `npm ci` (again only when the lockfile changed) and `vite build` in
+/// `web/`: the built files.
+fn build_web(out: &Path) -> PathBuf {
+    let web = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("web");
+    for name in [
+        "src",
+        "index.html",
+        "package.json",
+        "package-lock.json",
+        "vite.config.ts",
+        "tsconfig.json",
+    ] {
+        println!("cargo::rerun-if-changed=web/{name}");
+    }
+    // npm is a script on Windows (the host's: this runs on the host)
+    let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+    let run = |args: &[&str]| {
+        let status = std::process::Command::new(npm)
+            .args(args)
+            .current_dir(&web)
+            .status()
+            .unwrap_or_else(|e| {
+                panic!(
+                    "can't run {npm} for the web interface ({e}): install Node.js, or set \
+                     WEFT_WEB_DIST to a built one, or WEFT_WEB=none to build without it"
+                )
+            });
+        if !status.success() {
+            panic!("{npm} {} failed in {}", args.join(" "), web.display());
+        }
+    };
+    let lock = std::fs::read(web.join("package-lock.json")).unwrap();
+    let stamp = web.join("node_modules").join(".weft-lock");
+    if std::fs::read(&stamp).ok().as_ref() != Some(&lock) {
+        // exactly the lockfile's packages, and none of their install scripts
+        run(&["ci", "--ignore-scripts", "--no-audit", "--no-fund"]);
+        std::fs::write(&stamp, &lock).unwrap();
+    }
+    let dist = out.join("web");
+    let dist_arg = dist.display().to_string();
+    run(&["run", "build", "--", "--outDir", &dist_arg, "--emptyOutDir"]);
+    dist
+}
+
+fn list_files(root: &Path, dir: &Path, files: &mut Vec<(String, PathBuf)>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            list_files(root, &path, files);
+        } else {
+            let name = path.strip_prefix(root).unwrap().to_string_lossy();
+            files.push((name.replace('\\', "/"), path));
+        }
+    }
 }
 
 /// Whether we build for Windows with MSVC's toolchain, where the C code is

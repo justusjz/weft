@@ -15,8 +15,10 @@ name="weft-$version-x86_64-freebsd"
 vm="$(dirname "$0")/../../scripts/freebsd-vm.sh"
 # the same version as install-tools.sh and the Dockerfile
 "$vm" ssh 'cargo auditable --version >/dev/null 2>&1 || cargo install --locked cargo-auditable@0.7.8' >&2
+# the web interface, built here (no npm in the VM)
+"$(dirname "$0")/../../scripts/build-web.sh" >&2
 "$vm" sync
-"$vm" ssh 'cd /root/weft && cargo auditable build --release --locked' >&2
+"$vm" ssh 'cd /root/weft && WEFT_WEB_DIST=/root/weft/web/dist cargo auditable build --release --locked' >&2
 rm -rf "assets" "$name"
 mkdir "assets" "$name"
 "$vm" ssh 'cat /root/weft/target/release/weft' > "$name/weft"

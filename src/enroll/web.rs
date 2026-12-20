@@ -1,5 +1,6 @@
-//! The reference server's web interface (`/admin`): for now, signing in
-//! with a one-time link and out again.
+//! The reference server's web interface (`/admin`): the app in `web/`
+//! (built and embedded by `build.rs`), its JSON API (`/admin/api/`), and
+//! signing in with a one-time link.
 //!
 //! `weft server login --name <who>` (over the admin socket, so only root
 //! on the server's machine) makes a link, `<url>/admin/login#<token>`:
@@ -10,8 +11,8 @@
 //! over HTTPS) that ends after `SESSION_IDLE` unused, or `SESSION_LIFETIME`
 //! at most. The database keeps only SHA-256 hashes of the tokens (so that
 //! a copy of it signs no one in), and the sessions' CSRF tokens, which
-//! every form sends back; a POST also has to come from the server's own
-//! origin.
+//! the app sends back with every API request that changes something
+//! (`X-CSRF-Token`); a POST also has to come from the server's own origin.
 
 use aws_lc_rs::{constant_time, digest, rand};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -19,7 +20,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use crate::enroll::{
     http::{Request, Response},
     message::percent_decode,
-    reference::{escape, page},
+    reference::page,
     server::{Directory, Server},
     store::{AdminSession, Result},
 };
@@ -178,15 +179,6 @@ fn session(
     })
 }
 
-fn signed_out() -> Response {
-    page(
-        403,
-        "Not signed in",
-        "<p>To sign in, run <code>weft server login --name &lt;your name&gt;</code> on the \
-         server, and open the link it prints.</p>",
-    )
-}
-
 fn forbidden() -> Response {
     page(
         403,
@@ -274,45 +266,104 @@ fn answer(
                     request.ip
                 ),
             )?;
-            let mut response = Response::redirect("/admin".into());
+            let mut response = Response::redirect("/admin/".into());
             response.cookies.push(site.session_cookie(&token));
             response
         }
-        ("/admin", false) => match session(server, site, request, now)? {
-            None => signed_out(),
-            Some((_, session)) => page(
-                200,
-                "Weft",
-                &format!(
-                    "<p>Signed in as {}.</p>\
-                     <form method=\"post\" action=\"/admin/logout\">\
-                     <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
-                     <button type=\"submit\">Sign out</button></form>",
-                    escape(&session.name),
-                    URL_SAFE_NO_PAD.encode(&session.csrf)
+        _ if path.starts_with("/admin/api/") => {
+            return api(server, site, request, &path["/admin/api/".len()..], now);
+        }
+        (_, false) => match path.strip_prefix("/admin/assets/") {
+            Some(name) => asset(&format!("assets/{name}")),
+            // the app's own paths
+            None => match asset("index.html") {
+                response if response.status == 200 => response,
+                _ => page(
+                    404,
+                    "No web interface",
+                    "<p>This server was built without its web interface.</p>",
                 ),
-            ),
+            },
         },
-        ("/admin/logout", true) => {
-            let Some((hash, session)) = session(server, site, request, now)? else {
-                return Ok(signed_out());
-            };
-            let csrf = form_field(&request.body, "csrf")
-                .and_then(|text| URL_SAFE_NO_PAD.decode(text).ok())
-                .unwrap_or_default();
-            if constant_time::verify_slices_are_equal(&csrf, &session.csrf).is_err() {
-                return Ok(forbidden());
-            }
+        _ => Response::text(404, "not found"),
+    })
+}
+
+/// A file of the built web interface (see `build.rs`).
+fn asset(name: &str) -> Response {
+    let Some((_, content)) = ASSETS.iter().find(|(n, _)| *n == name) else {
+        return Response::text(404, "not found");
+    };
+    let content_type = match name.rsplit('.').next() {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("woff2") => "font/woff2",
+        _ => "application/octet-stream",
+    };
+    let mut response = Response::new(200, content_type, *content);
+    // hashed names: the same name is the same file
+    if name.starts_with("assets/") {
+        response.cache = Some("public, max-age=31536000, immutable");
+    }
+    response
+}
+
+include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
+
+fn json(status: u16, value: &serde_json::Value) -> Response {
+    Response::new(status, "application/json", value.to_string())
+}
+
+fn api_error(status: u16, message: &str) -> Response {
+    json(status, &serde_json::json!({ "error": message }))
+}
+
+/// Answer a request of the JSON API (`/admin/api/<path>`): all of them for
+/// a session only, and those that change something with its CSRF token in
+/// `X-CSRF-Token` too.
+fn api(
+    server: &mut Server<impl Directory>,
+    site: &Site,
+    request: &Request,
+    path: &str,
+    now: u64,
+) -> Result<Response> {
+    let Some((hash, session)) = session(server, site, request, now)? else {
+        return Ok(api_error(401, "not signed in"));
+    };
+    let post = request.method == "POST";
+    if post {
+        let csrf = request
+            .csrf
+            .as_deref()
+            .and_then(|text| URL_SAFE_NO_PAD.decode(text).ok())
+            .unwrap_or_default();
+        if constant_time::verify_slices_are_equal(&csrf, &session.csrf).is_err() {
+            return Ok(api_error(403, "the request has no valid CSRF token"));
+        }
+    }
+    Ok(match (path, post) {
+        ("session", false) => json(
+            200,
+            &serde_json::json!({
+                "name": session.name,
+                "csrf": URL_SAFE_NO_PAD.encode(&session.csrf),
+            }),
+        ),
+        ("logout", true) => {
             server.transaction(|_, tx| tx.delete_admin_session(&hash))?;
             server.note(
                 now,
                 format!("{} signed out of the web interface", session.name),
             )?;
-            let mut response = Response::redirect("/admin".into());
+            let mut response = json(200, &serde_json::json!({}));
             response.cookies.push(site.clear_cookie());
             response
         }
-        _ => Response::text(404, "not found"),
+        _ => api_error(404, "no such API"),
     })
 }
 
@@ -360,6 +411,7 @@ mod tests {
             ip: "192.0.2.9".parse().unwrap(),
             cookie: cookie.map(str::to_owned),
             origin: Some(URL.into()),
+            csrf: None,
         }
     }
 
@@ -370,11 +422,9 @@ mod tests {
         response.cookies[0].split(';').next().unwrap().to_owned()
     }
 
-    fn csrf(page: &Response) -> String {
-        let html = String::from_utf8(page.body.clone()).unwrap();
-        let field = "name=\"csrf\" value=\"";
-        let start = html.find(field).unwrap() + field.len();
-        html[start..start + html[start..].find('"').unwrap()].to_owned()
+    fn csrf(session: &Response) -> String {
+        let value: serde_json::Value = serde_json::from_slice(&session.body).unwrap();
+        value["csrf"].as_str().unwrap().to_owned()
     }
 
     #[test]
@@ -416,44 +466,41 @@ mod tests {
         let page = handle(
             &mut server,
             &site,
-            &request("GET", "/admin", "", Some(&cookie)),
+            &request("GET", "/admin/api/session", "", Some(&cookie)),
             1003,
         );
         assert_eq!(page.status, 200);
-        assert!(String::from_utf8_lossy(&page.body).contains("Signed in as alice"));
+        assert!(String::from_utf8_lossy(&page.body).contains("\"name\":\"alice\""));
         assert_eq!(
             handle(
                 &mut server,
                 &site,
-                &request("GET", "/admin", "", None),
+                &request("GET", "/admin/api/session", "", None),
                 1003
             )
             .status,
-            403
+            401
         );
 
         // signing out takes the session's CSRF token
         let out = |csrf: &str| {
-            request(
-                "POST",
-                "/admin/logout",
-                &format!("csrf={csrf}"),
-                Some(&cookie),
-            )
+            let mut r = request("POST", "/admin/api/logout", "{}", Some(&cookie));
+            r.csrf = Some(csrf.into());
+            r
         };
         assert_eq!(handle(&mut server, &site, &out("AAAA"), 1004).status, 403);
         let response = handle(&mut server, &site, &out(&csrf(&page)), 1004);
-        assert_eq!(response.status, 303);
+        assert_eq!(response.status, 200);
         assert!(response.cookies[0].contains("Max-Age=0"));
         assert_eq!(
             handle(
                 &mut server,
                 &site,
-                &request("GET", "/admin", "", Some(&cookie)),
+                &request("GET", "/admin/api/session", "", Some(&cookie)),
                 1005
             )
             .status,
-            403
+            401
         );
         let audit = server.audit_log(10).unwrap();
         assert!(
@@ -461,6 +508,34 @@ mod tests {
                 .iter()
                 .any(|(_, t)| t == "alice signed out of the web interface")
         );
+    }
+
+    #[test]
+    fn serves_the_app() {
+        let (mut server, _) = crate::enroll::server::tests::server();
+        let site = Site { url: URL };
+        let get = |server: &mut Server<_>, path: &str| {
+            handle(server, &site, &request("GET", path, "", None), 1000)
+        };
+        // index.html for the app's own paths, uncached
+        let index = get(&mut server, "/admin/devices");
+        assert_eq!(index.status, 200);
+        assert_eq!(index.content_type, "text/html; charset=utf-8");
+        assert_eq!(index.cache, None);
+        let html = String::from_utf8(index.body).unwrap();
+        let script = html
+            .split("src=\"/admin/")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        let asset = get(&mut server, &format!("/admin/{script}"));
+        assert_eq!(asset.status, 200);
+        assert_eq!(asset.content_type, "text/javascript; charset=utf-8");
+        assert!(asset.cache.unwrap().contains("immutable"));
+        assert_eq!(get(&mut server, "/admin/assets/nothing.js").status, 404);
+        assert_eq!(get(&mut server, "/admin/api/nothing").status, 401);
     }
 
     #[test]
@@ -477,7 +552,7 @@ mod tests {
 
         let t = token(create_link(&mut server, URL, "alice", 1000).unwrap());
         let cookie = session_cookie(&handle(&mut server, &site, &login(&t), 1000));
-        let admin = request("GET", "/admin", "", Some(&cookie));
+        let admin = request("GET", "/admin/api/session", "", Some(&cookie));
         // used now and then: lasts until its lifetime ends
         let mut now = 1000;
         while now + SESSION_IDLE / 2 < 1000 + SESSION_LIFETIME {
@@ -486,16 +561,16 @@ mod tests {
         }
         assert_eq!(
             handle(&mut server, &site, &admin, 1000 + SESSION_LIFETIME + 1).status,
-            403
+            401
         );
 
         // unused for too long
         let t = token(create_link(&mut server, URL, "bob", 2000).unwrap());
         let cookie = session_cookie(&handle(&mut server, &site, &login(&t), 2000));
-        let admin = request("GET", "/admin", "", Some(&cookie));
+        let admin = request("GET", "/admin/api/session", "", Some(&cookie));
         assert_eq!(
             handle(&mut server, &site, &admin, 2000 + SESSION_IDLE + 1).status,
-            403
+            401
         );
     }
 }

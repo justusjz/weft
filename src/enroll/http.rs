@@ -43,6 +43,8 @@ pub struct Request {
     /// The `Cookie` header, and `Origin` (for the web interface).
     pub cookie: Option<String>,
     pub origin: Option<String>,
+    /// `X-CSRF-Token`, which the web interface's app sends.
+    pub csrf: Option<String>,
 }
 
 #[derive(Debug)]
@@ -54,6 +56,8 @@ pub struct Response {
     pub location: Option<String>,
     /// `Set-Cookie` headers.
     pub cookies: Vec<String>,
+    /// `Cache-Control`, if not `no-store`.
+    pub cache: Option<&'static str>,
 }
 
 impl Response {
@@ -64,6 +68,7 @@ impl Response {
             body: body.into(),
             location: None,
             cookies: Vec::new(),
+            cache: None,
         }
     }
 
@@ -305,6 +310,7 @@ fn read_request(
                     ip,
                     cookie: header("cookie").map(str::to_owned),
                     origin: header("origin").map(str::to_owned),
+                    csrf: header("x-csrf-token").map(str::to_owned),
                 };
                 let mut body = buffer[head..].to_vec();
                 if body.len() > length {
@@ -338,14 +344,16 @@ fn reason(status: u16) -> &'static str {
 fn write_response(stream: &mut impl Write, response: &Response) -> io::Result<()> {
     let mut head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\
-         Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
+         Cache-Control: {}\r\nX-Content-Type-Options: nosniff\r\n\
          X-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n\
-         Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; \
-         script-src 'self'; form-action 'self'; frame-ancestors 'none'\r\n",
+         Content-Security-Policy: default-src 'none'; style-src 'self' 'unsafe-inline'; \
+         script-src 'self'; connect-src 'self'; img-src 'self' data:; form-action 'self'; \
+         frame-ancestors 'none'; base-uri 'none'\r\n",
         response.status,
         reason(response.status),
         response.content_type,
-        response.body.len()
+        response.body.len(),
+        response.cache.unwrap_or("no-store"),
     );
     if let Some(location) = &response.location {
         head.push_str(&format!("Location: {location}\r\n"));
