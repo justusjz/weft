@@ -29,9 +29,11 @@ weft-enroll = { git = "https://github.com/justusjz/weft", rev = "<commit>" }
    `weft encrypt-key`) writes it, asking for the passphrase only if it's encrypted. The server
    signs certificates and bundles with it, in process.
 2. **`server::Settings`**: the URL devices use (exactly as in invites), the CAs bundles list
-   (the signing CA among them), the overlay networks to allocate addresses from, lighthouses,
-   relays, hosts, blocklist entries, split DNS (`dns_forward`), and the lifetimes.
-   `Settings::check` tells whether the lists fit into bundles.
+   (the signing CA among them), the overlay networks (`AddressRange`: certificates get the
+   network's prefix length, addresses come from its `pool`, e.g. a /64 of a /48), reserved
+   addresses, lighthouses, relays, hosts, blocklist entries, split DNS (`dns_forward`), and the
+   lifetimes. `Settings::check` tells whether the lists fit into bundles, and the pools into
+   their networks.
 3. **Storage**: anything that implements `storage::Storage`; see below.
 4. **A `server::Directory`**: asked at every renewal whether a user may still renew, and with
    which groups (`Check::Allowed { groups }`), or has to sign in again (`Check::Reauth`). It
@@ -59,7 +61,9 @@ replicas) work together: give each worker its own.
 ### Administration and upkeep
 
 - `create_code` makes an enrollment code for a `Grant` (name, groups, fixed addresses or not,
-  expiry), `invite` the `weft://enroll?...` link with or without a code.
+  expiry), or says what's wrong with its fixed addresses (each in another network, in their
+  order, with its prefix length, and free; reserved ones and those outside the pools are
+  fine); `invite` makes the `weft://enroll?...` link with or without a code.
 - `devices`, `set_groups`, `remove`, `require_reauth` (a user has to sign in again on all of
   their devices, e.g. when the identity provider says so), `audit_log`, `note`.
 - Call `apply_revocations` regularly (the reference server: every minute): the old keys of

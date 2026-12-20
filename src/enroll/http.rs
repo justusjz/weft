@@ -496,7 +496,9 @@ mod tests {
         let settings = Settings {
             url: url.clone(),
             cas: vec![anchor.clone()],
-            networks: vec!["fd00::/64".parse().unwrap()],
+            networks: vec![crate::enroll::server::AddressRange::new(
+                "fd00::/64".parse().unwrap(),
+            )],
             reserved: vec![],
             certificate_lifetime: 86400,
             bundle_lifetime: 86400,
@@ -510,12 +512,16 @@ mod tests {
         let mut server =
             Server::new(settings, ca, Allow, crate::enroll::store::Store::memory()).unwrap();
         let code = server
-            .create_code(Grant {
-                name: "printer".into(),
-                groups: vec![],
-                addresses: None,
-                expires: u64::MAX,
-            })
+            .create_code(
+                Grant {
+                    name: "printer".into(),
+                    groups: vec![],
+                    addresses: None,
+                    expires: u64::MAX,
+                },
+                0,
+            )
+            .unwrap()
             .unwrap();
         let (jobs, requests) = crossbeam_channel::unbounded::<Job>();
         thread::spawn(move || serve(listener, None, false, forward(jobs)));

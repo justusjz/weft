@@ -469,7 +469,9 @@ pub(crate) mod tests {
         let settings = Settings {
             url: URL.into(),
             cas: vec![anchor],
-            networks: vec!["fd00::/64".parse().unwrap()],
+            networks: vec![crate::enroll::server::AddressRange::new(
+                "fd00::/64".parse().unwrap(),
+            )],
             reserved: vec![],
             certificate_lifetime: 86400,
             bundle_lifetime: 3 * 86400,
@@ -571,12 +573,16 @@ pub(crate) mod tests {
         let code = {
             let (server, _) = &mut *shared.borrow_mut();
             server
-                .create_code(crate::enroll::server::Grant {
-                    name: "printer".into(),
-                    groups: vec![],
-                    addresses: None,
-                    expires: 2000,
-                })
+                .create_code(
+                    crate::enroll::server::Grant {
+                        name: "printer".into(),
+                        groups: vec![],
+                        addresses: None,
+                        expires: 2000,
+                    },
+                    1000,
+                )
+                .unwrap()
                 .unwrap()
         };
         invite.ca = Some([1; 32]);

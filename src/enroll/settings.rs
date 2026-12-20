@@ -27,7 +27,7 @@ use crate::{
         message::{Blocked, BlockedEntry, parse_hex, valid_server},
         oidc::OidcConfig,
         seal::Sealer,
-        server::Settings,
+        server::{AddressRange, Settings},
         store::{Store, Tx},
     },
     node::{
@@ -131,6 +131,7 @@ impl NetworkSettings {
             .iter()
             .map(|n| {
                 n.parse::<Prefix>()
+                    .map(AddressRange::new)
                     .map_err(|e| invalid(format!("networks: {n:?}: {e}")))
             })
             .collect::<io::Result<Vec<_>>>()?;

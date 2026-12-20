@@ -134,28 +134,18 @@ impl<D: Directory> Network for Server<D> {
                 .map(|a| a.trim().parse::<Prefix>())
                 .collect::<std::result::Result<Vec<_>, _>>()
             {
-                Ok(list) if crate::controlplane::cert::valid_addresses(&list) => Some(list),
-                _ => return Ok(Err("invalid addresses".into())),
+                Ok(list) => Some(list),
+                Err(e) => return Ok(Err(format!("addresses: {e}"))),
             }
         };
-        if let Some(list) = &addresses
-            && let Some(addr) = self.in_use(list, now, true)?
-        {
-            return Ok(Err(format!(
-                "{addr} is taken: a device has it (or had it, with a certificate that's still \
-                 valid), or another enrollment code fixes it"
-            )));
-        }
-        let code = Server::create_code(
-            self,
-            Grant {
-                name: name.to_owned(),
-                groups,
-                addresses,
-                expires: now.saturating_add(code.valid_for),
-            },
-        )?;
-        Ok(Ok(self.invite(Some(code)).encode()))
+        // the server checks the addresses
+        let grant = Grant {
+            name: name.to_owned(),
+            groups,
+            addresses,
+            expires: now.saturating_add(code.valid_for),
+        };
+        Ok(Server::create_code(self, grant, now)?.map(|code| self.invite(Some(code)).encode()))
     }
 
     fn audit_log(&mut self, limit: usize) -> Result<Vec<(u64, String)>> {

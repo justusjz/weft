@@ -13,7 +13,7 @@ use weft_enroll::{
     cert::TrustAnchor,
     files,
     message::{Answer, Body, Request, SignedBundle},
-    server::{Check, Context, Directory, Grant, Server, Settings},
+    server::{AddressRange, Check, Context, Directory, Grant, Server, Settings},
     sign::{MLDSA65_P384, SigningKey},
     storage::{MemoryStorage, Result},
 };
@@ -49,7 +49,15 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
     let settings = Settings {
         url: url.into(),
         cas: vec![anchor],
-        networks: vec!["fd00:1::/64".parse()?, "10.10.0.0/24".parse()?],
+        // devices get addresses in fd00:1::/48 (and so reach all of it),
+        // allocated from fd00:1:0:2::/64 only; and one in 10.10.0.0/24
+        networks: vec![
+            AddressRange {
+                network: "fd00:1::/48".parse()?,
+                pool: Some("fd00:1:0:2::/64".parse()?),
+            },
+            AddressRange::new("10.10.0.0/24".parse()?),
+        ],
         reserved: vec![],
         certificate_lifetime: 30 * 86400,
         bundle_lifetime: 7 * 86400,
@@ -67,12 +75,14 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
     let mut server = Server::new(settings, ca, Everyone, MemoryStorage::new())?;
 
     // an admin makes an invite with a code
-    let code = server.create_code(Grant {
+    let grant = Grant {
         name: "printer".into(),
         groups: vec!["devices".into()],
         addresses: None,
         expires: now + 86400,
-    })?;
+    };
+    // Err: what's wrong with the grant's fixed addresses
+    let code = server.create_code(grant, now)??;
     println!("invite: {}", server.invite(Some(code.clone())).encode());
 
     // a device enrolls with it: what arrives as the body of a POST to

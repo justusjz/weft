@@ -70,9 +70,10 @@ pub struct Settings {
     pub cas: Vec<TrustAnchor>,
     /// Networks to allocate addresses from: every device gets one address
     /// in each, the first one identifying it.
-    pub networks: Vec<Prefix>,
+    pub networks: Vec<AddressRange>,
     /// Addresses never allocated (e.g. nodes configured outside the
     /// server); the lighthouses', relays' and hosts' are skipped anyway.
+    /// Ranges are skipped at once, however large.
     pub reserved: Vec<Prefix>,
     pub certificate_lifetime: u64,
     pub bundle_lifetime: u64,
@@ -86,11 +87,46 @@ pub struct Settings {
     pub dns_forward: Vec<zones::Forward>,
 }
 
+/// A network devices get addresses in, and where in it they're allocated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AddressRange {
+    /// The network: certificates have its prefix length (an address in
+    /// fd00::/48 is e.g. fd00::2:0:0:1/48).
+    pub network: Prefix,
+    /// Where in it addresses are allocated from (e.g. fd00:0:0:2::/64),
+    /// leaving the rest to others (or to fixed addresses); None: anywhere.
+    pub pool: Option<Prefix>,
+}
+
+impl AddressRange {
+    /// A network allocated from anywhere.
+    pub fn new(network: Prefix) -> AddressRange {
+        AddressRange {
+            network,
+            pool: None,
+        }
+    }
+}
+
 impl Settings {
-    /// Whether the lists fit into bundles (devices reject longer ones).
-    /// Their total size is only known per bundle: the server refuses to
-    /// issue bundles beyond `MAX_BUNDLE`.
+    /// Whether the lists fit into bundles (devices reject longer ones),
+    /// and the networks' pools are in them. The bundles' total size is
+    /// only known per bundle: the server refuses to issue bundles beyond
+    /// `MAX_BUNDLE`.
     pub fn check(&self) -> std::result::Result<(), String> {
+        if self.networks.is_empty() {
+            return Err("networks: at least one is needed".into());
+        }
+        for range in &self.networks {
+            if let Some(pool) = range.pool
+                && !range.network.network().covers(pool)
+            {
+                return Err(format!(
+                    "networks: the pool {pool} isn't in the network {}",
+                    range.network
+                ));
+            }
+        }
         let lists = [
             ("cas", self.cas.len(), MAX_CAS),
             ("lighthouses", self.lighthouses.len(), MAX_ADDRESSES),
@@ -430,11 +466,23 @@ where
         self.op(|op| op.log(now, text.clone()))
     }
 
-    /// A new enrollment code for `grant`.
-    pub fn create_code(&mut self, grant: Grant) -> Result<String> {
+    /// A new enrollment code for `grant`. Err with what's wrong with its
+    /// fixed addresses, if any (see `Op::check_fixed`).
+    pub fn create_code(
+        &mut self,
+        grant: Grant,
+        now: u64,
+    ) -> Result<std::result::Result<String, String>> {
         let code = hex(&random::<12>());
-        self.op(|op| op.tx.put_code(&code, &grant))?;
-        Ok(code)
+        self.op(|op| {
+            if let Some(addresses) = &grant.addresses
+                && let Err(e) = op.check_fixed(addresses, now)?
+            {
+                return Ok(Err(e));
+            }
+            op.tx.put_code(&code, &grant)?;
+            Ok(Ok(code.clone()))
+        })
     }
 
     /// Answer a SignedRequest. A failing database answers `internal`
@@ -1479,7 +1527,60 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
             .find(|a| taken.contains(a)))
     }
 
-    /// One free address in each network: none a device has or an
+    /// Whether `addresses` can be an enrollment code's: valid for a
+    /// certificate, each in another network (in their order, not
+    /// necessarily all of them) with its prefix length, and free (see
+    /// `taken`, codes included). Reserved addresses (and those outside the
+    /// pools) are fine: they're kept for such devices. Err with what's
+    /// wrong.
+    fn check_fixed(
+        &self,
+        addresses: &[Prefix],
+        now: u64,
+    ) -> Result<std::result::Result<(), String>> {
+        if !valid_addresses(addresses) {
+            return Ok(Err(format!("addresses: 1 to {MAX_ADDRESSES}, each once")));
+        }
+        let networks = &self.settings.networks;
+        let mut next = 0;
+        for address in addresses {
+            let Some(i) = networks
+                .iter()
+                .position(|r| r.network.contains(address.addr()))
+            else {
+                return Ok(Err(format!("{address} is in none of the networks")));
+            };
+            let network = networks[i].network.network();
+            if i < next {
+                return Ok(Err(format!(
+                    "{address}: one address per network, in the order of the networks"
+                )));
+            }
+            if address.len() != network.len() {
+                return Ok(Err(format!(
+                    "{address}: its network {network} needs /{}",
+                    network.len()
+                )));
+            }
+            let (first, last) = span(network);
+            let at = bits(address.addr());
+            if at == first || (address.addr().is_ipv4() && at == last) {
+                return Ok(Err(format!(
+                    "{address} is the network's own address, not a host's"
+                )));
+            }
+            next = i + 1;
+        }
+        if let Some(addr) = self.in_use(addresses, now, true)? {
+            return Ok(Err(format!(
+                "{addr} is taken: a device has it (or had it, with a certificate that's still \
+                 valid), or another enrollment code fixes it"
+            )));
+        }
+        Ok(Ok(()))
+    }
+
+    /// One free address in each network's pool: none a device has or an
     /// enrollment code fixes (see `taken`), nor one the settings name.
     fn allocate(&self, now: u64) -> Result<Option<Vec<Prefix>>> {
         let taken = self.taken(now, true)?;
@@ -1489,14 +1590,42 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
             settings.lighthouses.contains(&mapped)
                 || settings.relays.contains(&mapped)
                 || settings.hosts.iter().any(|(a, _)| *a == mapped)
-                || settings.reserved.iter().any(|r| r.contains(addr))
         };
         Ok(settings
             .networks
             .iter()
-            .map(|network| {
-                let addr = hosts(*network).find(|&addr| !known(addr) && !taken.contains(&addr))?;
-                Prefix::new(addr, network.len())
+            .map(|range| {
+                let network = range.network.network();
+                let v4 = network.addr().is_ipv4();
+                let reserved: Vec<(u128, u128)> = settings
+                    .reserved
+                    .iter()
+                    .filter(|r| r.addr().is_ipv4() == v4)
+                    .map(|r| span(r.network()))
+                    .collect();
+                let (net_first, net_last) = span(network);
+                let (mut at, last) = span(range.pool.map_or(network, |p| p.network()));
+                loop {
+                    // reserved ranges at once: they may be huge
+                    if let Some(&(_, end)) = reserved.iter().find(|&&(s, e)| s <= at && at <= e) {
+                        if end >= last {
+                            return None;
+                        }
+                        at = end + 1;
+                        continue;
+                    }
+                    let addr = from_bits(v4, at);
+                    // neither the network's own address, nor (in IPv4) its
+                    // broadcast address
+                    let host = at != net_first && (!v4 || at != net_last);
+                    if host && !known(addr) && !taken.contains(&addr) {
+                        return Prefix::new(addr, network.len());
+                    }
+                    if at == last {
+                        return None;
+                    }
+                    at += 1;
+                }
             })
             .collect::<Option<Vec<_>>>()
             .filter(|a| !a.is_empty()))
@@ -1718,26 +1847,30 @@ fn too_large(name: &str) -> String {
     )
 }
 
-/// The host addresses of a network, in order: neither the network's own
-/// address nor (in IPv4) its broadcast address.
-fn hosts(network: Prefix) -> Box<dyn Iterator<Item = IpAddr>> {
-    let network = network.network();
-    match network.addr() {
-        IpAddr::V4(a) => {
-            let base = a.to_bits();
-            let size = 1u64 << (32 - network.len());
-            Box::new(
-                (1..size.saturating_sub(1))
-                    .map(move |i| IpAddr::V4(Ipv4Addr::from_bits(base + i as u32))),
-            )
-        }
-        IpAddr::V6(a) => {
-            let base = a.to_bits();
-            let size = 1u128.checked_shl(128 - u32::from(network.len()));
-            let last = size.map_or(u128::MAX, |s| s - 1);
-            Box::new((1..=last).map(move |i| IpAddr::V6(Ipv6Addr::from_bits(base + i))))
-        }
+/// An address as a number (IPv4 in the low 32 bits).
+fn bits(addr: IpAddr) -> u128 {
+    match addr {
+        IpAddr::V4(a) => u128::from(a.to_bits()),
+        IpAddr::V6(a) => a.to_bits(),
     }
+}
+
+fn from_bits(v4: bool, bits: u128) -> IpAddr {
+    if v4 {
+        IpAddr::V4(Ipv4Addr::from_bits(bits as u32))
+    } else {
+        IpAddr::V6(Ipv6Addr::from_bits(bits))
+    }
+}
+
+/// A prefix's first and last address, as numbers (see `bits`).
+fn span(prefix: Prefix) -> (u128, u128) {
+    let width = if prefix.addr().is_ipv4() { 32 } else { 128 };
+    let first = bits(prefix.network().addr());
+    let hosts = u128::MAX
+        .checked_shr(128 - width + u32::from(prefix.len()))
+        .unwrap_or(0);
+    (first, first | hosts)
 }
 
 /// Helpers for tests of servers, also on other storage (with the feature
@@ -1793,7 +1926,10 @@ pub mod testing {
         Settings {
             url: URL.into(),
             cas: vec![anchor.clone()],
-            networks: vec!["fd00::/64".parse().unwrap(), "10.0.0.0/24".parse().unwrap()],
+            networks: vec![
+                AddressRange::new("fd00::/64".parse().unwrap()),
+                AddressRange::new("10.0.0.0/24".parse().unwrap()),
+            ],
             reserved: vec![],
             // short, so that renewals are due right away (see `renew`)
             certificate_lifetime: 400,
@@ -1923,12 +2059,16 @@ pub mod testing {
             Answer::Ok { .. }
         ));
         server
-            .create_code(Grant {
-                name: "printer".into(),
-                groups: vec![],
-                addresses: Some(vec!["fd00::99/64".parse().unwrap()]),
-                expires: 1000,
-            })
+            .create_code(
+                Grant {
+                    name: "printer".into(),
+                    groups: vec![],
+                    addresses: Some(vec!["fd00::99/64".parse().unwrap()]),
+                    expires: 1000,
+                },
+                100,
+            )
+            .unwrap()
             .unwrap();
         // a second server at the same time: it sees everything at once
         let (mut other, _) = open(&ca);
@@ -2128,12 +2268,16 @@ mod tests {
         t: u64,
     ) -> SignedBundle {
         let code = server
-            .create_code(Grant {
-                name: name.into(),
-                groups: vec!["staff".into()],
-                addresses: None,
-                expires: t + 1000,
-            })
+            .create_code(
+                Grant {
+                    name: name.into(),
+                    groups: vec!["staff".into()],
+                    addresses: None,
+                    expires: t + 1000,
+                },
+                t,
+            )
+            .unwrap()
             .unwrap();
         let body = Body::Enroll {
             name: name.into(),
@@ -2294,12 +2438,16 @@ mod tests {
     fn enrolls_with_a_code() {
         let (mut server, anchor) = server();
         let code = server
-            .create_code(Grant {
-                name: "printer".into(),
-                groups: vec!["devices".into()],
-                addresses: Some(vec!["fd00::99/64".parse().unwrap()]),
-                expires: 1000,
-            })
+            .create_code(
+                Grant {
+                    name: "printer".into(),
+                    groups: vec!["devices".into()],
+                    addresses: Some(vec!["fd00::99/64".parse().unwrap()]),
+                    expires: 1000,
+                },
+                100,
+            )
+            .unwrap()
             .unwrap();
         let key = SigningKey::generate();
         let body = |code: &str| Body::Enroll {
@@ -2458,12 +2606,16 @@ mod tests {
     fn too_large_certificates_are_refused() {
         let (mut server, _) = server();
         let code = server
-            .create_code(Grant {
-                name: "printer".into(),
-                groups: (0..3000).map(|i| format!("group-{i:04}")).collect(),
-                addresses: None,
-                expires: 1000,
-            })
+            .create_code(
+                Grant {
+                    name: "printer".into(),
+                    groups: (0..3000).map(|i| format!("group-{i:04}")).collect(),
+                    addresses: None,
+                    expires: 1000,
+                },
+                100,
+            )
+            .unwrap()
             .unwrap();
         let body = Body::Enroll {
             name: "x".into(),
@@ -2493,12 +2645,16 @@ mod tests {
             "10.0.0.2/24".parse().unwrap(),
         ];
         server
-            .create_code(Grant {
-                name: "printer".into(),
-                groups: vec![],
-                addresses: Some(fixed.clone()),
-                expires: 1000,
-            })
+            .create_code(
+                Grant {
+                    name: "printer".into(),
+                    groups: vec![],
+                    addresses: Some(fixed.clone()),
+                    expires: 1000,
+                },
+                100,
+            )
+            .unwrap()
             .unwrap();
         assert_eq!(
             server.in_use(&fixed, 100, true).unwrap(),
@@ -2522,15 +2678,18 @@ mod tests {
                 .iter()
                 .all(|a| !fixed.iter().any(|f| f.addr() == a.addr()))
         );
-        // a code fixing alice's address: nothing enrolls, the code stays
-        let code = server
-            .create_code(Grant {
-                name: "clash".into(),
-                groups: vec![],
-                addresses: Some(alice.clone()),
-                expires: 1000,
-            })
-            .unwrap();
+        // a code can't fix alice's address
+        let clash = Grant {
+            name: "clash".into(),
+            groups: vec![],
+            addresses: Some(alice.clone()),
+            expires: 1000,
+        };
+        let refused = server.create_code(clash.clone(), 150).unwrap();
+        assert!(refused.unwrap_err().contains("is taken"));
+        // and if one does anyway: nothing enrolls, the code stays
+        let code = "c0de".to_string();
+        server.with_tx(|tx| tx.put_code(&code, &clash));
         let body = || Body::Enroll {
             name: "x".into(),
             platform: "linux".into(),
@@ -3139,18 +3298,79 @@ mod tests {
         assert_eq!(bundle.bundle().serial, first.bundle().serial + 1);
     }
 
+    /// A device's first address (sign-in enrollment, at `t`), or None.
+    fn allocated(server: &mut TestServer, t: u64) -> Option<String> {
+        let key = SigningKey::generate();
+        match enroll_at(server, &key, &format!("user{t}"), t) {
+            Answer::Ok { bundle } => {
+                let bundle = SignedBundle::decode(&bundle).unwrap();
+                let network = bundle.bundle().network.clone().unwrap();
+                Some(network.certificate.tbs().addresses[0].to_string())
+            }
+            _ => None,
+        }
+    }
+
     #[test]
-    fn host_addresses() {
-        let v4: Vec<_> = hosts("10.0.0.0/30".parse().unwrap()).collect();
+    fn allocation() {
+        // the host addresses of a small network, then none
+        let (mut server, _) = server();
+        server.settings_mut().networks = vec![AddressRange::new("10.0.0.0/30".parse().unwrap())];
+        server.settings_mut().lighthouses.clear();
+        assert_eq!(allocated(&mut server, 100).unwrap(), "10.0.0.1/30");
+        assert_eq!(allocated(&mut server, 200).unwrap(), "10.0.0.2/30");
+        assert_eq!(allocated(&mut server, 300), None);
+        // from a pool, with the network's prefix length; reserved ranges,
+        // however large, are skipped at once
+        let (mut server, _) = testing::server();
+        let settings = server.settings_mut();
+        settings.networks = vec![AddressRange {
+            network: "fd3f::/48".parse().unwrap(),
+            pool: Some("fd3f:0:0:2::/64".parse().unwrap()),
+        }];
+        settings.reserved = vec!["fd3f:0:0:2::/65".parse().unwrap()];
+        settings.check().unwrap();
+        assert_eq!(allocated(&mut server, 100).unwrap(), "fd3f:0:0:2:8000::/48");
         assert_eq!(
-            v4,
-            [
-                "10.0.0.1".parse::<IpAddr>().unwrap(),
-                "10.0.0.2".parse().unwrap()
-            ]
+            allocated(&mut server, 200).unwrap(),
+            "fd3f::2:8000:0:0:1/48"
         );
-        let v6: Vec<_> = hosts("fd00::/127".parse().unwrap()).collect();
-        assert_eq!(v6, ["fd00::1".parse::<IpAddr>().unwrap()]);
+        // the whole pool reserved: none
+        server.settings_mut().reserved = vec!["fd3f::/56".parse().unwrap()];
+        assert_eq!(allocated(&mut server, 300), None);
+        // a pool outside its network
+        server.settings_mut().networks[0].pool = Some("fd3e::/64".parse().unwrap());
+        assert!(server.settings_mut().check().is_err());
+    }
+
+    #[test]
+    fn fixed_addresses_are_checked() {
+        let (mut server, _) = server();
+        server.settings_mut().reserved = vec!["fd00::100/120".parse().unwrap()];
+        let mut check = |addresses: &[&str]| {
+            let grant = Grant {
+                name: "printer".into(),
+                groups: vec![],
+                addresses: Some(addresses.iter().map(|a| a.parse().unwrap()).collect()),
+                expires: 1000,
+            };
+            server.create_code(grant, 100).unwrap()
+        };
+        let refused = |result: std::result::Result<String, String>, what: &str| {
+            assert!(result.as_ref().unwrap_err().contains(what), "{result:?}");
+        };
+        refused(check(&["fd01::5/64"]), "none of the networks");
+        refused(check(&["fd00::5/128"]), "needs /64");
+        refused(check(&["10.0.0.5/24", "fd00::5/64"]), "in the order");
+        refused(check(&["fd00::5/64", "fd00::6/64"]), "in the order");
+        refused(check(&["fd00::/64"]), "own address");
+        refused(check(&["10.0.0.255/24"]), "own address");
+        refused(check(&[]), "addresses: 1 to");
+        // one network of two is fine, and so are reserved addresses
+        check(&["10.0.0.5/24"]).unwrap();
+        check(&["fd00::105/64", "10.0.0.6/24"]).unwrap();
+        // but not twice
+        refused(check(&["fd00::105/64"]), "is taken");
     }
 
     #[test]
@@ -3175,12 +3395,16 @@ mod tests {
         };
         let key = SigningKey::generate();
         let code = server
-            .create_code(Grant {
-                name: "printer".into(),
-                groups: vec![],
-                addresses: None,
-                expires: 1000,
-            })
+            .create_code(
+                Grant {
+                    name: "printer".into(),
+                    groups: vec![],
+                    addresses: None,
+                    expires: 1000,
+                },
+                100,
+            )
+            .unwrap()
             .unwrap();
         let body = Body::Enroll {
             name: "printer".into(),
@@ -3212,12 +3436,16 @@ mod tests {
         let storage = MemoryStorage::new();
         let (mut server, _) = server_on(SigningKey::generate(), storage.clone());
         let code = server
-            .create_code(Grant {
-                name: "printer".into(),
-                groups: vec![],
-                addresses: None,
-                expires: 1000,
-            })
+            .create_code(
+                Grant {
+                    name: "printer".into(),
+                    groups: vec![],
+                    addresses: None,
+                    expires: 1000,
+                },
+                100,
+            )
+            .unwrap()
             .unwrap();
         let body = Body::Enroll {
             name: "printer".into(),
