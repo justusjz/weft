@@ -434,6 +434,15 @@ enum ServerCommand {
         server: AdminArgs,
         device: String,
     },
+    /// Print a link that signs you in to the web interface: valid once,
+    /// for 15 minutes
+    Login {
+        #[command(flatten)]
+        server: AdminArgs,
+        /// Who you are, for the audit log
+        #[arg(long)]
+        name: String,
+    },
     /// Print the audit log's last entries
     Audit {
         #[command(flatten)]
@@ -517,6 +526,11 @@ pub fn server(args: ServerArgs) -> io::Result<()> {
         ServerCommand::Remove { server, device } => {
             reference::admin(&server.admin()?, &AdminRequest::Remove { device })?;
             safe_println!("removed");
+            Ok(())
+        }
+        ServerCommand::Login { server, name } => {
+            let response = reference::admin(&server.admin()?, &AdminRequest::Login { name })?;
+            safe_println!("{}", response.link.unwrap_or_default());
             Ok(())
         }
         ServerCommand::Audit { server, last } => {

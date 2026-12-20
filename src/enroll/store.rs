@@ -152,6 +152,22 @@ const MIGRATIONS: &[&str] = &[
         started BIGINT NOT NULL
     );
     ",
+    // 2: signing in to the web interface (see `web`), by SHA-256 hashes
+    // of the links' and sessions' tokens
+    "
+    CREATE TABLE admin_links (
+        hash BLOB PRIMARY KEY,
+        name TEXT NOT NULL,
+        expires BIGINT NOT NULL
+    );
+    CREATE TABLE admin_sessions (
+        hash BLOB PRIMARY KEY,
+        name TEXT NOT NULL,
+        csrf BLOB NOT NULL,
+        created BIGINT NOT NULL,
+        seen BIGINT NOT NULL
+    );
+    ",
 ];
 
 /// How long a transaction waits for another process's (another replica's
@@ -1159,6 +1175,97 @@ impl Tx<'_> {
         Ok(found
             .filter(|(.., started)| *started >= before)
             .map(|(enrollment, verifier, _)| (enrollment, verifier)))
+    }
+}
+
+/// A session of the web interface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminSession {
+    /// Who signed in (as `weft server login --name` said).
+    pub name: String,
+    /// The token its forms carry.
+    pub csrf: Vec<u8>,
+    pub created: u64,
+    /// When it was last used.
+    pub seen: u64,
+}
+
+impl Tx<'_> {
+    // the web interface's sign-in
+
+    pub fn put_admin_link(&self, hash: &[u8], name: &str, expires: u64) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO admin_links (hash, name, expires) VALUES (?1, ?2, ?3)",
+            params![hash, name, int(expires)],
+        )?;
+        Ok(())
+    }
+
+    /// The name of the link with `hash`, gone afterwards; None if there's
+    /// none, or it expired before `now`.
+    pub fn take_admin_link(&self, hash: &[u8], now: u64) -> Result<Option<String>> {
+        let link = self
+            .0
+            .query_row(
+                "SELECT name, expires FROM admin_links WHERE hash = ?1",
+                [hash],
+                |row| Ok((row.get::<_, String>(0)?, uint(row, 1)?)),
+            )
+            .optional()?;
+        self.0
+            .execute("DELETE FROM admin_links WHERE hash = ?1", [hash])?;
+        Ok(link.and_then(|(name, expires)| (expires >= now).then_some(name)))
+    }
+
+    pub fn put_admin_session(&self, hash: &[u8], session: &AdminSession) -> Result<()> {
+        self.0.execute(
+            "INSERT OR REPLACE INTO admin_sessions (hash, name, csrf, created, seen)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                hash,
+                session.name,
+                session.csrf,
+                int(session.created),
+                int(session.seen)
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn admin_session(&self, hash: &[u8]) -> Result<Option<AdminSession>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT name, csrf, created, seen FROM admin_sessions WHERE hash = ?1",
+                [hash],
+                |row| {
+                    Ok(AdminSession {
+                        name: row.get(0)?,
+                        csrf: row.get(1)?,
+                        created: uint(row, 2)?,
+                        seen: uint(row, 3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn delete_admin_session(&self, hash: &[u8]) -> Result<()> {
+        self.0
+            .execute("DELETE FROM admin_sessions WHERE hash = ?1", [hash])?;
+        Ok(())
+    }
+
+    /// Forget links that expired before `now`, and sessions created before
+    /// `created_before` or last used before `seen_before`.
+    pub fn clean_admin(&self, now: u64, created_before: u64, seen_before: u64) -> Result<()> {
+        self.0
+            .execute("DELETE FROM admin_links WHERE expires < ?1", [int(now)])?;
+        self.0.execute(
+            "DELETE FROM admin_sessions WHERE created < ?1 OR seen < ?2",
+            params![int(created_before), int(seen_before)],
+        )?;
+        Ok(())
     }
 }
 

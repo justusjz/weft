@@ -1485,7 +1485,7 @@ fn hosts(network: Prefix) -> Box<dyn Iterator<Item = IpAddr>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         enroll::message::{Expect, Networks, Signers},
@@ -1495,7 +1495,7 @@ mod tests {
     const URL: &str = "https://weft.example.com";
 
     /// A directory that answers what the test says.
-    struct Fake(bool);
+    pub(crate) struct Fake(pub bool);
 
     impl Directory for Fake {
         fn check(&mut self, _: &Tx, _user: &str) -> Result<Check> {
@@ -1509,7 +1509,7 @@ mod tests {
         }
     }
 
-    fn server() -> (Server<Fake>, TrustAnchor) {
+    pub(crate) fn server() -> (Server<Fake>, TrustAnchor) {
         server_with(SigningKey::generate())
     }
 

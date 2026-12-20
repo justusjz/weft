@@ -142,9 +142,32 @@ weft server remove phone
 list the devices, and remove one, by name or ID. A removed device learns that at its next poll,
 deletes its keys and stops; its keys go on every other device's blocklist with their next bundle.
 
+`weft server login --name <you>` prints a link to the web interface (see "The Web Interface").
+
 The admin commands talk to the running server through the admin socket (`--admin` or
 `WEFT_SERVER_ADMIN`, as for `weft server run`). Only root can use it. `weft server audit` prints
 the last entries of the audit log (`--last`, default 100).
+
+## The Web Interface
+
+The server has a web interface at `<url>/admin` (for now, it only signs in and out; managing
+the network there comes next). Signing in takes a link from the server's own machine:
+
+```
+weft server login --name alice
+```
+
+prints `https://weft.example.com/admin/login#...`, valid once, for 15 minutes. The secret part is
+after `#`, which browsers don't send, so it shows up in no proxy's log; the page sends it with a
+button (the page's only script), so a chat app's link preview doesn't use it up. The name is for
+the audit log, which records each link, sign-in and sign-out. With a container,
+`docker compose exec weft weft server login --name alice`.
+
+A sign-in starts a session: a cookie (`HttpOnly`, `SameSite=Strict`, and over HTTPS `Secure`,
+named `__Host-weft-admin`), which ends after 2 hours unused, or 12 hours at most, or when signing
+out. The database only keeps SHA-256 hashes of the links' and sessions' secrets, so a copy of it
+signs no one in. Forms carry a token of their session, and the server refuses a POST that doesn't
+come from its own origin (the `Origin` header has to match `url`).
 
 ## Signing In With OIDC
 

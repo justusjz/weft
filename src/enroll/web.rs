@@ -1,0 +1,501 @@
+//! The reference server's web interface (`/admin`): for now, signing in
+//! with a one-time link and out again.
+//!
+//! `weft server login --name <who>` (over the admin socket, so only root
+//! on the server's machine) makes a link, `<url>/admin/login#<token>`:
+//! valid once, for `LINK_LIFETIME`. The token is in the fragment, which
+//! browsers don't send, so it's in no proxy's log; the page sends it with
+//! a button (a few lines of script), which link previews don't press. A
+//! sign-in makes a session: a cookie (HttpOnly, SameSite=Strict, Secure
+//! over HTTPS) that ends after `SESSION_IDLE` unused, or `SESSION_LIFETIME`
+//! at most. The database keeps only SHA-256 hashes of the tokens (so that
+//! a copy of it signs no one in), and the sessions' CSRF tokens, which
+//! every form sends back; a POST also has to come from the server's own
+//! origin.
+
+use aws_lc_rs::{constant_time, digest, rand};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+
+use crate::enroll::{
+    http::{Request, Response},
+    message::percent_decode,
+    reference::{escape, page},
+    server::{Directory, Server},
+    store::{AdminSession, Result},
+};
+
+/// How long a sign-in link is valid.
+pub const LINK_LIFETIME: u64 = 15 * 60;
+/// How long a session lasts unused, and at most.
+const SESSION_IDLE: u64 = 2 * 60 * 60;
+const SESSION_LIFETIME: u64 = 12 * 60 * 60;
+/// A session's last use is stored again only after this long.
+const SEEN_GRANULARITY: u64 = 60;
+/// Longest name of who signs in.
+pub const MAX_NAME: usize = 64;
+
+const LOGIN_SCRIPT: &str = "\
+const form = document.getElementById('login');
+form.token.value = location.hash.slice(1);
+history.replaceState(null, '', location.pathname);
+";
+
+/// A new random token, as text.
+fn token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::fill(&mut bytes).expect("system randomness unavailable");
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn hash(token: &str) -> Vec<u8> {
+    digest::digest(&digest::SHA256, token.as_bytes())
+        .as_ref()
+        .to_vec()
+}
+
+/// Whether `name` will do as who signs in.
+pub fn valid_name(name: &str) -> bool {
+    !name.trim().is_empty() && name.len() <= MAX_NAME && !name.chars().any(char::is_control)
+}
+
+/// A sign-in link for `name`.
+pub fn create_link(
+    server: &mut Server<impl Directory>,
+    url: &str,
+    name: &str,
+    now: u64,
+) -> Result<String> {
+    let token = token();
+    server.transaction(|_, tx| {
+        tx.clean_admin(
+            now,
+            now.saturating_sub(SESSION_LIFETIME),
+            now.saturating_sub(SESSION_IDLE),
+        )?;
+        tx.put_admin_link(&hash(&token), name, now + LINK_LIFETIME)
+    })?;
+    server.note(now, format!("a sign-in link for {name} was made"))?;
+    Ok(format!("{}/admin/login#{token}", url.trim_end_matches('/')))
+}
+
+/// The cookie's name: with `__Host-` (only over HTTPS, for this host and
+/// all paths).
+fn cookie_name(secure: bool) -> &'static str {
+    if secure {
+        "__Host-weft-admin"
+    } else {
+        "weft-admin"
+    }
+}
+
+/// What the web interface knows about where it is.
+pub struct Site<'a> {
+    pub url: &'a str,
+}
+
+impl Site<'_> {
+    fn secure(&self) -> bool {
+        self.url.starts_with("https://")
+    }
+
+    /// The scheme, host and port of `url`, as browsers send in `Origin`.
+    fn origin(&self) -> &str {
+        let rest = self.url.split_once("://").map_or("", |(_, rest)| rest);
+        let host = rest.split('/').next().unwrap_or_default();
+        &self.url[..self.url.len() - rest.len() + host.len()]
+    }
+
+    fn session_cookie(&self, token: &str) -> String {
+        let secure = if self.secure() { "; Secure" } else { "" };
+        format!(
+            "{}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_LIFETIME}{secure}",
+            cookie_name(self.secure())
+        )
+    }
+
+    fn clear_cookie(&self) -> String {
+        let secure = if self.secure() { "; Secure" } else { "" };
+        format!(
+            "{}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{secure}",
+            cookie_name(self.secure())
+        )
+    }
+
+    /// The session token from the request's cookie.
+    fn cookie<'r>(&self, request: &'r Request) -> Option<&'r str> {
+        let name = cookie_name(self.secure());
+        request
+            .cookie
+            .as_deref()?
+            .split(';')
+            .filter_map(|pair| pair.trim().split_once('='))
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value)
+    }
+
+    /// Whether a POST comes from our own pages.
+    fn same_origin(&self, request: &Request) -> bool {
+        request.origin.as_deref() == Some(self.origin())
+    }
+}
+
+/// A field of a form (`application/x-www-form-urlencoded`).
+fn form_field(body: &[u8], name: &str) -> Option<String> {
+    std::str::from_utf8(body)
+        .ok()?
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| *key == name)
+        .and_then(|(_, value)| percent_decode(&value.replace('+', " ")))
+}
+
+/// The session of `request`, if it has a valid one (and so, it was used).
+fn session(
+    server: &mut Server<impl Directory>,
+    site: &Site,
+    request: &Request,
+    now: u64,
+) -> Result<Option<(Vec<u8>, AdminSession)>> {
+    let Some(token) = site.cookie(request) else {
+        return Ok(None);
+    };
+    let hash = hash(token);
+    server.transaction(|_, tx| {
+        let Some(mut session) = tx.admin_session(&hash)? else {
+            return Ok(None);
+        };
+        if now.saturating_sub(session.created) > SESSION_LIFETIME
+            || now.saturating_sub(session.seen) > SESSION_IDLE
+        {
+            tx.delete_admin_session(&hash)?;
+            return Ok(None);
+        }
+        if now.saturating_sub(session.seen) >= SEEN_GRANULARITY {
+            session.seen = now;
+            tx.put_admin_session(&hash, &session)?;
+        }
+        Ok(Some((hash, session)))
+    })
+}
+
+fn signed_out() -> Response {
+    page(
+        403,
+        "Not signed in",
+        "<p>To sign in, run <code>weft server login --name &lt;your name&gt;</code> on the \
+         server, and open the link it prints.</p>",
+    )
+}
+
+fn forbidden() -> Response {
+    page(
+        403,
+        "Refused",
+        "<p>This request didn't come from this server's own page. Go back, reload the page and \
+         try again.</p>",
+    )
+}
+
+/// Answer a request for `/admin` or below.
+pub fn handle(
+    server: &mut Server<impl Directory>,
+    site: &Site,
+    request: &Request,
+    now: u64,
+) -> Response {
+    match answer(server, site, request, now) {
+        Ok(response) => response,
+        Err(e) => {
+            log::warn!(error:% = e; "web interface: the database failed");
+            page(
+                500,
+                "Error",
+                "<p>The server's database failed. Try again.</p>",
+            )
+        }
+    }
+}
+
+fn answer(
+    server: &mut Server<impl Directory>,
+    site: &Site,
+    request: &Request,
+    now: u64,
+) -> Result<Response> {
+    let path = request.target.split('?').next().unwrap_or_default();
+    let post = request.method == "POST";
+    if !post && request.method != "GET" {
+        return Ok(Response::text(405, "use GET or POST"));
+    }
+    if post && !site.same_origin(request) {
+        return Ok(forbidden());
+    }
+    Ok(match (path, post) {
+        ("/admin/login", false) => page(
+            200,
+            "Sign in",
+            "<form id=\"login\" method=\"post\" action=\"/admin/login\">\
+             <input type=\"hidden\" name=\"token\">\
+             <p><button type=\"submit\">Sign in</button></p></form>\
+             <script src=\"/admin/login.js\"></script>",
+        ),
+        ("/admin/login.js", false) => {
+            Response::new(200, "text/javascript; charset=utf-8", LOGIN_SCRIPT)
+        }
+        ("/admin/login", true) => {
+            let link = form_field(&request.body, "token").unwrap_or_default();
+            let name = server.transaction(|_, tx| tx.take_admin_link(&hash(&link), now))?;
+            let Some(name) = name else {
+                return Ok(page(
+                    403,
+                    "This link doesn't work",
+                    "<p>It was used already, or it expired, or it's incomplete. Run \
+                     <code>weft server login --name &lt;your name&gt;</code> on the server again \
+                     for a new one.</p>",
+                ));
+            };
+            let token = token();
+            let mut csrf = [0u8; 32];
+            rand::fill(&mut csrf).expect("system randomness unavailable");
+            let session = AdminSession {
+                name: name.clone(),
+                csrf: csrf.to_vec(),
+                created: now,
+                seen: now,
+            };
+            server.transaction(|_, tx| {
+                tx.put_admin_session(&hash(&token), &session)?;
+                tx.set_meta("admin_signed_in", &[1])
+            })?;
+            server.note(
+                now,
+                format!(
+                    "{name} signed in to the web interface with a link (from {})",
+                    request.ip
+                ),
+            )?;
+            let mut response = Response::redirect("/admin".into());
+            response.cookies.push(site.session_cookie(&token));
+            response
+        }
+        ("/admin", false) => match session(server, site, request, now)? {
+            None => signed_out(),
+            Some((_, session)) => page(
+                200,
+                "Weft",
+                &format!(
+                    "<p>Signed in as {}.</p>\
+                     <form method=\"post\" action=\"/admin/logout\">\
+                     <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+                     <button type=\"submit\">Sign out</button></form>",
+                    escape(&session.name),
+                    URL_SAFE_NO_PAD.encode(&session.csrf)
+                ),
+            ),
+        },
+        ("/admin/logout", true) => {
+            let Some((hash, session)) = session(server, site, request, now)? else {
+                return Ok(signed_out());
+            };
+            let csrf = form_field(&request.body, "csrf")
+                .and_then(|text| URL_SAFE_NO_PAD.decode(text).ok())
+                .unwrap_or_default();
+            if constant_time::verify_slices_are_equal(&csrf, &session.csrf).is_err() {
+                return Ok(forbidden());
+            }
+            server.transaction(|_, tx| tx.delete_admin_session(&hash))?;
+            server.note(
+                now,
+                format!("{} signed out of the web interface", session.name),
+            )?;
+            let mut response = Response::redirect("/admin".into());
+            response.cookies.push(site.clear_cookie());
+            response
+        }
+        _ => Response::text(404, "not found"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origins() {
+        for (url, origin) in [
+            ("https://weft.example.com", "https://weft.example.com"),
+            ("https://weft.example.com/", "https://weft.example.com"),
+            (
+                "https://weft.example.com:8443/x/y",
+                "https://weft.example.com:8443",
+            ),
+            ("http://127.0.0.1:8080", "http://127.0.0.1:8080"),
+        ] {
+            assert_eq!(Site { url }.origin(), origin);
+        }
+    }
+
+    #[test]
+    fn names() {
+        assert!(valid_name("alice"));
+        assert!(!valid_name(" "));
+        assert!(!valid_name("a\nb"));
+        assert!(!valid_name(&"a".repeat(MAX_NAME + 1)));
+    }
+
+    #[test]
+    fn forms() {
+        assert_eq!(
+            form_field(b"a=1&token=x%2By+z", "token").as_deref(),
+            Some("x+y z")
+        );
+        assert_eq!(form_field(b"a=1", "token"), None);
+    }
+
+    fn request(method: &str, target: &str, body: &str, cookie: Option<&str>) -> Request {
+        Request {
+            method: method.into(),
+            target: target.into(),
+            body: body.as_bytes().to_vec(),
+            ip: "192.0.2.9".parse().unwrap(),
+            cookie: cookie.map(str::to_owned),
+            origin: Some(URL.into()),
+        }
+    }
+
+    const URL: &str = "https://weft.example.com";
+
+    /// The session cookie a response sets, as a browser sends it back.
+    fn session_cookie(response: &Response) -> String {
+        response.cookies[0].split(';').next().unwrap().to_owned()
+    }
+
+    fn csrf(page: &Response) -> String {
+        let html = String::from_utf8(page.body.clone()).unwrap();
+        let field = "name=\"csrf\" value=\"";
+        let start = html.find(field).unwrap() + field.len();
+        html[start..start + html[start..].find('"').unwrap()].to_owned()
+    }
+
+    #[test]
+    fn sign_in_and_out() {
+        let (mut server, _) = crate::enroll::server::tests::server();
+        let site = Site { url: URL };
+        let link = create_link(&mut server, URL, "alice", 1000).unwrap();
+        let token = link
+            .strip_prefix("https://weft.example.com/admin/login#")
+            .unwrap();
+        assert_eq!(
+            handle(
+                &mut server,
+                &site,
+                &request("GET", "/admin/login", "", None),
+                1000
+            )
+            .status,
+            200
+        );
+
+        // from elsewhere: refused, and the link still works
+        let mut foreign = request("POST", "/admin/login", &format!("token={token}"), None);
+        foreign.origin = Some("https://evil.example".into());
+        assert_eq!(handle(&mut server, &site, &foreign, 1000).status, 403);
+        foreign.origin = None;
+        assert_eq!(handle(&mut server, &site, &foreign, 1000).status, 403);
+
+        let login = request("POST", "/admin/login", &format!("token={token}"), None);
+        let response = handle(&mut server, &site, &login, 1001);
+        assert_eq!(response.status, 303);
+        let cookie = session_cookie(&response);
+        assert!(cookie.starts_with("__Host-weft-admin="));
+        assert!(response.cookies[0].contains("HttpOnly; SameSite=Strict"));
+        assert!(response.cookies[0].ends_with("; Secure"));
+        // once only
+        assert_eq!(handle(&mut server, &site, &login, 1002).status, 403);
+
+        let page = handle(
+            &mut server,
+            &site,
+            &request("GET", "/admin", "", Some(&cookie)),
+            1003,
+        );
+        assert_eq!(page.status, 200);
+        assert!(String::from_utf8_lossy(&page.body).contains("Signed in as alice"));
+        assert_eq!(
+            handle(
+                &mut server,
+                &site,
+                &request("GET", "/admin", "", None),
+                1003
+            )
+            .status,
+            403
+        );
+
+        // signing out takes the session's CSRF token
+        let out = |csrf: &str| {
+            request(
+                "POST",
+                "/admin/logout",
+                &format!("csrf={csrf}"),
+                Some(&cookie),
+            )
+        };
+        assert_eq!(handle(&mut server, &site, &out("AAAA"), 1004).status, 403);
+        let response = handle(&mut server, &site, &out(&csrf(&page)), 1004);
+        assert_eq!(response.status, 303);
+        assert!(response.cookies[0].contains("Max-Age=0"));
+        assert_eq!(
+            handle(
+                &mut server,
+                &site,
+                &request("GET", "/admin", "", Some(&cookie)),
+                1005
+            )
+            .status,
+            403
+        );
+        let audit = server.audit_log(10).unwrap();
+        assert!(
+            audit
+                .iter()
+                .any(|(_, t)| t == "alice signed out of the web interface")
+        );
+    }
+
+    #[test]
+    fn links_and_sessions_expire() {
+        let (mut server, _) = crate::enroll::server::tests::server();
+        let site = Site { url: URL };
+        let token = |link: String| link.rsplit('#').next().unwrap().to_owned();
+        let old = token(create_link(&mut server, URL, "alice", 1000).unwrap());
+        let login = |t: &str| request("POST", "/admin/login", &format!("token={t}"), None);
+        assert_eq!(
+            handle(&mut server, &site, &login(&old), 1000 + LINK_LIFETIME + 1).status,
+            403
+        );
+
+        let t = token(create_link(&mut server, URL, "alice", 1000).unwrap());
+        let cookie = session_cookie(&handle(&mut server, &site, &login(&t), 1000));
+        let admin = request("GET", "/admin", "", Some(&cookie));
+        // used now and then: lasts until its lifetime ends
+        let mut now = 1000;
+        while now + SESSION_IDLE / 2 < 1000 + SESSION_LIFETIME {
+            now += SESSION_IDLE / 2;
+            assert_eq!(handle(&mut server, &site, &admin, now).status, 200, "{now}");
+        }
+        assert_eq!(
+            handle(&mut server, &site, &admin, 1000 + SESSION_LIFETIME + 1).status,
+            403
+        );
+
+        // unused for too long
+        let t = token(create_link(&mut server, URL, "bob", 2000).unwrap());
+        let cookie = session_cookie(&handle(&mut server, &site, &login(&t), 2000));
+        let admin = request("GET", "/admin", "", Some(&cookie));
+        assert_eq!(
+            handle(&mut server, &site, &admin, 2000 + SESSION_IDLE + 1).status,
+            403
+        );
+    }
+}

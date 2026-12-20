@@ -33,6 +33,7 @@ use crate::{
         settings,
         store::Store,
         users::{self, Users},
+        web,
     },
     node::{files, now},
     sys::{
@@ -180,6 +181,10 @@ pub enum AdminRequest {
     Audit {
         last: usize,
     },
+    /// A link that signs `name` in to the web interface.
+    Login {
+        name: String,
+    },
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -194,6 +199,9 @@ pub struct AdminResponse {
     /// The audit log's entries: when, and what.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audit: Vec<(u64, String)>,
+    /// A sign-in link for the web interface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -308,6 +316,15 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
         "enrollment server running"
     );
 
+    if server
+        .transaction(|_, tx| tx.meta("admin_signed_in"))?
+        .is_none()
+    {
+        log::info!(
+            "no one has signed in to the web interface yet: weft server login --name <you> \
+             prints a link"
+        );
+    }
     if let Some(lighthouse) = &mut lighthouse {
         lighthouse.start()?;
     }
@@ -356,7 +373,7 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
         select! {
             recv(http_jobs) -> job => {
                 let Ok((request, reply)) = job else { break };
-                let response = route(&mut server, &request);
+                let response = route(&mut server, &url, &request);
                 answer = Some(Box::new(move || { let _ = reply.send(response); }));
             }
             recv(admin_requests) -> job => {
@@ -835,6 +852,22 @@ fn administer(
                 ..AdminResponse::default()
             }
         }
+        AdminRequest::Login { name } => {
+            if !web::valid_name(&name) {
+                return AdminResponse::error(format!(
+                    "the name: at most {} characters, not empty, no control characters",
+                    web::MAX_NAME
+                ));
+            }
+            match web::create_link(server, url, &name, now()) {
+                Ok(link) => AdminResponse {
+                    ok: true,
+                    link: Some(link),
+                    ..AdminResponse::default()
+                },
+                Err(e) => AdminResponse::error(e.to_string()),
+            }
+        }
         AdminRequest::Audit { last } => match server.audit_log(last) {
             Ok(audit) => AdminResponse {
                 ok: true,
@@ -899,8 +932,11 @@ fn administer(
 }
 
 /// Answer an HTTP request.
-fn route(server: &mut Server<Users>, request: &http::Request) -> Response {
+fn route(server: &mut Server<Users>, url: &str, request: &http::Request) -> Response {
     let path = request.target.split('?').next().unwrap_or_default();
+    if path == "/admin" || path.starts_with("/admin/") {
+        return web::handle(server, &web::Site { url }, request, now());
+    }
     if let Some(name) = path.strip_prefix("/v1/") {
         if request.method != "POST" {
             return Response::text(405, "use POST");

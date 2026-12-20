@@ -15,6 +15,7 @@
 //! - `reference`: the reference server, `weft server` (not on Android).
 //! - `lighthouse`: its own lighthouse, a child process (not on Android).
 //! - `oidc`, `users`: its sign-in with OpenID Connect, and its users.
+//! - `web`: its web interface.
 //! - `cli`: `weft enroll` and `weft server`.
 //! - `agent`: the enrolled node's thread that polls and renews.
 //! - `embedded`: enrollment for apps that store the state themselves
@@ -48,3 +49,5 @@ pub mod state;
 pub mod store;
 #[cfg(not(target_os = "android"))]
 pub mod users;
+#[cfg(not(target_os = "android"))]
+pub mod web;

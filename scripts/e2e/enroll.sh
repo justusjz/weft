@@ -253,6 +253,23 @@ if [ "$SCENARIO" = builtin ]; then
   "$BIN" server code --name laptop | inc "$BIN" enroll --state "$WORK/dev2" --yes
 fi
 "$BIN" server devices
+
+# the web interface: a one-time link signs in (the token in its fragment,
+# which the page's form sends), the cookie keeps the session
+LINK=$("$BIN" server login --name e2e-admin)
+ORIGIN=${LINK%%/admin/*}
+TOKEN=${LINK#*#}
+curl -s --cacert tls-ca.pem "${LINK%%#*}" | grep -q 'name="token"' || fail "no sign-in page"
+curl -s --cacert tls-ca.pem -D web.head -o /dev/null -H "Origin: $ORIGIN" \
+  --data "token=$TOKEN" "$ORIGIN/admin/login"
+COOKIE=$(sed -n 's/^Set-Cookie: \([^;]*\);.*/\1/p' web.head | tr -d '\r')
+case $COOKIE in __Host-weft-admin=?*) ;; *) fail "no session cookie: $(cat web.head)" ;; esac
+curl -s --cacert tls-ca.pem -H "Cookie: $COOKIE" "$ORIGIN/admin" | grep -q "Signed in as e2e-admin" ||
+  fail "not signed in with the session"
+curl -s --cacert tls-ca.pem -o /dev/null -w '%{http_code}' -H "Origin: $ORIGIN" \
+  --data "token=$TOKEN" "$ORIGIN/admin/login" | grep -q 403 || fail "a link worked twice"
+"$BIN" server audit | grep -q "e2e-admin signed in to the web interface" || fail "no audit entry"
+
 if [ -n "$SERVER_NAME" ]; then
   # from here on, the name only resolves through DNS
   umount /etc/hosts /etc/nsswitch.conf

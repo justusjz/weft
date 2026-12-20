@@ -40,6 +40,9 @@ pub struct Request {
     /// The client's address: the connection's, or with `forwarded`, the
     /// last one in `X-Forwarded-For`.
     pub ip: IpAddr,
+    /// The `Cookie` header, and `Origin` (for the web interface).
+    pub cookie: Option<String>,
+    pub origin: Option<String>,
 }
 
 #[derive(Debug)]
@@ -49,6 +52,8 @@ pub struct Response {
     pub body: Vec<u8>,
     /// For redirects.
     pub location: Option<String>,
+    /// `Set-Cookie` headers.
+    pub cookies: Vec<String>,
 }
 
 impl Response {
@@ -58,6 +63,7 @@ impl Response {
             content_type,
             body: body.into(),
             location: None,
+            cookies: Vec::new(),
         }
     }
 
@@ -297,6 +303,8 @@ fn read_request(
                     target: parsed.path.unwrap_or_default().to_owned(),
                     body: Vec::new(),
                     ip,
+                    cookie: header("cookie").map(str::to_owned),
+                    origin: header("origin").map(str::to_owned),
                 };
                 let mut body = buffer[head..].to_vec();
                 if body.len() > length {
@@ -333,7 +341,7 @@ fn write_response(stream: &mut impl Write, response: &Response) -> io::Result<()
          Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
          X-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n\
          Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; \
-         form-action 'self'\r\n",
+         script-src 'self'; form-action 'self'; frame-ancestors 'none'\r\n",
         response.status,
         reason(response.status),
         response.content_type,
@@ -341,6 +349,9 @@ fn write_response(stream: &mut impl Write, response: &Response) -> io::Result<()
     );
     if let Some(location) = &response.location {
         head.push_str(&format!("Location: {location}\r\n"));
+    }
+    for cookie in &response.cookies {
+        head.push_str(&format!("Set-Cookie: {cookie}\r\n"));
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
