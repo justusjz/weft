@@ -1,0 +1,133 @@
+import { For, Show, createResource, createSignal } from "solid-js";
+import { get, post } from "./api";
+import { onLink } from "./router";
+import { dateTime, relative } from "./time";
+
+interface Device {
+  id: string;
+  name: string;
+  platform: string;
+  user: string | null;
+  addresses: string[];
+  groups: string[];
+  not_after: number;
+  renewed_at: number | null;
+  removed: boolean;
+  managed: boolean;
+}
+
+interface Devices {
+  devices: Device[];
+  now: number;
+}
+
+export default function DevicesPage() {
+  const [data, { refetch }] = createResource(() => get<Devices>("devices"));
+  const [showRemoved, setShowRemoved] = createSignal(false);
+  const [error, setError] = createSignal("");
+
+  const shown = () =>
+    (data()?.devices ?? [])
+      .filter((d) => showRemoved() || !d.removed)
+      .sort((a, b) => Number(b.managed) - Number(a.managed) || a.name.localeCompare(b.name));
+
+  const remove = async (device: Device) => {
+    const sure = confirm(
+      `Remove ${device.name}? Its keys go on every other device's blocklist, and it stops ` +
+        "at its next poll. It can only come back by enrolling again.",
+    );
+    if (!sure) return;
+    setError("");
+    try {
+      await post("devices/remove", { id: device.id });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+    refetch();
+  };
+
+  return (
+    <>
+      <div class="title">
+        <h1>Devices</h1>
+        <a class="button primary" href="/admin/invite" onClick={onLink("/invite")}>
+          Invite a device
+        </a>
+      </div>
+      <Show when={error()}>
+        <p class="error">{error()}</p>
+      </Show>
+      <Show when={data.error}>
+        <p class="error">{String(data.error)}</p>
+      </Show>
+      <Show when={data()} fallback={<p>Loading…</p>}>
+        <Show
+          when={shown().length > 0}
+          fallback={
+            <p class="muted">
+              No devices yet. <a href="/admin/invite" onClick={onLink("/invite")}>Invite one</a>.
+            </p>
+          }
+        >
+          <table>
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Addresses</th>
+                <th>Groups</th>
+                <th>Certificate</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              <For each={shown()}>
+                {(device) => (
+                  <tr classList={{ removed: device.removed }}>
+                    <td>
+                      <div class="strong">{device.name}</div>
+                      <small>
+                        {device.managed ? "the server's lighthouse" : device.platform}
+                        {device.user ? ` · ${device.user}` : ""}
+                      </small>
+                    </td>
+                    <td class="mono">
+                      <For each={device.addresses}>{(a) => <div>{a}</div>}</For>
+                    </td>
+                    <td>
+                      <For each={device.groups} fallback={<span class="muted">none</span>}>
+                        {(g) => <span class="tag">{g}</span>}
+                      </For>
+                    </td>
+                    <td>
+                      <Show when={!device.removed} fallback={<span class="muted">removed</span>}>
+                        <span title={dateTime(device.not_after)}>
+                          {device.not_after > data()!.now ? "expires " : "expired "}
+                          {relative(device.not_after, data()!.now)}
+                        </span>
+                      </Show>
+                    </td>
+                    <td class="actions">
+                      <Show when={!device.removed && !device.managed}>
+                        <button class="danger" onClick={() => remove(device)}>
+                          Remove
+                        </button>
+                      </Show>
+                    </td>
+                  </tr>
+                )}
+              </For>
+            </tbody>
+          </table>
+        </Show>
+        <label class="inline">
+          <input
+            type="checkbox"
+            checked={showRemoved()}
+            onChange={(e) => setShowRemoved(e.currentTarget.checked)}
+          />
+          Show removed devices
+        </label>
+      </Show>
+    </>
+  );
+}

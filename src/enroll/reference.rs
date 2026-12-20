@@ -29,7 +29,7 @@ use crate::{
         lighthouse::{self, Lighthouse, LighthouseConfig},
         message::{Invite, hex},
         oidc::{Provider, pkce, query_param},
-        server::{Context, Grant, PendingInfo, Server, SignInError, User},
+        server::{Context, PendingInfo, Server, SignInError, User},
         settings,
         store::Store,
         users::{self, Users},
@@ -40,7 +40,6 @@ use crate::{
         api::{Client, Listener},
         signals::{Signal, Signals},
     },
-    util::prefix::Prefix,
 };
 
 pub const DEFAULT_ADMIN: &str = if cfg!(windows) {
@@ -912,50 +911,20 @@ fn administer(
             addresses,
             valid_for,
         } => {
-            let addresses = if addresses.is_empty() {
-                None
-            } else {
-                match addresses
-                    .iter()
-                    .map(|a| a.parse::<Prefix>())
-                    .collect::<Result<Vec<_>, _>>()
-                {
-                    Ok(list) if crate::controlplane::cert::valid_addresses(&list) => Some(list),
-                    _ => return AdminResponse::error("invalid addresses"),
-                }
-            };
-            let in_use = match addresses.as_deref() {
-                Some(list) => server.in_use(list, now(), true),
-                None => Ok(None),
-            };
-            let in_use = match in_use {
-                Ok(in_use) => in_use,
-                Err(e) => return AdminResponse::error(e.to_string()),
-            };
-            if let Some(addr) = in_use {
-                return AdminResponse::error(format!(
-                    "{addr} is taken: a device has it (or had it, with a certificate that's still \
-                     valid), or another enrollment code fixes it"
-                ));
-            }
-            let code = match server.create_code(Grant {
+            let code = web::NewCode {
                 name,
                 groups,
                 addresses,
-                expires: now().saturating_add(valid_for),
-            }) {
-                Ok(code) => code,
-                Err(e) => return AdminResponse::error(e.to_string()),
+                valid_for,
             };
-            let invite = Invite {
-                server: url.to_owned(),
-                ca: Some(ca),
-                code: Some(code),
-            };
-            AdminResponse {
-                ok: true,
-                invite: Some(invite.encode()),
-                ..AdminResponse::default()
+            match web::Network::create_code(server, code, now()) {
+                Ok(Ok(invite)) => AdminResponse {
+                    ok: true,
+                    invite: Some(invite),
+                    ..AdminResponse::default()
+                },
+                Ok(Err(e)) => AdminResponse::error(e),
+                Err(e) => AdminResponse::error(e.to_string()),
             }
         }
         AdminRequest::Invite => {
@@ -1094,7 +1063,7 @@ pub fn escape(text: &str) -> String {
 /// A page; `body` must be escaped already.
 pub fn page(status: u16, title: &str, body: &str) -> Response {
     let html = format!(
-        "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\
+        "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><link rel=\"icon\" href=\"data:,\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <title>{title}</title><style>body{{font-family:system-ui,sans-serif;max-width:32em;\
          margin:3em auto;padding:0 1em;line-height:1.5}}.code{{font-size:2.5em;\

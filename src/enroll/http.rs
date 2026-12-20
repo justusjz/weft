@@ -348,7 +348,7 @@ fn write_response(stream: &mut impl Write, response: &Response) -> io::Result<()
     let mut head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\
          Cache-Control: {}\r\nX-Content-Type-Options: nosniff\r\n\
-         X-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n\
+         X-Frame-Options: DENY\r\nReferrer-Policy: same-origin\r\n\
          Content-Security-Policy: default-src 'none'; style-src 'self' 'unsafe-inline'; \
          script-src 'self'; connect-src 'self'; img-src 'self' data:; form-action 'self'; \
          frame-ancestors 'none'; base-uri 'none'\r\n",

@@ -1,4 +1,8 @@
 import { Match, Switch, createResource } from "solid-js";
+import Audit from "./Audit";
+import Devices from "./Devices";
+import Invite from "./Invite";
+import { onLink, path } from "./router";
 import { ApiError, Session, get, post, setCsrf } from "./api";
 import Setup from "./Setup";
 
@@ -57,13 +61,46 @@ export default function App() {
           <>
             <header>
               <span class="brand">Weft</span>
+              <nav>
+                <a
+                  href="/admin/"
+                  classList={{ active: path() === "/" }}
+                  onClick={onLink("/")}
+                >
+                  Devices
+                </a>
+                <a
+                  href="/admin/invite"
+                  classList={{ active: path() === "/invite" }}
+                  onClick={onLink("/invite")}
+                >
+                  Invite
+                </a>
+                <a
+                  href="/admin/audit"
+                  classList={{ active: path() === "/audit" }}
+                  onClick={onLink("/audit")}
+                >
+                  Audit log
+                </a>
+              </nav>
               <span class="who">{s().name}</span>
               <button class="link" onClick={signOut}>
                 Sign out
               </button>
             </header>
             <main>
-              <p>Signed in as {s().name}.</p>
+              <Switch fallback={<p>Not found.</p>}>
+                <Match when={path() === "/"}>
+                  <Devices />
+                </Match>
+                <Match when={path() === "/invite"}>
+                  <Invite />
+                </Match>
+                <Match when={path() === "/audit"}>
+                  <Audit />
+                </Match>
+              </Switch>
             </main>
           </>
         )}

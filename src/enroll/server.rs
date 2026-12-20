@@ -198,7 +198,13 @@ pub struct ManagedNode {
 pub struct DeviceSummary {
     pub id: DeviceId,
     pub name: String,
+    pub platform: String,
     pub user: Option<String>,
+    pub addresses: Vec<Prefix>,
+    pub groups: Vec<String>,
+    /// Its certificate's end, and its last renewal (if known).
+    pub not_after: u64,
+    pub renewed_at: Option<u64>,
     pub removed: bool,
     pub managed: bool,
 }
@@ -471,6 +477,20 @@ impl<D: Directory> Server<D> {
     }
 
     /// The devices, for the admin.
+    /// An invite to this server's network, with `code` or without one
+    /// (for signing in).
+    pub fn invite(&self, code: Option<String>) -> crate::enroll::message::Invite {
+        crate::enroll::message::Invite {
+            server: self.settings.url.clone(),
+            ca: self
+                .settings
+                .cas
+                .first()
+                .map(|ca| ca.public_key.fingerprint()),
+            code,
+        }
+    }
+
     pub fn devices(&mut self) -> Result<Vec<DeviceSummary>> {
         self.op(|op| {
             Ok(op
@@ -479,8 +499,13 @@ impl<D: Directory> Server<D> {
                 .into_iter()
                 .map(|(id, d)| DeviceSummary {
                     id,
+                    not_after: d.certificate.tbs().not_after,
                     name: d.name,
+                    platform: d.platform,
                     user: d.user,
+                    addresses: d.addresses,
+                    groups: d.groups,
+                    renewed_at: d.renewed_at,
                     removed: d.removed,
                     managed: d.managed,
                 })

@@ -1,0 +1,114 @@
+#!/usr/bin/env node
+// Screenshots of the enrollment server's web interface, for checking it by
+// eye: signs in with a link from `weft server login`, and goes through
+// pages with headless Chromium (DevTools protocol; Node 22+ for its
+// WebSocket). Fails on console errors, e.g. from the Content-Security-
+// Policy.
+//
+//   node scripts/web/screenshots.mjs <origin> <link> <out dir> [steps...]
+//
+// Steps: setup (fills the setup form, submits), invite (creates an
+// invite), devices, audit; each writes <out dir>/<step>.png.
+import { spawn } from "node:child_process";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const [origin, link, out, ...steps] = process.argv.slice(2);
+const port = 9333;
+const profile = mkdtempSync(join(tmpdir(), "weft-chromium-"));
+const chromium = spawn(
+  "chromium",
+  [
+    "--headless=new",
+    `--remote-debugging-port=${port}`,
+    `--user-data-dir=${profile}`,
+    "--window-size=1200,800",
+    "about:blank",
+  ],
+  { stdio: "ignore" },
+);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+let target;
+for (let i = 0; i < 50 && !target; i++) {
+  await sleep(200);
+  try {
+    const list = await (await fetch(`http://127.0.0.1:${port}/json`)).json();
+    target = list.find((t) => t.type === "page");
+  } catch {}
+}
+const ws = new WebSocket(target.webSocketDebuggerUrl);
+await new Promise((r) => ws.addEventListener("open", r));
+let id = 0;
+const pending = new Map();
+const errors = [];
+ws.addEventListener("message", (event) => {
+  const message = JSON.parse(event.data);
+  if (message.id && pending.has(message.id)) {
+    pending.get(message.id)(message);
+    pending.delete(message.id);
+  } else if (message.method === "Runtime.consoleAPICalled" && message.params.type === "error") {
+    errors.push(message.params.args.map((a) => a.value ?? a.description).join(" "));
+  } else if (message.method === "Log.entryAdded" && message.params.entry.level === "error") {
+    errors.push(message.params.entry.text);
+  }
+});
+const send = (method, params = {}) =>
+  new Promise((resolve, reject) => {
+    const n = ++id;
+    pending.set(n, (m) => (m.error ? reject(new Error(m.error.message)) : resolve(m.result)));
+    ws.send(JSON.stringify({ id: n, method, params }));
+  });
+const evaluate = async (expression) =>
+  (await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }))
+    .result.value;
+const goto = async (url) => {
+  await send("Page.navigate", { url });
+  await sleep(1500);
+};
+const shot = async (name) => {
+  const { data } = await send("Page.captureScreenshot", { format: "png" });
+  writeFileSync(join(out, `${name}.png`), Buffer.from(data, "base64"));
+};
+// set an input's value the way Solid sees it
+const fill = (selector, value) =>
+  evaluate(`(() => {
+    const input = document.querySelector(${JSON.stringify(selector)});
+    input.value = ${JSON.stringify(value)};
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+
+await send("Page.enable");
+await send("Runtime.enable");
+await send("Log.enable");
+await goto(link.startsWith("/") ? origin + link : link);
+await evaluate(`document.querySelector("#login button").click()`);
+await sleep(1500);
+for (const step of steps) {
+  if (step === "setup") {
+    await shot("setup");
+    await fill('input[placeholder^="e.g. Example"]', "Example network");
+    await evaluate(`document.querySelector("form button.primary").click()`);
+    await sleep(1500);
+    await shot("after-setup");
+  } else if (step === "invite") {
+    await goto(`${origin}/admin/invite`);
+    await shot("invite-form");
+    await fill('input[placeholder^="e.g. alice"]', "alice-laptop");
+    await fill('input[placeholder^="e.g. staff"]', "staff, admins");
+    await evaluate(`document.querySelector("form button.primary").click()`);
+    await sleep(1000);
+    await shot("invite");
+    console.log(await evaluate(`document.querySelector("textarea")?.value ?? ""`));
+  } else {
+    await goto(`${origin}/admin/${step === "devices" ? "" : step}`);
+    await shot(step);
+  }
+}
+ws.close();
+chromium.kill();
+if (errors.length) {
+  console.error("console errors:\n" + errors.join("\n"));
+  process.exit(1);
+}

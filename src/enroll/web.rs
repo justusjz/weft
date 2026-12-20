@@ -17,11 +17,14 @@
 use aws_lc_rs::{constant_time, digest, rand};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
+use crate::util::prefix::Prefix;
+
 use crate::enroll::{
     http::{Request, Response},
+    message::hex,
     message::percent_decode,
     reference::page,
-    server::{Directory, Server},
+    server::{DeviceId, DeviceSummary, Directory, Grant, Server},
     settings,
     store::{AdminSession, Result, Store, StoreError, Tx},
 };
@@ -33,11 +36,131 @@ pub trait Db {
     fn tx<T>(&mut self, f: impl FnOnce(&Tx) -> Result<T>) -> Result<T>;
     /// Log `text`, and put it into the audit log.
     fn note(&mut self, now: u64, text: String) -> Result<()>;
+    /// The network, to manage; None before it's set up.
+    fn network(&mut self) -> Option<&mut dyn Network> {
+        None
+    }
 }
 
 impl<D: Directory> Db for Server<D> {
     fn tx<T>(&mut self, f: impl FnOnce(&Tx) -> Result<T>) -> Result<T> {
         self.transaction(|_, tx| f(tx))
+    }
+
+    fn note(&mut self, now: u64, text: String) -> Result<()> {
+        Server::note(self, now, text)
+    }
+
+    fn network(&mut self) -> Option<&mut dyn Network> {
+        Some(self)
+    }
+}
+
+/// What the web interface (and the admin socket) manage: the server's
+/// network.
+pub trait Network {
+    fn devices(&mut self) -> Result<Vec<DeviceSummary>>;
+    fn remove(&mut self, id: DeviceId, now: u64) -> Result<()>;
+    /// An invite with a new enrollment code; Err with what's wrong.
+    fn create_code(
+        &mut self,
+        code: NewCode,
+        now: u64,
+    ) -> Result<std::result::Result<String, String>>;
+    fn audit_log(&mut self, limit: usize) -> Result<Vec<(u64, String)>>;
+    /// Log `text`, and put it into the audit log.
+    fn note(&mut self, now: u64, text: String) -> Result<()>;
+}
+
+/// An enrollment code to make.
+#[derive(Debug, serde::Deserialize)]
+pub struct NewCode {
+    /// The device's name.
+    pub name: String,
+    #[serde(default)]
+    pub groups: Vec<String>,
+    /// Fixed addresses; none: allocated.
+    #[serde(default)]
+    pub addresses: Vec<String>,
+    /// Seconds.
+    pub valid_for: u64,
+}
+
+/// How long an enrollment code may be valid at most.
+const MAX_CODE_VALIDITY: u64 = 30 * 86400;
+
+impl<D: Directory> Network for Server<D> {
+    fn devices(&mut self) -> Result<Vec<DeviceSummary>> {
+        Server::devices(self)
+    }
+
+    fn remove(&mut self, id: DeviceId, now: u64) -> Result<()> {
+        Server::remove(self, id, now)
+    }
+
+    fn create_code(
+        &mut self,
+        code: NewCode,
+        now: u64,
+    ) -> Result<std::result::Result<String, String>> {
+        let name = code.name.trim();
+        if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
+            return Ok(Err(
+                "the name: at most 64 characters, not empty, no control characters".into(),
+            ));
+        }
+        if code.valid_for == 0 || code.valid_for > MAX_CODE_VALIDITY {
+            return Ok(Err("a code is valid for up to 30 days".into()));
+        }
+        let groups: Vec<String> = code
+            .groups
+            .iter()
+            .map(|g| g.trim().to_owned())
+            .filter(|g| !g.is_empty())
+            .collect();
+        if groups
+            .iter()
+            .any(|g| g.len() > 64 || g.chars().any(|c| c.is_control() || c == ','))
+        {
+            return Ok(Err(
+                "groups: at most 64 characters each, no commas or control characters".into(),
+            ));
+        }
+        let addresses = if code.addresses.is_empty() {
+            None
+        } else {
+            match code
+                .addresses
+                .iter()
+                .map(|a| a.trim().parse::<Prefix>())
+                .collect::<std::result::Result<Vec<_>, _>>()
+            {
+                Ok(list) if crate::controlplane::cert::valid_addresses(&list) => Some(list),
+                _ => return Ok(Err("invalid addresses".into())),
+            }
+        };
+        if let Some(list) = &addresses
+            && let Some(addr) = self.in_use(list, now, true)?
+        {
+            return Ok(Err(format!(
+                "{addr} is taken: a device has it (or had it, with a certificate that's still \
+                 valid), or another enrollment code fixes it"
+            )));
+        }
+        let code = Server::create_code(
+            self,
+            Grant {
+                name: name.to_owned(),
+                groups,
+                addresses,
+                expires: now.saturating_add(code.valid_for),
+            },
+        )?;
+        Ok(Ok(self.invite(Some(code)).encode()))
+    }
+
+    fn audit_log(&mut self, limit: usize) -> Result<Vec<(u64, String)>> {
+        Server::audit_log(self, limit)
     }
 
     fn note(&mut self, now: u64, text: String) -> Result<()> {
@@ -439,9 +562,103 @@ fn api(db: &mut impl Db, site: &Site, request: &Request, path: &str, now: u64) -
             response.cookies.push(site.clear_cookie());
             response
         }
+        _ => match db.network() {
+            None => api_error(409, "the network isn't set up yet"),
+            Some(network) => manage(network, &session, request, path, post, now)?,
+        },
+    })
+}
+
+/// The API to manage the network, once it's set up.
+fn manage(
+    network: &mut dyn Network,
+    session: &AdminSession,
+    request: &Request,
+    path: &str,
+    post: bool,
+    now: u64,
+) -> Result<Response> {
+    Ok(match (path, post) {
+        ("devices", false) => {
+            let devices: Vec<_> = network
+                .devices()?
+                .into_iter()
+                .map(|d| {
+                    serde_json::json!({
+                        "id": hex(&d.id),
+                        "name": d.name,
+                        "platform": d.platform,
+                        "user": d.user,
+                        "addresses": d.addresses.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                        "groups": d.groups,
+                        "not_after": d.not_after,
+                        "renewed_at": d.renewed_at,
+                        "removed": d.removed,
+                        "managed": d.managed,
+                    })
+                })
+                .collect();
+            json(200, &serde_json::json!({ "devices": devices, "now": now }))
+        }
+        ("devices/remove", true) => {
+            #[derive(serde::Deserialize)]
+            struct Remove {
+                id: String,
+            }
+            let Some(id) = serde_json::from_slice::<Remove>(&request.body)
+                .ok()
+                .and_then(|r| crate::enroll::message::parse_hex_bytes(&r.id))
+                .and_then(|id| DeviceId::try_from(id.as_slice()).ok())
+            else {
+                return Ok(api_error(400, "malformed request"));
+            };
+            let Some(device) = network.devices()?.into_iter().find(|d| d.id == id) else {
+                return Ok(api_error(404, "no such device"));
+            };
+            if device.removed {
+                return Ok(api_error(409, "removed already"));
+            }
+            if device.managed {
+                return Ok(api_error(
+                    409,
+                    "it's a server's own lighthouse: start that server without --lighthouse",
+                ));
+            }
+            network.remove(id, now)?;
+            network.note(now, format!("{} removed {}", session.name, device.name))?;
+            json(200, &serde_json::json!({}))
+        }
+        ("codes", true) => {
+            let Ok(code) = serde_json::from_slice::<NewCode>(&request.body) else {
+                return Ok(api_error(400, "malformed request"));
+            };
+            let name = code.name.trim().to_owned();
+            match network.create_code(code, now)? {
+                Ok(invite) => {
+                    network.note(
+                        now,
+                        format!("{} made an enrollment code for {name}", session.name),
+                    )?;
+                    json(200, &serde_json::json!({ "invite": invite }))
+                }
+                Err(e) => api_error(400, &e),
+            }
+        }
+        ("audit", false) => {
+            let entries: Vec<_> = network
+                .audit_log(MAX_AUDIT)?
+                .into_iter()
+                .rev()
+                .map(|(at, text)| serde_json::json!({ "at": at, "text": text }))
+                .collect();
+            json(200, &serde_json::json!({ "entries": entries }))
+        }
         _ => api_error(404, "no such API"),
     })
 }
+
+/// Audit log entries the web interface shows at most.
+const MAX_AUDIT: usize = 500;
 
 #[cfg(test)]
 mod tests {
@@ -641,6 +858,164 @@ mod tests {
         assert!(asset.cache.unwrap().contains("immutable"));
         assert_eq!(get(&mut server, "/admin/assets/nothing.js").status, 404);
         assert_eq!(get(&mut server, "/admin/api/nothing").status, 401);
+    }
+
+    /// Sign in at `db`: the session's cookie and CSRF token.
+    fn sign_in(db: &mut impl Db, site: &Site, now: u64) -> (String, String) {
+        let link = create_link(db, "", "alice", now).unwrap();
+        let token = link.rsplit('#').next().unwrap();
+        let login = request("POST", "/admin/login", &format!("token={token}"), None);
+        let cookie = session_cookie(&handle(db, site, &login, now));
+        let session = handle(
+            db,
+            site,
+            &request("GET", "/admin/api/session", "", Some(&cookie)),
+            now,
+        );
+        (cookie, csrf(&session))
+    }
+
+    fn api_post(path: &str, body: &str, cookie: &str, csrf: &str) -> Request {
+        let mut r = request("POST", &format!("/admin/api/{path}"), body, Some(cookie));
+        r.csrf = Some(csrf.into());
+        r
+    }
+
+    fn body(response: &Response) -> serde_json::Value {
+        serde_json::from_slice(&response.body).unwrap()
+    }
+
+    #[test]
+    fn sets_the_network_up() {
+        let mut store = Store::memory();
+        let site = Site {
+            url: None,
+            secure: true,
+        };
+        let (cookie, csrf) = sign_in(&mut store, &site, 1000);
+        let get = |store: &mut Store, path: &str| {
+            handle(
+                store,
+                &site,
+                &request("GET", &format!("/admin/api/{path}"), "", Some(&cookie)),
+                1001,
+            )
+        };
+        assert_eq!(body(&get(&mut store, "session"))["configured"], false);
+        let networks = body(&get(&mut store, "setup"))["networks"].clone();
+        assert_eq!(networks.as_array().unwrap().len(), 2);
+        // nothing to manage yet
+        assert_eq!(get(&mut store, "devices").status, 409);
+        let setup = |name: &str, url: &str| {
+            serde_json::json!({ "name": name, "url": url, "networks": networks }).to_string()
+        };
+        // checked: an http URL that isn't loopback
+        let bad = handle(
+            &mut store,
+            &site,
+            &api_post(
+                "setup",
+                &setup("net", "http://weft.example.com"),
+                &cookie,
+                &csrf,
+            ),
+            1001,
+        );
+        assert_eq!(bad.status, 400, "{}", String::from_utf8_lossy(&bad.body));
+        let ok = handle(
+            &mut store,
+            &site,
+            &api_post("setup", &setup("net", URL), &cookie, &csrf),
+            1002,
+        );
+        assert_eq!(ok.status, 200, "{}", String::from_utf8_lossy(&ok.body));
+        assert_eq!(body(&get(&mut store, "session"))["configured"], true);
+        // once only
+        let again = handle(
+            &mut store,
+            &site,
+            &api_post("setup", &setup("other", URL), &cookie, &csrf),
+            1003,
+        );
+        assert_eq!(again.status, 409);
+        let tx = store.begin().unwrap();
+        let (settings, ca, _) = settings::load(&tx).unwrap().unwrap();
+        assert_eq!(settings.url, URL);
+        assert_eq!(ca.name.as_deref(), Some("net"));
+    }
+
+    #[test]
+    fn manages_the_network() {
+        let (mut server, _) = crate::enroll::server::tests::server();
+        let site = Site {
+            url: Some(URL),
+            secure: true,
+        };
+        let (cookie, csrf) = sign_in(&mut server, &site, 1000);
+        let code = |name: &str, valid_for: u64| {
+            serde_json::json!({ "name": name, "groups": ["staff", " "], "valid_for": valid_for })
+                .to_string()
+        };
+        let made = handle(
+            &mut server,
+            &site,
+            &api_post("codes", &code("phone", 86400), &cookie, &csrf),
+            1001,
+        );
+        assert_eq!(made.status, 200);
+        let invite = body(&made)["invite"].as_str().unwrap().to_owned();
+        let invite = crate::enroll::message::Invite::parse(&invite).unwrap();
+        let code = invite.code.unwrap();
+        let grant = server.with_tx(|tx| tx.code(&code)).unwrap();
+        assert_eq!(grant.name, "phone");
+        assert_eq!(grant.groups, ["staff"]);
+        assert_eq!(grant.expires, 1001 + 86400);
+        // too long, and without the CSRF token
+        let long = handle(
+            &mut server,
+            &site,
+            &api_post("codes", &code_json("x", 31 * 86400), &cookie, &csrf),
+            1001,
+        );
+        assert_eq!(long.status, 400);
+        let no_csrf = handle(
+            &mut server,
+            &site,
+            &api_post("codes", &code_json("x", 60), &cookie, "AAAA"),
+            1001,
+        );
+        assert_eq!(no_csrf.status, 403);
+
+        let devices = handle(
+            &mut server,
+            &site,
+            &request("GET", "/admin/api/devices", "", Some(&cookie)),
+            1002,
+        );
+        assert_eq!(body(&devices)["devices"], serde_json::json!([]));
+        let removed = handle(
+            &mut server,
+            &site,
+            &api_post("devices/remove", r#"{"id": "00"}"#, &cookie, &csrf),
+            1002,
+        );
+        assert_eq!(removed.status, 400);
+        let audit = handle(
+            &mut server,
+            &site,
+            &request("GET", "/admin/api/audit", "", Some(&cookie)),
+            1003,
+        );
+        let entries = body(&audit)["entries"].clone();
+        // newest first
+        assert_eq!(
+            entries[0]["text"],
+            "alice made an enrollment code for phone"
+        );
+    }
+
+    fn code_json(name: &str, valid_for: u64) -> String {
+        serde_json::json!({ "name": name, "valid_for": valid_for }).to_string()
     }
 
     #[test]

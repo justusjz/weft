@@ -39,7 +39,25 @@ header {
 
 header .brand {
   font-weight: 700;
+}
+
+header nav {
+  display: flex;
+  gap: 1.2em;
   margin-right: auto;
+  margin-left: 1em;
+}
+
+header nav a {
+  color: var(--muted);
+  text-decoration: none;
+  padding: 0.2em 0;
+  border-bottom: 2px solid transparent;
+}
+
+header nav a.active {
+  color: var(--fg);
+  border-bottom-color: var(--accent);
 }
 
 header .who {
@@ -145,4 +163,112 @@ fieldset {
 button:disabled {
   opacity: 0.6;
   cursor: default;
+}
+
+a {
+  color: var(--accent);
+}
+
+a.button {
+  display: inline-block;
+  padding: 0.35em 0.9em;
+  border-radius: 6px;
+  text-decoration: none;
+}
+
+a.button.primary {
+  background: var(--accent);
+  color: #fff;
+}
+
+button.danger {
+  color: var(--danger);
+}
+
+.title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1em;
+}
+
+.narrow-content {
+  max-width: 34em;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1em 0;
+}
+
+th {
+  text-align: left;
+  font-weight: 600;
+  color: var(--muted);
+  font-size: 0.9em;
+}
+
+th,
+td {
+  padding: 0.55em 0.6em;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+}
+
+td.actions {
+  text-align: right;
+}
+
+tr.removed {
+  opacity: 0.55;
+}
+
+.strong {
+  font-weight: 600;
+}
+
+.tag {
+  display: inline-block;
+  margin: 0 0.3em 0.2em 0;
+  padding: 0 0.5em;
+  border-radius: 999px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  font-size: 0.9em;
+}
+
+table.audit td.when {
+  white-space: nowrap;
+  color: var(--muted);
+  width: 1%;
+}
+
+label.inline {
+  flex-direction: row;
+  align-items: center;
+  gap: 0.5em;
+}
+
+select,
+textarea {
+  font: inherit;
+  padding: 0.4em 0.6em;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--fg);
+}
+
+textarea.invite {
+  margin-bottom: 0.6em;
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  word-break: break-all;
+}
+
+details summary {
+  cursor: pointer;
+  margin-bottom: 0.5em;
 }

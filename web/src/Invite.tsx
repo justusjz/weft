@@ -1,0 +1,144 @@
+import { Show, createSignal } from "solid-js";
+import { post } from "./api";
+
+const VALIDITY = [
+  { label: "1 hour", seconds: 3600 },
+  { label: "1 day", seconds: 86400 },
+  { label: "7 days", seconds: 7 * 86400 },
+  { label: "30 days", seconds: 30 * 86400 },
+];
+
+const list = (text: string) =>
+  text
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s !== "");
+
+// An invite with a new enrollment code: for one device, which gets the
+// name and groups given here.
+export default function Invite() {
+  const [name, setName] = createSignal("");
+  const [groups, setGroups] = createSignal("");
+  const [addresses, setAddresses] = createSignal("");
+  const [validFor, setValidFor] = createSignal(7 * 86400);
+  const [invite, setInvite] = createSignal("");
+  const [error, setError] = createSignal("");
+  const [busy, setBusy] = createSignal(false);
+  const [copied, setCopied] = createSignal(false);
+
+  const submit = async (event: SubmitEvent) => {
+    event.preventDefault();
+    setError("");
+    setBusy(true);
+    try {
+      const answer = await post<{ invite: string }>("codes", {
+        name: name(),
+        groups: list(groups()),
+        addresses: list(addresses()),
+        valid_for: validFor(),
+      });
+      setInvite(answer.invite);
+      setCopied(false);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copy = async () => {
+    await navigator.clipboard.writeText(invite());
+    setCopied(true);
+  };
+
+  const again = () => {
+    setInvite("");
+    setName("");
+    setGroups("");
+    setAddresses("");
+  };
+
+  return (
+    <div class="narrow-content">
+      <h1>Invite a device</h1>
+      <Show
+        when={invite()}
+        fallback={
+          <form class="stack" onSubmit={submit}>
+            <label>
+              <span>Device name</span>
+              <input
+                required
+                maxLength={64}
+                placeholder="e.g. alice-laptop"
+                value={name()}
+                onInput={(e) => setName(e.currentTarget.value)}
+              />
+            </label>
+            <label>
+              <span>Groups</span>
+              <input
+                placeholder="e.g. staff, servers"
+                value={groups()}
+                onInput={(e) => setGroups(e.currentTarget.value)}
+              />
+              <small>Comma-separated; for firewall rules. Optional.</small>
+            </label>
+            <label>
+              <span>Valid for</span>
+              <select
+                value={validFor()}
+                onChange={(e) => setValidFor(Number(e.currentTarget.value))}
+              >
+                {VALIDITY.map((v) => (
+                  <option value={v.seconds}>{v.label}</option>
+                ))}
+              </select>
+              <small>The code works once, until then.</small>
+            </label>
+            <details>
+              <summary>Fixed addresses</summary>
+              <label>
+                <input
+                  class="mono"
+                  placeholder="e.g. fd12:3456:789a::10/64, 10.42.0.10/24"
+                  value={addresses()}
+                  onInput={(e) => setAddresses(e.currentTarget.value)}
+                />
+                <small>
+                  Comma-separated, with prefix lengths. Without them, the server allocates
+                  addresses.
+                </small>
+              </label>
+            </details>
+            <Show when={error()}>
+              <p class="error">{error()}</p>
+            </Show>
+            <div>
+              <button class="primary" type="submit" disabled={busy()}>
+                {busy() ? "Creating…" : "Create invite"}
+              </button>
+            </div>
+          </form>
+        }
+      >
+        <p>
+          The invite for <strong>{name()}</strong>. Send it to the device's owner over a
+          channel you trust: whoever has it can enroll a device in the network.
+        </p>
+        <textarea class="mono invite" readOnly rows={4} value={invite()} />
+        <div class="row">
+          <button class="primary" onClick={copy}>
+            {copied() ? "Copied" : "Copy"}
+          </button>
+          <button onClick={again}>Invite another device</button>
+        </div>
+        <h2>Enrolling</h2>
+        <p>
+          On Linux, macOS, Windows or FreeBSD: <code>weft enroll</code>, which asks for the
+          invite. On Android: paste it in the app, or open it as a link.
+        </p>
+      </Show>
+    </div>
+  );
+}

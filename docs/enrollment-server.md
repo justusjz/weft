@@ -139,7 +139,7 @@ Durations are numbers with `s`, `m`, `h` or `d`, e.g. `90d` or `1h30m`.
 weft server code --name phone --groups staff
 ```
 
-prints an invite with a new enrollment code, valid for 7 days (`--valid-for`), for one device.
+prints an invite with a new enrollment code, valid for 7 days (`--valid-for`, up to 30 days), for one device.
 `--addresses` gives the device fixed addresses instead of allocated ones. The user runs `weft
 enroll` with it.
 
@@ -172,8 +172,9 @@ the last entries of the audit log (`--last`, default 100).
 
 ## The Web Interface
 
-The server has a web interface at `<url>/admin/`: for now, it sets the network up; managing it
-there comes next. It's a small app (in `web/`, built into the binary), which talks to the server's
+The server has a web interface at `<url>/admin/`: it sets the network up, and then shows its
+devices (and removes them), makes invites with enrollment codes (valid for up to 30 days, as
+with `weft server code`), and shows the audit log. It's a small app (in `web/`, built into the binary), which talks to the server's
 JSON API under `/admin/api/`. Signing in takes a link from the server's own machine:
 
 ```
