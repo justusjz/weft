@@ -40,9 +40,13 @@ An entry leaves this list when a release makes the change; the release notes say
 
 ## Defaults
 
-- **The XOR key schedule becomes the default.** Suites 6 to 9 (suites 2 to 5 with the XOR key
-  schedule, see "Key Schedule" in [the wire format](wire-format.md)) are accepted, but not the
-  default yet. A breaking release would make suite 7 (`mlkem1024-p384-v2`, suite 3 with the XOR
-  key schedule) the default, once versions that support it are widely deployed. Suites 2 to 5
-  would be deprecated in a later breaking release (suite 1, which relies on X25519, has no XOR
-  version).
+- **Handshake version 2 with the XOR key schedule becomes the default (planned for 0.4.0, not
+  0.3.0).** Version 2 of the handshake is in the works: both sides sign the messages themselves
+  instead of a hash of them, and the keys come from HMACs over the messages, so the handshake
+  relies on no property of a hash function (today, both signatures rest on the collision
+  resistance of the suite's hash). It only accepts suites 6 to 9 (suites 2 to 5 with the XOR key
+  schedule, see "Key Schedule" in [the wire format](wire-format.md)). Once versions that support
+  it have been out long enough for a rolling upgrade, a breaking release makes version 2 with
+  suite 7 (`mlkem1024-p384-v2`) the default. Until then, the default stays suite 3 with
+  version 1, so that the default changes once rather than twice (first to suite 7, then to
+  version 2). A later breaking release removes version 1 and suites 1 to 5.
