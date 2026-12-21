@@ -22,7 +22,7 @@ required-features = ["server"]
 version = "0.2.4"
 
 [dependencies]
-weft-enroll = { path = "crates/weft-enroll" }
+weft-enroll = { path = "crates/weft-enroll", version = "0.2.4" }
 arc-swap = "1.9.5"
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 arrayvec = "0.7.9"
@@ -123,7 +123,7 @@ opt-level = 3
 # model checking of the work queue's wake-ups: RUSTFLAGS="--cfg loom"
 # cargo test --release --lib work_queue
 [dev-dependencies]
-weft-enroll = { path = "crates/weft-enroll", features = ["testing"] }
+weft-enroll = { path = "crates/weft-enroll", version = "0.2.4", features = ["testing"] }
 
 [target.'cfg(loom)'.dev-dependencies]
 loom = "0.7.3"

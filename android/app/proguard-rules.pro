@@ -7,4 +7,5 @@
 -keep class dev.nefario.weft.Progress { <init>(...); }
 -keep class dev.nefario.weft.Summary { <init>(...); }
 -keep class dev.nefario.weft.Event { <init>(...); }
+-keep class dev.nefario.weft.DnsQuery { <init>(...); }
 -keep class dev.nefario.weft.Weft { native <methods>; }
