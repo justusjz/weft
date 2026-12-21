@@ -32,7 +32,7 @@
     <string name="reauth_title">Sign in again to stay in %1$s</string>
     <string name="reauth_text">The network wants you to sign in again. Until you do, this device gets no new certificate, and leaves the network when the current one expires.</string>
     <string name="join_network">Join a network</string>
-    <string name="invite_hint">Invite (weft://enroll?…)</string>
+    <string name="invite_hint">Invite (weft://enroll?… or a join link)</string>
     <string name="invite_invalid">This isn\'t a valid invite: %1$s</string>
     <string name="join_title">Join this network?</string>
     <string name="join_server">Server: %1$s</string>

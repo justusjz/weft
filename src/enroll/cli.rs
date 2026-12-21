@@ -31,7 +31,8 @@ pub const DEFAULT_STATE: &str = if cfg!(windows) {
 
 #[derive(Args)]
 pub struct EnrollArgs {
-    /// The invite: weft://enroll?server=... Better left out: then it's
+    /// The invite: weft://enroll?server=... (or a join link,
+    /// https://.../join#...). Better left out: then it's
     /// asked for (or read from the first line of standard input), and its
     /// one-time code stays out of the process list
     invite: Option<String>,

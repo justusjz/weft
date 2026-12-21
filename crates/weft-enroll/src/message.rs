@@ -1160,12 +1160,23 @@ pub struct Invite {
 }
 
 impl Invite {
-    /// Parse `weft://enroll?server=…&ca=sha256:…&code=…`.
+    /// Parse `weft://enroll?server=…&ca=sha256:…&code=…`, or the same
+    /// fields in a link to a server's join page, `https://…/join#server=…`
+    /// (what QR codes hold: cameras open https links). Only the fields
+    /// count, not where the link points.
     pub fn parse(text: &str) -> Result<Invite, String> {
+        let text = text.trim();
+        fn join(text: &str) -> Option<&str> {
+            let rest = text
+                .strip_prefix("https://")
+                .or_else(|| text.strip_prefix("http://"))?;
+            let (page, query) = rest.split_once('#')?;
+            page.ends_with("/join").then_some(query)
+        }
         let query = text
-            .trim()
             .strip_prefix("weft://enroll?")
-            .ok_or("an invite starts with weft://enroll?")?;
+            .or_else(|| join(text))
+            .ok_or("an invite starts with weft://enroll? (or is a link to a join page, https://…/join#…)")?;
         let mut invite = Invite {
             server: String::new(),
             ca: None,
@@ -1970,6 +1981,11 @@ mod tests {
         assert!(Invite::parse("weft://enroll?server=http%3A%2F%2Fweft.example.com").is_err());
         assert!(Invite::parse("weft://enroll?server=http%3A%2F%2F127.0.0.1%3A8080").is_ok());
         assert!(Invite::parse("weft://enroll?ca=sha256:00").is_err());
+        // a join page's link holds the same fields
+        let join = text.replace("weft://enroll?", "https://weft.example.com/net/join#");
+        assert_eq!(Invite::parse(&join), Invite::parse(&text));
+        assert!(Invite::parse(&text.replace("weft://enroll?", "https://a/other#")).is_err());
+        assert!(Invite::parse(&text.replace("weft://enroll?", "ftp://a/join#")).is_err());
         assert!(
             Invite::parse("weft://enroll?server=https%3A%2F%2Fa&server=https%3A%2F%2Fb").is_err()
         );
