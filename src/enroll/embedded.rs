@@ -125,17 +125,7 @@ impl State {
         let bundle = self.bundle.bundle();
         let network = bundle.network.as_ref();
         let tbs = network.map(|n| n.certificate.tbs());
-        // the CA that signed the certificate, else any with a name
-        let network_name = network.and_then(|n| {
-            let issuer = n.certificate.issuer();
-            let issued = n
-                .cas
-                .iter()
-                .find(|ca| Some(&ca.public_key.fingerprint()) == issuer);
-            issued
-                .and_then(|ca| ca.name.clone())
-                .or_else(|| n.cas.iter().find_map(|ca| ca.name.clone()))
-        });
+        let network_name = state::network_name(&self.bundle);
         Summary {
             server: bundle.server.clone(),
             network: network_name.unwrap_or_default(),

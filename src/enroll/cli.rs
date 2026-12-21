@@ -19,7 +19,7 @@ use crate::{
         message::{ErrorCode, Invite, normalize_handback_code, same_origin},
         state,
     },
-    node::{files, now},
+    node::{files, networks, now},
 };
 
 /// Where enrolled devices keep their key and bundle by default.
@@ -36,9 +36,17 @@ pub struct EnrollArgs {
     /// asked for (or read from the first line of standard input), and its
     /// one-time code stays out of the process list
     invite: Option<String>,
-    /// Where to keep the key and the network's configuration
-    #[arg(long, default_value = DEFAULT_STATE)]
-    state: PathBuf,
+    /// The network's name on this device (lowercase letters, digits, - and
+    /// _): its directory is /var/lib/weft/<name> (on Windows in
+    /// C:\ProgramData\weft), with the key, the bundle and a config.toml,
+    /// and it runs with `weft run --network <name>` (`weft@<name>`).
+    /// Default: asked for, suggested from the network's own name
+    #[arg(long, conflicts_with = "state")]
+    network: Option<String>,
+    /// Keep only the key and the bundle, in this directory, for a
+    /// configuration of one's own (`enrollment = "<dir>"`) instead
+    #[arg(long)]
+    state: Option<PathBuf>,
     /// How this device would like to be called (the server decides);
     /// default: the host name
     #[arg(long)]
@@ -88,6 +96,65 @@ fn ask(prompt: &str) -> io::Result<String> {
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "no input"));
     }
     Ok(line.trim().to_owned())
+}
+
+/// A name the network can have: valid, and not taken (by a
+/// configuration, or an enrollment in its directory).
+fn check_network(name: &str) -> io::Result<()> {
+    if !networks::valid_name(name) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "network {name:?}: at most {} lowercase letters, digits, - and _, not \
+                 starting with -",
+                networks::MAX_NAME
+            ),
+        ));
+    }
+    if networks::exists(name) || state::exists(&networks::dir(name)) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "there's a network {name:?} already ({}): choose another name",
+                networks::dir(name).display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The network's name on this device, after enrolling: suggested from
+/// its own (the first one free), and asked for unless `yes`.
+fn choose_network(label: &str, yes: bool) -> io::Result<String> {
+    let base = networks::suggest(label);
+    let suggestion = std::iter::once(base.clone())
+        .chain((2..100).map(|n| {
+            let suffix = format!("-{n}");
+            let mut name = base.clone();
+            name.truncate(networks::MAX_NAME - suffix.len());
+            format!("{}{suffix}", name.trim_end_matches('-'))
+        }))
+        .find(|name| check_network(name).is_ok());
+    if yes || !io::stdin().is_terminal() {
+        return suggestion.ok_or_else(|| {
+            io::Error::other("no free name for the network: name one with --network")
+        });
+    }
+    loop {
+        let answer = match &suggestion {
+            Some(s) => ask(&format!("Name of the network on this device [{s}]: "))?,
+            None => ask("Name of the network on this device: ")?,
+        };
+        let name = match (answer.is_empty(), &suggestion) {
+            (true, Some(s)) => s.clone(),
+            (true, None) => continue,
+            (false, _) => answer,
+        };
+        match check_network(&name) {
+            Ok(()) => return Ok(name),
+            Err(e) => safe_println!("{e}"),
+        }
+    }
 }
 
 fn host(url: &str) -> &str {
@@ -180,14 +247,18 @@ pub fn enroll(args: EnrollArgs) -> io::Result<()> {
         None => read_invite()?,
     };
     let invite = Invite::parse(&text).map_err(io::Error::other)?;
-    if state::exists(&args.state) {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!(
-                "{} already holds an enrollment; remove it first, or use another --state",
-                args.state.display()
-            ),
-        ));
+    match (&args.state, &args.network) {
+        (Some(dir), _) if state::exists(dir) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "{} already holds an enrollment; remove it first, or use another --state",
+                    dir.display()
+                ),
+            ));
+        }
+        (None, Some(name)) => check_network(name)?,
+        _ => {}
     }
     if !args.yes {
         if !io::stdin().is_terminal() {
@@ -219,14 +290,12 @@ pub fn enroll(args: EnrollArgs) -> io::Result<()> {
     loop {
         match progress {
             Enrollment::Done { key, bundle } => {
-                state::store_enrollment(&args.state, &key, &bundle)?;
                 let network = bundle.bundle().network.as_ref().expect("checked");
                 let tbs = network.certificate.tbs();
                 let addresses: Vec<_> = tbs.addresses.iter().map(ToString::to_string).collect();
                 safe_println!(
                     "Enrolled as {} ({}), groups: {}.\nThese networks are routed into the \
-                     tunnel, and stay the same: renewals with others are refused.\nIn the \
-                     configuration: enrollment = \"{}\"",
+                     tunnel, and stay the same: renewals with others are refused.",
                     tbs.name,
                     addresses.join(", "),
                     if tbs.groups.is_empty() {
@@ -234,7 +303,29 @@ pub fn enroll(args: EnrollArgs) -> io::Result<()> {
                     } else {
                         tbs.groups.join(", ")
                     },
-                    args.state.display()
+                );
+                if let Some(dir) = &args.state {
+                    state::store_enrollment(dir, &key, &bundle)?;
+                    safe_println!("In the configuration: enrollment = \"{}\"", dir.display());
+                    return Ok(());
+                }
+                let label = state::network_name(&bundle).unwrap_or_default();
+                let name = match &args.network {
+                    Some(name) => name.clone(),
+                    None => choose_network(&label, args.yes)?,
+                };
+                let dir = networks::dir(&name);
+                state::store_enrollment(&dir, &key, &bundle)?;
+                let text = networks::config_text(&name, &label, networks::free_port());
+                let config = networks::create_config(&name, &text)?;
+                safe_println!(
+                    "The network's configuration is {}.\nStart it with:\n\n  {}\n",
+                    config.display(),
+                    if cfg!(target_os = "linux") {
+                        format!("systemctl enable --now weft@{name}")
+                    } else {
+                        format!("weft run --network {name}")
+                    }
                 );
                 return Ok(());
             }

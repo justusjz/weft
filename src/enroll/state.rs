@@ -216,6 +216,19 @@ pub fn store_new_key(dir: &Path, key: &SigningKey) -> io::Result<()> {
     )
 }
 
+/// The network's name: that of the CA that signed the certificate, else
+/// of any CA with one (the server's setup names it).
+pub fn network_name(bundle: &SignedBundle) -> Option<String> {
+    let network = bundle.bundle().network.as_ref()?;
+    let issuer = network.certificate.issuer();
+    network
+        .cas
+        .iter()
+        .find(|ca| Some(&ca.public_key.fingerprint()) == issuer)
+        .and_then(|ca| ca.name.clone())
+        .or_else(|| network.cas.iter().find_map(|ca| ca.name.clone()))
+}
+
 /// Whether `bundle` has a certificate that hasn't expired at `now`.
 pub fn certificate_valid(bundle: &SignedBundle, now: u64) -> bool {
     bundle

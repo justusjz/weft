@@ -130,6 +130,116 @@ pub fn suggest(network: &str) -> String {
     }
 }
 
+/// The first port a network's configuration listens on.
+pub const FIRST_PORT: u16 = 4242;
+
+/// A port for a new network's configuration: 4242, or the next one that
+/// no other configuration (of a network, or the old `/etc/weft/config.toml`)
+/// listens on, so that networks can run side by side.
+pub fn free_port() -> u16 {
+    let mut files = Vec::new();
+    for base in std::iter::once(BASE).chain(LEGACY) {
+        let base = Path::new(base);
+        files.push(base.join(CONFIG_FILE));
+        if let Ok(entries) = std::fs::read_dir(base) {
+            files.extend(
+                entries
+                    .filter_map(Result::ok)
+                    .map(|e| e.path().join(CONFIG_FILE)),
+            );
+        }
+    }
+    let used: Vec<u16> = files.iter().filter_map(|path| listen_port(path)).collect();
+    free_port_of(&used)
+}
+
+fn free_port_of(used: &[u16]) -> u16 {
+    (FIRST_PORT..=u16::MAX)
+        .find(|port| !used.contains(port))
+        .unwrap_or(FIRST_PORT)
+}
+
+/// The port a configuration file listens on, if it can be read.
+fn listen_port(path: &Path) -> Option<u16> {
+    #[derive(serde::Deserialize)]
+    struct Listen {
+        listen: std::net::SocketAddr,
+    }
+    let text = zeroize::Zeroizing::new(std::fs::read_to_string(path).ok()?);
+    let listen: Listen = toml::from_str(&text).ok()?;
+    Some(listen.listen.port())
+}
+
+/// The configuration `weft enroll` writes for a network: the enrollment
+/// in its directory, its own port and local API, and examples.
+pub fn config_text(name: &str, network: &str, port: u16) -> String {
+    let start = if cfg!(target_os = "linux") {
+        format!("systemctl enable --now weft@{name}")
+    } else {
+        format!("weft run --network {name}")
+    };
+    // the network's name is the server's: kept out of the TOML
+    let network: String = network
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    // literal strings: Windows paths have backslashes, and names none of '
+    format!(
+        "# The network {network:?}, joined with `weft enroll`. Start it with\n\
+         #\n\
+         #   {start}\n\
+         #\n\
+         # and after changes here, `weft reload --network {name}`. All settings:\n\
+         # https://github.com/justusjz/weft/blob/main/docs/configuration.md\n\
+         \n\
+         listen = '[::]:{port}'\n\
+         enrollment = '{dir}'\n\
+         local_api = '{api}'\n\
+         \n\
+         # The certificate, CAs, lighthouses and relays come from the enrollment\n\
+         # server; firewall rules are this device's own. Replies and pings are\n\
+         # allowed; anything else others start is rejected, unless allowed here,\n\
+         # e.g. SSH from the group admins:\n\
+         #\n\
+         # [[inbound]]\n\
+         # proto = 'tcp'\n\
+         # port = 22\n\
+         # groups = ['admins']\n",
+        dir = dir(name).display(),
+        api = local_api(name),
+    )
+}
+
+/// Write a new network's configuration (never over one), in its
+/// directory, which only root (on Windows: administrators) can read.
+pub fn create_config(name: &str, text: &str) -> io::Result<PathBuf> {
+    check_name(name)?;
+    if exists(name) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("network {name:?} exists already"),
+        ));
+    }
+    let dir = dir(name);
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(CONFIG_FILE);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&path)
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+    io::Write::write_all(&mut file, text.as_bytes())?;
+    file.sync_all()?;
+    crate::sys::system::secure_state(&dir, &[CONFIG_FILE])?;
+    Ok(path)
+}
+
 /// The local API a network's configuration gets when `weft enroll` makes
 /// it: one of its own, beside the default one, so that networks can run
 /// side by side.
@@ -180,6 +290,27 @@ pub fn of_local_api(api: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_configurations() {
+        let text = config_text("home", "Home \"lab\"\n", 4243);
+        let config = crate::node::config::Config::parse(&text).unwrap();
+        assert_eq!(config.listen.port(), 4243);
+        assert_eq!(config.enrollment.as_deref(), Some(dir("home").as_path()));
+        assert_eq!(config.local_api, local_api("home"));
+        assert!(text.contains("weft@home") || text.contains("weft run --network home"));
+        // the examples are valid, too
+        let examples: String = text
+            .lines()
+            .filter(|l| !l.starts_with("#   ") && l.starts_with("# ") && l.contains(['[', '=']))
+            .map(|l| format!("{}\n", &l[2..]))
+            .collect();
+        let uncommented = format!("{}{examples}", text);
+        let config = crate::node::config::Config::parse(&uncommented).unwrap();
+        assert_eq!(config.inbound.len(), 1);
+        assert_eq!(free_port_of(&[]), FIRST_PORT);
+        assert_eq!(free_port_of(&[4242, 4243, 4245]), 4244);
+    }
 
     #[test]
     fn names() {

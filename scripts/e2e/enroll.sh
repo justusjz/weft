@@ -40,6 +40,12 @@
 # from a hosts file mounted over /etc/hosts, the node through dnsd.py
 # (needs a mount namespace: unshare -Urnm). DEV_SANDBOX=false runs the
 # device without the sandbox.
+#
+# With NETWORKS=1 (and a mount namespace, unshare -Urnm), the device
+# enrolls as a network of its own: weft enroll without --state writes
+# /var/lib/weft/<name> with its config.toml (tmpfs over /var/lib, /run and
+# /etc/weft here), it runs with weft run --network, and weft status and
+# weft reauth find it without arguments.
 set -e
 BIN=$(realpath "$1")
 SERVER_BIN=$(realpath "${SERVER_BIN:-$(dirname "$BIN")/weft-server}")
@@ -61,6 +67,22 @@ case $SCENARIO in
   setup) CERT_LIFETIME=30d POLL=1h ;;
   *) echo "unknown scenario $SCENARIO"; exit 2 ;;
 esac
+
+DEVSTATE=$WORK/dev
+DEVCONF="--config dev.toml"
+DEVAPI="--local-api $WORK/dev.sock"
+if [ -n "$NETWORKS" ]; then
+  mount -t tmpfs tmpfs /var/lib
+  mkdir /var/lib/weft
+  mount -t tmpfs tmpfs /run
+  mkdir /run/weft
+  # networks configured by hand, as the host's own
+  [ -d /etc/weft ] && mount -t tmpfs tmpfs /etc/weft
+  # the CA "e2e CA" suggests the name
+  DEVSTATE=/var/lib/weft/e2e-ca
+  DEVCONF="--network e2e-ca"
+  DEVAPI=
+fi
 
 # the server's own lighthouse
 BUILTIN=
@@ -297,9 +319,23 @@ if [ "$SCENARIO" = oidc ]; then
   grep -q "groups: staff\." enroll.out || fail "not the provider's groups: $(cat enroll.out)"
 else
   # the invite on standard input, not in argv (where local users see it)
-  echo "$INVITE" | inb "$BIN" enroll --state "$WORK/dev" --yes
+  if [ -n "$NETWORKS" ]; then
+    echo "$INVITE" | inb "$BIN" enroll --yes >enroll.out
+    cat enroll.out
+    grep -q "weft@e2e-ca" enroll.out || fail "weft enroll didn't name the network"
+    # the generated configuration, for running here
+    printf 'lock_memory = false\nsandbox = %s\n%s\n' "${DEV_SANDBOX:-true}" "$DNS" \
+      >>"$DEVSTATE/config.toml"
+    [ "$(stat -c %a "$DEVSTATE")" = 700 ] || fail "the network's directory isn't private"
+    # the name is taken now
+    "$SERVER_BIN" code --name again | inb "$BIN" enroll --network e2e-ca --yes 2>again.out &&
+      fail "enrolled into a taken name"
+    grep -q "already" again.out || fail "taken name: $(cat again.out)"
+  else
+    echo "$INVITE" | inb "$BIN" enroll --state "$WORK/dev" --yes
+  fi
 fi
-"$BIN" print "$WORK/dev/bundle" | head -4
+"$BIN" print "$DEVSTATE/bundle" | head -4
 if [ -n "$BUILTIN" ]; then
   # a second device, in namespace C
   sed -e "s|$WORK/dev\"|$WORK/dev2\"|; s|dev.sock|dev2.sock|" dev.toml > dev2.toml
@@ -330,7 +366,7 @@ if [ -n "$SERVER_NAME" ]; then
 fi
 
 audit() { "$SERVER_BIN" audit; }
-serial() { "$BIN" print "$WORK/dev/bundle" | awk '/serial:/ {print $2}'; }
+serial() { "$BIN" print "$DEVSTATE/bundle" | awk '/serial:/ {print $2}'; }
 pings() {
   if [ -n "$BUILTIN" ]; then
     # the built-in lighthouse answers no pings (no [[inbound]]): the
@@ -350,7 +386,7 @@ if [ "$SCENARIO" = expired ]; then
   # the server is down at first: the device has to wait
   kill $SERVER; wait $SERVER 2>/dev/null || true
   # and stops cleanly while waiting
-  nsenter -t $BPID -n -- "$BIN" run --config dev.toml 2>dev-first.log &
+  nsenter -t $BPID -n -- "$BIN" run $DEVCONF 2>dev-first.log &
   DEV=$!
   sleep 1
   kill $DEV
@@ -362,7 +398,7 @@ fi
 
 # not through inb: $! has to be the node, not a subshell; a proxy in the
 # environment (port 9: nothing there) must make no difference
-nsenter -t $BPID -n -- env HTTPS_PROXY=http://10.9.0.1:9 "$BIN" run --config dev.toml 2>dev.log &
+nsenter -t $BPID -n -- env HTTPS_PROXY=http://10.9.0.1:9 "$BIN" run $DEVCONF 2>dev.log &
 DEV=$!
 DEV2=
 if [ -n "$BUILTIN" ]; then
@@ -371,7 +407,7 @@ if [ -n "$BUILTIN" ]; then
 fi
 sleep 1
 if [ "$SCENARIO" = expired ]; then
-  inb "$BIN" status --local-api "$WORK/dev.sock" 2>&1 | grep -q "waiting for a new certificate" ||
+  inb "$BIN" status $DEVAPI 2>&1 | grep -q "waiting for a new certificate" ||
     fail "weft status doesn't say it's waiting"
   server 2>>server.log &
   SERVER=$!
@@ -387,8 +423,19 @@ case $SCENARIO in
     # weft reauth through the node's local API and its enrollment thread
     # to the server, which refuses: a device enrolled with a code has no
     # user to sign in (weft reauth wants a terminal: script)
-    inb script -qec "$BIN reauth --local-api $WORK/dev.sock" /dev/null </dev/null >reauth.out 2>&1 || true
+    inb script -qec "$BIN reauth $DEVAPI" /dev/null </dev/null >reauth.out 2>&1 || true
     grep -q "the server doesn't allow it" reauth.out || fail "weft reauth: $(cat reauth.out)"
+    if [ -n "$NETWORKS" ]; then
+      # the one node running, found without arguments
+      inb "$BIN" status >status.out 2>&1 || fail "weft status: $(cat status.out)"
+      if mountpoint -q /etc/weft; then
+        # a configuration by hand in /etc/weft too: which one is meant?
+        mkdir /etc/weft/e2e-ca
+        cp "$DEVSTATE/config.toml" /etc/weft/e2e-ca/
+        "$BIN" run --network e2e-ca 2>two.out && fail "ran with two configurations"
+        grep -q "two configurations" two.out || fail "two configurations: $(cat two.out)"
+      fi
+    fi
     ;;
   oidc)
     # the provider ends the session: the server's next check finds out,
@@ -400,7 +447,7 @@ case $SCENARIO in
     mkfifo reauth.fifo
     exec 4<>reauth.fifo
     # not through inb: $! has to be script, not a subshell
-    nsenter -t $BPID -n -- script -qec "$BIN reauth --local-api $WORK/dev.sock" /dev/null \
+    nsenter -t $BPID -n -- script -qec "$BIN reauth $DEVAPI" /dev/null \
       <reauth.fifo >reauth.out 2>&1 &
     REAUTH=$!
     browse reauth.out 4
@@ -408,7 +455,7 @@ case $SCENARIO in
     grep -q "Signed in again" reauth.out || fail "weft reauth: $(cat reauth.out)"
     kill $REAUTH 2>/dev/null || true
     grep -q "signed in again" dev.log || fail "the node didn't sign in again"
-    audit | grep -q "signed in again for phone" || fail "not in the audit log"
+    audit | grep -q "signed in again for alice-linux-1" || fail "not in the audit log"
     pings "after signing in again"
     ;;
   renew)
@@ -461,7 +508,7 @@ case $SCENARIO in
       -H "Content-Type: application/json" --data "{\"id\": \"$ID\", \"groups\": [\"admins\"]}" \
       "$ORIGIN/admin/api/devices/groups" > groups.json
     [ "$(cat groups.json)" = "{}" ] || fail "changing the groups: $(cat groups.json)"
-    groups() { "$BIN" print "$WORK/dev/bundle" | awk '/groups:/ {print $2}'; }
+    groups() { "$BIN" print "$DEVSTATE/bundle" | awk '/groups:/ {print $2}'; }
     for i in $(seq 1 90); do [ "$(groups)" = admins ] && break; sleep 1; done
     [ "$(groups)" = admins ] || fail "the device didn't get its new groups ($(groups))"
     [ "$(cat dev/key)" != "$KEY" ] || fail "the key didn't change with the groups"
