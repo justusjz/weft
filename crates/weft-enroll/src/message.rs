@@ -44,6 +44,8 @@ const MAX_TEXT: usize = 1024;
 pub const MAX_CAS: usize = 16;
 pub const MAX_ADDRESSES: usize = 8;
 pub const MAX_HOSTS: usize = 64;
+/// Routes in a bundle at most.
+pub const MAX_ROUTES: usize = 32;
 /// The longest zone name in `dns` (checked further by `zones::validate`).
 const MAX_ZONE_LEN: usize = 253;
 pub const MAX_ENDPOINTS: usize = 8;
@@ -551,8 +553,22 @@ pub struct Network {
     /// of `[[dns.forward]]` (see `zones::validate`); empty if none. What a
     /// device uses of them is its own decision (see `node::config`).
     pub dns_forward: Vec<Forward>,
+    /// Networks that don't run Weft, behind gateways in the overlay: what
+    /// a device routes of them is its own decision (it asks its user, see
+    /// "Routes" in docs/enrollment.md). Empty if none.
+    pub routes: Vec<Route>,
     pub renew_after: u64,
     pub poll_interval: u64,
+}
+
+/// A network behind a gateway (a node that serves it), as a node's
+/// `[[routes]]` entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Route {
+    /// No host bits set.
+    pub prefix: Prefix,
+    /// The gateway's overlay address (its certificate's first).
+    pub via: Ipv6Addr,
 }
 
 impl Network {
@@ -912,6 +928,15 @@ fn encode_bundle(bundle: &Bundle, issuer: &Fingerprint) -> Vec<u8> {
                     Value::map([("forward", Value::Array(forward.collect()))]),
                 ));
             }
+            if !n.routes.is_empty() {
+                let routes = n.routes.iter().map(|r| {
+                    Value::map([
+                        ("prefix", r.prefix.to_wire().to_vec().into()),
+                        ("via", r.via.octets().to_vec().into()),
+                    ])
+                });
+                fields.push(("routes", Value::Array(routes.collect())));
+            }
             fields.push(("renew_after", n.renew_after.into()));
             fields.push(("poll_interval", n.poll_interval.into()));
         }
@@ -1049,6 +1074,16 @@ fn decode_network(f: &Fields) -> Option<Network> {
         Some(forward)
     })?
     .unwrap_or_default();
+    let routes = list(f, "routes", MAX_ROUTES, |v| {
+        let r = v.fields()?;
+        let prefix = Prefix::from_wire(r.get("prefix")?.as_bytes()?)?;
+        // a network, not a host in it
+        (prefix.network() == prefix).then_some(())?;
+        Some(Route {
+            prefix,
+            via: address(r.get("via")?)?,
+        })
+    })?;
     Some(Network {
         certificate,
         cas,
@@ -1057,6 +1092,7 @@ fn decode_network(f: &Fields) -> Option<Network> {
         relays: list(f, "relays", MAX_ADDRESSES, address)?,
         hosts,
         dns_forward,
+        routes,
         renew_after: f.get("renew_after")?.as_uint()?,
         poll_interval: f.get("poll_interval")?.as_uint()?,
     })
@@ -1378,6 +1414,7 @@ mod tests {
                     vec!["192.0.2.1:4242".into(), "lh.example.org:4242".into()],
                 )],
                 dns_forward: Vec::new(),
+                routes: Vec::new(),
                 renew_after: 1500,
                 poll_interval: 3600,
             }),
@@ -1608,6 +1645,32 @@ mod tests {
             decoded.bundle().network.as_ref().unwrap().dns_forward,
             forward
         );
+    }
+
+    #[test]
+    fn routes_travel() {
+        let (ca_key, anchor) = ca();
+        let key = SigningKey::generate();
+        let mut b = bundle(&ca_key, &anchor, key.public_key(), 5);
+        let routes = vec![
+            Route {
+                prefix: "192.168.1.0/24".parse().unwrap(),
+                via: "fd00::1".parse().unwrap(),
+            },
+            Route {
+                prefix: "2001:db8:1::/48".parse().unwrap(),
+                via: "fd00::1".parse().unwrap(),
+            },
+        ];
+        b.network.as_mut().unwrap().routes = routes.clone();
+        let issued = SignedBundle::issue(b.clone(), &ca_key).unwrap();
+        let decoded = SignedBundle::decode(issued.as_bytes()).unwrap();
+        assert_eq!(decoded.bundle().network.as_ref().unwrap().routes, routes);
+        // a host in a network isn't a route: such a bundle is malformed,
+        // and isn't issued
+        b.network.as_mut().unwrap().routes[0].prefix =
+            Prefix::new("192.168.1.7".parse().unwrap(), 24).unwrap();
+        assert!(SignedBundle::issue(b, &ca_key).is_err());
     }
 
     /// A WebSocket URL travels in its own field, so that nodes that only

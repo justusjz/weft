@@ -21,8 +21,8 @@ use super::{
     log_limit::limited,
     message::{
         Answer, Blocked, BlockedEntry, Body, Bundle, ErrorCode, Invite, MAX_ADDRESSES, MAX_BLOCKED,
-        MAX_BUNDLE, MAX_CAS, MAX_CLOCK_SKEW, MAX_ENDPOINTS, MAX_HOSTS, Network, Notice, Request,
-        SignedBundle, hex, new_handback_code,
+        MAX_BUNDLE, MAX_CAS, MAX_CLOCK_SKEW, MAX_ENDPOINTS, MAX_HOSTS, MAX_ROUTES, Network, Notice,
+        Request, Route, SignedBundle, hex, new_handback_code,
     },
     prefix::{Prefix, to_mapped},
     sign::{PublicKey, SigningKey},
@@ -94,6 +94,27 @@ pub struct Settings {
     pub blocked: Vec<BlockedEntry>,
     /// Split DNS for the devices (see `Network::dns_forward`).
     pub dns_forward: Vec<zones::Forward>,
+    /// Networks the managed nodes serve (the replicas' own lighthouses, as
+    /// gateways): devices get those of them their groups allow, routed
+    /// through the first managed node (see `Network::routes`). None
+    /// without a managed node.
+    pub routes: Vec<ServedRoute>,
+}
+
+/// A network the managed nodes serve, for devices in one of `groups`
+/// (every device, if empty).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServedRoute {
+    /// No host bits set.
+    pub prefix: Prefix,
+    pub groups: Vec<String>,
+}
+
+impl ServedRoute {
+    /// Whether a device with `groups` gets it.
+    pub fn allows(&self, groups: &[String]) -> bool {
+        self.groups.is_empty() || self.groups.iter().any(|g| groups.contains(g))
+    }
 }
 
 /// A network devices get addresses in, and where in it they're allocated.
@@ -152,6 +173,31 @@ impl Settings {
                 return Err(format!("{name}: {len} entries, at most {max}"));
             }
         }
+        if self.routes.len() > MAX_ROUTES {
+            return Err(format!(
+                "routes: {} entries, at most {MAX_ROUTES}",
+                self.routes.len()
+            ));
+        }
+        for route in &self.routes {
+            if route.prefix.network() != route.prefix {
+                return Err(format!(
+                    "routes: {} has host bits set ({} is the network)",
+                    route.prefix,
+                    route.prefix.network()
+                ));
+            }
+            // overlay addresses belong to certificates, never to a gateway
+            if self.networks.iter().any(|range| {
+                range.network.network().covers(route.prefix)
+                    || route.prefix.covers(range.network.network())
+            }) {
+                return Err(format!(
+                    "routes: {} overlaps the network's own addresses",
+                    route.prefix
+                ));
+            }
+        }
         // what devices take (the resolver's addresses aren't servers)
         zones::validate(&self.dns_forward, &[zones::IPV6.into(), zones::IPV4.into()])
             .map_err(|e| format!("[[dns.forward]]: {e}"))
@@ -175,6 +221,7 @@ impl Settings {
             && self.hosts == other.hosts
             && self.blocked == other.blocked
             && self.dns_forward == other.dns_forward
+            && self.routes == other.routes
     }
 }
 
@@ -1854,6 +1901,25 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         // not its own revoked keys: it renews, and has the new one
         let inputs = self.tx.bundle_inputs(now)?;
         let blocked = self.blocklist_for(&inputs, now, Some(id));
+        // through the first managed node, which serves them
+        let gateway = inputs
+            .managed
+            .first()
+            .map(|(_, node)| to_mapped(node.addresses[0].addr()));
+        let groups = &device.certificate.tbs().groups;
+        let routes = match gateway {
+            Some(via) => self
+                .settings
+                .routes
+                .iter()
+                .filter(|r| r.allows(groups))
+                .map(|r| Route {
+                    prefix: r.prefix,
+                    via,
+                })
+                .collect(),
+            None => Vec::new(),
+        };
         let (lighthouses, relays, hosts) = self.lighthouses(inputs.managed);
         let serial = device.bundle.as_ref().map_or(1, |b| b.bundle().serial + 1);
         let network = (!device.removed).then(|| Network {
@@ -1864,6 +1930,7 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
             relays,
             hosts,
             dns_forward: self.settings.dns_forward.clone(),
+            routes,
             renew_after: if device.renew_requested {
                 now
             } else {
@@ -2111,6 +2178,7 @@ pub mod testing {
             hosts: vec![("fd00::1".parse().unwrap(), vec!["192.0.2.1:4242".into()])],
             blocked: vec![],
             dns_forward: Vec::new(),
+            routes: Vec::new(),
         }
     }
 
@@ -2639,6 +2707,58 @@ mod tests {
             collect(&mut server, &code, 108),
             Answer::error(ErrorCode::Expired)
         );
+    }
+
+    /// Routes go through the first managed node, to devices in their
+    /// groups; without a managed node, there are none.
+    #[test]
+    fn routes_by_groups() {
+        let (mut server, anchor) = server();
+        let mut with_routes = settings(&anchor);
+        let route = |prefix: &str, groups: &[&str]| ServedRoute {
+            prefix: prefix.parse().unwrap(),
+            groups: groups.iter().map(|g| g.to_string()).collect(),
+        };
+        with_routes.routes = vec![
+            route("192.168.1.0/24", &[]),
+            route("192.168.2.0/24", &["admins"]),
+            route("2001:db8::/48", &["staff"]),
+        ];
+        server.set_settings(with_routes.clone()).unwrap().unwrap();
+        let staff = SigningKey::generate();
+        let bundle = enroll_with_code(&mut server, &staff, "staff", 100);
+        assert!(bundle.bundle().network.as_ref().unwrap().routes.is_empty());
+        let key = SigningKey::generate();
+        let id = server
+            .create_managed(
+                "lighthouse",
+                "own",
+                &ManagedNode {
+                    replica: "a".into(),
+                    endpoint: "lh.example.com:4242".into(),
+                    relay: false,
+                },
+                key.public_key().clone(),
+                200,
+            )
+            .unwrap()
+            .unwrap();
+        let via = to_mapped(server.certificate(&id).unwrap().unwrap().tbs().addresses[0].addr());
+        let routes = current_bundle(&mut server, &staff, 300)
+            .network
+            .unwrap()
+            .routes;
+        let prefixes: Vec<String> = routes.iter().map(|r| r.prefix.to_string()).collect();
+        assert_eq!(prefixes, ["192.168.1.0/24", "2001:db8::/48"]);
+        assert!(routes.iter().all(|r| r.via == via));
+        // checked: no host bits, nothing of the overlay's own
+        for bad in ["192.168.1.1/24", "10.0.0.0/16", "fd00::/48"] {
+            with_routes.routes = vec![route(bad, &[])];
+            assert!(
+                server.set_settings(with_routes.clone()).unwrap().is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

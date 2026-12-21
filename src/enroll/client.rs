@@ -485,6 +485,7 @@ pub(crate) mod tests {
             relays: vec![],
             hosts: vec![],
             dns_forward: Vec::new(),
+            routes: Vec::new(),
             blocked: vec![],
         };
         let server = Server::new(settings, ca, Allow, MemoryStorage::new()).unwrap();

@@ -27,7 +27,7 @@ use crate::{
         message::{Blocked, BlockedEntry, parse_hex, valid_server},
         oidc::OidcConfig,
         seal::Sealer,
-        server::{AddressRange, Settings},
+        server::{AddressRange, ServedRoute, Settings},
         store::{Store, Tx},
     },
     node::{
@@ -93,6 +93,21 @@ pub struct NetworkSettings {
     /// Blocked certificates and keys, as in a node's `[[blocked]]`.
     #[serde(default)]
     pub blocked: Vec<crate::node::config::Blocked>,
+    /// Networks the server's own lighthouse serves as a gateway (see
+    /// `ServedRoute`): `[[routes]]` with `prefix` and `groups`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<RouteSetting>,
+}
+
+/// A `[[routes]]` entry of the settings.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RouteSetting {
+    /// E.g. `"192.168.1.0/24"`.
+    pub prefix: String,
+    /// Who gets it: devices in one of them (all, if empty).
+    #[serde(default)]
+    pub groups: Vec<String>,
 }
 
 /// The settings' `[dns]`.
@@ -190,6 +205,21 @@ impl NetworkSettings {
                 })
             })
             .collect::<io::Result<Vec<_>>>()?;
+        let routes = self
+            .routes
+            .iter()
+            .map(|r| {
+                let prefix: Prefix = r
+                    .prefix
+                    .trim()
+                    .parse()
+                    .map_err(|e| invalid(format!("routes: {:?}: {e}", r.prefix)))?;
+                Ok(ServedRoute {
+                    prefix,
+                    groups: r.groups.clone(),
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
         let settings = Settings {
             url: self.url.clone(),
             cas,
@@ -212,6 +242,7 @@ impl NetworkSettings {
             hosts,
             blocked,
             dns_forward: self.dns.forward.clone(),
+            routes,
         };
         settings.check().map_err(invalid)?;
         Ok(settings)
@@ -302,6 +333,7 @@ pub fn new_network(
         certificate_lifetime: default_certificate_lifetime(),
         bundle_lifetime: default_bundle_lifetime(),
         poll_interval: default_poll_interval(),
+        routes: Vec::new(),
         lighthouses: Vec::new(),
         relays: Vec::new(),
         extra_cas: Vec::new(),
@@ -436,6 +468,8 @@ pub struct ConfigFile {
     pub dns: ServerDns,
     #[serde(default)]
     pub oidc: Option<OidcConfig>,
+    #[serde(default)]
+    pub routes: Vec<RouteSetting>,
     pub lighthouse: Option<toml::Table>,
 }
 
@@ -493,6 +527,7 @@ impl ConfigFile {
             dns: self.dns,
             hosts: self.hosts,
             blocked: self.blocked,
+            routes: self.routes,
         };
         settings.settings(ca.clone())?;
         Ok((settings, ca, key))

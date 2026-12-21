@@ -237,6 +237,7 @@ Bundle {
     ? relays: [bstr(16)],       // overlay addresses
     ? hosts: [Host],
     ? dns: DNS,                 // split DNS; absent if removed
+    ? routes: [Route],          // networks behind gateways; absent if removed
     renew_after: uint,          // Unix seconds; absent if removed
     poll_interval: uint,        // seconds; absent if removed
     ? notices: [Notice],
@@ -260,6 +261,11 @@ Host {
 DNS {
     forward: [Forward],
 }
+Route {
+    prefix: bstr(17),           // the network: an address (IPv4 as IPv4-mapped) and its
+                                // prefix length (+96 for IPv4), no host bits set
+    via: bstr(16),              // the gateway's overlay address
+}
 Forward {
     zones: [text],              // at least one
     servers: [bstr(16)],        // at least one, port 53
@@ -282,7 +288,9 @@ each, 65,536 blocklist entries and 16 notices; anything else is malformed. `dns.
 configuration's `[[dns.forward]]`, in its form and with its limits: at most 16 forwards, 64 zones
 in all and 4 servers each; zones lowercase, without a trailing dot, internationalized ones as
 A-labels, none twice; no server twice in a forward, and none at the resolver's addresses. A
-`dns` that breaks any of this makes the bundle malformed. Nodes up to 0.2.4 ignore `dns`.
+`dns` that breaks any of this makes the bundle malformed. Nodes up to 0.2.4 ignore `dns`. At
+most 32 `routes`, each a network (no host bits set); nodes up to 0.3.x ignore them (see
+Routes).
 
 A device accepts a bundle only if:
 
@@ -329,6 +337,14 @@ So far the device takes the zones without asking its user. So whoever can sign b
 server, or anyone with its CA key) can send the queries for any name, `example.com` as well as
 `internal`, to a server of their choice, on devices that use the resolver. Asking the user to
 confirm zones is planned.
+
+### Routes
+
+A bundle's `routes` are networks that don't run Weft, behind gateways in the overlay, as a
+node's `[[routes]]` (see "External Routes" in [configuration.md](configuration.md)): the
+reference server hands out the networks its own lighthouse serves, to the devices whose groups
+they're for, through that lighthouse. As with the certificate's networks, what a device routes
+is its own decision: it asks its user first (see Networks).
 
 Notices are messages for the user, e.g. "New device *Pixel 9* joined your account". A device
 shows each notice once, i.e. those with an `id` higher than any it has shown. A bundle carries

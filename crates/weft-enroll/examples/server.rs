@@ -71,6 +71,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
         )],
         blocked: vec![],
         dns_forward: vec![],
+        routes: vec![],
     };
     settings.check()?;
     let mut server = Server::new(settings, ca, Everyone, MemoryStorage::new())?;
