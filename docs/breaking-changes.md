@@ -27,6 +27,19 @@ An entry leaves this list when a release makes the change; the release notes say
   valid TLS certificate for its name. Devices would treat a bundle with a `ws://` URL as
   malformed, and the reference server would refuse to start with one. `ws://` in a node's own
   configuration stays allowed.
+- **Enrolled networks are private (planned for 0.4.0).** `weft enroll --allow-public-networks`
+  goes away: a certificate's networks are the overlay's own subnets, and a network that numbers
+  them from public addresses can use unique local IPv6 and private IPv4 like everyone else.
+  Devices would refuse certificates with public networks, and the reference server would refuse
+  to set a network up with them. Routes a network gives its devices (planned) may still be
+  public, with a notice to the user.
+
+## Enrollment Server
+
+- **`--url` (`WEFT_SERVER_URL`) becomes required (planned for 0.4.0).** Today the URL a network
+  was set up with is in the database, and `--url` takes its place where given. Then the URL would
+  only come from the option: the setup never asks for it, and the database stops keeping it, so
+  that changing it is a matter of the server's options.
 
 ## Defaults
 

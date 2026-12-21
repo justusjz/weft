@@ -121,6 +121,11 @@ enum ServerCommand {
         /// devices, ...
         #[arg(long, env = "WEFT_SERVER_ADMIN", default_value = DEFAULT_ADMIN)]
         admin: String,
+        /// The server's URL, as devices and browsers reach it (e.g.
+        /// https://vpn.example.org): in invites and sign-in links. Without
+        /// it, setting the network up in the web interface asks for it
+        #[arg(long, env = "WEFT_SERVER_URL")]
+        url: Option<String>,
         #[command(flatten)]
         lighthouse: LighthouseArgs,
     },
@@ -209,6 +214,7 @@ pub fn main() -> io::Result<()> {
             tls_key,
             forwarded,
             admin,
+            url,
             lighthouse: l,
         } => reference::run(reference::RunOptions {
             state: store.state,
@@ -219,6 +225,7 @@ pub fn main() -> io::Result<()> {
             tls_key,
             forwarded,
             admin,
+            url,
             lighthouse: l.lighthouse.then(|| lighthouse::LighthouseConfig {
                 listen: l.lighthouse_listen,
                 endpoint: l.lighthouse_endpoint.unwrap_or_default(),

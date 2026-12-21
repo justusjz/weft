@@ -15,8 +15,8 @@ You need:
 
 ## The Server
 
-In a new directory, get the compose file, and put your domain in it (twice: Caddy's, and where
-devices reach the lighthouse):
+In a new directory, get the compose file, and put your domain in it (three times: Caddy's, the
+server's URL, and where devices reach the lighthouse):
 
 ```
 mkdir weft && cd weft
@@ -42,20 +42,22 @@ all of them.
 
 ## Setting the Network Up
 
-Sign in to the web interface with a one-time link, made on the server's machine:
+Until the network is set up, the server logs a one-time link to its web interface:
+
+```
+docker compose logs weft
+```
+
+Open the link (`https://weft.your-domain.org/admin/login#...`) within 15 minutes, and press
+"Sign in". If it ran out, make another one, with your name for the audit log:
 
 ```
 docker compose exec weft /weft-server login --name alice
 ```
 
-It prints a path, `/admin/login#...` (before the setup, the server doesn't know its domain yet):
-open it at your domain, `https://weft.your-domain.org/admin/login#...`, within 15 minutes, and
-press "Sign in". The name is for the audit log.
-
 The first page asks for:
 
 - the network's name, which becomes the name of its CA;
-- the server's URL, as devices reach it (your domain, already filled in);
 - the network's address ranges: random private ones are suggested (an IPv6 /64 and an IPv4 /24),
   which usually don't collide with anything else; keep them unless you have a reason not to.
 
@@ -81,9 +83,12 @@ certificate. Then a configuration, e.g. `/etc/weft/home/config.toml`:
 listen = "[::]:4242"
 enrollment = "/var/lib/weft"
 
-# what other devices may reach on this one, by their groups; here pings from anyone
+# what other devices may reach on this one, by their groups (pings are allowed by
+# default); here SSH from admins
 [[inbound]]
-proto = "icmp"
+proto = "tcp"
+port = 22
+groups = ["admins"]
 ```
 
 and run it, e.g. with systemd: `systemctl enable --now weft@home` (see

@@ -3,6 +3,8 @@ import { get, post } from "./api";
 
 interface Suggestion {
   networks: string[];
+  // set when the server's options give it: then it isn't asked for
+  url: string | null;
 }
 
 // Setting the network up: its CA (made on the server, whose key never
@@ -27,7 +29,8 @@ export default function Setup(props: { done: () => void }) {
     setError("");
     setBusy(true);
     try {
-      await post("setup", { name: name(), url: url(), networks: networks() });
+      const fixed = suggestion()?.url;
+      await post("setup", { name: name(), url: fixed ?? url(), networks: networks() });
       props.done();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -55,11 +58,24 @@ export default function Setup(props: { done: () => void }) {
           />
           <small>The CA's name, which devices show.</small>
         </label>
-        <label>
-          <span>Server URL</span>
-          <input required value={url()} onInput={(e) => setUrl(e.currentTarget.value)} />
-          <small>Where devices reach this server, exactly as in invites.</small>
-        </label>
+        <Show
+          when={!suggestion()?.url}
+          fallback={
+            <p class="muted">
+              Devices reach this server at <span class="mono">{suggestion()!.url}</span>{" "}
+              (WEFT_SERVER_URL).
+            </p>
+          }
+        >
+          <label>
+            <span>Server URL</span>
+            <input required value={url()} onInput={(e) => setUrl(e.currentTarget.value)} />
+            <small>
+              Where devices reach this server, exactly as in invites. WEFT_SERVER_URL sets it
+              instead.
+            </small>
+          </label>
+        </Show>
         <fieldset>
           <legend>Address ranges</legend>
           <small>Each device gets one address in each of them.</small>

@@ -26,7 +26,8 @@ function SignedOut() {
       <h1>Not signed in</h1>
       <p>
         To sign in, run <code>weft-server login --name &lt;your name&gt;</code> on the server,
-        and open the link it prints.
+        and open the link it prints. In Docker:{" "}
+        <code>docker compose exec weft /weft-server login --name &lt;your name&gt;</code>
       </p>
     </main>
   );

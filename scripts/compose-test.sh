@@ -38,6 +38,7 @@ trap cleanup EXIT
 # the file as users get it, with the test's domain, image and ports; the
 # devices reach the lighthouse inside the compose network
 sed -e "s|weft.example.com:4242|weft:4242|" \
+  -e "s|https://weft.example.com|https://weft.test:8443|" \
   -e "s|\"weft.example.com\"|\"weft.test:8443\", \"--internal-certs\"|" \
   -e "s|ghcr.io/justusjz/weft-server:.*|$IMAGE|" \
   -e '/"80:80"/d; s|"443:443"|"8443:8443"|; /"443:443\/udp"/d' \
@@ -77,12 +78,19 @@ EOF
 (umask 077; head -c 32 /dev/urandom | base64 > server.secret)
 compose up -d >/dev/null || fail "compose up"
 
-# the server derives its data key first (Argon2)
+# the link the server logs before the setup (after deriving its data key
+# first, with Argon2), as in the quick start
 for i in $(seq 1 100); do
-  LINK=$(podman compose -p $PROJECT exec -T weft /weft-server login --name compose-admin 2>/dev/null) && break
+  # without the colours of compose's logs
+  LINK=$(compose logs weft 2>&1 | sed 's/\x1b\[[0-9;]*m//g' |
+    sed -n 's/.*isn.t set up yet.* link=\([^ ]*\).*/\1/p' | tail -1)
+  [ -n "$LINK" ] && break
   sleep 0.3
 done
-case ${LINK:-} in /admin/login#?*) ;; *) fail "no sign-in link: ${LINK:-}" ;; esac
+case ${LINK:-} in https://weft.test:8443/admin/login#?*) ;; *) fail "no sign-in link: ${LINK:-}" ;; esac
+# and one made on demand
+compose exec -T weft /weft-server login --name compose-admin | grep -q "^https://weft.test:8443/admin/login#" ||
+  fail "weft-server login"
 
 # Caddy's CA, once it made its certificate
 for i in $(seq 1 100); do
@@ -108,7 +116,7 @@ post() {
   c -H "Cookie: $COOKIE" -H "Origin: $ORIGIN" -H "X-CSRF-Token: $CSRF" \
     -H "Content-Type: application/json" --data "$2" "$ORIGIN/admin/api/$1"
 }
-[ "$(post setup "{\"name\": \"compose test\", \"url\": \"$ORIGIN\", \"networks\": [\"fd00::/64\"]}")" = "{}" ] ||
+[ "$(post setup "{\"name\": \"compose test\", \"networks\": [\"fd00::/64\"]}")" = "{}" ] ||
   fail "the setup"
 for i in $(seq 1 100); do
   compose logs weft 2>&1 | grep -q "serving its network" && break
@@ -116,7 +124,7 @@ for i in $(seq 1 100); do
 done
 compose logs weft 2>&1 | grep -q "serving its network" || fail "the server doesn't serve the network"
 # the client's address, from Caddy's X-Forwarded-For, not Caddy's own
-compose exec -T weft /weft-server audit | grep -q "compose-admin signed in" || fail "no audit entry"
+compose exec -T weft /weft-server audit | grep -q "setup signed in" || fail "no audit entry"
 
 for d in a b; do
   INVITE=$(post codes "{\"name\": \"dev-$d\", \"valid_for\": 3600}" | sed 's/.*"invite":"\([^"]*\)".*/\1/')

@@ -84,6 +84,9 @@ pub struct RunOptions {
     pub admin: String,
     /// This replica's lighthouse, if it runs one.
     pub lighthouse: Option<LighthouseConfig>,
+    /// The server's URL (`--url`): the setup doesn't ask for it, and it
+    /// takes the place of the one the network was set up with.
+    pub url: Option<String>,
 }
 
 fn invalid(msg: impl Into<String>) -> io::Error {
@@ -235,6 +238,14 @@ type AdminJob = (AdminRequest, Sender<AdminResponse>);
 /// Run the server until it fails, or is told to stop.
 pub fn run(mut config: RunOptions) -> io::Result<()> {
     crate::node::logging::init();
+    if let Some(url) = &mut config.url {
+        *url = url.trim().trim_end_matches('/').to_owned();
+        if !crate::enroll::message::valid_server(url) {
+            return Err(invalid(format!(
+                "--url {url:?}: must be an https URL (http only for loopback addresses)"
+            )));
+        }
+    }
     let secret = settings::read_secret(&config.secret_file)?;
     let mut store = open_store(&config.state, config.database.as_deref())?;
     settings::open_data_key(&mut store, &secret)?;
@@ -282,6 +293,7 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
         sign_in_requests: &sign_in_requests,
         stops: &stops,
         secure,
+        url: config.url.as_deref(),
     };
     if !waiting.wait_for_setup(&mut store)? {
         signals_handle.close();
@@ -289,8 +301,18 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
     }
 
     let tx = store.begin()?;
-    let (network, ca, key) = settings::load(&tx)?.ok_or_else(|| invalid("no configuration"))?;
+    let (mut network, ca, key) = settings::load(&tx)?.ok_or_else(|| invalid("no configuration"))?;
     tx.commit()?;
+    if let Some(url) = &config.url
+        && *url != network.url
+    {
+        log::info!(
+            url = url.as_str(), set_up_with = network.url.as_str();
+            "the server's URL comes from --url (WEFT_SERVER_URL), not from the setup; devices \
+             enrolled before still use the old one"
+        );
+        network.url.clone_from(url);
+    }
     let settings = network.settings(ca)?;
     let ca_fingerprint = key.public_key().fingerprint();
     let url = settings.url.clone();
@@ -441,7 +463,19 @@ struct Waiting<'a> {
     sign_in_requests: &'a crossbeam_channel::Receiver<SignInJob>,
     stops: &'a crossbeam_channel::Receiver<&'static str>,
     secure: bool,
+    /// The server's URL, if `--url` gives it.
+    url: Option<&'a str>,
 }
+
+/// Who signs in with the link the server logs while it waits for the
+/// setup, in the audit log.
+const SETUP_NAME: &str = "setup";
+
+/// The page everything but the web interface shows before the setup.
+const NOT_SET_UP: &str = "<p>This server's network isn't set up yet. The server's log has a \
+    link that sets it up (in Docker: <code>docker compose logs weft</code>). To make another \
+    one, run <code>weft-server login --name &lt;you&gt;</code> on the server (in Docker: \
+    <code>docker compose exec weft /weft-server login --name &lt;you&gt;</code>).</p>";
 
 /// How often a server that waits for the setup looks whether another
 /// replica did it.
@@ -459,12 +493,26 @@ impl Waiting<'_> {
         if configured(store)? {
             return Ok(true);
         }
-        log::info!(
-            "the network isn't set up yet: weft-server login --name <you> prints a link to the \
-             web interface, which sets it up"
-        );
+        // a link right away, so that the log is all it takes
+        match web::create_link(store, self.url.unwrap_or_default(), SETUP_NAME, now()) {
+            Ok(link) if self.url.is_some() => log::info!(
+                link = link.as_str();
+                "the network isn't set up yet: open the link to set it up (once, within 15 \
+                 minutes; weft-server login --name <you> makes another)"
+            ),
+            Ok(link) => log::info!(
+                link = link.as_str();
+                "the network isn't set up yet: open the link at this server's address to set it \
+                 up (once, within 15 minutes; weft-server login --name <you> makes another)"
+            ),
+            Err(e) => log::warn!(
+                error:% = e;
+                "the network isn't set up yet, and no link for it could be made: weft-server \
+                 login --name <you> makes one"
+            ),
+        }
         let site = web::Site {
-            url: None,
+            url: self.url,
             secure: self.secure,
         };
         let ticks = tick(SETUP_TICK);
@@ -481,14 +529,16 @@ impl Waiting<'_> {
                         );
                         Response::new(200, "application/cbor", answer.encode_with(None))
                     } else {
-                        page(503, "Not set up yet", "<p>This server's network isn't set up yet.</p>")
+                        page(503, "Not set up yet", NOT_SET_UP)
                     };
                     let _ = reply.send(response);
                 }
                 recv(self.admin_requests) -> job => {
                     let Ok((request, reply)) = job else { break };
                     let response = match request {
-                        AdminRequest::Login { name } => login(store, "", &name),
+                        AdminRequest::Login { name } => {
+                            login(store, self.url.unwrap_or_default(), &name)
+                        }
                         _ => AdminResponse::error(
                             "the network isn't set up yet: weft-server login --name <you> prints \
                              a link to the web interface, which sets it up",

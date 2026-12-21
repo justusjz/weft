@@ -2,14 +2,15 @@
 # (which gets a TLS certificate from Let's Encrypt). See
 # https://weft.nefario.dev/quick-start.html for the steps:
 #
-#   1. Replace weft.example.com (twice) with your domain, whose DNS record
+#   1. Replace weft.example.com (three times) with your domain, whose DNS record
 #      points at this machine. Open TCP ports 80 and 443 and UDP ports 443
 #      and 4242 in the firewall.
 #   2. Make the secret that encrypts the CA key in the database:
 #        (umask 077; head -c 32 /dev/urandom | base64 > server.secret)
 #   3. docker compose up -d
-#   4. docker compose exec weft /weft-server login --name <you>
-#      and open the path it prints at https://<your domain>.
+#   4. docker compose logs weft
+#      and open the link it logged, to set the network up (another one:
+#      docker compose exec weft /weft-server login --name <you>).
 #
 # The options are in the environment; see
 # https://weft.nefario.dev/enrollment-server.html for all of them.
@@ -21,6 +22,8 @@ services:
     restart: unless-stopped
     environment:
       WEFT_SERVER_SECRET_FILE: /run/secrets/server.secret
+      # where devices and browsers reach the server (through Caddy)
+      WEFT_SERVER_URL: https://weft.example.com
       # plain HTTP behind Caddy, which sets X-Forwarded-For
       WEFT_SERVER_LISTEN: "[::]:8080"
       WEFT_SERVER_FORWARDED: "true"

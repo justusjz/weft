@@ -514,25 +514,27 @@ fn api(db: &mut impl Db, site: &Site, request: &Request, path: &str, now: u64) -
                 }),
             )
         }
+        // `url` only if --url gives it: then the setup takes that one
         ("setup", false) => json(
             200,
-            &serde_json::json!({ "networks": settings::suggested_networks() }),
+            &serde_json::json!({ "networks": settings::suggested_networks(), "url": site.url }),
         ),
         ("setup", true) => {
             #[derive(serde::Deserialize)]
             struct Setup {
                 name: String,
+                #[serde(default)]
                 url: String,
                 networks: Vec<String>,
             }
             let Ok(setup) = serde_json::from_slice::<Setup>(&request.body) else {
                 return Ok(api_error(400, "malformed request"));
             };
-            let (network, ca, key) =
-                match settings::new_network(&setup.name, &setup.url, setup.networks) {
-                    Ok(new) => new,
-                    Err(e) => return Ok(api_error(400, &e.to_string())),
-                };
+            let url = site.url.unwrap_or(&setup.url);
+            let (network, ca, key) = match settings::new_network(&setup.name, url, setup.networks) {
+                Ok(new) => new,
+                Err(e) => return Ok(api_error(400, &e.to_string())),
+            };
             let done = db.tx(|tx| {
                 if tx.meta("settings")?.is_some() {
                     return Ok(false);
@@ -978,6 +980,34 @@ mod tests {
         let (settings, ca, _) = settings::load(&tx).unwrap().unwrap();
         assert_eq!(settings.url, URL);
         assert_eq!(ca.name.as_deref(), Some("net"));
+    }
+
+    #[test]
+    fn setup_takes_the_url_of_the_options() {
+        let mut store = Store::memory();
+        let site = Site {
+            url: Some(URL),
+            secure: true,
+        };
+        let (cookie, csrf) = sign_in(&mut store, &site, 1000);
+        let suggestion = body(&handle(
+            &mut store,
+            &site,
+            &request("GET", "/admin/api/setup", "", Some(&cookie)),
+            1001,
+        ));
+        assert_eq!(suggestion["url"], URL);
+        // the page sends none
+        let setup = serde_json::json!({ "name": "net", "networks": suggestion["networks"] });
+        let ok = handle(
+            &mut store,
+            &site,
+            &api_post("setup", &setup.to_string(), &cookie, &csrf),
+            1002,
+        );
+        assert_eq!(ok.status, 200, "{}", String::from_utf8_lossy(&ok.body));
+        let tx = store.begin().unwrap();
+        assert_eq!(settings::load(&tx).unwrap().unwrap().0.url, URL);
     }
 
     #[test]

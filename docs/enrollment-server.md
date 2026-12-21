@@ -111,6 +111,7 @@ Each option can also be an environment variable, e.g. `WEFT_SERVER_SECRET_FILE` 
 | `--tls-certificate`, `--tls-key` | none | The TLS certificate chain and key (PEM), e.g. from Let's Encrypt; TLS 1.3 only. Without them, plain HTTP: only behind a reverse proxy that does TLS |
 | `--forwarded` | off | Take the client's address from `X-Forwarded-For` (only behind a reverse proxy that sets it): for the audit log and the per-address limits. Then `--listen` must be reachable only by the proxy (e.g. `127.0.0.1:8080` with the proxy on the same machine, or a port that isn't published, as in the compose file): anyone who reaches it directly can claim any address. |
 | `--admin` | `/run/weft/server.sock`, on macOS `/var/run/weft/server.sock`, on Windows `\\.\pipe\weft-server` | The admin socket (named pipe), for `weft-server code`, `invite`, `devices`, `remove` and `audit` (which take `--admin` too) |
+| `--url` | none | The server's URL, as devices and browsers reach it (e.g. `https://weft.example.com`): in invites and sign-in links. The setup in the web interface doesn't ask for it then, and it takes the place of the URL a network was set up with (devices enrolled before keep using the old one, so it must keep working for them). Without it, the setup asks |
 | `--lighthouse` and `--lighthouse-...` | off | This replica's own lighthouse, see below |
 
 ### Importing a Configuration
@@ -196,8 +197,9 @@ weft-server login --name alice
 ```
 
 prints `https://weft.example.com/admin/login#...`, valid once, for 15 minutes (before the network
-is set up, the server doesn't know its URL yet: then only the path, to open at the server's
-address). The secret part is
+is set up and without `--url`, the server doesn't know its URL yet: then only the path, to open at
+the server's address). Until the network is set up, the server also logs such a link at every
+start (for the name `setup`), so that its log is all it takes. The secret part is
 after `#`, which browsers don't send, so it shows up in no proxy's log; the app sends it to the
 server (`/admin/api/login`) when the button is pressed, so a chat app's link preview doesn't use
 it up. The name is for
