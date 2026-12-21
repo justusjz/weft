@@ -1156,8 +1156,10 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
             // a key is only ever used for one device (the pending
             // enrollment's is the request's)
             Kind::New { .. } if self.key_use.is_some() => Ok(Answer::error(ErrorCode::Malformed)),
-            Kind::New { name, platform } => {
+            // the name the device asked for is left out: the server names it
+            Kind::New { platform, .. } => {
                 let user_id = user.id.clone();
+                let name = self.device_name(&user, &platform)?;
                 // one user can't take all of the network's addresses
                 let devices = self.tx.count_user_devices(&user_id)?;
                 if devices >= self.settings.max_devices_per_user {
@@ -1536,6 +1538,42 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
             enrollment,
             url: Some(url),
         })
+    }
+
+    /// A name for a new device of `user`: `<user>-<platform>-<n>`, with
+    /// the user's part from their display name (an email address's local
+    /// part), and the first `n` from 1 no device has. Devices that sign in
+    /// don't choose their names: they'd end up in certificates, and
+    /// another user's device could claim one.
+    fn device_name(&self, user: &User, platform: &str) -> Result<String> {
+        fn part(text: &str, fallback: &str) -> String {
+            let words: Vec<String> = text
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(str::to_ascii_lowercase)
+                .collect();
+            let mut part = words.join("-");
+            part.truncate(24);
+            let part = part.trim_end_matches('-');
+            if part.is_empty() {
+                fallback.to_owned()
+            } else {
+                part.to_owned()
+            }
+        }
+        let who = part(user.display.split('@').next().unwrap_or_default(), "user");
+        let platform = part(platform, "device");
+        let taken: HashSet<String> = self
+            .tx
+            .devices()?
+            .into_iter()
+            .filter(|(_, d)| !d.removed)
+            .map(|(_, d)| d.name)
+            .collect();
+        Ok((1..)
+            .map(|n| format!("{who}-{platform}-{n}"))
+            .find(|name| !taken.contains(name))
+            .unwrap_or_default())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2359,6 +2397,33 @@ mod tests {
     }
 
     #[test]
+    fn names_devices_by_user_and_platform() {
+        let (server, _) = server();
+        let mut server = server;
+        let name = |server: &mut Server<_, _>, display: &str, platform: &str| {
+            server
+                .op(|op| {
+                    let user = User {
+                        id: "x".into(),
+                        display: display.into(),
+                        groups: vec![],
+                    };
+                    op.device_name(&user, platform)
+                })
+                .unwrap()
+        };
+        assert_eq!(
+            name(&mut server, "Alice.Smith@example.com", "android"),
+            "alice-smith-android-1"
+        );
+        assert_eq!(name(&mut server, "@", "\u{202e}"), "user-device-1");
+        assert_eq!(
+            name(&mut server, &"a".repeat(100), "linux"),
+            format!("{}-linux-1", "a".repeat(24))
+        );
+    }
+
+    #[test]
     fn enrolls_by_signing_in() {
         let (mut server, anchor) = server();
         let key = SigningKey::generate();
@@ -2370,6 +2435,8 @@ mod tests {
         assert_eq!(tbs.addresses[0].to_string(), "fd00::2/64");
         assert_eq!(tbs.addresses[1].to_string(), "10.0.0.1/24");
         assert_eq!(tbs.groups, ["staff"]);
+        // named by the server, not by the device ("laptop")
+        assert_eq!(tbs.name, "alice-linux-1");
         assert_eq!(network.lighthouses.len(), 1);
 
         // the second device gets the next addresses, and the first one a
@@ -2378,6 +2445,7 @@ mod tests {
         let bundle2 = enroll(&mut server, &second, "alice");
         let tbs2 = bundle2.bundle().network.as_ref().unwrap().certificate.tbs();
         assert_eq!(tbs2.addresses[0].to_string(), "fd00::3/64");
+        assert_eq!(tbs2.name, "alice-linux-2");
         let Answer::Ok { bundle: update } =
             send(&mut server, &key, None, Body::Config { serial: 1 }, 130)
         else {
@@ -2385,7 +2453,11 @@ mod tests {
         };
         let update = SignedBundle::decode(&update).unwrap();
         assert_eq!(update.bundle().serial, 2);
-        assert!(update.bundle().notices[0].text.contains("laptop (linux)"));
+        assert!(
+            update.bundle().notices[0]
+                .text
+                .contains("alice-linux-2 (linux)")
+        );
         // then nothing changes
         assert_eq!(
             send(&mut server, &key, None, Body::Config { serial: 2 }, 140),

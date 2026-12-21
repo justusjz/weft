@@ -876,12 +876,11 @@ fn code_page(code: &str, info: &PendingInfo) -> Response {
         "Your code",
         &format!(
             "<p>Enter this code on your device:</p><p class=\"code\">{code}</p>\
-             <p><strong>Only enter it if you just started {what} yourself</strong>, on \
-             <strong>{name}</strong> ({platform}), at {time} from {ip}. If you didn't, close \
+             <p><strong>Only enter it if you just started {what} yourself</strong>, on a \
+             <strong>{platform}</strong> device, at {time} from {ip}. If you didn't, close \
              this page: someone may be trying to get into the network as you.</p>\
              <p>The code is valid for 10 minutes.</p>",
             code = escape(code),
-            name = escape(&info.name),
             platform = escape(&info.platform),
             time = escape(&files::format_time(info.started)),
             ip = escape(&ip),
