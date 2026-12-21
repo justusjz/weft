@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crossbeam_channel::{Sender, bounded, never, select, tick, unbounded};
@@ -29,7 +29,7 @@ use crate::{
         legacy,
         lighthouse::{self, Lighthouse, LighthouseConfig},
         message::{Invite, hex},
-        oidc::{Provider, pkce, query_param},
+        oidc::{OidcConfig, Provider, pkce, query_param},
         server::{Context, PendingInfo, SignInError, User},
         settings,
         store::{Server, Store},
@@ -342,27 +342,24 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
     if let Some(lighthouse) = &mut lighthouse {
         lighthouse.update(&mut server, now())?;
     }
-    if let Some(oidc) = &network.oidc
-        && oidc.allowed_groups.is_empty()
-        && oidc.allowed_domains.is_empty()
-    {
-        log::warn!(
-            issuer = oidc.issuer.as_str();
-            "anyone the provider signs in can enroll devices (no allowed_groups or \
-             allowed_domains)"
-        );
-    }
-    let provider = match &network.oidc {
-        Some(oidc) => Some(Arc::new(Provider::discover(
-            oidc,
-            &crate::enroll::https::system_roots()?,
-        )?)),
-        None => None,
+    let (results, check_results) = unbounded();
+    let (discovered, discoveries) = unbounded();
+    let mut sign_in = SignIn {
+        config: None,
+        provider: None,
+        failed: None,
+        checking: false,
+        generation: 0,
+        roots: Arc::new(crate::enroll::https::system_roots()?),
+        discovered,
+        checks: None,
+        results,
     };
+    sign_in.configure(network.oidc.take(), true);
     let redirect = format!("{}/oidc/callback", url.trim_end_matches('/'));
     log::info!(
         url = url.as_str(),
-        oidc = provider.is_some();
+        oidc = sign_in.config.is_some();
         "the enrollment server is serving its network"
     );
     if server
@@ -377,17 +374,7 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
     if let Some(lighthouse) = &mut lighthouse {
         lighthouse.start()?;
     }
-    let signs_in = provider.is_some();
-    let (checks, check_jobs) = unbounded();
-    let (results, check_results) = unbounded();
-    let ticks = match &provider {
-        Some(provider) => {
-            let provider = provider.clone();
-            thread::spawn(move || users::checker(&provider, &check_jobs, &results));
-            tick(CHECK_TICK)
-        }
-        None => never(),
-    };
+    let ticks = tick(CHECK_TICK);
 
     // revoked keys taking effect (see `Server::set_groups`), and the
     // lighthouse's renewal (after the loop's step)
@@ -401,19 +388,41 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
         select! {
             recv(http_jobs) -> job => {
                 let Ok((request, reply)) = job else { break };
-                let status = (request.target.split('?').next() == Some("/admin/api/status"))
-                    .then(|| status(&mut server, &url, issuer.as_deref(), started, lighthouse.as_ref()))
+                let path = request.target.split('?').next().unwrap_or_default();
+                let issuer = sign_in.config.as_ref().map(|c| c.issuer.as_str());
+                let status = (path == "/admin/api/status")
+                    .then(|| status(&mut server, &url, issuer, started, lighthouse.as_ref()))
                     .transpose()?;
+                let sign_in_state = sign_in.state();
                 let site = web::Site {
                     url: Some(&url),
                     secure,
                     status: status.as_ref(),
+                    sign_in: Some(&sign_in_state),
                 };
                 let response = route(&mut server, &site, &request);
+                // new settings: the provider again, from them
+                if path == "/admin/api/sign-in" && request.method == "POST" && response.status == 200 {
+                    let tx_settings = server.transaction(|_, tx| {
+                        settings::load(tx).map_err(crate::enroll::store::StoreError::new)
+                    })?;
+                    let oidc = tx_settings.and_then(|(network, _, _)| network.oidc);
+                    let interval = match &oidc {
+                        Some(oidc) => crate::node::cli::parse_duration(&oidc.check_interval)
+                            .unwrap_or(3600),
+                        None => 3600,
+                    };
+                    server.transaction(|users, _| {
+                        users.set_interval(interval);
+                        Ok(())
+                    })?;
+                    sign_in.configure(oidc, false);
+                }
                 answer = Some(Box::new(move || { let _ = reply.send(response); }));
             }
             recv(admin_requests) -> job => {
                 let Ok((request, reply)) = job else { break };
+                let signs_in = sign_in.config.is_some();
                 let response = administer(&mut server, request, &url, ca_fingerprint, signs_in);
                 answer = Some(Box::new(move || { let _ = reply.send(response); }));
             }
@@ -421,7 +430,7 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
                 let Ok(job) = job else { break };
                 answer = match job {
                     SignInJob::Provider { reply } => {
-                        let found = provider.clone().map(|p| (p, redirect.clone()));
+                        let found = sign_in.provider.clone().map(|p| (p, redirect.clone()));
                         Some(Box::new(move || { let _ = reply.send(found); }))
                     }
                     job => Some(handle_sign_in(&mut server, job, now())),
@@ -450,9 +459,16 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
                 }
             }
             recv(ticks) -> _ => {
-                for job in server.transaction(|users, tx| users.due(tx, now()))? {
-                    let _ = checks.send(job);
+                sign_in.retry();
+                if let Some(checks) = &sign_in.checks {
+                    for job in server.transaction(|users, tx| users.due(tx, now()))? {
+                        let _ = checks.send(job);
+                    }
                 }
+            }
+            recv(discoveries) -> found => {
+                let Ok((generation, found)) = found else { break };
+                sign_in.discovered(generation, found);
             }
         }
         // renewed, or with a new blocklist (e.g. a device removed), before
@@ -465,6 +481,124 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
         }
     }
     Err(io::Error::other("the enrollment server stopped"))
+}
+
+/// How long after a failed discovery the provider is asked again.
+const DISCOVERY_RETRY: Duration = Duration::from_secs(60);
+
+/// Signing users in: the provider the settings name, found (its
+/// discovery document) in a thread of its own, so that a provider that
+/// can't be reached, or a typo in the web interface, doesn't stop the
+/// server; and the thread that checks users with it.
+struct SignIn {
+    config: Option<OidcConfig>,
+    provider: Option<Arc<Provider>>,
+    /// Why the last discovery failed, and when it's tried again.
+    failed: Option<(String, Instant)>,
+    checking: bool,
+    /// Discoveries for older settings are ignored.
+    generation: u64,
+    roots: Arc<Vec<Vec<u8>>>,
+    discovered: Sender<(u64, Result<Provider, String>)>,
+    /// The checker thread of the current provider (which ends once this
+    /// is dropped).
+    checks: Option<Sender<users::CheckJob>>,
+    results: Sender<(String, u64, users::Outcome)>,
+}
+
+impl SignIn {
+    /// New settings (None: signing in is off). At the start, the provider
+    /// is asked right away (`now`), as before; later, in a thread.
+    fn configure(&mut self, config: Option<OidcConfig>, now: bool) {
+        self.generation += 1;
+        self.provider = None;
+        self.checks = None;
+        self.failed = None;
+        self.checking = false;
+        if let Some(oidc) = &config
+            && oidc.allowed_groups.is_empty()
+            && oidc.allowed_domains.is_empty()
+        {
+            log::warn!(
+                issuer = oidc.issuer.as_str();
+                "anyone the provider signs in can enroll devices (no allowed_groups or \
+                 allowed_domains)"
+            );
+        }
+        self.config = config;
+        if now && let Some(oidc) = &self.config {
+            let found = Provider::discover(oidc, &self.roots).map_err(|e| e.to_string());
+            self.discovered(self.generation, found);
+        } else {
+            self.discover();
+        }
+    }
+
+    fn discover(&mut self) {
+        let Some(config) = self.config.clone() else {
+            return;
+        };
+        self.checking = true;
+        let (generation, roots, discovered) =
+            (self.generation, self.roots.clone(), self.discovered.clone());
+        thread::spawn(move || {
+            let found = Provider::discover(&config, &roots).map_err(|e| e.to_string());
+            let _ = discovered.send((generation, found));
+        });
+    }
+
+    fn discovered(&mut self, generation: u64, found: Result<Provider, String>) {
+        if generation != self.generation {
+            return;
+        }
+        self.checking = false;
+        let issuer = self.config.as_ref().map_or("", |c| c.issuer.as_str());
+        match found {
+            Ok(provider) => {
+                let provider = Arc::new(provider);
+                let (checks, jobs) = unbounded();
+                let results = self.results.clone();
+                let checker = provider.clone();
+                thread::spawn(move || users::checker(&checker, &jobs, &results));
+                self.provider = Some(provider);
+                self.checks = Some(checks);
+                self.failed = None;
+                log::info!(issuer; "signing in: the provider is ready");
+            }
+            Err(e) => {
+                log::warn!(
+                    issuer, error = e.as_str(), retry_in:? = DISCOVERY_RETRY;
+                    "signing in: can't use the provider"
+                );
+                self.failed = Some((e, Instant::now() + DISCOVERY_RETRY));
+            }
+        }
+    }
+
+    /// Ask a provider that failed again, once it's time.
+    fn retry(&mut self) {
+        if let Some((_, at)) = &self.failed
+            && Instant::now() >= *at
+            && !self.checking
+        {
+            self.failed = None;
+            self.discover();
+        }
+    }
+
+    /// For the web interface: off, checking, ready, or failed (and why).
+    fn state(&self) -> serde_json::Value {
+        let state = match (&self.config, &self.provider, &self.failed) {
+            (None, _, _) => "off",
+            (Some(_), Some(_), _) => "ready",
+            (Some(_), None, Some(_)) => "failed",
+            (Some(_), None, None) => "checking",
+        };
+        serde_json::json!({
+            "state": state,
+            "error": self.failed.as_ref().map(|(e, _)| e),
+        })
+    }
 }
 
 /// The server's state, for the web interface's status page.
@@ -544,6 +678,7 @@ impl Waiting<'_> {
             url: self.url,
             secure: self.secure,
             status: None,
+            sign_in: None,
         };
         let ticks = tick(SETUP_TICK);
         loop {

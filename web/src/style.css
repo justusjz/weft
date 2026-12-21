@@ -324,3 +324,9 @@ pre.log {
   white-space: pre-wrap;
   word-break: break-all;
 }
+
+div.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 1.2em;
+}

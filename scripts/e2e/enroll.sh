@@ -34,7 +34,9 @@
 #           server renews the lighthouse's, and the devices still connect
 #   setup   as builtin, but the server starts with an empty database, and
 #           the network is set up in its web interface (curl plays the
-#           browser) instead of imported
+#           browser) instead of imported. With SETUP_OIDC=1, signing in
+#           too (with oidc.py), and the first device enrolls by signing in,
+#           with the invite the web interface shows
 #
 # With SERVER_NAME set, the server is reached by that name: weft enroll
 # from a hosts file mounted over /etc/hosts, the node through dnsd.py
@@ -141,9 +143,13 @@ reserved = ["10.42.0.1"]
 "fd00::1" = ["10.9.0.1:4242"]
 CONF
 fi
+SIGNS_IN=
+[ "$SCENARIO" = oidc ] || [ -n "$SETUP_OIDC" ] && SIGNS_IN=1
+if [ -n "$SIGNS_IN" ]; then
+  echo '{"sub": "u-1", "email": "alice@example.com", "email_verified": true, "groups": ["staff", "everyone"]}' > user.json
+fi
 if [ "$SCENARIO" = oidc ]; then
   echo "secret-1" > client.secret
-  echo '{"sub": "u-1", "email": "alice@example.com", "email_verified": true, "groups": ["staff", "everyone"]}' > user.json
   cat >> server.toml <<CONF
 
 [oidc]
@@ -210,7 +216,7 @@ if [ -n "$BUILTIN" ]; then
 fi
 
 IDP=
-if [ "$SCENARIO" = oidc ]; then
+if [ -n "$SIGNS_IN" ]; then
   python3 -I "$DIR/oidc.py" 9000 weft secret-1 "$WORK/user.json" "$WORK/revoked" &
   IDP=$!
   sleep 0.5
@@ -290,6 +296,25 @@ if [ "$SCENARIO" = setup ]; then
   # the session goes on
   curl -s --cacert tls-ca.pem -H "Cookie: $COOKIE" "$ORIGIN/admin/api/session" |
     grep -q '"configured":true' || fail "not configured after the setup"
+  if [ -n "$SETUP_OIDC" ]; then
+    # signing in, set up in the web interface: the provider is asked in
+    # the background, then the page has the invite for everyone
+    curl -s --cacert tls-ca.pem -H "Cookie: $COOKIE" -H "Origin: $ORIGIN" \
+      -H "X-CSRF-Token: $CSRF" -H "Content-Type: application/json" \
+      --data '{"issuer": "http://127.0.0.1:9000", "client_id": "weft", "client_secret": "secret-1", "allowed_domains": ["example.com"], "groups": ["staff"], "check_interval": "1m"}' \
+      "$ORIGIN/admin/api/sign-in" > oidc.json
+    [ "$(cat oidc.json)" = "{}" ] || fail "setting signing in up failed: $(cat oidc.json)"
+    for i in $(seq 1 50); do
+      curl -s --cacert tls-ca.pem -H "Cookie: $COOKIE" "$ORIGIN/admin/api/sign-in" > sign-in.json
+      grep -q '"state":"ready"' sign-in.json && break
+      sleep 0.2
+    done
+    grep -q '"state":"ready"' sign-in.json || fail "the provider isn't ready: $(cat sign-in.json)"
+    grep -q '"client_secret"' sign-in.json && fail "the page shows the client secret"
+    WEB_INVITE=$(python3 -I -c 'import json, sys; print(json.load(sys.stdin)["invite"])' <sign-in.json)
+    "$SERVER_BIN" audit | grep -q "e2e-setup set signing in up with http://127.0.0.1:9000" ||
+      fail "signing in isn't in the audit log"
+  fi
 fi
 
 # a browser: sign in at the URL in file $1, and enter the code the page
@@ -305,9 +330,9 @@ browse() {
 
 INVITE=$("$SERVER_BIN" code --name phone --groups staff)
 echo "invite: $INVITE"
-if [ "$SCENARIO" = oidc ]; then
+if [ -n "$SIGNS_IN" ]; then
   # signing in instead of the code
-  INVITE=$("$SERVER_BIN" invite)
+  INVITE=${WEB_INVITE:-$("$SERVER_BIN" invite)}
   echo "invite: $INVITE"
   mkfifo code.fifo
   exec 3<>code.fifo

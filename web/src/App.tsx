@@ -6,6 +6,7 @@ import Login from "./Login";
 import { navigate, onLink, path } from "./router";
 import { ApiError, Session, get, post, setCsrf } from "./api";
 import Setup from "./Setup";
+import SignIn from "./SignIn";
 import Status, { LighthouseWarning } from "./Status";
 
 async function loadSession(): Promise<Session | null> {
@@ -85,6 +86,13 @@ export default function App() {
                   Invite
                 </a>
                 <a
+                  href="/admin/sign-in"
+                  classList={{ active: path() === "/sign-in" }}
+                  onClick={onLink("/sign-in")}
+                >
+                  Signing in
+                </a>
+                <a
                   href="/admin/audit"
                   classList={{ active: path() === "/audit" }}
                   onClick={onLink("/audit")}
@@ -117,6 +125,9 @@ export default function App() {
                 </Match>
                 <Match when={path() === "/audit"}>
                   <Audit />
+                </Match>
+                <Match when={path() === "/sign-in"}>
+                  <SignIn />
                 </Match>
                 <Match when={path() === "/status"}>
                   <Status />

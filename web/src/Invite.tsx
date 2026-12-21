@@ -1,6 +1,7 @@
 import { Show, createSignal } from "solid-js";
 import { post } from "./api";
 import Qr, { joinLink } from "./Qr";
+import { onLink } from "./router";
 
 const VALIDITY = [
   { label: "1 hour", seconds: 3600 },
@@ -62,6 +63,13 @@ export default function Invite() {
   return (
     <div class="narrow-content">
       <h1>Invite a device</h1>
+      <p class="muted">
+        An invite with a code is for one device. With{" "}
+        <a href="/admin/sign-in" onClick={onLink("/sign-in")}>
+          signing in
+        </a>{" "}
+        set up, users can enroll their devices themselves, with one invite for everyone.
+      </p>
       <Show
         when={invite()}
         fallback={

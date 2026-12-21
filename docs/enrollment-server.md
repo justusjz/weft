@@ -221,6 +221,13 @@ request went to).
 
 ## Signing In With OIDC
 
+The web interface's "Signing in" page sets it up: the provider's issuer, the client ID and secret,
+and who may sign in. It shows the redirect URI to register at the provider, whether the server
+can use the provider, and the invite for everyone (without a code, with a QR code), which
+`weft-server invite` prints too. The page can change the settings and turn signing in off again;
+changes apply right away, and the audit log records them. A configuration to import takes the
+same settings as `[oidc]`:
+
 ```toml
 [oidc]
 issuer = "https://accounts.example.com"
@@ -235,12 +242,14 @@ Register the server with the provider as a confidential client (the secret sent 
 `https://enroll.example.com/oidc/callback`. The server uses the authorization code flow with
 PKCE, and takes the user from the userinfo endpoint, with the access token from the token
 endpoint: it needs no ID token. It reads the provider's discovery document
-(`<issuer>/.well-known/openid-configuration`) at startup, and doesn't start without it. It talks to
+(`<issuer>/.well-known/openid-configuration`) at startup, or when the settings change; while it
+can't, it logs why (the "Signing in" page shows it too), runs without signing in, and tries again
+every minute. It talks to
 the provider with TLS 1.3 only, trusting the system's roots.
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `issuer` | (required) | The provider's issuer URL, exactly as in its discovery document. Users are known by the provider's subject (`sub`), which is only unique per issuer: the database remembers the first issuer, and the server doesn't start with another one |
+| `issuer` | (required) | The provider's issuer URL, exactly as in its discovery document. Users are known by the provider's subject (`sub`), which is only unique per issuer: the database remembers the issuer, and the server doesn't start with another one. The web interface changes it only while no user's device is enrolled |
 | `client_id` | (required) | The server's client ID at the provider |
 | `client_secret_file` | (required) | A file with the client secret (first line); `import` puts the secret into the database, encrypted |
 | `scopes` | `["openid", "email", "profile", "offline_access"]` | The scopes asked for; `offline_access` gives the refresh token for the checks below |

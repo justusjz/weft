@@ -33,7 +33,7 @@ use crate::{
 };
 
 /// `[oidc]` in the reference server's configuration.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OidcConfig {
     /// The provider's issuer URL; its discovery document is at
@@ -66,6 +66,64 @@ pub struct OidcConfig {
     /// How often each user is checked with the provider.
     #[serde(default = "default_check_interval")]
     pub check_interval: String,
+}
+
+impl Default for OidcConfig {
+    /// Empty, with the defaults of the optional settings.
+    fn default() -> OidcConfig {
+        OidcConfig {
+            issuer: String::new(),
+            client_id: String::new(),
+            client_secret: None,
+            client_secret_file: None,
+            scopes: default_scopes(),
+            groups_claim: default_groups_claim(),
+            allowed_groups: Vec::new(),
+            allowed_domains: Vec::new(),
+            groups: Vec::new(),
+            check_interval: default_check_interval(),
+        }
+    }
+}
+
+impl OidcConfig {
+    /// What can be checked without asking the provider: Err with what's
+    /// wrong.
+    pub fn check(&self) -> Result<(), String> {
+        if !valid_url(&self.issuer) {
+            return Err(format!(
+                "issuer {:?}: must be an https URL (http only for loopback addresses)",
+                self.issuer
+            ));
+        }
+        let plain = |text: &str| {
+            !text.is_empty() && text.len() <= 512 && !text.chars().any(char::is_control)
+        };
+        if !plain(&self.client_id) {
+            return Err("the client ID: not empty, no control characters".into());
+        }
+        if let Some(secret) = &self.client_secret
+            && !plain(secret)
+        {
+            return Err("the client secret: not empty, no control characters".into());
+        }
+        if !plain(&self.groups_claim) {
+            return Err("the groups claim: not empty, no control characters".into());
+        }
+        let lists = [&self.allowed_groups, &self.allowed_domains, &self.groups];
+        if lists
+            .iter()
+            .any(|list| list.len() > 64 || list.iter().any(|item| !plain(item)))
+        {
+            return Err("groups and domains: at most 64, no control characters".into());
+        }
+        let interval = crate::node::cli::parse_duration(&self.check_interval)
+            .map_err(|e| format!("the check interval: {e}"))?;
+        if interval < 60 {
+            return Err("the check interval: at least a minute".into());
+        }
+        Ok(())
+    }
 }
 
 fn default_scopes() -> Vec<String> {

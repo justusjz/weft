@@ -275,6 +275,9 @@ pub struct Site<'a> {
     /// The server's and its lighthouse's state, for the status page (only
     /// made for its requests).
     pub status: Option<&'a serde_json::Value>,
+    /// Whether the OIDC provider is ready, for the sign-in page (see
+    /// `reference::SignIn::state`).
+    pub sign_in: Option<&'a serde_json::Value>,
 }
 
 /// The scheme, host and port of `url`, as browsers send in `Origin`.
@@ -577,11 +580,171 @@ fn api(db: &mut impl Db, site: &Site, request: &Request, path: &str, now: u64) -
             response.cookies.push(site.clear_cookie());
             response
         }
+        ("sign-in", false) => sign_in_settings(db, site)?,
+        ("sign-in", true) => set_sign_in(db, &session, request, now)?,
         _ => match db.network() {
             None => api_error(409, "the network isn't set up yet"),
             Some(network) => manage(network, &session, request, path, post, now)?,
         },
     })
+}
+
+/// Signing users in with OpenID Connect: the settings (without the client
+/// secret), what to register at the provider, the invite without a code,
+/// and whether the provider is ready.
+fn sign_in_settings(db: &mut impl Db, site: &Site) -> Result<Response> {
+    let Some((network, ca, _)) = db.tx(|tx| settings::load(tx).map_err(StoreError::new))? else {
+        return Ok(api_error(409, "the network isn't set up yet"));
+    };
+    let url = site.url.unwrap_or(&network.url).trim_end_matches('/');
+    let oidc = network.oidc.as_ref().map(|oidc| {
+        serde_json::json!({
+            "issuer": oidc.issuer,
+            "client_id": oidc.client_id,
+            "allowed_domains": oidc.allowed_domains,
+            "allowed_groups": oidc.allowed_groups,
+            "groups": oidc.groups,
+            "groups_claim": oidc.groups_claim,
+            "check_interval": oidc.check_interval,
+        })
+    });
+    let invite = network.oidc.as_ref().map(|_| {
+        crate::enroll::message::Invite {
+            server: url.to_owned(),
+            ca: Some(ca.public_key.fingerprint()),
+            code: None,
+        }
+        .encode()
+    });
+    Ok(json(
+        200,
+        &serde_json::json!({
+            "oidc": oidc,
+            "redirect_uri": format!("{url}/oidc/callback"),
+            "invite": invite,
+            "state": site.sign_in,
+        }),
+    ))
+}
+
+/// Set signing in up, change it, or turn it off (`{"off": true}`).
+fn set_sign_in(
+    db: &mut impl Db,
+    session: &AdminSession,
+    request: &Request,
+    now: u64,
+) -> Result<Response> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SignIn {
+        #[serde(default)]
+        off: bool,
+        #[serde(default)]
+        issuer: String,
+        #[serde(default)]
+        client_id: String,
+        /// Empty: the one stored.
+        #[serde(default)]
+        client_secret: String,
+        #[serde(default)]
+        allowed_domains: Vec<String>,
+        #[serde(default)]
+        allowed_groups: Vec<String>,
+        #[serde(default)]
+        groups: Vec<String>,
+        #[serde(default)]
+        groups_claim: String,
+        #[serde(default)]
+        check_interval: String,
+    }
+    let Ok(new) = serde_json::from_slice::<SignIn>(&request.body) else {
+        return Ok(api_error(400, "malformed request"));
+    };
+    let list = |items: Vec<String>| -> Vec<String> {
+        items
+            .into_iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let oidc = if new.off {
+        None
+    } else {
+        let defaults = crate::enroll::oidc::OidcConfig::default();
+        let config = crate::enroll::oidc::OidcConfig {
+            // exactly as in the discovery document (some end with /)
+            issuer: new.issuer.trim().to_owned(),
+            client_id: new.client_id.trim().to_owned(),
+            client_secret: Some(new.client_secret.trim().to_owned()).filter(|s| !s.is_empty()),
+            client_secret_file: None,
+            scopes: defaults.scopes,
+            groups_claim: Some(new.groups_claim.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(defaults.groups_claim),
+            allowed_groups: list(new.allowed_groups),
+            allowed_domains: list(new.allowed_domains)
+                .into_iter()
+                .map(|d| d.to_ascii_lowercase())
+                .collect(),
+            groups: list(new.groups),
+            check_interval: Some(new.check_interval.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(defaults.check_interval),
+        };
+        if let Err(e) = config.check() {
+            return Ok(api_error(400, &e));
+        }
+        Some(config)
+    };
+    let done = db.tx(|tx| {
+        let Some((mut network, ca, _)) = settings::load(tx).map_err(StoreError::new)? else {
+            return Ok(Err("the network isn't set up yet".to_owned()));
+        };
+        let mut oidc = oidc.clone();
+        if let Some(config) = &mut oidc {
+            // the stored secret, unless there's a new one
+            if config.client_secret.is_none() {
+                config.client_secret = network.oidc.as_ref().and_then(|o| o.client_secret.clone());
+            }
+            if config.client_secret.is_none() {
+                return Ok(Err("the client secret is missing".to_owned()));
+            }
+            // users are the provider's: another one's could have the same IDs
+            if let Some(stored) = tx.meta("oidc_issuer")?
+                && stored != config.issuer.as_bytes()
+            {
+                let users = tx
+                    .devices()?
+                    .iter()
+                    .any(|(_, d)| d.user.is_some() && !d.removed);
+                if users {
+                    return Ok(Err(format!(
+                        "devices of users who signed in with {:?} are enrolled: they'd be \
+                         another provider's users. Remove them first, or keep the issuer",
+                        String::from_utf8_lossy(&stored)
+                    )));
+                }
+            }
+            tx.set_meta("oidc_issuer", config.issuer.as_bytes())?;
+        } else {
+            tx.set_meta("oidc_client_secret", b"")?;
+        }
+        network.oidc = oidc;
+        settings::store_settings(tx, &network, &ca).map_err(StoreError::new)?;
+        Ok(Ok(()))
+    })?;
+    if let Err(e) = done {
+        return Ok(api_error(409, &e));
+    }
+    let text = match &oidc {
+        Some(config) => format!(
+            "{} set signing in up with {} (client {})",
+            session.name, config.issuer, config.client_id
+        ),
+        None => format!("{} turned signing in off", session.name),
+    };
+    db.note(now, text)?;
+    Ok(json(200, &serde_json::json!({})))
 }
 
 /// The API to manage the network, once it's set up.
@@ -726,6 +889,7 @@ mod tests {
             url: None,
             secure: true,
             status: None,
+            sign_in: None,
         };
         let mut request = request("POST", "/admin/api/login", "", None);
         request.host = Some("weft.example.com:8443".into());
@@ -783,6 +947,7 @@ mod tests {
             url: Some(URL),
             secure: true,
             status: None,
+            sign_in: None,
         };
         let link = create_link(&mut server, URL, "alice", 1000).unwrap();
         let token = link
@@ -878,6 +1043,7 @@ mod tests {
             url: Some(URL),
             secure: true,
             status: None,
+            sign_in: None,
         };
         let get = |server: &mut Server<_>, path: &str| {
             handle(server, &site, &request("GET", path, "", None), 1000)
@@ -940,6 +1106,7 @@ mod tests {
             url: None,
             secure: true,
             status: None,
+            sign_in: None,
         };
         let (cookie, csrf) = sign_in(&mut store, &site, 1000);
         let get = |store: &mut Store, path: &str| {
@@ -994,12 +1161,130 @@ mod tests {
     }
 
     #[test]
+    fn sets_signing_in_up() {
+        let mut store = Store::memory();
+        let state = serde_json::json!({ "state": "off" });
+        let site = Site {
+            url: Some(URL),
+            secure: true,
+            status: None,
+            sign_in: Some(&state),
+        };
+        let (cookie, csrf) = sign_in(&mut store, &site, 1000);
+        let networks = settings::suggested_networks();
+        let setup = serde_json::json!({ "name": "net", "networks": networks });
+        let post = |store: &mut Store, path: &str, body: serde_json::Value| {
+            handle(
+                store,
+                &site,
+                &api_post(path, &body.to_string(), &cookie, &csrf),
+                1002,
+            )
+        };
+        let get = |store: &mut Store| {
+            body(&handle(
+                store,
+                &site,
+                &request("GET", "/admin/api/sign-in", "", Some(&cookie)),
+                1003,
+            ))
+        };
+        assert_eq!(post(&mut store, "setup", setup).status, 200);
+        let off = get(&mut store);
+        assert_eq!(off["oidc"], serde_json::Value::Null);
+        assert_eq!(off["invite"], serde_json::Value::Null);
+        assert_eq!(off["redirect_uri"], format!("{URL}/oidc/callback"));
+        assert_eq!(off["state"]["state"], "off");
+        let config = |issuer: &str, secret: &str| {
+            serde_json::json!({
+                "issuer": issuer,
+                "client_id": "weft",
+                "client_secret": secret,
+                "allowed_domains": ["Example.com", " "],
+            })
+        };
+        // checked; the first time with a secret
+        let bad = post(&mut store, "sign-in", config("http://idp.example.com", "s"));
+        assert_eq!(bad.status, 400);
+        assert_eq!(
+            post(
+                &mut store,
+                "sign-in",
+                config("https://idp.example.com/", "")
+            )
+            .status,
+            409
+        );
+        let ok = post(
+            &mut store,
+            "sign-in",
+            config("https://idp.example.com/", "s3cret"),
+        );
+        assert_eq!(ok.status, 200, "{}", String::from_utf8_lossy(&ok.body));
+        let on = get(&mut store);
+        assert_eq!(on["oidc"]["issuer"], "https://idp.example.com/");
+        assert_eq!(
+            on["oidc"]["allowed_domains"],
+            serde_json::json!(["example.com"])
+        );
+        assert_eq!(on["oidc"]["check_interval"], "1h");
+        assert!(on["oidc"].get("client_secret").is_none());
+        assert!(on["invite"].as_str().unwrap().starts_with("weft://enroll?"));
+        assert!(!on["invite"].as_str().unwrap().contains("code="));
+        // the secret kept when none is sent; another issuer, without users
+        let ok = post(
+            &mut store,
+            "sign-in",
+            config("https://other.example.com", ""),
+        );
+        assert_eq!(ok.status, 200, "{}", String::from_utf8_lossy(&ok.body));
+        {
+            let tx = store.begin().unwrap();
+            let (network, _, _) = settings::load(&tx).unwrap().unwrap();
+            let oidc = network.oidc.unwrap();
+            assert_eq!(oidc.client_secret.as_deref(), Some("s3cret"));
+            assert_eq!(
+                tx.meta("oidc_issuer").unwrap().unwrap(),
+                b"https://other.example.com"
+            );
+        }
+        assert_eq!(
+            post(&mut store, "sign-in", serde_json::json!({ "off": true })).status,
+            200
+        );
+        assert_eq!(get(&mut store)["oidc"], serde_json::Value::Null);
+        // on again: the secret is gone with it
+        assert_eq!(
+            post(
+                &mut store,
+                "sign-in",
+                config("https://other.example.com", "")
+            )
+            .status,
+            409
+        );
+        let audit: Vec<_> = {
+            let tx = store.begin().unwrap();
+            tx.audit_log(10)
+                .unwrap()
+                .into_iter()
+                .map(|(_, text)| text)
+                .collect()
+        };
+        assert!(
+            audit.iter().any(|t| t == "alice turned signing in off"),
+            "{audit:?}"
+        );
+    }
+
+    #[test]
     fn setup_takes_the_url_of_the_options() {
         let mut store = Store::memory();
         let site = Site {
             url: Some(URL),
             secure: true,
             status: None,
+            sign_in: None,
         };
         let (cookie, csrf) = sign_in(&mut store, &site, 1000);
         let suggestion = body(&handle(
@@ -1029,6 +1314,7 @@ mod tests {
             url: Some(URL),
             secure: true,
             status: None,
+            sign_in: None,
         };
         let (cookie, csrf) = sign_in(&mut server, &site, 1000);
         let code = |name: &str, valid_for: u64| {
@@ -1104,6 +1390,7 @@ mod tests {
             url: Some(URL),
             secure: true,
             status: None,
+            sign_in: None,
         };
         let token = |link: String| link.rsplit('#').next().unwrap().to_owned();
         let old = token(create_link(&mut server, URL, "alice", 1000).unwrap());

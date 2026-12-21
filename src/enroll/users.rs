@@ -76,6 +76,11 @@ impl Users {
     /// The provider's issuer the users' IDs (its subjects) are from:
     /// another issuer's subjects could be the same, for other people. The
     /// first one configured is kept; another one is an error.
+    /// New settings: seconds between checks of a user.
+    pub fn set_interval(&mut self, interval: u64) {
+        self.interval = interval;
+    }
+
     pub fn check_issuer(tx: &Tx, issuer: Option<&str>) -> Result<std::result::Result<(), String>> {
         let Some(issuer) = issuer else {
             return Ok(Ok(()));
