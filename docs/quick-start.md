@@ -40,6 +40,41 @@ state in the volume `weft-state`) and `caddy` (its certificates in `caddy-data`)
 options are environment variables in the file; [enrollment-server.md](enrollment-server.md) has
 all of them.
 
+### IPv6
+
+The compose file gives its network IPv6 (`enable_ipv6`), which needs Docker 27 or later. Without
+it, Docker hands the lighthouse packets that come over IPv6 through a proxy process, and the
+lighthouse sees the proxy's address instead of the device's: devices then can't connect to each
+other directly, only through the relay. `weft status` on a device shows what the lighthouse sees
+(`seen as`): its public address, not one of Docker's (`172.x.x.x`).
+
+### Into an Existing Compose File
+
+With other services in a compose file of your own, copy the `weft` service, the secret
+`server.secret` and the volume `weft-state` over, all of it: the lighthouse doesn't start
+without `cap_add` (`NET_ADMIN`, `IPC_LOCK`) and `devices` (`/dev/net/tun`), and its port
+(`4242/udp`) must be published. Then:
+
+- An existing reverse proxy takes Caddy's place: it forwards HTTPS for your domain to
+  `weft:8080`, and sets `X-Forwarded-For` (`WEFT_SERVER_FORWARDED`). Don't publish port 8080.
+- The network that carries the lighthouse's UDP port needs IPv6 (see above). If the container is
+  in more than one network, that's the one Docker routes it through by default: with Docker 28
+  or later, give it the highest `gw_priority`, e.g.
+
+  ```yaml
+  services:
+    weft:
+      networks:
+        weft:
+          gw_priority: 1
+        proxy: {}
+  networks:
+    weft:
+      enable_ipv6: true
+    proxy:            # e.g. your reverse proxy's network
+      external: true
+  ```
+
 ## Setting the Network Up
 
 Until the network is set up, the server logs a one-time link to its web interface:

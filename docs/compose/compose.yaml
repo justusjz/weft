@@ -56,6 +56,13 @@ services:
     volumes:
       - caddy-data:/data
 
+# with IPv6 (Docker 27 or later): otherwise the lighthouse sees devices that
+# come over IPv6 with the address of Docker's proxy, and they can't connect
+# to each other directly
+networks:
+  default:
+    enable_ipv6: true
+
 secrets:
   server.secret:
     file: ./server.secret

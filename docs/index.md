@@ -17,6 +17,22 @@ whether it fits what you need.
 
 </div>
 
+## Getting Started
+
+The easiest way to a network is Weft's enrollment server, in Docker: it holds the network's CA,
+runs its lighthouse, and has a web interface where you invite devices. Each device enrolls with
+an invite and renews its certificate by itself. On a machine with a domain name:
+
+```
+curl -O https://weft.nefario.dev/compose/compose.yaml
+sed -i 's/weft.example.com/weft.your-domain.org/' compose.yaml
+(umask 077; head -c 32 /dev/urandom | base64 > server.secret)
+docker compose up -d
+docker compose logs weft     # a link to the web interface, to set the network up
+```
+
+The [quick start](quick-start.md) has the details, and how devices join.
+
 ## How It Works
 
 Every node has a certificate: it names the node's addresses in the overlay and the groups it
@@ -123,13 +139,14 @@ themselves before deciding.
 | Self-hosted | Fully | Fully | Fully | Partly (e.g. with Headscale) |
 | Maturity | Young: Tamarin model, fuzzing, own reviews; no independent review yet | Mature, in large deployments | Very mature, formally analysed | Mature |
 
-## Getting Started
+## Documentation
 
-The [quick start](quick-start.md) sets a network up with the enrollment server, in Docker: a
-web interface for the network and its devices, which enroll with invites and renew their
-certificates by themselves. The [README](https://github.com/justusjz/weft#readme) explains how to build or download Weft and
-set up a network by hand: create a CA, generate keys, sign certificates and run nodes. From there:
-
+- [Quick start](quick-start.md): a network with the enrollment server, in Docker.
+- [Enrollment server](enrollment-server.md): its options, the web interface, OIDC, and running
+  more than one replica.
+- The [README](https://github.com/justusjz/weft#readme): downloading or building Weft, and
+  setting a network up by hand, without the enrollment server: create a CA, generate keys, sign
+  certificates and run nodes.
 - [Configuration](configuration.md): every setting, the firewall, lighthouses, relays,
   external routes, reloading and logs.
 - [Wire Format and Protocol](wire-format.md): the handshake, the algorithms, data packets,

@@ -20,6 +20,24 @@ documentation: [weft.nefario.dev](https://weft.nefario.dev).
 > a few places. Whether it fits what you need is yours to judge; the protocol is documented in
 > full in [docs/wire-format.md](docs/wire-format.md).
 
+## Quick Start
+
+The easiest way to a network is Weft's enrollment server, in Docker: it holds the network's CA,
+runs its lighthouse, and has a web interface where you invite devices. Each device enrolls with
+an invite and renews its certificate by itself. On a machine with a domain name:
+
+```
+curl -O https://weft.nefario.dev/compose/compose.yaml
+sed -i 's/weft.example.com/weft.your-domain.org/' compose.yaml
+(umask 077; head -c 32 /dev/urandom | base64 > server.secret)
+docker compose up -d
+docker compose logs weft     # a link to the web interface, to set the network up
+```
+
+Then invite devices in the web interface, and enroll them with `weft enroll` (Linux, macOS,
+Windows, FreeBSD) or the Android app. The [quick start](https://weft.nefario.dev/quick-start.html)
+has the details; [docs/enrollment-server.md](docs/enrollment-server.md) describes the server.
+
 ## Features
 
 - Post-quantum handshake (ML-KEM-1024 + P-384, ML-DSA-65 + P-384), designed for crypto agility,
@@ -59,33 +77,11 @@ Weft runs on Linux, and experimentally on Windows, macOS and FreeBSD (see
 The configuration is described in [docs/configuration.md](docs/configuration.md), the wire format
 and protocol in [docs/wire-format.md](docs/wire-format.md).
 
-## Building
+## Installing
 
-Weft needs a current stable Rust and a C compiler (for aws-lc and the vendored post-quantum code
-in `vendor/`). For a static binary, build for musl (with rustup: `rustup target add
-x86_64-unknown-linux-musl`, or `aarch64-unknown-linux-musl` on arm64):
-
-```
-cargo build --release --target x86_64-unknown-linux-musl
-```
-
-The enrollment server is a binary of its own, `weft-server`, built with the feature `server`
-([docs/enrollment-server.md](docs/enrollment-server.md)). It also needs Node.js 20.19 or later
-with npm, for its web interface (`web/`, which `build.rs` builds with npm and embeds in the
-binary; `npm ci` fetches the packages pinned in `web/package-lock.json`, without running their
-install scripts). Without Node.js, `WEFT_WEB_DIST=<dir>` takes an interface built elsewhere
-(`scripts/build-web.sh` builds one into `web/dist`), or `WEFT_WEB=none` builds the server without
-it:
-
-```
-cargo build --release --features server --bin weft-server
-```
-
-The Docker image (see below) is built from the `Dockerfile` the same way.
-
-Each release also has the static binary from that image as `weft-1.2.3-x86_64-linux-musl.tar.gz`
-(x86-64) and `weft-1.2.3-aarch64-linux-musl.tar.gz` (arm64), along with the macOS, Windows,
-FreeBSD and Android builds.
+Each [release](https://github.com/justusjz/weft/releases) has a static Linux binary,
+`weft-1.2.3-x86_64-linux-musl.tar.gz` (x86-64) and `weft-1.2.3-aarch64-linux-musl.tar.gz`
+(arm64), along with the macOS, Windows, FreeBSD and Android builds.
 The same binary also comes as a Debian/Ubuntu and a Fedora/RHEL package, with the systemd unit
 (`weft@.service`, see `dist/systemd`); they have no dependencies, so they work on any
 distribution with systemd:
@@ -95,7 +91,8 @@ sudo apt install ./weft-vpn_1.2.3-1_amd64.deb      # arm64: weft-vpn_1.2.3-1_arm
 sudo dnf install ./weft-vpn-1.2.3-1.x86_64.rpm     # arm64: weft-vpn-1.2.3-1.aarch64.rpm
 ```
 
-There's no package repository (yet): updates are installed the same way. Releases
+On Arch Linux, the AUR has it as `weft-vpn`. There's no package repository for the others (yet):
+updates are installed the same way. Releases
 are immutable: once published, their files can't change. `SHA512SUMS` lists every file's
 checksum, each file has a signed build provenance, and each build an SBOM (`.spdx.json`) listing
 the crates in it:
@@ -105,7 +102,10 @@ sha512sum -c --ignore-missing SHA512SUMS
 gh attestation verify weft-1.2.3-x86_64-linux-musl.tar.gz --owner justusjz
 ```
 
-## Setting Up
+## Manual Setup
+
+Without the enrollment server (see Quick Start), a network is set up by hand: a CA, keys and
+certificates, and a configuration file on each node.
 
 Keys are generated where they are used and never leave that machine: the CA's key stays on the
 CA, and each node's key stays on the node. Only public keys and certificates travel.
@@ -181,6 +181,30 @@ releases publish it in, for x86-64 and arm64): the
 [quick start](https://weft.nefario.dev/quick-start.html) has a compose file with it and Caddy
 ([docs/compose/compose.yaml](docs/compose/compose.yaml)), which `scripts/compose-test.sh` tests
 with Podman.
+
+## Building
+
+Weft needs a current stable Rust and a C compiler (for aws-lc and the vendored post-quantum code
+in `vendor/`). For a static binary, build for musl (with rustup: `rustup target add
+x86_64-unknown-linux-musl`, or `aarch64-unknown-linux-musl` on arm64):
+
+```
+cargo build --release --target x86_64-unknown-linux-musl
+```
+
+The enrollment server is a binary of its own, `weft-server`, built with the feature `server`
+([docs/enrollment-server.md](docs/enrollment-server.md)). It also needs Node.js 20.19 or later
+with npm, for its web interface (`web/`, which `build.rs` builds with npm and embeds in the
+binary; `npm ci` fetches the packages pinned in `web/package-lock.json`, without running their
+install scripts). Without Node.js, `WEFT_WEB_DIST=<dir>` takes an interface built elsewhere
+(`scripts/build-web.sh` builds one into `web/dist`), or `WEFT_WEB=none` builds the server without
+it:
+
+```
+cargo build --release --features server --bin weft-server
+```
+
+The Docker images (see Docker) are built from the `Dockerfile` the same way.
 
 ## Testing
 
