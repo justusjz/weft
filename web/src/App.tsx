@@ -1,4 +1,4 @@
-import { Match, Switch, createResource } from "solid-js";
+import { Match, Show, Switch, createResource } from "solid-js";
 import Audit from "./Audit";
 import Devices from "./Devices";
 import Invite from "./Invite";
@@ -6,6 +6,7 @@ import Login from "./Login";
 import { navigate, onLink, path } from "./router";
 import { ApiError, Session, get, post, setCsrf } from "./api";
 import Setup from "./Setup";
+import Status, { LighthouseWarning } from "./Status";
 
 async function loadSession(): Promise<Session | null> {
   try {
@@ -90,6 +91,13 @@ export default function App() {
                 >
                   Audit log
                 </a>
+                <a
+                  href="/admin/status"
+                  classList={{ active: path() === "/status" }}
+                  onClick={onLink("/status")}
+                >
+                  Status
+                </a>
               </nav>
               <span class="who">{s().name}</span>
               <button class="link" onClick={signOut}>
@@ -97,6 +105,9 @@ export default function App() {
               </button>
             </header>
             <main>
+              <Show when={path() !== "/status"}>
+                <LighthouseWarning />
+              </Show>
               <Switch fallback={<p>Not found.</p>}>
                 <Match when={path() === "/"}>
                   <Devices />
@@ -106,6 +117,9 @@ export default function App() {
                 </Match>
                 <Match when={path() === "/audit"}>
                   <Audit />
+                </Match>
+                <Match when={path() === "/status"}>
+                  <Status />
                 </Match>
               </Switch>
             </main>

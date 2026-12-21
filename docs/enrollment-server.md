@@ -189,7 +189,8 @@ the last entries of the audit log (`--last`, default 100).
 
 The server has a web interface at `<url>/admin/`: it sets the network up, and then shows its
 devices (removes them, and changes the groups of those enrolled with codes), makes invites with
-enrollment codes (valid for up to 30 days, as with `weft-server code`), and shows the audit log.
+enrollment codes (valid for up to 30 days, as with `weft-server code`), and shows the audit log
+and the server's status (see "The Server's Own Lighthouse").
 An invite comes with a QR code of a link to the server's join page (`<url>/join#...`, see
 "Invites" in [enrollment.md](enrollment.md)), which opens the invite in the Android app. A device with new groups renews at its next poll, for a certificate with them, and its old key is
 blocked a poll interval after the change (see "Changing Groups" in [enrollment.md](enrollment.md));
@@ -277,7 +278,12 @@ each certificate's lifetime (`certificate_lifetime`), it makes a new key, and th
 reloads; so it does when the blocklist changes (e.g. a device was removed). The server refuses
 the protocol's requests with the lighthouse's keys. If the lighthouse stops, the server starts
 it again, after a second at first, then waiting up to a minute. When the server stops (SIGINT or
-SIGTERM), it stops the lighthouse first. `weft-server remove` can't remove the lighthouse:
+SIGTERM), it stops the lighthouse first. The lighthouse's log goes to the server's standard
+error, and the web interface's Status page shows its last 200 lines, whether it runs (and why it
+stopped last), and what it says through its local API every 15 seconds: its tunnels, and the
+devices that report to it with the addresses it sees them at (behind a NAT, the NAT's; if all of
+them are the same private address, something in front of the server, such as Docker's proxy,
+hides theirs). Every page warns while the lighthouse doesn't run. `weft-server remove` can't remove the lighthouse:
 a start without `--lighthouse` removes it, like any device.
 
 ```

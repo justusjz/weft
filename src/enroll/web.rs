@@ -272,6 +272,9 @@ pub struct Site<'a> {
     /// Whether browsers reach it over HTTPS (TLS here, or at a reverse
     /// proxy): for the cookie's `Secure` and `__Host-`.
     pub secure: bool,
+    /// The server's and its lighthouse's state, for the status page (only
+    /// made for its requests).
+    pub status: Option<&'a serde_json::Value>,
 }
 
 /// The scheme, host and port of `url`, as browsers send in `Origin`.
@@ -560,6 +563,10 @@ fn api(db: &mut impl Db, site: &Site, request: &Request, path: &str, now: u64) -
             )?;
             json(200, &serde_json::json!({}))
         }
+        ("status", false) => match site.status {
+            Some(status) => json(200, status),
+            None => api_error(503, "no status yet"),
+        },
         ("logout", true) => {
             db.tx(|tx| tx.delete_admin_session(&hash))?;
             db.note(
@@ -718,6 +725,7 @@ mod tests {
         let site = Site {
             url: None,
             secure: true,
+            status: None,
         };
         let mut request = request("POST", "/admin/api/login", "", None);
         request.host = Some("weft.example.com:8443".into());
@@ -774,6 +782,7 @@ mod tests {
         let site = Site {
             url: Some(URL),
             secure: true,
+            status: None,
         };
         let link = create_link(&mut server, URL, "alice", 1000).unwrap();
         let token = link
@@ -868,6 +877,7 @@ mod tests {
         let site = Site {
             url: Some(URL),
             secure: true,
+            status: None,
         };
         let get = |server: &mut Server<_>, path: &str| {
             handle(server, &site, &request("GET", path, "", None), 1000)
@@ -929,6 +939,7 @@ mod tests {
         let site = Site {
             url: None,
             secure: true,
+            status: None,
         };
         let (cookie, csrf) = sign_in(&mut store, &site, 1000);
         let get = |store: &mut Store, path: &str| {
@@ -988,6 +999,7 @@ mod tests {
         let site = Site {
             url: Some(URL),
             secure: true,
+            status: None,
         };
         let (cookie, csrf) = sign_in(&mut store, &site, 1000);
         let suggestion = body(&handle(
@@ -1016,6 +1028,7 @@ mod tests {
         let site = Site {
             url: Some(URL),
             secure: true,
+            status: None,
         };
         let (cookie, csrf) = sign_in(&mut server, &site, 1000);
         let code = |name: &str, valid_for: u64| {
@@ -1090,6 +1103,7 @@ mod tests {
         let site = Site {
             url: Some(URL),
             secure: true,
+            status: None,
         };
         let token = |link: String| link.rsplit('#').next().unwrap().to_owned();
         let old = token(create_link(&mut server, URL, "alice", 1000).unwrap());

@@ -238,6 +238,7 @@ type AdminJob = (AdminRequest, Sender<AdminResponse>);
 /// Run the server until it fails, or is told to stop.
 pub fn run(mut config: RunOptions) -> io::Result<()> {
     crate::node::logging::init();
+    let started = now();
     if let Some(url) = &mut config.url {
         *url = url.trim().trim_end_matches('/').to_owned();
         if !crate::enroll::message::valid_server(url) {
@@ -391,10 +392,7 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
     // revoked keys taking effect (see `Server::set_groups`), and the
     // lighthouse's renewal (after the loop's step)
     let maintenance_ticks = tick(CHECK_TICK);
-    let site = web::Site {
-        url: Some(&url),
-        secure,
-    };
+    let no_events = never();
     loop {
         // answers go out once what they say is stored: a server that
         // crashed after answering a Renew, say, would otherwise come back
@@ -403,6 +401,14 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
         select! {
             recv(http_jobs) -> job => {
                 let Ok((request, reply)) = job else { break };
+                let status = (request.target.split('?').next() == Some("/admin/api/status"))
+                    .then(|| status(&mut server, &url, issuer.as_deref(), started, lighthouse.as_ref()))
+                    .transpose()?;
+                let site = web::Site {
+                    url: Some(&url),
+                    secure,
+                    status: status.as_ref(),
+                };
                 let response = route(&mut server, &site, &request);
                 answer = Some(Box::new(move || { let _ = reply.send(response); }));
             }
@@ -438,6 +444,11 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
                 return Ok(());
             }
             recv(maintenance_ticks) -> _ => server.maintain(now())?,
+            recv(lighthouse.as_ref().map_or(&no_events, |l| l.events())) -> event => {
+                if let (Ok(event), Some(lighthouse)) = (event, &mut lighthouse) {
+                    lighthouse.apply(event, now());
+                }
+            }
             recv(ticks) -> _ => {
                 for job in server.transaction(|users, tx| users.due(tx, now()))? {
                     let _ = checks.send(job);
@@ -454,6 +465,24 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
         }
     }
     Err(io::Error::other("the enrollment server stopped"))
+}
+
+/// The server's state, for the web interface's status page.
+fn status(
+    server: &mut Server<Users>,
+    url: &str,
+    issuer: Option<&str>,
+    started: u64,
+    lighthouse: Option<&Lighthouse>,
+) -> io::Result<serde_json::Value> {
+    Ok(serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "now": now(),
+        "started": started,
+        "url": url,
+        "oidc": issuer,
+        "lighthouse": lighthouse.map(|l| l.status(server)).transpose()?,
+    }))
 }
 
 /// The server's channels while it waits for the network to be set up.
@@ -514,6 +543,7 @@ impl Waiting<'_> {
         let site = web::Site {
             url: self.url,
             secure: self.secure,
+            status: None,
         };
         let ticks = tick(SETUP_TICK);
         loop {

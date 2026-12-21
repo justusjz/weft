@@ -307,3 +307,20 @@ form.inline-edit input {
   width: 16rem;
   height: 16rem;
 }
+
+table.facts th {
+  width: 12em;
+  font-size: 1em;
+}
+
+pre.log {
+  max-height: 30em;
+  overflow: auto;
+  padding: 0.6em 0.9em;
+  border-radius: 6px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  font-size: 0.85em;
+  white-space: pre-wrap;
+  word-break: break-all;
+}

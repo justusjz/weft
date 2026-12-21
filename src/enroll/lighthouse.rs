@@ -15,10 +15,11 @@
 //! in their bundles, and their addresses are never allocated to others.
 
 use std::{
-    io,
+    collections::VecDeque,
+    io::{self, BufRead, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
-    process::{Child, Command},
+    process::{Child, Command, Stdio},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -52,6 +53,13 @@ const PLATFORM: &str = "the server's own lighthouse";
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const STABLE: Duration = Duration::from_secs(60);
+/// How often the supervisor asks the running lighthouse for its status
+/// and hostmap (for the web interface's status page).
+const CHECK_INTERVAL: Duration = Duration::from_secs(15);
+/// The lighthouse's last log lines the status page shows.
+const LOG_LINES: usize = 200;
+/// Longer log lines are cut there.
+const LOG_LINE_MAX: usize = 2000;
 /// How long it gets to stop after SIGTERM, before it's killed.
 #[cfg(unix)]
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -112,6 +120,48 @@ pub struct Lighthouse {
     /// What its configuration file holds, to see when it's out of date.
     written: Option<Vec<u8>>,
     supervisor: Option<(Sender<()>, JoinHandle<()>)>,
+    /// What the supervisor tells about the running lighthouse.
+    events: Receiver<Event>,
+    event_sender: Option<Sender<Event>>,
+    status: Status,
+}
+
+/// What the supervisor thread tells the server's main thread, which keeps
+/// the lighthouse's `Status`.
+pub enum Event {
+    Started,
+    /// It stopped (or didn't start), and starts again after `restart_in`.
+    Stopped {
+        reason: String,
+        restart_in: Duration,
+    },
+    /// A line it logged (also passed on to the server's own standard error).
+    Log(String),
+    /// What it said about itself through its local API.
+    Checked(Box<Checked>),
+}
+
+/// The running lighthouse's own view, from its local API.
+pub struct Checked {
+    status: crate::controlplane::status::Status,
+    hostmap: crate::controlplane::status::Hostmap,
+}
+
+/// The lighthouse's state, for the web interface's status page.
+#[derive(Default)]
+struct Status {
+    running: bool,
+    /// Unix seconds: since when it's running or stopped.
+    since: Option<u64>,
+    /// How often it stopped since the server started.
+    stops: u32,
+    /// Why it stopped last (an exit status, or an error starting it).
+    last_stop: Option<String>,
+    /// While stopped: when it starts again (Unix seconds).
+    restart_at: Option<u64>,
+    log: VecDeque<String>,
+    /// Its last answer, and when.
+    checked: Option<(u64, Box<Checked>)>,
 }
 
 fn invalid(msg: impl Into<String>) -> io::Error {
@@ -188,6 +238,7 @@ impl Lighthouse {
             relay = node.relay;
             "this replica's lighthouse"
         );
+        let (event_sender, events) = unbounded();
         Ok(Lighthouse {
             config,
             dir: dir.to_owned(),
@@ -195,6 +246,9 @@ impl Lighthouse {
             key,
             written: None,
             supervisor: None,
+            events,
+            event_sender: Some(event_sender),
+            status: Status::default(),
         })
     }
 
@@ -267,11 +321,123 @@ impl Lighthouse {
         let config = self.dir.join(CONFIG_FILE);
         let local_api = self.config.local_api.clone();
         let (reload, reloads) = unbounded();
+        let events = self
+            .event_sender
+            .take()
+            .ok_or_else(|| io::Error::other("the lighthouse runs already"))?;
         let handle = thread::Builder::new()
             .name("lighthouse".into())
-            .spawn(move || supervise(&exe, &config, &local_api, &reloads))?;
+            .spawn(move || supervise(&exe, &config, &local_api, &reloads, &events))?;
         self.supervisor = Some((reload, handle));
         Ok(())
+    }
+
+    /// What the supervisor tells: for the main thread's `select!` (never
+    /// anything before `start`).
+    pub fn events(&self) -> &Receiver<Event> {
+        &self.events
+    }
+
+    /// Keep what the supervisor told.
+    pub fn apply(&mut self, event: Event, now: u64) {
+        let status = &mut self.status;
+        match event {
+            Event::Started => {
+                status.running = true;
+                status.since = Some(now);
+                status.restart_at = None;
+            }
+            Event::Stopped { reason, restart_in } => {
+                status.running = false;
+                status.since = Some(now);
+                status.stops += 1;
+                status.last_stop = Some(reason);
+                status.restart_at = Some(now + restart_in.as_secs());
+                status.checked = None;
+            }
+            Event::Log(line) => {
+                if status.log.len() == LOG_LINES {
+                    status.log.pop_front();
+                }
+                status.log.push_back(line);
+            }
+            Event::Checked(checked) => status.checked = Some((now, checked)),
+        }
+    }
+
+    /// The lighthouse's state, as the web interface's status page shows it.
+    pub fn status<D: Directory>(&self, server: &mut Server<D>) -> io::Result<serde_json::Value> {
+        let certificate = server.certificate(&self.id)?.expect("the managed device");
+        let tbs = certificate.tbs();
+        let status = &self.status;
+        let checked = status.checked.as_ref().map(|(at, checked)| {
+            let nodes: Vec<_> = checked
+                .hostmap
+                .nodes
+                .iter()
+                .map(|node| {
+                    serde_json::json!({
+                        "address": node.address,
+                        "name": node.name,
+                        "addresses": node.addresses,
+                        "relays": node.relays,
+                    })
+                })
+                .collect();
+            let tunnels = checked
+                .status
+                .peers
+                .iter()
+                .filter(|peer| peer.state == crate::controlplane::status::PeerState::Up)
+                .count();
+            serde_json::json!({
+                "at": at,
+                "uptime": checked.status.uptime,
+                "tunnels": tunnels,
+                "nodes": nodes,
+            })
+        });
+        Ok(serde_json::json!({
+            "name": tbs.name,
+            "address": tbs.addresses[0].addr().to_string(),
+            "endpoint": self.config.endpoint,
+            "listen": self.config.listen.to_string(),
+            "relay": self.config.relay,
+            "certificate_expires": tbs.not_after,
+            "running": status.running,
+            "since": status.since,
+            "stops": status.stops,
+            "last_stop": status.last_stop,
+            "restart_at": status.restart_at,
+            "checked": checked,
+            "log": status.log,
+        }))
+    }
+}
+
+/// Pass the lighthouse's standard error on to ours, line by line, and to
+/// the main thread, until it closes.
+fn forward_log(stderr: impl io::Read, events: &Sender<Event>) {
+    let mut reader = io::BufReader::new(stderr);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        let _ = io::stderr().lock().write_all(&line);
+        let text = String::from_utf8_lossy(&line);
+        let mut text = text.trim_end().to_owned();
+        if text.len() > LOG_LINE_MAX {
+            let mut end = LOG_LINE_MAX;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+            text.push('…');
+        }
+        let _ = events.send(Event::Log(text));
     }
 }
 
@@ -295,10 +461,17 @@ impl Drop for Lighthouse {
 /// Run the lighthouse until `reloads` is disconnected, then stop it. Each
 /// message on `reloads` asks it to reload, through its local API (again
 /// each second until it answers: it may still be starting).
-fn supervise(exe: &Path, config: &Path, local_api: &str, reloads: &Receiver<()>) {
+fn supervise(
+    exe: &Path,
+    config: &Path,
+    local_api: &str,
+    reloads: &Receiver<()>,
+    events: &Sender<Event>,
+) {
     let mut child: Option<(Child, Instant)> = None;
     let mut backoff = FIRST_BACKOFF;
     let mut next_start = Instant::now();
+    let mut next_check = Instant::now();
     let mut reload = false;
     loop {
         if child.is_none() && Instant::now() >= next_start {
@@ -306,15 +479,29 @@ fn supervise(exe: &Path, config: &Path, local_api: &str, reloads: &Receiver<()>)
                 .arg("lighthouse")
                 .arg("--config")
                 .arg(config)
+                .stderr(Stdio::piped())
                 .spawn()
             {
-                Ok(started) => {
+                Ok(mut started) => {
+                    if let Some(stderr) = started.stderr.take() {
+                        let events = events.clone();
+                        let _ = thread::Builder::new()
+                            .name("lighthouse-log".into())
+                            .spawn(move || forward_log(stderr, &events));
+                    }
                     child = Some((started, Instant::now()));
+                    let _ = events.send(Event::Started);
                     // it reads the configuration as it is now
                     reload = false;
+                    // once it had a moment to start
+                    next_check = Instant::now() + Duration::from_secs(2);
                 }
                 Err(e) => {
                     log::warn!(error:% = e; "can't start the lighthouse");
+                    let _ = events.send(Event::Stopped {
+                        reason: format!("can't start it: {e}"),
+                        restart_in: backoff,
+                    });
                     next_start = Instant::now() + backoff;
                     backoff = (backoff * 2).min(MAX_BACKOFF);
                 }
@@ -344,6 +531,10 @@ fn supervise(exe: &Path, config: &Path, local_api: &str, reloads: &Receiver<()>)
                         restart_in:? = backoff;
                         "the lighthouse stopped"
                     );
+                    let _ = events.send(Event::Stopped {
+                        reason: status.to_string(),
+                        restart_in: backoff,
+                    });
                     next_start = Instant::now() + backoff;
                     backoff = (backoff * 2).min(MAX_BACKOFF);
                     child = None;
@@ -367,7 +558,31 @@ fn supervise(exe: &Path, config: &Path, local_api: &str, reloads: &Receiver<()>)
                 Err(e) => log::debug!(error:% = e; "can't reach the lighthouse's local API"),
             }
         }
+        if child.is_some() && Instant::now() >= next_check {
+            next_check = Instant::now() + CHECK_INTERVAL;
+            if let Some(checked) = check(local_api) {
+                let _ = events.send(Event::Checked(Box::new(checked)));
+            }
+        }
     }
+}
+
+/// Ask the lighthouse about itself; None if it doesn't answer (yet).
+fn check(local_api: &str) -> Option<Checked> {
+    let ask = |request: &api::Request| match api::request(local_api, request) {
+        Ok(response) if response.ok => Some(response),
+        Ok(response) => {
+            log::debug!(error = response.error.as_deref().unwrap_or("?"); "the lighthouse didn't answer");
+            None
+        }
+        Err(e) => {
+            log::debug!(error:% = e; "can't reach the lighthouse's local API");
+            None
+        }
+    };
+    let status = *ask(&api::Request::Status)?.status?;
+    let hostmap = *ask(&api::Request::Hostmap)?.hostmap?;
+    Some(Checked { status, hostmap })
 }
 
 /// Stop the lighthouse: SIGTERM, so that it closes its tunnels, and

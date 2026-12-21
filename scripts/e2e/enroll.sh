@@ -480,6 +480,17 @@ case $SCENARIO in
     ;;
   builtin)
     audit | grep -q "new device lighthouse" || fail "no lighthouse device"
+    # the status page: the lighthouse runs, knows both devices, and its log
+    # comes through (it asks the lighthouse every 15 s)
+    for i in $(seq 1 20); do
+      curl -s --cacert tls-ca.pem -H "Cookie: $COOKIE" "$ORIGIN/admin/api/status" > status.json
+      grep -q '"name":"laptop"' status.json && break
+      sleep 1
+    done
+    grep -q '"running":true' status.json || fail "status: the lighthouse isn't running"
+    grep -q '"name":"phone"' status.json || fail "status: the lighthouse doesn't know phone"
+    grep -q '"name":"laptop"' status.json || fail "status: the lighthouse doesn't know laptop"
+    grep -q 'tunnel established' status.json || fail "status: no log"
     "$SERVER_BIN" remove lighthouse 2>remove.out &&
       fail "the lighthouse could be removed"
     grep -q "own lighthouse" remove.out || fail "removing the lighthouse: $(cat remove.out)"
