@@ -181,6 +181,14 @@ fn renew_spread(renew_after: u64, now: u64, interval: u64, lifetime: u64) -> u64
     }
 }
 
+/// Whether the next request is a Renew: always while a new key waits for
+/// its certificate (`waiting`, see `Agent::step`), otherwise once it's
+/// `due`, unless the user has to sign in again. (Extracted by
+/// verification/hax.)
+fn renews(waiting: bool, due: bool, reauth: bool) -> bool {
+    waiting || (due && !reauth)
+}
+
 /// Up to 10% of `seconds`, at random.
 fn jitter(seconds: u64) -> u64 {
     let mut bytes = [0; 8];
@@ -474,7 +482,7 @@ impl Agent {
         // would then count as a stolen key and remove the device; the
         // renewal again gets the new certificate, or the same answer as
         // before if the server didn't renew.
-        let result = if self.new_key.is_some() || (now >= self.renew_at && !self.reauth) {
+        let result = if renews(self.new_key.is_some(), now >= self.renew_at, self.reauth) {
             if self.new_key.is_none() {
                 let algorithm = self.key.public_key().algorithm();
                 let key = SigningKey::generate_for(algorithm).expect("a known algorithm");

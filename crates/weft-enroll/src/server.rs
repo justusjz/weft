@@ -25,7 +25,7 @@ use super::{
         SignedBundle, hex, new_handback_code,
     },
     prefix::{Prefix, to_mapped},
-    sign::{PublicKey, SigningKey},
+    sign::{Fingerprint, PublicKey, SigningKey},
     storage::{
         BundleInputs, Device, KeyUse, Kind, Pending, Result, SignIn, Storage, StoreError,
         Transaction,
@@ -334,19 +334,115 @@ impl Challenges {
     }
 
     /// Whether `challenge` is one of ours, issued at most
-    /// `CHALLENGE_LIFETIME` ago, and after `after`.
+    /// `CHALLENGE_LIFETIME` ago, and after `after`. (Without closures, for
+    /// verification/hax.)
     fn fresh(&self, challenge: Option<&[u8]>, now: u64, after: u64) -> bool {
-        let Some((time, mac)) = challenge
-            .filter(|c| c.len() == 8 + Self::MAC_LEN)
-            .map(|c| c.split_at(8))
-        else {
+        let Some((time, mac)) = split_challenge(challenge) else {
             return false;
         };
-        let time = u64::from_be_bytes(time.try_into().unwrap());
-        // compared in constant time
-        let ours = aws_lc_rs::constant_time::verify_slices_are_equal(&self.mac(time), mac).is_ok();
-        ours && time > after && time <= now && now - time <= CHALLENGE_LIFETIME
+        let ours = same_mac(&self.mac(time), mac);
+        ours && time > after && time <= now && recent(time, now)
     }
+}
+
+/// A challenge's time and MAC, if it has the length of one.
+fn split_challenge(challenge: Option<&[u8]>) -> Option<(u64, &[u8])> {
+    let challenge = challenge?;
+    if challenge.len() != 8 + Challenges::MAC_LEN {
+        return None;
+    }
+    let (time, mac) = challenge.split_at(8);
+    Some((u64::from_be_bytes(time.try_into().unwrap()), mac))
+}
+
+/// Compared in constant time.
+fn same_mac(ours: &[u8], theirs: &[u8]) -> bool {
+    aws_lc_rs::constant_time::verify_slices_are_equal(ours, theirs).is_ok()
+}
+
+/// Whether a challenge issued at `time` (not after `now`) is recent enough.
+fn recent(time: u64, now: u64) -> bool {
+    now - time <= CHALLENGE_LIFETIME
+}
+
+/// What a request's key may do, decided by `key_verdict`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyVerdict {
+    /// The key belongs to a server's own node: refused.
+    Managed,
+    /// The device's current key.
+    Current,
+    /// The device was removed: `removed`.
+    Removed,
+    /// A retry of the Renew that replaced the key: its bundle again.
+    Retry,
+    /// A replaced key, without a fresh challenge: ask for one.
+    Challenge,
+    /// A replaced key, in a fresh request: a restored backup or a stolen
+    /// key. The device is removed.
+    Conflict,
+}
+
+/// What `key_verdict` needs of the device a key belongs to.
+struct KeyRecord<'a> {
+    key: &'a PublicKey,
+    renewal: Option<(Fingerprint, Fingerprint)>,
+    renewed_at: Option<u64>,
+    removed: bool,
+    managed: bool,
+}
+
+/// What a request signed with a key of `device` may do: `replaced` if the
+/// key is one the device had before (otherwise it's its current one). The
+/// whole decision of `Op::current`, without the database (and without
+/// closures), so that verification/hax can extract it.
+fn key_verdict(
+    replaced: bool,
+    device: &KeyRecord,
+    request: &Request,
+    challenges: &Challenges,
+    now: u64,
+) -> KeyVerdict {
+    // a replica's own node never asks: its keys are only in the
+    // replica's process (and its state directory), so a request with
+    // one comes from wherever they leaked to, e.g. the lighthouse's
+    // sandboxed node; it must not get certificates for keys of its own
+    if device.managed {
+        return KeyVerdict::Managed;
+    }
+    if device.removed {
+        return KeyVerdict::Removed;
+    }
+    if !replaced {
+        return KeyVerdict::Current;
+    }
+    // a retry of the renewal that replaced it is fine
+    if renewal_retry(device, request) {
+        return KeyVerdict::Retry;
+    }
+    // a removal needs a fresh request: one kept from before (or dated
+    // ahead by an interceptor's forged `time` error, see `Challenges`)
+    // only gets a challenge, and a real thief, who has the key, then
+    // answers it. Fresh means since the last renewal, too: an
+    // interceptor could hold back a request signed just before it, with
+    // a challenge minutes old.
+    let after = device.renewed_at.unwrap_or(0);
+    if !challenges.fresh(request.challenge.as_deref(), now, after) {
+        return KeyVerdict::Challenge;
+    }
+    KeyVerdict::Conflict
+}
+
+/// Whether `request` repeats the Renew that replaced its key: same old
+/// and new key, and the new key still the device's.
+fn renewal_retry(device: &KeyRecord, request: &Request) -> bool {
+    let Body::Renew { new_key } = &request.body else {
+        return false;
+    };
+    let Some((old, new)) = device.renewal else {
+        return false;
+    };
+    old == request.key.fingerprint() && new == new_key.fingerprint() && device.key == new_key
 }
 
 /// `busy`, for too much at once.
@@ -1250,87 +1346,69 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         request: &Request,
         ctx: &Context,
     ) -> Result<std::result::Result<(DeviceId, Device), Answer>> {
-        let key_use = self.key_use;
-        let id = match key_use {
+        let (id, replaced) = match self.key_use {
             None => return Ok(Err(Answer::error(ErrorCode::Unknown))),
-            Some(KeyUse::Current(id) | KeyUse::Replaced(id)) => id,
+            Some(KeyUse::Current(id)) => (id, false),
+            Some(KeyUse::Replaced(id)) => (id, true),
         };
         let device = match self.key_device.take() {
             Some(device) => device,
             None => self.device(&id)?,
         };
-        // a replica's own node never asks: its keys are only in the
-        // replica's process (and its state directory), so a request with
-        // one comes from wherever they leaked to, e.g. the lighthouse's
-        // sandboxed node; it must not get certificates for keys of its own
-        if device.managed {
-            limited!(
-                log::Level::Warn,
-                device = device.name.as_str();
-                "a request with a key of the server's own node: refused"
-            );
-            return Ok(Err(Answer::error(ErrorCode::Denied)));
-        }
-        match key_use.unwrap() {
-            KeyUse::Current(id) if device.removed => Ok(Err(self.removed(id, device, ctx)?)),
-            KeyUse::Current(id) => Ok(Ok((id, device))),
-            KeyUse::Replaced(id) => {
-                // a retry of the renewal that replaced it is fine
-                if let (Body::Renew { new_key }, Some((old, new))) = (&request.body, device.renewal)
-                    && old == request.key.fingerprint()
-                    && new == new_key.fingerprint()
-                    && device.key == *new_key
-                    && !device.removed
-                {
-                    return Ok(Err(self.ok_with(id, device, ctx.now)?));
-                }
-                // a removal needs a fresh request: one kept from before (or
-                // dated ahead by an interceptor's forged `time` error, see
-                // `Challenges`) only gets a challenge, and a real thief, who
-                // has the key, then answers it. Fresh means since the last
-                // renewal, too: an interceptor could hold back a request
-                // signed just before it, with a challenge minutes old.
-                let after = device.renewed_at.unwrap_or(0);
-                if !device.removed
-                    && !self
-                        .challenges
-                        .fresh(request.challenge.as_deref(), ctx.now, after)
-                {
-                    let name = device.name.clone();
-                    self.log(
-                        ctx.now,
+        let record = KeyRecord {
+            key: &device.key,
+            renewal: device.renewal,
+            renewed_at: device.renewed_at,
+            removed: device.removed,
+            managed: device.managed,
+        };
+        match key_verdict(replaced, &record, request, self.challenges, ctx.now) {
+            KeyVerdict::Managed => {
+                limited!(
+                    log::Level::Warn,
+                    device = device.name.as_str();
+                    "a request with a key of the server's own node: refused"
+                );
+                Ok(Err(Answer::error(ErrorCode::Denied)))
+            }
+            KeyVerdict::Current => Ok(Ok((id, device))),
+            KeyVerdict::Removed => Ok(Err(self.removed(id, device, ctx)?)),
+            KeyVerdict::Retry => Ok(Err(self.ok_with(id, device, ctx.now)?)),
+            KeyVerdict::Challenge => {
+                let name = device.name.clone();
+                self.log(
+                    ctx.now,
+                    format!(
+                        "an old key of {name} was used without a fresh challenge: asked for one"
+                    ),
+                )?;
+                Ok(Err(Answer::error(ErrorCode::Challenge)))
+            }
+            KeyVerdict::Conflict => {
+                let name = device.name.clone();
+                let user = device.user.clone();
+                self.log(
+                    ctx.now,
+                    format!(
+                        "an old key of {name} was used (key {}, from {}): a restored \
+                         backup, or a stolen key; removed {name}",
+                        hex(&request.key.fingerprint()),
+                        ctx.ip.map_or("?".into(), |ip| ip.to_string())
+                    ),
+                )?;
+                self.remove(id, ctx.now)?;
+                // the user's other devices tell them: it may be theft
+                if let Some(user) = user {
+                    self.notify_user(
+                        &user,
+                        id,
                         format!(
-                            "an old key of {name} was used without a fresh challenge: asked for one"
+                            "{name} was removed from the network: one of its old keys was \
+                             used, from a restored backup or a stolen key. Enroll it again \
+                             if it was yours"
                         ),
-                    )?;
-                    return Ok(Err(Answer::error(ErrorCode::Challenge)));
-                }
-                if !device.removed {
-                    let name = device.name.clone();
-                    let user = device.user.clone();
-                    self.log(
                         ctx.now,
-                        format!(
-                            "an old key of {name} was used (key {}, from {}): a restored \
-                             backup, or a stolen key; removed {name}",
-                            hex(&request.key.fingerprint()),
-                            ctx.ip.map_or("?".into(), |ip| ip.to_string())
-                        ),
                     )?;
-                    self.remove(id, ctx.now)?;
-                    // the user's other devices tell them: it may be theft
-                    if let Some(user) = user {
-                        self.notify_user(
-                            &user,
-                            id,
-                            format!(
-                                "{name} was removed from the network: one of its old keys was \
-                                 used, from a restored backup or a stolen key. Enroll it again \
-                                 if it was yours"
-                            ),
-                            ctx.now,
-                        )?;
-                    }
                 }
                 let device = self.device(&id)?;
                 Ok(Err(self.removed(id, device, ctx)?))
@@ -3338,6 +3416,43 @@ mod tests {
             "{answer:?}"
         );
         assert!(!server.devices().unwrap()[0].removed);
+    }
+
+    /// What verification/hax/enrollment shows to be the one way left to
+    /// remove a device without its key: a challenge with a later time than
+    /// the renewal. Replicas whose clocks are apart (here by 90 seconds,
+    /// more than the minute between a device's requests) make one: the
+    /// device gets a challenge from the replica ahead, an interceptor holds
+    /// back its next request, the device renews at the replica behind, and
+    /// the held request removes it. (A clock set back does the same.) This
+    /// documents the current behavior.
+    #[test]
+    fn replicas_with_clocks_apart_let_a_held_request_remove_the_device() {
+        let (mut server, _) = server();
+        let key = SigningKey::generate();
+        enroll(&mut server, &key, "alice");
+        let (t, ahead) = (100 + 86400, 90);
+        // replica A, ahead
+        let request = Request::new(URL, t, key.public_key(), Body::Config { serial: 1 });
+        let (_, challenge) =
+            Answer::decode_with(&server.handle(&request.sign(&key, None), &ctx(t + ahead)))
+                .unwrap();
+        let mut kept = Request::new(URL, t, key.public_key(), Body::Config { serial: 1 });
+        kept.challenge = challenge;
+        let kept = kept.sign(&key, None);
+        // a minute later, replica B renews
+        let new_key = SigningKey::generate();
+        let renew = Body::Renew {
+            new_key: new_key.public_key().clone(),
+        };
+        assert!(matches!(
+            send(&mut server, &key, Some(&new_key), renew, t + 60),
+            Answer::Ok { .. }
+        ));
+        // the held request, at replica A
+        let answer = Answer::decode(&server.handle(&kept, &ctx(t + 61 + ahead))).unwrap();
+        assert!(matches!(answer, Answer::Removed { .. }), "{answer:?}");
+        assert!(server.devices().unwrap()[0].removed);
     }
 
     #[test]

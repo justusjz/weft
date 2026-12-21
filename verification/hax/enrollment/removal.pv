@@ -1,0 +1,28 @@
+(* When a device can be removed for a conflict (see README.md). Run by
+   check.sh after roles.pvl; the expected verdicts are in check.sh, in
+   this order. *)
+
+(* No removal without a leaked key, unless the server's clock went back:
+   a device is only removed for a request it signed before it started the
+   renewal that the server last processed, carrying a challenge the server
+   issued at a later time than it processed that renewal. With one server
+   whose clock never goes back, that can't happen: the device got the
+   challenge before it signed the request, before it started the renewal,
+   before the server processed it. *)
+query k: bitstring, ch: bitstring, tc: nat, fo: bitstring, fn: bitstring, tr: nat,
+      i: time, j: time;
+  event(Removed(k, ch, tc, fo, fn, tr)) ==>
+      event(RevealAny) ||
+      (event(Signed(k, ch))@i && event(StartRenew(fo, fn))@j && i < j && tc > tr);
+
+  (* Expected false: with clocks that may differ (replicas, or a clock
+     set back), an interceptor that holds back a request removes the
+     device. *)
+  event(Removed(k, ch, tc, fo, fn, tr)) ==> event(RevealAny);
+
+  (* The device can renew (reachability: false). *)
+  event(Accepted(k)).
+
+process
+  out(c, spk(ca));
+  ( Device | !Server | !Challenges )

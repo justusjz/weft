@@ -1,0 +1,45 @@
+(* Hand-written models of what the extraction of the enrollment decisions
+   leaves out (it replaces the extracted missingdecl.pvl, and declares the
+   same symbols). Load after hax's primitives.pvl and result.pvl, before
+   the extracted lib.pvl. Every Rust value is a bitstring.
+
+   Times are hax's literals nat_0 .. nat_16, which its comparisons decide;
+   the roles only ever use those (see roles.pvl). *)
+
+(* ------------------------------------------------------------- Literals *)
+
+const nat_32: bitstring.
+
+(* ---------------------------------------------------------- Public keys *)
+
+(* A fingerprint is a hash: equal fingerprints mean equal keys (SHA-256's
+   collision resistance). *)
+fun fp(bitstring): bitstring.
+letfun weft__weft_enroll__sign__Impl__fingerprint(pk: bitstring) = fp(pk).
+
+(* `PublicKey`'s derived `==`: equality of its fields, i.e. of the value *)
+letfun core__cmp__PartialEq__eq__unextracted_impl(a: bitstring, b: bitstring) =
+  if a = b then True() else False().
+
+(* ----------------------------------------------------------- Challenges *)
+
+(* A challenge is its time and a MAC over it (`Challenges::issue`), with the
+   key the server keeps in its database: `Challenges` is that key. *)
+fun chal(bitstring, bitstring): bitstring [data].
+fun hmac(bitstring, bitstring): bitstring.
+letfun weft__weft_enroll__server__Impl_3__mac(key: bitstring, t: bitstring) =
+  hmac(key, t).
+letfun issue(key: bitstring, now: bitstring) = chal(now, hmac(key, now)).
+
+(* the time and MAC of a challenge of the right length; others are None *)
+letfun weft__weft_enroll__server__split_challenge(c: bitstring) =
+  let Some(chal(t, m)) = c in Some(rust_primitives__hax__Tuple2__Tuple2(t, m))
+  else None().
+letfun weft__weft_enroll__server__same_mac(a: bitstring, b: bitstring) =
+  if a = b then True() else False().
+letfun core__option__Impl__as_deref(o: bitstring) = o.
+
+(* The lifetime of a challenge isn't modelled: every challenge issued
+   before `now` counts as recent. That only allows more removals (and the
+   queries are about when removals happen). *)
+letfun weft__weft_enroll__server__recent(time: bitstring, now: bitstring) = True().

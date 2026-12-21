@@ -8,6 +8,10 @@ translates the processing of the handshake messages in
 and ProVerif checks it symbolically. A change to that code changes the model,
 so the proofs follow the code, not a description of it.
 
+The enrollment protocol has an extracted model of its own, in
+`enrollment/` (see its README): whether a device can be removed without
+one of its keys leaking.
+
 ## How it works
 
 - `extract.sh` runs hax on the handshake core: `Initiator::start`,

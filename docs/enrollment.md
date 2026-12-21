@@ -497,6 +497,14 @@ copy is worthless after 5 minutes, and a request held back during a renewal is w
 renewal is through. Devices that don't send challenges can't be removed for a
 conflict anymore: their old keys are just refused.
 
+This needs the times of challenges and renewals to come from one clock that doesn't go back.
+Servers whose clocks are apart by more than the time between two of a device's requests (at
+least a minute), or a clock that's set back, let an interceptor remove the device: the device
+gets a challenge from the server ahead, the interceptor holds back its next request, the device
+renews at the server behind, and the held request has a challenge from after the renewal.
+verification/hax/enrollment proves that this is the only way, with a model extracted from the
+server's and the client's code.
+
 A device restored from a backup is such a conflict, and has to enroll again. Clients keep their
 key out of backups where they can (the Android app turns backups off); the documentation tells
 users of the `weft` command to leave its state directory out of backups, or to expect to enroll

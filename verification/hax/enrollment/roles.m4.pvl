@@ -1,0 +1,188 @@
+(* The roles for the enrollment decisions extracted from
+   crates/weft-enroll/src/server.rs (key_verdict) and src/enroll/agent.rs
+   (renews): an enrolled device that polls and renews, and a server that
+   keeps the device's record in its database. See README.md.
+
+   The attacker controls the network, including every answer that isn't a
+   bundle (they aren't signed): it decides when the device's renewal is
+   due, which challenge goes into each request (the latest from any
+   answer), and that answers are lost or replaced (e.g. by `reauth`). It
+   can reveal any of the device's keys at any time (a stolen key, or a
+   restored backup), and it chooses the server's clock for every request
+   (any time, as with replicas whose clocks differ, or a clock that's
+   set back): the server's own clock is only used for challenges and
+   renewals, and the queries say what removals then need of it.
+
+   Expanded by m4 -P (see check.sh): STEPS is how many requests the
+   device makes. *)
+m4_changequote([[, ]])
+
+free db: channel [private].
+(* the server's CA, and the key of its challenges' MACs *)
+free ca: bitstring [private].
+free challenge_key: bitstring [private].
+const server_url, algorithm, bundle_tag, reauth_answer, nokey, nofp: bitstring.
+
+(* ----------------------------------------------------------- Signatures *)
+
+fun spk(bitstring): bitstring.
+fun sign(bitstring, bitstring): bitstring.
+reduc forall sk: bitstring, m: bitstring; verify(spk(sk), m, sign(sk, m)) = True().
+
+letfun pk(sk: bitstring) = weft__weft_enroll__sign__PublicKey__PublicKey(algorithm, spk(sk)).
+
+(* A SignedRequest: one signature, or for Renew two (Request::sign). The
+   encoding is injective, so the request is its own encoding. *)
+fun signed1(bitstring, bitstring): bitstring [data].
+fun signed2(bitstring, bitstring, bitstring): bitstring [data].
+
+(* Request::verify: the signature of `key`, and for Renew that of
+   `new_key` too *)
+letfun verify_request(sr: bitstring) =
+  let signed1(req, s) = sr in
+    (let weft__weft_enroll__sign__PublicKey__PublicKey(a, vk) =
+       weft__weft_enroll__message__Request__Request__key(req) in
+     let (=True()) = verify(vk, req, s) in
+     let weft__weft_enroll__message__Body__Renew(nk) =
+       weft__weft_enroll__message__Request__Request__body(req) in
+       construct_fail()
+     else req)
+  else let signed2(req, s1, s2) = sr in
+    let weft__weft_enroll__sign__PublicKey__PublicKey(a, vk) =
+      weft__weft_enroll__message__Request__Request__key(req) in
+    let weft__weft_enroll__message__Body__Renew(
+          weft__weft_enroll__sign__PublicKey__PublicKey(a2, vk2)) =
+      weft__weft_enroll__message__Request__Request__body(req) in
+    let (=True()) = verify(vk, req, s1) in
+    let (=True()) = verify(vk2, req, s2) in
+    req.
+
+(* a bundle with a certificate for `key`, signed by the CA (the rest of
+   the bundle doesn't matter here) *)
+letfun bundle(key: bitstring) = (bundle_tag, key, sign(ca, (bundle_tag, key))).
+
+(* --------------------------------------------------------------- Events *)
+
+(* The server removed the device for a conflict: a request signed with
+   key k, with challenge c from time tc, while the device's last renewal
+   (old key's fingerprint fo, new key's fn) was at time tr. *)
+event Removed(bitstring, bitstring, nat, bitstring, bitstring, nat).
+(* The server renewed the device, from key k to key k2, at time t. *)
+event Renewed(bitstring, bitstring, nat).
+(* The device signed a request with key k as its key, with challenge c. *)
+event Signed(bitstring, bitstring).
+(* The device made a new key and started renewing: fingerprints of the
+   old key and the new one. *)
+event StartRenew(bitstring, bitstring).
+(* The device took a bundle with a certificate for its new key k. *)
+event Accepted(bitstring).
+(* One of the device's keys was revealed. *)
+event RevealAny.
+
+(* --------------------------------------------------------------- Server *)
+
+(* The device's record (`KeyRecord`), and the fingerprints of the keys it
+   replaced (`KeyUse::Replaced`): at most two, nofp for none. The device
+   renews at most STEPS times, and the attacker can only renew after
+   revealing a key. *)
+let Server =
+  in(c, (sr: bitstring, n: nat));
+  let now = native2nat(n) in
+  in(db, (rec: bitstring, r1: bitstring, r2: bitstring)) [precise];
+  let current_key = weft__weft_enroll__server__KeyRecord__KeyRecord__key(rec) in
+  let renewal = weft__weft_enroll__server__KeyRecord__KeyRecord__renewal(rec) in
+  let renewed_at = weft__weft_enroll__server__KeyRecord__KeyRecord__renewed_at(rec) in
+  let req = verify_request(sr) in
+  (let key = weft__weft_enroll__message__Request__Request__key(req) in
+   let f = fp(key) in
+   (* Op::current: unknown keys are refused *)
+   let replaced = if f = fp(current_key) then False()
+                  else if f = r1 then True() else if f = r2 then True()
+                  else construct_fail() in
+   (let verdict = weft__weft_enroll__server__key_verdict(replaced, rec, req, challenge_key, now) in
+    if verdict = weft__weft_enroll__server__KeyVerdict__Conflict() then
+      (let Some(chal(tb, mb)) = weft__weft_enroll__message__Request__Request__challenge(req) in
+       let Some(rust_primitives__hax__Tuple2__Tuple2(fo, fn)) = renewal in
+       event Removed(key, Some(chal(tb, mb)), nat2native(tb), fo, fn,
+                     nat2native(core__option__Impl__unwrap_or(renewed_at, nat_0)));
+       out(db, (weft__weft_enroll__server__KeyRecord__KeyRecord(
+                  current_key, renewal, renewed_at, True(), False()), r1, r2))
+       else out(db, (rec, r1, r2)))
+    else if verdict = weft__weft_enroll__server__KeyVerdict__Retry() then
+      out(db, (rec, r1, r2)); out(c, bundle(current_key))
+    else if verdict = weft__weft_enroll__server__KeyVerdict__Current() then
+      (* Op::renew: a new key that no device used yet, then Op::replace_key *)
+      (let weft__weft_enroll__message__Body__Renew(new_key) =
+         weft__weft_enroll__message__Request__Request__body(req) in
+       let nf = fp(new_key) in
+       if nf = fp(current_key) || nf = r1 || nf = r2 || r2 <> nofp then
+         out(db, (rec, r1, r2))
+       else
+         event Renewed(key, new_key, n);
+         out(db, (weft__weft_enroll__server__KeyRecord__KeyRecord(new_key,
+                    Some(rust_primitives__hax__Tuple2__Tuple2(f, nf)), Some(now),
+                    False(), False()),
+                  (if r1 = nofp then f else r1), (if r1 = nofp then nofp else f)));
+         out(c, bundle(new_key))
+       else
+         (* Config: the current bundle *)
+         out(db, (rec, r1, r2)); out(c, bundle(current_key)))
+    else out(db, (rec, r1, r2)))
+   else out(db, (rec, r1, r2)))
+  else out(db, (rec, r1, r2)).
+
+(* Every answer carries a challenge, from the server's time then. *)
+let Challenges =
+  in(c, n: nat);
+  out(c, issue(challenge_key, native2nat(n))).
+
+(* --------------------------------------------------------------- Device *)
+
+(* Agent::step, unrolled: each step is one request, Renew or Config as
+   `renews` decides, with whether it's due chosen by the attacker. k is
+   the current key; while `waiting`, kn is the new key that waits for its
+   certificate. *)
+m4_define([[STEP]], [[
+let SendRenew$1(k: bitstring, kn: bitstring, ch: bitstring, reauth: bitstring) =
+  new nonce: bitstring;
+  let req = weft__weft_enroll__message__Request__Request(server_url, nat_0, nonce, pk(k),
+              weft__weft_enroll__message__Body__Renew(pk(kn)), ch) in
+  event Signed(pk(k), ch);
+  out(c, signed2(req, sign(k, req), sign(kn, req)));
+  in(c, ans: bitstring) [precise];
+  let (=bundle_tag, =pk(kn), s: bitstring) = ans in
+    (if verify(spk(ca), (bundle_tag, pk(kn)), s) = True() then
+       event Accepted(pk(kn));
+       Step$2(kn, nokey, False(), False())
+     else Step$2(k, kn, True(), reauth))
+  else if ans = reauth_answer then Step$2(k, kn, True(), True())
+  else Step$2(k, kn, True(), reauth).
+
+let Step$1(k: bitstring, kn: bitstring, waiting: bitstring, reauth: bitstring) =
+  in(c, (due: bitstring, ch: bitstring)) [precise];
+  if weft__enroll__agent__renews(waiting, due, reauth) = True() then
+    (if waiting = True() then SendRenew$1(k, kn, ch, reauth)
+     else
+       new kn2: bitstring;
+       event StartRenew(fp(pk(k)), fp(pk(kn2)));
+       ( (event RevealAny; out(c, kn2)) | SendRenew$1(k, kn2, ch, reauth) ))
+  else
+    new nonce: bitstring;
+    let req = weft__weft_enroll__message__Request__Request(server_url, nat_0, nonce, pk(k),
+                weft__weft_enroll__message__Body__Config(nat_0), ch) in
+    event Signed(pk(k), ch);
+    out(c, signed1(req, sign(k, req)));
+    in(c, ans: bitstring) [precise];
+    if ans = reauth_answer then Step$2(k, kn, waiting, True())
+    else Step$2(k, kn, waiting, reauth).
+]])
+m4_define([[STEPS_FROM]], [[m4_ifelse(m4_eval($1 > 0), 1, [[STEP($1, m4_eval($1 + 1))STEPS_FROM(m4_eval($1 - 1))]])]])
+
+let Step[[]]m4_eval(STEPS + 1)(k: bitstring, kn: bitstring, waiting: bitstring, reauth: bitstring) = 0.
+STEPS_FROM(STEPS)
+
+let Device =
+  new k0: bitstring;
+  out(db, (weft__weft_enroll__server__KeyRecord__KeyRecord(pk(k0), None(), None(),
+             False(), False()), nofp, nofp));
+  ( (event RevealAny; out(c, k0)) | Step1(k0, nokey, False(), False()) ).

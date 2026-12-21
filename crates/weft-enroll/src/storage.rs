@@ -76,9 +76,9 @@ impl std::fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
-// (Weft compiles this crate as a module of its own for hax, see its
-// src/lib.rs, and uses rusqlite.)
-#[cfg(any(feature = "rusqlite", hax))]
+// (Weft also compiles this crate as a module of its own for hax, see its
+// src/lib.rs, without the server and so without rusqlite.)
+#[cfg(feature = "rusqlite")]
 impl From<rusqlite::Error> for StoreError {
     fn from(e: rusqlite::Error) -> StoreError {
         StoreError::new(e)
