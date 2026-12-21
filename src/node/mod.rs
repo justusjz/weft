@@ -36,6 +36,13 @@ pub mod logging;
     target_os = "freebsd",
     windows
 ))]
+pub mod networks;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 pub mod passphrase;
 #[cfg(any(
     target_os = "linux",

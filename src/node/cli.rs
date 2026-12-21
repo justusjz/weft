@@ -43,9 +43,14 @@ struct Cli {
     command: Command,
 }
 
-/// Which running node a command talks to.
+/// Which running node a command talks to: without any of these, the one
+/// node running (or the default local API).
 #[derive(Args)]
 struct NodeArgs {
+    /// The node's network (its configuration in /var/lib/weft/<name>, as
+    /// for `weft run --network`)
+    #[arg(long, conflicts_with_all = ["config", "local_api"], global = true)]
+    network: Option<String>,
     /// The node's configuration file, to find its local_api
     #[arg(long, conflicts_with = "local_api", global = true)]
     config: Option<PathBuf>,
@@ -54,10 +59,58 @@ struct NodeArgs {
     local_api: Option<String>,
 }
 
+/// The node a command talks to: its local API, and its configuration
+/// file, if known.
+struct Node {
+    api: String,
+    config: Option<PathBuf>,
+}
+
 impl NodeArgs {
+    fn node(self) -> io::Result<Node> {
+        use crate::node::networks;
+        let config = match (self.config, &self.network) {
+            (Some(path), _) => Some(path),
+            (None, Some(name)) => Some(networks::config(name)?),
+            (None, None) => None,
+        };
+        if let Some(api) = self.local_api {
+            return Ok(Node { api, config });
+        }
+        if let Some(path) = config {
+            let api = Config::load(&path).map_err(io::Error::other)?.local_api;
+            return Ok(Node {
+                api,
+                config: Some(path),
+            });
+        }
+        // none named: the one running, if there's only one
+        let mut running = networks::running();
+        let api = match running.len() {
+            0 => sys::api::DEFAULT.to_owned(),
+            1 => running.remove(0),
+            _ => {
+                return Err(io::Error::other(format!(
+                    "more than one node is running ({}): name one with --network or \
+                     --local-api",
+                    running.join(", ")
+                )));
+            }
+        };
+        // a network's own local API: its configuration says where its
+        // enrollment is
+        let config = networks::of_local_api(&api)
+            .filter(|name| networks::exists(name))
+            .and_then(|name| networks::config(&name).ok());
+        Ok(Node { api, config })
+    }
+}
+
+impl Node {
     /// The enrollment server, from the stored bundle: of the enrollment
-    /// `--config` names, else of the default state directory if it holds
-    /// one (with `--local-api` too: that's where `weft enroll` puts it).
+    /// the configuration names, else of the default state directory if it
+    /// holds one (where `weft enroll --state` put it before networks had
+    /// directories of their own).
     fn enrollment_server(&self) -> io::Result<Option<(PathBuf, String)>> {
         use crate::enroll::{cli::DEFAULT_STATE, state};
         let dir = match &self.config {
@@ -70,15 +123,6 @@ impl NodeArgs {
         };
         let server = state::server(&dir)?;
         Ok(Some((dir, server)))
-    }
-
-    /// The node's local API.
-    fn api(self) -> io::Result<String> {
-        Ok(match (self.local_api, self.config) {
-            (Some(name), _) => name,
-            (None, Some(path)) => Config::load(&path).map_err(io::Error::other)?.local_api,
-            (None, None) => sys::api::DEFAULT.into(),
-        })
     }
 }
 
@@ -183,8 +227,14 @@ enum Command {
     Print { file: PathBuf },
     /// Run a node
     Run {
+        /// The configuration file
+        #[arg(long, required_unless_present = "network", conflicts_with = "network")]
+        config: Option<PathBuf>,
+        /// The network: its configuration is /var/lib/weft/<name>/config.toml
+        /// (on Windows in C:\ProgramData\weft), or one made by hand in
+        /// /etc/weft/<name>/config.toml (not both)
         #[arg(long)]
-        config: PathBuf,
+        network: Option<String>,
     },
     /// The node's process, which `run` starts with the sandbox: not for
     /// starting by hand
@@ -633,14 +683,22 @@ pub fn main() -> io::Result<()> {
             );
             Ok(())
         }
-        Command::Run { config } => crate::node::daemon::run(&config),
+        Command::Run { config, network } => {
+            let config = match (config, network) {
+                (Some(path), _) => path,
+                (None, Some(name)) => crate::node::networks::config(&name)?,
+                (None, None) => unreachable!("clap requires one"),
+            };
+            crate::node::daemon::run(&config)
+        }
         Command::Node => crate::node::privsep::node::run(),
         Command::Reauth { node } => {
+            let node = node.node()?;
             let server = node.enrollment_server()?;
-            crate::enroll::cli::reauth(&node.api()?, server)
+            crate::enroll::cli::reauth(&node.api, server)
         }
         Command::Reload { node } => {
-            let response = api::request(&node.api()?, &Request::Reload)?;
+            let response = api::request(&node.node()?.api, &Request::Reload)?;
             if !response.ok {
                 return Err(io::Error::other(format!(
                     "reload failed, the node keeps its configuration: {}",
@@ -656,7 +714,7 @@ pub fn main() -> io::Result<()> {
             watch,
             section,
         } => {
-            let api = node.api()?;
+            let api = node.node()?.api;
             let ask = |request: &Request| -> io::Result<Response> {
                 match api::request(&api, request)? {
                     Response { error: Some(e), .. } => {

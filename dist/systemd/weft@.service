@@ -1,14 +1,17 @@
 # One Weft node per network, each with its own directory:
 #
-#   systemctl enable --now weft@home     # reads /etc/weft/home/config.toml
+#   systemctl enable --now weft@home     # `weft run --network home`: reads
+#                                        # /var/lib/weft/home/config.toml
+#                                        # (or, made by hand before,
+#                                        # /etc/weft/home/config.toml)
 #   systemctl reload weft@home           # `weft reload`: configuration,
 #                                        # certificates, CAs and blocklist
 #                                        # again; fails with the reason if
 #                                        # anything is wrong
 #
 # With more than one node, give each its own local API socket in its
-# config.toml, e.g. local_api = "/run/weft/home.sock": the default,
-# /run/weft/weft.sock, only works for one.
+# config.toml, e.g. local_api = "/run/weft/home.sock" (`weft enroll` does):
+# the default, /run/weft/weft.sock, only works for one.
 #
 # Weft runs as two processes: a parent, which reads the configuration and
 # its files, sets up the TUN device and sockets, and starts the node, which
@@ -24,12 +27,14 @@ Description=Weft overlay network (%i)
 Documentation=https://github.com/justusjz/weft
 After=network-online.target nss-lookup.target
 Wants=network-online.target
-ConditionPathExists=/etc/weft/%i/config.toml
+# either (`weft run` refuses both)
+ConditionPathExists=|/var/lib/weft/%i/config.toml
+ConditionPathExists=|/etc/weft/%i/config.toml
 
 [Service]
 Type=exec
-ExecStart=/usr/bin/weft run --config /etc/weft/%i/config.toml
-ExecReload=/usr/bin/weft reload --config /etc/weft/%i/config.toml
+ExecStart=/usr/bin/weft run --network %i
+ExecReload=/usr/bin/weft reload --network %i
 Restart=on-failure
 RestartSec=5s
 # SIGTERM only to the parent, which stops the node (closing its tunnels
@@ -46,9 +51,10 @@ RuntimeDirectory=weft
 RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=yes
 
-# enrolled nodes store their renewed certificates and bundles here (the
-# default of `weft enroll`); with `enrollment` elsewhere, add that
-# directory with ReadWritePaths=, or the node refuses to start
+# the networks' directories: enrolled nodes store their renewed
+# certificates and bundles here (where `weft enroll` puts them); with
+# `enrollment` elsewhere, add that directory with ReadWritePaths=, or the
+# node refuses to start
 StateDirectory=weft
 StateDirectoryMode=0700
 
