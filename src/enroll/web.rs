@@ -2,7 +2,7 @@
 //! (built and embedded by `build.rs`), its JSON API (`/admin/api/`), and
 //! signing in with a one-time link.
 //!
-//! `weft server login --name <who>` (over the admin socket, so only root
+//! `weft-server login --name <who>` (over the admin socket, so only root
 //! on the server's machine) makes a link, `<url>/admin/login#<token>`:
 //! valid once, for `LINK_LIFETIME`. The token is in the fragment, which
 //! browsers don't send, so it's in no proxy's log; the app's sign-in page
@@ -445,7 +445,7 @@ fn login(db: &mut impl Db, site: &Site, request: &Request, now: u64) -> Result<R
     let Some(name) = name else {
         return Ok(api_error(
             403,
-            "this link was used already, or it expired, or it's incomplete: run weft server \
+            "this link was used already, or it expired, or it's incomplete: run weft-server \
              login --name <your name> on the server again for a new one",
         ));
     };

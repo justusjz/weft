@@ -1,10 +1,12 @@
-# Publishing a release (see release.yml) gives its Docker image (the
-# multi-architecture index), which the release workflow pushed by digest
-# only, its tags: :1.2.3, :1.2 and :latest,
-# or for a pre-release (v1.3.0-rc1) only its version. The image is the one
-# the release names (weft-1.2.3-image.txt), and only if its build provenance
-# says this repository's release workflow built it from the release's tag.
-# Nothing is built here.
+# Publishing a release (see release.yml) gives its Docker images (the
+# client's, ghcr.io/<owner>/weft, and the enrollment server's,
+# ghcr.io/<owner>/weft-server; each a multi-architecture index), which the
+# release workflow pushed by digest only, their tags: :1.2.3, :1.2 and
+# :latest, or for a pre-release (v1.3.0-rc1) only its version. Each image is
+# the one the release names (weft-1.2.3-image.txt,
+# weft-server-1.2.3-image.txt), and only if its build provenance says this
+# repository's release workflow built it from the release's tag. Nothing is
+# built here.
 name: Publish
 
 on:
@@ -16,6 +18,13 @@ permissions: {}
 jobs:
   image:
     if: startsWith(github.event.release.tag_name, 'v')
+    strategy:
+      matrix:
+        include:
+          - name: weft
+            suffix: ""
+          - name: weft-server
+            suffix: -server
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -24,16 +33,17 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
       TAG: ${{ github.event.release.tag_name }}
-      IMAGE: ghcr.io/${{ github.repository }}
+      IMAGE: ghcr.io/${{ github.repository }}${{ matrix.suffix }}
+      NAME: ${{ matrix.name }}
     steps:
       - id: find
         run: |
           set -eu
           version="${TAG#v}"
-          gh release download "$TAG" --pattern "weft-$version-image.txt" --output image.txt
+          gh release download "$TAG" --pattern "$NAME-$version-image.txt" --output image.txt
           ref=$(cat image.txt)
           if ! printf '%s\n' "$ref" | grep -qxE "$IMAGE@sha256:[0-9a-f]{64}"; then
-            echo "weft-$version-image.txt doesn't name an image of $IMAGE: $ref" >&2
+            echo "$NAME-$version-image.txt doesn't name an image of $IMAGE: $ref" >&2
             exit 1
           fi
           echo "ref=$ref" >> "$GITHUB_OUTPUT"

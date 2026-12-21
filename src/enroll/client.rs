@@ -420,8 +420,10 @@ pub(crate) mod tests {
     use super::*;
     use crate::{
         controlplane::cert::TrustAnchor,
-        enroll::server::{Check, Context, Directory, Settings, User},
-        enroll::store::Server,
+        weft_enroll::{
+            server::{AddressRange, Check, Context, Directory, Settings, User},
+            storage::MemoryStorage,
+        },
     };
     use std::{cell::RefCell, rc::Rc};
 
@@ -430,12 +432,16 @@ pub(crate) mod tests {
     pub(crate) struct Allow;
 
     impl<T> Directory<T> for Allow {
-        fn check(&mut self, _: &T, _: &str) -> crate::enroll::store::Result<Check> {
+        fn check(&mut self, _: &T, _: &str) -> crate::weft_enroll::storage::Result<Check> {
             Ok(Check::Allowed { groups: vec![] })
         }
     }
 
-    pub(crate) type Shared = Rc<RefCell<(Server<Allow>, u64)>>;
+    /// The server, in memory: the SQLite store is only in the server's
+    /// builds (the feature `server`).
+    pub(crate) type Server = crate::weft_enroll::server::Server<Allow, MemoryStorage>;
+
+    pub(crate) type Shared = Rc<RefCell<(Server, u64)>>;
 
     /// The server itself, with its own clock.
     pub(crate) struct Direct(pub(crate) Shared);
@@ -469,9 +475,7 @@ pub(crate) mod tests {
         let settings = Settings {
             url: URL.into(),
             cas: vec![anchor],
-            networks: vec![crate::enroll::server::AddressRange::new(
-                "fd00::/64".parse().unwrap(),
-            )],
+            networks: vec![AddressRange::new("fd00::/64".parse().unwrap())],
             reserved: vec![],
             certificate_lifetime: 86400,
             bundle_lifetime: 3 * 86400,
@@ -483,8 +487,7 @@ pub(crate) mod tests {
             dns_forward: Vec::new(),
             blocked: vec![],
         };
-        let server =
-            Server::new(settings, ca, Allow, crate::enroll::store::Store::memory()).unwrap();
+        let server = Server::new(settings, ca, Allow, MemoryStorage::new()).unwrap();
         (Rc::new(RefCell::new((server, server_clock))), invite)
     }
 
@@ -575,7 +578,7 @@ pub(crate) mod tests {
             let (server, _) = &mut *shared.borrow_mut();
             server
                 .create_code(
-                    crate::enroll::server::Grant {
+                    crate::weft_enroll::server::Grant {
                         name: "printer".into(),
                         groups: vec![],
                         user: None,

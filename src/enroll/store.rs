@@ -1159,7 +1159,7 @@ impl Tx<'_> {
 /// A session of the web interface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminSession {
-    /// Who signed in (as `weft server login --name` said).
+    /// Who signed in (as `weft-server login --name` said).
     pub name: String,
     /// The token its forms carry.
     pub csrf: Vec<u8>,

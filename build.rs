@@ -1,5 +1,5 @@
-//! Builds the vendored C code (see `vendor/README.md`), and the reference
-//! server's web interface (see `web/`).
+//! Builds the vendored C code (see `vendor/README.md`), and with the feature
+//! `server` the enrollment server's web interface (see `web/`).
 
 use std::{
     env,
@@ -22,20 +22,22 @@ fn main() {
     frodo();
     hqc();
     ntruprime();
-    web();
+    // only the server (weft-server) has it: client builds need no Node.js
+    if env::var_os("CARGO_FEATURE_SERVER").is_some() {
+        web();
+    }
 }
 
-/// The reference server's web interface (`web/`, Solid and Vite): built
+/// The enrollment server's web interface (`web/`, Solid and Vite): built
 /// with npm into OUT_DIR, and listed in `web_assets.rs` for
 /// `src/enroll/web.rs` to embed. `WEFT_WEB_DIST` takes a built one instead
-/// (e.g. from CI); `WEFT_WEB=none` builds the server without it, as for
-/// Android (no server there).
+/// (e.g. from CI); `WEFT_WEB=none` builds the server without it (e.g. for
+/// its tests).
 fn web() {
     println!("cargo::rerun-if-env-changed=WEFT_WEB");
     println!("cargo::rerun-if-env-changed=WEFT_WEB_DIST");
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let android = env::var("CARGO_CFG_TARGET_OS").unwrap() == "android";
-    let dist = if android || env::var("WEFT_WEB").is_ok_and(|v| v == "none") {
+    let dist = if env::var("WEFT_WEB").is_ok_and(|v| v == "none") {
         None
     } else if let Some(dist) = env::var_os("WEFT_WEB_DIST") {
         let dist = PathBuf::from(dist);

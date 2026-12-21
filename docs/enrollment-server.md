@@ -1,10 +1,20 @@
 # The Reference Enrollment Server
 
-`weft server` is a small server for the [enrollment protocol](enrollment.md): it holds the
+`weft-server` is a small server for the [enrollment protocol](enrollment.md): it holds the
 network's online CA, enrolls devices with enrollment codes, renews their certificates, and sends
 them the network's configuration (see "Enrollment" in [configuration.md](configuration.md) for
 the device's side). It's meant for small networks, and as a reference for other servers: anyone
 can implement the protocol in their own server instead.
+
+It's a binary of its own, apart from `weft`, so that devices don't carry the server, its web
+interface and its database. Releases publish it only as an image, for Linux on x86-64 and arm64:
+`ghcr.io/justusjz/weft-server` (`/weft-server` in it; see the
+[quick start](quick-start.md)). To build it yourself, with Node.js 20.19 or later and npm for the
+web interface (see "Building" in the [README](../README.md)):
+
+```
+cargo build --release --features server --bin weft-server
+```
 
 It keeps everything in a database (SQLite), the network's settings and its CA key too, so that
 any number of servers (replicas) can share it, behind one load balancer: every request is one
@@ -29,11 +39,11 @@ interface (see "The Web Interface"):
 ```
 # the secret for the database (any text; its first line counts)
 head -c 32 /dev/urandom | base64 > /etc/weft/server.secret
-weft server run --secret-file /etc/weft/server.secret --listen '[::]:443' \
+weft-server run --secret-file /etc/weft/server.secret --listen '[::]:443' \
   --tls-certificate /etc/weft/tls/fullchain.pem --tls-key /etc/weft/tls/privkey.pem \
   --lighthouse --lighthouse-endpoint weft.example.com:4242
 # on the same machine: a link to the web interface
-weft server login --name alice
+weft-server login --name alice
 ```
 
 Until the network is set up, the server answers only its web interface, where the first page
@@ -43,7 +53,7 @@ The server makes the CA then (`mldsa65-p384`, as `weft ca` by default), and star
 network; other replicas waiting on the same database follow within seconds. The other settings
 get their defaults.
 
-Alternatively, the settings come from a configuration file, which `weft server import` takes into
+Alternatively, the settings come from a configuration file, which `weft-server import` takes into
 a new database once (its keys are below), e.g. to keep a CA made with `weft ca`, or for settings
 the web interface doesn't have yet (lighthouses and relays of your own, `[hosts]`, `extra_cas`,
 `[oidc]`, `[[dns.forward]]`):
@@ -53,8 +63,8 @@ the web interface doesn't have yet (lighthouses and relays of your own, `[hosts]
 weft ca --name "example online CA" --out ca
 # the secret for the database (any text; its first line counts)
 head -c 32 /dev/urandom | base64 > /etc/weft/server.secret
-weft server import --config server.toml --secret-file /etc/weft/server.secret
-weft server run --secret-file /etc/weft/server.secret --listen '[::]:443' \
+weft-server import --config server.toml --secret-file /etc/weft/server.secret
+weft-server run --secret-file /etc/weft/server.secret --listen '[::]:443' \
   --tls-certificate /etc/weft/tls/fullchain.pem --tls-key /etc/weft/tls/privkey.pem \
   --lighthouse --lighthouse-endpoint weft.example.com:4242
 ```
@@ -87,7 +97,7 @@ lighthouses = ["fd00::1"]
 "fd00::1" = ["lighthouse.example.com:4242"]
 ```
 
-### Options of `weft server run`
+### Options of `weft-server run`
 
 Each option can also be an environment variable, e.g. `WEFT_SERVER_SECRET_FILE` for
 `--secret-file` (for switches, `true` or `false`).
@@ -100,15 +110,15 @@ Each option can also be an environment variable, e.g. `WEFT_SERVER_SECRET_FILE` 
 | `--listen` | `[::]:8080` | TCP address and port for HTTP(S) |
 | `--tls-certificate`, `--tls-key` | none | The TLS certificate chain and key (PEM), e.g. from Let's Encrypt; TLS 1.3 only. Without them, plain HTTP: only behind a reverse proxy that does TLS |
 | `--forwarded` | off | Take the client's address from `X-Forwarded-For` (only behind a reverse proxy that sets it): for the audit log |
-| `--admin` | `/run/weft/server.sock`, on macOS `/var/run/weft/server.sock`, on Windows `\\.\pipe\weft-server` | The admin socket (named pipe), for `weft server code`, `invite`, `devices`, `remove` and `audit` (which take `--admin` too) |
+| `--admin` | `/run/weft/server.sock`, on macOS `/var/run/weft/server.sock`, on Windows `\\.\pipe\weft-server` | The admin socket (named pipe), for `weft-server code`, `invite`, `devices`, `remove` and `audit` (which take `--admin` too) |
 | `--lighthouse` and `--lighthouse-...` | off | This replica's own lighthouse, see below |
 
 ### Importing a Configuration
 
-`weft server import --config <file>` (with `--secret-file`, and `--state` or `--database` as for
+`weft-server import --config <file>` (with `--secret-file`, and `--state` or `--database` as for
 `run`) takes a configuration file into a new database: it refuses one that has a configuration
 already. The settings are read at a replica's start; changes need a restart (devices get them
-with their next bundle). Keys of the file that are options of `weft server run` now (`listen`,
+with their next bundle). Keys of the file that are options of `weft-server run` now (`listen`,
 `tls_certificate`, `tls_key`, `forwarded`, `admin`, `[lighthouse]`) aren't imported: `import`
 prints them as options. With the key `state` (a server of v0.2.x), `import` also takes that
 directory's state files into the database: its devices, enrollment codes, users and audit log
@@ -137,7 +147,7 @@ Durations are numbers with `s`, `m`, `h` or `d`, e.g. `90d` or `1h30m`.
 ## Enrolling Devices
 
 ```
-weft server code --name phone --groups staff
+weft-server code --name phone --groups staff
 ```
 
 prints an invite with a new enrollment code, valid for 7 days (`--valid-for`, up to 30 days), for one device.
@@ -147,42 +157,42 @@ enroll` with it.
 With `[oidc]` (see below), users can sign in instead:
 
 ```
-weft server invite
+weft-server invite
 ```
 
 prints the invite without a code, the same for everyone. `weft enroll` with it shows a link; the
 user signs in with the identity provider in a browser, and gets a code on the server's page to type
 into `weft enroll`. The page names the device, its platform and address, and the time: so that
-nobody signs in for someone else's device. The device belongs to the user (in `weft server
+nobody signs in for someone else's device. The device belongs to the user (in `weft-server
 devices` and the audit log), and gets the user's groups from the provider (only those in
 `groups`).
 
 ```
-weft server devices
-weft server remove phone
+weft-server devices
+weft-server remove phone
 ```
 
 list the devices, and remove one, by name or ID. A removed device learns that at its next poll,
 deletes its keys and stops; its keys go on every other device's blocklist with their next bundle.
 
-`weft server login --name <you>` prints a link to the web interface (see "The Web Interface").
+`weft-server login --name <you>` prints a link to the web interface (see "The Web Interface").
 
 The admin commands talk to the running server through the admin socket (`--admin` or
-`WEFT_SERVER_ADMIN`, as for `weft server run`). Only root can use it. `weft server audit` prints
+`WEFT_SERVER_ADMIN`, as for `weft-server run`). Only root can use it. `weft-server audit` prints
 the last entries of the audit log (`--last`, default 100).
 
 ## The Web Interface
 
 The server has a web interface at `<url>/admin/`: it sets the network up, and then shows its
 devices (removes them, and changes the groups of those enrolled with codes), makes invites with
-enrollment codes (valid for up to 30 days, as with `weft server code`), and shows the audit log.
+enrollment codes (valid for up to 30 days, as with `weft-server code`), and shows the audit log.
 A device with new groups renews at its next poll, for a certificate with them, and its old key is
 blocked a poll interval after the change (see "Changing Groups" in [enrollment.md](enrollment.md));
 the groups of users' devices come from the identity provider. It's a small app (in `web/`, built into the binary), which talks to the server's
 JSON API under `/admin/api/`. Signing in takes a link from the server's own machine:
 
 ```
-weft server login --name alice
+weft-server login --name alice
 ```
 
 prints `https://weft.example.com/admin/login#...`, valid once, for 15 minutes (before the network
@@ -192,7 +202,7 @@ after `#`, which browsers don't send, so it shows up in no proxy's log; the app 
 server (`/admin/api/login`) when the button is pressed, so a chat app's link preview doesn't use
 it up. The name is for
 the audit log, which records each link, sign-in and sign-out. With the quick start's compose
-file, `docker compose exec weft /weft server login --name alice`.
+file, `docker compose exec weft /weft-server login --name alice`.
 
 A sign-in starts a session: a cookie (`HttpOnly`, `SameSite=Strict`, and with TLS or behind a
 reverse proxy (`--forwarded`) `Secure`, named `__Host-weft-admin`), which ends after 2 hours
@@ -247,8 +257,8 @@ Devices enrolled with a code have no user: they aren't checked, and can't sign i
 
 ## The Server's Own Lighthouse
 
-With `--lighthouse`, the server runs the network's lighthouse itself: as a child process, `weft
-run` with a configuration the server writes (`lighthouse.toml` in the state directory, with its
+With `--lighthouse`, the server runs the network's lighthouse itself: as a child process,
+`weft-server lighthouse`, the same node as `weft run`, with a configuration the server writes (`lighthouse.toml` in the state directory, with its
 key in `lighthouse.key`; changes to them are overwritten). The lighthouse is a device of the
 server's, called `lighthouse`, with the first free address in each of the `networks` (usually
 the first one, e.g. `fd00::1`) and no groups. Devices get it in their bundles as a lighthouse
@@ -261,11 +271,11 @@ each certificate's lifetime (`certificate_lifetime`), it makes a new key, and th
 reloads; so it does when the blocklist changes (e.g. a device was removed). The server refuses
 the protocol's requests with the lighthouse's keys. If the lighthouse stops, the server starts
 it again, after a second at first, then waiting up to a minute. When the server stops (SIGINT or
-SIGTERM), it stops the lighthouse first. `weft server remove` can't remove the lighthouse:
+SIGTERM), it stops the lighthouse first. `weft-server remove` can't remove the lighthouse:
 a start without `--lighthouse` removes it, like any device.
 
 ```
-weft server run --secret-file /etc/weft/server.secret --lighthouse --lighthouse-endpoint weft.example.com:4242
+weft-server run --secret-file /etc/weft/server.secret --lighthouse --lighthouse-endpoint weft.example.com:4242
 ```
 
 | Option | Default | Meaning |
@@ -296,7 +306,7 @@ The server keeps everything in a database, `server.db` (SQLite) in the state dir
 `--database` says otherwise: the network's settings, the CA's certificate and its key (encrypted,
 see "Setting Up"), devices, enrollment codes and enrollments in progress, users signed in with OIDC (with their refresh
 tokens, encrypted) and sign-ins in progress, and the audit log of what happened (enrollments,
-sign-ins, removals, conflicts), which `weft server audit` shows. Every request is one transaction,
+sign-ins, removals, conflicts), which `weft-server audit` shows. Every request is one transaction,
 written to disk before the answer goes out. Back up the database, and the secret file
 separately (SQLite's `.backup` or `VACUUM INTO` copies the database while the server runs);
 without them, devices can't renew, and have to enroll again.

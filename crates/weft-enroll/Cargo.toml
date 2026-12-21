@@ -1,5 +1,5 @@
 # Weft's enrollment protocol as a library, for enrollment servers other
-# than the reference one (`weft server`): the messages, certificates,
+# than the reference one (`weft-server`): the messages, certificates,
 # signatures and the server's state machine, without HTTP, storage or
 # sign-in (see README.md). Weft itself uses it too. Not on crates.io:
 # depend on it through git, pinned to a revision; the API isn't stable.

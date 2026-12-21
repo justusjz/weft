@@ -7,7 +7,10 @@
 # openssl for the test TLS certificates:
 #
 #   cargo build --release
+#   cargo build --release --features server --bin weft-server
 #   unshare -Urn scripts/e2e/enroll.sh target/release/weft
+#
+# The server is the weft-server next to weft, or $SERVER_BIN.
 #
 # SCENARIO picks what happens once the device runs:
 #   basic   pings both ways (the default)
@@ -39,6 +42,7 @@
 # device without the sandbox.
 set -e
 BIN=$(realpath "$1")
+SERVER_BIN=$(realpath "${SERVER_BIN:-$(dirname "$BIN")/weft-server}")
 DIR=$(dirname "$(realpath "$0")")
 SCENARIO=${SCENARIO:-basic}
 WORK=$(mktemp -d)
@@ -198,7 +202,7 @@ fi
 # the secret
 head -c 32 /dev/urandom | base64 > secret
 if [ "$SCENARIO" != setup ]; then
-  "$BIN" server import --config server.toml --state "$WORK/server" --secret-file "$WORK/secret"
+  "$SERVER_BIN" import --config server.toml --state "$WORK/server" --secret-file "$WORK/secret"
 fi
 export WEFT_SERVER_ADMIN="$WORK/server.sock"
 LIGHTHOUSE=
@@ -209,7 +213,7 @@ fi
 server() {
   # a subshell (&) of its own: exec, so that $! is the server
   # shellcheck disable=SC2086
-  exec "$BIN" server run --state "$WORK/server" --secret-file "$WORK/secret" \
+  exec "$SERVER_BIN" run --state "$WORK/server" --secret-file "$WORK/secret" \
     --listen 10.9.0.1:8443 --tls-certificate "$WORK/tls.pem" --tls-key "$WORK/tls.key" \
     $LIGHTHOUSE
 }
@@ -236,7 +240,7 @@ if [ "$SCENARIO" = setup ]; then
   # without the server's address (which it doesn't know yet), a session,
   # and the setup, with the session's CSRF token
   ORIGIN="https://$HOST:8443"
-  LINK=$("$BIN" server login --name e2e-setup 2>/dev/null)
+  LINK=$("$SERVER_BIN" login --name e2e-setup 2>/dev/null)
   case $LINK in /admin/login#?*) ;; *) fail "not a link before the setup: $LINK" ;; esac
   curl -s --cacert tls-ca.pem -D setup.head -o /dev/null -H "Origin: $ORIGIN" \
     -H "Content-Type: application/json" --data "{\"token\": \"${LINK#*#}\"}" \
@@ -259,7 +263,7 @@ if [ "$SCENARIO" = setup ]; then
   [ "$(cat setup.json)" = "{}" ] || fail "the setup failed: $(cat setup.json)"
   for i in $(seq 1 100); do grep -q "serving its network" server.log && break; sleep 0.1; done
   grep -q "serving its network" server.log || fail "the server didn't start serving: $(cat server.log)"
-  "$BIN" server audit | grep -q 'e2e-setup set the network up: CA "e2e network"' ||
+  "$SERVER_BIN" audit | grep -q 'e2e-setup set the network up: CA "e2e network"' ||
     fail "the setup isn't in the audit log"
   # the session goes on
   curl -s --cacert tls-ca.pem -H "Cookie: $COOKIE" "$ORIGIN/admin/api/session" |
@@ -277,11 +281,11 @@ browse() {
   echo "$CODE" >&"$2"
 }
 
-INVITE=$("$BIN" server code --name phone --groups staff)
+INVITE=$("$SERVER_BIN" code --name phone --groups staff)
 echo "invite: $INVITE"
 if [ "$SCENARIO" = oidc ]; then
   # signing in instead of the code
-  INVITE=$("$BIN" server invite)
+  INVITE=$("$SERVER_BIN" invite)
   echo "invite: $INVITE"
   mkfifo code.fifo
   exec 3<>code.fifo
@@ -299,13 +303,13 @@ fi
 if [ -n "$BUILTIN" ]; then
   # a second device, in namespace C
   sed -e "s|$WORK/dev\"|$WORK/dev2\"|; s|dev.sock|dev2.sock|" dev.toml > dev2.toml
-  "$BIN" server code --name laptop | inc "$BIN" enroll --state "$WORK/dev2" --yes
+  "$SERVER_BIN" code --name laptop | inc "$BIN" enroll --state "$WORK/dev2" --yes
 fi
-"$BIN" server devices
+"$SERVER_BIN" devices
 
 # the web interface: a one-time link signs in (the token in its fragment,
 # which the page's form sends), the cookie keeps the session
-LINK=$("$BIN" server login --name e2e-admin)
+LINK=$("$SERVER_BIN" login --name e2e-admin)
 ORIGIN=${LINK%%/admin/*}
 TOKEN=${LINK#*#}
 curl -s --cacert tls-ca.pem "${LINK%%#*}" | grep -q '<div id="root">' || fail "no sign-in page"
@@ -318,14 +322,14 @@ curl -s --cacert tls-ca.pem -H "Cookie: $COOKIE" "$ORIGIN/admin/api/session" | g
 curl -s --cacert tls-ca.pem -o /dev/null -w '%{http_code}' -H "Origin: $ORIGIN" \
   -H "Content-Type: application/json" --data "{\"token\": \"$TOKEN\"}" "$ORIGIN/admin/api/login" |
   grep -q 403 || fail "a link worked twice"
-"$BIN" server audit | grep -q "e2e-admin signed in to the web interface" || fail "no audit entry"
+"$SERVER_BIN" audit | grep -q "e2e-admin signed in to the web interface" || fail "no audit entry"
 
 if [ -n "$SERVER_NAME" ]; then
   # from here on, the name only resolves through DNS
   umount /etc/hosts /etc/nsswitch.conf
 fi
 
-audit() { "$BIN" server audit; }
+audit() { "$SERVER_BIN" audit; }
 serial() { "$BIN" print "$WORK/dev/bundle" | awk '/serial:/ {print $2}'; }
 pings() {
   if [ -n "$BUILTIN" ]; then
@@ -429,7 +433,7 @@ case $SCENARIO in
     ;;
   builtin)
     audit | grep -q "new device lighthouse" || fail "no lighthouse device"
-    "$BIN" server remove lighthouse 2>remove.out &&
+    "$SERVER_BIN" remove lighthouse 2>remove.out &&
       fail "the lighthouse could be removed"
     grep -q "own lighthouse" remove.out || fail "removing the lighthouse: $(cat remove.out)"
     KEY=$(cat server/lighthouse.key)
@@ -447,7 +451,7 @@ case $SCENARIO in
     pings "after the lighthouse's renewal"
     ;;
   remove)
-    ID=$("$BIN" server devices | awk '{print $1}')
+    ID=$("$SERVER_BIN" devices | awk '{print $1}')
     # first new groups, from the web interface: the device renews at its
     # next poll (within a minute), with them in its certificate
     CSRF=$(curl -s --cacert tls-ca.pem -H "Cookie: $COOKIE" "$ORIGIN/admin/api/session" |
@@ -465,7 +469,7 @@ case $SCENARIO in
       fail "the group change isn't in the audit log"
     sleep 1
     pings "after the new groups"
-    "$BIN" server remove "$ID"
+    "$SERVER_BIN" remove "$ID"
     # the next poll comes within a minute (plus up to 10%)
     for i in $(seq 1 90); do kill -0 $DEV 2>/dev/null || break; sleep 1; done
     if kill -0 $DEV 2>/dev/null; then

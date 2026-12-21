@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Screenshots of the enrollment server's web interface, for checking it by
-// eye: signs in with a link from `weft server login`, and goes through
+// eye: signs in with a link from `weft-server login`, and goes through
 // pages with headless Chromium (DevTools protocol; Node 22+ for its
 // WebSocket). Fails on console errors, e.g. from the Content-Security-
 // Policy.

@@ -1,4 +1,4 @@
-//! The reference server (`weft server`): the protocol's server side for
+//! The reference server (`weft-server`): the protocol's server side for
 //! one network, with its online CA, its state in one file, HTTP(S), and
 //! admin commands over a local socket (enrollment codes, devices,
 //! removal). Signing users in comes with OIDC (see `oidc`); without it,
@@ -63,7 +63,7 @@ const SIGN_IN_LIFETIME: u64 = 600;
 /// How often the server looks for users to check with the provider.
 const CHECK_TICK: Duration = Duration::from_secs(60);
 
-/// How `weft server run` runs (its command-line options): what only
+/// How `weft-server run` runs (its command-line options): what only
 /// matters to this replica. The network's settings are in the database.
 pub struct RunOptions {
     /// The replica's own directory: the database (unless `database`),
@@ -145,7 +145,7 @@ pub fn import(
     }
     if !options.is_empty() {
         crate::util::text::safe_println!(
-            "these are options of weft server run now: {}",
+            "these are options of weft-server run now: {}",
             options.join(" ")
         );
     }
@@ -347,7 +347,7 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
         .is_none()
     {
         log::info!(
-            "no one has signed in to the web interface yet: weft server login --name <you> \
+            "no one has signed in to the web interface yet: weft-server login --name <you> \
              prints a link"
         );
     }
@@ -460,7 +460,7 @@ impl Waiting<'_> {
             return Ok(true);
         }
         log::info!(
-            "the network isn't set up yet: weft server login --name <you> prints a link to the \
+            "the network isn't set up yet: weft-server login --name <you> prints a link to the \
              web interface, which sets it up"
         );
         let site = web::Site {
@@ -490,7 +490,7 @@ impl Waiting<'_> {
                     let response = match request {
                         AdminRequest::Login { name } => login(store, "", &name),
                         _ => AdminResponse::error(
-                            "the network isn't set up yet: weft server login --name <you> prints \
+                            "the network isn't set up yet: weft-server login --name <you> prints \
                              a link to the web interface, which sets it up",
                         ),
                     };
@@ -932,7 +932,7 @@ fn administer(
         AdminRequest::Invite => {
             if !signs_in {
                 return AdminResponse::error(
-                    "without [oidc], devices enroll with codes only: use weft server code",
+                    "without [oidc], devices enroll with codes only: use weft-server code",
                 );
             }
             let invite = Invite {

@@ -5,19 +5,23 @@
 //! - `message`: the messages, their encoding and their checks (from the
 //!   weft-enroll crate, crates/weft-enroll).
 //! - `server`: the server side, without HTTP (also from weft-enroll).
-//! - `store`: its database in SQLite (not on Android).
-//! - `settings`: the reference server's configuration in it.
-//! - `seal`: the secrets in it.
-//! - `legacy`: the state files of servers before it, for the import.
 //! - `client`: the device side, over any transport.
 //! - `state`: an enrolled device's files.
 //! - `https`: the client's transport.
-//! - `http`: the reference server's HTTP (not on Android).
-//! - `reference`: the reference server, `weft server` (not on Android).
-//! - `lighthouse`: its own lighthouse, a child process (not on Android).
+//! - `cli`: `weft enroll` and `weft reauth`.
+//!
+//! The reference server, the `weft-server` binary, only with the feature
+//! `server` (see Cargo.toml), so that clients don't carry it:
+//! - `store`: its database in SQLite.
+//! - `settings`: its configuration in it.
+//! - `seal`: the secrets in it.
+//! - `legacy`: the state files of servers before it, for the import.
+//! - `http`: its HTTP.
+//! - `reference`: the server itself.
+//! - `lighthouse`: its own lighthouse, a child process.
 //! - `oidc`, `users`: its sign-in with OpenID Connect, and its users.
 //! - `web`: its web interface.
-//! - `cli`: `weft enroll` and `weft server`.
+//! - `server_cli`: its command line, `weft-server`.
 //! - `agent`: the enrolled node's thread that polls and renews.
 //! - `embedded`: enrollment for apps that store the state themselves
 //!   (Android).
@@ -27,28 +31,30 @@ pub mod agent;
 pub mod cli;
 pub mod client;
 pub mod embedded;
-#[cfg(not(target_os = "android"))]
+#[cfg(feature = "server")]
 pub mod http;
 pub mod https;
-#[cfg(not(target_os = "android"))]
+#[cfg(feature = "server")]
 pub mod legacy;
-#[cfg(not(target_os = "android"))]
+#[cfg(feature = "server")]
 pub mod lighthouse;
 pub use crate::weft_enroll::message;
-#[cfg(not(target_os = "android"))]
+#[cfg(feature = "server")]
 pub mod oidc;
-#[cfg(not(target_os = "android"))]
+#[cfg(feature = "server")]
 pub mod reference;
-#[cfg(not(target_os = "android"))]
+#[cfg(feature = "server")]
 pub mod seal;
-#[cfg(not(target_os = "android"))]
+#[cfg(feature = "server")]
 pub use crate::weft_enroll::server;
-#[cfg(not(target_os = "android"))]
+#[cfg(feature = "server")]
+pub mod server_cli;
+#[cfg(feature = "server")]
 pub mod settings;
 pub mod state;
-#[cfg(not(target_os = "android"))]
+#[cfg(feature = "server")]
 pub mod store;
-#[cfg(not(target_os = "android"))]
+#[cfg(feature = "server")]
 pub mod users;
-#[cfg(not(target_os = "android"))]
+#[cfg(feature = "server")]
 pub mod web;

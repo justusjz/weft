@@ -1,7 +1,7 @@
 # weft-enroll
 
 Weft's enrollment protocol ([docs/enrollment.md](../../docs/enrollment.md)) as a library, for
-enrollment servers other than the reference one (`weft server`): the messages, certificates and
+enrollment servers other than the reference one (`weft-server`): the messages, certificates and
 signatures, and the server's state machine. Weft's own server and clients use it too.
 
 What it doesn't do is up to the server that uses it:

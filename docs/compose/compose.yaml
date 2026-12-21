@@ -8,7 +8,7 @@
 #   2. Make the secret that encrypts the CA key in the database:
 #        (umask 077; head -c 32 /dev/urandom | base64 > server.secret)
 #   3. docker compose up -d
-#   4. docker compose exec weft /weft server login --name <you>
+#   4. docker compose exec weft /weft-server login --name <you>
 #      and open the path it prints at https://<your domain>.
 #
 # The options are in the environment; see
@@ -16,8 +16,8 @@
 
 services:
   weft:
-    image: ghcr.io/justusjz/weft:0.3
-    command: ["server", "run"]
+    image: ghcr.io/justusjz/weft-server:0.3
+    command: ["run"]
     restart: unless-stopped
     environment:
       WEFT_SERVER_SECRET_FILE: /run/secrets/server.secret

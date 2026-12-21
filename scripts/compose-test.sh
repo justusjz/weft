@@ -3,19 +3,21 @@
 # podman compose: the server and Caddy as the file has them, with a locally
 # built image, Caddy's own CA instead of Let's Encrypt, and port 8443
 # instead of 80/443 (rootless). The network is set up through Caddy as in
-# a browser (curl), two devices (busybox with the image's binary) enroll
-# with invites from the web interface, and ping each other: they find each
-# other through the lighthouse in the server's container (which runs only
-# with its sandbox).
+# a browser (curl), two devices (busybox with the client image's binary)
+# enroll with invites from the web interface, and ping each other: they
+# find each other through the lighthouse in the server's container (which
+# runs only with its sandbox).
 #
-#   podman build -t localhost/weft:compose-test .
+#   podman build --target server -t localhost/weft-server:compose-test .
+#   podman build --target client -t localhost/weft:compose-test .
 #   scripts/compose-test.sh
 #
 # Leaves nothing behind (compose down -v), unless KEEP=1.
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-IMAGE=${IMAGE:-localhost/weft:compose-test}
+IMAGE=${IMAGE:-localhost/weft-server:compose-test}
+CLIENT_IMAGE=${CLIENT_IMAGE:-localhost/weft:compose-test}
 WORK=$(mktemp -d /tmp/weft-compose.XXXXXX)
 PROJECT=weft-compose-test
 cd "$WORK"
@@ -37,13 +39,13 @@ trap cleanup EXIT
 # devices reach the lighthouse inside the compose network
 sed -e "s|weft.example.com:4242|weft:4242|" \
   -e "s|\"weft.example.com\"|\"weft.test:8443\", \"--internal-certs\"|" \
-  -e "s|ghcr.io/justusjz/weft:.*|$IMAGE|" \
+  -e "s|ghcr.io/justusjz/weft-server:.*|$IMAGE|" \
   -e '/"80:80"/d; s|"443:443"|"8443:8443"|; /"443:443\/udp"/d' \
   "$ROOT/docs/compose/compose.yaml" > compose.yaml
 grep -q 8443 compose.yaml && ! grep -v "^ *#" compose.yaml | grep -q example.com || fail "the compose file changed shape"
 
 podman build -q -t localhost/weft:compose-device -f - . >/dev/null <<EOF
-FROM $IMAGE AS weft
+FROM $CLIENT_IMAGE AS weft
 FROM docker.io/library/busybox
 COPY --from=weft /weft /weft
 EOF
@@ -77,7 +79,7 @@ compose up -d >/dev/null || fail "compose up"
 
 # the server derives its data key first (Argon2)
 for i in $(seq 1 100); do
-  LINK=$(podman compose -p $PROJECT exec -T weft /weft server login --name compose-admin 2>/dev/null) && break
+  LINK=$(podman compose -p $PROJECT exec -T weft /weft-server login --name compose-admin 2>/dev/null) && break
   sleep 0.3
 done
 case ${LINK:-} in /admin/login#?*) ;; *) fail "no sign-in link: ${LINK:-}" ;; esac
@@ -114,7 +116,7 @@ for i in $(seq 1 100); do
 done
 compose logs weft 2>&1 | grep -q "serving its network" || fail "the server doesn't serve the network"
 # the client's address, from Caddy's X-Forwarded-For, not Caddy's own
-compose exec -T weft /weft server audit | grep -q "compose-admin signed in" || fail "no audit entry"
+compose exec -T weft /weft-server audit | grep -q "compose-admin signed in" || fail "no audit entry"
 
 for d in a b; do
   INVITE=$(post codes "{\"name\": \"dev-$d\", \"valid_for\": 3600}" | sed 's/.*"invite":"\([^"]*\)".*/\1/')
@@ -131,7 +133,7 @@ proto = "icmp"
 CONF
   podman exec -d ${PROJECT}_${d}_1 /weft run --config /dev.toml
 done
-compose exec -T weft /weft server devices
+compose exec -T weft /weft-server devices
 
 for i in $(seq 1 30); do
   compose exec -T a ping -6 -c 1 -W 1 fd00::3 >/dev/null 2>&1 && break

@@ -31,7 +31,7 @@ export default function Login(props: { done: () => void }) {
         when={token}
         fallback={
           <p>
-            This link is incomplete. Run <code>weft server login --name &lt;your name&gt;</code>{" "}
+            This link is incomplete. Run <code>weft-server login --name &lt;your name&gt;</code>{" "}
             on the server for a new one.
           </p>
         }

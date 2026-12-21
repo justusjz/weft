@@ -1,6 +1,6 @@
 //! The state of servers from before the database (v0.2.x): `server.state`
 //! (devices and enrollment codes), `users.state` (users signed in with
-//! OIDC) and `audit.log` in the old state directory, for `weft server
+//! OIDC) and `audit.log` in the old state directory, for `weft-server
 //! import` to take into a new database once. Nothing else reads them.
 
 use std::{io, path::Path};

@@ -64,7 +64,7 @@ pub const DEFAULT_LOCAL_API: &str = if cfg!(windows) {
     "/run/weft/server-lighthouse.sock"
 };
 
-/// A replica's lighthouse (`weft server run --lighthouse ...`).
+/// A replica's lighthouse (`weft-server run --lighthouse ...`).
 #[derive(Debug)]
 pub struct LighthouseConfig {
     /// UDP address and port to listen on.
@@ -256,7 +256,7 @@ impl Lighthouse {
         };
         let text = toml::to_string(&config).map_err(io::Error::other)?;
         Ok(format!(
-            "# Written by the enrollment server (weft server run): changes are overwritten.\n{text}"
+            "# Written by the enrollment server (weft-server run): changes are overwritten.\n{text}"
         ))
     }
 
@@ -303,7 +303,7 @@ fn supervise(exe: &Path, config: &Path, local_api: &str, reloads: &Receiver<()>)
     loop {
         if child.is_none() && Instant::now() >= next_start {
             match Command::new(exe)
-                .arg("run")
+                .arg("lighthouse")
                 .arg("--config")
                 .arg(config)
                 .spawn()

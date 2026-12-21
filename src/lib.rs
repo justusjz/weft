@@ -1,4 +1,5 @@
-//! Weft as a library, for its binary (`src/main.rs`), the Android app's
+//! Weft as a library, for its binaries (`src/main.rs`, and with the feature
+//! `server` `src/bin/weft-server.rs`), the Android app's
 //! JNI bridge (`android/native`) and, with `cfg(fuzzing)` (set by
 //! cargo-fuzz), the fuzz targets in `fuzz/`. The modules stay private and
 //! only what these need is exported, so that the compiler still warns
@@ -66,6 +67,12 @@ pub use enroll::embedded as enrollment;
 ))]
 pub fn run() -> std::io::Result<()> {
     node::cli::main()
+}
+
+/// Run the command line interface of the enrollment server, `weft-server`.
+#[cfg(feature = "server")]
+pub fn run_server() -> std::io::Result<()> {
+    enroll::server_cli::main()
 }
 
 /// An error of `run`, as shown on the terminal: it may hold text from the

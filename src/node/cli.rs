@@ -225,8 +225,6 @@ enum Command {
     },
     /// Enroll this device in a network, with an invite from its server
     Enroll(crate::enroll::cli::EnrollArgs),
-    /// The enrollment protocol's reference server
-    Server(crate::enroll::cli::ServerArgs),
     /// Show the version and platform, with the logo on a terminal (for
     /// scripts: `weft --version`)
     Version,
@@ -778,7 +776,6 @@ pub fn main() -> io::Result<()> {
             Ok(())
         }
         Command::Enroll(args) => crate::enroll::cli::enroll(args),
-        Command::Server(args) => crate::enroll::cli::server(args),
         Command::Version => {
             let style = if !io::IsTerminal::is_terminal(&io::stdout()) {
                 Style::Plain

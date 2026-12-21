@@ -25,7 +25,7 @@ function SignedOut() {
     <main class="narrow">
       <h1>Not signed in</h1>
       <p>
-        To sign in, run <code>weft server login --name &lt;your name&gt;</code> on the server,
+        To sign in, run <code>weft-server login --name &lt;your name&gt;</code> on the server,
         and open the link it prints.
       </p>
     </main>

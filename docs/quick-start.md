@@ -45,7 +45,7 @@ all of them.
 Sign in to the web interface with a one-time link, made on the server's machine:
 
 ```
-docker compose exec weft /weft server login --name alice
+docker compose exec weft /weft-server login --name alice
 ```
 
 It prints a path, `/admin/login#...` (before the setup, the server doesn't know its domain yet):
@@ -101,5 +101,5 @@ shows the audit log.
 docker compose pull && docker compose up -d
 ```
 
-The compose file names a minor version (`ghcr.io/justusjz/weft:0.3`): it gets its fixes, not the
+The compose file names a minor version (`ghcr.io/justusjz/weft-server:0.3`): it gets its fixes, not the
 next breaking release. For that, read the release notes first, then change the tag.

@@ -30,11 +30,18 @@ An entry leaves this list when a release makes the change; the release notes say
 
 ## Enrollment Server
 
-- **The reference server keeps its state in a database (already on `main`).** `weft server run`
+- **The enrollment server is a binary and an image of its own (already on `main`).** `weft
+  server ...` becomes `weft-server ...` (`weft-server run`, `login`, `code`, ...), with the same
+  options and environment variables. The `weft` binary and image no longer contain it (nor its
+  web interface and SQLite); the server's image is `ghcr.io/justusjz/weft-server` (Linux, x86-64
+  and arm64), with `/weft-server` as its entry point and `run` as its command, and the same state
+  directory, `/var/lib/weft-server`. A compose file changes `image:` to the new image and
+  `command:` to `["run"]` (see [the compose file](compose/compose.yaml)); devices see no change.
+- **The reference server keeps its state in a database (already on `main`).** `weft-server run`
   no longer reads `server.toml` or the state files (`server.state`, `users.state`, `audit.log`):
   the network's settings, the CA and its key (encrypted with `--secret-file`), the devices, users
   and the audit log live in SQLite, and what's about one server is a command-line option (see
-  [enrollment-server.md](enrollment-server.md)). Upgrading takes one `weft server import --config
+  [enrollment-server.md](enrollment-server.md)). Upgrading takes one `weft-server import --config
   server.toml --secret-file <file>`, which also takes the old state files from the configuration's
   `state` directory, and the old configuration's local keys as options. Devices see no change.
 

@@ -12,6 +12,12 @@ publish = false
 members = [".", "crates/weft-enroll"]
 default-members = [".", "crates/weft-enroll"]
 
+# The enrollment server, built with --features server (see [features]).
+[[bin]]
+name = "weft-server"
+path = "src/bin/weft-server.rs"
+required-features = ["server"]
+
 [workspace.package]
 version = "0.2.4"
 
@@ -25,7 +31,7 @@ base64 = "0.23.1"
 crossbeam-channel = "0.5.17"
 crossbeam-queue = "0.3.14"
 crossbeam-utils = "0.8.23"
-# HTTP heads: the enrollment reference server, and WebSocket connections
+# HTTP heads: WebSocket connections, and the enrollment server
 httparse = "1.10.1"
 log = { version = "0.4.35", features = ["kv", "std"] }
 papaya = "0.2.5"
@@ -59,9 +65,8 @@ clap = { version = "4.6.10", default-features = false, features = ["std", "deriv
 serde_json = "1.0.157"
 # the enrollment protocol: the system's root certificates
 rustls-native-certs = "0.8.5"
-rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
-# the enrollment server's SQLite store: rusqlite's errors as StoreError
-weft-enroll = { path = "crates/weft-enroll", features = ["rusqlite"] }
+# the enrollment server's SQLite store (feature server)
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"], optional = true }
 
 # Signals: on Linux, macOS and FreeBSD
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))'.dependencies]
@@ -86,6 +91,12 @@ undocumented_unsafe_blocks = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)", "cfg(loom)", "cfg(hax)"] }
 
 [features]
+# The enrollment server (src/enroll/reference and around it), as the
+# weft-server binary, with its web interface (web/, built with npm, see
+# build.rs) and its SQLite store. Not in the weft binary: only the server's
+# image is built with it (see Dockerfile).
+server = ["dep:rusqlite", "weft-enroll/rusqlite"]
+
 # Static-key test mode for benchmarking the data plane before the control
 # plane is ported. Insecure: never enable this in a real build.
 insecure-test-mode = []

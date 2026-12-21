@@ -1,7 +1,7 @@
 # Releases are immutable: once published, a release's files and its tag
 # can't change anymore. So pushing a tag v1.2.3 builds everything into a
 # draft release first; publishing it (after a look at the files and with
-# the release notes written) locks it, and tags the Docker image (see
+# the release notes written) locks it, and tags the Docker images (see
 # publish.yml):
 #
 #   1. bump the version (Cargo.toml, and versionName and versionCode in
@@ -37,10 +37,13 @@
 #                                           crates in it, as cargo-auditable
 #                                           embedded them in the binaries
 #   weft-1.2.3-image.txt                   the Docker image, by digest
+#   weft-server-1.2.3-image.txt            the enrollment server's image (only
+#                                           an image: Linux, amd64 and arm64)
 #
 #   sha512sum -c --ignore-missing SHA512SUMS
 #   gh attestation verify weft-<version>-x86_64-linux-musl.tar.gz --owner <owner>
 #   gh attestation verify oci://ghcr.io/<owner>/weft:<version> --owner <owner>
+#   gh attestation verify oci://ghcr.io/<owner>/weft-server:<version> --owner <owner>
 #
 # Every file and the image get a build provenance (SLSA), and the SBOMs an
 # attestation of their own, signed through Sigstore with this workflow's
@@ -125,20 +128,28 @@ jobs:
           case "$TAG" in *-*) prerelease="--prerelease" ;; esac
           gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes "" $prerelease
 
-  # The image, for each architecture on a runner of its own (natively, not
-  # emulated), pushed by its digest only: the image-index job merges them
+  # The images, the client's (ghcr.io/<owner>/weft, the Dockerfile's stage
+  # client) and the enrollment server's (ghcr.io/<owner>/weft-server, stage
+  # server), for each architecture on a runner of its own (natively, not
+  # emulated), pushed by their digest only: the image-index job merges each
   # into one multi-architecture image, and publishing the release gives
-  # that its version tags and :latest (see publish.yml), so that nothing
-  # points to it before.
+  # those their version tags and :latest (see publish.yml), so that nothing
+  # points to them before.
   image:
     needs: [test, deny]
     strategy:
       matrix:
+        target: [client, server]
+        arch: [amd64, arm64]
         include:
           - arch: amd64
             runner: ubuntu-latest
           - arch: arm64
             runner: ubuntu-24.04-arm
+          - target: client
+            suffix: ""
+          - target: server
+            suffix: -server
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -162,23 +173,24 @@ jobs:
       - id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ghcr.io/${{ github.repository }}${{ matrix.suffix }}
           tags: type=semver,pattern={{version}}
       - id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
+          target: ${{ matrix.target }}
           platforms: linux/${{ matrix.arch }}
-          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,name=ghcr.io/${{ github.repository }}${{ matrix.suffix }},push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
           # built afresh, never from a cache earlier runs (or workflows on
-          # main) wrote; the cache it writes is for the binary job below
-          cache-to: type=gha,mode=max,scope=image-${{ matrix.arch }}
+          # main) wrote; the client's cache is for the binary job below
+          cache-to: type=gha,mode=max,scope=image-${{ matrix.target }}-${{ matrix.arch }}
           provenance: mode=max
           sbom: true
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-name: ghcr.io/${{ github.repository }}
+          subject-name: ghcr.io/${{ github.repository }}${{ matrix.suffix }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
           # storage records only exist for organization-owned repositories
@@ -193,32 +205,39 @@ jobs:
           echo "$DIGEST" > "digests/$ARCH"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: image-digest-${{ matrix.arch }}
+          name: image-digest-${{ matrix.target }}-${{ matrix.arch }}
           path: digests/${{ matrix.arch }}
           if-no-files-found: error
           retention-days: 1
 
-  # The multi-architecture image: an index of the image job's builds, pushed
-  # by digest (see image-index.sh), and attested like them. This is the
-  # image the release names (weft-1.2.3-image.txt, written by the checksums
-  # job) and publishing tags.
+  # The multi-architecture images: each an index of the image job's builds,
+  # pushed by digest (see image-index.sh), and attested like them. These are
+  # the images the release names (weft-1.2.3-image.txt and
+  # weft-server-1.2.3-image.txt, written by the checksums job, from this
+  # job's artifacts: a matrix job's outputs would overwrite each other) and
+  # publishing tags.
   image-index:
     needs: image
+    strategy:
+      matrix:
+        include:
+          - target: client
+            suffix: ""
+          - target: server
+            suffix: -server
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
       id-token: write
       attestations: write
-    outputs:
-      digest: ${{ steps.index.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: image-digest-*
+          pattern: image-digest-${{ matrix.target }}-*
           path: digests
           merge-multiple: true
       - run: .github/scripts/install-tools.sh regctl
@@ -235,17 +254,26 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: index
         env:
-          IMAGE: ghcr.io/${{ github.repository }}
+          IMAGE: ghcr.io/${{ github.repository }}${{ matrix.suffix }}
+          TARGET: ${{ matrix.target }}
         run: |
           set -eu
           digest=$(.github/scripts/image-index.sh "$IMAGE" "$(cat digests/amd64)" "$(cat digests/arm64)")
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          mkdir index
+          echo "$IMAGE@$digest" > "index/$TARGET"
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-name: ghcr.io/${{ github.repository }}
+          subject-name: ghcr.io/${{ github.repository }}${{ matrix.suffix }}
           subject-digest: ${{ steps.index.outputs.digest }}
           push-to-registry: true
           create-storage-record: false
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-index-${{ matrix.target }}
+          path: index/${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 1
 
   # The binary from the image, as a tarball, a .deb and an .rpm on the
   # release, for each architecture. It is exported from the same Dockerfile;
@@ -274,16 +302,18 @@ jobs:
         with:
           persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      # the final (scratch) stage, written to out/ instead of an image: just
-      # out/weft; no attestations, which would be written there as files
+      # the client's final (scratch) stage, written to out/ instead of an
+      # image: just out/weft; no attestations, which would be written there
+      # as files. (The server is only an image.)
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
+          target: client
           platforms: linux/${{ matrix.arch }}
           outputs: type=local,dest=out
           # the layers the image job of this run wrote (all of them: mode=max),
           # which this tag's run finds before anything from main
-          cache-from: type=gha,scope=image-${{ matrix.arch }}
+          cache-from: type=gha,scope=image-client-${{ matrix.arch }}
           provenance: false
           sbom: false
       # no cargo-auditable: the binary has its dependency list from the
@@ -583,28 +613,39 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: gh release upload "$TAG" --clobber assets/*
 
-  # The image's digest (weft-1.2.3-image.txt), and SHA512SUMS, over all the
-  # draft's files, once they're all there.
+  # The images' digests (weft-1.2.3-image.txt, weft-server-1.2.3-image.txt),
+  # and SHA512SUMS, over all the draft's files, once they're all there.
   checksums:
     needs: [image-index, binary, macos, windows, freebsd, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-index-*
+          path: index
+          merge-multiple: true
       - env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
-          IMAGE: ghcr.io/${{ github.repository }}@${{ needs.image-index.outputs.digest }}
         run: |
           set -eu
           version="${TAG#v}"
-          if ! printf '%s\n' "$IMAGE" | grep -qxE "ghcr.io/$GH_REPO@sha256:[0-9a-f]{64}"; then
-            echo "no image digest: $IMAGE" >&2
-            exit 1
-          fi
-          echo "$IMAGE" > "weft-$version-image.txt"
-          gh release upload "$TAG" --clobber "weft-$version-image.txt"
+          for target in client server; do
+            case $target in
+              client) name=weft repo="$GH_REPO" ;;
+              server) name=weft-server repo="$GH_REPO-server" ;;
+            esac
+            image=$(cat "index/$target")
+            if ! printf '%s\n' "$image" | grep -qxE "ghcr.io/$repo@sha256:[0-9a-f]{64}"; then
+              echo "no image digest for $target: $image" >&2
+              exit 1
+            fi
+            echo "$image" > "$name-$version-image.txt"
+            gh release upload "$TAG" --clobber "$name-$version-image.txt"
+          done
           mkdir assets
           gh release download "$TAG" --dir assets
           cd assets

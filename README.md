@@ -61,17 +61,24 @@ and protocol in [docs/wire-format.md](docs/wire-format.md).
 
 ## Building
 
-Weft needs a current stable Rust, a C compiler (for aws-lc and the vendored post-quantum code
-in `vendor/`) and Node.js 20.19 or later with npm, for the enrollment server's web interface
-(`web/`, which `build.rs` builds with npm and embeds in the binary; `npm ci` fetches the
-packages pinned in `web/package-lock.json`, without running their install scripts). Without
-Node.js, `WEFT_WEB_DIST=<dir>` takes an interface built elsewhere (`scripts/build-web.sh` builds
-one into `web/dist`), or `WEFT_WEB=none` builds the server without it. For a static binary, build for
-musl (with rustup: `rustup target add x86_64-unknown-linux-musl`, or `aarch64-unknown-linux-musl`
-on arm64):
+Weft needs a current stable Rust and a C compiler (for aws-lc and the vendored post-quantum code
+in `vendor/`). For a static binary, build for musl (with rustup: `rustup target add
+x86_64-unknown-linux-musl`, or `aarch64-unknown-linux-musl` on arm64):
 
 ```
 cargo build --release --target x86_64-unknown-linux-musl
+```
+
+The enrollment server is a binary of its own, `weft-server`, built with the feature `server`
+([docs/enrollment-server.md](docs/enrollment-server.md)). It also needs Node.js 20.19 or later
+with npm, for its web interface (`web/`, which `build.rs` builds with npm and embeds in the
+binary; `npm ci` fetches the packages pinned in `web/package-lock.json`, without running their
+install scripts). Without Node.js, `WEFT_WEB_DIST=<dir>` takes an interface built elsewhere
+(`scripts/build-web.sh` builds one into `web/dist`), or `WEFT_WEB=none` builds the server without
+it:
+
+```
+cargo build --release --features server --bin weft-server
 ```
 
 The Docker image (see below) is built from the `Dockerfile` the same way.
@@ -169,7 +176,8 @@ With the host's network, the node can be reached on its own port. When publishin
 instead, publish the same port Weft listens on (e.g. `-p 4242:4242/udp`): otherwise, outgoing
 packets may leave from a different port than the one peers send to.
 
-The enrollment server runs from the same image: the
+The enrollment server has an image of its own, `ghcr.io/justusjz/weft-server` (the only form
+releases publish it in, for x86-64 and arm64): the
 [quick start](https://weft.nefario.dev/quick-start.html) has a compose file with it and Caddy
 ([docs/compose/compose.yaml](docs/compose/compose.yaml)), which `scripts/compose-test.sh` tests
 with Podman.
@@ -177,11 +185,12 @@ with Podman.
 ## Testing
 
 ```
-cargo test --release
+cargo test --release --features server
 ```
 
-The tests include a simulated network of complete nodes (with NATs, loss and relays). The
-scripts in `scripts/e2e/` run real nodes in network namespaces, without root:
+Without `--features server`, the enrollment server's tests are left out. The tests include a
+simulated network of complete nodes (with NATs, loss and relays). The scripts in `scripts/e2e/`
+run real nodes in network namespaces, without root:
 
 ```
 cargo build --release
@@ -197,9 +206,8 @@ as root (in CI). `freebsd.sh` runs two nodes on FreeBSD, one in a vnet jail, as 
 tests run in a VM (`scripts/freebsd-vm.sh`, QEMU with KVM, here and in CI):
 
 ```
-scripts/build-web.sh   # the web interface, built here (no npm in the VM)
 scripts/freebsd-vm.sh start && scripts/freebsd-vm.sh setup && scripts/freebsd-vm.sh sync
-scripts/freebsd-vm.sh ssh 'cd weft && export WEFT_WEB_DIST=/root/weft/web/dist && cargo test && cargo build --release && scripts/e2e/freebsd.sh target/release/weft'
+scripts/freebsd-vm.sh ssh 'cd weft && cargo test && cargo build --release && scripts/e2e/freebsd.sh target/release/weft'
 ```
 
 ## Roadmap

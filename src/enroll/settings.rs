@@ -499,7 +499,7 @@ impl ConfigFile {
     }
 }
 
-/// What of a configuration file is a command-line option of `weft server
+/// What of a configuration file is a command-line option of `weft-server
 /// run` now: the options, for `import` to print.
 pub fn local_options(file: &ConfigFile) -> Vec<String> {
     let mut options = Vec::new();

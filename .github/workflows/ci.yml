@@ -16,8 +16,9 @@ jobs:
   # Formatting, and no compiler or clippy warnings: in the normal build, with
   # the test mode, and in the fuzzing build (--cfg fuzzing, which compiles
   # the fuzz targets' helpers and leaves test-only code out). Linux only.
-  # Every job that builds the binary builds the server's web interface too
-  # (build.rs runs npm, with the runner's Node.js), but the FreeBSD VM's.
+  # The enrollment server (the feature `server`, the weft-server binary) is
+  # linted and tested on Linux only, the platform of its image; with it,
+  # build.rs builds its web interface with npm (the runner's Node.js).
   lint:
     runs-on: ubuntu-latest
     steps:
@@ -33,6 +34,7 @@ jobs:
       # the Android app's keep rules cover every class JNI creates
       - run: .github/scripts/check-jni-keep.sh
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets --features server -- -D warnings
       - run: cargo clippy --locked --all-targets --features insecure-test-mode -- -D warnings
       - run: cargo clippy --locked --lib --target-dir target/fuzzing-cfg -- -D warnings
         env:
@@ -48,7 +50,8 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --release --locked
+      # with the server: its tests, and all the others
+      - run: cargo test --release --locked --features server
       # the .deb and .rpm the release attaches (see release.yml), so that they
       # keep working; the .deb is installed, run and removed again
       - run: cargo build --release --locked
@@ -84,7 +87,7 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --release --locked
+      - run: cargo test --release --locked --features server
       - run: cargo build --release --locked
       # Ubuntu's AppArmor forbids unprivileged user namespaces by default;
       # the e2e scripts need them (but no root)
@@ -174,12 +177,10 @@ jobs:
       - run: .github/scripts/setup-qemu.sh
       - run: .github/scripts/annotate-failure.sh scripts/freebsd-vm.sh start
       - run: .github/scripts/annotate-failure.sh scripts/freebsd-vm.sh setup
-      # the web interface, built on the runner (no npm in the VM)
-      - run: scripts/build-web.sh
       - run: scripts/freebsd-vm.sh sync
-      - run: .github/scripts/annotate-failure.sh scripts/freebsd-vm.sh ssh 'cd weft && export WEFT_WEB_DIST=/root/weft/web/dist && cargo test --locked'
-      - run: .github/scripts/annotate-failure.sh scripts/freebsd-vm.sh ssh 'cd weft && export WEFT_WEB_DIST=/root/weft/web/dist && cargo test --locked bsd_tun -- --ignored'
-      - run: .github/scripts/annotate-failure.sh scripts/freebsd-vm.sh ssh 'cd weft && export WEFT_WEB_DIST=/root/weft/web/dist && cargo build --locked --release && scripts/e2e/freebsd.sh target/release/weft'
+      - run: .github/scripts/annotate-failure.sh scripts/freebsd-vm.sh ssh 'cd weft && cargo test --locked'
+      - run: .github/scripts/annotate-failure.sh scripts/freebsd-vm.sh ssh 'cd weft && cargo test --locked bsd_tun -- --ignored'
+      - run: .github/scripts/annotate-failure.sh scripts/freebsd-vm.sh ssh 'cd weft && cargo build --locked --release && scripts/e2e/freebsd.sh target/release/weft'
       - if: matrix.version == '14.5'
         run: .github/scripts/install-tools.sh syft
       - if: matrix.version == '14.5'
