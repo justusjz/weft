@@ -76,6 +76,11 @@ pub struct Config {
     /// Networks behind other nodes, which we route through them.
     #[serde(default)]
     pub routes: Vec<Route>,
+    /// Reach the networks we serve (`local_cidrs`) through Weft's own proxy
+    /// (see `node::gateway`) rather than the TUN device and the system's
+    /// forwarding. Linux only; read at startup.
+    #[serde(default)]
+    pub gateway_proxy: bool,
     /// Our segments (broadcast domains, from the certificate) by name: the
     /// multicast and broadcast destinations each one carries.
     #[serde(default)]
@@ -930,6 +935,9 @@ impl Config {
         }
         if self.relays.len() > MAX_ADDRS {
             return Err(format!("at most {MAX_ADDRS} relays can be configured"));
+        }
+        if self.gateway_proxy && !cfg!(target_os = "linux") {
+            return Err("gateway_proxy is only supported on Linux".into());
         }
         if self.am_relay && !self.relays.is_empty() {
             // nothing relayed travels through a relayed tunnel: a relay

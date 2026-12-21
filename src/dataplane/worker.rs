@@ -57,6 +57,8 @@ pub struct Shared<'a> {
     pub resolver: Option<ResolverTap>,
     /// With zones' servers in the overlay: where their replies go.
     pub zone_tap: Option<ZoneTap>,
+    /// With `gateway_proxy`: where packets to networks we serve go.
+    pub gateway_tap: Option<crate::dataplane::gateway::GatewayTap>,
 }
 
 /// A worker's counters, published after every work item: one writer, plain
@@ -114,6 +116,7 @@ pub fn run<'a>(
                     peer: Default::default(),
                     inbound_run: Default::default(),
                     zone_tap: shared.zone_tap.as_ref(),
+                    gateway_tap: shared.gateway_tap.as_ref(),
                 },
             ),
             Some(MessageMeta::Tun) => handle_tun_work(

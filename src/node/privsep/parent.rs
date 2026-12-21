@@ -16,7 +16,9 @@ use std::{
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 
-use super::{Link, Loaded, MAX_TO_PARENT, Requester, Start, ToNode, ToParent, TunInfo, tcp_ports};
+use super::{
+    Link, Loaded, MAX_TO_PARENT, Requester, SocketKind, Start, ToNode, ToParent, TunInfo, tcp_ports,
+};
 use crate::{
     dataplane::{udp::bind_sockets, websocket},
     enroll::{message::SignedBundle, state},
@@ -30,6 +32,7 @@ use crate::{
         process::{Child, Killer, spawn_node},
         signals::{Signal, Signals},
     },
+    util::prefix::PrefixSet,
 };
 
 /// How long the parent waits for the node to apply a reload.
@@ -194,6 +197,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
 
     let stopping = AtomicBool::new(false);
     let removed = AtomicBool::new(false);
+    let gateway = &Gateway::new(&config);
     let signals_handle = signals.handle();
     let (reloads_tx, reloads) = bounded::<Asked>(4);
     let (replies_tx, replies) = bounded::<Result<(), String>>(1);
@@ -228,7 +232,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
                     .name("reload".into())
                     .spawn_scoped(scope, move || {
                         for asked in reloads {
-                            let result = reload(config_path, link, &replies, &device);
+                            let result = reload(config_path, link, &replies, &device, gateway);
                             if let Err(e) = &result {
                                 log::error!(error:% = e; "reload failed, keeping the current configuration");
                             }
@@ -249,6 +253,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
                 &replies_tx,
                 enrollment,
                 &ports,
+                gateway,
                 stopping,
                 &removed,
             )
@@ -327,12 +332,14 @@ pub(crate) fn secure_enrollment(config: &crate::node::config::Config) -> io::Res
 }
 
 /// Take the node's messages until it closes the channel.
+#[allow(clippy::too_many_arguments)]
 fn serve(
     link: &Link,
     reloads: &Sender<Asked>,
     replies: &Sender<Result<(), String>>,
     enrollment: Option<&Path>,
     ports: &[u16],
+    gateway: &Gateway,
     stopping: &AtomicBool,
     removed: &AtomicBool,
 ) -> io::Result<()> {
@@ -375,8 +382,66 @@ fn serve(
                 id,
                 addr,
             } => connect_for(link, ports, requester, id, addr)?,
+            ToParent::Open { id, kind, addr } => gateway.open(link, id, kind, addr)?,
         }
     }
+}
+
+/// The networks the node's gateway proxy may reach (see `node::gateway`):
+/// those it serves, with `gateway_proxy` at the start (which only takes
+/// effect on a restart), as the configuration has them since the last
+/// reload.
+pub struct Gateway {
+    on: bool,
+    served: arc_swap::ArcSwap<PrefixSet>,
+}
+
+impl Gateway {
+    pub fn new(config: &crate::node::config::Config) -> Gateway {
+        Gateway {
+            on: config.gateway_proxy,
+            served: arc_swap::ArcSwap::from_pointee(config.rules().served()),
+        }
+    }
+
+    fn reload(&self, config: &crate::node::config::Config) {
+        self.served.store(config.rules().served().into());
+    }
+
+    /// Open a socket for the node's proxy, and send it over. Only to the
+    /// networks it serves: the node may be compromised.
+    fn open(&self, link: &Link, id: u64, kind: SocketKind, addr: SocketAddr) -> io::Result<()> {
+        let socket = if self.on && self.served.load().contains_unicast(addr.ip()) {
+            open_socket(kind, addr)
+        } else {
+            crate::limited!(
+                log::Level::Warn,
+                addr:% = addr;
+                "the node asked for a socket outside the networks its gateway proxy serves, \
+                 refused"
+            );
+            Err(io::Error::other(format!("{} isn't served", addr.ip())))
+        };
+        let (result, fds) = match &socket {
+            Ok(socket) => (Ok(()), vec![channel::borrow(socket)]),
+            Err(e) => (Err(e.to_string()), Vec::new()),
+        };
+        link.send(&ToNode::Opened { id, result }, &fds)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_socket(kind: SocketKind, addr: SocketAddr) -> io::Result<std::os::fd::OwnedFd> {
+    crate::node::gateway::open(kind, addr)
+}
+
+/// The gateway proxy runs on Linux only.
+#[cfg(not(target_os = "linux"))]
+fn open_socket(
+    _kind: SocketKind,
+    _addr: SocketAddr,
+) -> io::Result<crate::sys::channel::OwnedHandle> {
+    Err(io::Error::other("not supported on this system"))
 }
 
 /// Open a TCP connection for the node (see `ToParent::Connect`), and send
@@ -564,7 +629,7 @@ fn serve_waiting(link: &Link, enrollment: Option<&Path>, ports: &[u16]) -> io::R
             ToParent::ReloadRequest => {
                 link.send(&ToNode::ReloadAnswer(Err(crate::node::WAITING.into())), &[])?
             }
-            ToParent::Started | ToParent::Reloaded(_) => {
+            ToParent::Started | ToParent::Reloaded(_) | ToParent::Open { .. } => {
                 return Err(io::Error::other(
                     "a message the node can't send while waiting",
                 ));
@@ -599,6 +664,7 @@ fn reload(
     link: &Link,
     replies: &Receiver<Result<(), String>>,
     device: &DeviceSettings,
+    gateway: &Gateway,
 ) -> Result<(), String> {
     let (loaded, config) = Loaded::read(config_path, |_| Ok(())).map_err(|e| e.to_string())?;
     warn_if_readable(config_path, &config);
@@ -612,6 +678,7 @@ fn reload(
     device
         .apply(DeviceSettings::of(&config))
         .map_err(|e| e.to_string())?;
+    gateway.reload(&config);
     logging::set_level(config.log_level);
     Ok(())
 }
@@ -667,6 +734,69 @@ mod tests {
             ToNode::Connected {
                 requester: Requester::Enrollment,
                 id: 6,
+                result: Err(_)
+            }
+        ));
+    }
+    /// The parent opens the gateway proxy's sockets only to the networks
+    /// the node serves, and only with gateway_proxy.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn opens_sockets_for_the_gateway_proxy_into_served_networks_only() {
+        let (parent, node) = Channel::test_pair();
+        let (parent, node) = (Link::new(parent), Link::new(node));
+        let config = |text: &str| {
+            crate::node::config::Config::parse(&format!(
+                "listen = \"[::]:4242\"\ncertificate = \"c\"\nkey = \"k\"\nca = [\"ca\"]\n{text}\n\
+                 [[inbound]]\nproto = \"any\"\nlocal_cidrs = [\"127.0.0.0/8\"]\n"
+            ))
+            .unwrap()
+        };
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let gateway = Gateway::new(&config("gateway_proxy = true"));
+        gateway.open(&parent, 1, SocketKind::Udp, addr).unwrap();
+        let (answer, fds) = node.recv::<ToNode>(MAX_TO_NODE).unwrap().unwrap();
+        assert!(matches!(
+            answer,
+            ToNode::Opened {
+                id: 1,
+                result: Ok(())
+            }
+        ));
+        let [fd] = <[_; 1]>::try_from(fds).unwrap();
+        let socket = std::net::UdpSocket::from(fd);
+        socket.send(b"hi").unwrap();
+        let mut buf = [0; 2];
+        assert_eq!(
+            server.recv_from(&mut buf).unwrap().1,
+            socket.local_addr().unwrap()
+        );
+        // outside the served networks, or without gateway_proxy: refused
+        for (gateway, to) in [
+            (&gateway, "10.0.0.1:53".parse().unwrap()),
+            (&Gateway::new(&config("")), addr),
+        ] {
+            gateway.open(&parent, 2, SocketKind::Tcp, to).unwrap();
+            let (answer, fds) = node.recv::<ToNode>(MAX_TO_NODE).unwrap().unwrap();
+            assert!(fds.is_empty());
+            assert!(matches!(
+                answer,
+                ToNode::Opened {
+                    id: 2,
+                    result: Err(_)
+                }
+            ));
+        }
+        // the served networks follow reloads
+        let none = "listen = \"[::]:4242\"\ncertificate = \"c\"\nkey = \"k\"\nca = [\"ca\"]";
+        gateway.reload(&crate::node::config::Config::parse(none).unwrap());
+        gateway.open(&parent, 3, SocketKind::Udp, addr).unwrap();
+        let (answer, _) = node.recv::<ToNode>(MAX_TO_NODE).unwrap().unwrap();
+        assert!(matches!(
+            answer,
+            ToNode::Opened {
+                id: 3,
                 result: Err(_)
             }
         ));

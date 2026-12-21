@@ -4,6 +4,7 @@ pub mod buffer;
 pub mod endpoint;
 pub mod firewall;
 pub mod fragment;
+pub mod gateway;
 pub mod gro;
 pub mod icmp;
 pub mod multicast;

@@ -121,7 +121,8 @@ fn run_node() -> io::Result<()> {
     };
     let (sandbox, lock_memory) = (config.sandbox, config.lock_memory);
     // TCP: connections the parent opens for us, or accepted ones
-    let tcp = !super::tcp_ports(&config).is_empty() || websocket.is_some();
+    // and the gateway proxy's connections, also opened by the parent
+    let tcp = !super::tcp_ports(&config).is_empty() || websocket.is_some() || config.gateway_proxy;
     #[allow(unused_mut)]
     let mut prepared = Prepared::with_sockets(
         config,
@@ -141,6 +142,8 @@ fn run_node() -> io::Result<()> {
         &link,
         Requester::WebSocket,
     )));
+    #[cfg(target_os = "linux")]
+    prepared.set_gateway_open(ask_parent_open(&link));
     // before any thread starts, so that they all inherit it
     enter_sandbox(sandbox, lock_memory, tcp)?;
     let node = prepared.start()?;
@@ -227,6 +230,14 @@ fn ask_parent(link: &Arc<Link>, requester: Requester) -> crate::util::connector:
         };
         link.send(&message, &[])
     })
+}
+
+/// How the gateway proxy asks the parent for its sockets (see
+/// `ToParent::Open`).
+#[cfg(target_os = "linux")]
+fn ask_parent_open(link: &Arc<Link>) -> crate::node::gateway::Open {
+    let link = link.clone();
+    Arc::new(move |id, kind, addr| link.send(&ToParent::Open { id, kind, addr }, &[]))
 }
 
 /// The enrollment thread's HTTPS client, through `proxy`: on Unix with
@@ -459,6 +470,19 @@ fn serve(
                         }
                     }
                 }
+            }
+            ToNode::Opened { id, result } => {
+                #[cfg(target_os = "linux")]
+                {
+                    let socket = match (result, <[OwnedHandle; 1]>::try_from(fds)) {
+                        (Ok(()), Ok([fd])) => Ok(fd),
+                        (Ok(()), _) => Err(io::Error::other("no socket from the parent")),
+                        (Err(e), _) => Err(io::Error::other(e)),
+                    };
+                    node.gateway_opened(id, socket);
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = (id, result);
             }
             ToNode::Stop => {
                 node.stop();

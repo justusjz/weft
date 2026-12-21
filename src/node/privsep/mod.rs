@@ -75,6 +75,39 @@ pub enum ToNode {
         id: u64,
         result: Result<(), String>,
     },
+    /// The answer to `ToParent::Open`: on success, the socket comes with
+    /// it.
+    Opened { id: u64, result: Result<(), String> },
+}
+
+/// The sockets the gateway proxy asks for (see `ToParent::Open`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SocketKind {
+    /// Connecting (non-blocking).
+    Tcp,
+    /// Connected.
+    Udp,
+    /// An ICMP datagram socket, connected: for pings.
+    Ping,
+}
+
+impl SocketKind {
+    fn name(self) -> &'static str {
+        match self {
+            SocketKind::Tcp => "tcp",
+            SocketKind::Udp => "udp",
+            SocketKind::Ping => "ping",
+        }
+    }
+
+    fn from_value(value: &Value) -> Option<SocketKind> {
+        match value.as_text()? {
+            "tcp" => Some(SocketKind::Tcp),
+            "udp" => Some(SocketKind::Udp),
+            "ping" => Some(SocketKind::Ping),
+            _ => None,
+        }
+    }
 }
 
 /// Who in the node asked for a TCP connection (see `ToParent::Connect`),
@@ -128,6 +161,14 @@ pub enum ToParent {
     Connect {
         requester: Requester,
         id: u64,
+        addr: SocketAddr,
+    },
+    /// The gateway proxy's socket `id` (see `node::gateway`) to `addr`, in
+    /// a network the node serves; answer with `Opened`. The parent only
+    /// opens sockets to the networks served with `gateway_proxy`.
+    Open {
+        id: u64,
+        kind: SocketKind,
         addr: SocketAddr,
     },
 }
@@ -308,6 +349,12 @@ impl Message for ToNode {
                     .into_iter()
                     .chain(error_field(result)),
             ),
+            ToNode::Opened { id, result } => message(
+                "opened",
+                [("id", (*id).into())]
+                    .into_iter()
+                    .chain(error_field(result)),
+            ),
         })
     }
 
@@ -354,6 +401,13 @@ impl Message for ToNode {
                     result: result_from(f)?,
                 }
             }
+            "opened" => {
+                let f = strict(value, &["type", "id", "error"])?;
+                ToNode::Opened {
+                    id: f.get("id")?.as_uint()?,
+                    result: result_from(f)?,
+                }
+            }
             _ => return None,
         })
     }
@@ -378,6 +432,14 @@ impl Message for ToParent {
                 [
                     ("requester", requester.name().into()),
                     ("id", (*id).into()),
+                    ("addr", addr.to_string().into()),
+                ],
+            ),
+            ToParent::Open { id, kind, addr } => message(
+                "open",
+                [
+                    ("id", (*id).into()),
+                    ("kind", kind.name().into()),
                     ("addr", addr.to_string().into()),
                 ],
             ),
@@ -409,6 +471,14 @@ impl Message for ToParent {
                 ToParent::Connect {
                     requester: Requester::from_value(f.get("requester")?)?,
                     id: f.get("id")?.as_uint()?,
+                    addr: f.get("addr")?.as_text()?.parse().ok()?,
+                }
+            }
+            "open" => {
+                let f = strict(value, &["type", "id", "kind", "addr"])?;
+                ToParent::Open {
+                    id: f.get("id")?.as_uint()?,
+                    kind: SocketKind::from_value(f.get("kind")?)?,
                     addr: f.get("addr")?.as_text()?.parse().ok()?,
                 }
             }
@@ -686,6 +756,21 @@ mod tests {
                 id: u64::MAX,
                 addr: "192.0.2.1:8443".parse().unwrap(),
             },
+            ToParent::Open {
+                id: 9,
+                kind: SocketKind::Tcp,
+                addr: "192.168.1.7:22".parse().unwrap(),
+            },
+            ToParent::Open {
+                id: 10,
+                kind: SocketKind::Ping,
+                addr: "[2001:db8::7]:0".parse().unwrap(),
+            },
+            ToParent::Open {
+                id: 11,
+                kind: SocketKind::Udp,
+                addr: "192.168.1.7:53".parse().unwrap(),
+            },
         ] {
             let bytes = encode(&message).unwrap();
             assert_eq!(decode::<ToParent>(&bytes).unwrap(), message);
@@ -708,6 +793,14 @@ mod tests {
                 requester: Requester::Enrollment,
                 id: 8,
                 result: Err("refused".into()),
+            },
+            ToNode::Opened {
+                id: 9,
+                result: Ok(()),
+            },
+            ToNode::Opened {
+                id: 10,
+                result: Err("not served".into()),
             },
         ] {
             let bytes = encode(&message).unwrap();

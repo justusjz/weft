@@ -205,6 +205,7 @@ pub fn run(args: Args) -> io::Result<()> {
         stream_ids: Default::default(),
         resolver: None,
         zone_tap: None,
+        gateway_tap: None,
     }));
 
     // UDP socket i writes received packets to TUN queue i % tun_queues,

@@ -451,6 +451,7 @@ fn make_node_at(cas: &[SigningKey], spec: NodeSpec, start: Instant, now: Instant
         stream_ids: Default::default(),
         resolver: None,
         zone_tap: None,
+        gateway_tap: None,
     }));
     let io = TestIo::default();
     let lookups = SentLookups::default();
@@ -920,6 +921,7 @@ impl Sim {
                     peer: Default::default(),
                     inbound_run: Default::default(),
                     zone_tap: None,
+                    gateway_tap: None,
                 };
                 handle_datagram(src, false, &mut datagram, &mut output, &mut gro, &mut ctx);
                 ctx.received.flush(ctx.table);

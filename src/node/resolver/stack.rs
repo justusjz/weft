@@ -341,7 +341,7 @@ fn listen_endpoint() -> IpListenEndpoint {
 }
 
 /// A stack's device: packets in a queue each way.
-pub(super) struct Packets {
+pub(crate) struct Packets {
     pub input: VecDeque<Vec<u8>>,
     pub output: Vec<Vec<u8>>,
     mtu: usize,
@@ -361,7 +361,7 @@ impl Packets {
     }
 }
 
-pub(super) struct Rx(Vec<u8>);
+pub(crate) struct Rx(Vec<u8>);
 
 impl RxToken for Rx {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
@@ -369,7 +369,7 @@ impl RxToken for Rx {
     }
 }
 
-pub(super) struct Tx<'a>(&'a mut Vec<Vec<u8>>);
+pub(crate) struct Tx<'a>(&'a mut Vec<Vec<u8>>);
 
 impl TxToken for Tx<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {

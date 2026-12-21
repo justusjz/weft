@@ -40,6 +40,7 @@ use crossbeam_channel::Sender;
 
 use crate::dataplane::{
     buffer::{self, BufferPool},
+    gateway::GatewayTap,
     gro::{Coalescer, TunOffload},
     pipeline::{ControlEvent, Drainer, MessageMeta, Output, Work},
     resolver::ZoneTap,
@@ -67,6 +68,11 @@ crate::util::counters::counters! {
         pub zone_replies: u64,
         /// Such replies dropped: the resolver's queue was full.
         pub zone_replies_dropped: u64,
+        /// Packets to networks we serve, handed to Weft's own proxy
+        /// (`gateway_proxy`) instead of TUN.
+        pub gateway: u64,
+        /// Such packets dropped: the proxy's queue was full.
+        pub gateway_dropped: u64,
         pub malformed: u64,
         pub unknown_tunnel: u64,
         pub closed: u64,
@@ -146,6 +152,8 @@ pub struct RxContext<'a, 'p> {
     pub inbound_run: InboundRun,
     /// With zones' servers in the overlay: where their replies go.
     pub zone_tap: Option<&'a ZoneTap>,
+    /// With `gateway_proxy`: where packets to networks we serve go.
+    pub gateway_tap: Option<&'a GatewayTap>,
 }
 
 /// A tunnel's sources and firewall rules, loaded once per work item and
@@ -628,6 +636,17 @@ fn deliver_checked(
         }
         return;
     }
+    // to networks we serve, through Weft's own proxy
+    if let Some(tap) = ctx.gateway_tap
+        && multicast.is_none()
+        && let Some(taken) = tap.take(packet, ctx.addressing)
+    {
+        match taken {
+            true => ctx.stats.gateway += 1,
+            false => ctx.stats.gateway_dropped += 1,
+        }
+        return;
+    }
     if multicast.is_some() {
         // delivered as it is, never merged with others
         gro.end_superpacket();
@@ -914,6 +933,7 @@ mod tests {
         stats: RxStats,
         addressing: &'static Addressing,
         zone_tap: Option<&'static ZoneTap>,
+        gateway_tap: Option<&'static GatewayTap>,
     }
 
     fn endpoint() -> Endpoint {
@@ -990,6 +1010,7 @@ mod tests {
                     ]),
             )),
             zone_tap: None,
+            gateway_tap: None,
         }
     }
 
@@ -1090,6 +1111,7 @@ mod tests {
             peer: Default::default(),
             inbound_run: Default::default(),
             zone_tap: s.zone_tap,
+            gateway_tap: s.gateway_tap,
         };
         handle_udp_work(work, &mut ctx);
     }

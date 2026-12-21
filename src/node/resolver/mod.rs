@@ -25,7 +25,7 @@ use crate::{
 
 pub mod overlay;
 pub(crate) mod query;
-mod stack;
+pub(crate) mod stack;
 mod tcp;
 pub use crate::weft_enroll::zones;
 

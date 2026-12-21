@@ -663,7 +663,9 @@ Give the overlay a network that doesn't contain the routed ones, e.g. `10.42.0.0
 `10.1.0.0/16`.
 
 Weft only carries the packets between the tunnel and the gateway's TUN device; the gateway's
-operating system forwards them to the network, and that needs some setup, described next.
+operating system forwards them to the network, and that needs some setup, described next. On
+Linux, Weft's own proxy can reach the network instead, without any of that (see Gateway Proxy
+below).
 
 #### Setting Up a Gateway
 
@@ -767,6 +769,46 @@ tcpdump -ni enp2s0 icmp                 # requests to the host, and its answers
   peer's address (step 1).
 - Requests leave masqueraded but no answers come: the host doesn't answer, e.g. because its own
   firewall drops pings.
+
+#### Gateway Proxy
+
+With `gateway_proxy = true` (Linux only), the gateway reaches the networks it serves through a
+proxy in Weft itself rather than through its TUN device and the system's forwarding: it ends the
+peers' TCP connections and opens its own to the hosts, sends their UDP datagrams from sockets of
+its own, and pings the hosts itself. To the hosts, everything comes from the gateway's own
+address, as from any application on it: no forwarding, masquerading, firewall rules for
+forwarding or overlay address of the family are needed (steps 1–4 above). The firewall rules
+decide what peers may reach, as before.
+
+```toml
+# on the gateway, with 192.168.100.0/24 on another interface
+gateway_proxy = true
+
+[[inbound]]
+proto = "any"
+local_cidrs = ["192.168.100.0/24"]
+```
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `gateway_proxy` | `false` | Reach the networks served by `local_cidrs` through Weft's own proxy (Linux only); changes need a restart |
+
+What it carries:
+
+- **TCP**: a peer's connection is answered once the gateway's own connection to the host is up,
+  and refused with a reset if that fails, as the host would refuse it. Each side's end and reset
+  is passed on. At most 256 connections at once, 64 per peer.
+- **UDP**: a socket per flow (a peer's address and port, and the host's), which ends after 60
+  seconds without datagrams. Answers larger than the tunnel's MTU are dropped. At most 512
+  flows at once (pings included), 128 per peer.
+- **Pings** (ICMP echo): from ICMP datagram sockets, which the system only allows for groups
+  in `net.ipv4.ping_group_range` (for IPv6 too). Docker allows all groups in its containers;
+  elsewhere the default (`1 0`) allows none: set `net.ipv4.ping_group_range = 0 2147483647` in
+  `/etc/sysctl.d/`. Weft logs a warning if pings can't be sent.
+
+Nothing else (other protocols, IP fragments, ICMP errors from the hosts) is carried. The node,
+in its sandbox, can't open sockets itself: the privileged parent opens them for it, only to the
+served networks (as they are after the last reload).
 
 ### Segments
 

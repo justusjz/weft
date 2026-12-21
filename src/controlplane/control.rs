@@ -2905,6 +2905,7 @@ impl<'n, 'a> Control<'n, 'a> {
             peer: Default::default(),
             inbound_run: Default::default(),
             zone_tap: self.shared.zone_tap.as_ref(),
+            gateway_tap: self.shared.gateway_tap.as_ref(),
         };
         for mut packet in packets {
             // the ECN mark of early packets isn't kept
