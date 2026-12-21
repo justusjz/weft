@@ -1,6 +1,7 @@
 # Fuzz targets for cargo-fuzz: `cd fuzz && cargo fuzz run <target>` (from
 # here, so that the nightly in rust-toolchain.toml is used). Seeds for the
-# corpora: `cargo test --release write_seeds -- --ignored` in the main
+# corpora: `cargo test --release --features server write_seeds -- --ignored`
+# (WEFT_WEB=none for no npm build) in the main
 # project. A crate of its own, outside the main project, so that its
 # dependencies never end up in Weft. The entry points are in src/fuzz.rs.
 [package]
@@ -15,7 +16,9 @@ cargo-fuzz = true
 [dependencies]
 arbitrary = { version = "1", features = ["derive"] }
 libfuzzer-sys = "0.4"
-weft = { path = ".." }
+# the server for the http target (without its web interface: see
+# .cargo/config.toml)
+weft = { path = "..", features = ["server"] }
 
 # not part of a workspace with the main project
 [workspace]
@@ -135,6 +138,13 @@ bench = false
 [[bin]]
 name = "websocket"
 path = "fuzz_targets/websocket.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http"
+path = "fuzz_targets/http.rs"
 test = false
 doc = false
 bench = false

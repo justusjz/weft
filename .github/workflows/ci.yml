@@ -39,6 +39,11 @@ jobs:
       - run: cargo clippy --locked --lib --target-dir target/fuzzing-cfg -- -D warnings
         env:
           RUSTFLAGS: --cfg fuzzing
+      # the server's fuzz targets (the http parser), as fuzz/ builds them
+      - run: cargo clippy --locked --lib --features server --target-dir target/fuzzing-cfg -- -D warnings
+        env:
+          RUSTFLAGS: --cfg fuzzing
+          WEFT_WEB: none
 
   test:
     runs-on: ubuntu-latest

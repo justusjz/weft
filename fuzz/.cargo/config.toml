@@ -1,0 +1,3 @@
+# The server's web interface isn't needed for fuzzing: no npm build.
+[env]
+WEFT_WEB = "none"

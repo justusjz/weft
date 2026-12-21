@@ -71,6 +71,85 @@ pub fn flow(data: &[u8]) {
     std::hint::black_box(Flow::parse(data));
 }
 
+/// The enrollment server's HTTP request parser, reading `data` as a
+/// connection would, in chunks of a size the first byte picks. A request
+/// it takes has exactly one Content-Length (digits only) or none, and its
+/// body is that long, right after the head; what it read past the body
+/// stays unread.
+#[cfg(feature = "server")]
+pub fn http(data: &[u8]) {
+    use crate::enroll::http::{Malformed, read_request};
+    let Some((&first, data)) = data.split_first() else {
+        return;
+    };
+    /// A reader that gives at most `chunk` bytes at once.
+    struct Chunks<'a> {
+        data: &'a [u8],
+        chunk: usize,
+    }
+    impl std::io::Read for Chunks<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.chunk).min(self.data.len());
+            buf[..n].copy_from_slice(&self.data[..n]);
+            self.data = &self.data[n..];
+            Ok(n)
+        }
+    }
+    let mut reader = Chunks {
+        data,
+        chunk: usize::from(first) * 64 + 1,
+    };
+    let peer = "192.0.2.1".parse().unwrap();
+    let request = match read_request(&mut reader, peer, first & 1 == 1) {
+        Ok(request) => request,
+        Err(Malformed(status)) => {
+            assert!(matches!(status, 400 | 411 | 413 | 431), "{status}");
+            return;
+        }
+    };
+    let consumed = &data[..data.len() - reader.data.len()];
+    assert!(consumed.ends_with(&request.body));
+    let head = &consumed[..consumed.len() - request.body.len()];
+    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut parsed = httparse::Request::new(&mut headers);
+    assert_eq!(
+        parsed.parse(head).ok(),
+        Some(httparse::Status::Complete(head.len()))
+    );
+    let lengths: Vec<_> = parsed
+        .headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("content-length"))
+        .map(|h| std::str::from_utf8(h.value).unwrap().trim())
+        .collect();
+    match lengths[..] {
+        [] => assert!(request.body.is_empty()),
+        [length] => {
+            assert!(length.bytes().all(|b| b.is_ascii_digit()), "{length:?}");
+            assert_eq!(length.parse::<usize>().unwrap(), request.body.len());
+        }
+        _ => panic!("several Content-Lengths: {lengths:?}"),
+    }
+}
+
+/// A request with a body, a byte at a time, and one through a proxy.
+#[cfg(feature = "server")]
+fn http_seeds() -> [Vec<u8>; 2] {
+    [
+        [
+            &[0][..],
+            b"POST /v1/enroll HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc",
+        ]
+        .concat(),
+        [
+            &[1][..],
+            b"GET /admin/api/session HTTP/1.1\r\nHost: weft.example.com\r\n\
+              X-Forwarded-For: 198.51.100.1, 203.0.113.5\r\nCookie: __Host-weft-admin=x\r\n\r\n",
+        ]
+        .concat(),
+    ]
+}
+
 mod datapath;
 
 /// With WEFT_FUZZ_PANIC_LOG set, panic messages are appended to that file
@@ -1173,7 +1252,8 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         name: Some("fuzz".into()),
         not_after: Some(NOW + 5),
     };
-    vec![
+    #[allow(unused_mut)]
+    let mut seeds = vec![
         ("files", tagged(2, f::encode_certificate(&ids.initiator.certificate).as_bytes())),
         ("files", tagged(4, f::encode_public_key(ids.initiator.key.public_key()).as_bytes())),
         ("files", tagged(5, f::encode_ca(&ca).as_bytes())),
@@ -1195,7 +1275,10 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         ("resolver_query", resolver_seeds()[1].clone()),
         ("websocket", websocket_seed()),
         ("reassembly", vec![1, 0x10, 0x02, 0x00, 0x02, 0, 7, 0, 0, 0, 9, 0, 1, 0, 5, 0, 4, 3, 2, 1, 0, 0x80, 4]),
-    ]
+    ];
+    #[cfg(feature = "server")]
+    seeds.extend(http_seeds().map(|seed| ("http", seed)));
+    seeds
 }
 
 /// A server's view: a fragmented message with a Ping between its frames,
@@ -1231,6 +1314,8 @@ mod tests {
                 "files" => files(&input),
                 "reassembly" => reassembly(&input),
                 "websocket" => websocket(&input),
+                #[cfg(feature = "server")]
+                "http" => http(&input),
                 _ => panic!("unknown target {target}"),
             }
         }

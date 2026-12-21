@@ -1100,7 +1100,11 @@ fn parse_url(url: &str) -> Option<Url<'_>> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
     };
-    (valid && port != 0).then(|| Url {
+    // no spaces or control characters in the rest either: URLs end up in
+    // headers (a redirect's Location), in browsers and on terminals, where
+    // a CR, LF or escape would start something of the sender's choosing
+    let clean = path.bytes().all(|b| b > 0x20 && b != 0x7f);
+    (valid && clean && port != 0).then(|| Url {
         https,
         host: host.to_ascii_lowercase(),
         port,
@@ -2008,6 +2012,18 @@ mod tests {
             "https://weft.example.com",
             "https://weft.example.com:8443/"
         ));
+        // nothing that would end a header, or move a terminal's cursor
+        for bad in [
+            "https://idp.example/auth\r\nSet-Cookie: x=y",
+            "https://idp.example/auth\n",
+            "https://idp.example/a b",
+            "https://idp.example/?q=\x1b[2J",
+            "https://idp.example/\x7f",
+        ] {
+            assert!(!valid_https(bad), "{bad:?}");
+            assert!(!same_origin("https://idp.example", bad), "{bad:?}");
+        }
+        assert!(valid_https("https://idp.example/auth?tenant=x&a=%20"));
     }
 
     #[test]

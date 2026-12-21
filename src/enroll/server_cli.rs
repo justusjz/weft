@@ -111,7 +111,10 @@ enum ServerCommand {
         #[arg(long, env = "WEFT_SERVER_TLS_KEY", requires = "tls_certificate")]
         tls_key: Option<PathBuf>,
         /// Take the client's address from X-Forwarded-For (only behind a
-        /// reverse proxy that sets it), for the audit log
+        /// reverse proxy that sets it), for the audit log and the
+        /// per-address limits. Listen only where the proxy alone reaches
+        /// the server (e.g. 127.0.0.1:8080): anyone else could claim any
+        /// address
         #[arg(long, env = "WEFT_SERVER_FORWARDED", value_parser = FalseyValueParser::new())]
         forwarded: bool,
         /// The admin socket (named pipe on Windows), for weft-server code,

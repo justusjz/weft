@@ -109,7 +109,7 @@ Each option can also be an environment variable, e.g. `WEFT_SERVER_SECRET_FILE` 
 | `--secret-file` | (required) | A file with the secret that encrypts the CA key and the other secrets in the database (its first line); the same for every replica |
 | `--listen` | `[::]:8080` | TCP address and port for HTTP(S) |
 | `--tls-certificate`, `--tls-key` | none | The TLS certificate chain and key (PEM), e.g. from Let's Encrypt; TLS 1.3 only. Without them, plain HTTP: only behind a reverse proxy that does TLS |
-| `--forwarded` | off | Take the client's address from `X-Forwarded-For` (only behind a reverse proxy that sets it): for the audit log |
+| `--forwarded` | off | Take the client's address from `X-Forwarded-For` (only behind a reverse proxy that sets it): for the audit log and the per-address limits. Then `--listen` must be reachable only by the proxy (e.g. `127.0.0.1:8080` with the proxy on the same machine, or a port that isn't published, as in the compose file): anyone who reaches it directly can claim any address. |
 | `--admin` | `/run/weft/server.sock`, on macOS `/var/run/weft/server.sock`, on Windows `\\.\pipe\weft-server` | The admin socket (named pipe), for `weft-server code`, `invite`, `devices`, `remove` and `audit` (which take `--admin` too) |
 | `--lighthouse` and `--lighthouse-...` | off | This replica's own lighthouse, see below |
 

@@ -244,7 +244,7 @@ fn exchange<S: Read + Write>(
     write_response(stream, &response)
 }
 
-struct Malformed(u16);
+pub(crate) struct Malformed(pub(crate) u16);
 
 impl From<io::Error> for Malformed {
     fn from(_: io::Error) -> Malformed {
@@ -252,7 +252,7 @@ impl From<io::Error> for Malformed {
     }
 }
 
-fn read_request(
+pub(crate) fn read_request(
     stream: &mut impl Read,
     peer: IpAddr,
     forwarded: bool,
@@ -283,10 +283,7 @@ fn read_request(
                 if header("transfer-encoding").is_some() {
                     return Err(Malformed(411));
                 }
-                let length: usize = match header("content-length") {
-                    None => 0,
-                    Some(text) => text.parse().map_err(|_| Malformed(400))?,
-                };
+                let length = content_length(parsed.headers)?;
                 if length > MAX_BODY {
                     return Err(Malformed(413));
                 }
@@ -328,6 +325,25 @@ fn read_request(
     }
 }
 
+/// The body's length from `Content-Length`: digits only (Rust's parser
+/// takes a sign too), and in one header, once (RFC 9112 6.3 says to refuse
+/// several, even if they agree); none: no body.
+fn content_length(headers: &[httparse::Header]) -> Result<usize, Malformed> {
+    let mut lengths = headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("content-length"));
+    match (lengths.next(), lengths.next()) {
+        (None, _) => Ok(0),
+        (Some(header), None) => std::str::from_utf8(header.value)
+            .ok()
+            .map(str::trim)
+            .filter(|text| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|text| text.parse().ok())
+            .ok_or(Malformed(400)),
+        _ => Err(Malformed(400)),
+    }
+}
+
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
@@ -344,7 +360,22 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
+/// Whether `value` may go into a header: no control characters (a CR or
+/// LF would end it, and start headers, or the body, of the value's
+/// choosing; a redirect's URL comes from the OIDC provider's discovery
+/// document, say).
+fn header_safe(value: &str) -> bool {
+    !value.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
 fn write_response(stream: &mut impl Write, response: &Response) -> io::Result<()> {
+    if !(header_safe(response.content_type)
+        && response.location.as_deref().is_none_or(header_safe)
+        && response.cookies.iter().all(|c| header_safe(c)))
+    {
+        log::warn!(status = response.status; "HTTP response with control characters in a header, not sent");
+        return write_response(stream, &Response::text(500, "internal error"));
+    }
     let mut head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\
          Cache-Control: {}\r\nX-Content-Type-Options: nosniff\r\n\
@@ -463,6 +494,46 @@ mod tests {
             Some(400)
         );
         assert_eq!(parse(b"garbage\r\n\r\n").err(), Some(400));
+        // Content-Length: digits only, once
+        for head in [
+            &b"POST / HTTP/1.1\r\nContent-Length: +3\r\n\r\nabc"[..],
+            b"POST / HTTP/1.1\r\nContent-Length: -0\r\n\r\n",
+            b"POST / HTTP/1.1\r\nContent-Length: \r\n\r\n",
+            b"POST / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\nabc",
+            b"POST / HTTP/1.1\r\nContent-Length: 3\r\ncontent-length: 0\r\n\r\nabc",
+        ] {
+            assert_eq!(
+                parse(head).err(),
+                Some(400),
+                "{}",
+                String::from_utf8_lossy(head)
+            );
+        }
+    }
+
+    /// A header value with a CR or LF isn't sent: a 500 instead.
+    #[test]
+    fn header_values_with_control_characters() {
+        let written = |response: Response| {
+            let mut out = Vec::new();
+            write_response(&mut out, &response).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let ok = written(Response::redirect("https://idp.example/auth?a=b".into()));
+        assert!(ok.starts_with("HTTP/1.1 303 "));
+        assert!(ok.contains("\r\nLocation: https://idp.example/auth?a=b\r\n"));
+        for evil in [
+            "https://idp.example/\r\nSet-Cookie: x=y",
+            "https://idp.example/\n",
+            "a\0b",
+        ] {
+            let out = written(Response::redirect(evil.into()));
+            assert!(out.starts_with("HTTP/1.1 500 "), "{out}");
+            assert!(!out.contains("Location") && !out.contains("x=y"), "{out}");
+            let mut cookie = Response::text(200, "ok");
+            cookie.cookies.push(evil.into());
+            assert!(written(cookie).starts_with("HTTP/1.1 500 "));
+        }
     }
 
     /// The client's transport against this server, with the protocol's
