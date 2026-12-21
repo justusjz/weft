@@ -1062,10 +1062,16 @@ pub fn escape(text: &str) -> String {
     out
 }
 
+/// Weft's logo (docs/assets/logo.svg) as the pages' icon, inline: the
+/// Content-Security-Policy allows `data:` images. web/index.html has the
+/// same.
+pub const FAVICON: &str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cg fill='none' stroke-width='8'%3E%3Cpath stroke='%232a5db0' d='M2 16H26M38 16H62M2 32H10M22 32H42M54 32H62M2 48H26M38 48H62'/%3E%3Cpath stroke='%237fa8ec' d='M16 2V10M16 22V42M16 54V62M32 2V26M32 38V62M48 2V10M48 22V42M48 54V62'/%3E%3C/g%3E%3C/svg%3E";
+
 /// A page; `body` must be escaped already.
 pub fn page(status: u16, title: &str, body: &str) -> Response {
     let html = format!(
-        "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><link rel=\"icon\" href=\"data:,\">\
+        "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <link rel=\"icon\" type=\"image/svg+xml\" href=\"{FAVICON}\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <title>{title}</title><style>body{{font-family:system-ui,sans-serif;max-width:32em;\
          margin:3em auto;padding:0 1em;line-height:1.5}}.code{{font-size:2.5em;\
