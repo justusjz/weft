@@ -67,6 +67,9 @@ serde_json = "1.0.157"
 rustls-native-certs = "0.8.5"
 # the enrollment server's SQLite store (feature server)
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"], optional = true }
+# the enrollment server's web interface: passkeys (feature server); the
+# ceremonies' state goes into the database, between their two requests
+webauthn-rs = { version = "0.6.3", default-features = false, features = ["danger-allow-state-serialisation"], optional = true }
 
 # Signals: on Linux, macOS and FreeBSD
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))'.dependencies]
@@ -95,7 +98,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)", "cfg(loom)", "c
 # weft-server binary, with its web interface (web/, built with npm, see
 # build.rs) and its SQLite store. Not in the weft binary: only the server's
 # image is built with it (see Dockerfile).
-server = ["dep:rusqlite", "weft-enroll/rusqlite"]
+server = ["dep:rusqlite", "dep:webauthn-rs", "weft-enroll/rusqlite"]
 
 # Static-key test mode for benchmarking the data plane before the control
 # plane is ported. Insecure: never enable this in a real build.

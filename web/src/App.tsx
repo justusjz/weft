@@ -1,10 +1,12 @@
-import { Match, Show, Switch, createResource } from "solid-js";
+import { Match, Show, Switch, createResource, createSignal } from "solid-js";
 import Audit from "./Audit";
 import Devices from "./Devices";
 import Invite from "./Invite";
 import Login from "./Login";
 import { navigate, onLink, path } from "./router";
+import { signIn as passkeySignIn, supported as passkeysSupported } from "./webauthn";
 import { ApiError, Session, get, post, setCsrf } from "./api";
+import Passkeys from "./Passkeys";
 import Setup from "./Setup";
 import SignIn from "./SignIn";
 import Status, { LighthouseWarning } from "./Status";
@@ -22,13 +24,37 @@ async function loadSession(): Promise<Session | null> {
   }
 }
 
-function SignedOut() {
+function SignedOut(props: { done: () => void }) {
+  const [error, setError] = createSignal("");
+  const [busy, setBusy] = createSignal(false);
+  const withPasskey = async () => {
+    setError("");
+    setBusy(true);
+    try {
+      await passkeySignIn();
+      props.done();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
     <main class="narrow">
       <h1>Not signed in</h1>
+      <Show when={passkeysSupported()}>
+        <p>
+          <button class="primary" onClick={withPasskey} disabled={busy()}>
+            {busy() ? "Waiting for the passkey…" : "Sign in with a passkey"}
+          </button>
+        </p>
+        <Show when={error()}>
+          <p class="error">{error()}</p>
+        </Show>
+      </Show>
       <p>
-        To sign in, run <code>weft-server login --name &lt;your name&gt;</code> on the server,
-        and open the link it prints. In Docker:{" "}
+        Or run <code>weft-server login --name &lt;your name&gt;</code> on the server, and open the
+        link it prints. In Docker:{" "}
         <code>docker compose exec weft /weft-server login --name &lt;your name&gt;</code>
       </p>
     </main>
@@ -60,7 +86,7 @@ export default function App() {
         </main>
       </Match>
       <Match when={session() === null}>
-        <SignedOut />
+        <SignedOut done={refetch} />
       </Match>
       <Match when={session()?.configured === false}>
         <Setup done={refetch} />
@@ -91,6 +117,13 @@ export default function App() {
                   onClick={onLink("/sign-in")}
                 >
                   Signing in
+                </a>
+                <a
+                  href="/admin/passkeys"
+                  classList={{ active: path() === "/passkeys" }}
+                  onClick={onLink("/passkeys")}
+                >
+                  Passkeys
                 </a>
                 <a
                   href="/admin/audit"
@@ -128,6 +161,9 @@ export default function App() {
                 </Match>
                 <Match when={path() === "/sign-in"}>
                   <SignIn />
+                </Match>
+                <Match when={path() === "/passkeys"}>
+                  <Passkeys />
                 </Match>
                 <Match when={path() === "/status"}>
                   <Status />

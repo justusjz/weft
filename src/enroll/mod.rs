@@ -20,7 +20,7 @@
 //! - `reference`: the server itself.
 //! - `lighthouse`: its own lighthouse, a child process.
 //! - `oidc`, `users`: its sign-in with OpenID Connect, and its users.
-//! - `web`: its web interface.
+//! - `web`: its web interface; `passkeys`: signing in to it with them.
 //! - `server_cli`: its command line, `weft-server`.
 //! - `agent`: the enrolled node's thread that polls and renews.
 //! - `embedded`: enrollment for apps that store the state themselves
@@ -41,6 +41,8 @@ pub mod lighthouse;
 pub use crate::weft_enroll::message;
 #[cfg(feature = "server")]
 pub mod oidc;
+#[cfg(feature = "server")]
+pub mod passkeys;
 #[cfg(feature = "server")]
 pub mod reference;
 #[cfg(feature = "server")]

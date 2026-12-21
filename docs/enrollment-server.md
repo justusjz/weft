@@ -219,6 +219,17 @@ carry a token of their session (`X-CSRF-Token`), and the server refuses a POST t
 from its own origin (the `Origin` header has to match `url`, or before the setup, the `Host` the
 request went to).
 
+Once signed in, an admin can add passkeys (the "Passkeys" page: a security key, or a phone's or
+computer's screen lock), and sign in with one of them later, without a link ("Sign in with a
+passkey" on the signed-out page). Passkeys need the server's URL with a domain name (browsers
+refuse IP addresses), over HTTPS (or `http://localhost`): its host is the relying party.
+Signing in asks for user verification (a PIN or biometrics), and doesn't ask who: the browser
+gets every admin's credential IDs, and the passkey chosen says who it is. Every admin sees and
+can remove every passkey (a lost key, say); links keep working, so losing all passkeys locks no
+one out. The database keeps the passkeys' public keys, and each ceremony's state between its two
+requests, for 5 minutes (so any replica can take the second one), with at most 64 at a time. The
+audit log records added and removed passkeys and each sign-in with one.
+
 ## Signing In With OIDC
 
 The web interface's "Signing in" page sets it up: the provider's issuer, the client ID and secret,

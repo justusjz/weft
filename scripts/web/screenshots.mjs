@@ -8,8 +8,11 @@
 //   node scripts/web/screenshots.mjs <origin> <link> <out dir> [steps...]
 //
 // Steps: setup (fills the setup form, submits), invite (creates an
-// invite), groups (edits the first editable device's groups), devices,
-// audit; each writes <out dir>/<step>.png.
+// invite), groups (edits the first editable device's groups), passkeys
+// (adds a passkey with a virtual authenticator, signs out, and signs in
+// with it: the server's URL must be https or http://localhost), or any
+// page's path (devices, audit, status, sign-in); each writes
+// <out dir>/<step>.png.
 import { spawn } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -51,7 +54,12 @@ ws.addEventListener("message", (event) => {
     pending.delete(message.id);
   } else if (message.method === "Runtime.consoleAPICalled" && message.params.type === "error") {
     errors.push(message.params.args.map((a) => a.value ?? a.description).join(" "));
-  } else if (message.method === "Log.entryAdded" && message.params.entry.level === "error") {
+  } else if (
+    message.method === "Log.entryAdded" &&
+    message.params.entry.level === "error" &&
+    // signed out: the app asks for the session, and learns it has none
+    !message.params.entry.text.includes("status of 401")
+  ) {
     errors.push(message.params.entry.text);
   }
 });
@@ -111,6 +119,32 @@ for (const step of steps) {
     await evaluate(`document.querySelector("form.inline-edit button.primary").click()`);
     await sleep(1000);
     await shot("groups");
+  } else if (step === "passkeys") {
+    await send("WebAuthn.enable", { enableUI: false });
+    await send("WebAuthn.addVirtualAuthenticator", {
+      options: {
+        protocol: "ctap2",
+        transport: "internal",
+        hasResidentKey: true,
+        hasUserVerification: true,
+        isUserVerified: true,
+        automaticPresenceSimulation: true,
+      },
+    });
+    await goto(`${origin}/admin/passkeys`);
+    await fill('input[placeholder^="e.g. YubiKey"]', "test key");
+    await evaluate(`document.querySelector("form button.primary").click()`);
+    await sleep(1500);
+    await shot("passkeys");
+    const added = await evaluate(`document.body.innerText.includes("test key")`);
+    if (!added) errors.push("the passkey wasn't added: " + (await evaluate("document.body.innerText")));
+    await evaluate(`[...document.querySelectorAll("button")].find((b) => b.textContent === "Sign out").click()`);
+    await sleep(1000);
+    await evaluate(`[...document.querySelectorAll("button")].find((b) => b.textContent.includes("passkey")).click()`);
+    await sleep(1500);
+    await shot("passkey-signed-in");
+    const signedIn = await evaluate(`!!document.querySelector("header")`);
+    if (!signedIn) errors.push("not signed in with the passkey: " + (await evaluate("document.body.innerText")));
   } else {
     await goto(`${origin}/admin/${step === "devices" ? "" : step}`);
     await shot(step);

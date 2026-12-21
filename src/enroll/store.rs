@@ -169,6 +169,25 @@ const MIGRATIONS: &[&str] = &[
     "
     ALTER TABLE codes ADD COLUMN owner TEXT;
     ",
+    // 5: passkeys for the web interface (see `web`): the admins' passkeys
+    // (webauthn-rs's, as JSON: public key, counter), and the ceremonies in
+    // progress (their state, between the two requests)
+    "
+    CREATE TABLE admin_passkeys (
+        id BLOB PRIMARY KEY,
+        name TEXT NOT NULL,
+        label TEXT NOT NULL,
+        passkey TEXT NOT NULL,
+        created BIGINT NOT NULL,
+        used BIGINT
+    );
+    CREATE TABLE passkey_ceremonies (
+        id BLOB PRIMARY KEY,
+        name TEXT,
+        state TEXT NOT NULL,
+        started BIGINT NOT NULL
+    );
+    ",
 ];
 
 /// How long a transaction waits for another process's (another replica's
@@ -1168,6 +1187,21 @@ pub struct AdminSession {
     pub seen: u64,
 }
 
+/// An admin's passkey, for the web interface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminPasskey {
+    /// The credential's ID.
+    pub id: Vec<u8>,
+    /// Whose (as `weft-server login --name` said).
+    pub name: String,
+    /// What the admin called it, e.g. "YubiKey".
+    pub label: String,
+    /// webauthn-rs's `Passkey`, as JSON.
+    pub passkey: String,
+    pub created: u64,
+    pub used: Option<u64>,
+}
+
 impl Tx<'_> {
     // the web interface's sign-in
 
@@ -1234,6 +1268,100 @@ impl Tx<'_> {
         Ok(())
     }
 
+    // passkeys
+
+    pub fn put_admin_passkey(&self, passkey: &AdminPasskey) -> Result<()> {
+        self.0.execute(
+            "INSERT OR REPLACE INTO admin_passkeys (id, name, label, passkey, created, used)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                passkey.id,
+                passkey.name,
+                passkey.label,
+                passkey.passkey,
+                int(passkey.created),
+                passkey.used.map(int)
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Every admin's passkeys, oldest first.
+    pub fn admin_passkeys(&self) -> Result<Vec<AdminPasskey>> {
+        let mut statement = self.0.prepare(
+            "SELECT id, name, label, passkey, created, used FROM admin_passkeys ORDER BY created",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(AdminPasskey {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                label: row.get(2)?,
+                passkey: row.get(3)?,
+                created: uint(row, 4)?,
+                used: row.get::<_, Option<i64>>(5)?.map(|t| t.max(0) as u64),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Whether there was one.
+    pub fn delete_admin_passkey(&self, id: &[u8]) -> Result<bool> {
+        Ok(self
+            .0
+            .execute("DELETE FROM admin_passkeys WHERE id = ?1", [id])?
+            > 0)
+    }
+
+    pub fn put_passkey_ceremony(
+        &self,
+        id: &[u8],
+        name: Option<&str>,
+        state: &str,
+        now: u64,
+    ) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO passkey_ceremonies (id, name, state, started) VALUES (?1, ?2, ?3, ?4)",
+            params![id, name, state, int(now)],
+        )?;
+        Ok(())
+    }
+
+    /// Ceremonies started at or after `after`.
+    pub fn count_passkey_ceremonies(&self, after: u64) -> Result<u64> {
+        Ok(self.0.query_row(
+            "SELECT count(*) FROM passkey_ceremonies WHERE started >= ?1",
+            [int(after)],
+            |row| uint(row, 0),
+        )?)
+    }
+
+    /// The ceremony `id` (its admin, for a registration, and its state),
+    /// gone afterwards; None if there's none, or it started before
+    /// `after`.
+    pub fn take_passkey_ceremony(
+        &self,
+        id: &[u8],
+        after: u64,
+    ) -> Result<Option<(Option<String>, String)>> {
+        let ceremony = self
+            .0
+            .query_row(
+                "SELECT name, state, started FROM passkey_ceremonies WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, String>(1)?,
+                        uint(row, 2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        self.0
+            .execute("DELETE FROM passkey_ceremonies WHERE id = ?1", [id])?;
+        Ok(ceremony.and_then(|(name, state, started)| (started >= after).then_some((name, state))))
+    }
+
     /// Forget links that expired before `now`, and sessions created before
     /// `created_before` or last used before `seen_before`.
     pub fn clean_admin(&self, now: u64, created_before: u64, seen_before: u64) -> Result<()> {
@@ -1242,6 +1370,11 @@ impl Tx<'_> {
         self.0.execute(
             "DELETE FROM admin_sessions WHERE created < ?1 OR seen < ?2",
             params![int(created_before), int(seen_before)],
+        )?;
+        // ceremonies take minutes at most
+        self.0.execute(
+            "DELETE FROM passkey_ceremonies WHERE started < ?1",
+            [int(now.saturating_sub(3600))],
         )?;
         Ok(())
     }

@@ -33,6 +33,9 @@ allow = [
     "MIT-0",
     "0BSD",
     "Unicode-3.0",
+    # webauthn-rs and its crates (the server's passkeys): file-level
+    # copyleft, used unchanged
+    "MPL-2.0",
 ]
 confidence-threshold = 0.8
 

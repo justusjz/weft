@@ -24,6 +24,7 @@ use crate::util::prefix::Prefix;
 use crate::enroll::{
     http::{Request, Response},
     message::hex,
+    passkeys,
     reference::page,
     server::{DeviceId, DeviceSummary, Grant},
     settings,
@@ -430,11 +431,11 @@ fn asset(name: &str) -> Response {
 
 include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
 
-fn json(status: u16, value: &serde_json::Value) -> Response {
+pub(super) fn json(status: u16, value: &serde_json::Value) -> Response {
     Response::new(status, "application/json", value.to_string())
 }
 
-fn api_error(status: u16, message: &str) -> Response {
+pub(super) fn api_error(status: u16, message: &str) -> Response {
     json(status, &serde_json::json!({ "error": message }))
 }
 
@@ -455,11 +456,29 @@ fn login(db: &mut impl Db, site: &Site, request: &Request, now: u64) -> Result<R
              login --name <your name> on the server again for a new one",
         ));
     };
+    start_session(
+        db,
+        site,
+        &name,
+        &format!("a link (from {})", request.ip),
+        now,
+    )
+}
+
+/// A new session for `name`, who signed in with `how`: the answer, with
+/// its cookie.
+pub(super) fn start_session(
+    db: &mut impl Db,
+    site: &Site,
+    name: &str,
+    how: &str,
+    now: u64,
+) -> Result<Response> {
     let token = token();
     let mut csrf = [0u8; 32];
     rand::fill(&mut csrf).expect("system randomness unavailable");
     let session = AdminSession {
-        name: name.clone(),
+        name: name.to_owned(),
         csrf: csrf.to_vec(),
         created: now,
         seen: now,
@@ -470,10 +489,7 @@ fn login(db: &mut impl Db, site: &Site, request: &Request, now: u64) -> Result<R
     })?;
     db.note(
         now,
-        format!(
-            "{name} signed in to the web interface with a link (from {})",
-            request.ip
-        ),
+        format!("{name} signed in to the web interface with {how}"),
     )?;
     let mut response = json(200, &serde_json::json!({}));
     response.cookies.push(site.session_cookie(&token));
@@ -492,8 +508,11 @@ fn api(db: &mut impl Db, site: &Site, request: &Request, path: &str, now: u64) -
             "the request didn't come from this server's page",
         ));
     }
-    if (path, post) == ("login", true) {
-        return login(db, site, request, now);
+    match (path, post) {
+        ("login", true) => return login(db, site, request, now),
+        ("passkey-login/begin", true) => return passkeys::login_begin(db, site, now),
+        ("passkey-login/finish", true) => return passkeys::login_finish(db, site, request, now),
+        _ => {}
     }
     let Some((hash, session)) = session(db, site, request, now)? else {
         return Ok(api_error(401, "not signed in"));
@@ -580,6 +599,14 @@ fn api(db: &mut impl Db, site: &Site, request: &Request, path: &str, now: u64) -
             response.cookies.push(site.clear_cookie());
             response
         }
+        ("passkeys", false) => passkeys::list(db, site, &session)?,
+        ("passkeys/register/begin", true) => {
+            passkeys::register_begin(db, site, &session, request, now)?
+        }
+        ("passkeys/register/finish", true) => {
+            passkeys::register_finish(db, site, &session, request, now)?
+        }
+        ("passkeys/remove", true) => passkeys::remove(db, &session, request, now)?,
         ("sign-in", false) => sign_in_settings(db, site)?,
         ("sign-in", true) => set_sign_in(db, &session, request, now)?,
         _ => match db.network() {
@@ -1275,6 +1302,115 @@ mod tests {
             audit.iter().any(|t| t == "alice turned signing in off"),
             "{audit:?}"
         );
+    }
+
+    #[test]
+    fn passkey_ceremonies() {
+        let mut store = Store::memory();
+        let site = Site {
+            url: Some(URL),
+            secure: true,
+            status: None,
+            sign_in: None,
+        };
+        let (cookie, csrf) = sign_in(&mut store, &site, 1000);
+        let post = |store: &mut Store, path: &str, body: serde_json::Value, now: u64| {
+            handle(
+                store,
+                &site,
+                &api_post(path, &body.to_string(), &cookie, &csrf),
+                now,
+            )
+        };
+        // none to sign in with yet (no session needed, only our origin)
+        let mut begin = request("POST", "/admin/api/passkey-login/begin", "{}", None);
+        assert_eq!(handle(&mut store, &site, &begin, 1001).status, 404);
+        begin.origin = Some("https://evil.example.com".into());
+        assert_eq!(handle(&mut store, &site, &begin, 1001).status, 403);
+        // a registration: the options, for the server's RP ID
+        assert_eq!(
+            post(
+                &mut store,
+                "passkeys/register/begin",
+                serde_json::json!({ "label": "" }),
+                1001
+            )
+            .status,
+            400
+        );
+        let begun = body(&post(
+            &mut store,
+            "passkeys/register/begin",
+            serde_json::json!({ "label": "key" }),
+            1001,
+        ));
+        assert_eq!(
+            begun["options"]["publicKey"]["rp"]["id"],
+            "weft.example.com"
+        );
+        assert_eq!(begun["options"]["publicKey"]["user"]["name"], "alice");
+        let ceremony = begun["ceremony"].as_str().unwrap().to_owned();
+        // a credential that isn't one: refused, and the ceremony is used up
+        let finish = |ceremony: &str| {
+            serde_json::json!({
+                "ceremony": ceremony,
+                "credential": {
+                    "id": "AAAA", "rawId": "AAAA", "type": "public-key",
+                    "response": { "attestationObject": "AAAA", "clientDataJSON": "AAAA" },
+                    "extensions": {},
+                },
+            })
+        };
+        assert_eq!(
+            post(
+                &mut store,
+                "passkeys/register/finish",
+                finish(&ceremony),
+                1002
+            )
+            .status,
+            400
+        );
+        assert_eq!(
+            post(
+                &mut store,
+                "passkeys/register/finish",
+                finish(&ceremony),
+                1002
+            )
+            .status,
+            409
+        );
+        // expired after five minutes
+        let late = body(&post(
+            &mut store,
+            "passkeys/register/begin",
+            serde_json::json!({ "label": "key" }),
+            1003,
+        ));
+        let late = late["ceremony"].as_str().unwrap();
+        assert_eq!(
+            post(&mut store, "passkeys/register/finish", finish(late), 1304).status,
+            409
+        );
+        let list = body(&handle(
+            &mut store,
+            &site,
+            &request("GET", "/admin/api/passkeys", "", Some(&cookie)),
+            1005,
+        ));
+        assert_eq!(list["passkeys"], serde_json::json!([]));
+        assert_eq!(list["available"], true);
+        // an IP address can't be a relying party
+        let ip = Site {
+            url: Some("https://192.0.2.1"),
+            secure: true,
+            status: None,
+            sign_in: None,
+        };
+        let mut begin = request("POST", "/admin/api/passkey-login/begin", "{}", None);
+        begin.origin = Some("https://192.0.2.1".into());
+        assert_eq!(handle(&mut store, &ip, &begin, 1006).status, 409);
     }
 
     #[test]
