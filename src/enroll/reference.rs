@@ -350,7 +350,12 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
         failed: None,
         checking: false,
         generation: 0,
-        roots: Arc::new(crate::enroll::https::system_roots()?),
+        // not needed without OIDC (or with a provider at http://), and the
+        // image has none of its own: missing ones only fail discoveries
+        roots: match crate::enroll::https::system_roots() {
+            Ok(roots) => Ok(Arc::new(roots)),
+            Err(e) => Err(e.to_string()),
+        },
         discovered,
         checks: None,
         results,
@@ -498,12 +503,27 @@ struct SignIn {
     checking: bool,
     /// Discoveries for older settings are ignored.
     generation: u64,
-    roots: Arc<Vec<Vec<u8>>>,
+    /// The system's root certificates, or why there are none.
+    roots: Result<Arc<Vec<Vec<u8>>>, String>,
     discovered: Sender<(u64, Result<Provider, String>)>,
     /// The checker thread of the current provider (which ends once this
     /// is dropped).
     checks: Option<Sender<users::CheckJob>>,
     results: Sender<(String, u64, users::Outcome)>,
+}
+
+/// Asks the provider for its settings; without root certificates, only
+/// a provider at http:// can answer.
+fn discover(
+    config: &OidcConfig,
+    roots: &Result<Arc<Vec<Vec<u8>>>, String>,
+) -> Result<Provider, String> {
+    let none = Vec::new();
+    let found = Provider::discover(config, roots.as_deref().unwrap_or(&none));
+    found.map_err(|e| match roots {
+        Err(why) => format!("{e} ({why})"),
+        Ok(_) => e.to_string(),
+    })
 }
 
 impl SignIn {
@@ -527,7 +547,7 @@ impl SignIn {
         }
         self.config = config;
         if now && let Some(oidc) = &self.config {
-            let found = Provider::discover(oidc, &self.roots).map_err(|e| e.to_string());
+            let found = discover(oidc, &self.roots);
             self.discovered(self.generation, found);
         } else {
             self.discover();
@@ -542,7 +562,7 @@ impl SignIn {
         let (generation, roots, discovered) =
             (self.generation, self.roots.clone(), self.discovered.clone());
         thread::spawn(move || {
-            let found = Provider::discover(&config, &roots).map_err(|e| e.to_string());
+            let found = discover(&config, &roots);
             let _ = discovered.send((generation, found));
         });
     }
