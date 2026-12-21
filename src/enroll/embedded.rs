@@ -306,7 +306,7 @@ impl Enrolling {
 const PLACEHOLDER: &str = "state";
 
 /// A profile for an enrolled device: the local settings (no firewall
-/// rules: everything outbound, inbound only replies).
+/// rules: everything outbound, inbound only replies and pings).
 pub fn default_profile() -> String {
     format!("listen = \"[::]:0\"\nenrollment = \"{PLACEHOLDER}\"\n")
 }

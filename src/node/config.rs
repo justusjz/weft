@@ -167,6 +167,10 @@ pub struct Config {
     /// some, everything else is denied. `port` is the peer's port.
     #[serde(default)]
     pub outbound: Vec<FirewallRule>,
+    /// ICMP (pings) from every peer to this node's own addresses, as an
+    /// inbound rule after the configured ones.
+    #[serde(default = "yes")]
+    pub allow_icmp: bool,
     /// What happens to packets the inbound rules don't allow.
     #[serde(default)]
     pub inbound_action: Action,
@@ -353,10 +357,12 @@ fn unix_time(t: &toml::value::Datetime) -> Result<u64, String> {
 #[serde(rename_all = "lowercase")]
 pub enum Action {
     /// Drop them silently.
-    #[default]
     Drop,
     /// Drop them, and answer with an ICMPv6 Destination Unreachable
     /// (administratively prohibited), so that applications fail right away.
+    /// The default: a peer that completed a handshake already knows we
+    /// exist, so silence hides nothing.
+    #[default]
     Reject,
 }
 
@@ -1361,8 +1367,19 @@ impl Config {
                 })
                 .collect()
         };
+        let mut inbound: Vec<Rule> = convert(&self.inbound);
+        let icmp = Rule {
+            protocol: firewall::Protocol::Icmp,
+            port: None,
+            peers: Peers::All,
+            local: None,
+        };
+        // not twice, where a rule already says the same
+        if self.allow_icmp && !inbound.contains(&icmp) {
+            inbound.push(icmp);
+        }
         Rules {
-            inbound: convert(&self.inbound),
+            inbound,
             outbound: convert(&self.outbound),
             reject_inbound: self.inbound_action == Action::Reject,
             reject_outbound: self.outbound_action == Action::Reject,
@@ -1506,9 +1523,9 @@ groups = ["databases"]
         assert_eq!(outbound[0].port, Some(5432.into()));
         assert_eq!(
             (c.inbound_action, c.outbound_action),
-            (Action::Reject, Action::Drop)
+            (Action::Reject, Action::Reject)
         );
-        assert!(c.rules().reject_inbound && !c.rules().reject_outbound);
+        assert!(c.rules().reject_inbound && c.rules().reject_outbound);
     }
 
     #[test]
@@ -1536,6 +1553,38 @@ local_cidrs = ["192.168.1.0/24"]
             Config::parse(&EXAMPLE.replace("cidrs = [\"fd00::/120\"]", "local_cidrs = [\"x\"]"))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn icmp_and_reject_by_default() {
+        let base = r#"
+listen = "0.0.0.0:4242"
+certificate = "a.crt"
+key = "a.key"
+ca = ["ca.crt"]
+"#;
+        let icmp = Rule {
+            protocol: firewall::Protocol::Icmp,
+            port: None,
+            peers: Peers::All,
+            local: None,
+        };
+        let rules = Config::parse(base).unwrap().rules();
+        assert_eq!(rules.inbound, vec![icmp.clone()]);
+        assert!(rules.reject_inbound && rules.reject_outbound);
+        let off = Config::parse(&format!(
+            "{base}allow_icmp = false\ninbound_action = \"drop\"\n"
+        ))
+        .unwrap()
+        .rules();
+        assert!(off.inbound.is_empty() && !off.reject_inbound);
+        // after the configured rules, and not twice
+        let tcp = format!("{base}[[inbound]]\nproto = \"tcp\"\n");
+        let rules = Config::parse(&tcp).unwrap().rules().inbound;
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[1], icmp);
+        let same = format!("{base}[[inbound]]\nproto = \"icmp\"\n");
+        assert_eq!(Config::parse(&same).unwrap().rules().inbound, vec![icmp]);
     }
 
     #[test]

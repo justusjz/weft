@@ -22,14 +22,11 @@ lighthouses = ["fd00::1"]
 [hosts]
 "fd00::1" = ["203.0.113.10:4242", "lighthouse.example.org:4242"]
 
-# Accept SSH from admins, and pings from everyone
+# Accept SSH from admins (pings from everyone are allowed by default, see `allow_icmp`)
 [[inbound]]
 proto = "tcp"
 port = 22
 groups = ["admins"]
-
-[[inbound]]
-proto = "icmp"
 ```
 
 ## Settings
@@ -355,9 +352,6 @@ new bundles there too, so the directory must stay writable: Weft refuses to star
 ```toml
 listen = "[::]:4242"
 enrollment = "/var/lib/weft"
-
-[[inbound]]
-proto = "icmp"
 ```
 
 The bundle holds the node's certificate, the CAs, blocked certificates and keys, the lighthouses
@@ -711,7 +705,8 @@ tcpdump -ni enp2s0 icmp                 # requests to the host, and its answers
 ```
 
 - Requests don't show up on `weft0`: the peer has no route through the gateway, or Weft's
-  firewall on the gateway doesn't allow them (`inbound_action = "reject"` makes that visible).
+  firewall on the gateway doesn't allow them (then the peer's ping says "Destination Unreachable",
+  unless `inbound_action = "drop"`).
 - They show up on `weft0`, but not on `enp2s0`: forwarding is off (step 2), the host's firewall
   drops them (step 4), or the reverse path filter drops them (step 1).
 - They leave `enp2s0` from the peer's overlay address although the gateway should masquerade:
@@ -763,7 +758,8 @@ leave the choice to the system, e.g. `ip route add 224.0.0.167/32 dev weft0`.
 
 All rules allow traffic; there are no deny rules.
 
-- Inbound, everything that no `[[inbound]]` rule allows is denied.
+- Inbound, everything that no `[[inbound]]` rule allows is denied. ICMP to the node's own
+  addresses is allowed by default (`allow_icmp`).
 - Outbound, everything from this node's own addresses is allowed as long as there is no
   `[[outbound]]` rule without `local_cidrs`. With at least one, everything else from them is
   denied.
@@ -810,11 +806,14 @@ some groups and some prefixes, write two rules.
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `inbound_action` | `"drop"` | What happens to inbound packets no rule allows: `"drop"`, or `"reject"` to answer with an ICMPv6 Destination Unreachable (administratively prohibited) |
-| `outbound_action` | `"drop"` | The same for outbound packets |
+| `allow_icmp` | `true` | ICMP (pings) from every peer to this node's own addresses, as an `[[inbound]]` rule with `proto = "icmp"` after the configured ones (`weft status firewall` lists it as such). Networks the node serves still need rules of their own |
+| `inbound_action` | `"reject"` | What happens to inbound packets no rule allows: `"reject"` to answer with an ICMPv6 Destination Unreachable (administratively prohibited), or `"drop"` to drop them silently |
+| `outbound_action` | `"reject"` | The same for outbound packets |
 
 With `"reject"`, applications fail right away (`connect()` returns "Permission denied") instead
-of running into a timeout. Answers are limited to 100 per second and tunnel.
+of running into a timeout. Answers are limited to 100 per second and tunnel. Dropping silently
+hides little: only peers with a tunnel to the node, which completed a handshake with it, get
+the answers, and they already know it exists.
 
 ### Performance
 

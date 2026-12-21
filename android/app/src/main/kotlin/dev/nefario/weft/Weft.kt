@@ -68,7 +68,7 @@ object Weft {
 
     external fun summary(state: String): Summary
 
-    /** The local part of an enrolled profile: everything outbound, inbound only replies. */
+    /** The local part of an enrolled profile: everything outbound, inbound only replies and pings. */
     external fun defaultProfile(): String
 
     /**

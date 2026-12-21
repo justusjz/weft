@@ -78,7 +78,7 @@ ping -6 -c 10 -i 0.2 -s 1000 fd00::2 >/dev/null & PING=$!
 timeout 1.5 "$BIN" status --local-api "$WORK/a.sock" --watch 1 | awk '/^weft /{n++} n==2' || true
 wait $PING || true
 echo "--- weft status --json (B): $("$BIN" status --local-api "$WORK/b.sock" --json | grep -c '"state": "up"') peer(s) up"
-config b b fd00::1 10.9.0.1 "" > b.toml
+config b b fd00::1 10.9.0.1 "" "allow_icmp = false" > b.toml
 kill -HUP $WEFT_B; sleep 0.5
 ping_b "2. pings no longer allowed"
 echo "--- weft status counters (B): the firewall's drops"; inb "$BIN" status --local-api "$WORK/b.sock" counters
