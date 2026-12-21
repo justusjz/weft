@@ -53,3 +53,12 @@ An entry leaves this list when a release makes the change; the release notes say
   suite 7 (`mlkem1024-p384-v2`) the default. Until then, the default stays suite 3 with
   version 1, so that the default changes once rather than twice (first to suite 7, then to
   version 2). A later breaking release removes version 1 and suites 1 to 5.
+
+## Files
+
+- **Networks' configurations only in `/var/lib/weft/<name>`.** Today `weft run --network home`
+  (and `weft@home`) also finds a configuration made by hand in `/etc/weft/home/config.toml`, as
+  before networks had directories of their own. That lookup would go: a network's configuration
+  is in its directory, next to its enrollment, and only there (`--config` still runs any file).
+  Configurations in `/etc/weft` would need moving first (see "Networks" in
+  [configuration.md](configuration.md)), and the packages would stop making `/etc/weft`.
