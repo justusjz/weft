@@ -42,7 +42,9 @@ Weft, which asks the resolvers of the network the phone is on.
 ## Joining a network
 
 With an enrollment server (see docs/enrollment-server.md), "Join a network"
-takes an invite (`weft://enroll?...`, pasted, or opened as a link). The app
+takes an invite (`weft://enroll?...` or a join link, `https://.../join#...`,
+pasted, or opened as a link; a QR code of an invite opens the server's join
+page, which opens the app). The app
 shows the server and the CA's fingerprint for the user to confirm, then
 enrolls with the invite's code, or has the user sign in in a browser (on
 the phone or elsewhere) and type in the code the page shows. Any app can

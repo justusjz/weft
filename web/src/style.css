@@ -294,3 +294,16 @@ form.inline-edit input {
   background: var(--panel);
   border: 1px solid var(--line);
 }
+
+.qr-box {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.5rem;
+  margin: 1rem 0;
+}
+
+.qr {
+  width: 16rem;
+  height: 16rem;
+}

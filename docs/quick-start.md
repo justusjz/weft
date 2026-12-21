@@ -128,7 +128,8 @@ groups = ["admins"]
 
 and run it, e.g. with systemd: `systemctl enable --now weft@home` (see
 [configuration.md](configuration.md) for the settings, the firewall rules in particular). On
-Android, the app takes the invite as a link or pasted in.
+Android, scan the invite's QR code with the camera (it opens the server's join page, which opens
+the app), or paste the invite in the app.
 
 The device asks the server for news about once an hour, renews its certificate on its own, and
 finds the other devices through the lighthouse. The web interface lists the devices, removes them

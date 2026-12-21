@@ -1,5 +1,6 @@
 import { Show, createSignal } from "solid-js";
 import { post } from "./api";
+import Qr, { joinLink } from "./Qr";
 
 const VALIDITY = [
   { label: "1 hour", seconds: 3600 },
@@ -126,6 +127,14 @@ export default function Invite() {
           The invite for <strong>{name()}</strong>. Send it to the device's owner over a
           channel you trust: whoever has it can enroll a device in the network.
         </p>
+        <Show when={joinLink(invite())}>
+          {(link) => (
+            <div class="qr-box">
+              <Qr text={link()} label={`QR code of the invite for ${name()}`} />
+              <small>Scan it with the phone's camera: it opens the invite in the Weft app.</small>
+            </div>
+          )}
+        </Show>
         <textarea class="mono invite" readOnly rows={4} value={invite()} />
         <div class="row">
           <button class="primary" onClick={copy}>
@@ -135,8 +144,8 @@ export default function Invite() {
         </div>
         <h2>Enrolling</h2>
         <p>
-          On Linux, macOS, Windows or FreeBSD: <code>weft enroll</code>, which asks for the
-          invite. On Android: paste it in the app, or open it as a link.
+          On Android: scan the QR code, or paste the invite in the app, or open it as a link. On
+          Linux, macOS, Windows or FreeBSD: <code>weft enroll</code>, which asks for the invite.
         </p>
       </Show>
     </div>

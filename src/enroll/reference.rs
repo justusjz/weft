@@ -710,6 +710,26 @@ fn ask_owner<T>(jobs: &Sender<SignInJob>, job: impl FnOnce(Sender<T>) -> SignInJ
     answer.recv().ok()
 }
 
+/// The join page, which the QR codes of invites link to: `/join#<the
+/// invite's fields>`. Phone cameras open https links, not weft:// ones, so
+/// its script (`join.js`) hands the invite to the app. All of it happens in
+/// the browser: the fields after `#` never reach the server.
+const JOIN: &str = "<div id=\"invite-box\"><p>An invite to the Weft network at \
+    <strong id=\"server\"></strong>.</p>\
+    <p><a id=\"open\" href=\"#\" style=\"display:inline-block;padding:.6em 1.2em;\
+    background:#2a5db0;color:#fff;border-radius:.4em;text-decoration:none\">Open in the Weft \
+    app</a></p><h2>No app yet?</h2><p>On Android, install the Weft app (from \
+    <a href=\"https://github.com/justusjz/weft/releases/latest\">its releases</a>), and open \
+    the invite again. On Linux, macOS, Windows or FreeBSD, install Weft, run \
+    <code>weft enroll</code> as root, and paste the invite:</p>\
+    <textarea id=\"invite\" readonly rows=\"4\" style=\"width:100%;font-family:ui-monospace,\
+    monospace\"></textarea><p>Whoever has the invite can enroll a device with it, once.</p>\
+    </div><p id=\"bad\" hidden>This link holds no invite: ask whoever sent it for a new one.</p>\
+    <noscript><p>This page needs JavaScript to read the invite.</p></noscript>\
+    <script src=\"/join.js\"></script>";
+
+const JOIN_JS: &str = include_str!("join.js");
+
 fn unknown_enrollment() -> Response {
     page(
         404,
@@ -731,6 +751,13 @@ impl Web {
             let answer =
                 crate::enroll::message::Answer::error(crate::enroll::message::ErrorCode::Malformed);
             return Response::new(200, "application/cbor", answer.encode_with(None));
+        }
+        if request.method == "GET" {
+            match path {
+                "/join" => return page(200, "Join a Weft network", JOIN),
+                "/join.js" => return Response::new(200, "text/javascript; charset=utf-8", JOIN_JS),
+                _ => {}
+            }
         }
         let oidc = path.starts_with("/sign-in/") || path == "/oidc/callback";
         if request.method != "GET" || !oidc {

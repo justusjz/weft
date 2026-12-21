@@ -80,6 +80,18 @@ weft://enroll?server=https%3A%2F%2Fweft.example.com&ca=sha256:4f0c…e1&code=…
 Clients ignore parameters they don't know. They always ask the user before they enroll, showing
 the server's host name: an invite decides which network the device joins.
 
+Phone cameras open `https` links, not `weft://` ones, so a QR code holds a link to a page of the
+server instead, with the same parameters after `#` (which browsers don't send to the server):
+
+```
+https://weft.example.com/join#server=https%3A%2F%2Fweft.example.com&ca=sha256:4f0c…e1&code=…
+```
+
+The page (the reference server's `/join`) hands them to the app as `weft://enroll?…`, in the
+browser. Clients accept such a link as an invite too: any `https` (or `http`) URL whose path ends
+in `/join`, with the parameters after `#`. Only the parameters count, not where the link points:
+the CA's fingerprint comes from the link, never from the page.
+
 ## Transport
 
 Every request is an HTTPS `POST` of a CBOR message (`Content-Type: application/cbor`) to the
