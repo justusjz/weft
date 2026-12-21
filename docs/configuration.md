@@ -46,7 +46,7 @@ TOML.
 | `key` | (required) | The node's private key |
 | `ca` | none | Trusted CAs |
 | `trusted` | none | IDs of certificates trusted without a CA (see "Without a CA") |
-| `enrollment` | none | The state directory of `weft enroll` (e.g. `"/var/lib/weft"`): the node's certificate, key, CAs, blocklist, lighthouses and relays come from there, and from the enrollment server (see "Enrollment") |
+| `enrollment` | none | The directory `weft enroll` stored the enrollment in (e.g. `"/var/lib/weft/home"`): the node's certificate, key, CAs, blocklist, lighthouses and relays come from there, and from the enrollment server (see "Enrollment") |
 | `tun_name` | chosen by the kernel | Name of the TUN device |
 | `mtu` | `1420` | MTU of the TUN device: the largest packet sent through any tunnel. 1420 fills a 1500-byte underlay MTU over IPv6 (40 bytes IPv6, 8 UDP, 32 Weft). Paths that take less (e.g. mobile networks) are detected, and get smaller packets automatically (see "Path MTU" in [wire-format.md](wire-format.md)): there's no need to lower it for them |
 | `tunnel_lifetime` | `900` | Seconds a tunnel lives before it's replaced by a new handshake (at least 10) |
@@ -342,17 +342,40 @@ Invite: weft://enroll?server=https%3A%2F%2Fweft.example.com&ca=sha256:â€¦&code=â
 be given as an argument, but then its one-time code is in the process list, which local users can
 read, for as long as `weft enroll` runs.) `weft enroll` shows the server and the CA, generates the node's key (which never leaves the
 machine), and enrolls: with the code in the invite, or by signing in, in a browser, and typing the
-code the server then shows back into the terminal. It stores the key and the server's signed
-bundle in a state directory, `/var/lib/weft` by default (`--state`; on Windows
-`C:\ProgramData\weft`), and the node runs from there. The node stores renewed certificates and
-new bundles there too, so the directory must stay writable: Weft refuses to start otherwise
-(the systemd unit has `StateDirectory=weft`; with another directory, add it with
-`ReadWritePaths=`):
+code the server then shows back into the terminal. Then it asks for the network's name on this
+device, suggesting one from the network's own (`--network` names it, `--yes` takes the
+suggestion), and makes the network's directory, `/var/lib/weft/<name>` (on Windows
+`C:\ProgramData\weft\<name>`), which only root can read: the key, the server's signed bundle,
+and a configuration, `config.toml`, with a port and local API of its own (so that networks don't
+clash) and examples of firewall rules:
+
+```
+$ weft enroll
+...
+Name of the network on this device [home]:
+The network's configuration is /var/lib/weft/home/config.toml.
+Start it with:
+
+  systemctl enable --now weft@home
+```
+
+`weft enroll` doesn't start the node: `systemctl enable --now weft@home` does (elsewhere
+`weft run --network home`), after a look at the configuration, perhaps. The configuration is
+the device's own from then on, to edit like any other (`weft reload` applies changes). The node
+stores renewed certificates and new bundles in the directory too, so it must stay writable:
+Weft refuses to start otherwise (the systemd unit has `StateDirectory=weft`).
+
+With `--state <dir>`, `weft enroll` stores only the key and the bundle, in that directory, for a
+configuration of one's own, which names it:
 
 ```toml
 listen = "[::]:4242"
 enrollment = "/var/lib/weft"
 ```
+
+(Outside `/var/lib/weft`, the systemd unit needs the directory added with `ReadWritePaths=`.)
+Before networks had directories of their own, this was what `weft enroll` did, with
+`/var/lib/weft` by default; such configurations keep working, see "Networks" for moving them.
 
 The bundle holds the node's certificate, the CAs, blocked certificates and keys, the lighthouses
 and relays, and `[hosts]` entries for them. So an enrolled node can't have `certificate`, `key`,
@@ -381,6 +404,35 @@ With the sandbox, the parent opens the connection to the server for the node (to
 port, and no other), and the node looks up the server's name itself, like the names
 in `[hosts]` (from the hosts file, then `dns_servers`). The parent checks every bundle against the
 stored one before storing it, so that a compromised node can't change the configuration.
+
+### Networks
+
+A node runs one network, and a machine can run several, one node each, by name: `weft run
+--network home` runs the configuration `/var/lib/weft/home/config.toml` (as the systemd unit
+`weft@home` does), which `weft enroll` makes. A configuration made by hand can be
+`/etc/weft/home/config.toml` instead, as before; `weft run` refuses a name with both, rather
+than guess. Names are lowercase letters, digits, `-` and `_`. `weft run --config <file>` still
+runs any file.
+
+`weft status`, `weft reload` and `weft reauth` take `--network` too. Without it (or
+`--config`, `--local-api`), they talk to the one node running, and with several running, ask
+which.
+
+To move an enrolled network from `/etc/weft` and the old state directory into a directory of its
+own (not needed: both keep working), e.g. `home`:
+
+```
+systemctl stop weft@home
+mkdir -m 700 /var/lib/weft/home
+mv /var/lib/weft/key /var/lib/weft/bundle /var/lib/weft/home/
+mv /etc/weft/home/config.toml /var/lib/weft/home/
+rmdir /etc/weft/home
+```
+
+and in `/var/lib/weft/home/config.toml`, set `enrollment = "/var/lib/weft/home"` (and, to run
+other networks beside it, `local_api = "/run/weft/home.sock"`), then `systemctl start
+weft@home`. A node configured by hand (certificate and key files of its own) can move the same
+way, its files with it, or stay in `/etc/weft`.
 
 ### Finding Peers
 
@@ -864,9 +916,11 @@ changing them needs a restart, too.
 
 `weft reload` asks the running node to reload through its local API: a Unix socket,
 `/run/weft/weft.sock` by default (`/var/run/weft/weft.sock` on macOS and FreeBSD), or on Windows the named
-pipe `\\.\pipe\weft`; the `local_api` setting changes it. `weft reload --config <file>` finds
-it in the node's configuration file, `weft reload --local-api <name>` takes it directly, and
-plain `weft reload` uses the default. In the Docker image: `docker exec <container> /weft reload`.
+pipe `\\.\pipe\weft`; the `local_api` setting changes it. `weft reload --network <name>` and
+`weft reload --config <file>` find it in the node's configuration file, `weft reload --local-api
+<name>` takes it directly, and plain `weft reload` talks to the one node running (on Linux, macOS
+and FreeBSD: the one socket in the default's directory that takes connections), else uses the
+default. In the Docker image: `docker exec <container> /weft reload`.
 
 Only root can use it. Weft creates the socket's directory with mode 700 if it doesn't exist (an
 existing one must belong to root and be writable only by it; Weft warns if a directory above
@@ -879,8 +933,8 @@ the other commands) refuse a pipe of that name that isn't owned by SYSTEM or Adm
 another program created while Weft wasn't running.
 
 Each node on a machine needs its own `local_api`, e.g. `local_api = "/run/weft/home.sock"` for
-`weft@home` and `/run/weft/work.sock` for `weft@work`: a node doesn't start if another one listens
-on its `local_api` already. The socket stays behind when Weft stops, and the next start
+`weft@home` and `/run/weft/work.sock` for `weft@work` (`weft enroll` sets them so): a node
+doesn't start if another one listens on its `local_api` already. The socket stays behind when Weft stops, and the next start
 replaces it.
 
 Each connection carries one request, and each way it's a line of JSON: the client sends
@@ -892,7 +946,7 @@ Fields a side doesn't know are ignored, so other tools can use it, too, e.g.
 
 `weft status` shows the running node (its certificate, uptime and roles) and a line per peer:
 every peer with a tunnel or a handshake running, and our lighthouses and relays even without
-one. It takes `--config` and `--local-api` like `weft reload`.
+one. It takes `--network`, `--config` and `--local-api` like `weft reload`.
 
 ```
 $ weft status

@@ -60,9 +60,14 @@ contents:
     packager: rpm
     file_info:
       mode: 0644
-  # keys live here, one directory per network (see weft@.service); removing
-  # the package leaves it if anything is in it
+  # one directory per network (see weft@.service): weft enroll's in
+  # /var/lib/weft, those made by hand in /etc/weft; removing the package
+  # leaves them if anything is in them
   - dst: /etc/weft
+    type: dir
+    file_info:
+      mode: 0700
+  - dst: /var/lib/weft
     type: dir
     file_info:
       mode: 0700

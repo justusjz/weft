@@ -58,6 +58,7 @@ package() {
   install -Dm644 dist/systemd/weft@.service -t "$pkgdir/usr/lib/systemd/system/"
   install -Dm644 README.md docs/configuration.md docs/wire-format.md \
     -t "$pkgdir/usr/share/doc/$pkgname/"
-  # keys live here, one directory per network (see weft@.service)
-  install -dm700 "$pkgdir/etc/weft"
+  # one directory per network (see weft@.service): weft enroll's in
+  # /var/lib/weft, those made by hand in /etc/weft
+  install -dm700 "$pkgdir/etc/weft" "$pkgdir/var/lib/weft"
 }

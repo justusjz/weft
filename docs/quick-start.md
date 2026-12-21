@@ -112,23 +112,23 @@ weft enroll
 ```
 
 It asks for the invite, shows the server and the CA, makes the device's key, and gets its
-certificate. Then a configuration, e.g. `/etc/weft/home/config.toml`:
+certificate. Then it asks for a name for the network on this device (`home`, say), and writes
+its configuration, `/var/lib/weft/home/config.toml`. Have a look: that's where firewall rules go,
+what other devices may reach on this one, by their groups (pings are allowed by default), e.g.
+SSH from admins:
 
 ```toml
-listen = "[::]:4242"
-enrollment = "/var/lib/weft"
-
-# what other devices may reach on this one, by their groups (pings are allowed by
-# default); here SSH from admins
 [[inbound]]
 proto = "tcp"
 port = 22
 groups = ["admins"]
 ```
 
-and run it, e.g. with systemd: `systemctl enable --now weft@home` (see
-[configuration.md](configuration.md) for the settings, the firewall rules in particular). On
-Android, scan the invite's QR code with the camera (it opens the server's join page, which opens
+Then start it, with systemd: `systemctl enable --now weft@home` (elsewhere `weft run --network
+home`; see [configuration.md](configuration.md) for the settings, the firewall rules in
+particular).
+
+On Android, scan the invite's QR code with the camera (it opens the server's join page, which opens
 the app), or paste the invite in the app.
 
 The device asks the server for news about once an hour, renews its certificate on its own, and
