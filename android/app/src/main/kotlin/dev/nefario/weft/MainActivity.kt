@@ -18,6 +18,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -32,6 +33,12 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -106,6 +113,7 @@ private fun App(profiles: Profiles, invite: String?, inviteShown: () -> Unit) {
     /** A message to show in a dialog, e.g. why an import failed. */
     var message by remember { mutableStateOf<String?>(null) }
     var deleting by remember { mutableStateOf<Profile?>(null) }
+    var renaming by remember { mutableStateOf<Profile?>(null) }
     /** Joining a network: the invite typed or pasted so far. */
     var joining by remember { mutableStateOf<String?>(null) }
     var details by remember { mutableStateOf<Profile?>(null) }
@@ -218,8 +226,13 @@ private fun App(profiles: Profiles, invite: String?, inviteShown: () -> Unit) {
                 items(list, key = { it.id }) { profile ->
                     Row(
                         Modifier.fillMaxWidth().clickable {
+                            val switching = profile.id != selected &&
+                                (state is State.Running || state is State.Connecting || state is State.Waiting)
                             profiles.select(profile.id)
                             selected = profile.id
+                            // like Wi-Fi: choosing another network while
+                            // connected switches to it
+                            if (switching) WeftVpnService.connect(context, profile.id)
                         },
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -236,14 +249,12 @@ private fun App(profiles: Profiles, invite: String?, inviteShown: () -> Unit) {
                                 )
                             }
                         }
-                        if (profile.enrolled) {
-                            TextButton(onClick = { details = profile }) {
-                                Text(stringResource(R.string.details))
-                            }
-                        }
-                        TextButton(onClick = { deleting = profile }) {
-                            Text(stringResource(R.string.delete))
-                        }
+                        ProfileMenu(
+                            profile,
+                            onDetails = { details = profile },
+                            onRename = { renaming = profile },
+                            onDelete = { deleting = profile },
+                        )
                     }
                 }
             }
@@ -300,6 +311,15 @@ private fun App(profiles: Profiles, invite: String?, inviteShown: () -> Unit) {
             },
         )
     }
+    renaming?.let { profile ->
+        RenameDialog(profile) { name ->
+            renaming = null
+            if (name != null) {
+                profiles.rename(profile.id, name)
+                list = profiles.list()
+            }
+        }
+    }
     deleting?.let { profile ->
         AlertDialog(
             onDismissRequest = { deleting = null },
@@ -318,11 +338,54 @@ private fun App(profiles: Profiles, invite: String?, inviteShown: () -> Unit) {
     }
 }
 
+/** A profile's actions: its details (enrolled ones), renaming it, deleting it. */
+@Composable
+private fun ProfileMenu(profile: Profile, onDetails: () -> Unit, onRename: () -> Unit, onDelete: () -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        TextButton(onClick = { open = true }) { Text("⋮") }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            if (profile.enrolled) {
+                DropdownMenuItem(text = { Text(stringResource(R.string.details)) }, onClick = { open = false; onDetails() })
+            }
+            DropdownMenuItem(text = { Text(stringResource(R.string.rename)) }, onClick = { open = false; onRename() })
+            DropdownMenuItem(text = { Text(stringResource(R.string.delete)) }, onClick = { open = false; onDelete() })
+        }
+    }
+}
+
+/** A new name for [profile], only on this phone; [onClose] gets it, or null. */
+@Composable
+private fun RenameDialog(profile: Profile, onClose: (String?) -> Unit) {
+    // all of it selected: typing replaces it
+    var name by remember { mutableStateOf(TextFieldValue(profile.name, TextRange(0, profile.name.length))) }
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    AlertDialog(
+        onDismissRequest = { onClose(null) },
+        title = { Text(stringResource(R.string.rename_title)) },
+        text = {
+            OutlinedTextField(
+                name, { name = it },
+                modifier = Modifier.focusRequester(focus),
+                label = { Text(stringResource(R.string.profile_name)) },
+                singleLine = true,
+            )
+        },
+        confirmButton = {
+            TextButton(enabled = name.text.isNotBlank(), onClick = { onClose(name.text.trim()) }) {
+                Text(stringResource(R.string.rename))
+            }
+        },
+        dismissButton = { TextButton(onClick = { onClose(null) }) { Text(stringResource(R.string.cancel)) } },
+    )
+}
+
 /** Where joining a network is. */
 private sealed interface Join {
     /** Typing or pasting the invite. */
     data object Invite : Join
-    /** The user confirms the server and CA, and names the device. */
+    /** The user confirms the server and CA. */
     data class Confirm(val info: InviteInfo) : Join
     /** Asking the server. */
     data object Busy : Join
@@ -340,7 +403,6 @@ private fun JoinDialog(initial: String, onClose: (Profile?) -> Unit) {
     val scope = rememberCoroutineScope()
     var invite by remember { mutableStateOf(initial) }
     var step by remember { mutableStateOf<Join>(Join.Invite) }
-    var name by remember { mutableStateOf(Build.MODEL ?: "android") }
     var code by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     /** The enrollment kept by the library, to cancel when the dialog closes. */
@@ -441,11 +503,6 @@ private fun JoinDialog(initial: String, onClose: (Profile?) -> Unit) {
                         Text(stringResource(R.string.join_server, current.info.server))
                         Text(current.info.ca?.let { stringResource(R.string.join_ca, it) } ?: stringResource(R.string.join_no_ca))
                         Text(stringResource(R.string.join_warning), style = MaterialTheme.typography.bodySmall)
-                        OutlinedTextField(
-                            name, { name = it },
-                            label = { Text(stringResource(R.string.device_name)) },
-                            singleLine = true,
-                        )
                     }
                     Join.Busy -> Text(stringResource(R.string.enrolling))
                     is Join.SignIn -> SignInFields(current.url, code) { code = it }
@@ -471,9 +528,11 @@ private fun JoinDialog(initial: String, onClose: (Profile?) -> Unit) {
                         error = context.getString(R.string.invite_invalid, e.message)
                     }
                 }) { Text(stringResource(R.string.submit_code)) }
-                is Join.Confirm -> TextButton(enabled = name.isNotBlank(), onClick = {
+                is Join.Confirm -> TextButton(onClick = {
                     val text = invite
-                    val device = name.trim()
+                    // the server names the device (the invite's name, or one of
+                    // its own): this is only what the protocol asks for
+                    val device = Build.MODEL?.takeIf { it.isNotBlank() } ?: "android"
                     ask(current) { Weft.enroll(text, device) }
                 }) { Text(stringResource(R.string.join)) }
                 is Join.SignIn -> TextButton(enabled = code.isNotBlank(), onClick = {

@@ -28,6 +28,12 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- a long press on the Quick Settings tile opens the app (its
+                 list of networks), instead of the app's info -->
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
             <!-- Invites: weft://enroll?server=...&ca=...[&code=...]. Any app
                  can claim this scheme; the user confirms the server and CA. -->
             <intent-filter>

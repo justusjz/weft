@@ -125,8 +125,20 @@ impl State {
         let bundle = self.bundle.bundle();
         let network = bundle.network.as_ref();
         let tbs = network.map(|n| n.certificate.tbs());
+        // the CA that signed the certificate, else any with a name
+        let network_name = network.and_then(|n| {
+            let issuer = n.certificate.issuer();
+            let issued = n
+                .cas
+                .iter()
+                .find(|ca| Some(&ca.public_key.fingerprint()) == issuer);
+            issued
+                .and_then(|ca| ca.name.clone())
+                .or_else(|| n.cas.iter().find_map(|ca| ca.name.clone()))
+        });
         Summary {
             server: bundle.server.clone(),
+            network: network_name.unwrap_or_default(),
             name: tbs.map(|t| t.name.clone()).unwrap_or_default(),
             addresses: tbs.map_or_else(Vec::new, |t| {
                 t.addresses.iter().map(ToString::to_string).collect()
@@ -173,6 +185,10 @@ fn blocks(text: &str) -> Vec<&str> {
 /// What the app shows about an enrollment.
 pub struct Summary {
     pub server: String,
+    /// The network's name: its CA's, as the server's setup names it
+    /// (empty if the CA has none).
+    pub network: String,
+    /// The device's name, in its certificate.
     pub name: String,
     pub addresses: Vec<String>,
     pub groups: Vec<String>,

@@ -123,13 +123,14 @@ class WeftVpnService : VpnService() {
                     return
                 }
                 if (!summary.valid) {
-                    waitForCertificate(id, summary.name, profile, state, connect = true)
+                    waitForCertificate(id, name.ifEmpty { summary.name }, profile, state, connect = true)
                     return
                 }
                 notAfter = summary.notAfter
             }
             val iface = Weft.inspect(profile, state)
-            name = iface.name
+            // the profile's name (the network's), not the device's
+            if (name.isEmpty()) name = iface.name
             State.write(this, State.Connecting(name))
             // before establishing: then, our network is still the underlying one
             val connectivity = getSystemService(ConnectivityManager::class.java)

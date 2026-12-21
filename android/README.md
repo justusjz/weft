@@ -32,6 +32,13 @@ lighthouses, but sends nothing while idle. Android suspends the phone in deep
 sleep either way; connections from the phone work again right after it wakes,
 on whatever network it's on then.
 
+A profile is listed by its name: an enrolled one's is the network's (its
+CA's name, as the server's setup gave it), an imported one's the
+certificate's. "Rename" in its menu (⋮) changes it, only on the phone.
+Choosing another profile while connected switches to it. The Quick Settings
+tile connects to the chosen profile and disconnects; a long press on it
+opens the app, to choose another.
+
 Host names in `[hosts]` are resolved with the DNS servers of the network the
 phone is on, unless the profile sets `dns_servers`.
 
@@ -46,13 +53,14 @@ takes an invite (`weft://enroll?...` or a join link, `https://.../join#...`,
 pasted, or opened as a link; a QR code of an invite opens the server's join
 page, which opens the app). The app
 shows the server and the CA's fingerprint for the user to confirm, then
-enrolls with the invite's code, or has the user sign in in a browser (on
+enrolls with the invite's code (the device's name comes from the server: the
+invite's, or one it makes for a user who signs in), or has the user sign in in a browser (on
 the phone or elsewhere) and type in the code the page shows. Any app can
 claim `weft://` links: send invites with codes only to the person they're
 for.
 
 An enrolled profile has no firewall rules (everything outbound, inbound
-only replies); its certificate, CAs, lighthouses and relays come from the
+only replies and pings); its certificate, CAs, lighthouses and relays come from the
 server. The app keeps the enrollment's state encrypted like profiles, and
 the VPN service owns its enrollment thread: while connected, it polls the
 server, renews the certificate (with a new key) and reloads; the server's

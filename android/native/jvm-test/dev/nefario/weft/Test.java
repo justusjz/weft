@@ -66,6 +66,7 @@ public class Test {
         check(p.state != null && p.url == null && p.error == null, "enrolled with the code");
         Summary s = Weft.summary(p.state);
         check(s.name.equals("phone") && s.valid && !s.removed, "summary " + s.name + " " + Arrays.toString(s.addresses));
+        check(s.network.equals("test CA"), "the network's name: " + s.network);
         check(s.groups.length == 1 && s.groups[0].equals("staff"), "groups " + Arrays.toString(s.groups));
 
         String profile = Weft.defaultProfile();

@@ -687,12 +687,14 @@ pub extern "system" fn Java_dev_nefario_weft_Weft_summary<'caller>(
             State::parse(&string(env, &state)?).map_err(|e| Failure::Profile(e.to_string()))?;
         let summary = state.summary();
         let server = new_string(env, Some(&summary.server))?;
+        let network = new_string(env, Some(&summary.network))?;
         let name = new_string(env, Some(&summary.name))?;
         let addresses = strings(env, summary.addresses.into_iter()).map_err(jni)?;
         let groups = strings(env, summary.groups.into_iter()).map_err(jni)?;
         env.new_object(
             jni_str!("dev/nefario/weft/Summary"),
             jni_sig!((
+                java.lang.String,
                 java.lang.String,
                 java.lang.String,
                 java.lang.String[],
@@ -703,6 +705,7 @@ pub extern "system" fn Java_dev_nefario_weft_Weft_summary<'caller>(
             ) -> void),
             &[
                 JValue::Object(&server),
+                JValue::Object(&network),
                 JValue::Object(&name),
                 JValue::Object(&addresses),
                 JValue::Object(&groups),

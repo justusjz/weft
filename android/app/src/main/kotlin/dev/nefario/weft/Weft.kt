@@ -191,6 +191,9 @@ data class Progress(val handle: Long, val url: String?, val state: String?, val 
 @Suppress("ArrayInDataClass")
 data class Summary(
     val server: String,
+    /** The network's name (its CA's); empty if it has none. */
+    val network: String,
+    /** The device's name, in its certificate. */
     val name: String,
     val addresses: Array<String>,
     val groups: Array<String>,

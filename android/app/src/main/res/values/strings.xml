@@ -42,7 +42,9 @@
     <string name="joined_title">Joined</string>
     <string name="joined_networks">When connected, traffic to these networks goes through Weft:</string>
     <string name="joined_remove">If that isn\'t what you expected, delete the profile before connecting.</string>
-    <string name="device_name">Name of this device</string>
+    <string name="rename">Rename</string>
+    <string name="rename_title">Rename the network</string>
+    <string name="profile_name">Name, only on this phone</string>
     <string name="join">Join</string>
     <string name="enrolling">Asking the server…</string>
     <string name="sign_in_text">Sign in in a browser, on this device or any other. Then enter the code the page shows here.</string>
@@ -51,7 +53,7 @@
     <string name="submit_code">Continue</string>
     <string name="waiting_approval">Waiting for approval… (checked every minute)</string>
     <string name="enroll_failed">Joining failed: %1$s</string>
-    <string name="enrolled">Joined as %1$s.</string>
+    <string name="enrolled">Joined %1$s.</string>
     <string name="details">Details</string>
     <string name="sign_in_again">Sign in again</string>
     <string name="needs_sign_in">Sign in again to stay in the network</string>

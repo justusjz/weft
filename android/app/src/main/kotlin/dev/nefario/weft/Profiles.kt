@@ -14,7 +14,11 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/** A stored profile: its file's name, the certificate's name, and whether it's enrolled. */
+/**
+ * A stored profile: its file's name, its name (the network's for an
+ * enrolled one, else the certificate's, until the user renames it), and
+ * whether it's enrolled.
+ */
 data class Profile(val id: String, val name: String, val enrolled: Boolean)
 
 /** A notice from an enrollment server. [time]: Unix seconds. */
@@ -50,11 +54,17 @@ class Profiles(private val context: Context) {
         return store(name, text, null)
     }
 
-    /** Stores a new enrollment's profile, with its [state]. */
+    /** Stores a new enrollment's profile, with its [state]: named after the network. */
     fun addEnrolled(state: String): Profile {
         val profile = Weft.defaultProfile()
-        val name = Weft.inspect(profile, state).name
+        val name = Weft.summary(state).network.ifBlank { Weft.inspect(profile, state).name }
         return store(name, profile, state)
+    }
+
+    /** Gives the profile [id] another name, only here (the server never sees it). */
+    fun rename(id: String, name: String) {
+        File(dir, "$id.name").writeText(name)
+        changed()
     }
 
     private fun store(name: String, profile: String, state: String?): Profile {
