@@ -401,6 +401,14 @@ pub fn describe_bundle(text: &str) -> io::Result<String> {
                 n.relays.len(),
                 files::format_time(n.renew_after),
             ));
+            if !n.routes.is_empty() {
+                let routes: Vec<String> = n
+                    .routes
+                    .iter()
+                    .map(|r| format!("{} via {}", r.prefix, r.via.to_canonical()))
+                    .collect();
+                out.push_str(&format!("  routes:     {}\n", routes.join(", ")));
+            }
         }
     }
     Ok(out)

@@ -99,7 +99,21 @@ struct NodeConfig<'a> {
     am_relay: bool,
     lock_memory: bool,
     local_api: &'a str,
+    /// The network's routes go through the lighthouse: it serves them
+    /// through its own proxy (see `node::gateway`), on Linux.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    gateway_proxy: bool,
     blocked: Vec<NodeBlocked>,
+    /// A rule per route, for the groups it's for.
+    inbound: Vec<NodeRule>,
+}
+
+#[derive(Serialize)]
+struct NodeRule {
+    proto: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    groups: Option<Vec<String>>,
+    local_cidrs: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -119,7 +133,9 @@ pub struct Lighthouse {
     key: Option<SigningKey>,
     /// What its configuration file holds, to see when it's out of date.
     written: Option<Vec<u8>>,
-    supervisor: Option<(Sender<()>, JoinHandle<()>)>,
+    /// Asks the supervisor to reload the lighthouse (false) or restart it
+    /// (true).
+    supervisor: Option<(Sender<bool>, JoinHandle<()>)>,
     /// What the supervisor tells about the running lighthouse.
     events: Receiver<Event>,
     event_sender: Option<Sender<Event>>,
@@ -145,6 +161,19 @@ pub enum Event {
 pub struct Checked {
     status: crate::controlplane::status::Status,
     hostmap: crate::controlplane::status::Hostmap,
+}
+
+/// The firewall rules that make the lighthouse serve the network's routes,
+/// each to the groups it's for (everyone without any).
+fn gateway_rules(routes: &[crate::weft_enroll::server::ServedRoute]) -> Vec<NodeRule> {
+    routes
+        .iter()
+        .map(|route| NodeRule {
+            proto: "any",
+            groups: (!route.groups.is_empty()).then(|| route.groups.clone()),
+            local_cidrs: vec![route.prefix.to_string()],
+        })
+        .collect()
 }
 
 /// The lighthouse's state, for the web interface's status page.
@@ -273,10 +302,11 @@ impl Lighthouse {
         if self.written.as_deref() == Some(text.as_bytes()) {
             return Ok(());
         }
+        let restart = self.proxy_changed(&text);
         super::reference::write_state(&self.dir.join(CONFIG_FILE), text.as_bytes())?;
         self.written = Some(text.into_bytes());
         if let Some((reload, _)) = &self.supervisor {
-            let _ = reload.send(());
+            let _ = reload.send(restart);
         }
         Ok(())
     }
@@ -306,12 +336,23 @@ impl Lighthouse {
             am_relay: self.config.relay,
             lock_memory: self.config.lock_memory,
             local_api: &self.config.local_api,
+            gateway_proxy: cfg!(target_os = "linux") && !server.settings().routes.is_empty(),
             blocked,
+            inbound: gateway_rules(&server.settings().routes),
         };
         let text = toml::to_string(&config).map_err(io::Error::other)?;
         Ok(format!(
             "# Written by the enrollment server (weft-server run): changes are overwritten.\n{text}"
         ))
+    }
+
+    /// Restart the lighthouse if `gateway_proxy` changed (which only takes
+    /// effect on a restart); otherwise a reload (`update`) is enough.
+    fn proxy_changed(&self, text: &str) -> bool {
+        let proxy = |text: &str| text.lines().any(|l| l == "gateway_proxy = true");
+        self.written
+            .as_deref()
+            .is_some_and(|old| proxy(&String::from_utf8_lossy(old)) != proxy(text))
     }
 
     /// Start the lighthouse (after the first `update`), and keep it
@@ -465,7 +506,7 @@ fn supervise(
     exe: &Path,
     config: &Path,
     local_api: &str,
-    reloads: &Receiver<()>,
+    reloads: &Receiver<bool>,
     events: &Sender<Event>,
 ) {
     let mut child: Option<(Child, Instant)> = None;
@@ -509,7 +550,20 @@ fn supervise(
         }
         select! {
             recv(reloads) -> message => match message {
-                Ok(()) => reload = true,
+                Ok(false) => reload = true,
+                Ok(true) => {
+                    if let Some((running, _)) = child.take() {
+                        stop(running);
+                        let _ = events.send(Event::Stopped {
+                            reason: "restarting it: its gateway proxy was turned on or off".into(),
+                            restart_in: Duration::ZERO,
+                        });
+                    }
+                    // the new one reads the configuration as it is now
+                    reload = false;
+                    next_start = Instant::now();
+                    continue;
+                }
                 Err(_) => {
                     if let Some((running, _)) = child {
                         stop(running);

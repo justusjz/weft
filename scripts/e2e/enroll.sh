@@ -133,6 +133,15 @@ networks = ["fd00::/64", "10.42.0.0/24"]
 certificate_lifetime = "$CERT_LIFETIME"
 poll_interval = "$POLL"
 CONF
+if [ "$SCENARIO" = builtin ]; then
+  # a network behind the server's own lighthouse, for staff
+  cat >> server.toml <<CONF
+
+[[routes]]
+prefix = "10.77.0.0/16"
+groups = ["staff"]
+CONF
+fi
 if [ -z "$BUILTIN" ]; then
   cat >> server.toml <<CONF
 lighthouses = ["fd00::1"]
@@ -505,6 +514,15 @@ case $SCENARIO in
     ;;
   builtin)
     audit | grep -q "new device lighthouse" || fail "no lighthouse device"
+    # the route: in the staff device's bundle, through the lighthouse,
+    # which serves it through its proxy, for staff only
+    "$BIN" print "$DEVSTATE/bundle" | grep -q "routes: *10.77.0.0/16 via fd00::1" ||
+      fail "no route in phone's bundle: $("$BIN" print "$DEVSTATE/bundle")"
+    "$BIN" print dev2/bundle | grep -q "routes:" && fail "a route for laptop, which isn't staff"
+    grep -q "^gateway_proxy = true" server/lighthouse.toml ||
+      fail "no gateway_proxy for the lighthouse: $(cat server/lighthouse.toml)"
+    grep -A3 "^\[\[inbound\]\]" server/lighthouse.toml | grep -q '"10.77.0.0/16"' ||
+      fail "the lighthouse doesn't serve the route: $(cat server/lighthouse.toml)"
     # the status page: the lighthouse runs, knows both devices, and its log
     # comes through (it asks the lighthouse every 15 s)
     for i in $(seq 1 20); do
