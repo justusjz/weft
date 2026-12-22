@@ -1,0 +1,16 @@
+#!/bin/sh
+# A C compiler that compiles nothing, for `cargo check` for iOS without
+# Apple's SDK (see rust.sh): build scripts get an empty object for every
+# file, which nobody links. Preprocessing goes to the host's clang, as
+# build scripts ask it what compiler this is.
+out=
+for arg in "$@"; do
+  case $arg in
+    -E) exec clang -E -x c /dev/null ;;
+  esac
+done
+while [ $# -gt 0 ]; do
+  if [ "$1" = -o ]; then out=$2; fi
+  shift
+done
+[ -z "$out" ] || : > "$out"

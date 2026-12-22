@@ -1,0 +1,5 @@
+# the static library, and what the tests build
+/native/target
+# made by build.sh and XcodeGen
+/build
+/Weft.xcodeproj
