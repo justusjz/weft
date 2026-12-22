@@ -12,6 +12,7 @@ cd "$(dirname "$0")"
 xcodegen --quiet
 build() {
     xcodebuild -project Weft.xcodeproj -scheme Weft -derivedDataPath build/xcode -quiet \
+        -IDEBuildingContinueBuildingAfterErrors=YES \
         CODE_SIGNING_ALLOWED=NO "$@"
 }
 case ${1:-} in
