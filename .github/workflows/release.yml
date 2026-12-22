@@ -105,6 +105,7 @@ jobs:
       - run: cargo install --locked cargo-deny@0.22.2
       - run: cargo deny --log-level warn check
       - run: cargo deny --log-level warn --manifest-path android/native/Cargo.toml --config deny.toml check
+      - run: cargo deny --log-level warn --manifest-path ios/native/Cargo.toml --config deny.toml check
 
   # The draft the other jobs build into: only this job creates releases. A
   # re-run leaves an existing draft alone.

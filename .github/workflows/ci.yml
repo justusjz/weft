@@ -243,3 +243,5 @@ jobs:
       - run: cargo deny --log-level warn check
       # the Android app's JNI bridge, with its own lock file
       - run: cargo deny --log-level warn --manifest-path android/native/Cargo.toml --config deny.toml check
+      # the iOS app's bridge, too
+      - run: cargo deny --log-level warn --manifest-path ios/native/Cargo.toml --config deny.toml check

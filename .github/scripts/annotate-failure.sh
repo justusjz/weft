@@ -9,7 +9,7 @@ if perl -e 'alarm shift; exec @ARGV' 900 "$@" 2>&1 | tee "$log"; then
     exit 0
 fi
 {
-    grep -E '^(error|warning)(\[|:)|^ +--> |^test .* FAILED|panicked at|^---- |running for over' "$log" | head -60
+    grep -E '^(error|warning)(\[|:)|^/.*: error: |^ +--> |^test .* FAILED|panicked at|^---- |running for over' "$log" | head -60
     echo "--- end of the output:"
     tail -50 "$log"
 } > "$log.summary"

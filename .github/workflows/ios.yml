@@ -1,0 +1,91 @@
+# The iOS app, built and tested as far as that goes without a device or a
+# developer account: unsigned, and in the Simulator, which has no packet
+# tunnels. Nothing is published. Only for changes that affect it, since it
+# takes long.
+name: iOS
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - .github/workflows/ios.yml
+      - .github/scripts/annotate-failure.sh
+      - ios/**
+      - Cargo.toml
+      - Cargo.lock
+      - src/lib.rs
+      - src/enroll/**
+      - src/node/instance.rs
+      - src/node/resolver/**
+      - src/sys/**
+  pull_request:
+    paths:
+      - .github/workflows/ios.yml
+      - .github/scripts/annotate-failure.sh
+      - ios/**
+      - Cargo.toml
+      - Cargo.lock
+      - src/lib.rs
+      - src/enroll/**
+      - src/node/instance.rs
+      - src/node/resolver/**
+      - src/sys/**
+
+permissions:
+  contents: read
+
+jobs:
+  # the Swift code with stubs for Apple's frameworks, but with real nodes
+  # and a real enrollment server; and the bridge
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            ios/native
+      - run: cargo fmt --check
+        working-directory: ios/native
+      - run: cargo clippy --locked --all-targets -- -D warnings
+        working-directory: ios/native
+      - run: ios/typecheck/rust.sh
+      - run: cargo build --locked --release
+      - run: cargo build --locked --release --features server --bin weft-server
+      - run: ios/native/test.sh
+      - run: ios/typecheck/swift.sh
+
+  # on Intel, like the macOS tests (see ci.yml)
+  xcode:
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+          targets: aarch64-apple-ios, x86_64-apple-ios
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ios/native
+      - name: XcodeGen
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" \
+            https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  $RUNNER_TEMP/xcodegen.zip" \
+            | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+      - run: .github/scripts/annotate-failure.sh ios/test.sh device
+      - run: .github/scripts/annotate-failure.sh ios/test.sh simulator

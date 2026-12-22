@@ -13,7 +13,8 @@
 # `cargo install --locked cargo-deny@...` (.github/workflows) and
 # `cargo install --locked cargo-auditable@...` (Dockerfile), the Rust
 # toolchain in release.yml (with the Dockerfile's image), and the NDK and
-# build tools in release.yml. After a Gradle update, regenerate
+# build tools in release.yml, XcodeGen in ios.yml, and the Swift image in
+# ios/typecheck/swift.sh. After a Gradle update, regenerate
 # android/gradle/verification-metadata.xml (see android/README.md).
 version: 2
 updates:
@@ -57,6 +58,18 @@ updates:
       default-days: 7
     groups:
       cargo-android:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  # the iOS app's bridge: the same
+  - package-ecosystem: cargo
+    directory: /ios/native
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      cargo-ios:
         patterns: ["*"]
         update-types: [minor, patch]
 

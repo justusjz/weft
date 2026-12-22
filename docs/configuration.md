@@ -421,7 +421,7 @@ weft accept                       # all private routes not decided on yet
 store the decision in `accepted.toml` in the enrollment's directory and reload the node (with
 `--network <name>` when several networks run). New routes in later bundles wait for a decision;
 the node logs once that there are some. The configuration's own `[[routes]]` win over the
-network's; default routes from the network aren't taken yet (except on Android).
+network's; default routes from the network aren't taken yet (except on Android and iOS).
 
 ### Networks
 
@@ -458,7 +458,7 @@ way, its files with it, or stay in `/etc/weft`.
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `dns_servers` | the `nameserver`s in `/etc/resolv.conf` | DNS servers for host names in `[hosts]`: IP addresses, with port 53 unless given (`"192.0.2.53"`, `"[2001:db8::53]:5353"`). Changes need a restart |
-| `resolver` in `[dns]` | `false` | Be the system's DNS resolver (Android only so far; see "DNS Resolver"). Changes need a restart |
+| `resolver` in `[dns]` | `false` | Be the system's DNS resolver (Android and iOS only so far; see "DNS Resolver"). Changes need a restart |
 | `[[dns.forward]]` | none | Zones with servers of their own: `zones`, `servers` (IP addresses), `fallback` (default `true`); see "Split DNS". A reload applies changes to the running resolver: queries waiting for a zone's server start over under the new zones |
 | `[hosts]` | none | Fixed underlay addresses of peers, by any of their addresses (see below): IP addresses or host names, each with a port: `"fd00::2" = ["198.51.100.7:4242", "[2001:db8::7]:4242", "weft.example.org:4242"]`. All addresses of a peer are tried at once |
 | `lighthouses` | none | Addresses of the lighthouses. Each needs an entry in `[hosts]` |
@@ -503,8 +503,8 @@ tamper with the traffic could anyway.
 
 ### DNS Resolver
 
-With `resolver = true` in `[dns]`, Weft becomes the system's DNS resolver (only on Android so
-far, and off by default):
+With `resolver = true` in `[dns]`, Weft becomes the system's DNS resolver (only on Android and
+iOS so far, and off by default):
 
 ```toml
 [dns]
@@ -520,13 +520,21 @@ a route (other than a default route) that covers one of the addresses is an erro
 
 So far, the resolver forwards every query to the resolvers of the network the phone is on (on
 Android through `DnsResolver.rawQuery`, which also uses that network's Private DNS), and its
-answer goes back as it came. Queries come over UDP or TCP; over UDP, an answer too large for
+answer goes back as it came (iOS differs, see below). Queries come over UDP or TCP; over UDP, an answer too large for
 the application (512 bytes, or what it offers with EDNS, up to 1232) comes back truncated,
 without records, for it to ask again over TCP. The resolver takes up to 64 TCP connections at
 once, with up to 16 queries each waiting for answers, and closes a connection after 10 seconds
 with nothing to do; at most 256 queries wait for upstream at once, each for 10 seconds at most,
 and more fail (SERVFAIL). With Private DNS set to a host name in Android's settings, applications ask
 that server over TLS directly, and the resolver gets nothing.
+
+On iOS, only the names in zones with servers of their own (see "Split DNS") go to Weft's
+resolver; the system asks the network's DNS servers for all others itself, as without a VPN.
+Without such zones, `resolver = true` does nothing there. What a zone's servers don't know
+(`fallback`) is asked through the system (`DNSServiceQueryRecord`), bound to the underlying
+network's interface; Weft composes the answer from the records it gives, so that a negative answer
+comes without the zone's SOA record, and for some names that don't exist it says "no records"
+instead.
 
 #### Split DNS
 
@@ -967,7 +975,7 @@ Otherwise:
   send packets of the new size.
 - Changed `[[routes]]` are added to and removed from the TUN device, and apply right away, also to
   what peers may send through existing tunnels.
-- On Android, `mtu` and `[[routes]]` need a restart: the app's VPN interface has them.
+- On Android and iOS, `mtu` and `[[routes]]` need a restart: the app's VPN interface has them.
 - A changed tunnel lifetime applies to new tunnels.
 - Changed pre-shared keys apply to new handshakes; existing tunnels keep their keys until they
   are replaced (within the tunnel lifetime).
@@ -1104,7 +1112,7 @@ zones it left out, and why; and its counters: `queries`, answered by a zone's se
 (`zone_answers`) or the underlying network's resolvers (`upstream_answers`, fallbacks included),
 or with SERVFAIL (`servfail`); zones' servers' replies that passed a query on to the next
 (`passed_on`: REFUSED, SERVFAIL, a referral), servers that stayed silent or failed (`silent`),
-and queries that fell back to the underlying network's resolvers (`fallbacks`). On Android, the
+and queries that fell back to the underlying network's resolvers (`fallbacks`). In the apps, the
 connected profile's details show the same.
 
 `--json` prints the node's answer (the local API's `{"command":"status"}`) instead. Its fields

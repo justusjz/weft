@@ -72,7 +72,8 @@ has the details; [docs/enrollment-server.md](docs/enrollment-server.md) describe
 
 Weft runs on Linux, and experimentally on Windows, macOS and FreeBSD (see
 [docs/configuration.md](docs/configuration.md)). There's also an Android app (see
-[android/README.md](android/README.md)).
+[android/README.md](android/README.md)), and the code of an iOS app, which nobody has run on a
+device yet and which isn't published (see [ios/README.md](ios/README.md)).
 
 The configuration is described in [docs/configuration.md](docs/configuration.md), the wire format
 and protocol in [docs/wire-format.md](docs/wire-format.md).
@@ -239,6 +240,7 @@ scripts/freebsd-vm.sh ssh 'cd weft && cargo test && cargo build --release && scr
 - [ ] Metrics
 - [ ] Split DNS: the Android app asks before it uses a bundle's zones
 - [ ] Split DNS: the app's details for profiles without an enrollment
+- [ ] iOS app: tried on devices, and published
 - [ ] Weft's DNS resolver on Linux, Windows, macOS and FreeBSD
 - [ ] DNS over TCP: connections to zones' servers reused across queries
 - [ ] Independent security review

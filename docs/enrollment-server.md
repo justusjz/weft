@@ -141,7 +141,7 @@ upgrades so, with no change on the devices.
 | `[hosts]` | none | Underlay addresses of the lighthouses and relays, as in a node's `[hosts]` |
 | `[[blocked]]` | none | Blocked certificates and keys, as in a node's `[[blocked]]`; the keys of removed devices are added by the server |
 | `[[routes]]` | none | Networks behind the server's own lighthouse, for the devices: `prefix` (e.g. `"192.168.100.0/24"`) and `groups` (the groups whose devices get it; none: every device), at most 32, see "Routes" below |
-| `[[dns.forward]]` | none | Split DNS for the devices: zones with servers of their own, as in a node's `[[dns.forward]]` (`zones`, `servers`, `fallback`), with its limits; Android devices turn their resolver on for them (see "Split DNS" in [enrollment.md](enrollment.md)) |
+| `[[dns.forward]]` | none | Split DNS for the devices: zones with servers of their own, as in a node's `[[dns.forward]]` (`zones`, `servers`, `fallback`), with its limits; Android and iOS devices turn their resolver on for them (see "Split DNS" in [enrollment.md](enrollment.md)) |
 | `[oidc]` | none | Signing in with an identity provider, see below |
 
 Durations are numbers with `s`, `m`, `h` or `d`, e.g. `90d` or `1h30m`.

@@ -163,8 +163,8 @@ Any request can also be answered with `reauth`, `removed` or `error`, as far as 
 for it (see Answers).
 
 - **`name`** is how the device would like to be called, e.g. the host name; the server decides
-  the name in the certificate. **`platform`** is one of `linux`, `macos`, `windows`, `freebsd`
-  and `android`, or another lowercase word; servers use it only for display.
+  the name in the certificate. **`platform`** is one of `linux`, `macos`, `windows`, `freebsd`,
+  `android` and `ios`, or another lowercase word; servers use it only for display.
 - **`code` in Enroll** is the invite's enrollment code; **`code` in Collect** is the hand-back
   code the user typed in (see Signing In).
 
@@ -324,7 +324,7 @@ its key, keeps the bundle to show why, and stops polling.
 
 A bundle's `dns.forward` adds zones to the device's own `[[dns.forward]]` (see "Split DNS" in
 [configuration.md](configuration.md)), and turns Weft's resolver on for them; so far only on
-Android, where the resolver runs, and other devices ignore them. What it uses is the device's
+Android and iOS, where the resolver runs, and other devices ignore them. What it uses is the device's
 own decision, as with routes: its own zones win over the bundle's, and it leaves out, with a
 warning, an entry whose server is one of its own addresses or is in the overlay without an address
 of its family, what goes beyond the limits together with its own zones, and all of them if an
@@ -357,11 +357,11 @@ is its own decision: it asks its user first, and uses only the routes the user a
   enrollment's state directory, by prefix (a decision stays when the gateway changes), and the
   node reloads.
 - A node's own `[[routes]]` win over a bundle's route to the same network. Default routes
-  (`0.0.0.0/0`, `::/0`) are only taken on Android so far.
-- `weft refresh` (or "Check for updates" in the Android app) gets a route the admin just added
+  (`0.0.0.0/0`, `::/0`) are only taken on Android and iOS so far.
+- `weft refresh` (or "Check for updates" in the apps) gets a route the admin just added
   without waiting for the next poll.
-- The Android app asks about the routes when joining a network, marks a profile with routes not
-  decided on ("New routes: review"), and decides in its Routes dialog (⋮, Routes), which
+- The apps ask about the routes when joining a network, mark a profile with routes not
+  decided on ("New routes: review"), and decide in their Routes dialog (in the profile's menu), which
   connects again to use the new decisions (the routes are the VPN's). New routes in a later
   bundle come with a notification. The decisions stay with the profile, encrypted like it.
 
@@ -416,7 +416,7 @@ worthless without it.
 ### Signing In
 
 1. The device opens `url` in the system browser, or shows it, for a browser on this device or
-   another one (`weft enroll` and `weft reauth` show it; the Android app does both).
+   another one (`weft enroll` and `weft reauth` show it; the apps do both).
 2. The server signs the user in, however it likes.
 3. The server shows a **hand-back code**: 6 letters from `ACDEFHJKLMNPQRTUVWXY` (20 letters,
    without ones that are easy to confuse), valid for 10 minutes, only for this enrollment.
@@ -430,7 +430,7 @@ setting up Weft yourself, on *name*", with the platform, and when and from which
 roughly where) the enrollment started.
 
 **Why the user types the code.** The server could instead redirect the browser back to the
-device (to `weft://` on Android, to a port on `127.0.0.1` on desktops), but then any program on
+device (to `weft://` on Android and iOS, to a port on `127.0.0.1` on desktops), but then any program on
 the device could start an enrollment of its own, with a key of its own, open the URL, and
 receive the code. A user who is still signed in at the identity provider might not see anything
 at all, and the program would get a certificate as that user. Typing the code means the user
@@ -545,7 +545,7 @@ renewal is through. Devices that don't send challenges can't be removed for a
 conflict anymore: their old keys are just refused.
 
 A device restored from a backup is such a conflict, and has to enroll again. Clients keep their
-key out of backups where they can (the Android app turns backups off); the documentation tells
+key out of backups where they can (the Android app turns backups off, the iOS app's key stays on its device); the documentation tells
 users of the `weft` command to leave its state directory out of backups, or to expect to enroll
 again after restoring one.
 
@@ -563,8 +563,8 @@ renew.
 ## Signing In Again
 
 1. Renew or Config is answered with `reauth`.
-2. The device keeps working with its current certificate, and tells the user: a notification on
-   Android, the log elsewhere.
+2. The device keeps working with its current certificate, and tells the user: a notification in
+   the apps, the log elsewhere.
 3. When the user wants to, the device sends Reauth; the answer is `pending`, and the user signs
    in as at enrollment (see Signing In). Collect is signed with the device's current key, and
    the answer is a bundle. Nothing new is enrolled, and the key stays the same.
@@ -615,5 +615,5 @@ Clients add up to 10% random delay to every poll and renewal, so that devices th
 together don't stay in step. After a transport error or an error answer, they retry after 1
 minute, doubling up to the poll interval (but at most 1 hour), with the same random delay.
 After starting, the first poll comes within a minute. A user can make a device poll at once
-(`weft refresh`, "Check for updates" in the Android app), at most once a minute and not while
+(`weft refresh`, "Check for updates" in the apps), at most once a minute and not while
 it backs off after errors: the request is the same as a scheduled one.
