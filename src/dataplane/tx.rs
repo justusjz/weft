@@ -2138,6 +2138,7 @@ mod tests {
         s.addressing.set_segments(Segments(vec![Segment {
             name: "friends".into(),
             forward: vec!["224.0.0.167:53317".parse().unwrap()],
+            open: false,
             members: members.to_vec(),
         }]));
     }

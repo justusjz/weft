@@ -488,7 +488,8 @@ fn first_segments(
     Ok(Some(decisions))
 }
 
-const FIREWALL_NOTE: &str = "The firewall still needs [[inbound]] rules for what arrives.";
+const FIREWALL_NOTE: &str = "The firewall lets these destinations in from the segment's members. \
+     What else an application needs, e.g. TCP 53317 for LocalSend, takes [[inbound]] rules.";
 
 /// The routes the network offers at enrollment (see `decide`):
 /// shown, and accepted or rejected together, as the user answers (all

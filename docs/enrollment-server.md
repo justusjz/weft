@@ -437,8 +437,9 @@ a poll interval later, as for groups. A segment can only be removed once no devi
 device's user has to accept what its segments carry before it takes part, machines do at once
 (see "Segments" in [enrollment.md](enrollment.md)).
 
-Segments don't open the devices' firewalls: LocalSend also needs UDP and TCP 53317 allowed inbound
-on each device, on machines with a rule (see "Machines").
+What a device takes part in passes its firewall, from the segment's members only. Nothing else does:
+LocalSend also needs TCP 53317 allowed inbound on each device, for the transfers, on machines with a
+rule (see "Machines").
 
 ## Names
 

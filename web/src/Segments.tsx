@@ -106,8 +106,9 @@ export default function SegmentsPage() {
       </p>
       <p>
         A device takes part in what a segment carries once its user accepted it (on desktop with{" "}
-        <code>weft accept</code>); machines do right away. Its firewall still has to allow what
-        arrives: for machines, that's a rule on the Devices page.
+        <code>weft accept</code>); machines do right away. That also lets it through the device's
+        firewall, but nothing else: LocalSend's transfers also need TCP 53317 allowed, for machines
+        with a rule on the Devices page.
       </p>
       <Show when={data.error}>
         <p class="error">{String(data.error)}</p>

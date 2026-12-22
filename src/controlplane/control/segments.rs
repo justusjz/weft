@@ -10,7 +10,7 @@ use std::{
 
 use crate::{
     controlplane::{cert::Tbs, message::Message},
-    dataplane::multicast::{Forward, MAX_MEMBERS, MAX_NODES, Segment, Segments},
+    dataplane::multicast::{Configured, Forward, MAX_MEMBERS, MAX_NODES, Segment, Segments},
 };
 
 use super::{Control, REPORTS_UNTIL_EXPIRY};
@@ -24,14 +24,14 @@ const OVERFLOW_WARNING_INTERVAL: Duration = Duration::from_secs(600);
 #[derive(Debug, Default)]
 pub(super) struct OurSegment {
     forward: Vec<Forward>,
+    open: bool,
     members: BTreeMap<Ipv6Addr, Instant>,
 }
 
 /// The segment state of the control thread.
 #[derive(Debug, Default)]
 pub(super) struct SegmentState {
-    /// As configured: names and what they forward.
-    configured: Vec<(String, Vec<Forward>)>,
+    configured: Vec<Configured>,
     /// Those our certificate lists too.
     ours: BTreeMap<String, OurSegment>,
     /// As a lighthouse: who reported, by the segments their certificates
@@ -58,10 +58,15 @@ impl Control<'_, '_> {
     /// Take the configured segments (at startup and on reloads, also when
     /// our certificate changed): those our certificate lists are ours.
     /// Members we know stay, for the segments that do.
-    pub(super) fn configure_segments(&mut self, configured: Vec<(String, Vec<Forward>)>) {
+    pub(super) fn configure_segments(&mut self, configured: Vec<Configured>) {
         let tbs = self.identity.certificate.tbs();
         let mut ours = BTreeMap::new();
-        for (name, forward) in &configured {
+        for Configured {
+            name,
+            forward,
+            open,
+        } in &configured
+        {
             if !tbs.segments.contains(name) {
                 log::warn!(
                     segment = name.as_str();
@@ -84,7 +89,14 @@ impl Control<'_, '_> {
                 .remove(name)
                 .map(|s| s.members)
                 .unwrap_or_default();
-            ours.insert(name.clone(), OurSegment { forward, members });
+            ours.insert(
+                name.clone(),
+                OurSegment {
+                    forward,
+                    open: *open,
+                    members,
+                },
+            );
         }
         if !ours.is_empty() && !self.reports_to_lighthouses() {
             log::warn!(
@@ -106,6 +118,7 @@ impl Control<'_, '_> {
                 .map(|(name, s)| Segment {
                     name: name.as_str().into(),
                     forward: s.forward.clone(),
+                    open: s.open,
                     members: s.members.keys().copied().collect(),
                 })
                 .collect(),

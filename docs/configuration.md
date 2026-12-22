@@ -950,7 +950,8 @@ the newest certificates, and log a warning.
 
 An enrollment server can put a device into segments and say what they carry; the device then takes
 part in what its user accepted (`weft accept`, see "Segments" in [enrollment.md](enrollment.md)).
-A `[segments.<name>]` in the configuration replaces the server's for that segment.
+What it accepted needs no inbound rule. A `[segments.<name>]` in the configuration replaces the
+server's for that segment, and does need one.
 
 Applications must send to the TUN device: on Linux, a multicast route to it helps where they
 leave the choice to the system, e.g. `ip route add 224.0.0.167/32 dev weft0`.

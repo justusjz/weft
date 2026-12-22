@@ -8,7 +8,8 @@
 //! packet from TUN to one of them is sent to each member of the segment
 //! through its own tunnel, and a packet from a peer to one of them is
 //! accepted only if the peer's certificate lists a segment of ours that
-//! forwards it.
+//! forwards it. It then needs an inbound firewall rule, unless the segment is
+//! `open`.
 
 use std::{
     net::{IpAddr, Ipv6Addr},
@@ -24,14 +25,36 @@ pub use crate::weft_enroll::segments::{Forward, MAX_NODES};
 /// So a node sends to at most this many other members per segment.
 pub const MAX_MEMBERS: usize = MAX_NODES - 1;
 
+/// A segment as configured.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Configured {
+    pub name: String,
+    pub forward: Vec<Forward>,
+    /// See `Segment::open`.
+    pub open: bool,
+}
+
 /// One of our segments: what it forwards, and its other members as far as
 /// the lighthouses told us.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Segment {
     pub name: Arc<str>,
     pub forward: Vec<Forward>,
+    /// What it forwards needs no inbound rule: accepting it from the
+    /// enrollment server's segments allowed it.
+    pub open: bool,
     /// Overlay addresses, at most `MAX_MEMBERS`, never ours.
     pub members: Vec<Ipv6Addr>,
+}
+
+/// What a packet from a peer to one of our segments' destinations needs to
+/// get in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// Nothing more: the segment is open.
+    Open,
+    /// An inbound firewall rule.
+    Rules,
 }
 
 /// Our segments: those both our certificate lists and the configuration
@@ -48,10 +71,19 @@ impl Segments {
     }
 
     /// Whether a peer in `peer_segments` (from its certificate) may send us
-    /// UDP to `dst`:`port`: a segment it's in forwards it here.
-    pub fn accepts(&self, peer_segments: &[String], dst: IpAddr, port: u16) -> bool {
-        self.forwarding(dst, port)
-            .any(|s| peer_segments.iter().any(|p| **p == *s.name))
+    /// UDP to `dst`:`port`: a segment it's in forwards it here. One open
+    /// segment it's in is enough for it to need no rule.
+    pub fn accepts(&self, peer_segments: &[String], dst: IpAddr, port: u16) -> Option<Access> {
+        let mut access = None;
+        for segment in self.forwarding(dst, port) {
+            if peer_segments.iter().any(|p| **p == *segment.name) {
+                if segment.open {
+                    return Some(Access::Open);
+                }
+                access = Some(Access::Rules);
+            }
+        }
+        access
     }
 }
 
@@ -95,11 +127,19 @@ mod tests {
             Segment {
                 name: "friends".into(),
                 forward: vec![forward("224.0.0.167:53317")],
+                open: false,
                 members: vec![],
             },
             Segment {
                 name: "printer".into(),
                 forward: vec![forward("224.0.0.251")],
+                open: false,
+                members: vec![],
+            },
+            Segment {
+                name: "family".into(),
+                forward: vec![forward("224.0.0.167:53317")],
+                open: true,
                 members: vec![],
             },
         ]);
@@ -110,16 +150,22 @@ mod tests {
                 .map(|s| s.name.to_string())
                 .collect()
         };
-        assert_eq!(names("224.0.0.167", 53317), ["friends"]);
+        assert_eq!(names("224.0.0.167", 53317), ["friends", "family"]);
         assert!(names("224.0.0.167", 53318).is_empty());
         assert_eq!(names("224.0.0.251", 5353), ["printer"]);
         assert_eq!(names("224.0.0.251", 1), ["printer"]);
         let friend = ["friends".to_string()];
-        assert!(segments.accepts(&friend, ip("224.0.0.167"), 53317));
+        let localsend = |peer: &[String]| segments.accepts(peer, ip("224.0.0.167"), 53317);
+        assert_eq!(localsend(&friend), Some(Access::Rules));
+        // the open segment doesn't open it for others, but does for those
+        // in both
+        assert_eq!(localsend(&["family".into()]), Some(Access::Open));
+        let both = ["friends".to_string(), "family".to_string()];
+        assert_eq!(localsend(&both), Some(Access::Open));
         // LocalSend only from friends, mDNS only from the printer segment
-        assert!(!segments.accepts(&friend, ip("224.0.0.251"), 5353));
-        assert!(!segments.accepts(&["printer".into()], ip("224.0.0.167"), 53317));
-        assert!(!segments.accepts(&[], ip("224.0.0.167"), 53317));
+        assert_eq!(segments.accepts(&friend, ip("224.0.0.251"), 5353), None);
+        assert_eq!(localsend(&["printer".into()]), None);
+        assert_eq!(localsend(&[]), None);
     }
 
     #[test]

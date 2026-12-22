@@ -22,11 +22,12 @@ use crate::dataplane::segment::set_ipv4_header_checksum;
 use crate::dataplane::{
     endpoint::Endpoint,
     firewall::{
-        Conntrack, InboundRun, RuleHits, Sides, Verdict, inbound_hit_in_run, multicast_hit,
+        Conntrack, Hit, IMPLICIT, InboundRun, RuleHits, Sides, Verdict, inbound_hit_in_run,
+        multicast_hit,
     },
     fragment::{self, Outcome, Reassembly},
     icmp,
-    multicast::udp_port,
+    multicast::{Access, udp_port},
     relay::{
         DELIVER, DELIVER_CE, FORWARD, RELAY_HEADER_LEN, RelayState, parse_payload, push_wrapped,
     },
@@ -606,8 +607,11 @@ fn deliver_checked(
     let rules = &peer.rules;
     let verdict = match multicast {
         // to all of a segment's members: as if to our own address, and
-        // never answered with a rejection
-        Some(local) => multicast_hit(packet, false, local, rules).ok_or(Verdict::Drop),
+        // never answered with a rejection. Counted for its rule if there
+        // is one, also where it needs none
+        Some((local, access)) => multicast_hit(packet, false, local, rules)
+            .or((access == Access::Open).then_some(Hit::rule(IMPLICIT)))
+            .ok_or(Verdict::Drop),
         None => inbound_hit_in_run(
             packet,
             (peer.key.0.raw(), peer.key.1),
@@ -678,6 +682,10 @@ fn deliver_checked(
     }
 }
 
+/// A multicast or broadcast packet: our address it counts as for the
+/// firewall rules, and whether it needs one.
+type Multicast = (IpAddr, Access);
+
 enum IpError {
     /// Truncated header, or the payload length doesn't fit.
     Malformed,
@@ -711,13 +719,14 @@ fn set_ecn(packet: &mut [u8], ecn: u8) {
 /// destination, or a multicast or broadcast destination that one of our
 /// segments forwards and the peer is in (see `dataplane::multicast`).
 /// Returns the packet without any trailing padding, and for multicast and
-/// broadcast, our address it counts as for the firewall rules.
+/// broadcast, our address it counts as for the firewall rules, and whether it
+/// needs one.
 fn check_ip<'a>(
     payload: &'a mut [u8],
     tunnel: &DataTunnel,
     sources: &PrefixSet,
     addressing: &Addressing,
-) -> Result<(&'a mut [u8], Option<IpAddr>), IpError> {
+) -> Result<(&'a mut [u8], Option<Multicast>), IpError> {
     let (len, src, dst): (usize, IpAddr, IpAddr) = if payload[0] >> 4 == 4 {
         if payload.len() < IPV4_MIN_HEADER_LEN {
             return Err(IpError::Malformed);
@@ -762,10 +771,10 @@ fn check_ip<'a>(
     }
     if !addressing.is_unicast(dst)
         && let Some(port) = udp_port(packet)
-        && addressing.segments().accepts(tunnel.segments(), dst, port)
+        && let Some(access) = addressing.segments().accepts(tunnel.segments(), dst, port)
         && let Some(local) = addressing.first_like(dst)
     {
-        return Ok((packet, Some(local)));
+        return Ok((packet, Some((local, access))));
     }
     Err(IpError::WrongDestination)
 }
@@ -1356,6 +1365,7 @@ mod tests {
                 "224.0.0.167:53317".parse().unwrap(),
                 "10.42.0.255".parse().unwrap(),
             ],
+            open: false,
             members: vec![],
         }]));
     }
@@ -1425,6 +1435,39 @@ mod tests {
         assert_eq!(s.stats.firewall, 1);
         assert_eq!(s.stats.rejected, 0);
         assert!(s.forwarded.0.lock().unwrap().is_empty());
+    }
+
+    /// An open segment lets in its members' packets to its destinations
+    /// without a rule, and nothing else.
+    #[test]
+    fn open_segments_need_no_rule() {
+        let no_rules = crate::dataplane::firewall::Rules::default().for_addresses(
+            &[PEER.into()],
+            &[],
+            &PrefixSet::new([Prefix::host(US), Prefix::host(US_V4)]),
+        );
+        let run_with = |peer_segments: &[&str], packets: &[Vec<u8>]| {
+            let mut s = setup_with(peer_segments, no_rules.clone());
+            friends(&s);
+            let mut segments = Segments::clone(&s.addressing.segments());
+            segments.0[0].open = true;
+            s.addressing.set_segments(segments);
+            let d: Vec<_> = packets.iter().map(|p| seal(&s, p)).collect();
+            run(&mut s, endpoint(), &d, None);
+            (
+                captured(&s).len(),
+                s.stats.firewall,
+                s.stats.wrong_destination,
+            )
+        };
+        let packets = [
+            udp_v4_to(LOCALSEND, 53317),
+            udp_v4_to(LOCALSEND, 53318),
+            // our own address, same port
+            udp_v4_to(US_V4, 53317),
+        ];
+        assert_eq!(run_with(&["friends"], &packets), (1, 1, 1));
+        assert_eq!(run_with(&["printer"], &packets), (0, 1, 2));
     }
 
     #[test]

@@ -45,7 +45,7 @@ use crate::{
         firewall::{HitCounts, RuleCounters, Rules},
         fragment::Reassembly,
         gro::Coalescer,
-        multicast::Forward,
+        multicast::Configured,
         pipeline::Drainer,
         pipeline::{ControlEvent, Output, Sink},
         relay::{FORWARD, OVERHEAD as RELAY_OVERHEAD, RELAY_HEADER_LEN, push_wrapped},
@@ -247,7 +247,7 @@ pub struct Settings {
     /// The networks behind other nodes.
     pub routes: Routes,
     /// The configured segments and what they forward.
-    pub segments: Vec<(String, Vec<Forward>)>,
+    pub segments: Vec<Configured>,
     /// With `[dns.serve]`: the zone of the hostnames we answer for (see
     /// `hostnames`).
     pub dns_zone: Option<String>,

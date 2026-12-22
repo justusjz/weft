@@ -201,9 +201,9 @@ $([ "$SCENARIO" = proxy ] && echo 'proxy = "http://10.9.0.1:3128"')
 proto = "icmp"
 CONF
 if [ "$SCENARIO" = segments ]; then
-  # reports often, for the segment's members; the firewall for LocalSend
+  # reports often, for the segment's members. No firewall rule for the
+  # multicast: accepting it is enough
   sed -i '1i report_interval = 2' dev.toml
-  printf '\n[[inbound]]\nproto = "udp"\nport = 53317\n' >> dev.toml
 fi
 
 unshare -n sleep 1000 &

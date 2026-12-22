@@ -426,7 +426,10 @@ asking, except those rejected on them.
   bundle's destinations for it are left out. So are destinations a segment can't carry, i.e.
   neither multicast nor a broadcast address of the device's networks.
 
-Accepting opens nothing in the firewall: what arrives still needs an `[[inbound]]` rule.
+What a device takes part in also passes its firewall, without an `[[inbound]]` rule: exactly the
+accepted destinations (on every port, if one names none), and only from the segment's members.
+Everything else an application needs still takes a rule, e.g. TCP 53317 for LocalSend: its
+transfers, and the other devices' answers to its announcements.
 
 ### Machines
 

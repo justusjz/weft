@@ -264,7 +264,7 @@ pub struct Hit {
 }
 
 impl Hit {
-    fn rule(slot: u16) -> Hit {
+    pub(super) fn rule(slot: u16) -> Hit {
         Hit { slot, reply: false }
     }
 }
@@ -1484,7 +1484,8 @@ pub fn outbound_hit(
 /// address of its family when it arrives, since it's addressed to all of
 /// the segment's members. Never tracked: replies come from the members' own
 /// addresses, so no connection would ever match them, and a rejected packet
-/// isn't answered (it went to everyone).
+/// isn't answered (it went to everyone). What arrives in an open segment
+/// needs no rule, so the caller lets it in without one.
 pub fn multicast_hit(
     packet: &[u8],
     outgoing: bool,

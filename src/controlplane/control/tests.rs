@@ -388,9 +388,10 @@ fn make_settings(spec: &NodeSpec) -> Settings {
         segments: spec
             .segments
             .iter()
-            .map(|(name, forward)| {
-                let forward = forward.iter().map(|f| f.parse().unwrap()).collect();
-                (name.to_string(), forward)
+            .map(|(name, forward)| crate::dataplane::multicast::Configured {
+                name: name.to_string(),
+                forward: forward.iter().map(|f| f.parse().unwrap()).collect(),
+                open: false,
             })
             .collect(),
         dns_zone: spec.lighthouse.am_lighthouse.then(|| "internal".into()),

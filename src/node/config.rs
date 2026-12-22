@@ -20,7 +20,7 @@ use crate::{
     },
     dataplane::aead::AeadAlgorithm,
     dataplane::firewall::{self, Peers, PortRange, Rule, Rules},
-    dataplane::multicast::Forward,
+    dataplane::multicast::{Configured, Forward},
     node::files,
     util::prefix::{Prefix, to_mapped},
 };
@@ -579,6 +579,10 @@ pub struct Route {
 pub struct SegmentConfig {
     #[serde(default, deserialize_with = "forward")]
     pub forward: Vec<Forward>,
+    /// What it forwards needs no `inbound` rule: it's from the bundle, and
+    /// accepting it allowed it (see `add_bundle_segments`).
+    #[serde(skip)]
+    pub open: bool,
 }
 
 fn forward<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Forward>, D::Error> {
@@ -1285,7 +1289,8 @@ impl Config {
     /// (see `enroll::state::Decisions`); a machine takes what it hasn't
     /// rejected. A segment of the configuration's own stays as it is, and
     /// destinations segments can't carry, with our `addresses`, are left
-    /// out.
+    /// out. What's taken also passes the firewall, from the segment's
+    /// members.
     fn add_bundle_segments(
         &mut self,
         segments: &[crate::enroll::segments::Segment],
@@ -1330,8 +1335,11 @@ impl Config {
                 });
             }
             if !used.is_empty() {
-                self.segments
-                    .insert(segment.name.clone(), SegmentConfig { forward: used });
+                let config = SegmentConfig {
+                    forward: used,
+                    open: true,
+                };
+                self.segments.insert(segment.name.clone(), config);
             }
         }
     }
@@ -1505,10 +1513,14 @@ impl Config {
 
     /// The configured segments and what they forward, for the control
     /// thread (which keeps those our certificate lists).
-    pub fn segments(&self) -> Vec<(String, Vec<Forward>)> {
+    pub fn segments(&self) -> Vec<Configured> {
         self.segments
             .iter()
-            .map(|(name, s)| (name.clone(), s.forward.clone()))
+            .map(|(name, s)| Configured {
+                name: name.clone(),
+                forward: s.forward.clone(),
+                open: s.open,
+            })
             .collect()
     }
 
@@ -2156,10 +2168,12 @@ ca = ["ca.crt"]
             .unwrap();
             config.add_bundle_segments(&bundle, decisions, &addresses);
             let states: Vec<RouteState> = config.offered_segments.iter().map(|s| s.state).collect();
-            let used: Vec<String> = config
-                .segments()
+            let segments = config.segments();
+            // accepting opens the firewall, the configuration doesn't
+            assert!(segments.iter().all(|s| s.open == (s.name != "own")));
+            let used: Vec<String> = segments
                 .iter()
-                .flat_map(|(name, list)| list.iter().map(move |f| format!("{name}={f}")))
+                .flat_map(|s| s.forward.iter().map(move |f| format!("{}={f}", s.name)))
                 .collect();
             (states, used)
         };
@@ -2572,17 +2586,19 @@ forward = ["[ff02::fb]:5353"]
         assert_eq!(
             c.segments(),
             [
-                (
-                    "friends".to_string(),
-                    vec![
+                Configured {
+                    name: "friends".into(),
+                    forward: vec![
                         "224.0.0.167:53317".parse().unwrap(),
                         "10.42.0.255".parse().unwrap()
-                    ]
-                ),
-                (
-                    "printer".to_string(),
-                    vec!["[ff02::fb]:5353".parse().unwrap()]
-                ),
+                    ],
+                    open: false,
+                },
+                Configured {
+                    name: "printer".into(),
+                    forward: vec!["[ff02::fb]:5353".parse().unwrap()],
+                    open: false,
+                },
             ]
         );
         assert!(Config::parse(EXAMPLE).unwrap().segments().is_empty());
