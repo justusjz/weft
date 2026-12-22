@@ -226,7 +226,8 @@ connected to. See "Machines" in [enrollment.md](enrollment.md) for the details.
 The server has a web interface at `<url>/admin/`: it sets the network up, and then shows its
 devices (removes them, and changes the groups of those enrolled with codes), makes invites with
 enrollment codes (valid for up to 30 days, as with `weft-server code`), edits the firewall rules
-of machines (see "Machines"), the routes (see "Routes") and the devices' names (see "Names"), and shows the audit log and the server's status (see "The Server's Own Lighthouse").
+of machines (see "Machines"), the routes (see "Routes"), the segments and who is in them (see
+"Segments") and the devices' names (see "Names"), and shows the audit log and the server's status (see "The Server's Own Lighthouse").
 An invite comes with a QR code of a link to the server's join page (`<url>/join#...`, see
 "Invites" in [enrollment.md](enrollment.md)), which opens the invite in the Android app. A device with new groups renews at its next poll, for a certificate with them, and its old key is
 blocked a poll interval after the change (see "Changing Groups" in [enrollment.md](enrollment.md));
@@ -427,11 +428,14 @@ name = "friends"
 forward = ["224.0.0.167:53317"]     # LocalSend
 ```
 
-The admin puts devices into them one by one, each into at most 4; that has nothing to do with
+`[[segments]]` of an imported configuration are only the first ones: the web interface's Segments
+page edits them, and its Devices page puts devices into them one by one, each into at most 4; that has nothing to do with
 their groups. Lighthouses list at most 32 devices per segment, those with the newest
 certificates if more are online. The device is asked to renew at its next poll, for a certificate
 with its segments, and gets their destinations with it. Taken out of one, its old key is blocked
-a poll interval later, as for groups. A segment can only be removed once no device is in it.
+a poll interval later, as for groups. A segment can only be removed once no device is in it. A
+device's user has to accept what its segments carry before it takes part, machines do at once
+(see "Segments" in [enrollment.md](enrollment.md)).
 
 Segments don't open the devices' firewalls: LocalSend also needs UDP and TCP 53317 allowed inbound
 on each device, on machines with a rule (see "Machines").

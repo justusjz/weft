@@ -3,6 +3,7 @@ import { get, post } from "./api";
 import Firewall, { type Rule } from "./Firewall";
 import { isHostname } from "./hostnames";
 import { onLink } from "./router";
+import type { SegmentList } from "./Segments";
 import { dateTime, relative } from "./time";
 
 interface Device {
@@ -14,6 +15,7 @@ interface Device {
   groups: string[];
   // in DNS, without the zone: its own name's first
   hostnames: string[];
+  segments: string[];
   not_after: number;
   renewed_at: number | null;
   removed: boolean;
@@ -32,6 +34,10 @@ interface Devices {
   zone: string | null;
 }
 
+type What = "groups" | "names" | "segments";
+// segments a certificate lists at most
+const MAX_SEGMENTS = 4;
+
 const list = (text: string) =>
   text
     .split(",")
@@ -40,14 +46,15 @@ const list = (text: string) =>
 
 export default function DevicesPage() {
   const [data, { refetch }] = createResource(() => get<Devices>("devices"));
+  const [defined] = createResource(() => get<SegmentList>("segments"));
   const [showRemoved, setShowRemoved] = createSignal(false);
   const [error, setError] = createSignal("");
   const [notice, setNotice] = createSignal("");
-  // the device whose groups or names are being edited, and the text
-  const [editing, setEditing] = createSignal<{ id: string; what: "groups" | "names" } | null>(
-    null,
-  );
+  // the device something of which is being edited, and the text, or the
+  // segments chosen
+  const [editing, setEditing] = createSignal<{ id: string; what: What } | null>(null);
   const [text, setText] = createSignal("");
+  const [chosen, setChosen] = createSignal<string[]>([]);
   // the machine whose firewall rules are shown
   const [firewall, setFirewall] = createSignal("");
 
@@ -71,12 +78,13 @@ export default function DevicesPage() {
     refetch();
   };
 
-  const edit = (device: Device, what: "groups" | "names") => {
+  const edit = (device: Device, what: What) => {
     setEditing({ id: device.id, what });
     setText((what === "groups" ? device.groups : further(device)).join(", "));
+    setChosen(device.segments);
     setError("");
   };
-  const isEditing = (device: Device, what: "groups" | "names") =>
+  const isEditing = (device: Device, what: What) =>
     editing()?.id === device.id && editing()?.what === what;
 
   const save = async (path: string, body: unknown, done: string) => {
@@ -113,6 +121,22 @@ export default function DevicesPage() {
           : ""),
     );
   };
+
+  const saveSegments = (device: Device) => {
+    const lost = device.segments.some((s) => !chosen().includes(s));
+    save(
+      "devices/segments",
+      { id: device.id, segments: chosen() },
+      `${device.name} gets its new segments when it next asks the server, within the poll ` +
+        "interval (an hour by default)." +
+        (device.machine ? "" : " Its user has to accept what they carry.") +
+        (lost
+          ? " Its current certificate, with the old ones, is blocked one poll interval from now."
+          : ""),
+    );
+  };
+  const choose = (name: string, on: boolean) =>
+    setChosen(on ? [...chosen(), name] : chosen().filter((s) => s !== name));
 
   const own = (device: Device) => device.name.toLowerCase();
   // the names an admin gave it, besides its own
@@ -159,7 +183,7 @@ export default function DevicesPage() {
               <tr>
                 <th>Name</th>
                 <th>Addresses</th>
-                <th>Groups</th>
+                <th>Groups{(defined()?.segments.length ?? 0) > 0 ? ", segments" : ""}</th>
                 <th>Certificate</th>
                 <th />
               </tr>
@@ -288,6 +312,69 @@ export default function DevicesPage() {
                             Cancel
                           </button>
                         </form>
+                      </Show>
+                      <Show
+                        when={
+                          !device.managed &&
+                          !device.removed &&
+                          (defined()?.segments.length ?? 0) > 0
+                        }
+                      >
+                        <Show
+                          when={isEditing(device, "segments")}
+                          fallback={
+                            <div class="segments">
+                              <small>Segments: </small>
+                              <For
+                                each={device.segments}
+                                fallback={<span class="muted">none</span>}
+                              >
+                                {(s) => <span class="tag">{s}</span>}
+                              </For>
+                              <button
+                                class="link small"
+                                aria-label={`Edit ${device.name}'s segments`}
+                                onClick={() => edit(device, "segments")}
+                              >
+                                Edit
+                              </button>
+                            </div>
+                          }
+                        >
+                          <form
+                            class="segments-edit"
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              saveSegments(device);
+                            }}
+                          >
+                            <For each={defined()!.segments}>
+                              {(s) => (
+                                <label class="inline">
+                                  <input
+                                    type="checkbox"
+                                    checked={chosen().includes(s.name)}
+                                    disabled={
+                                      !chosen().includes(s.name) &&
+                                      chosen().length >= MAX_SEGMENTS
+                                    }
+                                    onChange={(e) => choose(s.name, e.currentTarget.checked)}
+                                  />
+                                  {s.name}
+                                </label>
+                              )}
+                            </For>
+                            <small>At most {MAX_SEGMENTS}.</small>
+                            <div class="row">
+                              <button class="primary" type="submit">
+                                Save
+                              </button>
+                              <button type="button" onClick={() => setEditing(null)}>
+                                Cancel
+                              </button>
+                            </div>
+                          </form>
+                        </Show>
                       </Show>
                     </td>
                     <td>

@@ -9,6 +9,7 @@ import { ApiError, Session, get, post, setCsrf } from "./api";
 import Names from "./Names";
 import Passkeys from "./Passkeys";
 import Routes from "./Routes";
+import Segments from "./Segments";
 import Setup from "./Setup";
 import SignIn from "./SignIn";
 import Status, { LighthouseWarning } from "./Status";
@@ -121,6 +122,13 @@ export default function App() {
                   Routes
                 </a>
                 <a
+                  href="/admin/segments"
+                  classList={{ active: path() === "/segments" }}
+                  onClick={onLink("/segments")}
+                >
+                  Segments
+                </a>
+                <a
                   href="/admin/names"
                   classList={{ active: path() === "/names" }}
                   onClick={onLink("/names")}
@@ -177,6 +185,9 @@ export default function App() {
                 </Match>
                 <Match when={path() === "/routes"}>
                   <Routes />
+                </Match>
+                <Match when={path() === "/segments"}>
+                  <Segments />
                 </Match>
                 <Match when={path() === "/names"}>
                   <Names />

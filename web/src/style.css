@@ -341,6 +341,17 @@ div.stack {
   margin-left: 0;
 }
 
+.segments {
+  margin-top: 0.3em;
+}
+
+form.segments-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3em;
+  margin-top: 0.4em;
+}
+
 form.names-edit {
   display: flex;
   flex-direction: column;

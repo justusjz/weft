@@ -10,6 +10,7 @@
 // Steps: setup (fills the setup form, submits), invite (creates an
 // invite), machine (creates a machine's invite), rules (gives the first
 // machine a firewall rule), gateway (adds a route through the first machine),
+// segment (adds a segment, and puts the first device into it),
 // groups (edits the first editable device's groups), hostnames
 // (gives the first device without further names some), names-on (turns
 // names on, if they're off), passkeys
@@ -156,6 +157,28 @@ for (const step of steps) {
     if (!(await evaluate(`document.querySelector("table").innerText.includes("192.168.77.0/24")`))) {
       errors.push("no new route: " + (await evaluate("document.body.innerText")));
     }
+  } else if (step === "segment") {
+    const button = (text) =>
+      evaluate(`[...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "${text}").click()`);
+    await goto(`${origin}/admin/segments`);
+    await button("LocalSend");
+    await fill("#segment-name", "friends");
+    await shot("segment-form");
+    await button("Add");
+    await sleep(1000);
+    await goto(`${origin}/admin/`);
+    await evaluate(`document.querySelector(".segments button").click()`);
+    await sleep(300);
+    await evaluate(`document.querySelector("form.segments-edit input").click()`);
+    await shot("segment-device-edit");
+    await evaluate(`document.querySelector("form.segments-edit button.primary").click()`);
+    await sleep(1000);
+    await shot("segment-device");
+    if (!(await evaluate(`document.querySelector(".segments").innerText.includes("friends")`))) {
+      errors.push("not in the segment: " + (await evaluate("document.body.innerText")));
+    }
+    await goto(`${origin}/admin/segments`);
+    await shot("segment");
   } else if (step === "groups") {
     await goto(`${origin}/admin/`);
     await evaluate(`[...document.querySelectorAll("button")].find((b) => b.textContent === "Edit").click()`);
