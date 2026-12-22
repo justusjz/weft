@@ -15,7 +15,10 @@ use nix::{
 
 pub use crate::sys::unix::bsd_tun::{Device, Reader, add_route, delete_route, set_mtu};
 use crate::{
-    sys::{tun::Created, unix::bsd_tun::configure},
+    sys::{
+        tun::{Created, Route},
+        unix::bsd_tun::configure,
+    },
     util::prefix::Prefix,
 };
 
@@ -41,7 +44,7 @@ fn unit(name: Option<&str>) -> io::Result<u32> {
 pub fn create(
     name: Option<&str>,
     addresses: &[Prefix],
-    routes: &[Prefix],
+    routes: &[Route],
     mtu: u16,
     queues: usize,
 ) -> io::Result<Created> {

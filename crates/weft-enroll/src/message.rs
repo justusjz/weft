@@ -717,6 +717,31 @@ impl Rule {
     }
 }
 
+/// E.g. `tcp 22 from admins`, for logs and `weft print`.
+impl std::fmt::Display for Rule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let join = |list: &[Prefix]| {
+            let texts: Vec<String> = list.iter().map(Prefix::to_string).collect();
+            texts.join(", ")
+        };
+        write!(f, "{}", self.proto.name())?;
+        match self.ports {
+            None => {}
+            Some((first, last)) if first == last => write!(f, " {first}")?,
+            Some((first, last)) => write!(f, " {first}-{last}")?,
+        }
+        match (self.groups.is_empty(), self.cidrs.is_empty()) {
+            (false, _) => write!(f, " from {}", self.groups.join(", "))?,
+            (true, false) => write!(f, " from {}", join(&self.cidrs))?,
+            (true, true) => write!(f, " from everyone")?,
+        }
+        match self.local_cidrs.is_empty() {
+            true => Ok(()),
+            false => write!(f, " to {}", join(&self.local_cidrs)),
+        }
+    }
+}
+
 /// Rules as a database keeps them (see `storage::Device::rules`).
 pub fn encode_rules(rules: &[Rule]) -> Vec<u8> {
     Value::Array(rules.iter().map(Rule::encode).collect()).encode()

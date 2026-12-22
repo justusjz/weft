@@ -122,7 +122,8 @@ fn run_node() -> io::Result<()> {
     let (sandbox, lock_memory) = (config.sandbox, config.lock_memory);
     // TCP: connections the parent opens for us, or accepted ones
     // and the gateway proxy's connections, also opened by the parent
-    let tcp = !super::tcp_ports(&config).is_empty() || websocket.is_some() || config.gateway_proxy;
+    let tcp =
+        !super::tcp_ports(&config).is_empty() || websocket.is_some() || config.uses_gateway_proxy();
     #[allow(unused_mut)]
     let mut prepared = Prepared::with_sockets(
         config,

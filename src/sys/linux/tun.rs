@@ -17,7 +17,10 @@ use nix::{
 
 use super::event::StopEvent;
 #[cfg(target_os = "linux")]
-use crate::{sys::tun::Created, util::prefix::Prefix};
+use crate::{
+    sys::tun::{Created, Route},
+    util::prefix::Prefix,
+};
 
 /// One queue of a TUN device (non-blocking).
 pub struct Device(OwnedFd);
@@ -111,7 +114,7 @@ impl AsFd for Device {
 pub fn create(
     name: Option<&str>,
     addresses: &[Prefix],
-    routes: &[Prefix],
+    routes: &[Route],
     mtu: u16,
     queues: usize,
 ) -> io::Result<Created> {
@@ -145,9 +148,17 @@ pub fn create(
         })?;
     }
     for &route in routes {
-        netlink::add_route(index, route).map_err(|e| {
-            io::Error::new(e.kind(), format!("can't add the route to {route}: {e}"))
-        })?;
+        match netlink::add_route(index, route) {
+            // another network's (of a second node) that yields as well
+            Err(e) if route.yields && e.raw_os_error() == Some(libc::EEXIST) => {}
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("can't add the route to {}: {e}", route.prefix),
+                ));
+            }
+            Ok(()) => {}
+        }
     }
     Ok(Created {
         queues: all,
@@ -164,23 +175,23 @@ pub fn set_mtu(name: &str, mtu: u16) -> io::Result<()> {
     super::netlink::set_mtu(index, mtu)
 }
 
-/// Route `prefix` to the device named `name`, on reload. Already there is
+/// Set `route` to the device named `name`, on reload. Already there is
 /// fine.
 #[cfg(target_os = "linux")]
-pub fn add_route(name: &str, prefix: Prefix) -> io::Result<()> {
+pub fn add_route(name: &str, route: Route) -> io::Result<()> {
     let index = nix::net::if_::if_nametoindex(name)?;
-    match super::netlink::add_route(index, prefix) {
+    match super::netlink::add_route(index, route) {
         Err(e) if e.raw_os_error() == Some(libc::EEXIST) => Ok(()),
         result => result,
     }
 }
 
-/// Remove the route to `prefix` from the device named `name`, on reload.
+/// Remove `route` from the device named `name`, on reload.
 /// Already gone is fine.
 #[cfg(target_os = "linux")]
-pub fn delete_route(name: &str, prefix: Prefix) -> io::Result<()> {
+pub fn delete_route(name: &str, route: Route) -> io::Result<()> {
     let index = nix::net::if_::if_nametoindex(name)?;
-    match super::netlink::delete_route(index, prefix) {
+    match super::netlink::delete_route(index, route) {
         Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(()),
         result => result,
     }
@@ -191,7 +202,7 @@ pub fn delete_route(name: &str, prefix: Prefix) -> io::Result<()> {
 pub fn create(
     _name: Option<&str>,
     _addresses: &[crate::util::prefix::Prefix],
-    _routes: &[crate::util::prefix::Prefix],
+    _routes: &[crate::sys::tun::Route],
     _mtu: u16,
     _queues: usize,
 ) -> io::Result<crate::sys::tun::Created> {

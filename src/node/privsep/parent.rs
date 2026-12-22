@@ -116,7 +116,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
     // checks that the certificate, key and CAs fit, before anything is
     // created; the device gets the certificate's addresses
     let addresses = load_identity(&config)?.certificate.tbs().addresses.clone();
-    let routes: Vec<_> = config.routes.iter().map(|r| r.prefix).collect();
+    let routes = config.device_routes();
     let tun = sys::tun::create(
         config.tun_name.as_deref(),
         &addresses,
@@ -399,7 +399,7 @@ pub struct Gateway {
 impl Gateway {
     pub fn new(config: &crate::node::config::Config) -> Gateway {
         Gateway {
-            on: config.gateway_proxy,
+            on: config.uses_gateway_proxy(),
             served: arc_swap::ArcSwap::from_pointee(config.rules().served()),
         }
     }

@@ -274,7 +274,7 @@ impl Prepared {
             Tun::Create => crate::dataplane::tun::create_device(
                 config.tun_name.as_deref(),
                 &identity.certificate.tbs().addresses,
-                &config.routes.iter().map(|r| r.prefix).collect::<Vec<_>>(),
+                &config.device_routes(),
                 config.mtu,
                 config.tun_queues,
             )?,
@@ -306,7 +306,7 @@ impl Prepared {
             .transpose()?
             .map(Arc::new);
         #[cfg(target_os = "linux")]
-        let gateway = match config.gateway_proxy {
+        let gateway = match config.uses_gateway_proxy() {
             true => {
                 let doorbell = Arc::new(Doorbell::new()?);
                 let (answers, answers_rx) = crate::node::gateway::Answers::new(doorbell.clone());
@@ -322,7 +322,7 @@ impl Prepared {
         // the proxy's sockets come out of the same descriptors (running out
         // would also lose a socket the parent sends, and stop the node)
         #[cfg(target_os = "linux")]
-        let proxy_descriptors = match config.gateway_proxy {
+        let proxy_descriptors = match config.uses_gateway_proxy() {
             true => crate::node::gateway::MAX_SOCKETS as u64,
             false => 0,
         };
@@ -1188,7 +1188,7 @@ impl Node {
             ("enrollment", config.enrollment != running.enrollment),
             (
                 "gateway_proxy",
-                config.gateway_proxy != running.gateway_proxy,
+                config.uses_gateway_proxy() != running.uses_gateway_proxy(),
             ),
             // the parent connects for the node only to the ports it had at
             // the start, and the WebSocket thread only starts if it had any

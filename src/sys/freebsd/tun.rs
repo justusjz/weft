@@ -24,7 +24,7 @@ use std::{
 pub use crate::sys::unix::bsd_tun::{Device, Reader, add_route, delete_route, set_mtu};
 use crate::{
     sys::{
-        tun::Created,
+        tun::{Created, Route},
         unix::bsd_tun::{configure, rename_interface},
     },
     util::prefix::Prefix,
@@ -86,7 +86,7 @@ fn set_flag(
 pub fn create(
     name: Option<&str>,
     addresses: &[Prefix],
-    routes: &[Prefix],
+    routes: &[Route],
     mtu: u16,
     queues: usize,
 ) -> io::Result<Created> {

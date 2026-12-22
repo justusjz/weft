@@ -920,7 +920,7 @@ where
             if device.rules == rules {
                 return Ok(Ok(()));
             }
-            let listed: Vec<String> = rules.iter().map(describe).collect();
+            let listed: Vec<String> = rules.iter().map(Rule::to_string).collect();
             let text = format!(
                 "{who} set {}'s firewall rules: {}",
                 device.name,
@@ -2536,22 +2536,6 @@ fn without(prefix: Prefix, holes: &[Prefix]) -> Vec<Prefix> {
         .filter_map(|at| Prefix::new(from_bits(v4, at), len))
         .flat_map(|half| without(half, holes))
         .collect()
-}
-
-/// A machine's rule, for the audit log.
-fn describe(rule: &Rule) -> String {
-    let ports = match rule.ports {
-        None => String::new(),
-        Some((first, last)) if first == last => format!(" {first}"),
-        Some((first, last)) => format!(" {first}-{last}"),
-    };
-    let cidrs: Vec<String> = rule.cidrs.iter().map(Prefix::to_string).collect();
-    let from = match (rule.groups.is_empty(), cidrs.is_empty()) {
-        (false, _) => rule.groups.join(", "),
-        (true, false) => cidrs.join(", "),
-        (true, true) => "everyone".into(),
-    };
-    format!("{}{ports} from {from}", rule.proto.name())
 }
 
 /// Groups or hostnames, for the audit log.

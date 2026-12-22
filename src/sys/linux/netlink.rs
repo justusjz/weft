@@ -13,7 +13,7 @@ use nix::sys::socket::{
     AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType, recv, sendto, socket,
 };
 
-use crate::util::prefix::Prefix;
+use crate::sys::tun::Route;
 
 const NLMSG_HEADER_LEN: usize = 16;
 const RTATTR_HEADER_LEN: usize = 4;
@@ -65,26 +65,31 @@ fn new_address_request(if_index: u32, addr: IpAddr, prefix_len: u8, seq: u32) ->
     create_request(libc::RTM_NEWADDR, seq, &body)
 }
 
-/// The request for `RTM_NEWROUTE`: a route to `prefix` through the
-/// interface `if_index`, in the main table.
-fn new_route_request(if_index: u32, prefix: Prefix, seq: u32) -> Vec<u8> {
-    create_request(libc::RTM_NEWROUTE, seq, &route_body(if_index, prefix))
+/// The metric of routes that yield to others (see `Route::yields`): higher
+/// than IPv6's default (1024) and those of DHCP clients.
+const YIELDING_METRIC: u32 = 4096;
+
+/// The request for `RTM_NEWROUTE`: `route` through the interface
+/// `if_index`, in the main table.
+fn new_route_request(if_index: u32, route: Route, seq: u32) -> Vec<u8> {
+    create_request(libc::RTM_NEWROUTE, seq, &route_body(if_index, route))
 }
 
 /// The request for `RTM_DELROUTE`: remove the route `new_route_request`
 /// adds.
-fn delete_route_request(if_index: u32, prefix: Prefix, seq: u32) -> Vec<u8> {
+fn delete_route_request(if_index: u32, route: Route, seq: u32) -> Vec<u8> {
     message(
         libc::RTM_DELROUTE,
         libc::NLM_F_REQUEST | libc::NLM_F_ACK,
         seq,
-        &route_body(if_index, prefix),
+        &route_body(if_index, route),
     )
 }
 
-/// A route to `prefix` through the interface `if_index`: an `rtmsg` and
+/// `route` through the interface `if_index`: an `rtmsg` and
 /// its attributes.
-fn route_body(if_index: u32, prefix: Prefix) -> Vec<u8> {
+fn route_body(if_index: u32, route: Route) -> Vec<u8> {
+    let prefix = route.prefix;
     let (family, dst) = match prefix.addr() {
         IpAddr::V4(a) => (libc::AF_INET, a.octets().to_vec()),
         IpAddr::V6(a) => (libc::AF_INET6, a.octets().to_vec()),
@@ -105,6 +110,9 @@ fn route_body(if_index: u32, prefix: Prefix) -> Vec<u8> {
     body.extend_from_slice(&0u32.to_ne_bytes());
     body.extend(attr(libc::RTA_DST, &dst));
     body.extend(attr(libc::RTA_OIF, &if_index.to_ne_bytes()));
+    if route.yields {
+        body.extend(attr(libc::RTA_PRIORITY, &YIELDING_METRIC.to_ne_bytes()));
+    }
     body
 }
 
@@ -167,16 +175,14 @@ pub fn add_address(if_index: u32, addr: IpAddr, prefix_len: u8) -> io::Result<()
     request(&new_address_request(if_index, addr, prefix_len, 1), 1)
 }
 
-/// Route `prefix` (with no host bits set) to the interface with index
-/// `if_index`.
-pub fn add_route(if_index: u32, prefix: Prefix) -> io::Result<()> {
-    request(&new_route_request(if_index, prefix, 1), 1)
+/// Set `route` to the interface with index `if_index`.
+pub fn add_route(if_index: u32, route: Route) -> io::Result<()> {
+    request(&new_route_request(if_index, route, 1), 1)
 }
 
-/// Remove the route to `prefix` through the interface with index
-/// `if_index`.
-pub fn delete_route(if_index: u32, prefix: Prefix) -> io::Result<()> {
-    request(&delete_route_request(if_index, prefix, 1), 1)
+/// Remove `route` through the interface with index `if_index`.
+pub fn delete_route(if_index: u32, route: Route) -> io::Result<()> {
+    request(&delete_route_request(if_index, route, 1), 1)
 }
 
 /// Set the MTU of the interface with index `if_index`.
@@ -243,7 +249,11 @@ mod tests {
 
     #[test]
     fn route_request_layout() {
-        let m = new_route_request(7, "192.168.100.0/24".parse().unwrap(), 3);
+        let mut route = Route {
+            prefix: "192.168.100.0/24".parse().unwrap(),
+            yields: false,
+        };
+        let m = new_route_request(7, route, 3);
         // header, rtmsg, RTA_DST (4 + 4), RTA_OIF (4 + 4)
         assert_eq!(m.len(), 16 + 12 + 8 + 8);
         assert_eq!(u16::from_ne_bytes([m[4], m[5]]), libc::RTM_NEWROUTE);
@@ -264,17 +274,31 @@ mod tests {
         assert_eq!(&m[32..36], &[192, 168, 100, 0]);
         assert_eq!(u16::from_ne_bytes([m[38], m[39]]), libc::RTA_OIF);
         assert_eq!(u32::from_ne_bytes(m[40..44].try_into().unwrap()), 7);
+        // one that yields: also RTA_PRIORITY (4 + 4)
+        route.yields = true;
+        let y = new_route_request(7, route, 3);
+        assert_eq!(y[16..m.len()], m[16..]);
+        assert_eq!(y.len(), m.len() + 8);
+        assert_eq!(u16::from_ne_bytes([y[46], y[47]]), libc::RTA_PRIORITY);
+        assert_eq!(u32::from_ne_bytes(y[48..52].try_into().unwrap()), 4096);
         // IPv6: a 16-byte destination
-        let m = new_route_request(7, "2001:db8::/32".parse().unwrap(), 3);
+        let route = Route {
+            prefix: "2001:db8::/32".parse().unwrap(),
+            yields: false,
+        };
+        let m = new_route_request(7, route, 3);
         assert_eq!(m.len(), 16 + 12 + 20 + 8);
         assert_eq!((m[16], m[17]), (libc::AF_INET6 as u8, 32));
     }
 
     #[test]
     fn delete_route_request_layout() {
-        let prefix = "192.168.100.0/24".parse().unwrap();
-        let add = new_route_request(7, prefix, 3);
-        let delete = delete_route_request(7, prefix, 3);
+        let route = Route {
+            prefix: "192.168.100.0/24".parse().unwrap(),
+            yields: true,
+        };
+        let add = new_route_request(7, route, 3);
+        let delete = delete_route_request(7, route, 3);
         assert_eq!(
             u16::from_ne_bytes([delete[4], delete[5]]),
             libc::RTM_DELROUTE

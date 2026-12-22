@@ -133,6 +133,12 @@ pub fn overview(status: &Status, now: u64, earlier: Option<&Earlier>) -> String 
                 format_time(enrollment.bundle_expires)
             );
         }
+        if enrollment.machine {
+            let _ = writeln!(
+                out,
+                "             a machine: that server manages its firewall and routes"
+            );
+        }
         for (i, notice) in enrollment.notices.iter().enumerate() {
             let label = if i == 0 { "notices:" } else { "" };
             let _ = writeln!(
@@ -999,6 +1005,7 @@ fd00::9  - (relay)  down   -                 -       -         -
             enrollment: Some(EnrollmentStatus {
                 server: "https://enroll.example.com".into(),
                 bundle_expires: 86_400 * 8,
+                machine: true,
                 notices: vec![
                     NoticeStatus {
                         id: 1,
@@ -1037,6 +1044,7 @@ fd00::9  - (relay)  down   -                 -       -         -
             "\
 enrollment:  https://enroll.example.com
              the network's configuration expired 1970-01-09 00:00:00 UTC: the server hasn't been reached for days
+             a machine: that server manages its firewall and routes
 notices:     1970-01-02 00:00:00 UTC  New device phone joined [2J
              1970-01-03 00:00:00 UTC  Bye
 routes:      10.77.0.0/16 via fd00::1: not used until accepted: weft accept 10.77.0.0/16 (or weft reject)

@@ -112,7 +112,7 @@ fn offload(vnet_hdr: bool, udp_offload: bool) -> TunOffload {
 pub fn create_device(
     name: Option<&str>,
     addresses: &[Prefix],
-    routes: &[Prefix],
+    routes: &[tun::Route],
     mtu: u16,
     queues: usize,
 ) -> io::Result<Vec<Arc<TunDevice>>> {

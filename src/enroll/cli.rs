@@ -55,9 +55,15 @@ pub struct EnrollArgs {
     #[arg(long, default_value = "mldsa65-p384", value_parser = parse_algorithm)]
     algorithm: u16,
     /// Don't ask before enrolling, and accept the routes the network
-    /// offers (see weft accept)
+    /// offers (see weft accept). For a machine's invite, --machine too
     #[arg(long)]
     yes: bool,
+    /// Enroll as a machine: the enrollment server manages this device's
+    /// inbound firewall rules, the networks it serves and its routes, until
+    /// it's enrolled again. Only with a machine's invite; without --yes, it
+    /// is asked for anyway
+    #[arg(long)]
+    machine: bool,
     /// Accept networks that aren't private (other than unique local IPv6,
     /// private or shared IPv4). The certificate's networks are routed into
     /// the tunnel, so this lets the server route other traffic there
@@ -268,6 +274,17 @@ pub fn enroll(args: EnrollArgs) -> io::Result<()> {
         (None, Some(name)) => check_network(name)?,
         _ => {}
     }
+    if args.machine && !invite.machine {
+        return Err(io::Error::other(
+            "this invite isn't for a machine: leave --machine out, or ask for another one",
+        ));
+    }
+    if args.yes && invite.machine && !args.machine {
+        return Err(io::Error::other(
+            "this invite is for a machine, whose firewall the enrollment server manages: confirm \
+             that with --machine (--yes alone doesn't)",
+        ));
+    }
     if !args.yes {
         if !io::stdin().is_terminal() {
             return Err(io::Error::other(
@@ -278,8 +295,16 @@ pub fn enroll(args: EnrollArgs) -> io::Result<()> {
             .ca
             .map_or_else(|| "not given".into(), |ca| crate::enroll::message::hex(&ca));
         safe_println!("Server: {}\nCA:     {fingerprint}", invite.server);
+        if invite.machine {
+            safe_println!("\n{MACHINE_WARNING}\n");
+        }
         let answer = ask(&format!(
-            "Enroll this device in the network of {}? [y/N] ",
+            "Enroll this device{} in the network of {}? [y/N] ",
+            if invite.machine {
+                " as a machine managed by that server"
+            } else {
+                ""
+            },
             host(&invite.server)
         ))?;
         if !answer.eq_ignore_ascii_case("y") && !answer.eq_ignore_ascii_case("yes") {
@@ -312,12 +337,16 @@ pub fn enroll(args: EnrollArgs) -> io::Result<()> {
                         tbs.groups.join(", ")
                     },
                 );
-                let routes = first_routes(network, args.yes)?;
+                let decisions = if invite.machine {
+                    safe_println!(
+                        "It's a machine: the enrollment server manages its firewall and routes."
+                    );
+                    Some(state::Decisions::machine())
+                } else {
+                    first_routes(network, args.yes)?
+                };
                 if let Some(dir) = &args.state {
-                    state::store_enrollment(dir, &key, &bundle)?;
-                    if let Some(decisions) = &routes {
-                        decisions.store(dir)?;
-                    }
+                    state::store_enrollment(dir, &key, &bundle, decisions.as_ref())?;
                     safe_println!("In the configuration: enrollment = \"{}\"", dir.display());
                     return Ok(());
                 }
@@ -327,10 +356,7 @@ pub fn enroll(args: EnrollArgs) -> io::Result<()> {
                     None => choose_network(&label, args.yes)?,
                 };
                 let dir = networks::dir(&name);
-                state::store_enrollment(&dir, &key, &bundle)?;
-                if let Some(decisions) = &routes {
-                    decisions.store(&dir)?;
-                }
+                state::store_enrollment(&dir, &key, &bundle, decisions.as_ref())?;
                 let text = networks::config_text(&name, &label, networks::free_port());
                 let config = networks::create_config(&name, &text)?;
                 safe_println!(
@@ -390,6 +416,16 @@ pub fn enroll(args: EnrollArgs) -> io::Result<()> {
         }
     }
 }
+
+/// What enrolling as a machine means, before asking for it.
+const MACHINE_WARNING: &str = "\
+This invite is for a machine that is managed remotely. Whoever controls the
+server above can then, at any time and without asking on this device:
+  - open any of its ports to the network's other devices
+  - let them reach the networks this device is connected to
+  - route traffic from this device through the network
+Only agree for a machine you want managed like that, not for a personal
+device. To change it later, the device has to be enrolled again.";
 
 /// The routes the network offers at enrollment (see `decide_routes`):
 /// shown, and accepted or rejected together, as the user answers (all
@@ -610,6 +646,21 @@ pub fn describe_bundle(text: &str) -> io::Result<String> {
                     .map(|r| format!("{} via {}", r.prefix, r.via.to_canonical()))
                     .collect();
                 out.push_str(&format!("  routes:     {}\n", routes.join(", ")));
+            }
+            if let Some(machine) = &n.machine {
+                out.push_str("  machine:    the server manages its firewall and routes\n");
+                for rule in &machine.inbound {
+                    out.push_str(&format!(
+                        "  inbound:    {}\n",
+                        for_terminal(&rule.to_string())
+                    ));
+                }
+                if machine.left_out > 0 {
+                    out.push_str(&format!(
+                        "              {} more that this version doesn't know\n",
+                        machine.left_out
+                    ));
+                }
             }
             for f in &n.dns_forward {
                 let servers: Vec<String> = f.servers.iter().map(|s| s.to_string()).collect();

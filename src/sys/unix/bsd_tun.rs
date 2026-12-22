@@ -22,7 +22,10 @@ use nix::{
     sys::uio::{readv, writev},
 };
 
-use crate::{sys::event::StopEvent, util::prefix::Prefix};
+use crate::{
+    sys::{event::StopEvent, tun::Route},
+    util::prefix::Prefix,
+};
 
 const IFCONFIG: &str = "/sbin/ifconfig";
 const ROUTE: &str = "/sbin/route";
@@ -181,8 +184,10 @@ fn run(program: &str, args: &[&str]) -> io::Result<()> {
     )))
 }
 
-/// Route `prefix` to the interface. Already there is fine.
-pub fn add_route(interface: &str, prefix: Prefix) -> io::Result<()> {
+/// Set `route` to the interface. Already there is fine: the system has one
+/// route per prefix, so it yields to that one either way.
+pub fn add_route(interface: &str, route: Route) -> io::Result<()> {
+    let prefix = route.prefix;
     let family = match prefix.addr() {
         IpAddr::V4(_) => "-inet",
         IpAddr::V6(_) => "-inet6",
@@ -197,9 +202,10 @@ pub fn add_route(interface: &str, prefix: Prefix) -> io::Result<()> {
     }
 }
 
-/// Remove the route to `prefix` from the interface, on reload. Already
+/// Remove `route` from the interface, on reload. Already
 /// gone is fine.
-pub fn delete_route(interface: &str, prefix: Prefix) -> io::Result<()> {
+pub fn delete_route(interface: &str, route: Route) -> io::Result<()> {
+    let prefix = route.prefix;
     let family = match prefix.addr() {
         IpAddr::V4(_) => "-inet",
         IpAddr::V6(_) => "-inet6",
@@ -244,7 +250,7 @@ pub fn set_mtu(name: &str, mtu: u16) -> io::Result<()> {
 pub(in crate::sys) fn configure(
     interface: &str,
     addresses: &[Prefix],
-    routes: &[Prefix],
+    routes: &[Route],
     mtu: u16,
 ) -> io::Result<()> {
     let mtu = mtu.to_string();
@@ -268,12 +274,21 @@ pub(in crate::sys) fn configure(
         // none)
         let host = if address.addr().is_ipv4() { 32 } else { 128 };
         if address.len() < host {
-            add_route(interface, address)?;
+            add_route(
+                interface,
+                Route {
+                    prefix: address,
+                    yields: false,
+                },
+            )?;
         }
     }
     for &route in routes {
         add_route(interface, route).map_err(|e| {
-            io::Error::new(e.kind(), format!("can't add the route to {route}: {e}"))
+            io::Error::new(
+                e.kind(),
+                format!("can't add the route to {}: {e}", route.prefix),
+            )
         })?;
     }
     run(IFCONFIG, &[interface, "up"])?;

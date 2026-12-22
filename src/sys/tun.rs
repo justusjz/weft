@@ -25,6 +25,17 @@ use crate::util::prefix::Prefix;
 
 pub use super::imp::tun::{Device, Reader};
 
+/// A route to a device we created.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Route {
+    /// No host bits set.
+    pub prefix: Prefix,
+    /// Another route to the same prefix wins, e.g. to a LAN the system is
+    /// connected to: with a high metric, or not set at all where routes
+    /// have none (macOS, FreeBSD).
+    pub yields: bool,
+}
+
 /// A device we created.
 pub struct Created {
     /// One per queue (each for a separate I/O thread).
@@ -42,7 +53,7 @@ pub struct Created {
 pub fn create(
     name: Option<&str>,
     addresses: &[Prefix],
-    routes: &[Prefix],
+    routes: &[Route],
     mtu: u16,
     queues: usize,
 ) -> io::Result<Created> {
@@ -56,16 +67,16 @@ pub fn set_mtu(name: &str, mtu: u16) -> io::Result<()> {
     super::imp::tun::set_mtu(name, mtu)
 }
 
-/// Route `prefix` to the device named `name`, one we created, on reload.
+/// Set `route` to the device named `name`, one we created, on reload.
 /// Already there is fine.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn add_route(name: &str, prefix: Prefix) -> io::Result<()> {
-    super::imp::tun::add_route(name, prefix)
+pub fn add_route(name: &str, route: Route) -> io::Result<()> {
+    super::imp::tun::add_route(name, route)
 }
 
-/// Remove the route to `prefix` from the device named `name`, on reload.
+/// Remove `route` from the device named `name`, on reload.
 /// Already gone is fine.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn delete_route(name: &str, prefix: Prefix) -> io::Result<()> {
-    super::imp::tun::delete_route(name, prefix)
+pub fn delete_route(name: &str, route: Route) -> io::Result<()> {
+    super::imp::tun::delete_route(name, route)
 }

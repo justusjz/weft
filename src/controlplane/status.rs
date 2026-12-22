@@ -116,6 +116,9 @@ pub struct EnrollmentStatus {
     /// reject` write.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub dir: String,
+    /// The device is a machine: the server manages its firewall and routes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub machine: bool,
     /// The bundle's routes, and whether the device uses them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<OfferedRoute>,

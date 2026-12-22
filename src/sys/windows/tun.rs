@@ -47,7 +47,10 @@ use super::{
     rings::Rings,
     wintun::{self, Wintun, wide},
 };
-use crate::{sys::tun::Created, util::prefix::Prefix};
+use crate::{
+    sys::tun::{Created, Route},
+    util::prefix::Prefix,
+};
 
 /// The adapter's name if the configuration doesn't give one.
 const DEFAULT_NAME: &str = "weft";
@@ -314,20 +317,20 @@ pub fn set_mtu(name: &str, mtu: u16) -> io::Result<()> {
     ipconfig::set_mtu(luid(name)?, mtu)
 }
 
-/// Route `prefix` to the adapter named `name`, on reload.
-pub fn add_route(name: &str, prefix: Prefix) -> io::Result<()> {
-    ipconfig::add_route(luid(name)?, prefix)
+/// Set `route` to the adapter named `name`, on reload.
+pub fn add_route(name: &str, route: Route) -> io::Result<()> {
+    ipconfig::add_route(luid(name)?, route)
 }
 
-/// Remove the route to `prefix` from the adapter named `name`, on reload.
-pub fn delete_route(name: &str, prefix: Prefix) -> io::Result<()> {
-    ipconfig::delete_route(luid(name)?, prefix)
+/// Remove `route` from the adapter named `name`, on reload.
+pub fn delete_route(name: &str, route: Route) -> io::Result<()> {
+    ipconfig::delete_route(luid(name)?, route)
 }
 
 pub fn create(
     name: Option<&str>,
     addresses: &[Prefix],
-    routes: &[Prefix],
+    routes: &[Route],
     mtu: u16,
     queues: usize,
 ) -> io::Result<Created> {
@@ -378,7 +381,10 @@ pub fn create(
     }
     for &route in routes {
         ipconfig::add_route(luid, route).map_err(|e| {
-            io::Error::new(e.kind(), format!("can't add the route to {route}: {e}"))
+            io::Error::new(
+                e.kind(),
+                format!("can't add the route to {}: {e}", route.prefix),
+            )
         })?;
     }
     // the session: our rings, registered on the adapter's device file

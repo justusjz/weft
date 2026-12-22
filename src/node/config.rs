@@ -44,6 +44,10 @@ pub struct Config {
     /// `add_bundle_routes`).
     #[serde(skip)]
     pub offered_routes: Vec<crate::controlplane::status::OfferedRoute>,
+    /// The enrollment is a machine's (see `enroll::state::Decisions`): the
+    /// bundle's firewall rules are among `inbound`.
+    #[serde(skip)]
+    pub machine: bool,
     /// Trusted CAs.
     #[serde(default)]
     pub ca: Vec<Source>,
@@ -82,9 +86,9 @@ pub struct Config {
     pub routes: Vec<Route>,
     /// Reach the networks we serve (`local_cidrs`) through Weft's own proxy
     /// (see `node::gateway`) rather than the TUN device and the system's
-    /// forwarding. Linux only; read at startup.
-    #[serde(default)]
-    pub gateway_proxy: bool,
+    /// forwarding. Linux only; read at startup. Unless given: only for
+    /// machines (see `uses_gateway_proxy`).
+    pub gateway_proxy: Option<bool>,
     /// Our segments (broadcast domains, from the certificate) by name: the
     /// multicast and broadcast destinations each one carries.
     #[serde(default)]
@@ -308,6 +312,28 @@ impl Blocked {
             (None, None) => "(empty)".into(),
         }
     }
+}
+
+/// The addresses an enrolled device reaches the network through, as far as
+/// its bundle gives them as such: the enrollment server's, and those of the
+/// lighthouses and relays. Names aren't looked up.
+fn underlay(bundle: &crate::enroll::message::Bundle) -> Vec<IpAddr> {
+    let server = crate::enroll::message::server_host_port(&bundle.server)
+        .and_then(|(host, _)| host.trim_matches(['[', ']']).parse().ok());
+    let hosts = bundle.network.iter().flat_map(|n| &n.hosts);
+    let endpoints =
+        hosts.flat_map(|(_, endpoints)| endpoints).filter_map(|e| {
+            match HostAddr::parse(e).ok()? {
+                HostAddr::Ip(addr) => Some(addr.ip()),
+                HostAddr::Name(_) => None,
+                HostAddr::WebSocket(url) => url.host.trim_matches(['[', ']']).parse().ok(),
+            }
+        });
+    server
+        .into_iter()
+        .chain(endpoints)
+        .map(|a| a.to_canonical())
+        .collect()
 }
 
 fn hashes<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<[u8; 32]>, D::Error> {
@@ -534,6 +560,11 @@ pub struct Route {
     pub prefix: Prefix,
     #[serde(deserialize_with = "address")]
     pub via: Ipv6Addr,
+    /// A route of the network's that nobody here decided on (a machine's):
+    /// another of this system's routes to the same prefix wins, e.g. to a
+    /// LAN it's connected to.
+    #[serde(skip)]
+    pub yields: bool,
 }
 
 /// A segment: the UDP destinations (multicast or broadcast addresses, with
@@ -964,7 +995,7 @@ impl Config {
         if self.relays.len() > MAX_ADDRS {
             return Err(format!("at most {MAX_ADDRS} relays can be configured"));
         }
-        if self.gateway_proxy && !cfg!(target_os = "linux") {
+        if self.uses_gateway_proxy() && !cfg!(target_os = "linux") {
             return Err("gateway_proxy is only supported on Linux".into());
         }
         if self.am_relay && !self.relays.is_empty() {
@@ -1146,12 +1177,17 @@ impl Config {
         );
         let decisions = match optional(read(&dir.join(state::DECISIONS)))? {
             Some(text) => state::Decisions::parse(&text).unwrap_or_else(|e| {
-                log::warn!(error:% = e; "can't read accepted.toml: using none of the network's routes");
+                log::warn!(
+                    error:% = e;
+                    "can't read accepted.toml: using none of the network's routes, nor a \
+                     machine's firewall rules"
+                );
                 state::Decisions::default()
             }),
             None => state::Decisions::default(),
         };
-        self.add_bundle_routes(&network.routes, &decisions);
+        self.add_bundle_routes(&network.routes, &decisions, &underlay(bundle.bundle()));
+        self.add_bundle_rules(network.machine.as_ref(), &decisions);
         for (address, endpoints) in &network.hosts {
             let entries = self.hosts.entry(*address).or_default();
             for endpoint in endpoints {
@@ -1176,10 +1212,16 @@ impl Config {
     /// Add the bundle's routes the user accepted to our own, which win
     /// (see `enroll::state::Decisions`). Default routes are left out where
     /// the node doesn't support them yet (all but Android and iOS).
+    ///
+    /// A machine takes those it hasn't rejected, unless they cover one of
+    /// `underlay`, the addresses it reaches the network itself through: it
+    /// would lose the network, and with it whoever could undo that. Android
+    /// and iOS never send Weft's own packets into its tunnel.
     fn add_bundle_routes(
         &mut self,
         routes: &[crate::enroll::message::Route],
         decisions: &crate::enroll::state::Decisions,
+        underlay: &[IpAddr],
     ) {
         use crate::{
             controlplane::status::{OfferedRoute, RouteState},
@@ -1193,19 +1235,31 @@ impl Config {
                 Some("a default route, which this system doesn't take from the network yet")
             } else if self.routes.iter().any(|r| r.prefix == route.prefix) {
                 Some("the configuration routes it itself")
+            } else if decisions.machine
+                && decisions.route(route.prefix) == Decision::Undecided
+                && !cfg!(any(target_os = "android", target_os = "ios"))
+                && underlay.iter().any(|&a| route.prefix.contains(a))
+            {
+                Some(
+                    "the enrollment server, a lighthouse or a relay is in it, which this device \
+                     would lose; weft accept uses it anyway",
+                )
             } else {
                 None
             };
+            let mut take = |yields| {
+                self.routes.push(Route {
+                    prefix: route.prefix,
+                    via: route.via,
+                    yields,
+                });
+                RouteState::Accepted
+            };
             let state = match (left_out, decisions.route(route.prefix)) {
                 (Some(_), _) => RouteState::LeftOut,
-                (None, Decision::Accepted) => {
-                    self.routes.push(Route {
-                        prefix: route.prefix,
-                        via: route.via,
-                    });
-                    RouteState::Accepted
-                }
+                (None, Decision::Accepted) => take(false),
                 (None, Decision::Rejected) => RouteState::Rejected,
+                (None, Decision::Undecided) if decisions.machine => take(true),
                 (None, Decision::Undecided) => RouteState::Undecided,
             };
             self.offered_routes.push(OfferedRoute {
@@ -1216,6 +1270,71 @@ impl Config {
                 reason: left_out.map(str::to_string),
             });
         }
+    }
+
+    /// Add the bundle's firewall rules (`machine`) to our own `inbound`
+    /// ones: only if whoever enrolled this device agreed to that (see
+    /// `enroll::state::Decisions`), whatever the server says.
+    fn add_bundle_rules(
+        &mut self,
+        machine: Option<&crate::enroll::message::Machine>,
+        decisions: &crate::enroll::state::Decisions,
+    ) {
+        use crate::enroll::message::Proto;
+        let Some(machine) = machine else {
+            return;
+        };
+        if !decisions.machine {
+            log::warn!(
+                "the enrollment server has firewall rules for this device, which wasn't enrolled \
+                 as a machine: ignoring them"
+            );
+            return;
+        }
+        self.machine = true;
+        if machine.left_out > 0 {
+            log::warn!(
+                rules = machine.left_out;
+                "left out firewall rules from the enrollment server that this version doesn't know"
+            );
+        }
+        let texts = |list: &[Prefix]| {
+            (!list.is_empty()).then(|| list.iter().map(Prefix::to_string).collect())
+        };
+        for rule in &machine.inbound {
+            self.inbound.push(FirewallRule {
+                proto: match rule.proto {
+                    Proto::Any => Protocol::Any,
+                    Proto::Icmp => Protocol::Icmp,
+                    Proto::Tcp => Protocol::Tcp,
+                    Proto::Udp => Protocol::Udp,
+                },
+                port: rule.ports.map(|(first, last)| PortRange { first, last }),
+                groups: (!rule.groups.is_empty()).then(|| rule.groups.clone()),
+                cidrs: texts(&rule.cidrs),
+                local_cidrs: texts(&rule.local_cidrs),
+            });
+        }
+    }
+
+    /// Whether the networks we serve are reached through Weft's own proxy:
+    /// if the configuration says so, and for machines by default, whose
+    /// enrollment server can give them networks to serve at any time (the
+    /// proxy only starts with the node, and needs no setup on the system).
+    pub fn uses_gateway_proxy(&self) -> bool {
+        self.gateway_proxy
+            .unwrap_or(self.machine && cfg!(target_os = "linux"))
+    }
+
+    /// The routes to the TUN device.
+    pub fn device_routes(&self) -> Vec<crate::sys::tun::Route> {
+        self.routes
+            .iter()
+            .map(|r| crate::sys::tun::Route {
+                prefix: r.prefix,
+                yields: r.yields,
+            })
+            .collect()
     }
 
     /// Add the bundle's split-DNS zones (`forwards`) to our own, which win:
@@ -1917,7 +2036,7 @@ ca = ["ca.crt"]
         decisions.decide_route("8.8.8.0/24".parse().unwrap(), true);
         decisions.decide_route("10.1.0.0/16".parse().unwrap(), true);
         decisions.decide_route("0.0.0.0/0".parse().unwrap(), true);
-        config.add_bundle_routes(&bundle, &decisions);
+        config.add_bundle_routes(&bundle, &decisions, &[]);
         let used: Vec<String> = config.routes.iter().map(|r| r.prefix.to_string()).collect();
         assert_eq!(used, ["10.1.0.0/16", "10.77.0.0/16", "8.8.8.0/24"]);
         let states: Vec<(RouteState, bool)> = config
@@ -1945,9 +2064,113 @@ ca = ["ca.crt"]
              ca = [\"ca.crt\"]\n",
         )
         .unwrap();
-        config.add_bundle_routes(&bundle[..1], &Decisions::default());
+        config.add_bundle_routes(&bundle[..1], &Decisions::default(), &[]);
         assert!(config.routes.is_empty());
         assert_eq!(config.offered_routes[0].state, RouteState::Undecided);
+    }
+
+    /// A machine takes the server's rules and routes; any other device
+    /// doesn't, whatever the server sends.
+    #[test]
+    fn machines_take_rules_and_routes() {
+        use crate::{
+            controlplane::status::RouteState,
+            enroll::{
+                message::{Machine, Proto, Route, Rule},
+                state::Decisions,
+            },
+        };
+        let parse = |more: &str| {
+            Config::parse(&format!(
+                "listen = \"0.0.0.0:4242\"\ncertificate = \"a.crt\"\nkey = \"a.key\"\n\
+                 ca = [\"ca.crt\"]\n{more}[[inbound]]\nproto = \"icmp\"\n"
+            ))
+            .unwrap()
+        };
+        let rule = |ports: Option<(u16, u16)>, groups: &[&str], local: &[&str]| Rule {
+            proto: if ports.is_none() {
+                Proto::Any
+            } else {
+                Proto::Tcp
+            },
+            ports,
+            groups: groups.iter().map(|g| g.to_string()).collect(),
+            cidrs: vec![],
+            local_cidrs: local.iter().map(|p| p.parse().unwrap()).collect(),
+        };
+        let machine = Machine {
+            inbound: vec![
+                rule(Some((22, 22)), &["admins"], &[]),
+                rule(None, &[], &["192.168.1.0/24"]),
+            ],
+            left_out: 0,
+        };
+        let mut config = parse("");
+        config.add_bundle_rules(Some(&machine), &Decisions::default());
+        assert_eq!(config.inbound.len(), 1);
+        assert!(!config.machine && !config.uses_gateway_proxy());
+
+        config.add_bundle_rules(Some(&machine), &Decisions::machine());
+        // besides our own
+        assert_eq!(config.inbound.len(), 3);
+        assert_eq!(
+            config.inbound[1].groups.as_deref(),
+            Some(&["admins".to_string()][..])
+        );
+        assert_eq!(config.inbound[1].port, Some(22.into()));
+        assert_eq!(config.inbound[2].groups, None);
+        assert!(
+            config
+                .rules()
+                .served()
+                .contains("192.168.1.7".parse().unwrap())
+        );
+        assert_eq!(config.uses_gateway_proxy(), cfg!(target_os = "linux"));
+        // unless the configuration says otherwise
+        let mut own = parse("gateway_proxy = false\n");
+        own.add_bundle_rules(Some(&machine), &Decisions::machine());
+        assert!(!own.uses_gateway_proxy());
+
+        let via: Ipv6Addr = "fd00::1".parse().unwrap();
+        let route = |prefix: &str| Route {
+            prefix: prefix.parse().unwrap(),
+            via,
+        };
+        let routes = [
+            route("10.77.0.0/16"),
+            route("10.78.0.0/16"),
+            route("203.0.113.0/24"),
+            route("198.51.100.0/24"),
+        ];
+        let mut decisions = Decisions::machine();
+        decisions.decide_route("10.78.0.0/16".parse().unwrap(), false);
+        let server = ["203.0.113.5".parse().unwrap()];
+        config.add_bundle_routes(&routes, &decisions, &server);
+        let states: Vec<RouteState> = config.offered_routes.iter().map(|r| r.state).collect();
+        let cut_off = match cfg!(any(target_os = "android", target_os = "ios")) {
+            true => RouteState::Accepted,
+            false => RouteState::LeftOut,
+        };
+        assert_eq!(
+            states,
+            [
+                RouteState::Accepted,
+                RouteState::Rejected,
+                cut_off,
+                RouteState::Accepted
+            ]
+        );
+        assert!(config.device_routes().iter().all(|r| r.yields));
+        // decided here: used, and before others
+        decisions.decide_route("203.0.113.0/24".parse().unwrap(), true);
+        config.routes.clear();
+        config.add_bundle_routes(&routes, &decisions, &server);
+        assert_eq!(config.offered_routes[2].state, RouteState::Accepted);
+        let route = &config.device_routes()[1];
+        assert_eq!(
+            (route.prefix.to_string().as_str(), route.yields),
+            ("203.0.113.0/24", false)
+        );
     }
 
     #[test]

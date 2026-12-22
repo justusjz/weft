@@ -25,7 +25,7 @@ use windows_sys::Win32::{
     Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6, IpDadStatePreferred, SOCKADDR_INET},
 };
 
-use crate::util::prefix::Prefix;
+use crate::{sys::tun::Route, util::prefix::Prefix};
 
 /// How long to wait for a new adapter's IP interfaces to appear.
 const APPEAR_TIMEOUT: Duration = Duration::from_secs(5);
@@ -78,8 +78,9 @@ pub fn add_address(luid: NET_LUID_LH, address: Prefix) -> io::Result<()> {
     }
 }
 
-/// The route to `prefix` through the adapter (on-link: no next hop).
-fn route_row(luid: NET_LUID_LH, prefix: Prefix) -> MIB_IPFORWARD_ROW2 {
+/// `route` through the adapter (on-link: no next hop).
+fn route_row(luid: NET_LUID_LH, route: Route) -> MIB_IPFORWARD_ROW2 {
+    let prefix = route.prefix;
     let mut row: MIB_IPFORWARD_ROW2 = Default::default();
     // SAFETY: a live row
     unsafe { InitializeIpForwardEntry(&mut row) };
@@ -87,14 +88,15 @@ fn route_row(luid: NET_LUID_LH, prefix: Prefix) -> MIB_IPFORWARD_ROW2 {
     row.DestinationPrefix.Prefix = sockaddr(prefix.addr());
     row.DestinationPrefix.PrefixLength = prefix.len();
     row.NextHop.si_family = family(prefix.addr());
-    row.Metric = 0;
+    // added to the interface's own metric (at most 9999)
+    row.Metric = if route.yields { 10_000 } else { 0 };
     row
 }
 
-/// Route `prefix` to the adapter (on-link: no next hop). Already there is
+/// Set `route` to the adapter (on-link: no next hop). Already there is
 /// fine.
-pub fn add_route(luid: NET_LUID_LH, prefix: Prefix) -> io::Result<()> {
-    let row = route_row(luid, prefix);
+pub fn add_route(luid: NET_LUID_LH, route: Route) -> io::Result<()> {
+    let row = route_row(luid, route);
     // SAFETY: a live, initialized row
     match unsafe { CreateIpForwardEntry2(&row) } {
         ERROR_OBJECT_ALREADY_EXISTS => Ok(()),
@@ -102,9 +104,9 @@ pub fn add_route(luid: NET_LUID_LH, prefix: Prefix) -> io::Result<()> {
     }
 }
 
-/// Remove the route to `prefix` from the adapter. Already gone is fine.
-pub fn delete_route(luid: NET_LUID_LH, prefix: Prefix) -> io::Result<()> {
-    let row = route_row(luid, prefix);
+/// Remove `route` from the adapter. Already gone is fine.
+pub fn delete_route(luid: NET_LUID_LH, route: Route) -> io::Result<()> {
+    let row = route_row(luid, route);
     // SAFETY: a live, initialized row
     match unsafe { DeleteIpForwardEntry2(&row) } {
         ERROR_NOT_FOUND => Ok(()),

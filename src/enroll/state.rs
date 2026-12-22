@@ -10,8 +10,8 @@
 //!   whose certificate is for `new-key` means the last step is missing,
 //!   and `load` does it.
 //!
-//! Beside them, the user's decisions on what the network offers (see
-//! `Decisions`), which only the user changes.
+//! Beside them, the user's decisions on what the network offers and may do
+//! (see `Decisions`), which only the user changes.
 
 use std::{
     fs, io,
@@ -39,8 +39,15 @@ pub const FILES: [&str; 4] = [BUNDLE, KEY, NEW_KEY, DECISIONS];
 /// docs/enrollment.md): those the user accepted, not those they rejected,
 /// and none they haven't decided on yet. By prefix: the network's gateway
 /// may change, the decision stays.
+///
+/// And whether it's a machine (see "Machines" there).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Decisions {
+    /// The user agreed, when enrolling, that the server manages the
+    /// device's firewall: only then do the rules in its bundles count, and
+    /// routes that aren't decided on are accepted. The server can't set
+    /// it, and only enrolling again changes it.
+    pub machine: bool,
     pub accepted_routes: Vec<Prefix>,
     pub rejected_routes: Vec<Prefix>,
 }
@@ -48,6 +55,8 @@ pub struct Decisions {
 /// `Decisions` in the file.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct DecisionsFile {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    machine: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     accepted_routes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -79,6 +88,7 @@ impl Decisions {
                 .collect()
         };
         Ok(Decisions {
+            machine: file.machine,
             accepted_routes: prefixes(file.accepted_routes),
             rejected_routes: prefixes(file.rejected_routes),
         })
@@ -100,7 +110,7 @@ impl Decisions {
     pub fn store(&self, dir: &Path) -> io::Result<()> {
         let text = format!(
             "# Which of the network's routes this device uses: weft accept and weft reject\n\
-             # write this file.\n{}",
+             # write this file. machine: weft enroll wrote it, enroll again to change it.\n{}",
             self.text()
         );
         write(dir, DECISIONS, text.as_bytes(), false)
@@ -110,10 +120,19 @@ impl Decisions {
     pub fn text(&self) -> String {
         let strings = |list: &[Prefix]| list.iter().map(Prefix::to_string).collect();
         let file = DecisionsFile {
+            machine: self.machine,
             accepted_routes: strings(&self.accepted_routes),
             rejected_routes: strings(&self.rejected_routes),
         };
         toml::to_string(&file).expect("strings serialize")
+    }
+
+    /// The decisions of a device that enrolls as a machine.
+    pub fn machine() -> Decisions {
+        Decisions {
+            machine: true,
+            ..Decisions::default()
+        }
     }
 
     pub fn route(&self, prefix: Prefix) -> Decision {
@@ -300,10 +319,24 @@ pub fn load(dir: &Path) -> io::Result<Loaded> {
     }
 }
 
-/// Store a finished enrollment.
-pub fn store_enrollment(dir: &Path, key: &SigningKey, bundle: &SignedBundle) -> io::Result<()> {
+/// Store a finished enrollment, with what the user decided on it. Without
+/// decisions, an earlier enrollment's go: what they allowed that network
+/// (being its machine, above all) isn't allowed this one.
+pub fn store_enrollment(
+    dir: &Path,
+    key: &SigningKey,
+    bundle: &SignedBundle,
+    decisions: Option<&Decisions>,
+) -> io::Result<()> {
     secure(dir)?;
     let _ = fs::remove_file(path(dir, NEW_KEY));
+    match decisions {
+        Some(decisions) => decisions.store(dir)?,
+        None => match fs::remove_file(path(dir, DECISIONS)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        },
+    }
     write(
         dir,
         KEY,
@@ -446,6 +479,11 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.accepted_routes, [a]);
         assert!(Decisions::parse("accepted_routes = 5").is_err());
+        // a machine stays one, whatever is decided on its routes
+        let mut decisions = Decisions::machine();
+        decisions.decide_route("10.0.0.0/8".parse().unwrap(), false);
+        assert_eq!(Decisions::parse(&decisions.text()), Ok(decisions));
+        assert!(!Decisions::parse("").unwrap().machine);
     }
 
     fn bundle(ca: &SigningKey, key: &SigningKey, serial: u64, removed: bool) -> SignedBundle {
@@ -533,7 +571,7 @@ mod tests {
         let dir = dir();
         let ca = SigningKey::generate();
         let key = SigningKey::generate();
-        store_enrollment(&dir, &key, &bundle(&ca, &key, 1, false)).unwrap();
+        store_enrollment(&dir, &key, &bundle(&ca, &key, 1, false), None).unwrap();
         let Loaded::Active { key: loaded, .. } = load(&dir).unwrap() else {
             panic!()
         };
@@ -584,6 +622,14 @@ mod tests {
         store_bundle(&dir, &bundle(&ca, &newer, 4, true)).unwrap();
         assert!(matches!(load(&dir).unwrap(), Loaded::Removed));
         assert!(!path(&dir, KEY).exists());
+
+        // what an enrollment allowed its network doesn't outlive it
+        let machine = Decisions::machine();
+        let first = bundle(&ca, &key, 1, false);
+        store_enrollment(&dir, &key, &first, Some(&machine)).unwrap();
+        assert_eq!(Decisions::load(&dir).unwrap(), machine);
+        store_enrollment(&dir, &key, &first, None).unwrap();
+        assert_eq!(Decisions::load(&dir).unwrap(), Decisions::default());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -593,7 +639,7 @@ mod tests {
         let ca = SigningKey::generate();
         let key = SigningKey::generate();
         let other = SigningKey::generate();
-        store_enrollment(&dir, &key, &bundle(&ca, &other, 1, false)).unwrap();
+        store_enrollment(&dir, &key, &bundle(&ca, &other, 1, false), None).unwrap();
         assert!(load(&dir).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }

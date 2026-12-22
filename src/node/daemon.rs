@@ -35,8 +35,8 @@ use crate::{
     sys::{
         self,
         signals::{Signal, Signals},
+        tun::Route,
     },
-    util::prefix::Prefix,
 };
 
 /// Warn if the configuration holds a secret but others may read it. Only
@@ -123,7 +123,7 @@ pub(super) fn protect_memory(lock: bool, quiet: bool) -> io::Result<()> {
 /// `privsep`), once the node took the new configuration.
 pub(super) struct DeviceSettings {
     name: String,
-    current: Mutex<(u16, Vec<Prefix>)>,
+    current: Mutex<(u16, Vec<Route>)>,
 }
 
 impl DeviceSettings {
@@ -136,15 +136,15 @@ impl DeviceSettings {
     }
 
     /// What `config` wants: the MTU, and the networks routed to the device.
-    pub(super) fn of(config: &Config) -> (u16, Vec<Prefix>) {
-        (config.mtu, config.routes.iter().map(|r| r.prefix).collect())
+    pub(super) fn of(config: &Config) -> (u16, Vec<Route>) {
+        (config.mtu, config.device_routes())
     }
 
     /// Once the node took a reloaded configuration (with the MTU for its
     /// tunnels, and its routes), set the device's MTU and routes as it
     /// wants them (`of`), where they changed: new routes first, then the
     /// old ones go.
-    pub(super) fn apply(&self, (mtu, routes): (u16, Vec<Prefix>)) -> io::Result<()> {
+    pub(super) fn apply(&self, (mtu, routes): (u16, Vec<Route>)) -> io::Result<()> {
         let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
         let failed = |what: &str, e: io::Error| {
             io::Error::new(
@@ -159,18 +159,25 @@ impl DeviceSettings {
             sys::tun::set_mtu(&self.name, mtu).map_err(|e| failed("MTU", e))?;
             current.0 = mtu;
         }
-        for &prefix in &routes {
-            if !current.1.contains(&prefix) {
-                sys::tun::add_route(&self.name, prefix).map_err(|e| failed("routes", e))?;
-                current.1.push(prefix);
+        let add = |current: &mut Vec<Route>| {
+            for &route in &routes {
+                if !current.iter().any(|r| r.prefix == route.prefix) {
+                    sys::tun::add_route(&self.name, route).map_err(|e| failed("routes", e))?;
+                    current.push(route);
+                }
+            }
+            Ok::<_, io::Error>(())
+        };
+        add(&mut current.1)?;
+        for route in current.1.clone() {
+            if !routes.contains(&route) {
+                sys::tun::delete_route(&self.name, route).map_err(|e| failed("routes", e))?;
+                current.1.retain(|&r| r != route);
             }
         }
-        for prefix in current.1.clone() {
-            if !routes.contains(&prefix) {
-                sys::tun::delete_route(&self.name, prefix).map_err(|e| failed("routes", e))?;
-                current.1.retain(|&p| p != prefix);
-            }
-        }
+        // the same prefix, but it yields now (or no longer): not every
+        // system can have both
+        add(&mut current.1)?;
         Ok(())
     }
 }
