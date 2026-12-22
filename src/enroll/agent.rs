@@ -213,11 +213,12 @@ pub struct Agent {
 /// What a renewal is spread over (it comes up to 10% of it after
 /// `renew_after`): half the certificate's lifetime, so that a network's
 /// devices don't all renew at once; but a renewal the server asked for
-/// (the device's groups changed: `renew_after` has passed already when
-/// the bundle comes) the poll interval, as the server blocks the old key
-/// after one.
-fn renew_spread(renew_after: u64, now: u64, interval: u64, lifetime: u64) -> u64 {
-    if renew_after <= now {
+/// (the device's groups changed, say: `renew_after` isn't after the
+/// bundle's `issued_at`) or that's overdue the poll interval, as the server
+/// blocks the old key after one. Not by our clock alone: if it's behind the
+/// server's, by a second even, `renew_after` is still to come.
+fn renew_spread(renew_after: u64, issued_at: u64, now: u64, interval: u64, lifetime: u64) -> u64 {
+    if renew_after <= now.max(issued_at) {
         interval
     } else {
         lifetime / 2
@@ -303,8 +304,9 @@ impl Agent {
             let tbs = n.certificate.tbs();
             tbs.not_after.saturating_sub(tbs.issued_at)
         });
-        self.renew_at =
-            renew_after.saturating_add(jitter(renew_spread(renew_after, now, interval, lifetime)));
+        let issued_at = self.bundle.bundle().issued_at;
+        let spread = renew_spread(renew_after, issued_at, now, interval, lifetime);
+        self.renew_at = renew_after.saturating_add(jitter(spread));
     }
 
     fn device(&self) -> Device<'_> {
@@ -699,12 +701,16 @@ mod tests {
         let (day, hour) = (86400, 3600);
         // as usual: spread over half the lifetime (30 days)
         assert_eq!(
-            renew_spread(1000 + 15 * day, 1000, hour, 30 * day),
+            renew_spread(1000 + 15 * day, 1000, 1000, hour, 30 * day),
             15 * day
         );
         // asked for: within the poll interval
-        assert_eq!(renew_spread(1000, 1000, hour, 30 * day), hour);
-        assert_eq!(renew_spread(900, 1000, hour, 30 * day), hour);
+        assert_eq!(renew_spread(1000, 1000, 1000, hour, 30 * day), hour);
+        assert_eq!(renew_spread(900, 900, 1000, hour, 30 * day), hour);
+        // also if our clock is behind the server's
+        assert_eq!(renew_spread(1000, 1000, 999, hour, 30 * day), hour);
+        // overdue, with a bundle from before
+        assert_eq!(renew_spread(900, 100, 1000, hour, 30 * day), hour);
     }
 
     #[test]

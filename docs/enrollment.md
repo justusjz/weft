@@ -584,7 +584,8 @@ in wire-format.md).
 
 1. At `renew_after` (plus up to 10% of half the certificate's lifetime, at random, so that a
    network's devices don't all renew at once; plus up to 10% of `poll_interval` instead, if
-   `renew_after` had passed already when the bundle came), the device generates a new key pair
+   `renew_after` had passed already when the bundle came, or isn't after the bundle's `issued_at`:
+   the device's clock may be behind the server's), the device generates a new key pair
    and **stores it** (next to the current
    key, which it keeps), then sends Renew with the new public key, signed with both keys.
 2. The server checks that the device isn't removed, that `key` is its current key, that it's
