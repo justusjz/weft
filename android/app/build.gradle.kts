@@ -13,8 +13,8 @@ android {
         applicationId = "dev.nefario.weft"
         minSdk = 29
         targetSdk = 36
-        versionCode = 14
-        versionName = "0.3.1"
+        versionCode = 15
+        versionName = "0.3.2"
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }

@@ -4,7 +4,7 @@
 # unsafe glue never end up in Weft.
 [package]
 name = "weft-android"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -16,7 +16,7 @@ crate-type = ["cdylib"]
 jni = "0.22.5"
 log = "0.4.34"
 serde_json = "1.0.157"
-weft = { path = "../..", version = "0.3.1" }
+weft = { path = "../..", version = "0.3.2" }
 
 # not part of a workspace with the main project
 [workspace]

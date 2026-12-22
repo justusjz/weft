@@ -1225,7 +1225,7 @@ dependencies = [
 
 [[package]]
 name = "weft"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "arc-swap",
  "argon2",
@@ -1263,7 +1263,7 @@ dependencies = [
 
 [[package]]
 name = "weft-android"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "jni",
  "log",
@@ -1273,7 +1273,7 @@ dependencies = [
 
 [[package]]
 name = "weft-enroll"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "argon2",
  "aws-lc-rs",
