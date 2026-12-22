@@ -40,6 +40,10 @@ pub struct Config {
     /// The enrollment's files, once read (see `read_files`).
     #[serde(skip)]
     pub enrolled: Option<Enrolled>,
+    /// The bundle's routes, and what became of them (see
+    /// `add_bundle_routes`).
+    #[serde(skip)]
+    pub offered_routes: Vec<crate::controlplane::status::OfferedRoute>,
     /// Trusted CAs.
     #[serde(default)]
     pub ca: Vec<Source>,
@@ -1116,6 +1120,14 @@ impl Config {
             &network.certificate.tbs().addresses,
             cfg!(target_os = "android"),
         );
+        let decisions = match optional(read(&dir.join(state::DECISIONS)))? {
+            Some(text) => state::Decisions::parse(&text).unwrap_or_else(|e| {
+                log::warn!(error:% = e; "can't read accepted.toml: using none of the network's routes");
+                state::Decisions::default()
+            }),
+            None => state::Decisions::default(),
+        };
+        self.add_bundle_routes(&network.routes, &decisions);
         for (address, endpoints) in &network.hosts {
             let entries = self.hosts.entry(*address).or_default();
             for endpoint in endpoints {
@@ -1135,6 +1147,49 @@ impl Config {
             new_key,
         });
         Ok(())
+    }
+
+    /// Add the bundle's routes the user accepted to our own, which win
+    /// (see `enroll::state::Decisions`). Default routes are left out where
+    /// the node doesn't support them yet (all but Android).
+    fn add_bundle_routes(
+        &mut self,
+        routes: &[crate::enroll::message::Route],
+        decisions: &crate::enroll::state::Decisions,
+    ) {
+        use crate::{
+            controlplane::status::{OfferedRoute, RouteState},
+            enroll::state::Decision,
+        };
+        self.offered_routes.clear();
+        for route in routes {
+            let left_out = if route.prefix.len() == 0 && !cfg!(target_os = "android") {
+                Some("a default route, which this system doesn't take from the network yet")
+            } else if self.routes.iter().any(|r| r.prefix == route.prefix) {
+                Some("the configuration routes it itself")
+            } else {
+                None
+            };
+            let state = match (left_out, decisions.route(route.prefix)) {
+                (Some(_), _) => RouteState::LeftOut,
+                (None, Decision::Accepted) => {
+                    self.routes.push(Route {
+                        prefix: route.prefix,
+                        via: route.via,
+                    });
+                    RouteState::Accepted
+                }
+                (None, Decision::Rejected) => RouteState::Rejected,
+                (None, Decision::Undecided) => RouteState::Undecided,
+            };
+            self.offered_routes.push(OfferedRoute {
+                prefix: route.prefix.to_string(),
+                via: route.via.to_canonical().to_string(),
+                state,
+                public: !crate::enroll::message::is_private(route.prefix),
+                reason: left_out.map(str::to_string),
+            });
+        }
     }
 
     /// Add the bundle's split-DNS zones (`forwards`) to our own, which win:
@@ -1757,6 +1812,70 @@ ca = ["ca.crt"]
         assert!(parse("am_relay = true").is_ok());
         let e = parse("am_relay = true\nrelays = [\"fd00::5\"]").unwrap_err();
         assert!(e.contains("can't have relays"), "{e}");
+    }
+
+    #[test]
+    fn bundle_routes() {
+        use crate::{
+            controlplane::status::RouteState,
+            enroll::{message::Route, state::Decisions},
+        };
+        let mut config = Config::parse(
+            "listen = \"0.0.0.0:4242\"\ncertificate = \"a.crt\"\nkey = \"a.key\"\n\
+             ca = [\"ca.crt\"]\n[[routes]]\nprefix = \"10.1.0.0/16\"\nvia = \"fd00::9\"\n",
+        )
+        .unwrap();
+        let via: Ipv6Addr = "fd00::1".parse().unwrap();
+        let route = |prefix: &str| Route {
+            prefix: prefix.parse().unwrap(),
+            via,
+        };
+        let bundle = [
+            route("10.77.0.0/16"),
+            route("10.78.0.0/16"),
+            route("8.8.8.0/24"),
+            // the configuration's own wins
+            route("10.1.0.0/16"),
+            route("0.0.0.0/0"),
+        ];
+        let mut decisions = Decisions::default();
+        decisions.decide_route("10.78.0.0/16".parse().unwrap(), false);
+        decisions.decide_route("10.77.0.0/16".parse().unwrap(), false);
+        decisions.decide_route("10.77.0.0/16".parse().unwrap(), true);
+        decisions.decide_route("8.8.8.0/24".parse().unwrap(), true);
+        decisions.decide_route("10.1.0.0/16".parse().unwrap(), true);
+        decisions.decide_route("0.0.0.0/0".parse().unwrap(), true);
+        config.add_bundle_routes(&bundle, &decisions);
+        let used: Vec<String> = config.routes.iter().map(|r| r.prefix.to_string()).collect();
+        assert_eq!(used, ["10.1.0.0/16", "10.77.0.0/16", "8.8.8.0/24"]);
+        let states: Vec<(RouteState, bool)> = config
+            .offered_routes
+            .iter()
+            .map(|r| (r.state, r.public))
+            .collect();
+        let default = match cfg!(target_os = "android") {
+            true => RouteState::Accepted,
+            false => RouteState::LeftOut,
+        };
+        assert_eq!(
+            states,
+            [
+                (RouteState::Accepted, false),
+                (RouteState::Rejected, false),
+                (RouteState::Accepted, true),
+                (RouteState::LeftOut, false),
+                (default, true),
+            ]
+        );
+        // nothing decided: nothing used
+        let mut config = Config::parse(
+            "listen = \"0.0.0.0:4242\"\ncertificate = \"a.crt\"\nkey = \"a.key\"\n\
+             ca = [\"ca.crt\"]\n",
+        )
+        .unwrap();
+        config.add_bundle_routes(&bundle[..1], &Decisions::default());
+        assert!(config.routes.is_empty());
+        assert_eq!(config.offered_routes[0].state, RouteState::Undecided);
     }
 
     #[test]

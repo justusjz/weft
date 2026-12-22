@@ -326,6 +326,8 @@ fn settings(config: &Config) -> Settings {
                         text: n.text.clone(),
                     })
                     .collect(),
+                dir: enrolled.dir.display().to_string(),
+                routes: config.offered_routes.clone(),
             }
         }),
     }

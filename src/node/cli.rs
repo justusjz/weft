@@ -252,6 +252,23 @@ enum Command {
         #[command(flatten)]
         node: NodeArgs,
     },
+    /// Use routes the network of a running enrolled node offers (all those
+    /// not decided on yet without PREFIX), through its local API: traffic
+    /// to them goes through the network from now on
+    Accept {
+        /// The routes' networks, as `weft status` lists them
+        prefixes: Vec<String>,
+        #[command(flatten)]
+        node: NodeArgs,
+    },
+    /// Don't use routes the network of a running enrolled node offers (all
+    /// those not decided on yet without PREFIX), through its local API
+    Reject {
+        /// The routes' networks, as `weft status` lists them
+        prefixes: Vec<String>,
+        #[command(flatten)]
+        node: NodeArgs,
+    },
     /// Show the running node and its peers, through its local API
     Status {
         #[command(flatten)]
@@ -696,6 +713,12 @@ pub fn main() -> io::Result<()> {
             let node = node.node()?;
             let server = node.enrollment_server()?;
             crate::enroll::cli::reauth(&node.api, server)
+        }
+        Command::Accept { prefixes, node } => {
+            crate::enroll::cli::decide_routes(&node.node()?.api, &prefixes, true)
+        }
+        Command::Reject { prefixes, node } => {
+            crate::enroll::cli::decide_routes(&node.node()?.api, &prefixes, false)
         }
         Command::Reload { node } => {
             let response = api::request(&node.node()?.api, &Request::Reload)?;

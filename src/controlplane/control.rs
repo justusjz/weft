@@ -1003,8 +1003,9 @@ impl<'n, 'a> Control<'n, 'a> {
             tun_sinks: Vec::new(),
             websocket_stats: None,
             segments: SegmentState::default(),
-            enrollment,
+            enrollment: None,
         };
+        control.set_enrollment(enrollment);
         control.update_accepted_relays();
         control.configure_segments(segments);
         control
@@ -1188,6 +1189,32 @@ impl<'n, 'a> Control<'n, 'a> {
 
     /// Apply a new configuration. Settings that need a restart (the
     /// largest ciphertext, from the MTU) are ignored.
+    /// The enrollment from now on: routes the network offers that wait for
+    /// the user's decision, and weren't waiting before, are logged once.
+    fn set_enrollment(&mut self, enrollment: Option<EnrollmentStatus>) {
+        use crate::controlplane::status::RouteState;
+        let undecided = |e: &Option<EnrollmentStatus>| -> Vec<String> {
+            e.iter()
+                .flat_map(|e| &e.routes)
+                .filter(|r| r.state == RouteState::Undecided)
+                .map(|r| r.prefix.clone())
+                .collect()
+        };
+        let before = undecided(&self.enrollment);
+        let new: Vec<String> = undecided(&enrollment)
+            .into_iter()
+            .filter(|p| !before.contains(p))
+            .collect();
+        if !new.is_empty() {
+            log::info!(
+                routes = new.join(",").as_str();
+                "the network offers routes this device doesn't use until they're accepted: \
+                 weft accept (or weft reject)"
+            );
+        }
+        self.enrollment = enrollment;
+    }
+
     pub fn reload(&mut self, reload: Reload, now: Instant) {
         let Reload { identity, settings } = reload;
         let Settings {
@@ -1202,7 +1229,7 @@ impl<'n, 'a> Control<'n, 'a> {
             segments,
             enrollment,
         } = settings;
-        self.enrollment = enrollment;
+        self.set_enrollment(enrollment);
         let certificate_changed =
             identity.certificate.as_bytes() != self.identity.certificate.as_bytes();
         // a new MTU: new tunnels, and path MTU discovery, take it from here

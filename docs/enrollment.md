@@ -344,7 +344,20 @@ A bundle's `routes` are networks that don't run Weft, behind gateways in the ove
 node's `[[routes]]` (see "External Routes" in [configuration.md](configuration.md)): the
 reference server hands out the networks its own lighthouse serves, to the devices whose groups
 they're for, through that lighthouse. As with the certificate's networks, what a device routes
-is its own decision: it asks its user first (see Networks).
+is its own decision: it asks its user first, and uses only the routes the user accepted.
+
+- `weft enroll` lists the routes of the first bundle and asks whether to use them (`--yes`
+  accepts them), flagging public addresses (traffic to them would no longer go to the Internet)
+  and default routes.
+- Routes that come later wait: the node logs once that the network offers routes it doesn't use
+  yet, and `weft status` lists them, each as used, rejected, not decided on yet, or left out
+  (with the reason).
+- `weft accept [PREFIX...]` and `weft reject [PREFIX...]` decide (all undecided routes without a
+  prefix), through the node's local API: the decisions go into `accepted.toml` in the
+  enrollment's state directory, by prefix (a decision stays when the gateway changes), and the
+  node reloads.
+- A node's own `[[routes]]` win over a bundle's route to the same network. Default routes
+  (`0.0.0.0/0`, `::/0`) are only taken on Android so far.
 
 Notices are messages for the user, e.g. "New device *Pixel 9* joined your account". A device
 shows each notice once, i.e. those with an `id` higher than any it has shown. A bundle carries

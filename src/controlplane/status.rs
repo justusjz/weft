@@ -112,6 +112,41 @@ pub struct EnrollmentStatus {
     /// The server's messages for the user, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<NoticeStatus>,
+    /// The enrollment's state directory, where `weft accept` and `weft
+    /// reject` write.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dir: String,
+    /// The bundle's routes, and whether the device uses them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<OfferedRoute>,
+}
+
+/// A route the network offers in the bundle.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfferedRoute {
+    pub prefix: String,
+    /// The gateway (IPv4 addresses as such).
+    pub via: String,
+    pub state: RouteState,
+    /// Public addresses: what the device sends to them goes through the
+    /// network instead of the Internet.
+    #[serde(default)]
+    pub public: bool,
+    /// Why it's left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteState {
+    /// Accepted, and used.
+    Accepted,
+    Rejected,
+    /// Not decided on yet: not used.
+    Undecided,
+    /// Not used, whatever the decision (see `reason`).
+    LeftOut,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

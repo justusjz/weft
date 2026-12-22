@@ -9,6 +9,9 @@
 //!   with the new certificate, then `new-key` renamed to `key`. A bundle
 //!   whose certificate is for `new-key` means the last step is missing,
 //!   and `load` does it.
+//!
+//! Beside them, the user's decisions on what the network offers (see
+//! `Decisions`), which only the user changes.
 
 use std::{
     fs, io,
@@ -20,6 +23,7 @@ use crate::{
     controlplane::sign::SigningKey,
     enroll::message::{Networks, SignedBundle, Signers, networks},
     node::files::{LABEL_PRIVATE_KEY, decode_key, decode_pem, encode_key, encode_pem, read_secret},
+    util::prefix::Prefix,
 };
 
 pub const LABEL_BUNDLE: &str = "WEFT BUNDLE";
@@ -27,8 +31,106 @@ pub const LABEL_BUNDLE: &str = "WEFT BUNDLE";
 pub const KEY: &str = "key";
 pub const NEW_KEY: &str = "new-key";
 pub const BUNDLE: &str = "bundle";
+pub const DECISIONS: &str = "accepted.toml";
 /// All of them, as `read_files` reads them.
-pub const FILES: [&str; 3] = [BUNDLE, KEY, NEW_KEY];
+pub const FILES: [&str; 4] = [BUNDLE, KEY, NEW_KEY, DECISIONS];
+
+/// Which of the routes in its bundles the device uses (see "Routes" in
+/// docs/enrollment.md): those the user accepted, not those they rejected,
+/// and none they haven't decided on yet. By prefix: the network's gateway
+/// may change, the decision stays.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Decisions {
+    pub accepted_routes: Vec<Prefix>,
+    pub rejected_routes: Vec<Prefix>,
+}
+
+/// `Decisions` in the file.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DecisionsFile {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    accepted_routes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rejected_routes: Vec<String>,
+}
+
+/// What the user decided on a route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Accepted,
+    Rejected,
+    Undecided,
+}
+
+impl Decisions {
+    /// The file's text; entries that aren't prefixes are left out, with a
+    /// warning (a mistake in the file mustn't keep the node from running).
+    pub fn parse(text: &str) -> Result<Decisions, String> {
+        let file: DecisionsFile = toml::from_str(text).map_err(|e| e.to_string())?;
+        let prefixes = |list: Vec<String>| {
+            list.into_iter()
+                .filter_map(|p| match p.parse::<Prefix>() {
+                    Ok(prefix) => Some(prefix.network()),
+                    Err(e) => {
+                        log::warn!(entry = p.as_str(), error:% = e; "left out an entry of accepted.toml");
+                        None
+                    }
+                })
+                .collect()
+        };
+        Ok(Decisions {
+            accepted_routes: prefixes(file.accepted_routes),
+            rejected_routes: prefixes(file.rejected_routes),
+        })
+    }
+
+    /// Read them from `dir` (none decided without the file).
+    pub fn load(dir: &Path) -> io::Result<Decisions> {
+        let file = path(dir, DECISIONS);
+        match fs::read_to_string(&file) {
+            Ok(text) => {
+                Decisions::parse(&text).map_err(|e| invalid(format!("{}: {e}", file.display())))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Decisions::default()),
+            Err(e) => Err(io::Error::new(e.kind(), format!("{}: {e}", file.display()))),
+        }
+    }
+
+    /// Store them in `dir`, atomically.
+    pub fn store(&self, dir: &Path) -> io::Result<()> {
+        let strings = |list: &[Prefix]| list.iter().map(Prefix::to_string).collect();
+        let file = DecisionsFile {
+            accepted_routes: strings(&self.accepted_routes),
+            rejected_routes: strings(&self.rejected_routes),
+        };
+        let text = toml::to_string(&file).map_err(io::Error::other)?;
+        let text = format!(
+            "# Which of the network's routes this device uses: weft accept and weft reject\n\
+             # write this file.\n{text}"
+        );
+        write(dir, DECISIONS, text.as_bytes(), false)
+    }
+
+    pub fn route(&self, prefix: Prefix) -> Decision {
+        if self.rejected_routes.contains(&prefix) {
+            Decision::Rejected
+        } else if self.accepted_routes.contains(&prefix) {
+            Decision::Accepted
+        } else {
+            Decision::Undecided
+        }
+    }
+
+    /// Accept (or reject) the route to `prefix` from now on.
+    pub fn decide_route(&mut self, prefix: Prefix, accept: bool) {
+        self.accepted_routes.retain(|p| *p != prefix);
+        self.rejected_routes.retain(|p| *p != prefix);
+        match accept {
+            true => self.accepted_routes.push(prefix),
+            false => self.rejected_routes.push(prefix),
+        }
+    }
+}
 
 /// What a state directory holds.
 // loaded once
@@ -306,6 +408,40 @@ mod tests {
         controlplane::cert::{Certificate, Tbs, TrustAnchor},
         enroll::message::{Bundle, Network},
     };
+
+    #[test]
+    fn decisions() {
+        let dir = dir();
+        assert_eq!(Decisions::load(&dir).unwrap(), Decisions::default());
+        let mut decisions = Decisions::default();
+        let (a, b) = (
+            "10.77.0.0/16".parse().unwrap(),
+            "fd77::/48".parse().unwrap(),
+        );
+        decisions.decide_route(a, true);
+        decisions.decide_route(b, false);
+        decisions.store(&dir).unwrap();
+        let loaded = Decisions::load(&dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(loaded, decisions);
+        assert_eq!(loaded.route(a), Decision::Accepted);
+        assert_eq!(loaded.route(b), Decision::Rejected);
+        assert_eq!(
+            loaded.route("10.0.0.0/8".parse().unwrap()),
+            Decision::Undecided
+        );
+        // changed minds
+        decisions.decide_route(a, false);
+        assert_eq!(decisions.route(a), Decision::Rejected);
+        assert_eq!(decisions.accepted_routes, []);
+        // what isn't a prefix is left out; host bits are dropped
+        let parsed = Decisions::parse(
+            "accepted_routes = [\"10.77.1.2/16\", \"nonsense\"]\nrejected_routes = []\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.accepted_routes, [a]);
+        assert!(Decisions::parse("accepted_routes = 5").is_err());
+    }
 
     fn bundle(ca: &SigningKey, key: &SigningKey, serial: u64, removed: bool) -> SignedBundle {
         let anchor = TrustAnchor {

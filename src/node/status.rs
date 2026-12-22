@@ -9,6 +9,28 @@ use crate::{
     node::files::format_time,
 };
 
+/// One of the bundle's routes, for the overview.
+fn route_line(route: &crate::controlplane::status::OfferedRoute) -> String {
+    use crate::controlplane::status::RouteState;
+    let prefix = printable(&route.prefix);
+    let public = match route.public {
+        true => ", public addresses",
+        false => "",
+    };
+    let state = match route.state {
+        RouteState::Accepted => "used".to_string(),
+        RouteState::Rejected => format!("rejected (weft accept {prefix} to use it)"),
+        RouteState::Undecided => {
+            format!("not used until accepted: weft accept {prefix} (or weft reject)")
+        }
+        RouteState::LeftOut => format!(
+            "left out: {}",
+            printable(route.reason.as_deref().unwrap_or("?"))
+        ),
+    };
+    format!("{prefix} via {}{public}: {state}", printable(&route.via))
+}
+
 /// Text from elsewhere (the enrollment server), without control
 /// characters, which could do things in a terminal.
 fn printable(text: &str) -> String {
@@ -119,6 +141,10 @@ pub fn overview(status: &Status, now: u64, earlier: Option<&Earlier>) -> String 
                 format_time(notice.time),
                 printable(&notice.text)
             );
+        }
+        for (i, route) in enrollment.routes.iter().enumerate() {
+            let label = if i == 0 { "routes:" } else { "" };
+            let _ = writeln!(out, "{label:<13}{}", route_line(route));
         }
     }
     let t = &status.traffic;
@@ -966,7 +992,9 @@ fd00::9  - (relay)  down   -                 -       -         -
 
     #[test]
     fn enrollment() {
-        use crate::controlplane::status::{EnrollmentStatus, NoticeStatus};
+        use crate::controlplane::status::{
+            EnrollmentStatus, NoticeStatus, OfferedRoute, RouteState,
+        };
         let status = Status {
             enrollment: Some(EnrollmentStatus {
                 server: "https://enroll.example.com".into(),
@@ -983,6 +1011,23 @@ fd00::9  - (relay)  down   -                 -       -         -
                         text: "Bye".into(),
                     },
                 ],
+                routes: vec![
+                    OfferedRoute {
+                        prefix: "10.77.0.0/16".into(),
+                        via: "fd00::1".into(),
+                        state: RouteState::Undecided,
+                        public: false,
+                        reason: None,
+                    },
+                    OfferedRoute {
+                        prefix: "8.8.8.0/24".into(),
+                        via: "fd00::1".into(),
+                        state: RouteState::Accepted,
+                        public: true,
+                        reason: None,
+                    },
+                ],
+                ..Default::default()
             }),
             peers: vec![],
             ..status()
@@ -994,6 +1039,8 @@ enrollment:  https://enroll.example.com
              the network's configuration expired 1970-01-09 00:00:00 UTC: the server hasn't been reached for days
 notices:     1970-01-02 00:00:00 UTC  New device phone joined [2J
              1970-01-03 00:00:00 UTC  Bye
+routes:      10.77.0.0/16 via fd00::1: not used until accepted: weft accept 10.77.0.0/16 (or weft reject)
+             8.8.8.0/24 via fd00::1, public addresses: used
 "
         ), "{text}");
     }

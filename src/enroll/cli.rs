@@ -54,7 +54,8 @@ pub struct EnrollArgs {
     /// Signature algorithm of the device's key
     #[arg(long, default_value = "mldsa65-p384", value_parser = parse_algorithm)]
     algorithm: u16,
-    /// Don't ask before enrolling
+    /// Don't ask before enrolling, and accept the routes the network
+    /// offers (see weft accept)
     #[arg(long)]
     yes: bool,
     /// Accept networks that aren't private (other than unique local IPv6,
@@ -304,8 +305,12 @@ pub fn enroll(args: EnrollArgs) -> io::Result<()> {
                         tbs.groups.join(", ")
                     },
                 );
+                let routes = first_routes(network, args.yes)?;
                 if let Some(dir) = &args.state {
                     state::store_enrollment(dir, &key, &bundle)?;
+                    if let Some(decisions) = &routes {
+                        decisions.store(dir)?;
+                    }
                     safe_println!("In the configuration: enrollment = \"{}\"", dir.display());
                     return Ok(());
                 }
@@ -316,6 +321,9 @@ pub fn enroll(args: EnrollArgs) -> io::Result<()> {
                 };
                 let dir = networks::dir(&name);
                 state::store_enrollment(&dir, &key, &bundle)?;
+                if let Some(decisions) = &routes {
+                    decisions.store(&dir)?;
+                }
                 let text = networks::config_text(&name, &label, networks::free_port());
                 let config = networks::create_config(&name, &text)?;
                 safe_println!(
@@ -374,6 +382,135 @@ pub fn enroll(args: EnrollArgs) -> io::Result<()> {
             }
         }
     }
+}
+
+/// The routes the network offers at enrollment (see `decide_routes`):
+/// shown, and accepted or rejected together, as the user answers (all
+/// accepted with `yes`). None without routes; without a terminal, they
+/// wait for `weft accept`.
+fn first_routes(
+    network: &crate::enroll::message::Network,
+    yes: bool,
+) -> io::Result<Option<state::Decisions>> {
+    if network.routes.is_empty() {
+        return Ok(None);
+    }
+    safe_println!("The network routes these networks through it:");
+    for route in &network.routes {
+        let note = if route.prefix.len() == 0 {
+            " (a default route: all traffic; this system doesn't take it from the network yet)"
+        } else if !crate::enroll::message::is_private(route.prefix) {
+            " (public addresses: what this device sends there goes through the network, not \
+             the Internet)"
+        } else {
+            ""
+        };
+        safe_println!("  {} via {}{note}", route.prefix, route.via.to_canonical());
+    }
+    let accept = if yes {
+        true
+    } else if io::stdin().is_terminal() {
+        let answer = ask("Route them through the network? [y/N] ")?;
+        answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")
+    } else {
+        safe_println!("Not decided: weft accept or weft reject, once the network runs.");
+        return Ok(None);
+    };
+    let mut decisions = state::Decisions::default();
+    for route in &network.routes {
+        decisions.decide_route(route.prefix, accept);
+    }
+    match accept {
+        true => safe_println!("Accepted; weft reject undoes that."),
+        false => safe_println!("Rejected; weft accept undoes that."),
+    }
+    Ok(Some(decisions))
+}
+
+/// `weft accept` (`accept`) and `weft reject`: decide on the routes the
+/// running node's network offers, `prefixes` (all undecided ones without
+/// any), through its local API: it says which there are and where its
+/// enrollment keeps the decisions (see `state::Decisions`), and reloads
+/// once they're stored.
+pub fn decide_routes(api: &str, prefixes: &[String], accept: bool) -> io::Result<()> {
+    use crate::{
+        controlplane::status::RouteState,
+        node::api::{self, Request},
+        util::prefix::Prefix,
+    };
+    let response = api::request(api, &Request::Status)?;
+    let status = match (response.status, response.error) {
+        (Some(status), _) => status,
+        (None, error) => {
+            return Err(io::Error::other(format!(
+                "no answer from the node: {}",
+                error.unwrap_or_default()
+            )));
+        }
+    };
+    let Some(enrollment) = status.enrollment.filter(|e| !e.dir.is_empty()) else {
+        return Err(io::Error::other(
+            "this node isn't enrolled: its routes are in its configuration ([[routes]])",
+        ));
+    };
+    let offered: Vec<(Prefix, &crate::controlplane::status::OfferedRoute)> = enrollment
+        .routes
+        .iter()
+        .filter_map(|r| Some((r.prefix.parse::<Prefix>().ok()?, r)))
+        .collect();
+    let chosen: Vec<_> = if prefixes.is_empty() {
+        let undecided: Vec<_> = offered
+            .iter()
+            .filter(|(_, r)| r.state == RouteState::Undecided)
+            .collect();
+        if undecided.is_empty() {
+            return Err(io::Error::other(
+                "no routes wait for a decision (weft status lists them): name one",
+            ));
+        }
+        undecided
+    } else {
+        let mut chosen = Vec::new();
+        for text in prefixes {
+            let prefix = text
+                .parse::<Prefix>()
+                .map_err(|e| io::Error::other(format!("{text}: {e}")))?;
+            let route = offered.iter().find(|(p, _)| *p == prefix).ok_or_else(|| {
+                io::Error::other(format!("the network offers no route to {prefix}"))
+            })?;
+            chosen.push(route);
+        }
+        chosen
+    };
+    let dir = PathBuf::from(&enrollment.dir);
+    let mut decisions = state::Decisions::load(&dir)?;
+    for (prefix, _) in &chosen {
+        decisions.decide_route(*prefix, accept);
+    }
+    decisions.store(&dir)?;
+    let reloaded = api::request(api, &Request::Reload)?;
+    if !reloaded.ok {
+        return Err(io::Error::other(format!(
+            "stored, but the reload failed: {}",
+            reloaded.error.unwrap_or_default()
+        )));
+    }
+    for (prefix, route) in chosen {
+        let via = for_terminal(&route.via);
+        match (accept, &route.state) {
+            (true, RouteState::LeftOut) => safe_println!(
+                "accepted {prefix}, but it's left out: {}",
+                for_terminal(route.reason.as_deref().unwrap_or("?"))
+            ),
+            (true, _) if route.public => safe_println!(
+                "accepted {prefix}: traffic to these public addresses goes through the network \
+                 (via {via}), not the Internet"
+            ),
+            (true, _) => safe_println!("accepted {prefix}: through the network, via {via}"),
+            (false, _) => safe_println!("rejected {prefix}: not through the network"),
+        }
+    }
+    Ok(())
 }
 
 /// Show a stored bundle (for `weft print`).

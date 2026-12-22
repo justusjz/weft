@@ -405,6 +405,23 @@ port, and no other), and the node looks up the server's name itself, like the na
 in `[hosts]` (from the hosts file, then `dns_servers`). The parent checks every bundle against the
 stored one before storing it, so that a compromised node can't change the configuration.
 
+#### The Network's Routes
+
+The enrollment server may offer routes: networks behind its own lighthouse (see "Routes" in
+[enrollment-server.md](enrollment-server.md)). A device only uses those its user accepted:
+`weft enroll` asks about the first ones, `weft status` lists them all, and
+
+```
+weft accept 192.168.100.0/24      # traffic to it goes through the network from now on
+weft reject 192.168.100.0/24      # it doesn't
+weft accept                       # all routes not decided on yet
+```
+
+store the decision in `accepted.toml` in the enrollment's directory and reload the node (with
+`--network <name>` when several networks run). New routes in later bundles wait for a decision;
+the node logs once that there are some. The configuration's own `[[routes]]` win over the
+network's; default routes from the network aren't taken yet (except on Android).
+
 ### Networks
 
 A node runs one network, and a machine can run several, one node each, by name: `weft run

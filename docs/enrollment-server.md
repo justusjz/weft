@@ -140,6 +140,7 @@ upgrades so, with no change on the devices.
 | `lighthouses`, `relays` | none | The network's lighthouses and relays besides the replicas' own, for the devices' configuration |
 | `[hosts]` | none | Underlay addresses of the lighthouses and relays, as in a node's `[hosts]` |
 | `[[blocked]]` | none | Blocked certificates and keys, as in a node's `[[blocked]]`; the keys of removed devices are added by the server |
+| `[[routes]]` | none | Networks behind the server's own lighthouse, for the devices: `prefix` (e.g. `"192.168.100.0/24"`) and `groups` (the groups whose devices get it; none: every device), at most 32, see "Routes" below |
 | `[[dns.forward]]` | none | Split DNS for the devices: zones with servers of their own, as in a node's `[[dns.forward]]` (`zones`, `servers`, `fallback`), with its limits; Android devices turn their resolver on for them (see "Split DNS" in [enrollment.md](enrollment.md)) |
 | `[oidc]` | none | Signing in with an identity provider, see below |
 
@@ -331,6 +332,36 @@ anyone. That's acceptable: the CA key stays in the server's process, which alrea
 requests from anyone; the lighthouse's node, which parses the packets, runs in its own sandboxed
 process and only ever has the lighthouse's own key. A lighthouse on a machine of its own still
 keeps the CA key away from UDP altogether; configure it by hand then (see "Setting Up").
+
+## Routes
+
+The server can make its own lighthouse a gateway: to networks the server's machine reaches, e.g.
+the home network behind it. Each `[[routes]]` entry of the configuration is one:
+
+```toml
+[[routes]]
+prefix = "192.168.100.0/24"
+
+[[routes]]
+prefix = "10.77.0.0/16"
+groups = ["staff"]          # only devices of users in "staff" get this one
+```
+
+Devices get the routes their groups allow in their bundles, through the lighthouse's overlay
+address (with several replicas, the first one's). A device only uses a route once its user
+accepted it: `weft enroll` asks, `weft accept` and `weft reject` decide later (see "Routes" in
+[enrollment.md](enrollment.md)). A route may not overlap the network's own addresses. A default
+route (`0.0.0.0/0`, `::/0`) and public prefixes are allowed; devices point them out when asking.
+
+The lighthouse doesn't forward packets through the kernel: it runs with `gateway_proxy` (see
+"Gateway Proxy" in [configuration.md](configuration.md)), which ends the devices' TCP
+connections, UDP flows and pings itself and opens its own sockets to the destinations. So the
+machine needs no IP forwarding and no NAT, the destinations see the server's address, and
+nothing else of the overlay reaches them. Pings need the server's group in
+`net.ipv4.ping_group_range` (e.g. `sysctl net.ipv4.ping_group_range="0 2147483647"`; in Docker,
+`--sysctl` or `sysctls:` in the compose file); without it, the lighthouse logs once and doesn't
+answer them. The lighthouse's firewall lets each route's groups in to it, and only to it. Routes
+need Linux; changing them takes a restart of the server, which restarts its lighthouse.
 
 ## State and Audit Log
 

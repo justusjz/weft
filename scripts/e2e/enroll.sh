@@ -523,6 +523,26 @@ case $SCENARIO in
       fail "no gateway_proxy for the lighthouse: $(cat server/lighthouse.toml)"
     grep -A3 "^\[\[inbound\]\]" server/lighthouse.toml | grep -q '"10.77.0.0/16"' ||
       fail "the lighthouse doesn't serve the route: $(cat server/lighthouse.toml)"
+    # phone accepted it at enrollment (--yes): a host there (an address of
+    # namespace A, the lighthouse's) answers through the lighthouse's proxy
+    ip link add net77 type dummy; ip addr add 10.77.0.1/16 dev net77; ip link set net77 up
+    python3 -I "$DIR/echo.py" server 7 &
+    ECHO=$!
+    sleep 0.5
+    "$BIN" status $DEVAPI | grep -q "10.77.0.0/16 via fd00::1: used" ||
+      fail "the route isn't used: $("$BIN" status $DEVAPI)"
+    inb python3 -I "$DIR/echo.py" tcp 10.77.0.1 7 | grep -q "ok" || fail "no TCP through the route"
+    inb python3 -I "$DIR/echo.py" udp 10.77.0.1 7 | grep -q "ok" || fail "no UDP through the route"
+    # rejected: gone from the device; accepted again: back
+    "$BIN" reject 10.77.0.0/16 $DEVAPI
+    inb ip route show | grep -q 10.77.0.0/16 && fail "the rejected route is still on the device"
+    "$BIN" status $DEVAPI | grep -q "10.77.0.0/16 via fd00::1: rejected" ||
+      fail "the route isn't rejected: $("$BIN" status $DEVAPI)"
+    "$BIN" accept 10.77.0.0/16 $DEVAPI
+    inb ip route show | grep -q 10.77.0.0/16 || fail "the accepted route isn't on the device"
+    inb python3 -I "$DIR/echo.py" tcp 10.77.0.1 7 | grep -q "ok" ||
+      fail "no TCP through the route accepted again"
+    kill $ECHO
     # the status page: the lighthouse runs, knows both devices, and its log
     # comes through (it asks the lighthouse every 15 s)
     for i in $(seq 1 20); do
