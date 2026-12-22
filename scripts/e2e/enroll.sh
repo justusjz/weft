@@ -560,6 +560,11 @@ case $SCENARIO in
     # lighthouse's proxy
     unshare -n sleep 1000 &
     LPID=$!
+    # until it has its namespace
+    for i in $(seq 1 50); do
+      [ "$(readlink /proc/$LPID/ns/net)" != "$(readlink /proc/self/ns/net)" ] && break
+      sleep 0.1
+    done
     ip link add net77 type veth peer name lan77
     ip link set lan77 netns $LPID
     ip addr add 10.77.0.1/16 dev net77; ip link set net77 up
