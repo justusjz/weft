@@ -1229,6 +1229,13 @@ impl Tx<'_> {
         Ok(link.and_then(|(name, expires)| (expires >= now).then_some(name)))
     }
 
+    /// Remove the links of `name` that nobody used yet.
+    pub fn delete_admin_links(&self, name: &str) -> Result<()> {
+        self.0
+            .execute("DELETE FROM admin_links WHERE name = ?1", [name])?;
+        Ok(())
+    }
+
     pub fn put_admin_session(&self, hash: &[u8], session: &AdminSession) -> Result<()> {
         self.0.execute(
             "INSERT OR REPLACE INTO admin_sessions (hash, name, csrf, created, seen)
@@ -1326,11 +1333,12 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// Ceremonies started at or after `after`.
-    pub fn count_passkey_ceremonies(&self, after: u64) -> Result<u64> {
+    /// Ceremonies started at or after `after`: registrations (an admin's)
+    /// or sign-ins.
+    pub fn count_passkey_ceremonies(&self, after: u64, registrations: bool) -> Result<u64> {
         Ok(self.0.query_row(
-            "SELECT count(*) FROM passkey_ceremonies WHERE started >= ?1",
-            [int(after)],
+            "SELECT count(*) FROM passkey_ceremonies WHERE started >= ?1 AND (name IS NULL) = ?2",
+            params![int(after), !registrations],
             |row| uint(row, 0),
         )?)
     }
@@ -1401,6 +1409,19 @@ mod tests {
             Store::open(&path).unwrap()
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sign_ins_and_registrations_count_apart() {
+        let mut store = Store::memory();
+        let tx = store.begin().unwrap();
+        tx.put_passkey_ceremony(b"a", None, "{}", 100).unwrap();
+        tx.put_passkey_ceremony(b"b", None, "{}", 200).unwrap();
+        tx.put_passkey_ceremony(b"c", Some("admin"), "{}", 200)
+            .unwrap();
+        assert_eq!(tx.count_passkey_ceremonies(0, false).unwrap(), 2);
+        assert_eq!(tx.count_passkey_ceremonies(150, false).unwrap(), 1);
+        assert_eq!(tx.count_passkey_ceremonies(0, true).unwrap(), 1);
     }
 
     #[test]

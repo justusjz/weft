@@ -372,10 +372,14 @@ impl Provider {
         }
         Ok(User {
             id: info.sub.clone(),
+            // what devices are named after: an address the user may type
+            // in themselves at some providers only when nothing better
             display: info
                 .email
                 .clone()
+                .filter(|_| info.email_verified)
                 .or_else(|| info.name.clone())
+                .or_else(|| info.email.clone())
                 .unwrap_or_else(|| info.sub.clone()),
             groups: info
                 .groups

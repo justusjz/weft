@@ -240,6 +240,10 @@ pub fn valid_name(name: &str) -> bool {
     !name.trim().is_empty() && name.len() <= MAX_NAME && !name.chars().any(char::is_control)
 }
 
+/// Who signs in with the link the server logs while it waits for the
+/// setup, in the audit log.
+pub const SETUP_NAME: &str = "setup";
+
 /// A sign-in link for `name`: below `url`, or (before the network is set
 /// up, without one) only its path.
 pub fn create_link(db: &mut impl Db, url: &str, name: &str, now: u64) -> Result<String> {
@@ -364,6 +368,12 @@ fn session(
         }
         Ok(Some((hash.clone(), session)))
     })
+}
+
+/// Whether `request` comes with a valid session: worth the work of what
+/// only admins see (the status).
+pub fn signed_in(db: &mut impl Db, site: &Site, request: &Request, now: u64) -> Result<bool> {
+    Ok(session(db, site, request, now)?.is_some())
 }
 
 /// Answer a request for `/admin` or below.
@@ -567,6 +577,9 @@ fn api(db: &mut impl Db, site: &Site, request: &Request, path: &str, now: u64) -
                 let failed = |e: std::io::Error| StoreError::new(e);
                 settings::store_settings(tx, &network, &ca).map_err(failed)?;
                 settings::store_ca(tx, &ca, &key).map_err(failed)?;
+                // the other links the log shows (restarts, other replicas)
+                // would sign in as admins from now on
+                tx.delete_admin_links(SETUP_NAME)?;
                 Ok(true)
             })?;
             if !done {
@@ -1309,7 +1322,13 @@ mod tests {
             post(&mut store, "routes", routes(serde_json::json!([]))).status,
             400
         );
+        // a setup link another replica logged
+        let link = create_link(&mut store, URL, SETUP_NAME, 1001).unwrap();
+        let token = link.rsplit('#').next().unwrap().to_owned();
         assert_eq!(post(&mut store, "setup", setup).status, 200);
+        // works no more: setting up was what it was for
+        let link = store.begin().unwrap().take_admin_link(&hash(&token), 1002);
+        assert_eq!(link.unwrap(), None);
         assert_eq!(get(&mut store)["routes"], serde_json::json!([]));
         // checked as the server does
         for bad in [

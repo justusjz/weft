@@ -1198,21 +1198,35 @@ pub struct Invite {
 impl Invite {
     /// Parse `weft://enroll?server=…&ca=sha256:…&code=…`, or the same
     /// fields in a link to a server's join page, `https://…/join#server=…`
-    /// (what QR codes hold: cameras open https links). Only the fields
-    /// count, not where the link points.
+    /// (what QR codes hold: cameras open https links). A join page's link
+    /// must be at the server it names: one on a trusted site mustn't lead
+    /// elsewhere.
     pub fn parse(text: &str) -> Result<Invite, String> {
         let text = text.trim();
-        fn join(text: &str) -> Option<&str> {
+        /// The page (up to `#`) and the fields.
+        fn join(text: &str) -> Option<(&str, &str)> {
             let rest = text
                 .strip_prefix("https://")
                 .or_else(|| text.strip_prefix("http://"))?;
             let (page, query) = rest.split_once('#')?;
-            page.ends_with("/join").then_some(query)
+            page.ends_with("/join")
+                .then_some((&text[..text.len() - rest.len() + page.len()], query))
         }
-        let query = text
-            .strip_prefix("weft://enroll?")
-            .or_else(|| join(text))
-            .ok_or("an invite starts with weft://enroll? (or is a link to a join page, https://…/join#…)")?;
+        /// `scheme://host[:port]`
+        fn origin(url: &str) -> &str {
+            let after = url.find("://").map_or(0, |i| i + 3);
+            url[after..].find('/').map_or(url, |i| &url[..after + i])
+        }
+        let (page, query) = match text.strip_prefix("weft://enroll?") {
+            Some(query) => (None, query),
+            None => {
+                let (page, query) = join(text).ok_or(
+                    "an invite starts with weft://enroll? (or is a link to a join page, \
+                     https://…/join#…)",
+                )?;
+                (Some(page), query)
+            }
+        };
         let mut invite = Invite {
             server: String::new(),
             ca: None,
@@ -1245,6 +1259,15 @@ impl Invite {
         if !valid_server(&invite.server) {
             return Err(format!(
                 "invalid server {:?}: it must be an https URL",
+                invite.server
+            ));
+        }
+        if let Some(page) = page
+            && !origin(page).eq_ignore_ascii_case(origin(&invite.server))
+        {
+            return Err(format!(
+                "a join page at {} with an invite to another server, {}",
+                origin(page),
                 invite.server
             ));
         }
@@ -2049,6 +2072,17 @@ mod tests {
         assert_eq!(Invite::parse(&join), Invite::parse(&text));
         assert!(Invite::parse(&text.replace("weft://enroll?", "https://a/other#")).is_err());
         assert!(Invite::parse(&text.replace("weft://enroll?", "ftp://a/join#")).is_err());
+        // only at the server it names
+        let elsewhere = text.replace("weft://enroll?", "https://trusted.example/join#");
+        assert!(
+            Invite::parse(&elsewhere)
+                .unwrap_err()
+                .contains("another server")
+        );
+        let root = Invite::parse(&text.replace("weft://enroll?", "https://WEFT.example.com/join#"));
+        assert_eq!(root, Invite::parse(&text));
+        let port = text.replace("weft://enroll?", "https://weft.example.com:8443/net/join#");
+        assert!(Invite::parse(&port).is_err());
         assert!(
             Invite::parse("weft://enroll?server=https%3A%2F%2Fa&server=https%3A%2F%2Fb").is_err()
         );

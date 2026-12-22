@@ -7,7 +7,12 @@
   var query = location.hash.slice(1);
   var fields = new URLSearchParams(query);
   var server = fields.get("server");
-  if (!server || !fields.get("ca") || !fields.get("code")) {
+  var origin = null;
+  try {
+    origin = new URL(server).origin;
+  } catch (e) {}
+  // only invites to this server: a link here mustn't lead elsewhere
+  if (!server || origin !== location.origin || !fields.get("ca") || !fields.get("code")) {
     document.getElementById("invite-box").hidden = true;
     document.getElementById("bad").hidden = false;
     return;

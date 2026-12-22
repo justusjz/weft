@@ -395,10 +395,20 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
                 let Ok((request, reply)) = job else { break };
                 let path = request.target.split('?').next().unwrap_or_default();
                 let issuer = sign_in.config.as_ref().map(|c| c.issuer.as_str());
-                let status = (path == "/admin/api/status")
+                let sign_in_state = sign_in.state();
+                // built for admins only: anyone may ask
+                let wanted = path == "/admin/api/status" && {
+                    let site = web::Site {
+                        url: Some(&url),
+                        secure,
+                        status: None,
+                        sign_in: Some(&sign_in_state),
+                    };
+                    web::signed_in(&mut server, &site, &request, now())?
+                };
+                let status = wanted
                     .then(|| status(&mut server, &url, issuer, started, lighthouse.as_ref()))
                     .transpose()?;
-                let sign_in_state = sign_in.state();
                 let site = web::Site {
                     url: Some(&url),
                     secure,
@@ -664,10 +674,6 @@ struct Waiting<'a> {
     url: Option<&'a str>,
 }
 
-/// Who signs in with the link the server logs while it waits for the
-/// setup, in the audit log.
-const SETUP_NAME: &str = "setup";
-
 /// The page everything but the web interface shows before the setup.
 const NOT_SET_UP: &str = "<p>This server's network isn't set up yet. The server's log has a \
     link that sets it up (in Docker: <code>docker compose logs weft</code>). To make another \
@@ -691,7 +697,7 @@ impl Waiting<'_> {
             return Ok(true);
         }
         // a link right away, so that the log is all it takes
-        match web::create_link(store, self.url.unwrap_or_default(), SETUP_NAME, now()) {
+        match web::create_link(store, self.url.unwrap_or_default(), web::SETUP_NAME, now()) {
             Ok(link) if self.url.is_some() => log::info!(
                 link = link.as_str();
                 "the network isn't set up yet: open the link to set it up (once, within 15 \
@@ -923,7 +929,7 @@ const JOIN: &str = "<div id=\"invite-box\"><p>An invite to the Weft network at \
     <code>weft enroll</code> as root, and paste the invite:</p>\
     <textarea id=\"invite\" readonly rows=\"4\" style=\"width:100%;font-family:ui-monospace,\
     monospace\"></textarea><p>Whoever has the invite can enroll a device with it, once.</p>\
-    </div><p id=\"bad\" hidden>This link holds no invite: ask whoever sent it for a new one.</p>\
+    </div><p id=\"bad\" hidden>This link holds no invite to this server: ask whoever sent it for a new one.</p>\
     <noscript><p>This page needs JavaScript to read the invite.</p></noscript>\
     <script src=\"/join.js\"></script>";
 

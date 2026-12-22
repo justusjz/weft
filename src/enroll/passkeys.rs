@@ -28,8 +28,9 @@ use crate::enroll::{
 
 /// How long a ceremony may take, between its two requests.
 const CEREMONY_LIFETIME: u64 = 300;
-/// Ceremonies started within `CEREMONY_LIFETIME` at most: signing in
-/// starts them without a session.
+/// Ceremonies of each kind started within `CEREMONY_LIFETIME` at most:
+/// signing in starts them without a session (counted apart, so that those
+/// don't keep admins from adding passkeys).
 const MAX_CEREMONIES: u64 = 64;
 /// Passkeys per admin at most, and the longest label.
 const MAX_PASSKEYS: usize = 16;
@@ -83,7 +84,8 @@ fn put_ceremony(
 ) -> Result<std::result::Result<Vec<u8>, Response>> {
     let id = ceremony_id();
     db.tx(|tx| {
-        if tx.count_passkey_ceremonies(now.saturating_sub(CEREMONY_LIFETIME))? >= MAX_CEREMONIES {
+        let started = now.saturating_sub(CEREMONY_LIFETIME);
+        if tx.count_passkey_ceremonies(started, name.is_some())? >= MAX_CEREMONIES {
             return Ok(Err(api_error(
                 429,
                 "too many passkey requests: try again in a while",
