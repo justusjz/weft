@@ -17,56 +17,12 @@ use std::{
 
 use crate::dataplane::segment::IPPROTO_UDP;
 
-/// A segment has at most this many nodes (see "Segments" in
-/// docs/wire-format.md).
-pub const MAX_NODES: usize = 32;
+/// What a segment carries, and how many nodes it has at most (see
+/// "Segments" in docs/wire-format.md).
+pub use crate::weft_enroll::segments::{Forward, MAX_NODES};
 
 /// So a node sends to at most this many other members per segment.
 pub const MAX_MEMBERS: usize = MAX_NODES - 1;
-
-/// A UDP destination that belongs to a segment: an address, and a port or
-/// any port.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Forward {
-    pub addr: IpAddr,
-    pub port: Option<u16>,
-}
-
-impl Forward {
-    pub fn matches(&self, dst: IpAddr, port: u16) -> bool {
-        self.addr == dst && self.port.is_none_or(|p| p == port)
-    }
-}
-
-impl std::str::FromStr for Forward {
-    type Err = String;
-
-    /// `224.0.0.167:53317`, `[ff02::fb]:5353`, or an address alone for
-    /// any port.
-    fn from_str(text: &str) -> Result<Forward, String> {
-        if let Ok(addr) = text.parse::<std::net::SocketAddr>() {
-            return Ok(Forward {
-                addr: addr.ip(),
-                port: Some(addr.port()),
-            });
-        }
-        let addr: IpAddr = text
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse()
-            .map_err(|_| format!("{text:?} is neither an address nor an address with a port"))?;
-        Ok(Forward { addr, port: None })
-    }
-}
-
-impl std::fmt::Display for Forward {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.port {
-            Some(port) => std::net::SocketAddr::new(self.addr, port).fmt(f),
-            None => self.addr.fmt(f),
-        }
-    }
-}
 
 /// One of our segments: what it forwards, and its other members as far as
 /// the lighthouses told us.
@@ -131,28 +87,6 @@ mod tests {
 
     fn forward(s: &str) -> Forward {
         s.parse().unwrap()
-    }
-
-    #[test]
-    fn parses_forward_entries() {
-        assert_eq!(
-            forward("224.0.0.167:53317"),
-            Forward {
-                addr: "224.0.0.167".parse().unwrap(),
-                port: Some(53317)
-            }
-        );
-        assert_eq!(forward("224.0.0.251").port, None);
-        assert_eq!(forward("[ff02::fb]:5353").port, Some(5353));
-        assert_eq!(forward("ff02::fb").port, None);
-        assert_eq!(forward("[ff02::fb]").port, None);
-        assert!("224.0.0.1:x".parse::<Forward>().is_err());
-        assert!("localsend".parse::<Forward>().is_err());
-        assert_eq!(
-            forward("224.0.0.167:53317").to_string(),
-            "224.0.0.167:53317"
-        );
-        assert_eq!(forward("[ff02::fb]:5353").to_string(), "[ff02::fb]:5353");
     }
 
     #[test]

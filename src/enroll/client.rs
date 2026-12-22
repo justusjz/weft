@@ -490,6 +490,7 @@ pub(crate) mod tests {
             dns_forward: Vec::new(),
             hostname_zone: None,
             routes: Vec::new(),
+            segments: Vec::new(),
             blocked: vec![],
         };
         let server = Server::new(settings, ca, Allow, MemoryStorage::new()).unwrap();

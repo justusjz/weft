@@ -244,6 +244,7 @@ Bundle {
     ? hosts: [Host],
     ? dns: DNS,                 // split DNS; absent if removed
     ? routes: [Route],          // networks behind gateways; absent if removed
+    ? segments: [Segment],      // the device's broadcast domains; absent if removed
     ? machine: Machine,         // only for machines; absent if removed
     renew_after: uint,          // Unix seconds; absent if removed
     poll_interval: uint,        // seconds; absent if removed
@@ -272,6 +273,14 @@ Route {
     prefix: bstr(17),           // the network: an address (IPv4 as IPv4-mapped) and its
                                 // prefix length (+96 for IPv4), no host bits set
     via: bstr(16),              // the gateway's overlay address
+}
+Segment {
+    name: text,                 // one the certificate lists
+    ? forward: [Forwarded],     // what it carries
+}
+Forwarded {                     // UDP to
+    address: bstr(16),          // a multicast or broadcast address (IPv4 as IPv4-mapped)
+    ? port: uint,               // absent: any port
 }
 Machine {
     ? inbound: [Rule],          // firewall rules
@@ -308,7 +317,10 @@ in all and 4 servers each; zones lowercase, without a trailing dot, internationa
 A-labels, none twice; no server twice in a forward, and none at the resolver's addresses. A
 `dns` that breaks any of this makes the bundle malformed. Nodes up to 0.2.4 ignore `dns`. At
 most 32 `routes`, each a network (no host bits set); nodes up to 0.3.x ignore them (see
-Routes). At most 128 `inbound` rules, with at most 32 `groups` or `cidrs` and 4096 `local_cidrs`
+Routes). At most 4 `segments` with 16 destinations each, no name and no destination of a segment
+twice; names have 1 to 64 bytes, no `/`, `=`, `,` or control characters, and no spaces at the
+start or end; IPv6 destinations are multicast addresses, and ports aren't 0. Nodes up to 0.3.x
+ignore them (see Segments). At most 128 `inbound` rules, with at most 32 `groups` or `cidrs` and 4096 `local_cidrs`
 each; a rule the device doesn't understand doesn't make the bundle malformed (see Machines).
 
 A device accepts a bundle only if:
@@ -388,6 +400,16 @@ uses only the routes the user accepted. Machines take them without asking (see M
   decided on ("New routes: review"), and decide in their Routes dialog (in the profile's menu), which
   connects again to use the new decisions (the routes are the VPN's). New routes in a later
   bundle come with a notification. The decisions stay with the profile, encrypted like it.
+
+### Segments
+
+Segments are broadcast domains (see "Segments" in [configuration.md](configuration.md)): the
+device's certificate lists those it's in, and the bundle's `segments` say which multicast and
+broadcast destinations each one carries, as a node's `[segments.<name>]`. The server puts
+devices into segments one by one; they have nothing to do with groups. When it does, it asks the
+device to renew (`renew_after`), and sends a segment only once the certificate lists it. When it
+takes a device out of one, it also blocks the device's current key after a poll interval, as when
+it loses a group.
 
 ### Machines
 

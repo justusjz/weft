@@ -521,6 +521,7 @@ mod tests {
                     hosts: vec![],
                     dns_forward: Vec::new(),
                     routes: Vec::new(),
+                    segments: Vec::new(),
                     renew_after: 50,
                     poll_interval: 3600,
                     machine: None,

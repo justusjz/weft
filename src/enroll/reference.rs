@@ -438,9 +438,10 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
                     })?;
                     sign_in.configure(oidc, false);
                 }
-                // new routes, or another zone for the names: in bundles from
-                // now on, and the lighthouse serves them (it's updated below)
-                if ["/admin/api/routes", "/admin/api/names"].contains(&path)
+                // new routes or segments, or another zone for the names: in
+                // bundles from now on, and the lighthouse serves the routes
+                // and the zone (it's updated below)
+                if ["/admin/api/routes", "/admin/api/names", "/admin/api/segments"].contains(&path)
                     && request.method == "POST"
                     && response.status == 200
                 {

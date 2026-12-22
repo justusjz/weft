@@ -74,6 +74,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
         dns_forward: vec![],
         hostname_zone: None,
         routes: vec![],
+        segments: vec![],
     };
     settings.check()?;
     let mut server = Server::new(settings, ca, Everyone, MemoryStorage::new())?;

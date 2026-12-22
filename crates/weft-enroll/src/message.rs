@@ -15,9 +15,13 @@ use aws_lc_rs::rand;
 
 use super::{
     cbor::{Fields, Value},
-    cert::{Blocklist, CertError, Certificate, Tbs, TrustAnchor, TrustAnchors},
+    cert::{
+        Blocklist, CertError, Certificate, MAX_SEGMENT_NAME, MAX_SEGMENTS, Tbs, TrustAnchor,
+        TrustAnchors,
+    },
     host::HostAddr,
-    prefix::Prefix,
+    prefix::{Prefix, to_mapped},
+    segments::{self, Segment},
     sign::{Fingerprint, PublicKey, SigningKey},
     zones::{self, Forward},
 };
@@ -572,6 +576,11 @@ pub struct Network {
     /// a device routes of them is its own decision (it asks its user, see
     /// "Routes" in docs/enrollment.md). Empty if none.
     pub routes: Vec<Route>,
+    /// The device's segments, and the multicast and broadcast destinations
+    /// each one carries (see `segments::validate`): which of those a
+    /// device uses is its own decision, too (see "Segments" in
+    /// docs/enrollment.md). Empty if none.
+    pub segments: Vec<Segment>,
     /// What the server configures on a machine; None for other devices.
     /// A device only takes it if it enrolled as a machine (see "Machines"
     /// in docs/enrollment.md).
@@ -1129,6 +1138,23 @@ fn encode_bundle(bundle: &Bundle, issuer: &Fingerprint) -> Vec<u8> {
                 });
                 fields.push(("routes", Value::Array(routes.collect())));
             }
+            if !n.segments.is_empty() {
+                let segments = n.segments.iter().map(|s| {
+                    let forward = s.forward.iter().map(|f| {
+                        let address = to_mapped(f.addr).octets().to_vec();
+                        let mut fields = vec![("address", address.into())];
+                        if let Some(port) = f.port {
+                            fields.push(("port", u64::from(port).into()));
+                        }
+                        Value::map(fields)
+                    });
+                    Value::map([
+                        ("name", s.name.as_str().into()),
+                        ("forward", Value::Array(forward.collect())),
+                    ])
+                });
+                fields.push(("segments", Value::Array(segments.collect())));
+            }
             if let Some(machine) = &n.machine {
                 let mut map = Vec::new();
                 if !machine.inbound.is_empty() {
@@ -1284,6 +1310,20 @@ fn decode_network(f: &Fields) -> Option<Network> {
             via: address(r.get("via")?)?,
         })
     })?;
+    let segments = list(f, "segments", MAX_SEGMENTS, |v| {
+        let s = v.fields()?;
+        Some(Segment {
+            name: bounded_text(s.get("name")?, MAX_SEGMENT_NAME)?,
+            forward: list(&s, "forward", segments::MAX_FORWARD, |v| {
+                let d = v.fields()?;
+                Some(segments::Forward {
+                    addr: IpAddr::V6(address(d.get("address")?)?).to_canonical(),
+                    port: optional(&d, "port", Value::as_uint)?,
+                })
+            })?,
+        })
+    })?;
+    segments::validate_bundle(&segments).ok()?;
     let machine = optional(f, "machine", |v| {
         let m = v.fields()?;
         let rules = list(&m, "inbound", MAX_RULES, |v| Some(Rule::decode(v)))?;
@@ -1302,6 +1342,7 @@ fn decode_network(f: &Fields) -> Option<Network> {
         hosts,
         dns_forward,
         routes,
+        segments,
         machine,
         renew_after: f.get("renew_after")?.as_uint()?,
         poll_interval: f.get("poll_interval")?.as_uint()?,
@@ -1659,6 +1700,7 @@ mod tests {
                 )],
                 dns_forward: Vec::new(),
                 routes: Vec::new(),
+                segments: Vec::new(),
                 machine: None,
                 renew_after: 1500,
                 poll_interval: 3600,
@@ -1923,6 +1965,39 @@ mod tests {
         b.network.as_mut().unwrap().routes[0].prefix =
             Prefix::new("192.168.1.7".parse().unwrap(), 24).unwrap();
         assert!(SignedBundle::issue(b, &ca_key).is_err());
+    }
+
+    #[test]
+    fn segments_travel() {
+        let (ca_key, anchor) = ca();
+        let key = SigningKey::generate();
+        let mut b = bundle(&ca_key, &anchor, key.public_key(), 5);
+        let segment = |name: &str, forward: &[&str]| Segment {
+            name: name.into(),
+            forward: forward.iter().map(|f| f.parse().unwrap()).collect(),
+        };
+        let segments = vec![
+            segment("friends", &["224.0.0.167:53317", "10.42.0.255"]),
+            segment("printer", &["[ff02::fb]:5353"]),
+            segment("empty", &[]),
+        ];
+        b.network.as_mut().unwrap().segments = segments.clone();
+        let issued = SignedBundle::issue(b.clone(), &ca_key).unwrap();
+        let decoded = SignedBundle::decode(issued.as_bytes()).unwrap();
+        // IPv4 travels IPv4-mapped, and comes back as IPv4
+        assert_eq!(
+            decoded.bundle().network.as_ref().unwrap().segments,
+            segments
+        );
+        for bad in [
+            vec![segment("a", &["fd00::1"])],
+            vec![segment("a", &[]), segment("a", &[])],
+            vec![segment("a=b", &[])],
+            (0..5).map(|i| segment(&format!("s{i}"), &[])).collect(),
+        ] {
+            b.network.as_mut().unwrap().segments = bad;
+            assert!(SignedBundle::issue(b.clone(), &ca_key).is_err());
+        }
     }
 
     /// A WebSocket URL travels in its own field, so that nodes that only

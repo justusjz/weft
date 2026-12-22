@@ -89,6 +89,14 @@ pub trait Network {
         who: &str,
         now: u64,
     ) -> Result<std::result::Result<(), String>>;
+    /// Put a device into `segments` (by `who`); Err with what's wrong.
+    fn set_segments(
+        &mut self,
+        id: DeviceId,
+        segments: Vec<String>,
+        who: &str,
+        now: u64,
+    ) -> Result<std::result::Result<(), String>>;
     /// Give a machine the firewall rules `rules` (by `who`); Err with
     /// what's wrong.
     fn set_rules(
@@ -286,6 +294,16 @@ impl<D: Directory> Network for Server<D> {
         names.sort();
         names.dedup();
         Server::set_hostnames(self, id, names, who, now)
+    }
+
+    fn set_segments(
+        &mut self,
+        id: DeviceId,
+        segments: Vec<String>,
+        who: &str,
+        now: u64,
+    ) -> Result<std::result::Result<(), String>> {
+        Server::set_segments(self, id, segments, who, now)
     }
 
     fn set_rules(
@@ -758,6 +776,8 @@ fn api(db: &mut impl Db, site: &Site, request: &Request, path: &str, now: u64) -
         ("sign-in", true) => set_sign_in(db, &session, request, now)?,
         ("routes", false) => routes(db)?,
         ("routes", true) => set_routes(db, &session, request, now)?,
+        ("segments", false) => segments(db)?,
+        ("segments", true) => set_segments(db, &session, request, now)?,
         ("names", false) => names(db)?,
         ("names", true) => set_names(db, &session, request, now)?,
         _ => match db.network() {
@@ -1087,6 +1107,71 @@ fn change_settings(
     })
 }
 
+/// The network's segments (`[[segments]]`).
+fn segments(db: &mut impl Db) -> Result<Response> {
+    let Some((network, _, _)) = db.tx(|tx| settings::load(tx).map_err(StoreError::new))? else {
+        return Ok(api_error(409, "the network isn't set up yet"));
+    };
+    let max_nodes = crate::enroll::segments::MAX_NODES;
+    Ok(json(
+        200,
+        &serde_json::json!({ "segments": network.segments, "max_nodes": max_nodes }),
+    ))
+}
+
+/// Replace the network's segments. The server takes them at once (see
+/// `reference::run`): devices in them get what they carry with their next
+/// bundle. One that devices are in can't be removed (nor renamed, which
+/// is the same): their certificates list it.
+fn set_segments(
+    db: &mut impl Db,
+    session: &AdminSession,
+    request: &Request,
+    now: u64,
+) -> Result<Response> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Segments {
+        segments: Vec<settings::SegmentSetting>,
+    }
+    let Ok(new) = serde_json::from_slice::<Segments>(&request.body) else {
+        return Ok(api_error(400, "malformed request"));
+    };
+    let segments: Vec<settings::SegmentSetting> = new
+        .segments
+        .into_iter()
+        .map(|s| settings::SegmentSetting {
+            name: s.name.trim().to_owned(),
+            forward: s.forward.iter().map(|f| f.trim().to_owned()).collect(),
+        })
+        .collect();
+    let used = db.tx(|tx| {
+        let devices = tx.devices()?.into_iter().filter(|(_, d)| !d.removed);
+        Ok(devices
+            .flat_map(|(_, d)| d.segments)
+            .find(|name| !segments.iter().any(|s| s.name == *name)))
+    })?;
+    if let Some(name) = used {
+        return Ok(api_error(
+            409,
+            &format!("segment {name:?}: take its devices out first"),
+        ));
+    }
+    if let Err(e) = change_settings(db, |network| network.segments.clone_from(&segments))? {
+        return Ok(api_error(400, &e));
+    }
+    let list: Vec<String> = segments
+        .iter()
+        .map(|s| format!("{} ({})", s.name, s.forward.join(", ")))
+        .collect();
+    let text = match list.is_empty() {
+        true => format!("{} removed the segments", session.name),
+        false => format!("{} set the segments: {}", session.name, list.join("; ")),
+    };
+    db.note(now, text)?;
+    Ok(json(200, &serde_json::json!({})))
+}
+
 /// The zone of the devices' names in DNS (`[dns] zone`): null if they have
 /// none.
 fn names(db: &mut impl Db) -> Result<Response> {
@@ -1159,6 +1244,7 @@ fn manage(
                         "addresses": d.addresses.iter().map(ToString::to_string).collect::<Vec<_>>(),
                         "groups": d.groups,
                         "hostnames": d.hostnames,
+                        "segments": d.segments,
                         "not_after": d.not_after,
                         "renewed_at": d.renewed_at,
                         "removed": d.removed,
@@ -1240,6 +1326,26 @@ fn manage(
                 return Ok(api_error(400, "malformed request"));
             };
             match network.set_hostnames(id, hostnames, &session.name, now)? {
+                Ok(()) => json(200, &serde_json::json!({})),
+                Err(e) => api_error(409, &e),
+            }
+        }
+        ("devices/segments", true) => {
+            #[derive(serde::Deserialize)]
+            struct Segments {
+                id: String,
+                segments: Vec<String>,
+            }
+            let Some((id, segments)) = serde_json::from_slice::<Segments>(&request.body)
+                .ok()
+                .and_then(|s| {
+                    let id = crate::enroll::message::parse_hex_bytes(&s.id)?;
+                    Some((DeviceId::try_from(id.as_slice()).ok()?, s.segments))
+                })
+            else {
+                return Ok(api_error(400, "malformed request"));
+            };
+            match network.set_segments(id, segments, &session.name, now)? {
                 Ok(()) => json(200, &serde_json::json!({})),
                 Err(e) => api_error(409, &e),
             }
@@ -1690,6 +1796,95 @@ mod tests {
             200
         );
         assert_eq!(get(&mut store)["routes"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn sets_the_segments() {
+        let (mut server, _) = test_server();
+        let site = Site {
+            url: Some(URL),
+            secure: true,
+            status: None,
+            sign_in: None,
+        };
+        let (cookie, csrf) = sign_in(&mut server, &site, 1000);
+        let post = |server: &mut Server<_>, path: &str, body: serde_json::Value| {
+            handle(
+                server,
+                &site,
+                &api_post(path, &body.to_string(), &cookie, &csrf),
+                1001,
+            )
+            .status
+        };
+        let get = |server: &mut Server<_>, path: &str| {
+            let request = request("GET", &format!("/admin/api/{path}"), "", Some(&cookie));
+            body(&handle(server, &site, &request, 1002))
+        };
+        let define = |server: &mut Server<_>, list: serde_json::Value| {
+            post(server, "segments", serde_json::json!({ "segments": list }))
+        };
+        let friends = serde_json::json!([
+            { "name": "friends", "forward": ["224.0.0.167:53317", "10.42.0.255"] },
+        ]);
+        assert_eq!(define(&mut server, friends.clone()), 400);
+        let code = serde_json::json!({ "name": "phone", "valid_for": 600 });
+        let code: NewCode = serde_json::from_value(code).unwrap();
+        let invite = Network::create_code(&mut server, code, 1000)
+            .unwrap()
+            .unwrap();
+        let invite = crate::enroll::message::Invite::parse(&invite).unwrap();
+        let enroll = Body::Enroll {
+            name: "phone".into(),
+            platform: "linux".into(),
+            code: invite.code,
+            machine: false,
+        };
+        let answer = testing::send(&mut server, &SigningKey::generate(), None, enroll, 1001);
+        assert!(matches!(answer, Answer::Ok { .. }), "{answer:?}");
+        let id = get(&mut server, "devices")["devices"][0]["id"].clone();
+        let setup = serde_json::json!({ "name": "net", "networks": ["fd00::/64", "10.42.0.0/24"] });
+        assert_eq!(post(&mut server, "setup", setup), 200);
+        assert_eq!(
+            get(&mut server, "segments")["segments"],
+            serde_json::json!([])
+        );
+        for bad in [
+            serde_json::json!([{ "name": "" }]),
+            serde_json::json!([{ "name": "a/b" }]),
+            serde_json::json!([{ "name": "a", "forward": ["192.0.2.1"] }]),
+            serde_json::json!([{ "name": "a", "forward": ["nonsense"] }]),
+            serde_json::json!([{ "name": "a" }, { "name": " a " }]),
+            serde_json::json!([{ "name": "a", "groups": [] }]),
+        ] {
+            assert_eq!(define(&mut server, bad.clone()), 400, "{bad}");
+        }
+        assert_eq!(define(&mut server, friends.clone()), 200);
+        assert_eq!(get(&mut server, "segments")["segments"], friends);
+
+        // as `reference::run` does once the request is answered
+        let mut settings = server.settings().clone();
+        settings.segments = vec![crate::enroll::segments::Segment {
+            name: "friends".into(),
+            forward: vec!["224.0.0.167:53317".parse().unwrap()],
+        }];
+        server.set_settings(settings).unwrap().unwrap();
+        let join = |server: &mut Server<_>, segments: &[&str]| {
+            let request = serde_json::json!({ "id": id, "segments": segments });
+            post(server, "devices/segments", request)
+        };
+        assert_eq!(join(&mut server, &["others"]), 409);
+        assert_eq!(join(&mut server, &["friends"]), 200);
+        let devices = get(&mut server, "devices")["devices"].clone();
+        assert_eq!(devices[0]["segments"], serde_json::json!(["friends"]));
+        // it can't go while a device is in it
+        assert_eq!(define(&mut server, serde_json::json!([])), 409);
+        assert_eq!(join(&mut server, &[]), 200);
+        assert_eq!(define(&mut server, serde_json::json!([])), 200);
+        assert_eq!(
+            get(&mut server, "segments")["segments"],
+            serde_json::json!([])
+        );
     }
 
     #[test]

@@ -27,6 +27,7 @@ use crate::{
         message::{Blocked, BlockedEntry, parse_hex, parse_hex_bytes, valid_server},
         oidc::OidcConfig,
         seal::Sealer,
+        segments::{Forward, Segment},
         server::{AddressRange, DeviceId, ServedRoute, Settings},
         store::{Store, Tx},
     },
@@ -104,6 +105,21 @@ pub struct NetworkSettings {
     /// and `gateway`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<RouteSetting>,
+    /// The segments devices can be in (see `Settings::segments`):
+    /// `[[segments]]` with `name` and `forward`, as in a node's
+    /// `[segments.<name>]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub segments: Vec<SegmentSetting>,
+}
+
+/// A `[[segments]]` entry of the settings.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SegmentSetting {
+    pub name: String,
+    /// Multicast and broadcast destinations, e.g. `"224.0.0.167:53317"`.
+    #[serde(default)]
+    pub forward: Vec<String>,
 }
 
 /// A `[[routes]]` entry of the settings.
@@ -271,6 +287,22 @@ impl NetworkSettings {
                 })
             })
             .collect::<io::Result<Vec<_>>>()?;
+        let segments = self
+            .segments
+            .iter()
+            .map(|s| {
+                let forward = s
+                    .forward
+                    .iter()
+                    .map(|f| f.trim().parse::<Forward>())
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| invalid(format!("segment {:?}: {e}", s.name)))?;
+                Ok(Segment {
+                    name: s.name.clone(),
+                    forward,
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
         let settings = Settings {
             url: self.url.clone(),
             cas,
@@ -299,6 +331,7 @@ impl NetworkSettings {
             dns_forward: self.dns.forward.clone(),
             hostname_zone: Some(self.dns.zone.clone()).filter(|z| !z.is_empty()),
             routes,
+            segments,
         };
         settings.check().map_err(invalid)?;
         Ok(settings)
@@ -391,6 +424,7 @@ pub fn new_network(
         poll_interval: default_poll_interval(),
         machine_poll_interval: None,
         routes: Vec::new(),
+        segments: Vec::new(),
         lighthouses: Vec::new(),
         relays: Vec::new(),
         extra_cas: Vec::new(),
@@ -528,6 +562,8 @@ pub struct ConfigFile {
     pub oidc: Option<OidcConfig>,
     #[serde(default)]
     pub routes: Vec<RouteSetting>,
+    #[serde(default)]
+    pub segments: Vec<SegmentSetting>,
     pub lighthouse: Option<toml::Table>,
 }
 
@@ -587,6 +623,7 @@ impl ConfigFile {
             hosts: self.hosts,
             blocked: self.blocked,
             routes: self.routes,
+            segments: self.segments,
         };
         settings.settings(ca.clone())?;
         Ok((settings, ca, key))

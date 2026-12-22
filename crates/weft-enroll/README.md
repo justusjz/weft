@@ -32,7 +32,7 @@ weft-enroll = { git = "https://github.com/justusjz/weft", rev = "<commit>" }
    (the signing CA among them), the overlay networks (`AddressRange`: certificates get the
    network's prefix length, addresses come from its `pool`, e.g. a /64 of a /48), reserved
    addresses, lighthouses, relays, hosts, blocklist entries, split DNS (`dns_forward`), networks
-   behind gateways (`routes`), how often devices poll (`machine_poll_interval` for machines), and
+   behind gateways (`routes`), `segments` (broadcast domains), how often devices poll (`machine_poll_interval` for machines), and
    the lifetimes. `Settings::check` tells whether the lists fit into bundles, and the pools into
    their networks.
 3. **Storage**: anything that implements `storage::Storage`; see below.
@@ -75,6 +75,7 @@ replicas) work together: give each worker its own.
   `Settings::routes` that have it as `gateway` (it gets the rules for that by itself, see
   `gateway_rules`). It polls every `machine_poll_interval`, so changes arrive soon, and
   `DeviceSummary::up_to_date` tells once it has them.
+- `set_segments` puts a device into some of `Settings::segments`.
 - `devices`, `set_groups`, `remove`, `require_reauth` (a user has to sign in again on all of
   their devices, e.g. when the identity provider says so), `audit_log`, `note`.
 - Call `maintain` every minute or so (the reference server does): it forgets expired pending
@@ -83,7 +84,7 @@ replicas) work together: give each worker its own.
   blocklist once they're due. Once per minute across all replicas is enough; more is harmless.
 - `transaction` runs a closure with the directory in one of the storage's transactions.
 - Settings changes: `set_settings`. If anything bundles carry changed (URL, CAs, lighthouses,
-  relays, hosts, blocklist entries, split DNS, routes, poll intervals), every device gets a new bundle at
+  relays, hosts, blocklist entries, split DNS, routes, segments, poll intervals), every device gets a new bundle at
   its next poll; otherwise they'd keep the old one until it's half expired. With replicas, each
   one calls it once it has the new settings (the last call makes sure no bundle from old ones
   stays current). If the settings changed while no server ran, call `settings_changed`: a new

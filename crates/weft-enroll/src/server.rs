@@ -18,8 +18,8 @@ use aws_lc_rs::rand;
 
 use super::{
     cert::{
-        Certificate, MAX_CERTIFICATE_LEN, MAX_HOSTNAMES, Tbs, TrustAnchor, valid_addresses,
-        valid_hostname, valid_hostnames,
+        Certificate, MAX_CERTIFICATE_LEN, MAX_HOSTNAMES, MAX_SEGMENTS, Tbs, TrustAnchor,
+        valid_addresses, valid_hostname, valid_hostnames, valid_segments,
     },
     log_limit::limited,
     message::{
@@ -29,6 +29,7 @@ use super::{
         new_handback_code,
     },
     prefix::{Prefix, to_mapped},
+    segments::{self, Segment},
     sign::{PublicKey, SigningKey},
     storage::{
         BundleInputs, Device, KeyUse, Kind, Pending, Result, SignIn, Storage, StoreError,
@@ -111,6 +112,9 @@ pub struct Settings {
     /// allow (see `Network::routes`), and the gateways the firewall rules
     /// to serve them.
     pub routes: Vec<ServedRoute>,
+    /// The segments devices can be in (see `Server::set_segments`), and
+    /// what each one carries: a device's bundle has those it's in.
+    pub segments: Vec<Segment>,
     /// `poll_interval` for machines: shorter, so that changes to their
     /// firewall rules take effect soon.
     pub machine_poll_interval: u64,
@@ -221,6 +225,24 @@ impl Settings {
                 ));
             }
         }
+        if self.segments.len() > segments::MAX_DEFINED {
+            return Err(format!(
+                "segments: {} entries, at most {}",
+                self.segments.len(),
+                segments::MAX_DEFINED
+            ));
+        }
+        segments::validate(&self.segments)?;
+        let networks: Vec<Prefix> = self.networks.iter().map(|range| range.network).collect();
+        for segment in &self.segments {
+            if let Some(f) = segment.forward.iter().find(|f| !f.is_possible(&networks)) {
+                return Err(format!(
+                    "segment {:?}: {f} is neither a multicast address nor a broadcast address of \
+                     the network's",
+                    segment.name
+                ));
+            }
+        }
         if let Some(zone) = &self.hostname_zone
             && !zones::is_valid(zone)
         {
@@ -253,6 +275,7 @@ impl Settings {
             && self.dns_forward == other.dns_forward
             && self.hostname_zone == other.hostname_zone
             && self.routes == other.routes
+            && self.segments == other.segments
             && self.machine_poll_interval == other.machine_poll_interval
     }
 }
@@ -366,6 +389,8 @@ pub struct DeviceSummary {
     pub groups: Vec<String>,
     /// Its names in DNS (see `Device::hostnames`).
     pub hostnames: Vec<String>,
+    /// The segments it's in (see `Device::segments`).
+    pub segments: Vec<String>,
     /// Its certificate's end, and its last renewal (if known).
     pub not_after: u64,
     pub renewed_at: Option<u64>,
@@ -570,7 +595,7 @@ where
 
     /// The settings, from now on (e.g. edited, or reloaded). If what
     /// bundles carry changed (the URL, CAs, lighthouses, relays, hosts,
-    /// blocklist entries, split DNS, poll interval), every device gets a
+    /// blocklist entries, split DNS, routes, segments, poll intervals), every device gets a
     /// new bundle at its next poll (see `settings_changed`). Err with
     /// what's wrong with them (`Settings::check`, or the signing CA isn't
     /// among the CAs), and nothing changes.
@@ -879,6 +904,60 @@ where
         })
     }
 
+    /// Put the device `id` into `segments` (by `who`, for the audit log),
+    /// instead of those it was in. It's asked to renew for them; if it's
+    /// no longer in one, its current key is blocked after a while, as for
+    /// new groups (`change_groups`). Err with what's wrong, if it can't be
+    /// in them: they have to be in `Settings::segments` (unless it's in
+    /// them already).
+    pub fn set_segments(
+        &mut self,
+        id: DeviceId,
+        mut segments: Vec<String>,
+        who: &str,
+        now: u64,
+    ) -> Result<std::result::Result<(), String>> {
+        segments.sort();
+        self.op(|op| {
+            let Some(mut device) = op.tx.device(&id)? else {
+                return Ok(Err("no such device".into()));
+            };
+            if device.removed {
+                return Ok(Err("it's removed".into()));
+            }
+            if device.managed {
+                return Ok(Err("it's a server's own lighthouse".into()));
+            }
+            let known = |name: &String| {
+                op.settings.segments.iter().any(|s| s.name == *name)
+                    || device.segments.contains(name)
+            };
+            if let Some(name) = segments.iter().find(|name| !known(name)) {
+                return Ok(Err(format!("there's no segment {name:?}")));
+            }
+            if !valid_segments(&segments) {
+                return Ok(Err(format!("at most {MAX_SEGMENTS} segments, each once")));
+            }
+            if segments == device.segments {
+                return Ok(Ok(()));
+            }
+            let lost = device.segments.iter().any(|s| !segments.contains(s));
+            let text = format!(
+                "{who} changed {}'s segments: {} instead of {}",
+                device.name,
+                list(&segments),
+                list(&device.segments)
+            );
+            device.segments.clone_from(&segments);
+            match lost {
+                true => op.replace_certificate(id, &mut device, now)?,
+                false => op.request_renewal(id, &mut device)?,
+            }
+            op.log(now, text)?;
+            Ok(Ok(()))
+        })
+    }
+
     /// Give the machine `id` the firewall rules `rules` (by `who`, for the
     /// audit log), instead of those it had: it gets them with its next
     /// bundle. Err with what's wrong, if it can't have them: only machines
@@ -1001,6 +1080,7 @@ where
                     addresses: d.addresses,
                     groups: d.groups,
                     hostnames: d.hostnames,
+                    segments: d.segments,
                     renewed_at: d.renewed_at,
                     removed: d.removed,
                     managed: d.managed,
@@ -1758,6 +1838,7 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
             &device.addresses,
             &device.groups,
             &device.hostnames,
+            &device.segments,
             new_key,
             now,
         ) else {
@@ -2022,6 +2103,7 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
             &addresses,
             &groups,
             &hostnames,
+            &[],
             &key,
             now,
         ) else {
@@ -2047,6 +2129,7 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
             addresses,
             groups,
             hostnames,
+            segments: Vec::new(),
             keys: vec![(key.fingerprint(), certificate.tbs().not_after)],
             key,
             certificate,
@@ -2282,6 +2365,7 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
             hosts,
             dns_forward,
             routes,
+            segments: self.segments_for(&device),
             machine: device.machine.then(|| {
                 let mut inbound = device.rules.clone();
                 inbound.extend(gateway_rules(&self.settings.routes, Some(id)));
@@ -2336,6 +2420,19 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         device.dirty = false;
         self.tx.put_device(&id, &device)?;
         Ok(Some(bundle))
+    }
+
+    /// The segments `device` gets: those it's in, if they're defined and
+    /// its certificate lists them already. Until it renewed, it isn't in
+    /// the others for its peers either.
+    fn segments_for(&self, device: &Device) -> Vec<Segment> {
+        let listed = &device.certificate.tbs().segments;
+        self.settings
+            .segments
+            .iter()
+            .filter(|s| device.segments.contains(&s.name) && listed.contains(&s.name))
+            .cloned()
+            .collect()
     }
 
     /// The routes `device` (with ID `id`) gets: those its groups allow,
@@ -2538,7 +2635,7 @@ fn without(prefix: Prefix, holes: &[Prefix]) -> Vec<Prefix> {
         .collect()
 }
 
-/// Groups or hostnames, for the audit log.
+/// Groups, hostnames or segments, for the audit log.
 fn list(groups: &[String]) -> String {
     if groups.is_empty() {
         "none".into()
@@ -2574,6 +2671,7 @@ fn issue(
     addresses: &[Prefix],
     groups: &[String],
     hostnames: &[String],
+    segments: &[String],
     key: &PublicKey,
     now: u64,
 ) -> Option<Certificate> {
@@ -2581,7 +2679,7 @@ fn issue(
         name: name.to_owned(),
         addresses: addresses.to_vec(),
         groups: groups.to_vec(),
-        segments: Vec::new(),
+        segments: segments.to_vec(),
         hostnames: match settings.hostname_zone {
             Some(_) => hostnames.to_vec(),
             None => Vec::new(),
@@ -2696,6 +2794,7 @@ pub mod testing {
             dns_forward: Vec::new(),
             hostname_zone: None,
             routes: Vec::new(),
+            segments: Vec::new(),
             machine_poll_interval: 60,
         }
     }
@@ -3355,6 +3454,81 @@ mod tests {
         });
         assert_eq!(set(&mut server, 1, &["db", "web2"], 8800), Ok(()));
         assert_eq!(hostnames(&mut server, 1), ["web2", "db"]);
+    }
+
+    #[test]
+    fn segments_per_device() {
+        let (mut server, anchor) = server();
+        let key = SigningKey::generate();
+        let other = SigningKey::generate();
+        let bundle = enroll_with_code(&mut server, &key, "phone", 100);
+        let id: DeviceId = bundle.bundle().device.as_slice().try_into().unwrap();
+        enroll_with_code(&mut server, &other, "laptop", 100);
+        let set = |server: &mut TestServer, names: &[&str], t| {
+            let names = names.iter().map(|n| n.to_string()).collect();
+            server.set_segments(id, names, "root", t).unwrap()
+        };
+        assert!(set(&mut server, &["friends"], 110).is_err());
+
+        let segment = |name: &str, forward: &[&str]| Segment {
+            name: name.into(),
+            forward: forward.iter().map(|f| f.parse().unwrap()).collect(),
+        };
+        let mut with = settings(&anchor);
+        with.certificate_lifetime = 30 * 86400;
+        with.segments = vec![
+            segment("friends", &["224.0.0.167:53317"]),
+            segment("tv", &["10.0.0.255"]),
+        ];
+        server.set_settings(with.clone()).unwrap().unwrap();
+        for bad in ["10.0.1.255", "192.0.2.1", "fd00::1"] {
+            let mut bad_settings = with.clone();
+            bad_settings.segments[0] = segment("friends", &[bad]);
+            assert!(server.set_settings(bad_settings).unwrap().is_err(), "{bad}");
+        }
+        assert!(set(&mut server, &["friends", "friends"], 120).is_err());
+        assert_eq!(set(&mut server, &["tv", "friends"], 120), Ok(()));
+        assert_eq!(
+            server.audit().pop().unwrap().1,
+            "root changed phone's segments: friends, tv instead of none"
+        );
+
+        // it's asked to renew, and gets the segments with the certificate
+        // that lists them
+        let network = current_bundle(&mut server, &key, 130).network.unwrap();
+        assert_eq!((network.renew_after, network.segments), (130, vec![]));
+        let renew = |server: &mut TestServer, key: &SigningKey, t| {
+            let new = SigningKey::generate();
+            let body = Body::Renew {
+                new_key: new.public_key().clone(),
+            };
+            let Answer::Ok { bundle } = send(server, key, Some(&new), body, t) else {
+                panic!("not renewed")
+            };
+            let bundle = SignedBundle::decode(&bundle).unwrap();
+            (new, bundle.bundle().network.clone().unwrap())
+        };
+        let (key, network) = renew(&mut server, &key, 140);
+        assert_eq!(network.certificate.tbs().segments, ["friends", "tv"]);
+        assert_eq!(network.segments, with.segments);
+        let network = current_bundle(&mut server, &other, 150).network.unwrap();
+        assert_eq!(network.segments, []);
+
+        // what a segment carries changes with the settings alone
+        with.segments[1] = segment("tv", &["255.255.255.255"]);
+        server.set_settings(with.clone()).unwrap().unwrap();
+        let network = current_bundle(&mut server, &key, 160).network.unwrap();
+        assert_eq!(network.segments, with.segments);
+
+        // out of one: gone from the bundle at once, and the old key is
+        // blocked later
+        assert_eq!(set(&mut server, &["tv"], 200), Ok(()));
+        let network = current_bundle(&mut server, &key, 210).network.unwrap();
+        assert_eq!(network.segments, with.segments[1..]);
+        server.maintain(200 + 3600).unwrap();
+        assert!(blocks(&current_bundle(&mut server, &other, 3900), &key));
+        let (_, network) = renew(&mut server, &key, 3910);
+        assert_eq!(network.certificate.tbs().segments, ["tv"]);
     }
 
     #[test]

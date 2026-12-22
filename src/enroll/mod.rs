@@ -47,6 +47,7 @@ pub mod passkeys;
 pub mod reference;
 #[cfg(feature = "server")]
 pub mod seal;
+pub use crate::weft_enroll::segments;
 #[cfg(feature = "server")]
 pub use crate::weft_enroll::server;
 #[cfg(feature = "server")]

@@ -142,6 +142,7 @@ upgrades so, with no change on the devices.
 | `[hosts]` | none | Underlay addresses of the lighthouses and relays, as in a node's `[hosts]` |
 | `[[blocked]]` | none | Blocked certificates and keys, as in a node's `[[blocked]]`; the keys of removed devices are added by the server |
 | `[[routes]]` | none | Networks behind the server's own lighthouse or a machine, for the devices: `prefix` (e.g. `"192.168.100.0/24"`), `groups` (the groups whose devices get it; none: every device) and `gateway` (the machine's device ID; none: the lighthouse), at most 32, see "Routes" below |
+| `[[segments]]` | none | Segments devices can be put into: `name` and `forward`, the multicast and broadcast destinations it carries, as in a node's `[segments.<name>]`; at most 16 per segment, see "Segments" below |
 | `[[dns.forward]]` | none | Split DNS for the devices: zones with servers of their own, as in a node's `[[dns.forward]]` (`zones`, `servers`, `fallback`), with its limits; Android and iOS devices turn their resolver on for them (see "Split DNS" in [enrollment.md](enrollment.md)) |
 | `zone` in `[dns]` | `"internal"` | The DNS zone of the devices' names, see "Names" below; `""` turns names off |
 | `[oidc]` | none | Signing in with an identity provider, see below |
@@ -413,6 +414,27 @@ takes them at once, devices get them with their next bundle (at their next poll,
 (restarts, for its first route or after its last one, to turn its proxy on or off). Other
 replicas take them when they start again. `[[routes]]` of an imported configuration are only the
 first ones.
+
+## Segments
+
+Segments carry multicast and broadcast between some of the devices, e.g. for LocalSend (see
+"Segments" in [configuration.md](configuration.md)). The network's segments each have a name and
+the UDP destinations they carry:
+
+```toml
+[[segments]]
+name = "friends"
+forward = ["224.0.0.167:53317"]     # LocalSend
+```
+
+The admin puts devices into them one by one, each into at most 4; that has nothing to do with
+their groups. Lighthouses list at most 32 devices per segment, those with the newest
+certificates if more are online. The device is asked to renew at its next poll, for a certificate
+with its segments, and gets their destinations with it. Taken out of one, its old key is blocked
+a poll interval later, as for groups. A segment can only be removed once no device is in it.
+
+Segments don't open the devices' firewalls: LocalSend also needs UDP and TCP 53317 allowed inbound
+on each device, on machines with a rule (see "Machines").
 
 ## Names
 

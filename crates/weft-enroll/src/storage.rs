@@ -106,6 +106,9 @@ pub struct Device {
     /// and others the admin gave it, for services. Kept while there's no
     /// zone, but only in certificates with one.
     pub hostnames: Vec<String>,
+    /// The segments it's in (see `Settings::segments`), as the admin set
+    /// them: at most `MAX_SEGMENTS`.
+    pub segments: Vec<String>,
     pub key: PublicKey,
     pub certificate: Certificate,
     /// Every key the device had, and until when its certificate was valid.
@@ -132,8 +135,9 @@ pub struct Device {
     pub replica: Option<String>,
     pub endpoint: Option<String>,
     pub relay: bool,
-    /// Its groups or hostnames changed: it's asked to renew now (see `renew_after` in
-    /// its bundle), for a certificate with the new ones.
+    /// Its groups, hostnames or segments changed: it's asked to renew now
+    /// (see `renew_after` in its bundle), for a certificate with the new
+    /// ones.
     pub renew_requested: bool,
     /// It enrolled as a machine (see `Grant::machine`): the server manages
     /// its firewall. Never changes.
@@ -743,6 +747,7 @@ pub fn conformance<S: Storage>(mut open: impl FnMut() -> S) {
             addresses,
             groups: vec!["staff".into(), "ssh".into()],
             hostnames: vec![],
+            segments: vec![],
             certificate: Certificate::issue(tbs, &ca),
             keys: vec![(key.fingerprint(), 500)],
             key,
@@ -815,6 +820,7 @@ pub fn conformance<S: Storage>(mut open: impl FnMut() -> S) {
     alice.relay = true;
     alice.renew_requested = true;
     alice.hostnames = vec!["a".into(), "web".into()];
+    alice.segments = vec!["friends".into()];
     alice.reauth = true;
     tx.put_device(&a, &alice).unwrap();
     assert!(same(&tx.device(&a).unwrap().unwrap(), &alice));
