@@ -1,0 +1,5 @@
+// Weft, for Swift: `import WeftNative`.
+module WeftNative {
+    header "weft.h"
+    export *
+}

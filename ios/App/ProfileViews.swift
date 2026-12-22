@@ -1,0 +1,282 @@
+import SwiftUI
+
+/// A route the network offers: where to, through which node, and what's
+/// special about it.
+struct RouteText: View {
+    let route: OfferedRoute
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            Text(route.prefix).monospaced()
+            Text("through \(route.via)").font(.footnote).foregroundStyle(.secondary)
+            if route.isDefault {
+                warning("""
+                    A default route: all of this device's traffic goes through the network, instead of the \
+                    Internet.
+                    """)
+            } else if route.public {
+                warning("Public addresses: traffic to them goes through the network, instead of the Internet.")
+            }
+        }
+    }
+
+    private func warning(_ text: String) -> some View {
+        Text(text).font(.footnote).foregroundStyle(.red)
+    }
+}
+
+/// The routes an enrolled profile's network offers, to accept or reject
+/// each. A tunnel that runs with the profile connects again for new
+/// decisions: the routes are the tunnel's.
+struct RoutesView: View {
+    @Environment(Model.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let profile: Profile
+    @State private var routes: [OfferedRoute] = []
+    @State private var changed = false
+    @State private var error: String?
+
+    private var undecided: [String] {
+        routes.filter { $0.state == .undecided }.map(\.prefix)
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    if routes.isEmpty { Text("This network offers no routes.") }
+                    ForEach(routes) { row($0) }
+                    if undecided.count > 1 {
+                        Button("Use all new") { decide(undecided, true) }
+                    }
+                } header: {
+                    Text("""
+                        Networks the server offers to reach through Weft, e.g. a home network. Weft only uses \
+                        those you accept.
+                        """)
+                        .textCase(nil)
+                } footer: {
+                    if changed && model.runs(profile) { Text("Weft connects again to use the new routes.") }
+                }
+                Button("Check for updates") { Task { await model.refresh(profile) } }
+                if let error { Text(error).foregroundStyle(.red) }
+            }
+            .navigationTitle("Routes")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Close") { dismiss() } }
+            }
+        }
+        .modifier(MessageAlert(sheet: true))
+        // read again when the files changed (e.g. a new configuration)
+        .task(id: model.changes) { load() }
+        .onDisappear {
+            if changed && model.runs(profile) { Task { await model.reconnect() } }
+        }
+    }
+
+    private func load() {
+        routes = model.profiles?.offeredRoutes(profile.id) ?? []
+    }
+
+    private func decide(_ prefixes: [String], _ accept: Bool) {
+        do {
+            try model.profiles?.decideRoutes(profile.id, prefixes, accept: accept)
+            changed = true
+            error = nil
+        } catch {
+            self.error = error.localizedDescription
+        }
+        // and with it, this
+        model.reload()
+    }
+
+    private func row(_ route: OfferedRoute) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            RouteText(route: route)
+            Text(state(route)).font(.subheadline.bold())
+            if route.state != .leftOut {
+                HStack {
+                    if route.state != .accepted { Button("Use") { decide([route.prefix], true) } }
+                    if route.state != .rejected { Button("Don't use") { decide([route.prefix], false) } }
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+    }
+
+    private func state(_ route: OfferedRoute) -> String {
+        switch route.state {
+        case .accepted: "Used"
+        case .rejected: "Not used"
+        case .undecided: "Not used until you accept it"
+        case .leftOut: "Left out: \(route.reason ?? "")"
+        }
+    }
+}
+
+/// An enrolled profile: its certificate, the resolver, and the network's
+/// notices.
+struct DetailsView: View {
+    @Environment(Model.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let profile: Profile
+    @State private var summary: Summary?
+    @State private var networks: [String]?
+    @State private var notices: [Notice] = []
+    @State private var dns: DNSStatus?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let summary { certificate(summary) }
+                if let dns { DNSDetails(dns: dns) }
+                Section("Notices") {
+                    if notices.isEmpty { Text("No notices.") }
+                    ForEach(notices) { notice in
+                        VStack(alignment: .leading) {
+                            Text(time(notice.time)).font(.footnote).foregroundStyle(.secondary)
+                            Text(notice.text).textSelection(.enabled)
+                        }
+                    }
+                }
+            }
+            .navigationTitle(profile.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Close") { dismiss() } }
+            }
+        }
+        .task(id: model.changes) {
+            let state = try? model.profiles?.state(profile.id)
+            summary = state.flatMap { try? Weft.summary(state: $0) }
+            networks = try? model.profiles?.inspect(profile.id).routes
+            notices = model.profiles?.notices(profile.id) ?? []
+            dns = await model.dnsStatus(profile)
+        }
+    }
+
+    @ViewBuilder private func certificate(_ summary: Summary) -> some View {
+        Section {
+            LabeledContent("Enrollment server", value: summary.server)
+            if summary.removed {
+                Text("Removed from the network by its enrollment server.").foregroundStyle(.red)
+            } else {
+                LabeledContent("Addresses", value: list(summary.addresses))
+                LabeledContent("Groups", value: list(summary.groups))
+                if let networks { LabeledContent("Networks through Weft", value: list(networks)) }
+                if summary.valid {
+                    LabeledContent("Certificate expires", value: time(Int64(clamping: summary.notAfter)))
+                } else {
+                    Text("The certificate has expired.").foregroundStyle(.red)
+                }
+                if model.reauthNeeded.contains(profile.id) {
+                    Text("Sign in again to stay in the network").foregroundStyle(.red)
+                }
+                Button("Sign in again") { model.sheet = .signIn(profile) }
+            }
+        }
+    }
+
+    private func list(_ items: [String]) -> String {
+        items.isEmpty ? "none" : items.joined(separator: ", ")
+    }
+
+    private func time(_ unix: Int64) -> String {
+        Date(timeIntervalSince1970: TimeInterval(unix)).formatted(date: .abbreviated, time: .shortened)
+    }
+}
+
+/// The running resolver's zones, those left out, and how its queries went.
+private struct DNSDetails: View {
+    let dns: DNSStatus
+
+    var body: some View {
+        Section("DNS") {
+            if dns.zones.isEmpty { Text("Every name goes to the network's DNS servers.") }
+            ForEach(Array(dns.zones.enumerated()), id: \.offset) { Text(text($0.element)) }
+            ForEach(Array(dns.leftOut.enumerated()), id: \.offset) { left in
+                Text("Not used: \(left.element.zones.joined(separator: ", ")) (\(left.element.reason))")
+                    .foregroundStyle(.red)
+            }
+            if n("queries") > 0 {
+                Text("""
+                    \(n("queries")) queries: \(n("zone_answers")) answered by these servers, \
+                    \(n("upstream_answers")) by the network's (\(n("fallbacks")) after these servers), \
+                    \(n("servfail")) failed.
+                    """)
+                    .font(.footnote)
+            }
+        }
+    }
+
+    private func n(_ counter: String) -> Int64 { dns.counters[counter] ?? 0 }
+
+    private func text(_ zone: DNSStatus.Zone) -> String {
+        let servers = zone.servers.map { $0.overlay ? "\($0.address) (through Weft)" : $0.address }
+        return "\(zone.zones.joined(separator: ", ")): \(servers.joined(separator: ", "))"
+            + (zone.fallback ? "" : ", nowhere else")
+    }
+}
+
+/// Signing in again to an enrolled profile.
+struct SignInView: View {
+    @Environment(Model.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let profile: Profile
+    @State private var url: String?
+    @State private var code = ""
+    @State private var error: String?
+    @State private var busy = true
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let url { SignInFields(url: url, code: $code) }
+                if busy { Busy() }
+                if let error { Text(error).foregroundStyle(.red) }
+            }
+            .navigationTitle("Sign in to \(profile.name)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    if url != nil {
+                        Button("Continue") { Task { await submit() } }.disabled(code.isEmpty || busy)
+                    }
+                }
+            }
+        }
+        .interactiveDismissDisabled()
+        .task {
+            do {
+                url = try await model.reauth(profile).absoluteString
+            } catch {
+                self.error = error.localizedDescription
+            }
+            busy = false
+        }
+        .onDisappear { Task { await model.reauthEnded() } }
+    }
+
+    private func submit() async {
+        let typed = code
+        code = ""
+        busy = true
+        error = nil
+        defer { busy = false }
+        do {
+            let result = try await model.reauthCode(profile, typed)
+            if let failure = result.error {
+                error = failure
+                if result.again != true { url = nil }
+            } else {
+                dismiss()
+                model.message = "Signed in again."
+            }
+        } catch {
+            self.error = error.localizedDescription
+            url = nil
+        }
+    }
+}

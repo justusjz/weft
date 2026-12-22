@@ -1,5 +1,7 @@
 # the static library, and what the tests build
 /native/target
-# made by build.sh and XcodeGen
+# made by the scripts and XcodeGen
 /build
 /Weft.xcodeproj
+# the publisher's own (see Config.xcconfig)
+/Local.xcconfig

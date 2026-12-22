@@ -1,0 +1,14 @@
+// Who publishes the app: everything that differs by publisher. Put your own
+// values into Local.xcconfig, beside this file (not in Git):
+//
+//     WEFT_BUNDLE_ID = com.example.weft
+//     DEVELOPMENT_TEAM = ABCDE12345
+
+// The app's; the extension's is this with ".tunnel".
+WEFT_BUNDLE_ID = dev.nefario.weft
+// What the two share: also to be registered with Apple.
+WEFT_APP_GROUP = group.$(WEFT_BUNDLE_ID)
+DEVELOPMENT_TEAM =
+CODE_SIGN_STYLE = Automatic
+
+#include? "Local.xcconfig"

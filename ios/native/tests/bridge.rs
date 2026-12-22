@@ -186,7 +186,7 @@ fn enrolls() {
 
         let node = weft_start(profile.as_ptr(), state.as_ptr(), ptr::null(), c"".as_ptr());
         let node = result(node).unwrap().as_i64().unwrap();
-        // the certificate lives for two minutes: asked now, or by itself
+        // the certificate lives for 20 seconds: asked now, or by itself
         // soon, the server gives a new one, and the thread stores it
         let events = std::thread::spawn(move || {
             let mut stored = 0;
