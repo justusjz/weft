@@ -90,6 +90,8 @@ jobs:
       # the bridge on Apple's kernel, as a program of the Mac
       - run: ../../.github/scripts/annotate-failure.sh cargo test --locked
         working-directory: ios/native
+        # a test that hangs leaves time for the steps below
+        timeout-minutes: 15
       - run: .github/scripts/annotate-failure.sh ios/test.sh device
         if: ${{ !cancelled() }}
       # also if the device build failed: one run shows all there is

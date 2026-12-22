@@ -11,7 +11,7 @@
 //! dropped, as a TUN device does.
 
 use std::{
-    io::{self, IoSlice, IoSliceMut},
+    io::{self, IoSlice, IoSliceMut, PipeReader, PipeWriter, Write},
     net::Shutdown,
     os::{
         fd::{AsFd, OwnedFd},
@@ -36,9 +36,13 @@ const BUFFER_SIZES: [usize; 4] = [1 << 20, 512 << 10, 256 << 10, 128 << 10];
 
 pub struct Packets {
     socket: UnixDatagram,
-    /// Set by `close`: a socket shut down only wakes who waits for it, and
-    /// then looks closed (Apple) or empty (Linux).
+    /// Set by `close`: a socket shut down looks closed (Apple) or empty
+    /// (Linux).
     closed: AtomicBool,
+    /// Readable once closed, to end a waiting `receive`. Shutting down the
+    /// socket isn't enough: Apple's kernel refuses that (`ENOTCONN`), waking
+    /// nobody, once the node has closed its end.
+    wake: (PipeReader, PipeWriter),
 }
 
 impl Packets {
@@ -61,6 +65,7 @@ impl Packets {
         let packets = Packets {
             socket: ours,
             closed: AtomicBool::new(false),
+            wake: io::pipe()?,
         };
         Ok((packets, node.into()))
     }
@@ -96,7 +101,10 @@ impl Packets {
                     return Received::Closed;
                 }
                 Err(Errno::EAGAIN) if wait => {
-                    let mut fds = [PollFd::new(self.socket.as_fd(), PollFlags::POLLIN)];
+                    let mut fds = [
+                        PollFd::new(self.socket.as_fd(), PollFlags::POLLIN),
+                        PollFd::new(self.wake.0.as_fd(), PollFlags::POLLIN),
+                    ];
                     match poll(&mut fds, PollTimeout::NONE) {
                         Ok(_) | Err(Errno::EINTR) => continue,
                         Err(_) => return Received::Closed,
@@ -110,7 +118,10 @@ impl Packets {
 
     /// No more packets either way: ends a waiting `receive`.
     pub fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+        // one byte, never read, is enough: the pipe can't fill up
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            let _ = (&self.wake.1).write_all(&[1]);
+        }
         let _ = self.socket.shutdown(Shutdown::Both);
     }
 }
@@ -166,6 +177,24 @@ mod tests {
         assert_eq!(waiting.join().unwrap(), Received::Closed);
         assert_eq!(packets.receive(&mut buf, false), Received::Closed);
         assert!(!packets.send(&packet));
+    }
+
+    /// As when a node stops: its end is gone before ours is closed.
+    #[test]
+    fn closed_after_the_node() {
+        let (packets, node) = Packets::new().unwrap();
+        let packets = Arc::new(packets);
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn({
+            let packets = packets.clone();
+            move || done.send(packets.receive(&mut [0; 2000], true))
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        drop(node);
+        std::thread::sleep(Duration::from_millis(50));
+        packets.close();
+        let ended = ended.recv_timeout(Duration::from_secs(5));
+        assert_eq!(ended, Ok(Received::Closed));
     }
 
     #[test]
