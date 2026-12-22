@@ -52,6 +52,11 @@ pub struct Config {
     /// `add_bundle_zones`).
     #[serde(skip)]
     pub offered_zones: Vec<crate::controlplane::status::OfferedZone>,
+    /// Why Weft's resolver can't run on this system (see
+    /// `resolver::check`), if so: from whoever reads the configuration,
+    /// before `read_files`. The sandboxed node couldn't find out itself.
+    #[serde(skip)]
+    pub no_resolver: Option<String>,
     /// The enrollment is a machine's (see `enroll::state::Decisions`): the
     /// bundle's firewall rules are among `inbound`.
     #[serde(skip)]
@@ -1200,7 +1205,6 @@ impl Config {
             &network.dns_forward,
             &decisions,
             &network.certificate.tbs().addresses,
-            crate::node::resolver::SUPPORTED,
         );
         self.add_bundle_rules(network.machine.as_ref(), &decisions);
         for (address, endpoints) in &network.hosts {
@@ -1411,9 +1415,20 @@ impl Config {
             .collect()
     }
 
+    /// Whether the node runs its resolver: with `[dns] resolver`, which
+    /// accepted zones turn on, and on desktops for an enrolled node anyway,
+    /// so that it's there when its user accepts a zone. The apps start the
+    /// node anew then.
+    pub fn runs_resolver(&self) -> bool {
+        let standby = cfg!(not(any(target_os = "android", target_os = "ios")))
+            && self.enrollment.is_some()
+            && self.no_resolver.is_none();
+        self.dns.resolver || standby
+    }
+
     /// Add the bundle's split-DNS zones (`forwards`) the user accepted to
     /// our own, which win (see `enroll::state::Decisions`): they turn the
-    /// resolver on, where it's `supported`. A machine takes those it hasn't
+    /// resolver on, where it can run (see `no_resolver`). A machine takes those it hasn't
     /// rejected. Left out, whatever the decision: zones we have ourselves,
     /// those with servers we can't use (one of our `addresses`, or in the
     /// overlay without an address of ours of its family), what doesn't fit
@@ -1424,7 +1439,6 @@ impl Config {
         forwards: &[crate::node::resolver::zones::Forward],
         decisions: &crate::enroll::state::Decisions,
         addresses: &[Prefix],
-        supported: bool,
     ) {
         use crate::{
             controlplane::status::{OfferedZone, RouteState},
@@ -1433,9 +1447,9 @@ impl Config {
         };
         self.offered_zones.clear();
         let routes: Vec<Prefix> = self.routes.iter().map(|r| r.prefix).collect();
-        let resolver = match supported {
-            true => resolver::addresses(addresses, &routes).map(|_| ()),
-            false => Err("this system doesn't take DNS zones from the network yet".into()),
+        let resolver = match &self.no_resolver {
+            None => resolver::addresses(addresses, &routes).map(|_| ()),
+            Some(reason) => Err(reason.clone()),
         };
         let ours: Vec<String> = self
             .dns
@@ -2351,7 +2365,7 @@ ca = ["ca.crt"]
         let mut config = base(
             "[dns]\nresolver = true\n[[dns.forward]]\nzones = [\"lab\"]\nservers = [\"192.0.2.1\"]\n",
         );
-        config.add_bundle_zones(&bundle, &all, &ours, true);
+        config.add_bundle_zones(&bundle, &all, &ours);
         assert_eq!(used(&config), [["lab"], ["internal"], ["example.org"]]);
         assert_eq!(states(&config), [Accepted, LeftOut, LeftOut, Accepted]);
         let reason = |i: usize| config.offered_zones[i].reason.as_deref().unwrap();
@@ -2361,14 +2375,14 @@ ca = ["ca.crt"]
         assert_eq!(public, [false, true, true, true]);
         // not decided on: not used, and the resolver stays off
         let mut config = base("");
-        config.add_bundle_zones(&bundle, &Decisions::default(), &ours, true);
+        config.add_bundle_zones(&bundle, &Decisions::default(), &ours);
         assert!(config.dns.forward.is_empty() && !config.dns.resolver);
         assert_eq!(states(&config), [Undecided, Undecided, LeftOut, Undecided]);
         // one of an entry's zones: only that one, which turns it on
         let mut decisions = accepting(&["internal"]);
         decisions.decide_zone("lab".parse().unwrap(), false);
         let mut config = base("");
-        config.add_bundle_zones(&bundle, &decisions, &ours, true);
+        config.add_bundle_zones(&bundle, &decisions, &ours);
         assert_eq!(used(&config), [["internal"]]);
         assert_eq!(config.dns.forward[0].servers, bundle[0].servers);
         assert!(config.dns.resolver);
@@ -2377,16 +2391,17 @@ ca = ["ca.crt"]
         let mut decisions = Decisions::machine();
         decisions.decide_zone("lab".parse().unwrap(), false);
         let mut config = base("");
-        config.add_bundle_zones(&bundle, &decisions, &ours, true);
+        config.add_bundle_zones(&bundle, &decisions, &ours);
         assert_eq!(states(&config), [Accepted, Rejected, LeftOut, Accepted]);
         // where the resolver doesn't run, or can't: nothing
         let mut config = base("");
-        config.add_bundle_zones(&bundle, &all, &ours, false);
+        config.no_resolver = Some("no DNS".into());
+        config.add_bundle_zones(&bundle, &all, &ours);
         assert!(config.dns.forward.is_empty() && !config.dns.resolver);
         assert_eq!(states(&config), [LeftOut; 4]);
         let mut config = base("");
         let covering = [Prefix::new("100.100.0.2".parse().unwrap(), 16).unwrap()];
-        config.add_bundle_zones(&bundle, &all, &covering, true);
+        config.add_bundle_zones(&bundle, &all, &covering);
         assert!(config.dns.forward.is_empty() && !config.dns.resolver);
         assert_eq!(states(&config), [LeftOut; 4]);
         // no more than fit, with the configuration's own
@@ -2395,12 +2410,7 @@ ca = ["ca.crt"]
         let mut config = base(
             "[dns]\nresolver = true\n[[dns.forward]]\nzones = [\"lab\"]\nservers = [\"192.0.2.1\"]\n",
         );
-        config.add_bundle_zones(
-            &[forward(&names, &["fd42::53"])],
-            &accepting(&names),
-            &ours,
-            true,
-        );
+        config.add_bundle_zones(&[forward(&names, &["fd42::53"])], &accepting(&names), &ours);
         assert_eq!(config.dns.forward[1].zones.len(), MAX_ZONES - 1);
         assert_eq!(states(&config).last(), Some(&LeftOut));
     }

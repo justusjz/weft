@@ -9,7 +9,7 @@
 
 use std::{
     collections::HashMap,
-    net::{IpAddr, SocketAddr, UdpSocket},
+    net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -20,7 +20,10 @@ use crossbeam_channel::{Receiver, Sender, after, bounded, never, select};
 use crate::{
     controlplane::hosts::DnsReply,
     dataplane::{resolver::Injector, tun::TunDevice},
-    util::prefix::Prefix,
+    util::{
+        connector::{Connected, Connector},
+        prefix::Prefix,
+    },
 };
 
 mod compose;
@@ -104,8 +107,29 @@ pub fn overlay_servers(
     Ok(servers)
 }
 
-/// Whether the resolver runs on this system.
-pub const SUPPORTED: bool = cfg!(any(target_os = "android", target_os = "ios"));
+/// Whether the resolver can run here, or why not: something must send the
+/// system's queries to it. On Android and iOS, the app does; elsewhere, we
+/// set up the system's DNS ourselves (see `sys::dns`).
+pub fn check() -> Result<(), String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    return Ok(());
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    crate::sys::dns::check()
+}
+
+/// `servers` (the system's, or `dns_servers`) without those that would ask
+/// us again: the resolver itself, and systemd-resolved, which sends the
+/// zones' names here.
+pub fn usual_servers(servers: &[SocketAddr]) -> Vec<SocketAddr> {
+    let asks_us: [IpAddr; 4] = [
+        IPV6.into(),
+        IPV4.into(),
+        Ipv4Addr::new(127, 0, 0, 53).into(),
+        Ipv4Addr::new(127, 0, 0, 54).into(),
+    ];
+    let usual = servers.iter().filter(|s| !asks_us.contains(&s.ip()));
+    usual.copied().collect()
+}
 
 /// Our addresses that queries to zones' servers in the overlay come
 /// from: the first of each family.
@@ -178,6 +202,20 @@ pub struct Asking {
     answers: Receiver<Answer>,
 }
 
+/// How the resolver asks servers itself.
+pub struct Own {
+    /// The underlying network's resolvers, if we ask them, instead of
+    /// whoever has the `Upstream`: everywhere but in the apps, which ask
+    /// the system.
+    pub servers: Option<Vec<SocketAddr>>,
+    /// Others, once the network changed.
+    pub new_servers: Receiver<Vec<SocketAddr>>,
+    /// Who opens the TCP connections, and where the answers arrive if
+    /// that's not us.
+    pub connector: Connector,
+    pub connected: Receiver<Connected>,
+}
+
 /// A new upstream: the resolver's side, and the other.
 pub fn upstream() -> (Asking, Upstream) {
     let (queries_tx, queries) = bounded(MAX_WAITING);
@@ -192,6 +230,10 @@ pub fn upstream() -> (Asking, Upstream) {
 /// How long each of a zone's servers gets to answer, before the next one
 /// is asked (or the underlying network's resolvers); over TCP, `tcp::TRY`.
 const ZONE_TRY: Duration = Duration::from_secs(1);
+
+/// How long each of the underlying network's resolvers gets, if we ask
+/// them: they may have to ask others first.
+const USUAL_TRY: Duration = Duration::from_secs(2);
 
 /// How long clients may keep an answer the fallback gave, in seconds: the
 /// zone's servers may know the name soon. A device that was off comes back,
@@ -216,7 +258,8 @@ struct Waiting {
 enum Stage {
     /// The underlying network's resolvers.
     Upstream,
-    /// The `server`th server of the `forward`th forward, under our `id`,
+    /// The `server`th server of the `forward`th forward (or, one past the
+    /// last, of the underlying network's, see `Own`), under our `id`,
     /// until `until`; over TCP if `tcp` (as the client asked). The query
     /// started at the `first`th.
     Zone {
@@ -344,6 +387,7 @@ pub fn run(
     new_zones: Receiver<Zones>,
     zone_sockets: &ZoneSockets,
     zone_replies: Receiver<DnsReply>,
+    mut own: Own,
     mut overlay: Option<Overlay>,
     status: Receiver<Sender<DnsStatus>>,
     quit: Receiver<()>,
@@ -353,7 +397,8 @@ pub fn run(
     let _ = SystemRandom::new().fill(&mut seed);
     let mut stack = Stack::new(addresses, mtu, u64::from_ne_bytes(seed));
     let mut resolver = Resolver::new(upstream, &zones.forwards, zones.overlay_servers);
-    let mut tcp = tcp::Pool::new();
+    resolver.usual = own.servers.take();
+    let mut tcp = tcp::Pool::new(own.connector);
     let overlay_replies = overlay.as_ref().map_or_else(never, |o| o.replies.clone());
     loop {
         let now = Instant::now();
@@ -463,6 +508,23 @@ pub fn run(
                     }
                 }
             }
+            recv(own.connected) -> connected => {
+                match connected {
+                    Ok(connected) => {
+                        if let Some(failed) = tcp.connected(connected) {
+                            resolver.tcp_reply(&mut stack, failed, Instant::now());
+                        }
+                    }
+                    // nobody will answer anymore
+                    Err(_) => own.connected = never(),
+                }
+            }
+            recv(own.new_servers) -> servers => {
+                match servers {
+                    Ok(servers) => resolver.new_usual(&mut stack, servers, Instant::now()),
+                    Err(_) => own.new_servers = never(),
+                }
+            }
             recv(tcp.done) -> done => {
                 if let Ok(done) = done {
                     resolver.tcp_reply(&mut stack, done, Instant::now());
@@ -491,8 +553,12 @@ struct Resolver {
     forwards: Vec<Forward>,
     /// For each forward, the server that queries start at: the first one,
     /// until it stays silent, then the next one, and so on. So a server
-    /// that's gone only delays the queries on their way by then.
+    /// that's gone only delays the queries on their way by then. The last
+    /// one is for `usual`.
     current: Vec<usize>,
+    /// The underlying network's resolvers, if we ask them (see `Own`):
+    /// like the servers of one more forward, after the others.
+    usual: Option<Vec<SocketAddr>>,
     routes: Routes,
     waiting: HashMap<u64, Waiting>,
     next_id: u64,
@@ -513,7 +579,8 @@ impl Resolver {
             upstream,
             forwards: forwards.to_vec(),
             routes: Routes::new(forwards),
-            current: vec![0; forwards.len()],
+            current: vec![0; forwards.len() + 1],
+            usual: None,
             waiting: HashMap::new(),
             next_id: 0,
             zone_ids: HashMap::new(),
@@ -532,8 +599,24 @@ impl Resolver {
         }
         self.routes = Routes::new(&zones.forwards);
         self.forwards = zones.forwards;
-        self.current = vec![0; self.forwards.len()];
+        self.current = vec![0; self.forwards.len() + 1];
         self.overlay_servers = zones.overlay_servers;
+        self.start_over(stack, now);
+    }
+
+    /// Other resolvers of the underlying network, if we ask them.
+    fn new_usual(&mut self, stack: &mut Stack, servers: Vec<SocketAddr>, now: Instant) {
+        if self.usual.as_ref() == Some(&servers) {
+            return;
+        }
+        self.usual = Some(servers);
+        self.current[self.forwards.len()] = 0;
+        self.start_over(stack, now);
+    }
+
+    /// Route the queries that wait for a server again: there are others
+    /// now.
+    fn start_over(&mut self, stack: &mut Stack, now: Instant) {
         // late replies to the old queries are dropped
         self.zone_ids.clear();
         let mut keys: Vec<u64> = self
@@ -550,9 +633,10 @@ impl Resolver {
             waiting.last = None;
             // until routed again: nothing refers to the old zones
             waiting.stage = Stage::Upstream;
+            waiting.fell_back = false;
             match self.routes.route(&waiting.query.name, waiting.query.qtype) {
                 Some(forward) => self.try_first(stack, key, forward, now),
-                None => self.ask_upstream(stack, key),
+                None => self.ask_upstream(stack, key, now),
             }
         }
     }
@@ -617,12 +701,24 @@ impl Resolver {
         );
         match forward {
             Some(forward) => self.try_first(stack, key, forward, now),
-            None => self.ask_upstream(stack, key),
+            None => self.ask_upstream(stack, key, now),
         }
     }
 
     /// Ask the underlying network's resolvers.
-    fn ask_upstream(&mut self, stack: &mut Stack, key: u64) {
+    fn ask_upstream(&mut self, stack: &mut Stack, key: u64, now: Instant) {
+        match &self.usual {
+            // a network without any, or no network
+            Some(servers) if servers.is_empty() => {
+                self.finish(stack, key, None);
+                return;
+            }
+            Some(_) => {
+                self.try_first(stack, key, self.forwards.len(), now);
+                return;
+            }
+            None => {}
+        }
         let Some(waiting) = self.waiting.get_mut(&key) else {
             return;
         };
@@ -663,7 +759,12 @@ impl Resolver {
         };
         // a reply over TCP comes on its own connection: no ID to look up
         let tcp = matches!(waiting.from, From::Tcp(_));
-        let until = now + if tcp { tcp::TRY } else { ZONE_TRY };
+        let until = now
+            + match (tcp, forward == self.forwards.len()) {
+                (true, _) => tcp::TRY,
+                (false, true) => USUAL_TRY,
+                (false, false) => ZONE_TRY,
+            };
         waiting.stage = Stage::Zone {
             forward,
             server,
@@ -673,7 +774,7 @@ impl Resolver {
             tcp,
         };
         if !tcp {
-            self.zone_ids.insert((address, id), key);
+            self.zone_ids.insert((sender(address), id), key);
         }
         self.zone_out.push(Out {
             key,
@@ -682,13 +783,28 @@ impl Resolver {
             msg: waiting.query.upstream(id),
             until,
             tcp,
-            overlay: self.overlay_servers.contains(&address.ip()),
+            // the usual ones go wherever the system's routes lead
+            overlay: forward < self.forwards.len() && self.overlay_servers.contains(&address.ip()),
         });
     }
 
     /// The address of the `server`th server of the `forward`th forward.
     fn server_address(&self, forward: usize, server: usize) -> SocketAddr {
-        SocketAddr::new(self.forwards[forward].servers[server], 53)
+        match self.forwards.get(forward) {
+            Some(forward) => SocketAddr::new(forward.servers[server], 53),
+            None => self.usual()[server],
+        }
+    }
+
+    /// How many servers the `forward`th forward has.
+    fn server_count(&self, forward: usize) -> usize {
+        self.forwards
+            .get(forward)
+            .map_or(self.usual().len(), |f| f.servers.len())
+    }
+
+    fn usual(&self) -> &[SocketAddr] {
+        self.usual.as_deref().unwrap_or_default()
     }
 
     /// A query ID for `server` that no waiting query has.
@@ -697,7 +813,7 @@ impl Resolver {
             let mut id = [0; 2];
             self.random.fill(&mut id).ok()?;
             let id = u16::from_ne_bytes(id);
-            if !self.zone_ids.contains_key(&(server, id)) {
+            if !self.zone_ids.contains_key(&(sender(server), id)) {
                 return Some(id);
             }
         }
@@ -707,17 +823,20 @@ impl Resolver {
     /// A zone's server stayed silent (or can't be asked): later queries
     /// start at the next one, and this one goes on.
     fn silent(&mut self, stack: &mut Stack, key: u64, now: Instant) {
-        self.counters.silent += 1;
-        if let Some(Waiting {
+        if let Some(&Waiting {
             stage: Stage::Zone {
                 forward, server, ..
             },
             ..
         }) = self.waiting.get(&key)
-            // not if another query found out already
-            && self.current[*forward] == *server
         {
-            self.current[*forward] = (server + 1) % self.forwards[*forward].servers.len();
+            if forward < self.forwards.len() {
+                self.counters.silent += 1;
+            }
+            // not if another query found out already
+            if self.current[forward] == server {
+                self.current[forward] = (server + 1) % self.server_count(forward);
+            }
         }
         self.next(stack, key, now);
     }
@@ -740,17 +859,17 @@ impl Resolver {
             return;
         };
         let address = self.server_address(forward, server);
-        let forward_entry = &self.forwards[forward];
-        self.zone_ids.remove(&(address, id));
-        let next = (server + 1) % forward_entry.servers.len();
+        self.zone_ids.remove(&(sender(address), id));
+        let next = (server + 1) % self.server_count(forward);
+        let fallback = self.forwards.get(forward).is_some_and(|f| f.fallback);
         if next != first {
             self.try_server(stack, key, forward, next, first, now);
-        } else if forward_entry.fallback {
+        } else if fallback {
             self.counters.fallbacks += 1;
             if let Some(waiting) = self.waiting.get_mut(&key) {
                 waiting.fell_back = true;
             }
-            self.ask_upstream(stack, key);
+            self.ask_upstream(stack, key, now);
         } else {
             let last = waiting.last.clone();
             self.finish(stack, key, last);
@@ -825,8 +944,12 @@ impl Resolver {
         match reply.fallback {
             None => self.finish(stack, key, Some(reply.msg)),
             Some(_) => {
-                self.counters.passed_on += 1;
                 if let Some(waiting) = self.waiting.get_mut(&key) {
+                    if matches!(waiting.stage, Stage::Zone { forward, .. }
+                        if forward < self.forwards.len())
+                    {
+                        self.counters.passed_on += 1;
+                    }
                     waiting.last = Some(reply.msg);
                 }
                 self.next(stack, key, now);
@@ -868,13 +991,15 @@ impl Resolver {
         } = stage
         {
             let address = self.server_address(forward, server);
-            self.zone_ids.remove(&(address, id));
+            self.zone_ids.remove(&(sender(address), id));
         }
         let reply = match reply {
             Some(mut reply) if reply.len() >= query::HEADER_LEN => {
                 match stage {
-                    Stage::Upstream => self.counters.upstream_answers += 1,
-                    Stage::Zone { .. } => self.counters.zone_answers += 1,
+                    Stage::Zone { forward, .. } if forward < self.forwards.len() => {
+                        self.counters.zone_answers += 1;
+                    }
+                    _ => self.counters.upstream_answers += 1,
                 }
                 reply[..2].copy_from_slice(&query.id());
                 if fell_back {
@@ -926,6 +1051,12 @@ impl Resolver {
             .min()
             .map(|deadline| deadline.saturating_duration_since(now))
     }
+}
+
+/// A server's address as its datagrams' sender: without the interface of a
+/// link-local one.
+fn sender(server: SocketAddr) -> SocketAddr {
+    SocketAddr::new(server.ip(), server.port())
 }
 
 #[cfg(test)]
@@ -1363,6 +1494,69 @@ mod tests {
         let second = r.zone_out.remove(0);
         assert!(second.overlay && !second.tcp);
         assert_eq!(second.server, "[fd42::53]:53".parse().unwrap());
+    }
+
+    #[test]
+    fn asks_the_usual_servers_itself() {
+        let forwards = [forward(&["corp"], &["192.0.2.53"], true)];
+        let (mut stack, mut r, upstream) = with_forwards(&forwards);
+        let scoped = std::net::SocketAddrV6::new("fe80::1".parse().unwrap(), 53, 0, 7);
+        r.usual = Some(vec!["192.0.2.1:53".parse().unwrap(), scoped.into()]);
+        let now = Instant::now();
+        let ask = |stack: &mut Stack, r: &mut Resolver, port, name| {
+            let q = query(port, name, None);
+            exchange(stack, r, vec![packet(17, port, 53, &q)], vec![]);
+        };
+        // refused by the zone's server: on to the first usual one, whose
+        // "no such name" is the answer
+        ask(&mut stack, &mut r, 4000, "x.corp");
+        let (server, up) = sent(&mut r).remove(0);
+        r.zone_reply(&mut stack, server, &zone_answer(&up, 5, false), now);
+        let (usual, up) = sent(&mut r).remove(0);
+        assert_eq!(usual, "192.0.2.1:53".parse().unwrap());
+        r.zone_reply(&mut stack, usual, &zone_answer(&up, 3, false), now);
+        assert!(r.waiting.is_empty() && r.zone_ids.is_empty());
+        assert_eq!((r.counters.fallbacks, r.counters.passed_on), (1, 1));
+        assert_eq!(
+            (r.counters.upstream_answers, r.counters.zone_answers),
+            (1, 0)
+        );
+        // silent: the next one, which has an interface that its datagrams'
+        // sender doesn't show
+        ask(&mut stack, &mut r, 4001, "example.com");
+        assert_eq!(sent(&mut r).remove(0).0, usual);
+        r.expire(&mut stack, now + USUAL_TRY + Duration::from_secs(1));
+        let (second, up) = sent(&mut r).remove(0);
+        assert_eq!(second, scoped.into());
+        r.zone_reply(&mut stack, sender(second), &zone_answer(&up, 0, false), now);
+        assert!(r.waiting.is_empty());
+        assert_eq!(r.counters.silent, 0);
+        // another network, with fewer servers: the waiting query asks there
+        ask(&mut stack, &mut r, 4002, "example.com");
+        assert_eq!(sent(&mut r).remove(0).0, scoped.into());
+        let new: SocketAddr = "198.51.100.1:53".parse().unwrap();
+        r.new_usual(&mut stack, vec![new], now);
+        assert_eq!(sent(&mut r).remove(0).0, new);
+        // and none
+        r.new_usual(&mut stack, vec![], now);
+        assert!(r.waiting.is_empty());
+        assert_eq!(r.counters.servfail, 1);
+        // the app isn't asked
+        assert!(upstream.queries.try_recv().is_err());
+        // no zone's server is one of these
+        assert_eq!(r.status().zones.len(), 1);
+    }
+
+    #[test]
+    fn usual_servers_never_ask_us() {
+        let servers = [
+            "192.0.2.1:53",
+            "100.100.100.53:53",
+            "[fd98:fb49:5e44::53]:53",
+            "127.0.0.53:53",
+        ]
+        .map(|s| s.parse().unwrap());
+        assert_eq!(usual_servers(&servers), [servers[0]]);
     }
 
     #[test]

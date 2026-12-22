@@ -32,6 +32,8 @@ pub mod api;
 // privilege separation (not on Android and iOS, where the app is the parent)
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod channel;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod dns;
 pub mod event;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod firewall;

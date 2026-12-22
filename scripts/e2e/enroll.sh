@@ -58,6 +58,12 @@ DIR=$(dirname "$(realpath "$0")")
 SCENARIO=${SCENARIO:-basic}
 WORK=$(mktemp -d)
 cd "$WORK"
+# never the host's systemd-resolved
+export PATH="$DIR/fake:$PATH" RESOLVECTL_LOG="$WORK/resolvectl.log"
+# whether zones can be used here: as Weft sees it, from the host's files
+RESOLVED=
+[ "$(grep '^nameserver' /etc/resolv.conf)" = "nameserver 127.0.0.53" ] &&
+  [ -e /run/systemd/resolve/resolv.conf ] && RESOLVED=1
 FAILED=
 fail() { echo "FAIL: $*"; FAILED=1; }
 
@@ -444,13 +450,20 @@ if [ "$SCENARIO" = expired ]; then
   grep -q "stopping" dev-first.log || fail "the first start didn't stop"
 fi
 
+if [ "$SCENARIO" = builtin ] && [ -n "$RESOLVED" ]; then
+  # --yes accepted the zone; here, it waits until the device runs
+  grep -q '^accepted_zones = \["internal"\]' "$DEVSTATE/accepted.toml" ||
+    fail "weft enroll --yes didn't accept the zone: $(cat "$DEVSTATE/accepted.toml")"
+  sed -i '/^accepted_zones/d' "$DEVSTATE/accepted.toml"
+fi
+
 # not through inb: $! has to be the node, not a subshell; a proxy in the
 # environment (port 9: nothing there) must make no difference
 nsenter -t $BPID -n -- env HTTPS_PROXY=http://10.9.0.1:9 "$BIN" run $DEVCONF 2>dev.log &
 DEV=$!
 DEV2=
 if [ -n "$BUILTIN" ]; then
-  nsenter -t $CPID -n -- "$BIN" run --config dev2.toml 2>dev2.log &
+  nsenter -t $CPID -n -- env RESOLVECTL_LOG= "$BIN" run --config dev2.toml 2>dev2.log &
   DEV2=$!
 fi
 sleep 1
@@ -588,11 +601,35 @@ case $SCENARIO in
     inb ip route show | grep -q 10.77.0.0/16 || fail "the accepted route isn't on the device"
     inb python3 -I "$DIR/echo.py" tcp 10.77.0.5 7 | grep -q "ok" ||
       fail "no TCP through the route accepted again"
-    # the zone: decided on by name like the route, but not used on Linux yet
-    "$BIN" status $DEVAPI | grep -q "internal via fd00::1: left out" ||
-      fail "the zone isn't listed: $("$BIN" status $DEVAPI)"
-    "$BIN" accept internal $DEVAPI | grep -q "accepted internal, but it's left out" ||
-      fail "accepting the zone"
+    # the zone: decided on by name like the route. Undecided at the start
+    # (see above), so the resolver has to be there for it already
+    if [ -z "$RESOLVED" ]; then
+      "$BIN" status $DEVAPI | grep -q "internal via fd00::1: left out" ||
+        fail "the zone isn't listed: $("$BIN" status $DEVAPI)"
+      "$BIN" accept internal $DEVAPI | grep -q "accepted internal, but it's left out" ||
+        fail "accepting the zone"
+    else
+      "$BIN" status $DEVAPI | grep -q "internal via fd00::1: not used until accepted" ||
+        fail "the zone doesn't wait: $("$BIN" status $DEVAPI)"
+      [ ! -e resolvectl.log ] || fail "zones before one was accepted: $(cat resolvectl.log)"
+      for i in 1 2; do
+        rm -f resolvectl.log
+        "$BIN" accept internal $DEVAPI >/dev/null || fail "accepting the zone"
+        "$BIN" status $DEVAPI | grep -q "internal via fd00::1: used" ||
+          fail "the zone isn't used: $("$BIN" status $DEVAPI)"
+        grep -q "^domain .* ~internal$" resolvectl.log && grep -q "^dns .*fd98:fb49:5e44::53" resolvectl.log ||
+          fail "the system doesn't know of the zone: $(cat resolvectl.log)"
+        for how in "fd98:fb49:5e44::53" "100.100.100.53" "--tcp fd98:fb49:5e44::53"; do
+          # shellcheck disable=SC2086
+          GOT=$(inb python3 -I "$DIR/dnsq.py" --aaaa $how laptop.internal || true)
+          [ "$GOT" = fd00::3 ] || fail "laptop.internal from Weft's resolver ($how) is \"$GOT\""
+        done
+        [ $i = 2 ] && break
+        "$BIN" reject internal $DEVAPI >/dev/null
+        grep -q "^revert " resolvectl.log || fail "the rejected zone stays: $(cat resolvectl.log)"
+        inb ip route show table all | grep -q 100.100.100.53 && fail "the resolver's route stays"
+      done
+    fi
     grep -q '^accepted_zones = \["internal"\]' "$DEVSTATE/accepted.toml" ||
       fail "the zone's decision isn't stored: $(cat "$DEVSTATE/accepted.toml")"
     "$BIN" accept corp.example $DEVAPI 2>/dev/null && fail "accepted a zone that isn't offered"
@@ -646,7 +683,7 @@ case $SCENARIO in
     # the devices' tunnels to it are gone with the old certificate's
     # handshakes: new ones, through the lighthouse again
     kill $DEV2; wait $DEV2 2>/dev/null || true
-    nsenter -t $CPID -n -- "$BIN" run --config dev2.toml 2>>dev2.log &
+    nsenter -t $CPID -n -- env RESOLVECTL_LOG= "$BIN" run --config dev2.toml 2>>dev2.log &
     DEV2=$!
     sleep 2
     pings "after the lighthouse's renewal"

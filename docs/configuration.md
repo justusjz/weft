@@ -433,7 +433,8 @@ network's; default routes from the network aren't taken yet (except on Android a
 DNS zones work the same way: the network may have DNS servers of its own for names like those in
 `internal` (see "Split DNS" in [enrollment.md](enrollment.md)), and a device only sends them its
 queries once its user accepted the zone, with `weft accept internal`. So far, zones are only used
-on Android and iOS, where Weft's resolver runs.
+where Weft's resolver runs: on Android and iOS, and on Linux with `systemd-resolved` (see "DNS
+Resolver"). Only one network per machine can use zones.
 
 #### Machines
 
@@ -466,6 +467,8 @@ take `--network` too. Without it (or
 `--config`, `--local-api`), they talk to the one node running, and with several running, ask
 which.
 
+Only one of a machine's networks can have DNS zones for now, see "On Linux" under "DNS Resolver".
+
 To move an enrolled network from `/etc/weft` and the old state directory into a directory of its
 own (not needed: both keep working), e.g. `home`:
 
@@ -487,7 +490,7 @@ way, its files with it, or stay in `/etc/weft`.
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `dns_servers` | the `nameserver`s in `/etc/resolv.conf` | DNS servers for host names in `[hosts]`: IP addresses, with port 53 unless given (`"192.0.2.53"`, `"[2001:db8::53]:5353"`). Changes need a restart |
-| `resolver` in `[dns]` | `false` | Be the system's DNS resolver (Android and iOS only so far; see "DNS Resolver"). Changes need a restart |
+| `resolver` in `[dns]` | `false` | Run Weft's DNS resolver, for the whole system (Android) or the zones (iOS, and Linux with `systemd-resolved`); see "DNS Resolver". An enrolled node's accepted zones turn it on. Changes need a restart, except turning it off, and on again, on Linux |
 | `zone` in `[dns.serve]` | none | Lighthouses only: answer peers' DNS queries for the nodes' hostnames, which end in this zone (e.g. `"internal"`); see "Names for Nodes". A reload changes the zone; adding or removing `[dns.serve]` needs a restart |
 | `[[dns.forward]]` | none | Zones with servers of their own: `zones`, `servers` (IP addresses), `fallback` (default `true`); see "Split DNS". A reload applies changes to the running resolver: queries waiting for a zone's server start over under the new zones |
 | `[hosts]` | none | Fixed underlay addresses of peers, by any of their addresses (see below): IP addresses or host names, each with a port: `"fd00::2" = ["198.51.100.7:4242", "[2001:db8::7]:4242", "weft.example.org:4242"]`. All addresses of a peer are tried at once |
@@ -533,8 +536,9 @@ tamper with the traffic could anyway.
 
 ### DNS Resolver
 
-With `resolver = true` in `[dns]`, Weft becomes the system's DNS resolver (only on Android and
-iOS so far, and off by default):
+With `resolver = true` in `[dns]`, Weft runs a DNS resolver for the system: on Android for all
+names, on iOS and Linux only for those in zones with servers of their own (see "Split DNS"). It
+doesn't run on Windows, macOS and FreeBSD yet:
 
 ```toml
 [dns]
@@ -543,14 +547,14 @@ resolver = true
 
 The resolver has fixed addresses outside the overlay: `fd98:fb49:5e44::53` (from a unique local
 prefix of its own) and `100.100.100.53`, only for the families the certificate has addresses
-of, since applications need an address of the family to reach it. Android gets them as the
-VPN's DNS servers, routed into the TUN device, and every application that goes through the VPN
-sends its queries there. Weft takes these packets out before routing, so an overlay network or
+of, since applications need an address of the family to reach it. They are routed into the TUN
+device, and the system gets them as DNS servers. On Android, every application that goes through
+the VPN sends its queries there. Weft takes these packets out before routing, so an overlay network or
 a route (other than a default route) that covers one of the addresses is an error.
 
-So far, the resolver forwards every query to the resolvers of the network the phone is on (on
-Android through `DnsResolver.rawQuery`, which also uses that network's Private DNS), and its
-answer goes back as it came (iOS differs, see below). Queries come over UDP or TCP; over UDP, an answer too large for
+Outside the zones, the resolver forwards every query to the resolvers of the network the device
+is on (on Android through `DnsResolver.rawQuery`, which also uses that network's Private DNS), and its
+answer goes back as it came (iOS and Linux differ, see below). Queries come over UDP or TCP; over UDP, an answer too large for
 the application (512 bytes, or what it offers with EDNS, up to 1232) comes back truncated,
 without records, for it to ask again over TCP. The resolver takes up to 64 TCP connections at
 once, with up to 16 queries each waiting for answers, and closes a connection after 10 seconds
@@ -565,6 +569,36 @@ Without such zones, `resolver = true` does nothing there. What a zone's servers 
 network's interface; Weft composes the answer from the records it gives, so that a negative answer
 comes without the zone's SOA record, and for some names that don't exist it says "no records"
 instead.
+
+#### On Linux
+
+On Linux, Weft doesn't become the system's DNS server: it gives `systemd-resolved` the zones and
+the resolver's addresses, for its own network interface (with `resolvectl`). `systemd-resolved`
+then sends the queries for the zones' names to Weft and all others where it did before, so Weft
+sees nothing else, and other names keep working if Weft doesn't. Without zones, nothing is set up.
+The settings belong to the interface: when Weft stops, or crashes, they're gone with it.
+
+This needs a system whose programs ask `systemd-resolved`: the only `nameserver` in
+`/etc/resolv.conf` is `127.0.0.53`, as on Ubuntu and Fedora. Elsewhere, `weft status` lists the
+network's zones as left out, with the reason, and a configuration with `resolver = true` is
+refused. Containers usually don't have it either.
+
+What a zone's servers don't know (`fallback`), Weft asks the DNS servers of the system's networks,
+which it reads from `/run/systemd/resolve/resolv.conf` (or `dns_servers`, if set): not
+`systemd-resolved`, which would ask Weft again. While there are zones, it looks every 5 seconds
+whether these servers changed, e.g. because a laptop moved to another network (with
+`sandbox = false`, only on a reload). It asks them with plain DNS, also where `systemd-resolved`
+uses DNS over TLS. DNSSEC is off for the interface, since a zone that only exists in the network
+has no signatures that lead to the DNS root; other names aren't affected.
+
+**Only one network per machine can have zones for now.** The resolver's addresses are the same
+in every Weft network, so when a machine runs several networks, only the one that starts first
+gets its zones. The other one logs an error that says so, and works without its zones. To choose,
+turn the zones of the others off, with `weft reject` or by removing their `[[dns.forward]]`, and
+then reload the one that should have them (`weft reload --network <name>`).
+
+An enrolled node has its resolver ready from the start, so that zones accepted later work at once.
+In a configuration without an enrollment, setting `resolver = true` needs a restart.
 
 #### Split DNS
 
@@ -613,11 +647,12 @@ this, Weft reserves ports on that address (one for UDP, 64 for TCP, which limits
 TCP to 64 at once, each port free again 10 seconds after its connection), so that no
 application gets them, and takes the replies to them out of the tunnels. Replies split into
 IPv4 fragments aren't taken: their servers seem silent. Other servers are asked from Weft's
-own sockets, which use the underlying network (the app is excluded from its own VPN).
+own sockets, which use the underlying network (the app is excluded from its own VPN; on Linux, the
+system's routes decide).
 
 A reload applies changes to the zones and their servers to the running resolver: the queries
 waiting for a zone's server start over under the new zones, and late replies to them from the
-old servers are dropped. Turning the resolver on or off needs a restart.
+old servers are dropped. Turning the resolver on or off needs a restart (on Linux, see above).
 
 ### Names for Nodes
 

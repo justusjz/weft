@@ -78,6 +78,9 @@ pub enum ToNode {
     /// The answer to `ToParent::Open`: on success, the socket comes with
     /// it.
     Opened { id: u64, result: Result<(), String> },
+    /// The DNS servers of the system's networks are others now (see
+    /// `system_dns`).
+    UsualServers(Vec<SocketAddr>),
 }
 
 /// The sockets the gateway proxy asks for (see `ToParent::Open`).
@@ -119,6 +122,8 @@ pub enum Requester {
     WebSocket,
     /// The enrollment thread: a connection to the enrollment server.
     Enrollment,
+    /// The DNS resolver: a connection to a DNS server.
+    Resolver,
 }
 
 impl Requester {
@@ -126,6 +131,7 @@ impl Requester {
         match self {
             Requester::WebSocket => "websocket",
             Requester::Enrollment => "enrollment",
+            Requester::Resolver => "resolver",
         }
     }
 
@@ -133,6 +139,7 @@ impl Requester {
         match value.as_text()? {
             "websocket" => Some(Requester::WebSocket),
             "enrollment" => Some(Requester::Enrollment),
+            "resolver" => Some(Requester::Resolver),
             _ => None,
         }
     }
@@ -203,6 +210,8 @@ pub struct Loaded {
     pub config: Secret,
     /// Each file's text, by its path as the configuration has it.
     pub files: Vec<(PathBuf, Secret)>,
+    /// `Config::no_resolver`.
+    pub no_resolver: Option<String>,
     pub system: SystemInfo,
 }
 
@@ -220,6 +229,7 @@ impl Loaded {
         let text = files::read_secret(path)?;
         let mut config = Config::parse(&text).map_err(context)?;
         before_files(&config)?;
+        config.no_resolver = super::resolver::check().err();
         config.finish_renewal();
         config.warn_exposed_secrets();
         let mut read = Vec::new();
@@ -232,6 +242,7 @@ impl Loaded {
         let loaded = Loaded {
             config: Secret(text),
             files: read,
+            no_resolver: config.no_resolver.clone(),
             system,
         };
         Ok((loaded, config))
@@ -240,6 +251,7 @@ impl Loaded {
     /// The node's side: the configuration, with the files' texts from here.
     pub fn config(&self) -> io::Result<Config> {
         let mut config = Config::parse(&self.config.0).map_err(invalid)?;
+        config.no_resolver.clone_from(&self.no_resolver);
         config.read_files(|path| {
             self.files
                 .iter()
@@ -258,7 +270,7 @@ impl Loaded {
 
 /// The TCP ports the node may connect to (see `ToParent::Connect`): its
 /// WebSocket URLs' (or their proxy's), and an enrolled node's enrollment
-/// server's (or the proxy's).
+/// server's (or the proxy's), and with its resolver, DNS servers'.
 pub fn tcp_ports(config: &Config) -> Vec<u16> {
     use crate::node::config::HostAddr;
     let mut ports = config.websocket_ports();
@@ -271,6 +283,10 @@ pub fn tcp_ports(config: &Config) -> Vec<u16> {
                 .map(|(_, port)| port),
         };
         ports.extend(port);
+    }
+    if config.runs_resolver() {
+        ports.push(53);
+        ports.extend(config.dns_servers.iter().map(SocketAddr::port));
     }
     ports.sort_unstable();
     ports.dedup();
@@ -309,6 +325,15 @@ fn message<'a>(kind: &'a str, fields: impl IntoIterator<Item = (&'a str, Value<'
 /// The `error` field for `result`: none for success.
 fn error_field(result: &Result<(), String>) -> Option<(&str, Value<'_>)> {
     result.as_ref().err().map(|e| ("error", e.as_str().into()))
+}
+
+fn addresses(addresses: &[SocketAddr]) -> Value<'_> {
+    Value::Array(addresses.iter().map(|a| a.to_string().into()).collect())
+}
+
+fn addresses_from(value: &Value) -> Option<Vec<SocketAddr>> {
+    let addresses = value.as_array()?.iter();
+    addresses.map(|a| a.as_text()?.parse().ok()).collect()
 }
 
 fn result_from(fields: Fields) -> Option<Result<(), String>> {
@@ -355,6 +380,9 @@ impl Message for ToNode {
                     .into_iter()
                     .chain(error_field(result)),
             ),
+            ToNode::UsualServers(servers) => {
+                message("usual_servers", [("servers", addresses(servers))])
+            }
         })
     }
 
@@ -407,6 +435,10 @@ impl Message for ToNode {
                     id: f.get("id")?.as_uint()?,
                     result: result_from(f)?,
                 }
+            }
+            "usual_servers" => {
+                let f = strict(value, &["type", "servers"])?;
+                ToNode::UsualServers(addresses_from(f.get("servers")?)?)
             }
             _ => return None,
         })
@@ -531,27 +563,24 @@ impl Loaded {
                 Ok(Value::Array(vec![path.into(), text.0.as_str().into()]))
             })
             .collect::<io::Result<_>>()?;
-        let dns_servers = self
-            .system
-            .dns_servers
-            .iter()
-            .map(|a| a.to_string().into())
-            .collect();
-        Ok(Value::map([
+        let system = Value::map([
+            ("dns_servers", addresses(&self.system.dns_servers)),
+            ("hosts", self.system.hosts.as_str().into()),
+            ("usual_servers", addresses(&self.system.usual_servers)),
+        ]);
+        let no_resolver = self.no_resolver.as_deref();
+        let fields = [
             ("config", self.config.0.as_str().into()),
             ("files", Value::Array(files)),
-            (
-                "system",
-                Value::map([
-                    ("dns_servers", Value::Array(dns_servers)),
-                    ("hosts", self.system.hosts.as_str().into()),
-                ]),
-            ),
-        ]))
+            ("system", system),
+        ];
+        Ok(Value::map(fields.into_iter().chain(
+            no_resolver.map(|reason| ("no_resolver", reason.into())),
+        )))
     }
 
     fn from_value(value: &Value) -> Option<Loaded> {
-        let f = strict(value, &["config", "files", "system"])?;
+        let f = strict(value, &["config", "files", "system", "no_resolver"])?;
         let files = f
             .get("files")?
             .as_array()?
@@ -561,18 +590,19 @@ impl Loaded {
                 _ => None,
             })
             .collect::<Option<_>>()?;
-        let system = strict(f.get("system")?, &["dns_servers", "hosts"])?;
+        let system = strict(f.get("system")?, &["dns_servers", "hosts", "usual_servers"])?;
+        let no_resolver = match f.get("no_resolver") {
+            None => None,
+            Some(reason) => Some(reason.as_text()?.to_owned()),
+        };
         Some(Loaded {
             config: Secret::from(f.get("config")?)?,
             files,
+            no_resolver,
             system: SystemInfo {
-                dns_servers: system
-                    .get("dns_servers")?
-                    .as_array()?
-                    .iter()
-                    .map(|a| a.as_text()?.parse::<SocketAddr>().ok())
-                    .collect::<Option<_>>()?,
+                dns_servers: addresses_from(system.get("dns_servers")?)?,
                 hosts: system.get("hosts")?.as_text()?.to_owned(),
+                usual_servers: addresses_from(system.get("usual_servers")?)?,
             },
         })
     }
@@ -662,7 +692,9 @@ mod tests {
             system: SystemInfo {
                 dns_servers: vec!["192.0.2.53:53".parse().unwrap()],
                 hosts: "192.0.2.1 example\n".into(),
+                usual_servers: vec!["[fe80::1%3]:53".parse().unwrap()],
             },
+            no_resolver: Some("no DNS".into()),
         }
     }
 
@@ -695,6 +727,11 @@ mod tests {
         assert_eq!(start.tun.name, "weft");
         assert_eq!(start.loaded.files[1].1.0.as_str(), "text of a.key");
         assert_eq!(start.loaded.system.hosts, "192.0.2.1 example\n");
+        assert_eq!(
+            start.loaded.system.usual_servers,
+            loaded().system.usual_servers
+        );
+        assert_eq!(start.loaded.no_resolver.as_deref(), Some("no DNS"));
 
         for message in [
             ToParent::Started,
@@ -756,6 +793,11 @@ mod tests {
                 id: u64::MAX,
                 addr: "192.0.2.1:8443".parse().unwrap(),
             },
+            ToParent::Connect {
+                requester: Requester::Resolver,
+                id: 8,
+                addr: "192.0.2.53:53".parse().unwrap(),
+            },
             ToParent::Open {
                 id: 9,
                 kind: SocketKind::Tcp,
@@ -802,6 +844,7 @@ mod tests {
                 id: 10,
                 result: Err("not served".into()),
             },
+            ToNode::UsualServers(vec!["192.0.2.53:53".parse().unwrap()]),
         ] {
             let bytes = encode(&message).unwrap();
             let again = encode(&decode::<ToNode>(&bytes).unwrap()).unwrap();

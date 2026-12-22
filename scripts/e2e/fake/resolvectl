@@ -1,0 +1,5 @@
+#!/bin/sh
+# For the tests that run in namespaces but with the host's files: a node
+# there must not set up the host's systemd-resolved. Only notes what it was
+# asked for, in $RESOLVECTL_LOG. resolved.sh has the real one.
+echo "$*" >> "${RESOLVECTL_LOG:-/dev/null}"

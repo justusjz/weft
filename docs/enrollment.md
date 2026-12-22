@@ -354,15 +354,16 @@ its key, keeps the bundle to show why, and stops polling.
 ### Split DNS
 
 A bundle's `dns.forward` adds zones to the device's own `[[dns.forward]]` (see "Split DNS" in
-[configuration.md](configuration.md)), and turns Weft's resolver on for them; so far only on
-Android and iOS, where the resolver runs, and other devices ignore them. What it uses is the device's
+[configuration.md](configuration.md)), and turns Weft's resolver on for them, where it runs: so
+far on Android and iOS, and on Linux with `systemd-resolved`. Other devices ignore them. What it uses is the device's
 own decision, as with routes: it asks its user first, and uses only the zones the user accepted.
 Its own zones win over the bundle's, and whatever the user decides, it leaves out an entry whose
 server is one of its own addresses or is in the overlay without an address of its family, what goes beyond the limits together with its own zones, and all of them if an
 overlay network or route covers the resolver's addresses. These aren't reasons to refuse the
 bundle, which would hold back the rest, renewals included. A renewed bundle's zones replace
 the old ones in the running resolver; when that, or a decision, turns
-the resolver on or off, the app sets the VPN up anew.
+the resolver on or off, the app sets the VPN up anew (on Linux, nothing restarts). A device in
+several networks can use the zones of only one of them for now (see "DNS Resolver" there).
 
 The reference server uses this for the devices' own names, too: it adds its network's zone
 (`internal`), with its lighthouses as the servers (see "Names" in

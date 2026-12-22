@@ -227,8 +227,10 @@ pub fn overview(status: &Status, now: u64, earlier: Option<&Earlier>) -> String 
             "dropped:     {received} received, {sent} sent packets (see `weft status counters`)"
         );
     }
-    if let Some(dns) = &status.dns {
-        let zones: usize = dns.zones.iter().map(|z| z.zones.len()).sum();
+    // without zones, an enrolled node's only waits for some
+    let zones = status.dns.iter().flat_map(|dns| &dns.zones);
+    let zones: usize = zones.map(|z| z.zones.len()).sum();
+    if zones > 0 {
         let _ = writeln!(
             out,
             "dns:         resolver, {zones} zone{} (see `weft status dns`)",
@@ -584,7 +586,7 @@ pub fn dns(status: &Status) -> String {
     };
     let mut out = String::new();
     if dns.zones.is_empty() {
-        out.push_str("no zones: every query goes to the underlying network's resolvers\n");
+        out.push_str("no zones with servers of their own\n");
     } else {
         let mut rows = vec![vec![
             "ZONES".to_string(),

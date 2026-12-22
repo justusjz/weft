@@ -143,6 +143,11 @@ fn run_node() -> io::Result<()> {
         &link,
         Requester::WebSocket,
     )));
+    #[cfg(unix)]
+    prepared.set_resolver_connector(crate::util::connector::Connector::Broker(ask_parent(
+        &link,
+        Requester::Resolver,
+    )));
     #[cfg(target_os = "linux")]
     prepared.set_gateway_open(ask_parent_open(&link));
     // before any thread starts, so that they all inherit it
@@ -465,6 +470,7 @@ fn serve(
                 let (id, socket) = connected(id, result, fds);
                 match requester {
                     Requester::WebSocket => node.connected(id, socket),
+                    Requester::Resolver => node.resolver_connected(id, socket),
                     Requester::Enrollment => {
                         if let Some(enrollment) = enrollment {
                             let _ = enrollment.try_send((id, socket));
@@ -485,6 +491,7 @@ fn serve(
                 #[cfg(not(target_os = "linux"))]
                 let _ = (id, result);
             }
+            ToNode::UsualServers(servers) => node.usual_servers(servers),
             ToNode::Stop => {
                 node.stop();
                 return;

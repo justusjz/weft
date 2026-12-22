@@ -17,7 +17,7 @@ use std::{
 use crossbeam_channel::{Receiver, Sender, bounded};
 
 use super::{
-    SystemInfo, dns, dns_client, invalid, load_identity, resolver, settings,
+    SystemInfo, dns, dns_client, dns_servers, invalid, load_identity, resolver, settings,
     warn_overlapping_routes,
 };
 use crate::{
@@ -118,18 +118,20 @@ pub fn zones(config: &Config) -> Vec<String> {
 }
 
 /// With `[dns] resolver`, the resolver's addresses for our `addresses`
-/// (see `node::resolver`); an error where it can't run (only on Android
-/// and iOS so far).
+/// (see `node::resolver`); an error where it can't run. Without it, but
+/// where the resolver runs anyway (see `Config::runs_resolver`), none if it
+/// can't.
 fn resolver_addresses(config: &Config, addresses: &[Prefix]) -> io::Result<Vec<std::net::IpAddr>> {
-    if !config.dns.resolver {
+    if !config.runs_resolver() {
         return Ok(Vec::new());
     }
-    if !resolver::SUPPORTED {
-        return Err(invalid(
-            "[dns] resolver is only supported on Android and iOS so far",
-        ));
-    }
     let routes: Vec<Prefix> = config.routes.iter().map(|r| r.prefix).collect();
+    if !config.dns.resolver {
+        return Ok(resolver::addresses(addresses, &routes).unwrap_or_default());
+    }
+    if let Some(reason) = &config.no_resolver {
+        return Err(invalid(format!("[dns] resolver can't be used: {reason}")));
+    }
     resolver::overlay_servers(&config.dns.forward, addresses, &routes).map_err(invalid)?;
     resolver::addresses(addresses, &routes).map_err(invalid)
 }
@@ -172,6 +174,13 @@ pub struct Prepared {
     /// upstream (see `Node::upstream`).
     resolver: Vec<std::net::IpAddr>,
     upstream: Option<(resolver::Asking, resolver::Upstream)>,
+    /// The underlying network's DNS servers, if the resolver asks them
+    /// itself instead of its upstream, later ones, and who opens its TCP
+    /// connections (see `resolver::Own`).
+    usual_servers: Option<Vec<SocketAddr>>,
+    new_servers: (Sender<Vec<SocketAddr>>, Receiver<Vec<SocketAddr>>),
+    resolver_connector: Connector,
+    resolver_connected: (Sender<Connected>, Receiver<Connected>),
     /// New zones for the resolver, on a reload (see `Node::reload`).
     zones: (Sender<resolver::Zones>, Receiver<resolver::Zones>),
     /// Requests for the resolver's status (see `Node::status`).
@@ -365,6 +374,9 @@ impl Prepared {
             false => resolver::overlay_servers(&config.dns.forward, addresses, &routes)
                 .map_err(invalid)?,
         };
+        // in the apps, the app asks the system
+        let usual_servers = cfg!(not(any(target_os = "android", target_os = "ios")))
+            .then(|| resolver::usual_servers(&dns_servers(&config, &system.usual_servers)));
         let sources = match resolver.is_empty() {
             true => Vec::new(),
             false => resolver::overlay_sources(addresses),
@@ -390,6 +402,10 @@ impl Prepared {
             dns_replies,
             dns_replies_tx,
             upstream: (!resolver.is_empty()).then(resolver::upstream),
+            usual_servers,
+            new_servers: bounded(resolver::ZONES_QUEUE),
+            resolver_connector: Connector::Direct,
+            resolver_connected: bounded(resolver::MAX_WAITING),
             zones: bounded(resolver::ZONES_QUEUE),
             dns_status: bounded(1),
             zone_sockets,
@@ -416,6 +432,12 @@ impl Prepared {
         self.connector = connector;
     }
 
+    /// Have `connector` open the DNS resolver's TCP connections: see
+    /// `Node::resolver_connected` for its answers.
+    pub fn set_resolver_connector(&mut self, connector: Connector) {
+        self.resolver_connector = connector;
+    }
+
     /// Have `open` open the gateway proxy's sockets (the parent's, in the
     /// sandbox): see `Node::gateway_opened` for its answers.
     #[cfg(target_os = "linux")]
@@ -433,6 +455,11 @@ impl Prepared {
     /// The TUN device's name.
     pub fn tun_name(&self) -> &str {
         &self.tun_name
+    }
+
+    /// Our addresses, from the certificate.
+    pub fn addresses(&self) -> &[Prefix] {
+        &self.identity.certificate.tbs().addresses
     }
 
     /// The configuration the node runs with.
@@ -477,6 +504,8 @@ impl Prepared {
             gateway_answers: self.gateway.as_ref().map(|g| g.answers.clone()),
             upstream: self.upstream.as_ref().map(|(_, upstream)| upstream.clone()),
             zones: self.upstream.is_some().then(|| self.zones.0.clone()),
+            new_servers: self.new_servers.0.clone(),
+            resolver_connected: self.resolver_connected.0.clone(),
             dns_status: self.upstream.is_some().then(|| self.dns_status.0.clone()),
             websocket_connected,
             config: self.config.clone(),
@@ -515,6 +544,10 @@ impl Prepared {
             dns_replies_tx,
             resolver,
             upstream,
+            usual_servers,
+            new_servers: (_, new_servers),
+            resolver_connector,
+            resolver_connected: (_, resolver_connected),
             zones: (_, new_zones),
             dns_status: (_, dns_status),
             zone_sockets,
@@ -939,6 +972,12 @@ impl Prepared {
                                 mtu,
                             )
                         });
+                    let own = resolver::Own {
+                        servers: usual_servers,
+                        new_servers,
+                        connector: resolver_connector,
+                        connected: resolver_connected,
+                    };
                     thread::Builder::new()
                         .name("resolver".into())
                         .spawn_scoped(scope, move || {
@@ -952,6 +991,7 @@ impl Prepared {
                                 new_zones,
                                 zone_sockets,
                                 zone_rx,
+                                own,
                                 overlay,
                                 dns_status,
                                 quit,
@@ -1064,6 +1104,10 @@ pub struct Node {
     upstream: Option<resolver::Upstream>,
     /// With `[dns] resolver`: where new zones go, on a reload.
     zones: Option<Sender<resolver::Zones>>,
+    /// Where the resolver learns of other DNS servers, and the answers to
+    /// its requests for connections go.
+    new_servers: Sender<Vec<SocketAddr>>,
+    resolver_connected: Sender<Connected>,
     /// With `[dns] resolver`: where requests for its status go.
     dns_status: Option<Sender<Sender<DnsStatus>>>,
 }
@@ -1087,6 +1131,21 @@ impl Node {
             && connected.tx.try_send((id, result)).is_ok()
         {
             connected.doorbell.ring();
+        }
+    }
+
+    /// The answer to the DNS resolver's request for connection `id` (see
+    /// `Prepared::set_resolver_connector`).
+    pub fn resolver_connected(&self, id: u64, result: io::Result<std::net::TcpStream>) {
+        let _ = self.resolver_connected.try_send((id, result));
+    }
+
+    /// The system's networks have other DNS servers now: the resolver asks
+    /// those for what the zones' servers don't know, unless `dns_servers`
+    /// says which.
+    pub fn usual_servers(&self, servers: Vec<SocketAddr>) {
+        if self.config.dns_servers.is_empty() {
+            let _ = self.new_servers.try_send(resolver::usual_servers(&servers));
         }
     }
 
@@ -1120,10 +1179,10 @@ impl Node {
         let identity = load_identity(&config)?;
         warn_overlapping_routes(&config, &identity.certificate.tbs().addresses);
         resolver_addresses(&config, &identity.certificate.tbs().addresses)?;
-        // the resolver takes new zones right away (turning it on or off
-        // needs a restart)
+        // the resolver takes new zones right away (starting it needs a
+        // restart, and in the apps, turning it off, too)
         let zones = match &self.zones {
-            Some(tx) if config.dns.resolver => {
+            Some(tx) if config.dns.resolver || !self.fixed_device => {
                 let routes: Vec<Prefix> = config.routes.iter().map(|r| r.prefix).collect();
                 let forwards = config.dns.forward.clone();
                 let overlay_servers =
@@ -1165,7 +1224,10 @@ impl Node {
             ("dns_servers", config.dns_servers != running.dns_servers),
             (
                 "[dns] resolver",
-                config.dns.resolver != running.dns.resolver,
+                match self.fixed_device {
+                    true => config.dns.resolver != running.dns.resolver,
+                    false => config.dns.resolver && self.zones.is_none(),
+                },
             ),
             (
                 "[dns.serve]",
@@ -1420,18 +1482,15 @@ mod tests {
                 dns: vec![],
             }
         );
-        // the resolver: only on Android and iOS so far
-        let resolver = inspect(&config(&ca_key, &ca, 2, "[dns]\nresolver = true\n"));
-        if cfg!(any(target_os = "android", target_os = "ios")) {
-            assert_eq!(resolver.unwrap().dns, vec![IpAddr::V6(resolver::IPV6)]);
-        } else {
-            assert!(
-                resolver
-                    .unwrap_err()
-                    .to_string()
-                    .contains("only supported on Android")
-            );
-        }
+        // the resolver, where it can run
+        let mut resolver = config(&ca_key, &ca, 2, "[dns]\nresolver = true\n");
+        assert_eq!(
+            inspect(&resolver).unwrap().dns,
+            vec![IpAddr::V6(resolver::IPV6)]
+        );
+        resolver.no_resolver = Some("no DNS".into());
+        let error = inspect(&resolver).unwrap_err().to_string();
+        assert!(error.contains("no DNS"), "{error}");
         // a key that doesn't belong to the certificate
         let other = config(&ca_key, &ca, 3, "");
         let mut broken = config(&ca_key, &ca, 2, "");

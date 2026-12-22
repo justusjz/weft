@@ -93,7 +93,7 @@ impl Blocking {
 
 /// Wait until the non-blocking `socket` connected (or failed), at most
 /// until `deadline`.
-fn wait_connected(socket: &TcpStream, deadline: Instant) -> io::Result<()> {
+pub fn wait_connected(socket: &TcpStream, deadline: Instant) -> io::Result<()> {
     use crate::sys::stream as sys_stream;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());

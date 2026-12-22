@@ -1,6 +1,8 @@
 //! The Linux backend, also for Android.
 
 #[cfg(target_os = "linux")]
+pub mod dns;
+#[cfg(target_os = "linux")]
 pub mod memory;
 #[cfg(target_os = "linux")]
 mod netlink;

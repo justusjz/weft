@@ -69,6 +69,13 @@ pub mod resolver;
 pub mod sandbox;
 #[cfg(target_os = "macos")]
 pub mod seatbelt;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
+pub mod system_dns;
 
 use std::{
     io,
@@ -206,14 +213,27 @@ pub struct SystemInfo {
     pub dns_servers: Vec<SocketAddr>,
     /// The hosts file's text (empty if there is none).
     pub hosts: String,
+    /// For Weft's resolver: the DNS servers of the system's networks (not
+    /// in the apps, which ask the system themselves).
+    pub usual_servers: Vec<SocketAddr>,
 }
 
 impl SystemInfo {
-    /// Read them now, if the configuration has host names (else nothing).
+    /// Read them now, as far as the configuration needs them.
     pub fn read(config: &Config) -> io::Result<SystemInfo> {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let usual_servers = Vec::new();
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let usual_servers = match config.runs_resolver() {
+            true => crate::sys::dns::servers(),
+            false => Vec::new(),
+        };
         let enrollment = config.enrolled.as_ref().is_some_and(|e| e.server_is_name());
         if !config.has_host_names() && !enrollment {
-            return Ok(SystemInfo::default());
+            return Ok(SystemInfo {
+                usual_servers,
+                ..SystemInfo::default()
+            });
         }
         let path = crate::sys::system::hosts_file();
         let hosts = match std::fs::read_to_string(&path) {
@@ -224,6 +244,7 @@ impl SystemInfo {
         Ok(SystemInfo {
             dns_servers: crate::sys::system::dns_servers(),
             hosts,
+            usual_servers,
         })
     }
 }
@@ -244,9 +265,9 @@ pub const WAITING: &str =
     "waiting for a new certificate from the enrollment server: this node's has expired";
 
 /// The DNS servers to ask: the configured ones, or the system's.
-fn dns_servers(config: &Config, system: &SystemInfo) -> Vec<SocketAddr> {
+fn dns_servers(config: &Config, system: &[SocketAddr]) -> Vec<SocketAddr> {
     if config.dns_servers.is_empty() {
-        system.dns_servers.clone()
+        system.to_vec()
     } else {
         config.dns_servers.clone()
     }
@@ -258,7 +279,7 @@ fn dns_servers(config: &Config, system: &SystemInfo) -> Vec<SocketAddr> {
 pub fn enrollment_lookup(config: &Config, system: &SystemInfo) -> Option<dns::Blocking> {
     config.enrolled.as_ref().filter(|e| e.server_is_name())?;
     Some(dns::Blocking::new(
-        dns_servers(config, system),
+        dns_servers(config, &system.dns_servers),
         dns::parse_hosts(&system.hosts),
     ))
 }
@@ -266,7 +287,7 @@ pub fn enrollment_lookup(config: &Config, system: &SystemInfo) -> Option<dns::Bl
 /// The DNS client for host names: the configured servers, or the system's,
 /// and the names in the hosts file.
 fn dns_client(config: &Config, system: &SystemInfo) -> io::Result<dns::Client> {
-    let servers = dns_servers(config, system);
+    let servers = dns_servers(config, &system.dns_servers);
     if servers.is_empty() {
         return Err(invalid(format!(
             "[hosts] has host names, but there are no DNS servers: set dns_servers, or configure \

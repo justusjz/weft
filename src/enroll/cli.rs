@@ -445,10 +445,10 @@ fn first_decisions(
 ) -> io::Result<Option<state::Decisions>> {
     let routes = first_routes(network, yes)?;
     let decisions = first_segments(network, yes, routes)?;
-    // elsewhere, there's nothing to decide on yet
-    match resolver::SUPPORTED {
-        true => first_zones(network, yes, decisions),
-        false => Ok(decisions),
+    // where they can't be used, there's nothing to decide on
+    match resolver::check() {
+        Ok(()) => first_zones(network, yes, decisions),
+        Err(_) => Ok(decisions),
     }
 }
 

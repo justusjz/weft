@@ -228,7 +228,8 @@ broadcast in segments), `hostnames.sh` (a lighthouse's DNS server),
 `machine.sh` (firewall rules and routes from the enrollment server), `reload.sh`, `restart.sh` (clean shutdown) and `names.sh` (host names in
 `[hosts]`) work the same way; `e2e.sh` benchmarks the
 data plane alone (build with `--features insecure-test-mode`). `macos.sh` runs a node on macOS,
-as root (in CI). `freebsd.sh` runs two nodes on FreeBSD, one in a vnet jail, as root; FreeBSD's
+as root (in CI). `freebsd.sh` runs two nodes on FreeBSD, one in a vnet jail, as root; `resolved.sh` tests DNS zones with
+the real `systemd-resolved`, in a container (needs podman). FreeBSD's
 tests run in a VM (`scripts/freebsd-vm.sh`, QEMU with KVM, here and in CI):
 
 ```
@@ -242,8 +243,8 @@ Where Weft is going, roughly; nothing here has a date, and the order may change:
 
 - **More direct connections:** devices in the same local network find each other there, laptops
   move between networks without a pause, and routers open ports by themselves where they can.
-- **DNS everywhere:** Weft's resolver on Linux, Windows, macOS and FreeBSD too, and names for the
-  devices in a network.
+- **DNS everywhere:** Weft's resolver on Linux without `systemd-resolved`, Windows, macOS and
+  FreeBSD too, and in several networks at once.
 - **Gateways:** several for the same network that take over for each other, machines on other
   systems than Linux, and faster forwarding.
 - **Full tunnel on the desktop:** all of a computer's traffic through the network, as the phone

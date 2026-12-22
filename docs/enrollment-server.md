@@ -143,7 +143,7 @@ upgrades so, with no change on the devices.
 | `[[blocked]]` | none | Blocked certificates and keys, as in a node's `[[blocked]]`; the keys of removed devices are added by the server |
 | `[[routes]]` | none | Networks behind the server's own lighthouse or a machine, for the devices: `prefix` (e.g. `"192.168.100.0/24"`), `groups` (the groups whose devices get it; none: every device) and `gateway` (the machine's device ID; none: the lighthouse), at most 32, see "Routes" below |
 | `[[segments]]` | none | Segments devices can be put into: `name` and `forward`, the multicast and broadcast destinations it carries, as in a node's `[segments.<name>]`; at most 16 per segment, see "Segments" below |
-| `[[dns.forward]]` | none | Split DNS for the devices: zones with servers of their own, as in a node's `[[dns.forward]]` (`zones`, `servers`, `fallback`), with its limits; Android and iOS devices turn their resolver on for those their users accept (see "Split DNS" in [enrollment.md](enrollment.md)) |
+| `[[dns.forward]]` | none | Split DNS for the devices: zones with servers of their own, as in a node's `[[dns.forward]]` (`zones`, `servers`, `fallback`), with its limits; devices turn their resolver on for those their users accept, where it runs (Android, iOS, and Linux with `systemd-resolved`) (see "Split DNS" in [enrollment.md](enrollment.md)) |
 | `zone` in `[dns]` | `"internal"` | The DNS zone of the devices' names, see "Names" below; `""` turns names off |
 | `[oidc]` | none | Signing in with an identity provider, see below |
 
@@ -454,9 +454,10 @@ The names are in the certificates (`hostnames`, see "Names for Nodes" in
 [configuration.md](configuration.md)), and the server's own lighthouses answer for the devices
 connected to them. Bundles send the zone's queries to these lighthouses, as with
 `[[dns.forward]]`. If no lighthouse knows a name (e.g. its device is off), the query goes to the
-phone's usual resolvers. As with routes, a device only uses the zone once its user accepted it:
-the apps ask when joining, and when a network they already joined gets a zone. So far only Android and iOS devices use the zone, since Weft's resolver
-only runs there; every device can be reached by its name. A zone the configuration's own
+device's usual resolvers. As with routes, a device only uses the zone once its user accepted it:
+the apps ask when joining, and when a network they already joined gets a zone. So far, Android and iOS devices use the
+zone, and Linux ones with `systemd-resolved`, where `weft enroll` asks; every device can be
+reached by its name. A zone the configuration's own
 `[[dns.forward]]` already has stays as it's configured there, and without a lighthouse of the
 server's, bundles have no zone.
 

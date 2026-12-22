@@ -25,6 +25,7 @@ use super::{
     files,
     instance::{Prepared, Tun},
     invalid, logging,
+    system_dns::SystemDns,
 };
 use crate::{
     enroll::{
@@ -229,6 +230,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     let mut signals = Signals::new()?;
     // everything from the file system the node needs, now
     privsep::parent::secure_enrollment(&config)?;
+    config.no_resolver = super::resolver::check().err();
     config.finish_renewal();
     config.warn_exposed_secrets();
     config.read_files(files::read_secret)?;
@@ -252,17 +254,32 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     let prepared = Prepared::new(config, &system, Tun::Create)?;
     let device = DeviceSettings::new(prepared.tun_name().into(), prepared.config());
     let _firewall = open_firewall(prepared.config(), prepared.port(), prepared.tun_name())?;
+    let mut system_dns = SystemDns::new(
+        prepared.tun_name().into(),
+        prepared.addresses().to_vec(),
+        prepared.config(),
+        system.usual_servers,
+    );
+    if let Err(e) = system_dns.apply(system_dns.wanted(prepared.config())) {
+        log::error!("{e}");
+    }
     let node = prepared.start()?;
     let signals_handle = signals.handle();
     let api_handle = api.handle();
-    // one at a time, whether by signal or the local API
-    let reloading = Mutex::new(());
+    // one at a time, whether by signal or the local API. Without the
+    // sandbox, only a reload notices other DNS servers of the system
+    let reloading = Mutex::new(system_dns);
     let reload_now = || {
-        let _one = reloading.lock().unwrap_or_else(|e| e.into_inner());
+        let mut system_dns = reloading.lock().unwrap_or_else(|e| e.into_inner());
         let reloaded = reload(config_path).and_then(|config| {
             let (level, wanted) = (config.log_level, DeviceSettings::of(&config));
+            let zones = system_dns.wanted(&config);
             node.reload(config)?;
             device.apply(wanted)?;
+            system_dns.apply(zones)?;
+            if let Some(servers) = system_dns.new_servers() {
+                node.usual_servers(servers);
+            }
             Ok(level)
         });
         node.reloaded(reloaded.as_ref().map(|_| ()).map_err(ToString::to_string));
@@ -440,6 +457,7 @@ fn wait_for_certificate(config: &Config) -> io::Result<bool> {
 fn reload(path: &Path) -> io::Result<Config> {
     let mut config = Config::load(path).map_err(invalid)?;
     warn_if_readable(path, &config);
+    config.no_resolver = super::resolver::check().err();
     config.finish_renewal();
     config.warn_exposed_secrets();
     config.read_files(files::read_secret)?;

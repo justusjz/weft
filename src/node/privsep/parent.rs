@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 
 use super::{
     Link, Loaded, MAX_TO_PARENT, Requester, SocketKind, Start, ToNode, ToParent, TunInfo, tcp_ports,
@@ -25,6 +25,7 @@ use crate::{
     node::{
         daemon::{DeviceSettings, open_firewall, protect_memory, warn_if_readable},
         files, load_identity, logging, now,
+        system_dns::SystemDns,
     },
     sys::{
         self,
@@ -57,7 +58,7 @@ fn stop_node(link: &Link, killer: &Killer, gone: &Receiver<()>) {
         if sent.is_err() {
             let _ = link.send(&ToNode::Stop, &[]);
         }
-        if let Err(crossbeam_channel::RecvTimeoutError::Timeout) = gone.recv_timeout(STOP_GRACE) {
+        if let Err(RecvTimeoutError::Timeout) = gone.recv_timeout(STOP_GRACE) {
             log::warn!("the node didn't stop in time: killing it");
             killer.kill();
         }
@@ -129,6 +130,12 @@ pub fn run(config_path: &Path) -> io::Result<()> {
     let device = DeviceSettings::new(tun.name.clone(), &config);
     // as long as we run
     let _firewall = open_firewall(&config, sockets[0].local_addr()?.port(), &tun.name)?;
+    let mut system_dns = SystemDns::new(
+        tun.name.clone(),
+        addresses,
+        &config,
+        loaded.system.usual_servers.clone(),
+    );
     config.forget_files();
 
     let (mut ours, theirs) = Channel::pair()?;
@@ -206,6 +213,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
     let result = thread::scope(|scope| {
         let link = &link;
         let stopping = &stopping;
+        let running = &config;
         let (killer, gone) = (&killer, &gone);
         let spawned = thread::Builder::new()
             .name("signals".into())
@@ -231,8 +239,35 @@ pub fn run(config_path: &Path) -> io::Result<()> {
                 thread::Builder::new()
                     .name("reload".into())
                     .spawn_scoped(scope, move || {
-                        for asked in reloads {
-                            let result = reload(config_path, link, &replies, &device, gateway);
+                        // the network works without that, too
+                        if let Err(e) = system_dns.apply(system_dns.wanted(running)) {
+                            log::error!("{e}");
+                        }
+                        loop {
+                            let asked = match system_dns.next_check() {
+                                Some(after) => reloads.recv_timeout(after),
+                                None => reloads
+                                    .recv()
+                                    .map_err(|_| RecvTimeoutError::Disconnected),
+                            };
+                            let result = match asked {
+                                Ok(_) => reload(
+                                    config_path,
+                                    link,
+                                    &replies,
+                                    &device,
+                                    gateway,
+                                    &mut system_dns,
+                                ),
+                                Err(RecvTimeoutError::Timeout) => Ok(()),
+                                Err(RecvTimeoutError::Disconnected) => return,
+                            };
+                            if let Some(servers) = system_dns.new_servers() {
+                                let _ = link.send(&ToNode::UsualServers(servers), &[]);
+                            }
+                            let Ok(asked) = asked else {
+                                continue;
+                            };
                             if let Err(e) = &result {
                                 log::error!(error:% = e; "reload failed, keeping the current configuration");
                             }
@@ -675,6 +710,7 @@ fn reload(
     replies: &Receiver<Result<(), String>>,
     device: &DeviceSettings,
     gateway: &Gateway,
+    system_dns: &mut SystemDns,
 ) -> Result<(), String> {
     let (loaded, config) = Loaded::read(config_path, |_| Ok(())).map_err(|e| e.to_string())?;
     warn_if_readable(config_path, &config);
@@ -690,7 +726,9 @@ fn reload(
         .map_err(|e| e.to_string())?;
     gateway.reload(&config);
     logging::set_level(config.log_level);
-    Ok(())
+    system_dns
+        .apply(system_dns.wanted(&config))
+        .map_err(|e| e.to_string())
 }
 
 /// Wait for the node to exit; kill it first if it misbehaved.

@@ -17,6 +17,8 @@ set -e
 BIN=$(realpath "$1")
 SERVER_BIN=$(realpath "${SERVER_BIN:-$(dirname "$BIN")/weft-server}")
 WORK=$(mktemp -d)
+# never the host's systemd-resolved
+export PATH="$(dirname "$(realpath "$0")")/fake:$PATH"
 cd "$WORK"
 PIDS=
 # also when something fails: the namespaces' processes hold our output open
@@ -94,7 +96,7 @@ enroll "$M" m --yes --machine < m.invite > enroll-m.log 2>&1 || fail "enrolling 
 enroll "$P" p --yes < p.invite > enroll-p.log 2>&1 || fail "enrolling the laptop"
 enroll "$N" n --yes --machine < n.invite > enroll-n.log 2>&1 || fail "enrolling the second machine"
 grep -q "^machine = true" m/accepted.toml || fail "no agreement stored"
-[ ! -e p/accepted.toml ] || ! grep -q machine p/accepted.toml || fail "the laptop agreed to something"
+[ ! -e p/accepted.toml ] || ! grep -q "^machine = true" p/accepted.toml || fail "the laptop agreed to something"
 
 for n in m p n; do
   cat > $n.toml <<CONF
