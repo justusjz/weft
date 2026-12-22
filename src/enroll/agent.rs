@@ -955,8 +955,9 @@ mod tests {
         for now in (start..start + 4 * 86400).step_by(60) {
             assert!(state.step(&mut client, &mut &mut store, now).unwrap());
         }
-        // 1, 2, 4, ... minutes, then hourly (the poll interval)
-        assert!((96..110).contains(&down.0), "{}", down.0);
+        // 1, 2, 4, ... minutes, then hourly (the poll interval), each
+        // up to 10 % later: 95 to 97 tries, mostly
+        assert!((90..110).contains(&down.0), "{}", down.0);
         assert!(state.expired);
         // the renewal's key stays, for the next try
         assert_eq!(store.new_keys.len(), 1);
