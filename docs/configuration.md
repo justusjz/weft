@@ -415,7 +415,7 @@ The enrollment server may offer routes: networks behind its own lighthouse (see 
 ```
 weft accept 192.168.100.0/24      # traffic to it goes through the network from now on
 weft reject 192.168.100.0/24      # it doesn't
-weft accept                       # all routes not decided on yet
+weft accept                       # all private routes not decided on yet
 ```
 
 store the decision in `accepted.toml` in the enrollment's directory and reload the node (with

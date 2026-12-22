@@ -346,14 +346,14 @@ reference server hands out the networks its own lighthouse serves, to the device
 they're for, through that lighthouse. As with the certificate's networks, what a device routes
 is its own decision: it asks its user first, and uses only the routes the user accepted.
 
-- `weft enroll` lists the routes of the first bundle and asks whether to use them (`--yes`
-  accepts them), flagging public addresses (traffic to them would no longer go to the Internet)
-  and default routes.
+- `weft enroll` lists the routes of the first bundle and asks whether to use them, flagging
+  public addresses (traffic to them would no longer go to the Internet) and default routes.
+  `--yes` accepts only the private ones: public ones wait for `weft accept`.
 - Routes that come later wait: the node logs once that the network offers routes it doesn't use
   yet, and `weft status` lists them, each as used, rejected, not decided on yet, or left out
   (with the reason).
 - `weft accept [PREFIX...]` and `weft reject [PREFIX...]` decide (all undecided routes without a
-  prefix), through the node's local API: the decisions go into `accepted.toml` in the
+  prefix; `weft accept` takes public ones only when named), through the node's local API: the decisions go into `accepted.toml` in the
   enrollment's state directory, by prefix (a decision stays when the gateway changes), and the
   node reloads.
 - A node's own `[[routes]]` win over a bundle's route to the same network. Default routes

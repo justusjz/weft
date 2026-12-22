@@ -112,6 +112,13 @@ fn check_network(name: &str) -> io::Result<()> {
             ),
         ));
     }
+    // its local API would be the one of /etc/weft/config.toml's node
+    if name == "weft" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "network \"weft\": taken by Weft's own configuration, choose another name",
+        ));
+    }
     if networks::exists(name) || state::exists(&networks::dir(name)) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -407,15 +414,32 @@ fn first_routes(
         };
         safe_println!("  {} via {}{note}", route.prefix, route.via.to_canonical());
     }
-    let accept = if yes {
-        true
-    } else if io::stdin().is_terminal() {
-        let answer = ask("Route them through the network? [y/N] ")?;
-        answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")
-    } else {
+    if yes {
+        // --yes confirms the enrollment, not traffic to public addresses
+        // going through the network: those wait for weft accept
+        let mut decisions = state::Decisions::default();
+        let mut waiting = false;
+        for route in &network.routes {
+            match crate::enroll::message::is_private(route.prefix) {
+                true => decisions.decide_route(route.prefix, true),
+                false => waiting = true,
+            }
+        }
+        match waiting {
+            true => safe_println!(
+                "Accepted the private ones; the public ones wait: weft accept <prefix>, once the \
+                 network runs."
+            ),
+            false => safe_println!("Accepted; weft reject undoes that."),
+        }
+        return Ok(Some(decisions));
+    }
+    if !io::stdin().is_terminal() {
         safe_println!("Not decided: weft accept or weft reject, once the network runs.");
         return Ok(None);
-    };
+    }
+    let answer = ask("Route them through the network? [y/N] ")?;
+    let accept = answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes");
     let mut decisions = state::Decisions::default();
     for route in &network.routes {
         decisions.decide_route(route.prefix, accept);
@@ -440,7 +464,8 @@ pub fn refresh(api: &str) -> io::Result<()> {
     }
     match response.refreshed.as_deref() {
         Some("updated") => safe_println!(
-            "got a new configuration from the enrollment server; the node uses it now              (weft status shows it, with routes that wait for weft accept)"
+            "got a new configuration from the enrollment server; the node uses it now \
+             (weft status shows it, with routes that wait for weft accept)"
         ),
         Some("too_soon") => safe_println!(
             "asked less than a minute ago: not again yet (the node also asks by itself, regularly)"
@@ -482,16 +507,33 @@ pub fn decide_routes(api: &str, prefixes: &[String], accept: bool) -> io::Result
         .filter_map(|r| Some((r.prefix.parse::<Prefix>().ok()?, r)))
         .collect();
     let chosen: Vec<_> = if prefixes.is_empty() {
-        let undecided: Vec<_> = offered
-            .iter()
-            .filter(|(_, r)| r.state == RouteState::Undecided)
-            .collect();
-        if undecided.is_empty() {
+        let undecided = || {
+            offered
+                .iter()
+                .filter(|(_, r)| r.state == RouteState::Undecided)
+        };
+        if undecided().next().is_none() {
             return Err(io::Error::other(
                 "no routes wait for a decision (weft status lists them): name one",
             ));
         }
-        undecided
+        // public addresses only when named: they leave the Internet for
+        // the network, which a server mustn't slip in with the rest
+        let public: Vec<String> = undecided()
+            .filter(|(_, r)| accept && r.public)
+            .map(|(p, _)| p.to_string())
+            .collect();
+        if !public.is_empty() {
+            safe_println!(
+                "not accepting public addresses without naming them: weft accept {}",
+                public.join(" ")
+            );
+        }
+        let chosen: Vec<_> = undecided().filter(|(_, r)| !(accept && r.public)).collect();
+        if chosen.is_empty() {
+            return Ok(());
+        }
+        chosen
     } else {
         let mut chosen = Vec::new();
         for text in prefixes {
