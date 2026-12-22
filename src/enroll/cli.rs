@@ -427,6 +427,29 @@ fn first_routes(
     Ok(Some(decisions))
 }
 
+/// `weft refresh`: make the running enrolled node ask its enrollment server
+/// for a new configuration now, through its local API.
+pub fn refresh(api: &str) -> io::Result<()> {
+    use crate::node::api::{self, Request};
+    let response = api::request(api, &Request::Refresh)?;
+    if !response.ok {
+        return Err(io::Error::other(format!(
+            "no new configuration: {}",
+            response.error.unwrap_or_default()
+        )));
+    }
+    match response.refreshed.as_deref() {
+        Some("updated") => safe_println!(
+            "got a new configuration from the enrollment server; the node uses it now              (weft status shows it, with routes that wait for weft accept)"
+        ),
+        Some("too_soon") => safe_println!(
+            "asked less than a minute ago: not again yet (the node also asks by itself, regularly)"
+        ),
+        _ => safe_println!("nothing new from the enrollment server"),
+    }
+    Ok(())
+}
+
 /// `weft accept` (`accept`) and `weft reject`: decide on the routes the
 /// running node's network offers, `prefixes` (all undecided ones without
 /// any), through its local API: it says which there are and where its

@@ -108,6 +108,14 @@ object Weft {
     /** Starts signing in again: where. Blocks; throws IOException. */
     external fun reauth(handle: Long): String
 
+    /**
+     * Asks the enrollment server for a new configuration now: "updated" (its
+     * state came as [Event.STORE], stored already), "unchanged", or
+     * "too_soon" (asked less than a minute before). Blocks; throws
+     * IOException if the server can't be asked.
+     */
+    external fun refresh(handle: Long): String
+
     /** Finishes signing in again with the page's code. Blocks. */
     external fun reauthCode(handle: Long, code: String): Progress
 

@@ -35,6 +35,9 @@ pub enum Request {
     Reauth,
     /// Finish signing in again with the code the server's page showed.
     ReauthCode { code: String },
+    /// An enrolled node: ask the enrollment server for a new configuration
+    /// now, for `weft refresh`. The answer says what came (`refreshed`).
+    Refresh,
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +61,10 @@ pub struct Response {
     /// The answer to `reauth`: where to sign in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// The answer to `refresh`: "updated", "unchanged", or "too_soon"
+    /// (asked less than a minute before, not again).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refreshed: Option<String>,
     /// After a failed `reauth_code`: another code may be tried (e.g. a
     /// typo), the sign-in still goes on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

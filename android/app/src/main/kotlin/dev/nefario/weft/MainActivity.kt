@@ -147,6 +147,30 @@ private fun App(profiles: Profiles, invite: String?, inviteShown: () -> Unit) {
         onDispose { context.unregisterReceiver(receiver) }
     }
 
+    // what checking a profile for updates came to
+    DisposableEffect(Unit) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, intent: Intent) {
+                val id = intent.getStringExtra(WeftVpnService.EXTRA_PROFILE)
+                val name = profiles.list().find { it.id == id }?.name ?: ""
+                val error = intent.getStringExtra(WeftVpnService.EXTRA_ERROR)
+                message = when {
+                    error != null -> c.getString(R.string.refresh_failed, name, error)
+                    else -> when (intent.getStringExtra(WeftVpnService.EXTRA_RESULT)) {
+                        "updated" -> c.getString(R.string.refresh_updated, name)
+                        "too_soon" -> c.getString(R.string.refresh_too_soon)
+                        else -> c.getString(R.string.refresh_unchanged, name)
+                    }
+                }
+                changes++
+            }
+        }
+        ContextCompat.registerReceiver(
+            context, receiver, IntentFilter(WeftVpnService.ACTION_REFRESH_ANSWER), ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        onDispose { context.unregisterReceiver(receiver) }
+    }
+
     // the VPN service's process ending while the app is open: its crash
     // comes just before the process ends, and the state is stale after
     val scope = rememberCoroutineScope()
@@ -268,6 +292,7 @@ private fun App(profiles: Profiles, invite: String?, inviteShown: () -> Unit) {
                             profile,
                             onDetails = { details = profile },
                             onRoutes = { routing = profile },
+                            onRefresh = { WeftVpnService.refresh(context, profile.id) },
                             onRename = { renaming = profile },
                             onDelete = { deleting = profile },
                         )
@@ -291,7 +316,7 @@ private fun App(profiles: Profiles, invite: String?, inviteShown: () -> Unit) {
         changes.let { DetailsDialog(profiles, profile, onSignIn = { details = null; signingIn = profile }, onClose = { details = null }) }
     }
     routing?.let { profile ->
-        RoutesDialog(profiles, profile, running = selected == profile.id &&
+        RoutesDialog(profiles, profile, changes, running = selected == profile.id &&
             (state is State.Running || state is State.Connecting)) {
             routing = null
             changes++
@@ -367,6 +392,7 @@ private fun ProfileMenu(
     profile: Profile,
     onDetails: () -> Unit,
     onRoutes: () -> Unit,
+    onRefresh: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -377,6 +403,7 @@ private fun ProfileMenu(
             if (profile.enrolled) {
                 DropdownMenuItem(text = { Text(stringResource(R.string.details)) }, onClick = { open = false; onDetails() })
                 DropdownMenuItem(text = { Text(stringResource(R.string.routes)) }, onClick = { open = false; onRoutes() })
+                DropdownMenuItem(text = { Text(stringResource(R.string.refresh)) }, onClick = { open = false; onRefresh() })
             }
             DropdownMenuItem(text = { Text(stringResource(R.string.rename)) }, onClick = { open = false; onRename() })
             DropdownMenuItem(text = { Text(stringResource(R.string.delete)) }, onClick = { open = false; onDelete() })
@@ -651,9 +678,10 @@ private fun RouteText(route: OfferedRoute) {
  * new decisions (the routes are the VPN's).
  */
 @Composable
-private fun RoutesDialog(profiles: Profiles, profile: Profile, running: Boolean, onClose: () -> Unit) {
+private fun RoutesDialog(profiles: Profiles, profile: Profile, changes: Int, running: Boolean, onClose: () -> Unit) {
     val context = LocalContext.current
-    var routes by remember { mutableStateOf(profiles.offeredRoutes(profile.id)) }
+    // read again when the profile's files changed (e.g. a new configuration)
+    var routes by remember(changes) { mutableStateOf(profiles.offeredRoutes(profile.id)) }
     var changed by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val decide = { prefixes: List<String>, accept: Boolean ->
@@ -710,6 +738,9 @@ private fun RoutesDialog(profiles: Profiles, profile: Profile, running: Boolean,
                 }
                 if (changed && running) {
                     Text(stringResource(R.string.routes_reconnect), style = MaterialTheme.typography.bodySmall)
+                }
+                OutlinedButton(onClick = { WeftVpnService.refresh(context, profile.id) }) {
+                    Text(stringResource(R.string.refresh))
                 }
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }

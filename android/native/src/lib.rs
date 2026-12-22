@@ -28,6 +28,7 @@
 //!   thread of its own, until null), stores each new state and then calls
 //!   `stored(handle, error)`; `reauth(handle): String` and
 //!   `reauthCode(handle, code): Progress` sign in again;
+//!   `refresh(handle): String` asks the server for a new bundle now;
 //!   `stopEnrollment(handle)`.
 //!
 //! Handles are numbers in registries, not pointers: using one twice, or
@@ -935,6 +936,31 @@ pub extern "system" fn Java_dev_nefario_weft_Weft_reauth<'caller>(
             .reauth()
             .map_err(|e| Failure::Io(io::Error::other(e)))?;
         new_string(env, Some(&url))
+    })
+}
+
+/// `refresh(handle: Long): String`: ask the enrollment server for a new
+/// bundle now: "updated" (it comes as a `Store` event, stored before
+/// this returns), "unchanged", or "too_soon" (asked less than a minute
+/// before). Throws `IOException` if the server can't be asked. Blocks
+/// (network).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_nefario_weft_Weft_refresh<'caller>(
+    mut unowned: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+) -> JString<'caller> {
+    throwing(&mut unowned, |env| {
+        let thread = thread(handle).ok_or_else(|| Failure::Io(io::Error::other("not running")))?;
+        let refreshed = thread
+            .refresh()
+            .map_err(|e| Failure::Io(io::Error::other(e)))?;
+        let text = match refreshed {
+            enrollment::Refreshed::Updated => "updated",
+            enrollment::Refreshed::Unchanged => "unchanged",
+            enrollment::Refreshed::TooSoon => "too_soon",
+        };
+        new_string(env, Some(text))
     })
 }
 

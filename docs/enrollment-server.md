@@ -366,7 +366,8 @@ proxy never connects to the machine's loopback addresses, nor to the overlay's (
 route covers): those stay out of reach. Routes need Linux.
 
 The web interface's Routes page edits them (the audit log records each change): the server
-takes them at once, devices get them with their next bundle, and the lighthouse reloads
+takes them at once, devices get them with their next bundle (at their next poll, or at once with
+`weft refresh` or the app's "Check for updates"), and the lighthouse reloads
 (restarts, for its first route or after its last one, to turn its proxy on or off). Other
 replicas take them when they start again. `[[routes]]` of an imported configuration are only the
 first ones.

@@ -73,7 +73,25 @@ pub enum Command {
     /// Finish signing in again with the hand-back code. The error says
     /// whether another code may be tried.
     ReauthCode(String, Sender<Result<(), (String, bool)>>),
+    /// Ask the server for a new bundle now, rather than at the next poll
+    /// (see `Agent::refresh`): answers whether one came.
+    Refresh(Sender<Result<Refreshed, String>>),
 }
+
+/// What asking the server now (`Command::Refresh`) brought.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refreshed {
+    /// A new bundle, which the node takes (it's stored like any other).
+    Updated,
+    /// Nothing new.
+    Unchanged,
+    /// Asked less than `MIN_REFRESH` ago: not asked again.
+    TooSoon,
+}
+
+/// How often the user may make the thread ask the server at most: tapping
+/// again and again mustn't make a load for it.
+const MIN_REFRESH: u64 = 60;
 
 /// How long the local API waits for the thread's answer: its HTTPS
 /// requests time out after 30 seconds, and so does the command line.
@@ -98,6 +116,12 @@ pub fn start_reauth(commands: Option<&Sender<Command>>) -> Result<String, String
     ask(commands, Command::Reauth)
 }
 
+/// For the local API and the app: ask the server for a new bundle now (see
+/// `Command::Refresh`).
+pub fn refresh(commands: Option<&Sender<Command>>) -> Result<Refreshed, String> {
+    ask(commands, Command::Refresh)
+}
+
 /// For the local API: finish signing in again with the code. The error
 /// says whether another code may be tried.
 pub fn finish_reauth(
@@ -118,8 +142,9 @@ pub fn finish_reauth(
     })?
 }
 
-/// The local API's answer to the reauth requests, for every mode the node
-/// runs in (not on Android, which has no local API).
+/// The local API's answer to the requests for the enrollment thread
+/// (signing in again, refreshing), for every mode the node runs in (not on
+/// Android, which has no local API).
 #[cfg(not(target_os = "android"))]
 pub fn api_reauth(
     commands: Option<&Sender<Command>>,
@@ -138,7 +163,21 @@ pub fn api_reauth(
                 ..Response::error(e)
             },
         },
-        _ => Response::error("not a reauth request"),
+        Request::Refresh => match refresh(commands) {
+            Ok(refreshed) => Response {
+                refreshed: Some(
+                    match refreshed {
+                        Refreshed::Updated => "updated",
+                        Refreshed::Unchanged => "unchanged",
+                        Refreshed::TooSoon => "too_soon",
+                    }
+                    .into(),
+                ),
+                ..Response::ok()
+            },
+            Err(e) => Response::error(e),
+        },
+        _ => Response::error("not a request for the enrollment thread"),
     }
 }
 
@@ -165,6 +204,10 @@ pub struct Agent {
     signing_in: Option<Vec<u8>>,
     /// The device was removed (learned while signing in again).
     removed: bool,
+    /// When the user last made us ask the server (`refresh`).
+    refreshed_at: Option<u64>,
+    /// Why the last request failed, until one succeeds.
+    last_error: Option<String>,
 }
 
 /// What a renewal is spread over (it comes up to 10% of it after
@@ -228,6 +271,8 @@ impl Agent {
             signing_in: None,
             removed: false,
             expired: false,
+            refreshed_at: None,
+            last_error: None,
         };
         state.schedule(now);
         // soon after starting, to catch up
@@ -290,6 +335,7 @@ impl Agent {
         }
         .min(self.poll_interval().min(MAX_RETRY));
         self.retry = Some(retry);
+        self.last_error = Some(e.to_string());
         crate::limited!(log::Level::Warn, error:% = e, retry = retry; "enrollment server");
         let at = now + retry + jitter(retry);
         self.poll_at = self.poll_at.max(at);
@@ -353,6 +399,14 @@ pub fn run(
                 }
                 continue;
             }
+            Ok(Command::Refresh(reply)) => {
+                let (result, going_on) = state.refresh(&mut client, &mut store, now())?;
+                let _ = reply.send(result);
+                if !going_on {
+                    return Ok(());
+                }
+                continue;
+            }
             Err(RecvTimeoutError::Timeout) => {}
         }
         if !state.step(&mut client, &mut store, now())? {
@@ -362,6 +416,49 @@ pub fn run(
 }
 
 impl Agent {
+    /// Ask the server now, as at a poll (or the renewal that's due): for
+    /// the user, who expects something new (e.g. a route the admin just
+    /// added). At most once per `MIN_REFRESH`, and not while backing off
+    /// after errors (the server may be overloaded). Also whether to go on
+    /// (false: the device was removed).
+    fn refresh<T: Transport>(
+        &mut self,
+        client: &mut Client<T>,
+        store: &mut impl Store,
+        now: u64,
+    ) -> io::Result<(Result<Refreshed, String>, bool)> {
+        if self.refreshed_at.is_some_and(|at| now < at + MIN_REFRESH) {
+            return Ok((Ok(Refreshed::TooSoon), true));
+        }
+        if self.retry.is_some() && self.poll_at > now {
+            let error = self.last_error.as_deref().unwrap_or("an error");
+            return Ok((
+                Err(format!(
+                    "the enrollment server failed recently ({error}): asking again in {} s",
+                    self.poll_at - now
+                )),
+                true,
+            ));
+        }
+        self.refreshed_at = Some(now);
+        let serial = self.bundle.bundle().serial;
+        self.poll_at = now;
+        if !self.step(client, store, now)? {
+            return Ok((
+                Err("this device was removed from the network".into()),
+                false,
+            ));
+        }
+        let result = if self.retry.is_some() {
+            Err(self.last_error.clone().unwrap_or_default())
+        } else if self.bundle.bundle().serial != serial {
+            Ok(Refreshed::Updated)
+        } else {
+            Ok(Refreshed::Unchanged)
+        };
+        Ok((result, true))
+    }
+
     /// Start signing in again. The outer error: storing a removal failed.
     fn start_reauth<T: Transport>(
         &mut self,
@@ -664,6 +761,55 @@ mod tests {
             start + 4 * day
         ));
         assert!(store.bundles.last().unwrap().bundle().network.is_none());
+    }
+
+    #[test]
+    fn refreshes_when_asked() {
+        let start = 1_000_000;
+        let (shared, invite) = setup(start);
+        let enrolled = enroll(&shared, &invite, start);
+        let mut state = Agent::new_at(&enrolled, start).unwrap();
+        let mut client = Client::new(Direct(shared.clone()));
+        let mut store = Memory::default();
+        let store = &mut &mut store;
+        let mut refresh = |state: &mut Agent, now: u64| {
+            shared.borrow_mut().1 = now;
+            state.refresh(&mut client, store, now).unwrap()
+        };
+        assert_eq!(
+            refresh(&mut state, start + 10),
+            (Ok(Refreshed::Unchanged), true)
+        );
+        // not again within a minute, however often asked
+        assert_eq!(
+            refresh(&mut state, start + 30),
+            (Ok(Refreshed::TooSoon), true)
+        );
+        // something new on the server: there at once
+        shared.borrow_mut().0.settings_changed().unwrap();
+        assert_eq!(
+            refresh(&mut state, start + 71),
+            (Ok(Refreshed::Updated), true)
+        );
+        assert_eq!(state.bundle.bundle().serial, 2);
+        // the next regular poll comes an interval later, as after any
+        assert!(state.poll_at >= start + 71 + state.poll_interval());
+        // backing off after errors: not before the next try
+        state.retry = Some(120);
+        state.poll_at = start + 200;
+        state.last_error = Some("busy".into());
+        let (backing_off, going_on) = refresh(&mut state, start + 150);
+        assert!(going_on && backing_off.unwrap_err().contains("in 50 s"));
+        state.retry = None;
+        state.poll_at = start + 10_000;
+        // removed meanwhile: learned, and the thread ends
+        {
+            let (server, now) = &mut *shared.borrow_mut();
+            let id = server.devices().unwrap()[0].id;
+            server.remove(id, *now).unwrap();
+        }
+        let (removed, going_on) = refresh(&mut state, start + 300);
+        assert!(removed.is_err() && !going_on);
     }
 
     #[test]

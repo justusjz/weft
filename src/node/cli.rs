@@ -252,6 +252,13 @@ enum Command {
         #[command(flatten)]
         node: NodeArgs,
     },
+    /// Ask the enrollment server of a running enrolled node for a new
+    /// configuration now (e.g. a route just added), rather than at its
+    /// next regular poll; at most once a minute
+    Refresh {
+        #[command(flatten)]
+        node: NodeArgs,
+    },
     /// Use routes the network of a running enrolled node offers (all those
     /// not decided on yet without PREFIX), through its local API: traffic
     /// to them goes through the network from now on
@@ -714,6 +721,7 @@ pub fn main() -> io::Result<()> {
             let server = node.enrollment_server()?;
             crate::enroll::cli::reauth(&node.api, server)
         }
+        Command::Refresh { node } => crate::enroll::cli::refresh(&node.node()?.api),
         Command::Accept { prefixes, node } => {
             crate::enroll::cli::decide_routes(&node.node()?.api, &prefixes, true)
         }

@@ -178,7 +178,7 @@ fn run_node() -> io::Result<()> {
                     Request::Hostmap => Response::hostmap_of(node.hostmap()),
                     Request::Relay => Response::relay_of(node.relay()),
                     Request::Conntrack { peer } => Response::conntrack_of(node.conntrack(peer)),
-                    request @ (Request::Reauth | Request::ReauthCode { .. }) => {
+                    request @ (Request::Reauth | Request::ReauthCode { .. } | Request::Refresh) => {
                         agent::api_reauth(reauth.as_ref(), request)
                     }
                 })
@@ -325,7 +325,7 @@ fn wait(link: &Arc<Link>, loaded: Loaded, fds: Vec<OwnedHandle>) -> io::Result<(
             .name("api".into())
             .spawn_scoped(scope, move || {
                 api::serve(api, |request| match request {
-                    request @ (Request::Reauth | Request::ReauthCode { .. }) => {
+                    request @ (Request::Reauth | Request::ReauthCode { .. } | Request::Refresh) => {
                         agent::api_reauth(Some(&reauth), request)
                     }
                     _ => Response::error(crate::node::WAITING),

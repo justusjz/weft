@@ -100,4 +100,10 @@
     <string name="routes_not_now">Not now</string>
     <string name="routes_new_title">New routes in %1$s</string>
     <string name="routes_new_text">The network offers new routes. Open Weft to accept or reject them; until then, they aren\'t used.</string>
+    <string name="refresh">Check for updates</string>
+    <string name="refreshing">Weft: checking %1$s for updates</string>
+    <string name="refresh_updated">Got a new configuration from %1$s.</string>
+    <string name="refresh_unchanged">Nothing new from %1$s.</string>
+    <string name="refresh_too_soon">Checked less than a minute ago. Try again in a moment.</string>
+    <string name="refresh_failed">Can\'t check %1$s for updates: %2$s</string>
 </resources>

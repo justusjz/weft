@@ -17,6 +17,7 @@ import android.net.VpnService
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.system.OsConstants
 import android.util.Log
 import java.net.InetAddress
@@ -78,6 +79,7 @@ class WeftVpnService : VpnService() {
             ACTION_REAUTH_CODE ->
                 reauthCode(intent.getStringExtra(EXTRA_PROFILE) ?: "", intent.getStringExtra(EXTRA_CODE) ?: "")
             ACTION_DNS_STATUS -> dnsStatus(intent.getStringExtra(EXTRA_PROFILE) ?: "")
+            ACTION_REFRESH -> refresh(intent.getStringExtra(EXTRA_PROFILE) ?: "")
             // ours, or the system's for always-on VPN (SERVICE_INTERFACE)
             else -> connect(intent?.getStringExtra(EXTRA_PROFILE))
         }
@@ -336,6 +338,67 @@ class WeftVpnService : VpnService() {
         }
     }
 
+    /** When the user last had each profile ask its server ([SystemClock.elapsedRealtime]). */
+    private val refreshedAt = mutableMapOf<String, Long>()
+
+    /**
+     * Asks the enrolled profile [id]'s server for a new configuration now
+     * (asked by the app): through the running node, or the enrollment
+     * thread alone, started for this. At most once a minute per profile,
+     * also across threads alone. Answers with [ACTION_REFRESH_ANSWER].
+     */
+    private fun refresh(id: String) {
+        val profiles = Profiles(this)
+        val name = profiles.list().find { it.id == id }?.name ?: ""
+        // started in the foreground for this, too
+        running?.let { startForeground(getString(R.string.connected_to, it.name)) }
+            ?: startForeground(getString(R.string.refreshing, name))
+        val last = refreshedAt[id]
+        if (last != null && SystemClock.elapsedRealtime() - last < 60_000) {
+            refreshAnswer(id, result = "too_soon")
+            stopIfIdle()
+            return
+        }
+        val existing = handleFor(id)
+        val handle = existing ?: if (idle()) {
+            try {
+                val state = profiles.state(id) ?: throw IllegalStateException(getString(R.string.not_enrolled))
+                waitForCertificate(id, name, profiles.read(id), state, connect = false).also {
+                    startForeground(getString(R.string.refreshing, name))
+                }
+            } catch (e: Exception) {
+                refreshAnswer(id, error = e.message ?: e.toString())
+                stopIfIdle()
+                return
+            }
+        } else {
+            refreshAnswer(id, error = getString(R.string.busy))
+            return
+        }
+        refreshedAt[id] = SystemClock.elapsedRealtime()
+        thread(name = "weft-refresh") {
+            val (result, error) = try {
+                Weft.refresh(handle) to null
+            } catch (e: Exception) {
+                null to (e.message ?: e.toString())
+            }
+            mainExecutor.execute {
+                refreshAnswer(id, result = result, error = error)
+                // only the thread started for this (not one signing in)
+                if (existing == null) endAlone(handle)
+            }
+        }
+    }
+
+    private fun refreshAnswer(id: String, result: String? = null, error: String? = null) {
+        sendBroadcast(
+            Intent(ACTION_REFRESH_ANSWER).setPackage(packageName)
+                .putExtra(EXTRA_PROFILE, id)
+                .putExtra(EXTRA_RESULT, result)
+                .putExtra(EXTRA_ERROR, error),
+        )
+    }
+
     /** The enrollment thread for profile [id] (the running node's, or alone). */
     private fun handleFor(id: String): Long? =
         running?.takeIf { it.profile == id && it.enrolled }?.handle ?: alone?.takeIf { it.profile == id }?.handle
@@ -580,6 +643,14 @@ class WeftVpnService : VpnService() {
         const val ACTION_DNS_STATUS = "dev.nefario.weft.DNS_STATUS"
         /** The resolver's status, for the app only: [EXTRA_JSON], null without a resolver. */
         const val ACTION_DNS_STATUS_ANSWER = "dev.nefario.weft.DNS_STATUS_ANSWER"
+        /** Asks an enrolled profile's server for a new configuration now; answered with [ACTION_REFRESH_ANSWER]. */
+        const val ACTION_REFRESH = "dev.nefario.weft.REFRESH"
+        /**
+         * What asking came to, for the app only: [EXTRA_RESULT] ("updated",
+         * "unchanged" or "too_soon"), or [EXTRA_ERROR].
+         */
+        const val ACTION_REFRESH_ANSWER = "dev.nefario.weft.REFRESH_ANSWER"
+        const val EXTRA_RESULT = "result"
         const val EXTRA_JSON = "json"
         const val EXTRA_PROFILE = "profile"
         const val EXTRA_CODE = "code"
@@ -612,6 +683,13 @@ class WeftVpnService : VpnService() {
         fun reauthCancel(context: Context, profile: String) {
             context.startService(
                 Intent(context, WeftVpnService::class.java).setAction(ACTION_REAUTH_CANCEL).putExtra(EXTRA_PROFILE, profile),
+            )
+        }
+
+        /** Asks the enrolled profile [profile]'s server for a new configuration now. */
+        fun refresh(context: Context, profile: String) {
+            context.startForegroundService(
+                Intent(context, WeftVpnService::class.java).setAction(ACTION_REFRESH).putExtra(EXTRA_PROFILE, profile),
             )
         }
 

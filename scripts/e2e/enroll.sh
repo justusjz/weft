@@ -558,6 +558,17 @@ case $SCENARIO in
       fail "the lighthouse doesn't serve the new route: $(cat server/lighthouse.toml)"
     "$SERVER_BIN" audit | grep -q "set the routes: 10.77.0.0/16 (staff); 10.78.0.0/24" ||
       fail "no audit entry for the routes"
+    # the device asks at once when told to, and not again right after
+    "$BIN" refresh $DEVAPI > refresh.out || fail "weft refresh: $(cat refresh.out)"
+    grep -q "got a new configuration" refresh.out || fail "weft refresh: $(cat refresh.out)"
+    "$BIN" print "$DEVSTATE/bundle" | grep -q "10.78.0.0/24" || fail "no new route after weft refresh"
+    for i in $(seq 1 10); do
+      "$BIN" status $DEVAPI | grep -q "10.78.0.0/24 via fd00::1: not used until accepted" && break
+      sleep 1
+    done
+    "$BIN" status $DEVAPI | grep -q "10.78.0.0/24 via fd00::1: not used until accepted" ||
+      fail "the new route doesn't wait: $("$BIN" status $DEVAPI)"
+    "$BIN" refresh $DEVAPI | grep -q "less than a minute ago" || fail "refreshed twice in a minute"
     # the status page: the lighthouse runs, knows both devices, and its log
     # comes through (it asks the lighthouse every 15 s)
     for i in $(seq 1 20); do

@@ -309,9 +309,9 @@ fn run_node(config_path: &Path) -> io::Result<()> {
                             Request::Conntrack { peer } => {
                                 Response::conntrack_of(node.conntrack(peer))
                             }
-                            request @ (Request::Reauth | Request::ReauthCode { .. }) => {
-                                agent::api_reauth(reauth.as_ref(), request)
-                            }
+                            request @ (Request::Reauth
+                            | Request::ReauthCode { .. }
+                            | Request::Refresh) => agent::api_reauth(reauth.as_ref(), request),
                         })
                     })
             });
@@ -404,9 +404,9 @@ fn wait_for_certificate(config: &Config) -> io::Result<bool> {
                     .name("api".into())
                     .spawn_scoped(scope, move || {
                         api::serve(api, |request| match request {
-                            request @ (Request::Reauth | Request::ReauthCode { .. }) => {
-                                agent::api_reauth(Some(&reauth), request)
-                            }
+                            request @ (Request::Reauth
+                            | Request::ReauthCode { .. }
+                            | Request::Refresh) => agent::api_reauth(Some(&reauth), request),
                             _ => Response::error(crate::node::WAITING),
                         })
                     })

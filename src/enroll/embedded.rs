@@ -34,6 +34,8 @@ use crate::{
     },
 };
 
+pub use crate::enroll::agent::Refreshed;
+
 /// The enrolled device's state: an opaque text for the app (secret: it
 /// holds the key).
 pub struct State {
@@ -484,6 +486,13 @@ impl Enrollment {
     /// Start signing in again: where the user signs in.
     pub fn reauth(&self) -> Result<String, String> {
         agent::start_reauth(Some(&self.commands))
+    }
+
+    /// Ask the server for a new bundle now (see `agent::Refreshed`): a new
+    /// one comes as an `Event::Store`, as at any poll. Blocks until the
+    /// server answered.
+    pub fn refresh(&self) -> Result<Refreshed, String> {
+        agent::refresh(Some(&self.commands))
     }
 
     /// Finish signing in again with the code; the error says whether

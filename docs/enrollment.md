@@ -358,6 +358,8 @@ is its own decision: it asks its user first, and uses only the routes the user a
   node reloads.
 - A node's own `[[routes]]` win over a bundle's route to the same network. Default routes
   (`0.0.0.0/0`, `::/0`) are only taken on Android so far.
+- `weft refresh` (or "Check for updates" in the Android app) gets a route the admin just added
+  without waiting for the next poll.
 - The Android app asks about the routes when joining a network, marks a profile with routes not
   decided on ("New routes: review"), and decides in its Routes dialog (⋮, Routes), which
   connects again to use the new decisions (the routes are the VPN's). New routes in a later
@@ -612,3 +614,6 @@ only be used to enroll a new device, so this is where they show.
 Clients add up to 10% random delay to every poll and renewal, so that devices that started
 together don't stay in step. After a transport error or an error answer, they retry after 1
 minute, doubling up to the poll interval (but at most 1 hour), with the same random delay.
+After starting, the first poll comes within a minute. A user can make a device poll at once
+(`weft refresh`, "Check for updates" in the Android app), at most once a minute and not while
+it backs off after errors: the request is the same as a scheduled one.

@@ -384,8 +384,9 @@ configuration file: firewall rules, `[[routes]]`, `trusted`, `[hosts]` for other
 with the bundle's), and the node's own settings. Those are the node's to decide, not the
 server's.
 
-While it runs, the node asks the server for a new bundle about once an hour (the server decides),
-and renews its certificate with a new key at about half its lifetime, then reloads by itself. It
+While it runs, the node asks the server for a new bundle within a minute of starting, then about
+once an hour (the server decides; `weft refresh` asks at once, e.g. for a route just added, at
+most once a minute and not while the node backs off after errors), and renews its certificate with a new key at about half its lifetime, then reloads by itself. It
 keeps working with what it has while the server can't be reached: it warns once its bundle has
 expired (bundles are re-signed daily, and expire after a few days), but carries on until its
 certificate expires. If the server says the user has to sign in again, the node says so in its
@@ -431,7 +432,8 @@ A node runs one network, and a machine can run several, one node each, by name: 
 than guess. Names are lowercase letters, digits, `-` and `_`. `weft run --config <file>` still
 runs any file.
 
-`weft status`, `weft reload` and `weft reauth` take `--network` too. Without it (or
+`weft status`, `weft reload`, `weft reauth`, `weft refresh`, `weft accept` and `weft reject`
+take `--network` too. Without it (or
 `--config`, `--local-api`), they talk to the one node running, and with several running, ask
 which.
 

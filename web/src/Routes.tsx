@@ -66,7 +66,8 @@ export default function RoutesPage() {
         Networks the server's machine reaches, e.g. the home network behind it, for the devices:
         the server's lighthouse is their gateway. It connects to them itself, through a proxy of
         its own, so the machine needs no IP forwarding, and they see the machine's address.
-        Devices get the routes their groups allow with their next bundle, and use one once its
+        Devices get the routes their groups allow with their next bundle (at once with{" "}
+        <code>weft refresh</code>, or "Check for updates" in the app), and use one once its
         user accepted it (on desktop with <code>weft accept</code>).
       </p>
       <Show when={status() && status()!.lighthouse === null}>
