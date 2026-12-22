@@ -4,8 +4,21 @@ import { get, post } from "./api";
 interface Route {
   prefix: string;
   groups: string[];
+  // the machine that serves it; null: the server's lighthouse
+  gateway: string | null;
   default: boolean;
   public: boolean;
+}
+
+// a route, as the API takes it
+type Setting = Pick<Route, "prefix" | "groups" | "gateway">;
+
+interface Machine {
+  id: string;
+  name: string;
+  platform: string;
+  machine: boolean;
+  removed: boolean;
 }
 
 const list = (text: string) =>
@@ -14,8 +27,8 @@ const list = (text: string) =>
     .map((s) => s.trim())
     .filter((s) => s !== "");
 
-// Networks behind the server's own lighthouse, e.g. the home network: the
-// lighthouse is their gateway, through a proxy of its own, and devices
+// Networks behind the server's own lighthouse or a machine, e.g. the home
+// network: that's their gateway, through a proxy of its own, and devices
 // whose groups allow a route get it in their bundles (and use it once
 // their users accept it).
 export default function RoutesPage() {
@@ -24,12 +37,22 @@ export default function RoutesPage() {
   const [status] = createResource(() =>
     get<{ lighthouse: unknown | null }>("status").catch(() => null),
   );
+  // the machines, which can be gateways as well
+  const [devices] = createResource(() =>
+    get<{ devices: Machine[] }>("devices").catch(() => ({ devices: [] })),
+  );
+  const gateways = () =>
+    (devices()?.devices ?? [])
+      .filter((d) => d.machine && !d.removed && d.platform === "linux")
+      .sort((a, b) => a.name.localeCompare(b.name));
+  const gateway = (id: string) => devices()?.devices.find((d) => d.id === id);
+  const [through, setThrough] = createSignal("");
   const [prefix, setPrefix] = createSignal("");
   const [groups, setGroups] = createSignal("");
   const [error, setError] = createSignal("");
   const [busy, setBusy] = createSignal(false);
 
-  const save = async (routes: { prefix: string; groups: string[] }[]) => {
+  const save = async (routes: Setting[]) => {
     setError("");
     setBusy(true);
     try {
@@ -43,11 +66,17 @@ export default function RoutesPage() {
       setBusy(false);
     }
   };
-  const current = () => (data()?.routes ?? []).map((r) => ({ prefix: r.prefix, groups: r.groups }));
+  const setting = (r: Route): Setting => ({
+    prefix: r.prefix,
+    groups: r.groups,
+    gateway: r.gateway,
+  });
+  const routes = () => data()?.routes ?? [];
 
   const add = async (event: SubmitEvent) => {
     event.preventDefault();
-    if (await save([...current(), { prefix: prefix(), groups: list(groups()) }])) {
+    const route = { prefix: prefix(), groups: list(groups()), gateway: through() || null };
+    if (await save([...routes().map(setting), route])) {
       setPrefix("");
       setGroups("");
     }
@@ -56,24 +85,24 @@ export default function RoutesPage() {
     const sure = confirm(
       `Remove the route to ${route.prefix}? Devices stop using it with their next bundle.`,
     );
-    if (sure) await save(current().filter((r) => r.prefix !== route.prefix));
+    if (sure) await save(routes().filter((r) => r !== route).map(setting));
   };
 
   return (
     <div class="narrow-content">
       <h1>Routes</h1>
       <p>
-        Networks the server's machine reaches, e.g. the home network behind it, for the devices:
-        the server's lighthouse is their gateway. It connects to them itself, through a proxy of
-        its own, so the machine needs no IP forwarding, and they see the machine's address.
+        Networks behind this server or a machine, e.g. a home network, for the devices: the
+        server's lighthouse or the machine is their gateway. It connects to them itself, through
+        a proxy of its own, so it needs no IP forwarding, and they see its address.
         Devices get the routes their groups allow with their next bundle (at once with{" "}
         <code>weft refresh</code>, or "Check for updates" in the app), and use one once its
-        user accepted it (on desktop with <code>weft accept</code>).
+        user accepted it (on desktop with <code>weft accept</code>); machines use them right away.
       </p>
       <Show when={status() && status()!.lighthouse === null}>
         <p class="notice error">
-          This server runs no lighthouse of its own (<code>--lighthouse</code>): devices get no
-          routes.
+          This server runs no lighthouse of its own (<code>--lighthouse</code>): devices only get
+          routes through machines.
         </p>
       </Show>
       <Show when={data.error}>
@@ -89,6 +118,7 @@ export default function RoutesPage() {
               <thead>
                 <tr>
                   <th>Network</th>
+                  <th>Through</th>
                   <th>For</th>
                   <th />
                 </tr>
@@ -107,6 +137,23 @@ export default function RoutesPage() {
                         </Show>
                         <Show when={!route.default && route.public}>
                           <small>Public addresses: devices point that out.</small>
+                        </Show>
+                      </td>
+                      <td>
+                        <Show
+                          when={route.gateway}
+                          fallback={<span class="muted">the server's lighthouse</span>}
+                        >
+                          {(id) => (
+                            <>
+                              {gateway(id())?.name ?? <span class="mono">{id()}</span>}
+                              <Show when={devices() && (gateway(id())?.removed ?? true)}>
+                                <div>
+                                  <small class="error">Removed: nobody gets this route.</small>
+                                </div>
+                              </Show>
+                            </>
+                          )}
                         </Show>
                       </td>
                       <td>
@@ -139,8 +186,22 @@ export default function RoutesPage() {
             onInput={(e) => setPrefix(e.currentTarget.value)}
           />
           <small>
-            An IPv4 or IPv6 network the server reaches. Not one within the network's own
+            An IPv4 or IPv6 network the gateway reaches. Not one within the network's own
             addresses. Where routes overlap, the most specific one decides who gets in.
+          </small>
+        </label>
+        <label>
+          <span>Through</span>
+          <select
+            id="through"
+            value={through()}
+            onChange={(e) => setThrough(e.currentTarget.value)}
+          >
+            <option value="">the server's lighthouse</option>
+            <For each={gateways()}>{(d) => <option value={d.id}>{d.name}</option>}</For>
+          </select>
+          <small>
+            Who is connected to that network: this server, or one of the machines on Linux.
           </small>
         </label>
         <label>
@@ -162,7 +223,7 @@ export default function RoutesPage() {
         </div>
       </form>
       <p class="muted">
-        Outside Docker, pings need the server's group in <code>net.ipv4.ping_group_range</code>{" "}
+        Outside Docker, pings need the gateway's group in <code>net.ipv4.ping_group_range</code>{" "}
         (see "Routes" in the server's documentation). With several servers, the others take
         changes when they start again.
       </p>

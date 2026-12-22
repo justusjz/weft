@@ -1,5 +1,6 @@
 import { For, Show, createResource, createSignal } from "solid-js";
 import { get, post } from "./api";
+import Firewall, { type Rule } from "./Firewall";
 import { isHostname } from "./hostnames";
 import { onLink } from "./router";
 import { dateTime, relative } from "./time";
@@ -17,6 +18,11 @@ interface Device {
   renewed_at: number | null;
   removed: boolean;
   managed: boolean;
+  // this server manages its firewall
+  machine: boolean;
+  rules: Rule[];
+  // a machine has everything configured here
+  up_to_date: boolean;
 }
 
 interface Devices {
@@ -42,6 +48,8 @@ export default function DevicesPage() {
     null,
   );
   const [text, setText] = createSignal("");
+  // the machine whose firewall rules are shown
+  const [firewall, setFirewall] = createSignal("");
 
   const shown = () =>
     (data()?.devices ?? [])
@@ -159,6 +167,7 @@ export default function DevicesPage() {
             <tbody>
               <For each={shown()}>
                 {(device) => (
+                  <>
                   <tr classList={{ removed: device.removed }}>
                     <td>
                       <div class="strong">{device.name}</div>
@@ -166,6 +175,16 @@ export default function DevicesPage() {
                         {device.managed ? "the server's lighthouse" : device.platform}
                         {device.user ? ` · ${device.user}` : ""}
                       </small>
+                      <Show when={device.machine}>
+                        <div>
+                          <span class="tag" title="This server manages its firewall and routes">
+                            machine
+                          </span>
+                          <Show when={!device.removed && !device.up_to_date}>
+                            <small>changes not confirmed yet</small>
+                          </Show>
+                        </div>
+                      </Show>
                       <Show when={data()!.zone !== null && !device.removed}>
                         <Show
                           when={isEditing(device, "names")}
@@ -280,6 +299,14 @@ export default function DevicesPage() {
                       </Show>
                     </td>
                     <td class="actions">
+                      <Show when={device.machine && !device.removed}>
+                        <button
+                          aria-expanded={firewall() === device.id}
+                          onClick={() => setFirewall(firewall() === device.id ? "" : device.id)}
+                        >
+                          Firewall
+                        </button>{" "}
+                      </Show>
                       <Show when={!device.removed && !device.managed}>
                         <button class="danger" onClick={() => remove(device)}>
                           Remove
@@ -287,6 +314,24 @@ export default function DevicesPage() {
                       </Show>
                     </td>
                   </tr>
+                  <Show when={firewall() === device.id}>
+                    <tr>
+                      <td colSpan={5}>
+                        <Firewall
+                          machine={device}
+                          onSaved={() => {
+                            setNotice(
+                              `${device.name} gets its new rules when it next asks the server ` +
+                                "(every minute by default).",
+                            );
+                            refetch();
+                          }}
+                          onClose={() => setFirewall("")}
+                        />
+                      </td>
+                    </tr>
+                  </Show>
+                  </>
                 )}
               </For>
             </tbody>

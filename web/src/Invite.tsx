@@ -27,6 +27,7 @@ export default function Invite() {
   const [name, setName] = createSignal("");
   const [groups, setGroups] = createSignal("");
   const [addresses, setAddresses] = createSignal("");
+  const [machine, setMachine] = createSignal(false);
   const [validFor, setValidFor] = createSignal(7 * 86400);
   const [invite, setInvite] = createSignal("");
   const [error, setError] = createSignal("");
@@ -43,6 +44,7 @@ export default function Invite() {
         groups: list(groups()),
         addresses: list(addresses()),
         valid_for: validFor(),
+        machine: machine(),
       });
       setInvite(answer.invite);
       setCopied(false);
@@ -63,6 +65,7 @@ export default function Invite() {
     setName("");
     setGroups("");
     setAddresses("");
+    setMachine(false);
   };
 
   return (
@@ -109,6 +112,40 @@ export default function Invite() {
                 )}
               </Show>
             </label>
+            <fieldset>
+              <legend>What is it?</legend>
+              <label class="choice">
+                <input
+                  type="radio"
+                  name="kind"
+                  checked={!machine()}
+                  onChange={() => setMachine(false)}
+                />
+                <span>
+                  <strong>A device</strong>
+                  <br />
+                  <small>Its owner decides what others can reach on it.</small>
+                </span>
+              </label>
+              <label class="choice">
+                <input
+                  type="radio"
+                  name="kind"
+                  id="machine"
+                  checked={machine()}
+                  onChange={() => setMachine(true)}
+                />
+                <span>
+                  <strong>A machine, managed here</strong>
+                  <br />
+                  <small>
+                    A server, a gateway, a kiosk: you set its firewall rules and the networks it
+                    serves in this web interface. Whoever enrolls it has to agree to that, and it
+                    only changes by enrolling again.
+                  </small>
+                </span>
+              </label>
+            </fieldset>
             <label>
               <span>Groups</span>
               <input
@@ -160,6 +197,13 @@ export default function Invite() {
           The invite for <strong>{name()}</strong>. Send it to the device's owner over a
           channel you trust: whoever has it can enroll a device in the network.
         </p>
+        <Show when={machine()}>
+          <p class="notice">
+            It's for a machine: enrolling asks for the agreement that this server manages its
+            firewall and routes. It allows nothing yet: set its rules under Devices once it's
+            enrolled.
+          </p>
+        </Show>
         <Show when={joinLink(invite())}>
           {(link) => (
             <div class="qr-box">
@@ -180,6 +224,12 @@ export default function Invite() {
           On Android: scan the QR code, or paste the invite in the app, or open it as a link. On
           Linux, macOS, Windows or FreeBSD: <code>weft enroll</code>, which asks for the invite.
         </p>
+        <Show when={machine()}>
+          <p>
+            In a script: <code>weft enroll --machine --yes</code>, with the invite on standard
+            input.
+          </p>
+        </Show>
       </Show>
     </div>
   );

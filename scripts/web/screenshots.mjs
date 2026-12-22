@@ -8,7 +8,9 @@
 //   node scripts/web/screenshots.mjs <origin> <link> <out dir> [steps...]
 //
 // Steps: setup (fills the setup form, submits), invite (creates an
-// invite), groups (edits the first editable device's groups), hostnames
+// invite), machine (creates a machine's invite), rules (gives the first
+// machine a firewall rule), gateway (adds a route through the first machine),
+// groups (edits the first editable device's groups), hostnames
 // (gives the first device without further names some), names-on (turns
 // names on, if they're off), passkeys
 // (adds a passkey with a virtual authenticator, signs out, and signs in
@@ -112,6 +114,48 @@ for (const step of steps) {
     await sleep(1000);
     await shot("invite");
     console.log(await evaluate(`document.querySelector("textarea")?.value ?? ""`));
+  } else if (step === "machine") {
+    await goto(`${origin}/admin/invite`);
+    await fill('input[placeholder^="e.g. alice"]', "backup");
+    await evaluate(`document.querySelector("#machine").click()`);
+    await sleep(300);
+    await shot("machine-form");
+    await evaluate(`document.querySelector("form button.primary").click()`);
+    await sleep(1000);
+    await shot("machine");
+    console.log(await evaluate(`document.querySelector("textarea")?.value ?? ""`));
+  } else if (step === "rules") {
+    const button = (text) =>
+      evaluate(`[...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "${text}").click()`);
+    await goto(`${origin}/admin/`);
+    await button("Firewall");
+    await sleep(500);
+    await button("Add a rule");
+    await sleep(300);
+    await fill(".rule input.ports", "22");
+    await fill(".rule input.who", "admins");
+    await shot("rules-edit");
+    await button("Save");
+    await sleep(1000);
+    await shot("rules");
+    if (!(await evaluate(`document.body.innerText.includes("gets its new rules")`))) {
+      errors.push("no new rule: " + (await evaluate("document.body.innerText")));
+    }
+  } else if (step === "gateway") {
+    await goto(`${origin}/admin/routes`);
+    await fill('input[placeholder^="e.g. 192"]', "192.168.77.0/24");
+    await evaluate(`(() => {
+      const select = document.querySelector("#through");
+      select.selectedIndex = 1;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await shot("gateway-form");
+    await evaluate(`document.querySelector("form button.primary").click()`);
+    await sleep(1000);
+    await shot("gateway");
+    if (!(await evaluate(`document.querySelector("table").innerText.includes("192.168.77.0/24")`))) {
+      errors.push("no new route: " + (await evaluate("document.body.innerText")));
+    }
   } else if (step === "groups") {
     await goto(`${origin}/admin/`);
     await evaluate(`[...document.querySelectorAll("button")].find((b) => b.textContent === "Edit").click()`);

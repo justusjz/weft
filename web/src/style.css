@@ -124,7 +124,7 @@ legend {
   font-weight: 600;
 }
 
-input:not([type="checkbox"]) {
+input:not([type="checkbox"], [type="radio"]) {
   font: inherit;
   padding: 0.4em 0.6em;
   border: 1px solid var(--line);
@@ -347,4 +347,43 @@ form.names-edit {
   gap: 0.4em;
   margin-top: 0.4em;
   max-width: 20em;
+}
+
+form.firewall {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6em;
+  padding: 0.8em 1em;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+form.firewall p {
+  margin: 0;
+}
+
+.rule {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5em;
+}
+
+.rule input.ports:not([type="checkbox"]) {
+  width: 8em;
+}
+
+.rule .who {
+  flex: 1;
+  min-width: 10em;
+}
+
+label.choice {
+  flex-direction: row;
+  align-items: baseline;
+  gap: 0.5em;
+}
+
+label.choice > span {
+  font-weight: normal;
 }
