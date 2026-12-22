@@ -333,6 +333,10 @@ bundle, which would hold back the rest, renewals included. A renewed bundle's zo
 the old ones in the running resolver; when that turns the resolver on or off, the app sets the
 VPN up anew.
 
+The reference server uses this for the devices' own names, too: it adds its network's zone
+(`internal`), with its lighthouses as the servers (see "Names" in
+[enrollment-server.md](enrollment-server.md)).
+
 So far the device takes the zones without asking its user. So whoever can sign bundles (the
 server, or anyone with its CA key) can send the queries for any name, `example.com` as well as
 `internal`, to a server of their choice, on devices that use the resolver. Asking the user to
@@ -508,6 +512,9 @@ from before the change goes on everyone else's blocklist one `poll_interval` aft
 (not in the device's own bundle), whether the device renewed by then or not: its certificate
 still has the old groups. A device that couldn't renew by then can't reach its peers until it
 does. Such keys stay on the blocklist until their certificates expire.
+
+The same goes for a device's hostnames, except that the old key is only blocked if the device
+lost one: a certificate that merely lacks a new name does no harm.
 
 Renewal doesn't depend on the certificate: a device whose certificate expired (e.g. a phone that
 was off for weeks) renews like any other, as long as the identity provider still accepts its user.

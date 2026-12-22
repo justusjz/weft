@@ -188,6 +188,10 @@ const MIGRATIONS: &[&str] = &[
         started BIGINT NOT NULL
     );
     ",
+    // 6: the devices' hostnames (see `Device::hostnames`); NULL: none
+    "
+    ALTER TABLE devices ADD COLUMN hostname_list BLOB;
+    ",
 ];
 
 /// How long a transaction waits for another process's (another replica's
@@ -405,7 +409,7 @@ fn device_id(bytes: Vec<u8>) -> Result<DeviceId> {
 const DEVICE_COLUMNS: &str = "name, platform, owner, address_list, group_list, certificate, \
                               key_history, renewal, renewed_at, bundle, generation, dirty, \
                               notices, next_notice, removed, reauth, managed, replica, \
-                              endpoint, relay, renew_requested";
+                              endpoint, relay, renew_requested, hostname_list";
 
 /// A device from a row of `DEVICE_COLUMNS` (after `skip` others).
 fn device_row(row: &Row, skip: usize) -> rusqlite::Result<Result<Device>> {
@@ -415,6 +419,7 @@ fn device_row(row: &Row, skip: usize) -> rusqlite::Result<Result<Device>> {
     let bundle: Option<Vec<u8>> = row.get(skip + 9)?;
     let renewed_at: Option<i64> = row.get(skip + 8)?;
     let (addresses, groups, keys, notices) = (blob(3)?, blob(4)?, blob(6)?, blob(12)?);
+    let hostnames: Option<Vec<u8>> = row.get(skip + 21)?;
     let fields = (
         row.get::<_, String>(skip)?,
         row.get::<_, String>(skip + 1)?,
@@ -465,6 +470,10 @@ fn device_row(row: &Row, skip: usize) -> rusqlite::Result<Result<Device>> {
             user,
             addresses: decode_prefixes(&addresses).ok_or_else(|| malformed("addresses"))?,
             groups: decode_texts(&groups).ok_or_else(|| malformed("groups"))?,
+            hostnames: match hostnames {
+                None => Vec::new(),
+                Some(list) => decode_texts(&list).ok_or_else(|| malformed("hostnames"))?,
+            },
             key: certificate.tbs().public_key.clone(),
             certificate,
             keys: decode_keys(&keys).ok_or_else(|| malformed("keys"))?,
@@ -534,7 +543,7 @@ impl Transaction for Tx<'_> {
             &format!(
                 "INSERT OR REPLACE INTO devices (id, {DEVICE_COLUMNS})
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                         ?16, ?17, ?18, ?19, ?20, ?21, ?22)"
+                         ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)"
             ),
             params![
                 id.as_slice(),
@@ -559,6 +568,7 @@ impl Transaction for Tx<'_> {
                 d.endpoint,
                 d.relay,
                 d.renew_requested,
+                encode_texts(&d.hostnames),
             ],
         )?;
         Ok(())

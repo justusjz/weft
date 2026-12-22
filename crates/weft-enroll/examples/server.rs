@@ -71,6 +71,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
         )],
         blocked: vec![],
         dns_forward: vec![],
+        hostname_zone: None,
         routes: vec![],
     };
     settings.check()?;

@@ -111,11 +111,33 @@ pub struct RouteSetting {
 }
 
 /// The settings' `[dns]`.
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerDns {
+    /// The zone of the devices' names, which the replicas' own lighthouses
+    /// answer for (see `Settings::hostname_zone`); empty: none. Only
+    /// written if it's another than the default, so that versions from
+    /// before it can still read the settings.
+    #[serde(default = "default_zone", skip_serializing_if = "is_default_zone")]
+    pub zone: String,
     #[serde(default)]
     pub forward: Vec<crate::node::resolver::zones::Forward>,
+}
+
+impl Default for ServerDns {
+    fn default() -> ServerDns {
+        ServerDns {
+            zone: default_zone(),
+            forward: Vec::new(),
+        }
+    }
+}
+
+fn default_zone() -> String {
+    "internal".into()
+}
+fn is_default_zone(zone: &str) -> bool {
+    zone == default_zone()
 }
 
 /// Devices a user may enroll by signing in, at once.
@@ -242,6 +264,7 @@ impl NetworkSettings {
             hosts,
             blocked,
             dns_forward: self.dns.forward.clone(),
+            hostname_zone: Some(self.dns.zone.clone()).filter(|z| !z.is_empty()),
             routes,
         };
         settings.check().map_err(invalid)?;
@@ -564,4 +587,25 @@ pub fn local_options(file: &ConfigFile) -> Vec<String> {
         }
     }
     options
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_zone_is_internal_unless_set() {
+        let parse = |dns: &str| -> ServerDns { toml::from_str(dns).unwrap() };
+        // settings from before the zone existed, and what older versions
+        // can still read
+        assert_eq!(parse("").zone, "internal");
+        assert_eq!(ServerDns::default().zone, "internal");
+        let written = toml::to_string(&ServerDns::default()).unwrap();
+        assert!(!written.contains("zone"), "{written}");
+        // turned off, or another one: kept
+        for zone in ["", "home.arpa"] {
+            let dns = parse(&format!("zone = {zone:?}"));
+            assert_eq!(parse(&toml::to_string(&dns).unwrap()).zone, zone);
+        }
+    }
 }

@@ -296,6 +296,7 @@ mod tests {
                 endpoint: None,
                 relay: false,
                 renew_requested: false,
+                hostnames: Vec::new(),
             },
         )
         .unwrap();

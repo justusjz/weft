@@ -101,6 +101,11 @@ pub struct Device {
     pub user: Option<String>,
     pub addresses: Vec<Prefix>,
     pub groups: Vec<String>,
+    /// Its names in the network's DNS (see `Settings::hostname_zone`): its
+    /// own name in lowercase, if it can be one and no other device has it,
+    /// and others the admin gave it, for services. Kept while there's no
+    /// zone, but only in certificates with one.
+    pub hostnames: Vec<String>,
     pub key: PublicKey,
     pub certificate: Certificate,
     /// Every key the device had, and until when its certificate was valid.
@@ -127,7 +132,7 @@ pub struct Device {
     pub replica: Option<String>,
     pub endpoint: Option<String>,
     pub relay: bool,
-    /// Its groups changed: it's asked to renew now (see `renew_after` in
+    /// Its groups or hostnames changed: it's asked to renew now (see `renew_after` in
     /// its bundle), for a certificate with the new ones.
     pub renew_requested: bool,
 }
@@ -727,6 +732,7 @@ pub fn conformance<S: Storage>(mut open: impl FnMut() -> S) {
             user: user.map(Into::into),
             addresses,
             groups: vec!["staff".into(), "ssh".into()],
+            hostnames: vec![],
             certificate: Certificate::issue(tbs, &ca),
             keys: vec![(key.fingerprint(), 500)],
             key,
@@ -789,6 +795,7 @@ pub fn conformance<S: Storage>(mut open: impl FnMut() -> S) {
     alice.endpoint = Some("192.0.2.1:4242".into());
     alice.relay = true;
     alice.renew_requested = true;
+    alice.hostnames = vec!["a".into(), "web".into()];
     alice.reauth = true;
     tx.put_device(&a, &alice).unwrap();
     assert!(same(&tx.device(&a).unwrap().unwrap(), &alice));

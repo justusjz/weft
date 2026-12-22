@@ -375,6 +375,10 @@ if [ -n "$BUILTIN" ]; then
   # a second device, in namespace C
   sed -e "s|$WORK/dev\"|$WORK/dev2\"|; s|dev.sock|dev2.sock|" dev.toml > dev2.toml
   "$SERVER_BIN" code --name laptop | inc "$BIN" enroll --state "$WORK/dev2" --yes
+  # names are hostnames, each only once
+  "$SERVER_BIN" code --name Laptop 2>name.out && fail "a code for a name that's taken"
+  grep -q "the name Laptop is taken" name.out || fail "a taken name: $(cat name.out)"
+  "$SERVER_BIN" code --name "my laptop" 2>name.out && fail "a code for a name that's no hostname"
 fi
 "$SERVER_BIN" devices
 
@@ -519,6 +523,23 @@ case $SCENARIO in
     # which serves it through its proxy, for staff only
     "$BIN" print "$DEVSTATE/bundle" | grep -q "routes: *10.77.0.0/16 via fd00::1" ||
       fail "no route in phone's bundle: $("$BIN" print "$DEVSTATE/bundle")"
+    # the devices' names: the lighthouse answers for them, and the bundle
+    # sends their zone there
+    grep -A1 "^\[dns.serve\]" server/lighthouse.toml | grep -q '^zone = "internal"' ||
+      fail "the lighthouse serves no names: $(cat server/lighthouse.toml)"
+    "$BIN" print "$DEVSTATE/bundle" | grep -q "internal.*fd00::1" ||
+      fail "no zone in phone's bundle: $("$BIN" print "$DEVSTATE/bundle")"
+    names() {
+      for name in "laptop fd00::3" "lighthouse fd00::1"; do
+        for i in $(seq 1 40); do
+          GOT=$(inb python3 -I "$DIR/dnsq.py" --aaaa fd00::1 "${name% *}.internal" || true)
+          [ "$GOT" = "${name#* }" ] && break
+          sleep 0.25
+        done
+        [ "$GOT" = "${name#* }" ] || fail "$1: ${name% *}.internal is \"$GOT\""
+      done
+    }
+    names "after the start"
     "$BIN" print dev2/bundle | grep -q "routes:" && fail "a route for laptop, which isn't staff"
     grep -q "^gateway_proxy = true" server/lighthouse.toml ||
       fail "no gateway_proxy for the lighthouse: $(cat server/lighthouse.toml)"
@@ -607,6 +628,7 @@ case $SCENARIO in
     DEV2=$!
     sleep 2
     pings "after the lighthouse's renewal"
+    names "after the lighthouse's renewal"
     # without routes, the lighthouse runs without its proxy: restarted
     routes_json() {
       curl -s --cacert tls-ca.pem -H "Cookie: $COOKIE" -H "Origin: $ORIGIN" -H "X-CSRF-Token: $CSRF" \
@@ -618,6 +640,7 @@ case $SCENARIO in
     starts() { grep -c "INFO started name=lighthouse" server.log; }
     for i in $(seq 1 30); do [ "$(starts)" -ge 2 ] && break; sleep 1; done
     [ "$(starts)" -ge 2 ] || fail "the lighthouse didn't restart: $(tail -5 server.log)"
+    names "after the lighthouse's restart"
     ;;
   remove)
     ID=$("$SERVER_BIN" devices | awk '{print $1}')

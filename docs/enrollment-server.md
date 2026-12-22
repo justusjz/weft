@@ -142,6 +142,7 @@ upgrades so, with no change on the devices.
 | `[[blocked]]` | none | Blocked certificates and keys, as in a node's `[[blocked]]`; the keys of removed devices are added by the server |
 | `[[routes]]` | none | Networks behind the server's own lighthouse, for the devices: `prefix` (e.g. `"192.168.100.0/24"`) and `groups` (the groups whose devices get it; none: every device), at most 32, see "Routes" below |
 | `[[dns.forward]]` | none | Split DNS for the devices: zones with servers of their own, as in a node's `[[dns.forward]]` (`zones`, `servers`, `fallback`), with its limits; Android and iOS devices turn their resolver on for them (see "Split DNS" in [enrollment.md](enrollment.md)) |
+| `zone` in `[dns]` | `"internal"` | The DNS zone of the devices' names, see "Names" below; `""` turns names off |
 | `[oidc]` | none | Signing in with an identity provider, see below |
 
 Durations are numbers with `s`, `m`, `h` or `d`, e.g. `90d` or `1h30m`.
@@ -374,6 +375,28 @@ takes them at once, devices get them with their next bundle (at their next poll,
 (restarts, for its first route or after its last one, to turn its proxy on or off). Other
 replicas take them when they start again. `[[routes]]` of an imported configuration are only the
 first ones.
+
+## Names
+
+Devices can reach each other by name: with `--lighthouse`, the device `laptop` is
+`laptop.internal`. This is on by default, also for networks from before it existed; `zone` in
+`[dns]` of an imported configuration sets another zone, or none.
+
+The names are in the certificates (`hostnames`, see "Names for Nodes" in
+[configuration.md](configuration.md)), and the server's own lighthouses answer for the devices
+connected to them. Bundles send the zone's queries to these lighthouses, as with
+`[[dns.forward]]`. If no lighthouse knows a name (e.g. its device is off), the query goes to the
+phone's usual resolvers. So far only Android and iOS devices use the zone, since Weft's resolver
+only runs there; every device can be reached by its name. A zone the configuration's own
+`[[dns.forward]]` already has stays as it's configured there, and without a lighthouse of the
+server's, bundles have no zone.
+
+A device's hostname is its name in lowercase. With a zone, `weft-server code` and the web
+interface therefore only take names that are hostnames (letters, digits and hyphens, at most 63)
+and that no other device has. Devices from before the zone keep their names, and are asked to
+renew at their next poll, for a certificate with the hostname. Those whose name isn't a hostname
+(`Alice's phone`), or that share it with another device, get none: enroll them again under
+another name. The lighthouses of several replicas share the hostname `lighthouse`.
 
 ## State and Audit Log
 

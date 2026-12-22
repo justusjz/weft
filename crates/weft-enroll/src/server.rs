@@ -10,14 +10,17 @@
 //! a user again at renewal goes through `Directory`.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
 use aws_lc_rs::rand;
 
 use super::{
-    cert::{Certificate, MAX_CERTIFICATE_LEN, Tbs, TrustAnchor, valid_addresses},
+    cert::{
+        Certificate, MAX_CERTIFICATE_LEN, MAX_HOSTNAMES, Tbs, TrustAnchor, valid_addresses,
+        valid_hostname, valid_hostnames,
+    },
     log_limit::limited,
     message::{
         Answer, Blocked, BlockedEntry, Body, Bundle, ErrorCode, Invite, MAX_ADDRESSES, MAX_BLOCKED,
@@ -94,6 +97,12 @@ pub struct Settings {
     pub blocked: Vec<BlockedEntry>,
     /// Split DNS for the devices (see `Network::dns_forward`).
     pub dns_forward: Vec<zones::Forward>,
+    /// The zone of the devices' names (e.g. `internal`), for DNS: each
+    /// device's certificate has its hostnames (see `Device::hostnames`),
+    /// which the managed nodes answer for (as lighthouses with
+    /// `[dns.serve]`), and bundles send the zone's queries there. None:
+    /// certificates have no hostnames.
+    pub hostname_zone: Option<String>,
     /// Networks the managed nodes serve (the replicas' own lighthouses, as
     /// gateways): devices get those of them their groups allow, routed
     /// through the first managed node (see `Network::routes`). None
@@ -201,6 +210,13 @@ impl Settings {
                 ));
             }
         }
+        if let Some(zone) = &self.hostname_zone
+            && !zones::is_valid(zone)
+        {
+            return Err(format!(
+                "dns: {zone:?} is not a zone name (lowercase, without a trailing dot)"
+            ));
+        }
         // what devices take (the resolver's addresses aren't servers)
         zones::validate(&self.dns_forward, &[zones::IPV6.into(), zones::IPV4.into()])
             .map_err(|e| format!("[[dns.forward]]: {e}"))
@@ -224,6 +240,7 @@ impl Settings {
             && self.hosts == other.hosts
             && self.blocked == other.blocked
             && self.dns_forward == other.dns_forward
+            && self.hostname_zone == other.hostname_zone
             && self.routes == other.routes
     }
 }
@@ -329,6 +346,8 @@ pub struct DeviceSummary {
     pub user: Option<String>,
     pub addresses: Vec<Prefix>,
     pub groups: Vec<String>,
+    /// Its names in DNS (see `Device::hostnames`).
+    pub hostnames: Vec<String>,
     /// Its certificate's end, and its last renewal (if known).
     pub not_after: u64,
     pub renewed_at: Option<u64>,
@@ -464,7 +483,7 @@ where
             }
         };
         tx.commit()?;
-        Ok(Server {
+        let mut server = Server {
             settings,
             ca,
             directory,
@@ -473,7 +492,9 @@ where
             challenges: Challenges {
                 key: aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, &key),
             },
-        })
+        };
+        server.op(|op| op.assign_hostnames())?;
+        Ok(server)
     }
 
     /// Run `f` in a transaction: committed if it returns Ok, otherwise
@@ -546,7 +567,11 @@ where
         if !same {
             self.settings_changed()?;
         }
+        let named = settings.hostname_zone.is_some() && self.settings.hostname_zone.is_none();
         self.settings = settings;
+        if named {
+            self.op(|op| op.assign_hostnames())?;
+        }
         Ok(Ok(()))
     }
 
@@ -585,7 +610,8 @@ where
     }
 
     /// A new enrollment code for `grant`. Err with what's wrong with its
-    /// fixed addresses, if any (see `Op::check_fixed`).
+    /// fixed addresses, if any (see `Op::check_fixed`), or with its name:
+    /// with a `hostname_zone`, it has to be a free hostname.
     pub fn create_code(
         &mut self,
         grant: Grant,
@@ -596,6 +622,9 @@ where
             if let Some(addresses) = &grant.addresses
                 && let Err(e) = op.check_fixed(addresses, now)?
             {
+                return Ok(Err(e));
+            }
+            if let Err(e) = op.check_name(&grant.name)? {
                 return Ok(Err(e));
             }
             op.tx.put_code(&code, &grant)?;
@@ -753,6 +782,74 @@ where
         })
     }
 
+    /// Give the device `id` the hostnames `names` (by `who`, for the audit
+    /// log) besides its own name: for services, which several devices can
+    /// share. It's asked to renew for them; if it lost any, its current key
+    /// is blocked after a while, as for new groups (`change_groups`). Err
+    /// with what's wrong, if it can't have them.
+    pub fn set_hostnames(
+        &mut self,
+        id: DeviceId,
+        names: Vec<String>,
+        who: &str,
+        now: u64,
+    ) -> Result<std::result::Result<(), String>> {
+        self.op(|op| {
+            if op.settings.hostname_zone.is_none() {
+                return Ok(Err("names are turned off for this network".into()));
+            }
+            let Some(mut device) = op.tx.device(&id)? else {
+                return Ok(Err("no such device".into()));
+            };
+            if device.removed {
+                return Ok(Err("it's removed".into()));
+            }
+            if device.managed {
+                return Ok(Err("it's a server's own lighthouse".into()));
+            }
+            let own = device.name.to_ascii_lowercase();
+            let mut hostnames: Vec<String> = device.hostnames.clone();
+            hostnames.retain(|h| *h == own);
+            for name in &names {
+                if !valid_hostname(name) {
+                    return Ok(Err(not_a_hostname(name)));
+                }
+                if *name != own {
+                    hostnames.push(name.clone());
+                }
+            }
+            if !valid_hostnames(&hostnames) {
+                return Ok(Err(format!(
+                    "at most {MAX_HOSTNAMES} names, the device's own included, each once"
+                )));
+            }
+            let devices = op.tx.devices()?;
+            let owner = devices.iter().find(|(other, d)| {
+                *other != id && !d.removed && names.contains(&d.name.to_ascii_lowercase())
+            });
+            if let Some((_, owner)) = owner {
+                return Ok(Err(format!("{} is a device's own name", owner.name)));
+            }
+            if hostnames == device.hostnames {
+                return Ok(Ok(()));
+            }
+            let lost = device.hostnames.iter().any(|h| !hostnames.contains(h));
+            let text = format!(
+                "{who} changed {}'s hostnames: {} instead of {}",
+                device.name,
+                list(&hostnames),
+                list(&device.hostnames)
+            );
+            device.hostnames = hostnames;
+            match lost {
+                true => op.replace_certificate(id, &mut device, now)?,
+                false => op.request_renewal(id, &mut device)?,
+            }
+            op.log(now, text)?;
+            Ok(Ok(()))
+        })
+    }
+
     /// Upkeep: call it every minute or so (the reference server does).
     /// It forgets expired pending enrollments and nonces (requests don't,
     /// to keep their transactions small), and once revoked keys take
@@ -806,6 +903,7 @@ where
                     user: d.user,
                     addresses: d.addresses,
                     groups: d.groups,
+                    hostnames: d.hostnames,
                     renewed_at: d.renewed_at,
                     removed: d.removed,
                     managed: d.managed,
@@ -836,13 +934,13 @@ where
                 Vec::new(),
                 None,
                 key.clone(),
+                true,
                 now,
             )?
             else {
                 return Ok(None);
             };
             let mut device = op.device(&id)?;
-            device.managed = true;
             device.replica = Some(node.replica.clone());
             device.endpoint = Some(node.endpoint.clone());
             device.relay = node.relay;
@@ -884,6 +982,16 @@ where
     /// A device's current certificate.
     pub fn certificate(&mut self, id: &DeviceId) -> Result<Option<Certificate>> {
         self.op(|op| Ok(op.tx.device(id)?.map(|d| d.certificate)))
+    }
+
+    /// Whether device `id`'s certificate has other hostnames than it should:
+    /// a managed one's needs a renewal (`renew_managed`).
+    pub fn hostnames_outdated(&mut self, id: DeviceId) -> Result<bool> {
+        self.op(|op| {
+            let device = op.device(&id)?;
+            Ok(op.settings.hostname_zone.is_some()
+                && device.certificate.tbs().hostnames != device.hostnames)
+        })
     }
 
     /// A new certificate for a managed device's `new_key`, whenever the
@@ -1094,6 +1202,7 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
                 groups,
                 grant.addresses,
                 request.key.clone(),
+                false,
                 ctx.now,
             )?;
             // used up only once it worked
@@ -1238,6 +1347,7 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
                     groups,
                     None,
                     pending.key,
+                    false,
                     ctx.now,
                 )?
                 else {
@@ -1510,6 +1620,7 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
             &device.name,
             &device.addresses,
             &device.groups,
+            &device.hostnames,
             new_key,
             now,
         ) else {
@@ -1538,11 +1649,8 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         Ok(true)
     }
 
-    /// Give the device `groups`: it's asked to renew (at its next poll),
-    /// for a certificate with them, and its current key is blocked once
-    /// it had a poll interval to do so (its certificate has the old
-    /// groups). A device that can't renew by then is cut off until it
-    /// does.
+    /// Give the device `groups`, in a new certificate (see
+    /// `replace_certificate`).
     fn change_groups(
         &mut self,
         id: DeviceId,
@@ -1551,9 +1659,22 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         now: u64,
     ) -> Result<()> {
         device.groups = groups;
+        self.replace_certificate(id, device, now)
+    }
+
+    /// The device is asked to renew at its next poll, for a certificate
+    /// with what changed.
+    fn request_renewal(&mut self, id: DeviceId, device: &mut Device) -> Result<()> {
         device.renew_requested = true;
         device.dirty = true;
-        self.tx.put_device(&id, device)?;
+        self.tx.put_device(&id, device)
+    }
+
+    /// `request_renewal`, and its current key is blocked once it had a poll
+    /// interval to do so: its certificate has what it shouldn't anymore. A
+    /// device that can't renew by then is cut off until it does.
+    fn replace_certificate(&mut self, id: DeviceId, device: &mut Device, now: u64) -> Result<()> {
+        self.request_renewal(id, device)?;
         self.tx.revoke_key(
             &device.key.fingerprint(),
             &id,
@@ -1613,17 +1734,99 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         }
         let who = part(user.display.split('@').next().unwrap_or_default(), "user");
         let platform = part(platform, "device");
-        let taken: HashSet<String> = self
-            .tx
-            .devices()?
-            .into_iter()
-            .filter(|(_, d)| !d.removed)
-            .map(|(_, d)| d.name)
-            .collect();
+        let taken = self.taken_names(false)?;
         Ok((1..)
             .map(|n| format!("{who}-{platform}-{n}"))
             .find(|name| !taken.contains(name))
             .unwrap_or_default())
+    }
+
+    /// The names (lowercase) that devices have: their own, and their
+    /// hostnames. With `others`, without the managed nodes' own: those
+    /// share theirs.
+    fn taken_names(&self, others: bool) -> Result<HashSet<String>> {
+        let mut taken = HashSet::new();
+        for (_, device) in self.tx.devices()? {
+            if !device.removed && !(others && device.managed) {
+                taken.insert(device.name.to_ascii_lowercase());
+                taken.extend(device.hostnames);
+            }
+        }
+        Ok(taken)
+    }
+
+    /// Whether a new device can have `name`: with a `hostname_zone`, a
+    /// hostname (but for its case) that's still free.
+    fn check_name(&self, name: &str) -> Result<std::result::Result<(), String>> {
+        if self.settings.hostname_zone.is_none() {
+            return Ok(Ok(()));
+        }
+        let hostname = name.to_ascii_lowercase();
+        if !valid_hostname(&hostname) {
+            return Ok(Err(not_a_hostname(name)));
+        }
+        if self.taken_names(false)?.contains(&hostname) {
+            return Ok(Err(format!("the name {name} is taken")));
+        }
+        Ok(Ok(()))
+    }
+
+    /// With a `hostname_zone`: give the devices that have none yet their
+    /// own names as hostnames, if they are ones and no other device has the
+    /// same (the managed nodes share theirs), and ask those whose
+    /// certificates lack hostnames to renew. For devices from before the
+    /// zone was set: new ones have theirs from the start.
+    fn assign_hostnames(&mut self) -> Result<()> {
+        if self.settings.hostname_zone.is_none() {
+            return Ok(());
+        }
+        let mut devices = self.tx.devices()?;
+        devices.retain(|(_, d)| !d.removed);
+        // who has a name: how many devices as their own (the managed ones
+        // count once), and who as a hostname
+        let mut own: HashMap<String, usize> = HashMap::new();
+        let mut managed: HashSet<String> = HashSet::new();
+        let mut assigned: HashSet<String> = HashSet::new();
+        for (_, device) in &devices {
+            let name = device.name.to_ascii_lowercase();
+            if !device.managed || managed.insert(name.clone()) {
+                *own.entry(name).or_default() += 1;
+            }
+            if !device.managed {
+                assigned.extend(device.hostnames.iter().cloned());
+            }
+        }
+        let mut changed = 0;
+        for (id, mut device) in devices {
+            let name = device.name.to_ascii_lowercase();
+            let named = valid_hostname(&name)
+                && !device.hostnames.contains(&name)
+                && device.hostnames.len() < MAX_HOSTNAMES
+                && own.get(&name) == Some(&1)
+                && !assigned.contains(&name);
+            if named {
+                device.hostnames.insert(0, name);
+            }
+            let outdated = device.certificate.tbs().hostnames != device.hostnames;
+            // (a managed one's replica sees that itself)
+            if !named && (!outdated || device.renew_requested || device.managed) {
+                continue;
+            }
+            changed += 1;
+            match device.managed {
+                // renewed by its replica (see `Server::hostnames_outdated`)
+                true => self.tx.put_device(&id, &device)?,
+                false => self.request_renewal(id, &mut device)?,
+            }
+        }
+        if changed > 0 {
+            // everyone gets the zone
+            self.bump_generation()?;
+            self.log.push(format!(
+                "{changed} devices get new certificates, with their names for DNS"
+            ));
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1635,8 +1838,22 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         groups: Vec<String>,
         addresses: Option<Vec<Prefix>>,
         key: PublicKey,
+        managed: bool,
         now: u64,
     ) -> Result<Option<DeviceId>> {
+        // its own name, unless another device has it by now
+        let mut hostnames = Vec::new();
+        if self.settings.hostname_zone.is_some() {
+            let hostname = name.to_ascii_lowercase();
+            if valid_hostname(&hostname) && !self.taken_names(managed)?.contains(&hostname) {
+                hostnames.push(hostname);
+            } else {
+                self.log(
+                    now,
+                    format!("{name} gets no name in DNS: invalid, or taken"),
+                )?;
+            }
+        }
         let addresses = match addresses {
             // fixed by an enrollment code: unless a device has one already
             Some(addresses) => {
@@ -1666,6 +1883,7 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
             &name,
             &addresses,
             &groups,
+            &hostnames,
             &key,
             now,
         ) else {
@@ -1690,6 +1908,7 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
             user,
             addresses,
             groups,
+            hostnames,
             keys: vec![(key.fingerprint(), certificate.tbs().not_after)],
             key,
             certificate,
@@ -1702,7 +1921,7 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
             next_notice: 0,
             removed: false,
             reauth: false,
-            managed: false,
+            managed,
             replica: None,
             endpoint: None,
             relay: false,
@@ -1923,6 +2142,7 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
                 .collect(),
             None => Vec::new(),
         };
+        let dns_forward = self.dns_forward(&device.addresses, &inputs.managed);
         let (lighthouses, relays, hosts) = self.lighthouses(inputs.managed);
         let serial = device.bundle.as_ref().map_or(1, |b| b.bundle().serial + 1);
         let network = (!device.removed).then(|| Network {
@@ -1932,7 +2152,7 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
             lighthouses,
             relays,
             hosts,
-            dns_forward: self.settings.dns_forward.clone(),
+            dns_forward,
             routes,
             renew_after: if device.renew_requested {
                 now
@@ -1977,6 +2197,42 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         device.dirty = false;
         self.tx.put_device(&id, &device)?;
         Ok(Some(bundle))
+    }
+
+    /// The split-DNS zones for a device with `addresses`: the configured
+    /// ones, and the zone of the devices' names, answered by the managed
+    /// nodes, at addresses of the device's families. Without that one if
+    /// it's configured, too (then that counts), or there's no room for it.
+    fn dns_forward(
+        &self,
+        addresses: &[Prefix],
+        managed: &[(DeviceId, Device)],
+    ) -> Vec<zones::Forward> {
+        let mut forwards = self.settings.dns_forward.clone();
+        let Some(zone) = &self.settings.hostname_zone else {
+            return forwards;
+        };
+        let servers: Vec<IpAddr> = managed
+            .iter()
+            .filter_map(|(_, node)| {
+                node.addresses.iter().map(|a| a.addr()).find(|server| {
+                    addresses
+                        .iter()
+                        .any(|a| a.addr().is_ipv4() == server.is_ipv4())
+                })
+            })
+            .take(zones::MAX_SERVERS)
+            .collect();
+        let zones: Vec<&String> = forwards.iter().flat_map(|f| &f.zones).collect();
+        let room = forwards.len() < zones::MAX_FORWARDS && zones.len() < zones::MAX_ZONES;
+        if room && !zones.contains(&zone) && !servers.is_empty() {
+            forwards.push(zones::Forward {
+                zones: vec![zone.clone()],
+                servers,
+                fallback: true,
+            });
+        }
+        forwards
     }
 
     /// The lighthouses, relays and hosts bundles list: the configured
@@ -2038,13 +2294,20 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
     }
 }
 
-/// Groups, for the audit log.
+/// Groups or hostnames, for the audit log.
 fn list(groups: &[String]) -> String {
     if groups.is_empty() {
         "none".into()
     } else {
         groups.join(", ")
     }
+}
+
+fn not_a_hostname(name: &str) -> String {
+    format!(
+        "{name:?} can't be a name in DNS: only letters, digits and hyphens (not at the start or \
+         end), at most 63"
+    )
 }
 
 /// When a device may renew `certificate`: halfway through its lifetime.
@@ -2059,12 +2322,14 @@ const MAX_KEYS_PER_DEVICE: usize = 4;
 
 /// A certificate, unless it would be too large (`MAX_CERTIFICATE_LEN`):
 /// with too many groups, say.
+#[allow(clippy::too_many_arguments)]
 fn issue(
     ca: &SigningKey,
     settings: &Settings,
     name: &str,
     addresses: &[Prefix],
     groups: &[String],
+    hostnames: &[String],
     key: &PublicKey,
     now: u64,
 ) -> Option<Certificate> {
@@ -2073,7 +2338,10 @@ fn issue(
         addresses: addresses.to_vec(),
         groups: groups.to_vec(),
         segments: Vec::new(),
-        hostnames: Vec::new(),
+        hostnames: match settings.hostname_zone {
+            Some(_) => hostnames.to_vec(),
+            None => Vec::new(),
+        },
         issued_at: now,
         not_after: now + settings.certificate_lifetime,
         public_key: key.clone(),
@@ -2182,6 +2450,7 @@ pub mod testing {
             hosts: vec![("fd00::1".parse().unwrap(), vec!["192.0.2.1:4242".into()])],
             blocked: vec![],
             dns_forward: Vec::new(),
+            hostname_zone: None,
             routes: Vec::new(),
         }
     }
@@ -2649,6 +2918,185 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
+    }
+
+    fn grant(name: &str) -> Grant {
+        Grant {
+            name: name.into(),
+            groups: vec![],
+            user: None,
+            addresses: None,
+            expires: 1_000_000,
+        }
+    }
+
+    /// Set the zone on a network that has devices: they get their own names
+    /// where they can, and renew for them; without blocking anyone.
+    #[test]
+    fn devices_get_their_names_as_hostnames() {
+        let (mut server, _) = server();
+        server.settings.certificate_lifetime = 30 * 86400;
+        let keys: Vec<SigningKey> = (0..4).map(|_| SigningKey::generate()).collect();
+        // two can't have theirs: they'd be the same
+        for (key, name) in keys.iter().zip(["Phone", "tv", "TV", "Justus' laptop"]) {
+            enroll_with_code(&mut server, key, name, 100);
+        }
+        let node = |replica: &str| ManagedNode {
+            replica: replica.into(),
+            endpoint: "lh.example.com:4242".into(),
+            relay: false,
+        };
+        let create = |server: &mut TestServer, replica| {
+            let key = SigningKey::generate();
+            server
+                .create_managed(
+                    "lighthouse",
+                    "own",
+                    &node(replica),
+                    key.public_key().clone(),
+                    100,
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let old_node = create(&mut server, "a");
+        let mut settings = server.settings.clone();
+        settings.hostname_zone = Some("internal".into());
+        server.set_settings(settings.clone()).unwrap().unwrap();
+        let new_node = create(&mut server, "b");
+
+        // the replicas' nodes share theirs
+        assert!(server.hostnames_outdated(old_node).unwrap());
+        let new_key = SigningKey::generate();
+        assert!(
+            server
+                .renew_managed(old_node, new_key.public_key(), 150)
+                .unwrap()
+        );
+        for id in [old_node, new_node] {
+            assert!(!server.hostnames_outdated(id).unwrap());
+            let certificate = server.certificate(&id).unwrap().unwrap();
+            assert_eq!(certificate.tbs().hostnames, ["lighthouse"]);
+        }
+
+        // the zone goes to both nodes, for everyone
+        let bundle = current_bundle(&mut server, &keys[0], 200);
+        let network = bundle.network.unwrap();
+        let [forward] = &network.dns_forward[..] else {
+            panic!("{:?}", network.dns_forward)
+        };
+        assert_eq!(forward.zones, ["internal"]);
+        assert_eq!((forward.servers.len(), forward.fallback), (2, true));
+        assert_eq!(network.renew_after, 200);
+        let renewed = SigningKey::generate();
+        let renew = Body::Renew {
+            new_key: renewed.public_key().clone(),
+        };
+        let answer = send(&mut server, &keys[0], Some(&renewed), renew, 210);
+        let Answer::Ok { bundle } = answer else {
+            panic!("{answer:?}")
+        };
+        let bundle = SignedBundle::decode(&bundle).unwrap();
+        let network = bundle.bundle().network.as_ref().unwrap();
+        // the certificate's name stays as it was
+        let tbs = network.certificate.tbs();
+        assert_eq!(
+            (tbs.name.as_str(), &tbs.hostnames[..]),
+            ("Phone", &["phone".to_string()][..])
+        );
+        assert!(network.renew_after > 86400);
+        for key in &keys[1..] {
+            let network = current_bundle(&mut server, key, 220).network.unwrap();
+            assert!(network.renew_after > 86400);
+            assert_eq!(network.dns_forward.len(), 1);
+        }
+        server.maintain(100_000).unwrap();
+        assert!(!blocks(
+            &current_bundle(&mut server, &keys[1], 100_000),
+            &keys[0]
+        ));
+
+        // the configuration's own zone counts, if it's the same
+        settings.dns_forward = vec![zones::Forward {
+            zones: vec!["internal".into()],
+            servers: vec!["10.0.0.200".parse().unwrap()],
+            fallback: false,
+        }];
+        server.set_settings(settings.clone()).unwrap().unwrap();
+        let network = current_bundle(&mut server, &renewed, 100_010)
+            .network
+            .unwrap();
+        assert_eq!(network.dns_forward, settings.dns_forward);
+        settings.hostname_zone = Some("Internal".into());
+        assert!(server.set_settings(settings).unwrap().is_err());
+    }
+
+    #[test]
+    fn hostnames_for_services() {
+        let (mut server, _) = server();
+        server.settings.certificate_lifetime = 30 * 86400;
+        server.settings.hostname_zone = Some("internal".into());
+        let keys: Vec<SigningKey> = (0..2).map(|_| SigningKey::generate()).collect();
+        let ids: Vec<DeviceId> = keys
+            .iter()
+            .zip(["web1", "web2"])
+            .map(|(key, name)| {
+                let bundle = enroll_with_code(&mut server, key, name, 100);
+                let tbs = bundle.bundle().network.as_ref().unwrap().certificate.tbs();
+                assert_eq!(tbs.hostnames, [name]);
+                bundle.bundle().device.as_slice().try_into().unwrap()
+            })
+            .collect();
+        let set = |server: &mut TestServer, i: usize, names: &[&str], t| {
+            let names = names.iter().map(|n| n.to_string()).collect();
+            server.set_hostnames(ids[i], names, "root", t).unwrap()
+        };
+        let hostnames = |server: &mut TestServer, i: usize| {
+            let devices = server.devices().unwrap();
+            devices
+                .into_iter()
+                .find(|d| d.id == ids[i])
+                .unwrap()
+                .hostnames
+        };
+        // both can have it
+        assert_eq!(set(&mut server, 0, &["web", "db"], 200), Ok(()));
+        assert_eq!(set(&mut server, 1, &["web"], 200), Ok(()));
+        assert_eq!(hostnames(&mut server, 0), ["web1", "web", "db"]);
+        assert_eq!(
+            server.audit().pop().unwrap().1,
+            "root changed web2's hostnames: web2, web instead of web2"
+        );
+        let bundle = current_bundle(&mut server, &keys[0], 210);
+        assert_eq!(bundle.network.unwrap().renew_after, 210);
+        // not another device's own, nor what isn't one, nor too many
+        for bad in [&["web2"][..], &["a.b"], &["Web"], &["a", "a"]] {
+            assert!(set(&mut server, 0, bad, 220).is_err(), "{bad:?}");
+        }
+        let eight = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        assert!(set(&mut server, 0, &eight, 220).is_err());
+        assert_eq!(hostnames(&mut server, 0), ["web1", "web", "db"]);
+        // no new device gets a name that's taken, or isn't one
+        for bad in ["web", "WEB1", "db", "my phone", ""] {
+            assert!(
+                server.create_code(grant(bad), 230).unwrap().is_err(),
+                "{bad}"
+            );
+        }
+        assert!(server.create_code(grant("web3"), 230).unwrap().is_ok());
+        // more names block nothing; fewer block the old certificate
+        server.maintain(5000).unwrap();
+        assert!(!blocks(
+            &current_bundle(&mut server, &keys[1], 5000),
+            &keys[0]
+        ));
+        assert_eq!(set(&mut server, 0, &["web"], 5000), Ok(()));
+        assert_eq!(hostnames(&mut server, 0), ["web1", "web"]);
+        server.maintain(5000 + 3600).unwrap();
+        assert!(blocks(
+            &current_bundle(&mut server, &keys[1], 8700),
+            &keys[0]
+        ));
     }
 
     #[test]

@@ -611,6 +611,14 @@ pub fn describe_bundle(text: &str) -> io::Result<String> {
                     .collect();
                 out.push_str(&format!("  routes:     {}\n", routes.join(", ")));
             }
+            for f in &n.dns_forward {
+                let servers: Vec<String> = f.servers.iter().map(|s| s.to_string()).collect();
+                out.push_str(&format!(
+                    "  dns:        {} via {}\n",
+                    f.zones.join(", "),
+                    servers.join(", ")
+                ));
+            }
         }
     }
     Ok(out)

@@ -104,9 +104,22 @@ struct NodeConfig<'a> {
     /// through its own proxy (see `node::gateway`), on Linux.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     gateway_proxy: bool,
+    /// It answers for the devices' names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dns: Option<NodeDns>,
     blocked: Vec<NodeBlocked>,
     /// A rule per route, for the groups it's for.
     inbound: Vec<NodeRule>,
+}
+
+#[derive(Serialize)]
+struct NodeDns {
+    serve: NodeServe,
+}
+
+#[derive(Serialize)]
+struct NodeServe {
+    zone: String,
 }
 
 #[derive(Serialize)]
@@ -328,13 +341,16 @@ impl Lighthouse {
     }
 
     /// Renew the lighthouse's certificate if it's time (or its key is
-    /// missing), and write its configuration if anything in it changed. A
-    /// crash between the renewal and writing its key leaves a key that
+    /// missing, or its hostnames changed), and write its configuration if
+    /// anything in it changed. A crash between the renewal and writing its key leaves a key that
     /// isn't the device's: the next start makes a new one. A running
     /// lighthouse reloads.
     pub fn update<D: Directory>(&mut self, server: &mut Server<D>, now: u64) -> io::Result<()> {
         let certificate = server.certificate(&self.id)?.expect("the managed device");
-        if self.key.is_none() || now >= renew_after(&certificate) {
+        if self.key.is_none()
+            || now >= renew_after(&certificate)
+            || server.hostnames_outdated(self.id)?
+        {
             let key = SigningKey::generate_for(MLDSA65_P384).expect("known algorithm");
             if server.renew_managed(self.id, key.public_key(), now)? {
                 write_key(&self.dir, &key)?;
@@ -348,7 +364,7 @@ impl Lighthouse {
         if self.written.as_deref() == Some(text.as_bytes()) {
             return Ok(());
         }
-        let restart = self.proxy_changed(&text);
+        let restart = self.needs_restart(&text);
         super::reference::write_state(&self.dir.join(CONFIG_FILE), text.as_bytes())?;
         self.written = Some(text.into_bytes());
         if let Some((reload, _)) = &self.supervisor {
@@ -383,6 +399,9 @@ impl Lighthouse {
             lock_memory: self.config.lock_memory,
             local_api: &self.config.local_api,
             gateway_proxy: cfg!(target_os = "linux") && !server.settings().routes.is_empty(),
+            dns: server.settings().hostname_zone.clone().map(|zone| NodeDns {
+                serve: NodeServe { zone },
+            }),
             blocked,
             inbound: gateway_rules(&server.settings().routes),
         };
@@ -392,13 +411,16 @@ impl Lighthouse {
         ))
     }
 
-    /// Restart the lighthouse if `gateway_proxy` changed (which only takes
-    /// effect on a restart); otherwise a reload (`update`) is enough.
-    fn proxy_changed(&self, text: &str) -> bool {
-        let proxy = |text: &str| text.lines().any(|l| l == "gateway_proxy = true");
+    /// Restart the lighthouse if `gateway_proxy` or `[dns.serve]` came or
+    /// went (which only takes effect on a restart); otherwise a reload
+    /// (`update`) is enough.
+    fn needs_restart(&self, text: &str) -> bool {
+        let fixed = |text: &str| {
+            ["gateway_proxy = true", "[dns.serve]"].map(|line| text.lines().any(|l| l == line))
+        };
         self.written
             .as_deref()
-            .is_some_and(|old| proxy(&String::from_utf8_lossy(old)) != proxy(text))
+            .is_some_and(|old| fixed(&String::from_utf8_lossy(old)) != fixed(text))
     }
 
     /// Start the lighthouse (after the first `update`), and keep it

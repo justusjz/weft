@@ -579,6 +579,7 @@ mod tests {
             relays: vec![],
             hosts: vec![],
             dns_forward: Vec::new(),
+            hostname_zone: None,
             routes: Vec::new(),
             blocked: vec![],
         };

@@ -597,6 +597,9 @@ old servers are dropped. Turning the resolver on or off needs a restart.
 
 ### Names for Nodes
 
+Networks with an enrollment server have this set up already, see "Names" in
+[enrollment-server.md](enrollment-server.md).
+
 A lighthouse can answer DNS queries for the hostnames in the nodes' certificates (`weft sign
 --hostnames web1,web`):
 
