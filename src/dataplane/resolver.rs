@@ -8,6 +8,10 @@
 //!   overlay address, into the send path like packets from TUN (`Injector`);
 //!   their replies, to ports the resolver reserved, the receive path takes
 //!   out after the firewall (`ZoneTap`).
+//!
+//! And, the same way, between the data plane and a lighthouse's DNS server
+//! (see `node::serve`): peers' queries (`ServeTap`), and its replies (an
+//! `Injector`).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -16,6 +20,7 @@ use crossbeam_channel::{Sender, TrySendError};
 
 use crate::{
     dataplane::{
+        addressing::Addressing,
         buffer::BufferPool,
         pipeline::{Message, MessageMeta, Pipeline, PipelineProducer, Work},
         tun::partial_checksum,
@@ -155,31 +160,7 @@ impl ZoneTap {
     /// packets with extension headers aren't: they go on to TUN, where the
     /// reserved sockets take and ignore them.
     pub fn take(&self, packet: &[u8]) -> Option<bool> {
-        let (dst, protocol, transport) = match packet.first()? >> 4 {
-            4 => {
-                let header = usize::from(packet.first()? & 0xf) * 4;
-                let fragment = u16::from_be_bytes([*packet.get(6)?, *packet.get(7)?]);
-                // more fragments, or an offset
-                if fragment & 0x3fff != 0 {
-                    return None;
-                }
-                let dst: [u8; 4] = packet.get(16..20)?.try_into().ok()?;
-                (
-                    IpAddr::V4(Ipv4Addr::from(dst)),
-                    *packet.get(9)?,
-                    packet.get(header..)?,
-                )
-            }
-            6 => {
-                let dst: [u8; 16] = packet.get(24..40)?.try_into().ok()?;
-                (
-                    IpAddr::V6(Ipv6Addr::from(dst)),
-                    *packet.get(6)?,
-                    packet.get(40..)?,
-                )
-            }
-            _ => return None,
-        };
+        let (dst, protocol, transport) = transport(packet)?;
         let src_port = u16::from_be_bytes([*transport.first()?, *transport.get(1)?]);
         let dst_port = u16::from_be_bytes([*transport.get(2)?, *transport.get(3)?]);
         if src_port != DNS_PORT
@@ -189,6 +170,68 @@ impl ZoneTap {
             return None;
         }
         Some(self.packets.try_send(packet.to_vec()).is_ok())
+    }
+}
+
+/// Where the receive path finds peers' queries to a lighthouse's DNS server
+/// (`[dns.serve]`, see `node::serve`), and where they go: TCP and UDP to
+/// port 53 on any of our own addresses.
+pub struct ServeTap {
+    /// Plain IP packets, as they came (checksums possibly partial: they
+    /// were authenticated).
+    packets: Sender<Vec<u8>>,
+}
+
+impl ServeTap {
+    pub fn new(packets: Sender<Vec<u8>>) -> ServeTap {
+        ServeTap { packets }
+    }
+
+    /// If `packet` (a plain IP packet the firewall let in) is for the DNS
+    /// server: hand it over, and whether it went (`false`: the queue is
+    /// full, it's dropped). `None` if it's not. Fragments aren't, as for
+    /// `ZoneTap`: queries are far smaller.
+    pub fn take(&self, packet: &[u8], addressing: &Addressing) -> Option<bool> {
+        let (dst, protocol, transport) = transport(packet)?;
+        let port = u16::from_be_bytes([*transport.get(2)?, *transport.get(3)?]);
+        if port != DNS_PORT
+            || !matches!(protocol, PROTO_UDP | PROTO_TCP)
+            || !addressing.own.contains(dst)
+        {
+            return None;
+        }
+        Some(self.packets.try_send(packet.to_vec()).is_ok())
+    }
+}
+
+/// A plain IP packet's destination, protocol and what follows the IP
+/// header. `None` for IPv4 fragments; IPv6 extension headers count as the
+/// protocol.
+fn transport(packet: &[u8]) -> Option<(IpAddr, u8, &[u8])> {
+    match packet.first()? >> 4 {
+        4 => {
+            let header = usize::from(packet.first()? & 0xf) * 4;
+            let fragment = u16::from_be_bytes([*packet.get(6)?, *packet.get(7)?]);
+            // more fragments, or an offset
+            if fragment & 0x3fff != 0 {
+                return None;
+            }
+            let dst: [u8; 4] = packet.get(16..20)?.try_into().ok()?;
+            Some((
+                IpAddr::V4(Ipv4Addr::from(dst)),
+                *packet.get(9)?,
+                packet.get(header..)?,
+            ))
+        }
+        6 => {
+            let dst: [u8; 16] = packet.get(24..40)?.try_into().ok()?;
+            Some((
+                IpAddr::V6(Ipv6Addr::from(dst)),
+                *packet.get(6)?,
+                packet.get(40..)?,
+            ))
+        }
+        _ => None,
     }
 }
 

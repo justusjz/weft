@@ -43,7 +43,7 @@ use crate::dataplane::{
     gateway::GatewayTap,
     gro::{Coalescer, TunOffload},
     pipeline::{ControlEvent, Drainer, MessageMeta, Output, Work},
-    resolver::ZoneTap,
+    resolver::{ServeTap, ZoneTap},
     table::TunnelTable,
     tunnel::{
         DataTunnel, OUTER_PACKET_TYPE_DATA, OUTER_PACKET_TYPE_PUNCH, RecvError, TunnelId,
@@ -68,6 +68,11 @@ crate::util::counters::counters! {
         pub zone_replies: u64,
         /// Such replies dropped: the resolver's queue was full.
         pub zone_replies_dropped: u64,
+        /// Peers' DNS queries, handed to Weft's own server (`[dns.serve]`)
+        /// instead of TUN.
+        pub dns_served: u64,
+        /// Such packets dropped: the server's queue was full.
+        pub dns_served_dropped: u64,
         /// Packets to networks we serve, handed to Weft's own proxy
         /// (`gateway_proxy`) instead of TUN.
         pub gateway: u64,
@@ -152,6 +157,8 @@ pub struct RxContext<'a, 'p> {
     pub inbound_run: InboundRun,
     /// With zones' servers in the overlay: where their replies go.
     pub zone_tap: Option<&'a ZoneTap>,
+    /// With `[dns.serve]`: where peers' DNS queries go.
+    pub serve_tap: Option<&'a ServeTap>,
     /// With `gateway_proxy`: where packets to networks we serve go.
     pub gateway_tap: Option<&'a GatewayTap>,
 }
@@ -636,6 +643,17 @@ fn deliver_checked(
         }
         return;
     }
+    // to our own DNS server
+    if let Some(tap) = ctx.serve_tap
+        && multicast.is_none()
+        && let Some(taken) = tap.take(packet, ctx.addressing)
+    {
+        match taken {
+            true => ctx.stats.dns_served += 1,
+            false => ctx.stats.dns_served_dropped += 1,
+        }
+        return;
+    }
     // to networks we serve, through Weft's own proxy
     if let Some(tap) = ctx.gateway_tap
         && multicast.is_none()
@@ -933,6 +951,7 @@ mod tests {
         stats: RxStats,
         addressing: &'static Addressing,
         zone_tap: Option<&'static ZoneTap>,
+        serve_tap: Option<&'static ServeTap>,
         gateway_tap: Option<&'static GatewayTap>,
     }
 
@@ -1010,6 +1029,7 @@ mod tests {
                     ]),
             )),
             zone_tap: None,
+            serve_tap: None,
             gateway_tap: None,
         }
     }
@@ -1111,6 +1131,7 @@ mod tests {
             peer: Default::default(),
             inbound_run: Default::default(),
             zone_tap: s.zone_tap,
+            serve_tap: s.serve_tap,
             gateway_tap: s.gateway_tap,
         };
         handle_udp_work(work, &mut ctx);
@@ -1153,6 +1174,30 @@ mod tests {
         assert_eq!(delivered.len(), 1);
         assert_eq!(delivered[0][VIRTIO_NET_HDR_LEN..][..42], other[..42]);
         assert_eq!((s.stats.zone_replies, s.stats.delivered), (1, 1));
+    }
+
+    #[test]
+    fn dns_queries_go_to_our_own_server() {
+        let mut s = setup();
+        let (tx, rx) = bounded(1);
+        s.serve_tap = Some(Box::leak(Box::new(ServeTap::new(tx))));
+        let packet = |protocol: u8, port: u16| {
+            let mut body = 40000u16.to_be_bytes().to_vec();
+            body.extend(port.to_be_bytes());
+            body.extend([0, 13, 0, 0]);
+            body.extend(b"query");
+            let mut p = ipv6_packet(PEER, &body);
+            p[6] = protocol;
+            p
+        };
+        let (query, other) = (packet(17, 53), packet(17, 54));
+        let d = [seal(&s, &query), seal(&s, &other), seal(&s, &query)];
+        run(&mut s, endpoint(), &d, None);
+        assert_eq!(rx.try_recv().unwrap(), query);
+        // the other port to TUN; the second query found the queue full
+        assert_eq!(captured(&s).len(), 1);
+        let stats = (s.stats.dns_served, s.stats.dns_served_dropped);
+        assert_eq!((stats, s.stats.delivered), ((1, 1), 1));
     }
 
     #[test]

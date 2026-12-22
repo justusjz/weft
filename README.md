@@ -224,7 +224,7 @@ unshare -Urn scripts/e2e/nodes.sh target/release/weft 4 5   # two nodes, 4 threa
 
 `lighthouse.sh`, `nat.sh` (hole punching through real NATs), `relay.sh` (symmetric NATs),
 `pmtu.sh` (path MTU discovery), `routes.sh` (external routes), `segments.sh` (multicast and
-broadcast in segments), `reload.sh`, `restart.sh` (clean shutdown) and `names.sh` (host names in
+broadcast in segments), `hostnames.sh` (a lighthouse's DNS server), `reload.sh`, `restart.sh` (clean shutdown) and `names.sh` (host names in
 `[hosts]`) work the same way; `e2e.sh` benchmarks the
 data plane alone (build with `--features insecure-test-mode`). `macos.sh` runs a node on macOS,
 as root (in CI). `freebsd.sh` runs two nodes on FreeBSD, one in a vnet jail, as root; FreeBSD's

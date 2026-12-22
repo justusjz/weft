@@ -187,6 +187,7 @@ pub const MAX_REPORT_INTERVAL: Duration = Duration::from_secs(600);
 /// A lighthouse keeps a Report for this many of the sender's intervals.
 const REPORTS_UNTIL_EXPIRY: u32 = 3;
 
+pub mod hostnames;
 mod segments;
 use segments::SegmentState;
 
@@ -247,6 +248,9 @@ pub struct Settings {
     pub routes: Routes,
     /// The configured segments and what they forward.
     pub segments: Vec<(String, Vec<Forward>)>,
+    /// With `[dns.serve]`: the zone of the hostnames we answer for (see
+    /// `hostnames`).
+    pub dns_zone: Option<String>,
     /// With an enrollment, for `status`.
     pub enrollment: Option<EnrollmentStatus>,
 }
@@ -915,6 +919,9 @@ pub struct Control<'n, 'a> {
     websocket_stats: Option<Arc<SharedWebSocketStats>>,
     /// Our segments, and as a lighthouse, everyone's.
     segments: SegmentState,
+    /// With `[dns.serve]`: its zone, and where the names go.
+    dns_zone: Option<String>,
+    hostnames: Option<hostnames::Published>,
     enrollment: Option<EnrollmentStatus>,
 }
 
@@ -938,6 +945,7 @@ impl<'n, 'a> Control<'n, 'a> {
             // in `shared.addressing` from the start
             routes: _,
             segments,
+            dns_zone,
             enrollment,
         } = settings;
         let mut names = Names::new(lookups, hosts.names, now);
@@ -1003,6 +1011,8 @@ impl<'n, 'a> Control<'n, 'a> {
             tun_sinks: Vec::new(),
             websocket_stats: None,
             segments: SegmentState::default(),
+            dns_zone,
+            hostnames: None,
             enrollment: None,
         };
         control.set_enrollment(enrollment);
@@ -1230,6 +1240,7 @@ impl<'n, 'a> Control<'n, 'a> {
             max_ciphertext_len,
             routes,
             segments,
+            dns_zone,
             enrollment,
         } = settings;
         self.set_enrollment(enrollment);
@@ -1289,6 +1300,7 @@ impl<'n, 'a> Control<'n, 'a> {
         self.update_accepted_relays();
         // also with a new certificate, which may list other segments
         self.configure_segments(segments);
+        self.dns_zone = dns_zone;
 
         // handshakes that failed may work now (e.g. with new pins, CAs or
         // PSKs): don't wait for the retry time
@@ -2935,6 +2947,7 @@ impl<'n, 'a> Control<'n, 'a> {
             peer: Default::default(),
             inbound_run: Default::default(),
             zone_tap: self.shared.zone_tap.as_ref(),
+            serve_tap: self.shared.serve_tap.as_ref(),
             gateway_tap: self.shared.gateway_tap.as_ref(),
         };
         for mut packet in packets {
@@ -3579,6 +3592,7 @@ impl<'n, 'a> Control<'n, 'a> {
         }
         if now >= self.next_scan {
             self.scan(now);
+            self.update_hostnames();
             self.next_scan = now + self.timers.scan;
         }
     }

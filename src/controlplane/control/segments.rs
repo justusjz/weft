@@ -46,7 +46,7 @@ pub(super) struct SegmentState {
 
 impl Control<'_, '_> {
     /// The certificate a peer's tunnels have, the newest if they differ.
-    fn peer_tbs(&self, peer: Ipv6Addr) -> Option<&Tbs> {
+    pub(super) fn peer_tbs(&self, peer: Ipv6Addr) -> Option<&Tbs> {
         self.peers
             .get(&peer)?
             .tunnels

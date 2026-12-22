@@ -19,7 +19,7 @@ use crate::dataplane::{
     pending::PendingTable,
     pipeline::{ControlEvent, MessageMeta, Work},
     relay::RelayState,
-    resolver::{ResolverTap, ZoneTap},
+    resolver::{ResolverTap, ServeTap, ZoneTap},
     rx::{RxContext, RxStats, SharedRxStats, handle_udp_work},
     table::TunnelTable,
     tx::{FRAGMENT_SCRATCH, SharedTxStats, TxContext, TxStats, handle_tun_work},
@@ -57,6 +57,8 @@ pub struct Shared<'a> {
     pub resolver: Option<ResolverTap>,
     /// With zones' servers in the overlay: where their replies go.
     pub zone_tap: Option<ZoneTap>,
+    /// With `[dns.serve]`: where peers' DNS queries go.
+    pub serve_tap: Option<ServeTap>,
     /// With `gateway_proxy`: where packets to networks we serve go.
     pub gateway_tap: Option<crate::dataplane::gateway::GatewayTap>,
 }
@@ -116,6 +118,7 @@ pub fn run<'a>(
                     peer: Default::default(),
                     inbound_run: Default::default(),
                     zone_tap: shared.zone_tap.as_ref(),
+                    serve_tap: shared.serve_tap.as_ref(),
                     gateway_tap: shared.gateway_tap.as_ref(),
                 },
             ),

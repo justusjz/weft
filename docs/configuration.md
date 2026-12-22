@@ -211,8 +211,8 @@ usual form (`"10.42.0.2" = ["198.51.100.7:4242"]`).
 A certificate can also list hostnames, the node's names in the network's DNS (`weft sign --hostnames
 web1,web`): at most 8, each a single label of lowercase letters, digits and hyphens, without the
 zone. Several nodes can share one, for a service that runs on all of them. Only the CA decides who
-gets which name, and the certificate's `--name` is just a label. So far, nothing answers DNS queries
-for them yet.
+gets which name, and the certificate's `--name` is just a label. Lighthouses can answer DNS queries
+for them (see "Names for Nodes").
 
 ### Pre-Shared Keys
 
@@ -465,6 +465,7 @@ way, its files with it, or stay in `/etc/weft`.
 |-----|---------|---------|
 | `dns_servers` | the `nameserver`s in `/etc/resolv.conf` | DNS servers for host names in `[hosts]`: IP addresses, with port 53 unless given (`"192.0.2.53"`, `"[2001:db8::53]:5353"`). Changes need a restart |
 | `resolver` in `[dns]` | `false` | Be the system's DNS resolver (Android and iOS only so far; see "DNS Resolver"). Changes need a restart |
+| `zone` in `[dns.serve]` | none | Lighthouses only: answer peers' DNS queries for the nodes' hostnames, which end in this zone (e.g. `"internal"`); see "Names for Nodes". A reload changes the zone; adding or removing `[dns.serve]` needs a restart |
 | `[[dns.forward]]` | none | Zones with servers of their own: `zones`, `servers` (IP addresses), `fallback` (default `true`); see "Split DNS". A reload applies changes to the running resolver: queries waiting for a zone's server start over under the new zones |
 | `[hosts]` | none | Fixed underlay addresses of peers, by any of their addresses (see below): IP addresses or host names, each with a port: `"fd00::2" = ["198.51.100.7:4242", "[2001:db8::7]:4242", "weft.example.org:4242"]`. All addresses of a peer are tried at once |
 | `lighthouses` | none | Addresses of the lighthouses. Each needs an entry in `[hosts]` |
@@ -592,6 +593,49 @@ own sockets, which use the underlying network (the app is excluded from its own 
 A reload applies changes to the zones and their servers to the running resolver: the queries
 waiting for a zone's server start over under the new zones, and late replies to them from the
 old servers are dropped. Turning the resolver on or off needs a restart.
+
+### Names for Nodes
+
+A lighthouse can answer DNS queries for the hostnames in the nodes' certificates (`weft sign
+--hostnames web1,web`):
+
+```toml
+am_lighthouse = true
+
+[dns.serve]
+zone = "internal"
+```
+
+It answers on its own overlay addresses, on port 53 over UDP and TCP: `web.internal` gives the
+addresses of all nodes with the hostname `web` that currently report to it, and of the lighthouse
+itself if it has that name. Clients may keep an answer for 10 seconds. If several nodes share a
+name, they come in random order (at most 16 of their addresses, and no more than fit into the
+reply), which spreads the load a bit, and a node that is gone is left out once the lighthouse
+forgets it (after three of its report intervals; at once if it shut down). That says that Weft runs
+on the node, not that the service does. A node with `report_interval = 0` never has a name.
+
+The lighthouse refuses queries for names it doesn't know (REFUSED), such as those of nodes that are
+offline, rather than claim that they don't exist: with `fallback`, the resolver of the node that
+asked then goes on to its usual DNS servers, so other names in the zone still resolve. For a name
+that has no address of the type asked for, the answer is empty.
+
+To use the names, a node forwards the zone to the lighthouse, or to several, which then fill in for
+each other (where Weft's resolver runs, see "DNS Resolver"; elsewhere, the system's resolver can be
+set up to do the same):
+
+```toml
+[dns]
+resolver = true
+
+[[dns.forward]]
+zones = ["internal"]
+servers = ["fd00::1"]
+```
+
+`[dns.serve]` allows DNS from every peer, as `[[inbound]]` rules for port 53 after the configured
+ones (like `allow_icmp`). Weft takes these packets out before they reach the TUN device: it opens
+no socket for them, and a DNS server of the system on the lighthouse's overlay addresses gets no
+queries from peers any more. Programs on the lighthouse itself can't ask it.
 
 ### Relays
 

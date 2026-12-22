@@ -205,6 +205,7 @@ pub fn run(args: Args) -> io::Result<()> {
         stream_ids: Default::default(),
         resolver: None,
         zone_tap: None,
+        serve_tap: None,
         gateway_tap: None,
     }));
 

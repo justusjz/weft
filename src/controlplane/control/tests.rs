@@ -209,6 +209,8 @@ struct NodeSpec {
     /// Segments in the certificate, and what the configuration forwards in
     /// them (which may be nothing).
     segments: Vec<(&'static str, Vec<&'static str>)>,
+    /// The certificate's hostnames.
+    hostnames: Vec<&'static str>,
     websocket: WebSocketSettings,
     /// Whether the node accepts WebSocket connections, at its address (any
     /// port).
@@ -282,6 +284,7 @@ fn spec(
         addresses: vec![],
         routes: vec![],
         segments: vec![],
+        hostnames: vec![],
         websocket: WebSocketSettings::default(),
         websocket_listen: false,
     }
@@ -312,7 +315,7 @@ fn make_identity(cas: &[SigningKey], spec: &NodeSpec) -> Identity {
         addresses: spec.addresses(),
         groups: spec.groups.iter().map(|g| g.to_string()).collect(),
         segments: spec.segments.iter().map(|(s, _)| s.to_string()).collect(),
-        hostnames: vec![],
+        hostnames: spec.hostnames.iter().map(|h| h.to_string()).collect(),
         // later for every certificate, as for a CA issuing them one
         // after another (newer certificates win, see `Claims`)
         issued_at: real_now - 1000 + ISSUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -390,6 +393,7 @@ fn make_settings(spec: &NodeSpec) -> Settings {
                 (name.to_string(), forward)
             })
             .collect(),
+        dns_zone: spec.lighthouse.am_lighthouse.then(|| "internal".into()),
         enrollment: None,
     }
 }
@@ -452,6 +456,7 @@ fn make_node_at(cas: &[SigningKey], spec: NodeSpec, start: Instant, now: Instant
         stream_ids: Default::default(),
         resolver: None,
         zone_tap: None,
+        serve_tap: None,
         gateway_tap: None,
     }));
     let io = TestIo::default();
@@ -922,6 +927,7 @@ impl Sim {
                     peer: Default::default(),
                     inbound_run: Default::default(),
                     zone_tap: None,
+                    serve_tap: None,
                     gateway_tap: None,
                 };
                 handle_datagram(src, false, &mut datagram, &mut output, &mut gro, &mut ctx);
@@ -1905,6 +1911,36 @@ fn members_that_stop_reporting_are_forgotten() {
     sim.nodes[2].control.lighthouse.report_interval = None;
     sim.advance(Duration::from_secs(120));
     assert!(members(&sim, 1).is_empty());
+}
+
+#[test]
+fn lighthouse_publishes_the_hostnames_of_who_reports() {
+    let mut sim = lighthouse_net(|i, spec| {
+        dual_stack(i, spec);
+        spec.hostnames = [vec!["dns"], vec!["a", "web"], vec!["b", "web"]][i].clone();
+    });
+    let published = hostnames::Published::default();
+    sim.nodes[0].control.publish_hostnames(published.clone());
+    let find = |name: &str| -> Vec<String> {
+        let names = published.load();
+        assert_eq!(names.zone, "internal");
+        let nodes = names.nodes.get(name).into_iter().flatten();
+        nodes.map(|a| a.to_string()).collect()
+    };
+    // our own from the start
+    assert_eq!(find("dns"), ["10.42.0.1", "fd00::1"]);
+    assert!(find("web").is_empty());
+    sim.advance(Duration::from_secs(11));
+    assert_eq!(find("a"), ["10.42.0.2", "fd00::2"]);
+    assert_eq!(
+        find("web"),
+        ["10.42.0.2", "10.42.0.3", "fd00::2", "fd00::3"]
+    );
+    // B stops reporting: the shared name is A's alone, B's own is gone
+    sim.nodes[2].control.lighthouse.report_interval = None;
+    sim.advance(Duration::from_secs(60));
+    assert_eq!(find("web"), ["10.42.0.2", "fd00::2"]);
+    assert!(find("b").is_empty());
 }
 
 /// Nodes with IPv6 and IPv4 addresses: fd00::x and 10.42.0.x.

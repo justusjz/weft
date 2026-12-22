@@ -44,6 +44,7 @@ use crate::{
     util::stop::Stop,
 };
 
+use crate::node::resolver::stack::allow_fragments;
 use packet::Parsed;
 
 /// The kinds of sockets the proxy asks for.
@@ -256,7 +257,7 @@ pub fn run(
                     // in packets of at most IPv6's minimum MTU, which the
                     // tunnel always carries (in fragments of its own if
                     // need be; IPv4 may be fragmented, see
-                    // `packet::allow_fragments`). What peers send us stays
+                    // `allow_fragments`). What peers send us stays
                     // as large as their MTU allows.
                     let mut packet = packet;
                     if syn.is_some() {
@@ -305,7 +306,7 @@ pub fn run(
             // what doesn't fit is lost, as on a congested link
             let mut batch: Vec<Vec<u8>> = output.drain(..output.len().min(BATCH)).collect();
             for packet in &mut batch {
-                packet::allow_fragments(packet);
+                allow_fragments(packet);
             }
             injector.send(&batch);
         }

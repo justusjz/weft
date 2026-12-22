@@ -6,6 +6,8 @@
 //! can forward gets an answer of our own: a malformed query FORMERR,
 //! another opcode NOTIMP, and a query nobody answered SERVFAIL.
 
+use std::net::IpAddr;
+
 use crate::node::dns::{TYPE_OPT, read_name_as};
 
 pub const HEADER_LEN: usize = 12;
@@ -22,7 +24,9 @@ pub const RCODE_SERVFAIL: u16 = 2;
 pub const RCODE_NOTIMP: u16 = 4;
 pub const RCODE_REFUSED: u16 = 5;
 
+const TYPE_A: u16 = 1;
 const TYPE_NS: u16 = 2;
+const TYPE_AAAA: u16 = 28;
 const CLASS_IN: u16 = 1;
 
 /// The size of UDP replies without EDNS (RFC 1035).
@@ -264,6 +268,37 @@ impl Query {
     /// the question, and an OPT record if the client sent one.
     pub fn error(&self, rcode: u16) -> Vec<u8> {
         self.header_only(FLAG_QR | FLAG_RA | rcode)
+    }
+
+    /// An authoritative reply of our own with these addresses (all of the
+    /// question's type), as many as a UDP reply holds: any of them will do.
+    /// None: the name exists, but not with this type.
+    pub fn addresses(&self, addresses: &[IpAddr], ttl: u32) -> Vec<u8> {
+        /// The question's name, by its position (compressed).
+        const NAME: [u8; 2] = [0xc0, HEADER_LEN as u8];
+        let empty = self.header_only(FLAG_QR | FLAG_AA | FLAG_RA);
+        let (head, opt) = empty.split_at(self.question_end);
+        let mut msg = head.to_vec();
+        let mut count: u16 = 0;
+        for address in addresses {
+            let (rtype, data) = match address {
+                IpAddr::V4(a) => (TYPE_A, a.octets().to_vec()),
+                IpAddr::V6(a) => (TYPE_AAAA, a.octets().to_vec()),
+            };
+            if msg.len() + NAME.len() + 10 + data.len() + opt.len() > self.udp_size() {
+                break;
+            }
+            msg.extend(NAME);
+            msg.extend(rtype.to_be_bytes());
+            msg.extend(CLASS_IN.to_be_bytes());
+            msg.extend(ttl.to_be_bytes());
+            msg.extend((data.len() as u16).to_be_bytes());
+            msg.extend(data);
+            count += 1;
+        }
+        msg[6..8].copy_from_slice(&count.to_be_bytes());
+        msg.extend(opt);
+        msg
     }
 
     /// A reply with `flags` (and the client's RD), the question and,

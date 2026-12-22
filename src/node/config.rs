@@ -509,10 +509,20 @@ pub struct DnsSettings {
     /// Split DNS: zones whose queries go to servers of their own.
     #[serde(default)]
     pub forward: Vec<crate::node::resolver::zones::Forward>,
+    /// As a lighthouse: answer peers' DNS queries for the nodes' hostnames.
+    pub serve: Option<ServeSettings>,
     /// The bundle's zones left out (see `Config::add_bundle_zones`), for
     /// the status.
     #[serde(skip)]
     pub left_out: Vec<crate::controlplane::status::LeftOutStatus>,
+}
+
+/// `[dns.serve]`: a lighthouse's DNS server (see `node::serve`).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ServeSettings {
+    /// What follows the hostnames, e.g. `internal`.
+    pub zone: String,
 }
 
 /// A network behind another node: packets for `prefix` go to `via` (any of
@@ -779,6 +789,20 @@ impl Config {
             return Err(
                 "[[dns.forward]] needs Weft's resolver: set resolver = true in [dns]".into(),
             );
+        }
+        if let Some(serve) = &self.dns.serve {
+            if !self.am_lighthouse {
+                return Err(
+                    "[dns.serve] is for lighthouses: only they know which nodes there are".into(),
+                );
+            }
+            if !crate::node::resolver::zones::is_valid(&serve.zone) {
+                return Err(format!(
+                    "[dns.serve] zone {:?} is not a zone name (lowercase, without a trailing \
+                     dot)",
+                    serve.zone
+                ));
+            }
         }
         let resolvers = [
             crate::node::resolver::IPV6.into(),
@@ -1439,9 +1463,19 @@ impl Config {
             peers: Peers::All,
             local: None,
         };
-        // not twice, where a rule already says the same
-        if self.allow_icmp && !inbound.contains(&icmp) {
-            inbound.push(icmp);
+        let dns = [firewall::Protocol::Udp, firewall::Protocol::Tcp].map(|protocol| Rule {
+            protocol,
+            port: Some(53.into()),
+            peers: Peers::All,
+            local: None,
+        });
+        let implicit = (self.allow_icmp.then_some(icmp).into_iter())
+            .chain(dns.into_iter().filter(|_| self.dns.serve.is_some()));
+        for rule in implicit {
+            // not twice, where a rule already says the same
+            if !inbound.contains(&rule) {
+                inbound.push(rule);
+            }
         }
         Rules {
             inbound,
@@ -1650,6 +1684,39 @@ ca = ["ca.crt"]
         assert_eq!(rules[1], icmp);
         let same = format!("{base}[[inbound]]\nproto = \"icmp\"\n");
         assert_eq!(Config::parse(&same).unwrap().rules().inbound, vec![icmp]);
+    }
+
+    #[test]
+    fn serving_dns() {
+        let config = |text: &str| {
+            Config::parse(&format!(
+                "listen = \"0.0.0.0:4242\"\ncertificate = \"a.crt\"\nkey = \"a.key\"\n\
+                 ca = [\"ca.crt\"]\n{text}"
+            ))
+        };
+        let serve = |zone: &str| format!("am_lighthouse = true\n[dns.serve]\nzone = \"{zone}\"\n");
+        // it opens port 53 to every peer, after the other rules
+        let rules = config(&serve("internal")).unwrap().rules().inbound;
+        let opened: Vec<_> = rules.iter().map(|r| (r.protocol, r.port)).collect();
+        assert_eq!(
+            opened,
+            [
+                (firewall::Protocol::Icmp, None),
+                (firewall::Protocol::Udp, Some(53.into())),
+                (firewall::Protocol::Tcp, Some(53.into())),
+            ]
+        );
+        assert!(
+            rules
+                .iter()
+                .all(|r| r.peers == Peers::All && r.local.is_none())
+        );
+        assert!(config(&serve("weft.example.org")).is_ok());
+        for bad in ["", ".", "Internal", "internal."] {
+            assert!(config(&serve(bad)).is_err(), "{bad}");
+        }
+        assert!(config("[dns.serve]\nzone = \"internal\"\n").is_err());
+        assert!(config("am_lighthouse = true\n[dns.serve]\n").is_err());
     }
 
     #[test]

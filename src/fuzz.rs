@@ -318,6 +318,10 @@ pub fn resolver_query(data: &[u8]) {
             assert_eq!(query.msg, data);
             assert_eq!(query.upstream(0x4242)[2..], data[2..]);
             assert!((512..=1232).contains(&query.udp_size()));
+            // a lighthouse's answer (see `node::serve`)
+            let served = query.addresses(&[Ipv6Addr::LOCALHOST.into(); 50], 10);
+            assert!(served.len() <= query.udp_size());
+            assert!(Header::parse(&served).expect("a header").answers > 0);
             for reply in [query.error(2), query.truncated(data)] {
                 let header = Header::parse(&reply).expect("a header");
                 assert!(header.is_reply() && header.questions == 1);

@@ -22,7 +22,7 @@ use super::{
 };
 use crate::{
     controlplane::{
-        control::{Command, Control, NetIo, Reload},
+        control::{Command, Control, NetIo, Reload, hostnames},
         handshake::Identity,
         hosts::{DnsReply, Lookups},
         status::{ConntrackStatus, DnsStatus, Hostmap, RelayStatus, Status},
@@ -33,7 +33,7 @@ use crate::{
         firewall::Conntrack,
         pending::PendingTable,
         pipeline::Pipeline,
-        resolver::{Injector, ResolverTap, ZoneTap},
+        resolver::{Injector, ResolverTap, ServeTap, ZoneTap},
         stream::{self, Doorbell, StreamSender},
         table::TunnelTable,
         tun::{TunDevice, TunInput, TunSink},
@@ -535,10 +535,13 @@ impl Prepared {
         // with WebSocket connections, their thread is one more input
         // and with zones' servers in the overlay, the resolver
         let overlay = !overlay_reserved.is_empty();
+        // and so is a lighthouse's DNS server
+        let serve = config.dns.serve.is_some();
         let inputs = config.udp_sockets
             + config.tun_queues
             + usize::from(doorbell.is_some())
             + usize::from(overlay)
+            + usize::from(serve)
             + usize::from(gateway.is_some());
         // every I/O thread holds up to 32 receive buffers, plus work in
         // flight
@@ -595,6 +598,9 @@ impl Prepared {
             let ports = resolver::overlay::Reserved::ports(&overlay_reserved);
             ZoneTap::new(&sources, ports, zone_tap_tx)
         });
+        // peers' DNS queries, from the workers to our server
+        let (serve_tx, serve_rx) = bounded(crate::dataplane::resolver::QUEUE);
+        let serve_tap = serve.then(|| ServeTap::new(serve_tx));
         // packets to the networks we serve, from the workers to the
         // gateway proxy
         let (gateway_tx, gateway_rx) = bounded::<Vec<u8>>(crate::dataplane::gateway::QUEUE);
@@ -628,6 +634,7 @@ impl Prepared {
             stream_ids: Default::default(),
             resolver: tap,
             zone_tap,
+            serve_tap,
             gateway_tap,
         };
 
@@ -730,6 +737,23 @@ impl Prepared {
             false => None,
         };
         let (gateway_pipeline, gateway_producer) = gateway_pipeline.unzip();
+        // and the DNS server's
+        let serve_pipeline = match serve {
+            true => {
+                let sink = UdpSink::new(sockets[0].try_clone()?, gso);
+                let back = TunSink::new(devices[0].clone());
+                udp_sinks.push(sink.stats.clone());
+                tun_sinks.push(back.stats.clone());
+                Some(Pipeline::with_side(
+                    RING_CAPACITY,
+                    Box::new(sink),
+                    Some(Box::new(back)),
+                    stream_sender(),
+                ))
+            }
+            false => None,
+        };
+        let (serve_pipeline, serve_producer) = serve_pipeline.unzip();
         let control_streams = stream_sender();
 
         // after the pipelines: work items borrow them
@@ -836,6 +860,7 @@ impl Prepared {
                 let gateway_work = gateway
                     .is_some()
                     .then(|| work_txs.next().expect("a work queue per input"));
+                let serve_work = serve.then(|| work_txs.next().expect("a work queue per input"));
                 // the workers end once the I/O threads have, and with them
                 // every sender of work
                 drop(work_txs);
@@ -874,6 +899,19 @@ impl Prepared {
                 }
                 #[cfg(not(target_os = "linux"))]
                 let _ = (gateway_pipeline, gateway_producer, gateway_work, gateway_rx);
+
+                let hostnames = hostnames::Published::default();
+                if let Some(((pipeline, producer), work)) =
+                    serve_pipeline.as_ref().zip(serve_producer).zip(serve_work)
+                {
+                    let injector = Injector::new(&recv_pool, pipeline, producer, work);
+                    let (names, quit) = (hostnames.clone(), quit_rx.clone());
+                    thread::Builder::new()
+                        .name("dns-server".into())
+                        .spawn_scoped(scope, move || {
+                            super::serve::run(&names, serve_rx, injector, quit)
+                        })?;
+                }
 
                 if let Some((asking, _)) = upstream {
                     // the zones' servers' replies, from a thread of their own
@@ -954,6 +992,9 @@ impl Prepared {
                     Instant::now(),
                 );
                 control.watch_sinks(udp_sinks, tun_sinks);
+                if serve {
+                    control.publish_hostnames(hostnames);
+                }
                 if let Some(stats) = websocket_stats {
                     control.watch_websocket(stats);
                 }
@@ -1127,6 +1168,10 @@ impl Node {
             (
                 "[dns] resolver",
                 config.dns.resolver != running.dns.resolver,
+            ),
+            (
+                "[dns.serve]",
+                config.dns.serve.is_some() != running.dns.serve.is_some(),
             ),
             (
                 "routes",

@@ -6,14 +6,17 @@
 //! Port Unreachable, so that a probe for DNS over TLS (port 853), as
 //! Android sends, fails right away.
 
-use std::{collections::VecDeque, net::IpAddr};
+use std::{
+    collections::VecDeque,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+};
 
 use smoltcp::{
     iface::{Config, Interface, PollIngressSingleResult, PollResult, SocketHandle, SocketSet},
     phy::{Checksum, Device, DeviceCapabilities, Medium, RxToken, TxToken},
     socket::{tcp, udp},
     time::{Duration, Instant},
-    wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint},
+    wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, Ipv4Packet},
 };
 
 /// The DNS port.
@@ -42,6 +45,13 @@ const TCP_RX: usize = 4096;
 const TCP_TX: usize = 16 * 1024;
 /// The length prefix of DNS messages over TCP.
 const PREFIX: usize = 2;
+
+/// The smallest MTU IPv6 allows.
+const MIN_MTU: u16 = 1280;
+/// Addresses for `Stack::for_peers`, only for its interface to route from:
+/// they never appear in a packet.
+const DUMMY_V4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+const DUMMY_V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
 
 /// Where a query came from, for its reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,7 +113,23 @@ pub struct Stack {
 impl Stack {
     /// A stack on the resolver's `addresses`, for a device with `mtu`.
     pub fn new(addresses: &[IpAddr], mtu: u16, seed: u64) -> Stack {
-        let mut device = Packets::new(mtu, false);
+        Stack::with(addresses, Packets::new(mtu, false), seed)
+    }
+
+    /// A stack for peers' queries to our own addresses, whichever a packet
+    /// is for (the receive path only hands over those for ours). What it
+    /// sends fits into the smallest MTU, as it learns no path's.
+    pub fn for_peers(seed: u64) -> Stack {
+        let mut stack = Stack::with(
+            &[DUMMY_V6.into(), DUMMY_V4.into()],
+            Packets::new(MIN_MTU, true),
+            seed,
+        );
+        stack.iface.set_any_ip(true);
+        stack
+    }
+
+    fn with(addresses: &[IpAddr], mut device: Packets, seed: u64) -> Stack {
         let mut config = Config::new(HardwareAddress::Ip);
         config.random_seed = seed;
         let mut iface = Interface::new(config, &mut device, Instant::now());
@@ -337,6 +363,20 @@ fn listen_endpoint() -> IpListenEndpoint {
     IpListenEndpoint {
         addr: None,
         port: PORT,
+    }
+}
+
+/// Let an IPv4 packet be fragmented (clear Don't Fragment, which smoltcp
+/// sets on all of them): the tunnel then fragments what's too big for the
+/// path, rather than answer us that it is, which our stacks can't take in.
+/// We sent it, so it's ours to decide; IPv6 packets stay as they are.
+pub(crate) fn allow_fragments(packet: &mut [u8]) {
+    let Ok(mut ip) = Ipv4Packet::new_checked(packet) else {
+        return;
+    };
+    if ip.version() == 4 && ip.dont_frag() {
+        ip.set_dont_frag(false);
+        ip.fill_checksum();
     }
 }
 

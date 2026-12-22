@@ -47,6 +47,7 @@ pub mod networks;
     windows
 ))]
 pub mod passphrase;
+pub mod serve;
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",
@@ -312,6 +313,7 @@ fn settings(config: &Config) -> Settings {
         max_ciphertext_len: usize::from(config.mtu) + TAG_LEN,
         routes: config.routes(),
         segments: config.segments(),
+        dns_zone: config.dns.serve.as_ref().map(|s| s.zone.clone()),
         enrollment: config.enrolled.as_ref().map(|enrolled| {
             let bundle = enrolled.bundle.bundle();
             EnrollmentStatus {

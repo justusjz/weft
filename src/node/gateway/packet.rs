@@ -239,20 +239,6 @@ pub fn clamp_mss(packet: &mut [u8], max: u16) {
     }
 }
 
-/// Let an IPv4 packet be fragmented (clear Don't Fragment, which smoltcp
-/// sets on all of them): the tunnel then fragments what's too big for the
-/// path, rather than answer the proxy that it is, which it can't take in.
-/// We sent it, so it's ours to decide; IPv6 packets stay as they are.
-pub fn allow_fragments(packet: &mut [u8]) {
-    let Ok(mut ip) = Ipv4Packet::new_checked(packet) else {
-        return;
-    };
-    if ip.version() == 4 && ip.dont_frag() {
-        ip.set_dont_frag(false);
-        ip.fill_checksum();
-    }
-}
-
 /// The reset that refuses the connection `syn` opens (RFC 9293 3.10.7.1).
 pub fn tcp_reset(syn: &Syn) -> Option<Vec<u8>> {
     let (src, dst) = (IpAddress::from(syn.to.ip()), IpAddress::from(syn.from.ip()));
@@ -348,6 +334,7 @@ pub fn parse_echo_reply(ipv4: bool, msg: &[u8]) -> Option<(u16, &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::node::resolver::stack::allow_fragments;
 
     #[test]
     fn syns_announce_at_most_what_fits() {
