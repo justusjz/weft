@@ -27,7 +27,24 @@ found = [(tuple(map(int, runtime.rsplit("iOS-", 1)[1].split("-"))), device["udid
          for runtime, devices in json.load(sys.stdin)["devices"].items() if "iOS-" in runtime
          for device in devices if device["name"].startswith("iPhone")]
 print(max(found)[1])')
-    build -destination "id=$device" test
+    build -destination "id=$device" build-for-testing
+    # not quiet: Weft's log, and why a test failed
+    rm -rf build/tests.xcresult
+    xcodebuild -project Weft.xcodeproj -scheme Weft -derivedDataPath build/xcode \
+        -destination "id=$device" -resultBundlePath build/tests.xcresult \
+        test-without-building 2>&1 | tee build/tests.log || {
+        # if the process ended: where
+        find ~/Library/Logs/DiagnosticReports -name "xctest*" -newer Weft.xcodeproj -exec head -c 3000 {} +
+        echo
+        # last, for annotate-failure.sh: Weft's log, and what failed
+        grep "^weft " build/tests.log | tail -20 || true
+        xcrun xcresulttool get test-results summary --path build/tests.xcresult |
+            python3 -c '
+import json, sys
+for f in json.load(sys.stdin).get("testFailures", []):
+    print("error:", f.get("testName"), f.get("failureText"))'
+        exit 1
+    }
     # a crash as it starts shows within seconds
     xcrun simctl bootstatus "$device" -b
     xcrun simctl install "$device" build/xcode/Build/Products/Debug-iphonesimulator/Weft.app

@@ -87,7 +87,11 @@ jobs:
             | shasum -a 256 -c -
           unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+      # the bridge on Apple's kernel, as a program of the Mac
+      - run: ../../.github/scripts/annotate-failure.sh cargo test --locked
+        working-directory: ios/native
       - run: .github/scripts/annotate-failure.sh ios/test.sh device
+        if: ${{ !cancelled() }}
       # also if the device build failed: one run shows all there is
       - run: .github/scripts/annotate-failure.sh ios/test.sh simulator
         if: ${{ !cancelled() }}

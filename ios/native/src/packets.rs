@@ -3,9 +3,9 @@
 //! extension reads and writes; the node gets one end of a socket pair for
 //! its TUN device, and this is the other.
 //!
-//! On Apple's systems, the node expects each packet after its address
-//! family, as `utun` has it (`sys::unix::bsd_tun` in Weft); on Linux, where
-//! this is tested, just the packet.
+//! On Apple's systems (and FreeBSD, for tests), the node expects each packet
+//! after its address family, as `utun` has it (`sys::unix::bsd_tun` in Weft);
+//! on Linux, just the packet.
 //!
 //! Neither direction waits for a slow receiver: what doesn't fit is
 //! dropped, as a TUN device does.
@@ -22,12 +22,13 @@ use std::{
 
 use nix::{
     errno::Errno,
+    libc,
     poll::{PollFd, PollFlags, PollTimeout, poll},
     sys::uio::{readv, writev},
 };
 use socket2::SockRef;
 
-const HEADER: usize = if cfg!(target_vendor = "apple") { 4 } else { 0 };
+const HEADER: usize = if cfg!(target_os = "linux") { 0 } else { 4 };
 
 /// What the kernel may queue in each direction: the largest of these it
 /// takes. (Apple's default holds two packets.)
@@ -66,12 +67,12 @@ impl Packets {
 
     /// An application's packet, to the node; false if it was dropped.
     pub fn send(&self, packet: &[u8]) -> bool {
-        // AF_INET6 and AF_INET, in network byte order
-        let family: [u8; 4] = match packet.first().map(|b| b >> 4) {
-            Some(6) => [0, 0, 0, 30],
-            Some(4) => [0, 0, 0, 2],
+        let family = match packet.first().map(|b| b >> 4) {
+            Some(6) => libc::AF_INET6,
+            Some(4) => libc::AF_INET,
             _ => return false,
         };
+        let family = (family as u32).to_be_bytes();
         let pieces = [IoSlice::new(&family[..HEADER]), IoSlice::new(packet)];
         loop {
             match writev(&self.socket, &pieces) {
@@ -139,7 +140,7 @@ mod tests {
         assert_eq!(node.recv(&mut buf).unwrap(), HEADER + 1400);
         assert_eq!(buf[HEADER..][..1400], packet[..]);
         if HEADER == 4 {
-            assert_eq!(buf[..4], [0, 0, 0, 30]);
+            assert_eq!(buf[..4], (libc::AF_INET6 as u32).to_be_bytes());
         }
         node.send(&buf[..HEADER + 1400]).unwrap();
         assert_eq!(packets.receive(&mut buf, true), Received::Packet(1400));
@@ -148,10 +149,12 @@ mod tests {
         assert!(!packets.send(&[0x10, 0]));
         assert!(!packets.send(&[]));
 
-        // the largest packet there is
-        let mut large = vec![0; 65_535];
-        large[0] = 0x45;
-        assert!(packets.send(&large));
+        // the largest packet there is (FreeBSD takes 8 KiB)
+        if !cfg!(target_os = "freebsd") {
+            let mut large = vec![0; 65_535];
+            large[0] = 0x45;
+            assert!(packets.send(&large));
+        }
 
         let packets = Arc::new(packets);
         let waiting = std::thread::spawn({

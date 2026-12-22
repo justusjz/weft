@@ -26,7 +26,8 @@ end is the node's TUN device. iOS ends an extension that takes more than
 about 50 MiB, so the node's buffers are smaller there (`SMALL` in
 `src/node/instance.rs`).
 
-**DNS**: with `[dns] resolver` (enrolled profiles have it on), the names in
+**DNS**: with `[dns] resolver` (on by itself if an enrolled profile's network has
+zones), the names in
 the zones of `[[dns.forward]]`, the profile's or the network's, go to Weft's
 resolver, and only those: the system asks the network's DNS servers for all
 other names, as without a VPN, also with a default route through Weft. What
@@ -99,6 +100,7 @@ the app runs, but can't connect: there are no packet tunnels there.
   stubs of Apple's frameworks, written from their documentation, and runs
   the extension with real nodes and a real enrollment server: connecting,
   packets, connecting again, stopping, renewing an expired certificate.
+- `cargo test` in `native/` (Mac): the bridge on Apple's kernel.
 - `test.sh` (Mac): builds the app for devices, runs the tests in the
   Simulator, and sees that the app starts there.
 

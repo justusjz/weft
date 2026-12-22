@@ -8,7 +8,10 @@ final class WeftTests: XCTestCase {
     private var directory: URL!
 
     override class func setUp() {
-        Crash.register(tunnel: false)
+        // the log with the tests' output
+        Weft.start(crashFile: nil) { level, text in
+            fputs("weft \(level): \(String(cString: text))\n", stderr)
+        }
     }
 
     override func setUpWithError() throws {
