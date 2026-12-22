@@ -17,7 +17,7 @@ use std::{
 };
 
 use super::{
-    Ids, Unavailable, Upstream, datagram_socket,
+    Ids, Upstream, datagram_socket,
     packet::{self, Datagram, Echo},
 };
 use crate::sys::stream::{PollEntry, entry};
@@ -144,13 +144,7 @@ impl Proxy {
     }
 
     /// The answer for socket `id`, if it's ours (otherwise it's dropped).
-    pub fn opened(
-        &mut self,
-        id: u64,
-        socket: io::Result<OwnedFd>,
-        unavailable: &mut Unavailable,
-        now: Instant,
-    ) {
+    pub fn opened(&mut self, id: u64, socket: io::Result<OwnedFd>, now: Instant) {
         let Some(at) = self
             .flows
             .iter()
@@ -169,9 +163,16 @@ impl Proxy {
                 flow.last = now;
             }
             Err(e) => {
-                if matches!(self.flows[at].key, Key::Ping { .. }) {
-                    unavailable.ping(&e);
-                }
+                let to = match self.flows[at].key {
+                    Key::Udp { to, .. } => to.to_string(),
+                    Key::Ping { to, .. } => to.to_string(),
+                };
+                crate::limited!(
+                    log::Level::Warn,
+                    to = to.as_str(),
+                    error:% = e;
+                    "the gateway proxy couldn't open a socket"
+                );
                 self.flows.swap_remove(at);
             }
         }

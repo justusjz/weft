@@ -186,14 +186,24 @@ impl Proxy {
         };
         match socket {
             Ok(fd) => c.upstream = Upstream::Open(tcp_stream(fd)),
-            Err(_) => fail(c, &mut self.sockets, &mut self.resets),
+            Err(e) => {
+                report(c.to, &e);
+                fail(c, &mut self.sockets, &mut self.resets);
+            }
         }
         None
     }
 
     /// Asking for socket `id` failed.
     pub fn failed(&mut self, id: u64) {
-        let _ = self.opened(id, Err(io::Error::other("failed")));
+        // (the caller said why)
+        if let Some(c) = self
+            .connections
+            .iter_mut()
+            .find(|c| matches!(c.upstream, Upstream::Asked(asked) if asked == id))
+        {
+            fail(c, &mut self.sockets, &mut self.resets);
+        }
     }
 
     /// Pass data on both ways, end what has ended, and put what smoltcp
@@ -276,7 +286,10 @@ impl Proxy {
                         c.since = now;
                         started.push(i);
                     }
-                    Ok(Some(_)) | Err(_) => fail(c, &mut self.sockets, &mut self.resets),
+                    Ok(Some(e)) | Err(e) => {
+                        report(c.to, &e);
+                        fail(c, &mut self.sockets, &mut self.resets);
+                    }
                 }
                 continue;
             }
@@ -330,6 +343,21 @@ impl Proxy {
     }
 }
 
+/// Our connection to `to` failed: worth a warning (in a while), unless the
+/// host refused it, as closed ports do anywhere.
+fn report(to: SocketAddr, e: &io::Error) {
+    if e.kind() == io::ErrorKind::ConnectionRefused {
+        log::debug!(to:% = to, error:% = e; "the gateway proxy's connection was refused");
+        return;
+    }
+    crate::limited!(
+        log::Level::Warn,
+        to:% = to,
+        error:% = e;
+        "the gateway proxy couldn't connect"
+    );
+}
+
 /// Our connection failed: refuse the peer's, or reset it if smoltcp has
 /// it already.
 fn fail(c: &mut Connection, sockets: &mut SocketSet, resets: &mut Vec<Vec<u8>>) {
@@ -346,6 +374,11 @@ fn fail(c: &mut Connection, sockets: &mut SocketSet, resets: &mut Vec<Vec<u8>>) 
 fn pump(c: &mut Connection, sockets: &mut SocketSet, resets: &mut Vec<Vec<u8>>, now: Instant) {
     if !c.connected {
         if !c.refused && now.duration_since(c.since) > CONNECTING {
+            crate::limited!(
+                log::Level::Warn,
+                to:% = c.to;
+                "the gateway proxy couldn't connect: no answer"
+            );
             fail(c, sockets, resets);
         }
         return;

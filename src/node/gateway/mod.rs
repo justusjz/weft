@@ -118,7 +118,22 @@ fn unchecked(kind: Kind, addr: SocketAddr) -> io::Result<OwnedFd> {
         Kind::Ping if addr.is_ipv4() => (Type::DGRAM, Protocol::ICMPV4),
         Kind::Ping => (Type::DGRAM, Protocol::ICMPV6),
     };
-    let socket = Socket::new(domain, kind, Some(protocol))?;
+    let socket = Socket::new(domain, kind, Some(protocol)).map_err(|e| {
+        // the reason in the message: it may reach the node as text only
+        // (from the parent, see privsep)
+        match protocol {
+            Protocol::ICMPV4 | Protocol::ICMPV6 if e.kind() == io::ErrorKind::PermissionDenied => {
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "{e}: pings aren't allowed for this group: allow them in \
+                         net.ipv4.ping_group_range (e.g. \"0 2147483647\")"
+                    ),
+                )
+            }
+            _ => e,
+        }
+    })?;
     socket.set_nonblocking(true)?;
     if kind == Type::STREAM {
         socket.set_keepalive(true)?;
@@ -228,7 +243,6 @@ pub fn run(
     let mut tcp = tcp::Proxy::new(mtu, u64::from_ne_bytes(seed));
     let mut udp = udp::Proxy::new(mtu);
     let mut output: VecDeque<Vec<u8>> = VecDeque::new();
-    let mut unavailable = Unavailable::default();
     loop {
         let now = Instant::now();
         // what came in
@@ -251,7 +265,7 @@ pub fn run(
                     if let Some((id, to)) = tcp.input(packet, syn, &mut ids, now)
                         && let Err(e) = open(id, Kind::Tcp, to)
                     {
-                        unavailable.report(&e);
+                        unavailable(&e);
                         tcp.failed(id);
                     }
                 }
@@ -260,7 +274,7 @@ pub fn run(
                     if let Some((id, to)) = asked
                         && let Err(e) = open(id, Kind::Udp, to)
                     {
-                        unavailable.report(&e);
+                        unavailable(&e);
                         udp.failed(id);
                     }
                 }
@@ -269,7 +283,7 @@ pub fn run(
                     if let Some((id, to)) = asked
                         && let Err(e) = open(id, Kind::Ping, to)
                     {
-                        unavailable.report(&e);
+                        unavailable(&e);
                         udp.failed(id);
                     }
                 }
@@ -277,15 +291,12 @@ pub fn run(
             }
         }
         for (id, socket) in answers.try_iter() {
-            if let Err(e) = &socket {
-                log::debug!(error:% = e; "the gateway proxy couldn't open a socket");
-            }
             // whichever has it
             let socket = match tcp.opened(id, socket) {
                 Some(socket) => socket,
                 None => continue,
             };
-            udp.opened(id, socket, &mut unavailable, now);
+            udp.opened(id, socket, now);
         }
 
         tcp.poll(now, &mut output);
@@ -342,33 +353,13 @@ pub fn run(
     }
 }
 
-/// Logs (once in a while) that sockets can't be opened at all.
-#[derive(Default)]
-struct Unavailable {
-    ping_logged: bool,
-}
-
-impl Unavailable {
-    fn report(&mut self, e: &io::Error) {
-        crate::limited!(
-            log::Level::Warn,
-            error:% = e;
-            "the gateway proxy can't ask for sockets"
-        );
-    }
-
-    /// Pings fail when the system doesn't let us open ICMP datagram
-    /// sockets: say why, once.
-    fn ping(&mut self, e: &io::Error) {
-        if !self.ping_logged && e.kind() == io::ErrorKind::PermissionDenied {
-            self.ping_logged = true;
-            log::warn!(
-                error:% = e;
-                "the gateway proxy can't send pings: allow them for root's group in \
-                 net.ipv4.ping_group_range (e.g. \"0 2147483647\")"
-            );
-        }
-    }
+/// Log (once in a while) that sockets can't be asked for at all.
+fn unavailable(e: &io::Error) {
+    crate::limited!(
+        log::Level::Warn,
+        error:% = e;
+        "the gateway proxy can't ask for sockets"
+    );
 }
 
 #[cfg(test)]
@@ -594,7 +585,6 @@ mod tests {
         let mut tcp = tcp::Proxy::new(1400, 1);
         let mut proxy = udp::Proxy::new(1400);
         let mut output = VecDeque::new();
-        let mut unavailable = Unavailable::default();
         let datagram = packet::Datagram {
             from,
             to,
@@ -604,12 +594,7 @@ mod tests {
         assert_eq!(addr, to);
         // a second one waits for the socket too
         assert!(proxy.input(&datagram, &mut ids, Instant::now()).is_none());
-        proxy.opened(
-            id,
-            unchecked(Kind::Udp, to),
-            &mut unavailable,
-            Instant::now(),
-        );
+        proxy.opened(id, unchecked(Kind::Udp, to), Instant::now());
         let mut buf = [0; 64];
         for _ in 0..2 {
             let (n, back) = server.recv_from(&mut buf).unwrap();
