@@ -839,7 +839,7 @@ fn set_routes(
             return Ok(Err("the network isn't set up yet".to_owned()));
         };
         network.routes.clone_from(&routes);
-        // checked as the server will: overlaps, host bits, how many
+        // checked as the server will: host bits, the overlay, how many
         if let Err(e) = network.settings(ca.clone()) {
             return Ok(Err(e.to_string()));
         }

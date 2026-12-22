@@ -140,7 +140,7 @@ export default function RoutesPage() {
           />
           <small>
             An IPv4 or IPv6 network the server reaches. Not one within the network's own
-            addresses.
+            addresses. Where routes overlap, the most specific one decides who gets in.
           </small>
         </label>
         <label>

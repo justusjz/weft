@@ -30,7 +30,7 @@ mod udp;
 use std::{
     collections::VecDeque,
     io,
-    net::{SocketAddr, TcpStream, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket},
     os::fd::OwnedFd,
     sync::Arc,
     time::{Duration, Instant},
@@ -48,6 +48,9 @@ use packet::Parsed;
 
 /// The kinds of sockets the proxy asks for.
 pub use crate::node::privsep::SocketKind as Kind;
+
+/// The most sockets the proxy holds at once.
+pub const MAX_SOCKETS: usize = tcp::MAX_CONNECTIONS + udp::MAX_FLOWS;
 
 /// How the proxy asks for socket `id` of a kind, connected (or for TCP,
 /// connecting) to an address: the answer comes back through `Answers`.
@@ -90,7 +93,20 @@ pub fn direct(answers: Answers) -> Open {
 
 /// A non-blocking socket of `kind`, connected (TCP: connecting) to `addr`.
 /// TCP connections get keepalives, so that dead ones end.
+/// Refuses the machine itself and link-local addresses, whatever networks
+/// are served (see `beyond_reach`).
 pub fn open(kind: Kind, addr: SocketAddr) -> io::Result<OwnedFd> {
+    if beyond_reach(addr.ip()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is out of the proxy's reach", addr.ip()),
+        ));
+    }
+    unchecked(kind, addr)
+}
+
+/// `open` without the checks.
+fn unchecked(kind: Kind, addr: SocketAddr) -> io::Result<OwnedFd> {
     use socket2::{Domain, Protocol, Socket, Type};
     let domain = Domain::for_address(addr);
     let (kind, protocol) = match kind {
@@ -110,6 +126,41 @@ pub fn open(kind: Kind, addr: SocketAddr) -> io::Result<OwnedFd> {
         Err(e) => return Err(e),
     }
     Ok(socket.into())
+}
+
+/// Addresses the proxy never reaches, even in a served network (a default
+/// route covers them all): the machine itself, i.e. loopback and its own
+/// addresses (or a device would reach the services behind the machine's
+/// reverse proxy, or its firewall), unspecified ones (the machine too),
+/// link-local ones (cloud metadata services, at 169.254.169.254), and IPv4
+/// addresses within IPv6 ones (a dual-stack socket reaches them).
+fn beyond_reach(ip: IpAddr) -> bool {
+    let special = match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.to_ipv4().is_some()
+                || v6.segments()[0] & 0xffc0 == 0xfe80
+        }
+    };
+    special || own(ip)
+}
+
+/// Whether `ip` is one of the machine's own addresses: the system sends to
+/// those from themselves (a local route), so a UDP socket "connected" to
+/// it (which sends nothing) gets it as its own address.
+fn own(ip: IpAddr) -> bool {
+    let any: SocketAddr = match ip {
+        IpAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
+        IpAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
+    };
+    let Ok(probe) = UdpSocket::bind(any) else {
+        // can't tell: better not
+        return true;
+    };
+    // unreachable: not ours (and the real connection fails the same way)
+    probe.connect((ip, 9)).is_ok() && probe.local_addr().is_ok_and(|a| a.ip() == ip)
 }
 
 /// A socket we asked for, and then have.
@@ -339,6 +390,31 @@ mod tests {
     }
 
     #[test]
+    fn never_reaches_the_machine_itself() {
+        for ip in [
+            "127.0.0.1",
+            "127.1.2.3",
+            "::1",
+            "0.0.0.0",
+            "::",
+            "::ffff:10.0.0.1",
+            "169.254.169.254",
+            "fe80::1",
+        ] {
+            let addr = SocketAddr::new(ip.parse().unwrap(), 80);
+            let e = open(Kind::Tcp, addr).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{ip}");
+        }
+        // its own addresses, whichever it has: the one it'd send from
+        let probe = UdpSocket::bind("0.0.0.0:0").unwrap();
+        if probe.connect("192.0.2.1:9").is_ok() {
+            let mine = probe.local_addr().unwrap().ip();
+            assert!(beyond_reach(mine), "{mine}");
+            assert!(!beyond_reach("192.0.2.1".parse().unwrap()));
+        }
+    }
+
+    #[test]
     fn tcp_through_the_proxy() {
         // a server in the "served network" (loopback), echoing a message
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -403,7 +479,7 @@ mod tests {
                 };
                 if let Some((id, to)) = proxy.input(packet, syn, &mut ids, Instant::now()) {
                     assert_eq!(to, SocketAddr::from(([127, 0, 0, 1], port)));
-                    assert!(proxy.opened(id, open(Kind::Tcp, to)).is_none());
+                    assert!(proxy.opened(id, unchecked(Kind::Tcp, to)).is_none());
                 }
             }
             wait_and_ready(&mut proxy, &mut udp, &mut output);
@@ -450,7 +526,7 @@ mod tests {
             panic!("not TCP");
         };
         let (id, _) = proxy.input(syn, parsed, &mut ids, Instant::now()).unwrap();
-        assert!(proxy.opened(id, open(Kind::Tcp, to)).is_none());
+        assert!(proxy.opened(id, unchecked(Kind::Tcp, to)).is_none());
         let mut reset = false;
         for _ in 0..200 {
             wait_and_ready(&mut proxy, &mut udp, &mut output);
@@ -509,7 +585,12 @@ mod tests {
         assert_eq!(addr, to);
         // a second one waits for the socket too
         assert!(proxy.input(&datagram, &mut ids, Instant::now()).is_none());
-        proxy.opened(id, open(Kind::Udp, to), &mut unavailable, Instant::now());
+        proxy.opened(
+            id,
+            unchecked(Kind::Udp, to),
+            &mut unavailable,
+            Instant::now(),
+        );
         let mut buf = [0; 64];
         for _ in 0..2 {
             let (n, back) = server.recv_from(&mut buf).unwrap();

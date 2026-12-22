@@ -17,7 +17,7 @@
 use std::{
     collections::VecDeque,
     io::{self, BufRead, Write},
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread::{self, JoinHandle},
@@ -28,6 +28,7 @@ use crossbeam_channel::{Receiver, Sender, select, unbounded};
 use serde::Serialize;
 
 use crate::{
+    Prefix,
     controlplane::sign::{MLDSA65_P384, SigningKey},
     enroll::{
         message::{Blocked, BlockedEntry, hex},
@@ -164,15 +165,60 @@ pub struct Checked {
 }
 
 /// The firewall rules that make the lighthouse serve the network's routes,
-/// each to the groups it's for (everyone without any).
+/// each to the groups it's for (everyone without any). The most specific
+/// route decides, as in a routing table: a broader route's rule leaves out
+/// the routes within it, or a default route for everyone would open a LAN
+/// that's only for admins (devices pick their own routes).
 fn gateway_rules(routes: &[crate::weft_enroll::server::ServedRoute]) -> Vec<NodeRule> {
     routes
         .iter()
-        .map(|route| NodeRule {
-            proto: "any",
-            groups: (!route.groups.is_empty()).then(|| route.groups.clone()),
-            local_cidrs: vec![route.prefix.to_string()],
+        .map(|route| {
+            let within: Vec<Prefix> = routes
+                .iter()
+                .map(|r| r.prefix)
+                .filter(|&p| p != route.prefix && route.prefix.covers(p))
+                .collect();
+            NodeRule {
+                proto: "any",
+                groups: (!route.groups.is_empty()).then(|| route.groups.clone()),
+                local_cidrs: without(route.prefix, &within)
+                    .iter()
+                    .map(Prefix::to_string)
+                    .collect(),
+            }
         })
+        .filter(|rule| !rule.local_cidrs.is_empty())
+        .collect()
+}
+
+/// The prefixes that make up `prefix` without the `holes`.
+fn without(prefix: Prefix, holes: &[Prefix]) -> Vec<Prefix> {
+    if holes.iter().any(|h| h.covers(prefix)) {
+        return Vec::new();
+    }
+    if !holes.iter().any(|h| prefix.covers(*h)) {
+        return vec![prefix];
+    }
+    // some hole is within: split in halves (it's longer, so they exist)
+    let len = prefix.len() + 1;
+    let (low, high) = match prefix.network().addr() {
+        IpAddr::V4(a) => (
+            IpAddr::V4(a),
+            IpAddr::V4(Ipv4Addr::from_bits(
+                a.to_bits() | 1 << (32 - u32::from(len)),
+            )),
+        ),
+        IpAddr::V6(a) => (
+            IpAddr::V6(a),
+            IpAddr::V6(Ipv6Addr::from_bits(
+                a.to_bits() | 1 << (128 - u32::from(len)),
+            )),
+        ),
+    };
+    [low, high]
+        .into_iter()
+        .filter_map(|addr| Prefix::new(addr, len))
+        .flat_map(|half| without(half, holes))
         .collect()
 }
 
@@ -663,4 +709,56 @@ fn stop(mut child: Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::weft_enroll::server::ServedRoute;
+
+    fn route(prefix: &str, groups: &[&str]) -> ServedRoute {
+        ServedRoute {
+            prefix: prefix.parse().unwrap(),
+            groups: groups.iter().map(|g| g.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn the_most_specific_route_decides() {
+        let rules = gateway_rules(&[
+            route("0.0.0.0/0", &["staff"]),
+            route("192.168.1.0/24", &["admins"]),
+            route("192.168.1.0/24", &["admins"]),
+            route("::/0", &[]),
+            route("fd00::/8", &["admins"]),
+        ]);
+        let staff = &rules[0];
+        assert_eq!(staff.groups, Some(vec!["staff".to_string()]));
+        assert_eq!(staff.local_cidrs.len(), 24);
+        let set: Vec<Prefix> = staff
+            .local_cidrs
+            .iter()
+            .map(|c| c.parse().unwrap())
+            .collect();
+        let reaches = |a: &str| set.iter().any(|p| p.contains(a.parse().unwrap()));
+        assert!(!reaches("192.168.1.7"));
+        assert!(reaches("192.168.0.255") && reaches("192.168.2.0"));
+        assert!(reaches("8.8.8.8") && reaches("255.255.255.255") && reaches("0.0.0.1"));
+        assert_eq!(rules[1].local_cidrs, vec!["192.168.1.0/24"]);
+        // the same prefix twice: neither leaves out the other
+        assert_eq!(rules[2].local_cidrs, vec!["192.168.1.0/24"]);
+        assert_eq!(rules[3].groups, None);
+        assert_eq!(rules[3].local_cidrs.len(), 8);
+        assert!(!rules[3].local_cidrs.contains(&"fd00::/8".to_string()));
+        assert!(rules[3].local_cidrs.contains(&"fe00::/7".to_string()));
+        assert!(rules[3].local_cidrs.contains(&"fc00::/8".to_string()));
+        assert_eq!(rules[4].local_cidrs, vec!["fd00::/8"]);
+        // a route all covered by narrower ones needs no rule
+        let rules = gateway_rules(&[
+            route("10.0.0.0/23", &[]),
+            route("10.0.0.0/24", &["a"]),
+            route("10.0.1.0/24", &["b"]),
+        ]);
+        assert_eq!(rules.len(), 2);
+    }
 }

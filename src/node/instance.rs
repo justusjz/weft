@@ -299,8 +299,21 @@ impl Prepared {
             }
             false => None,
         };
+        // the proxy's sockets come out of the same descriptors (running out
+        // would also lose a socket the parent sends, and stop the node)
+        #[cfg(target_os = "linux")]
+        let proxy_descriptors = match config.gateway_proxy {
+            true => crate::node::gateway::MAX_SOCKETS as u64,
+            false => 0,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let proxy_descriptors = 0;
+        let descriptors = match websocket_listener.is_some() || proxy_descriptors > 0 {
+            true => crate::sys::stream::descriptor_limit().saturating_sub(proxy_descriptors),
+            false => 0,
+        };
         let websocket_max_connections = match &websocket_listener {
-            Some(_) => websocket::max_connections(crate::sys::stream::descriptor_limit()),
+            Some(_) => websocket::max_connections(descriptors),
             None => 0,
         };
         let port = sockets[0].local_addr()?.port();
