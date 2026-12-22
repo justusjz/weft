@@ -1,11 +1,11 @@
 #!/bin/bash
-# Run a command for at most 15 minutes; if it fails or hangs, report the
+# Run a command for at most 15 minutes (or $LIMIT seconds); if it fails or hangs, report the
 # important lines of its output as error annotations, which can be read
 # through GitHub's API without a token (unlike job logs), then fail. At most
 # 10 annotations per step. (macOS has no `timeout`: perl's alarm instead.)
 set -o pipefail
 log=$(mktemp)
-if perl -e 'alarm shift; exec @ARGV' 900 "$@" 2>&1 | tee "$log"; then
+if perl -e 'alarm shift; exec @ARGV' "${LIMIT:-900}" "$@" 2>&1 | tee "$log"; then
     exit 0
 fi
 {

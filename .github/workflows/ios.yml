@@ -97,3 +97,6 @@ jobs:
       # also if the device build failed: one run shows all there is
       - run: .github/scripts/annotate-failure.sh ios/test.sh simulator
         if: ${{ !cancelled() }}
+        env:
+          # a build, a boot and the tests, on a Mac that may be slow
+          LIMIT: 1500
