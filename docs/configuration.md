@@ -570,7 +570,8 @@ each server getting 2 seconds at most, and at most 16 such queries at once. A re
 the next server; any other reply, including "no such name" and truncated ones, is the answer,
 and goes to the application with its own query ID and spelling of the name. Once every server
 was asked: with `fallback` (the default), the query goes upstream like any other, so names the
-servers don't know still resolve; without it, the application gets the last server's reply, or
+servers don't know still resolve (for at most 10 seconds per answer, "no such name" included,
+since the zone's servers may know the name soon); without it, the application gets the last server's reply, or
 SERVFAIL if none replied. Answers aren't checked beyond that, and DNSSEC records pass through.
 
 The servers should be recursive resolvers (such as a company's internal DNS servers), not

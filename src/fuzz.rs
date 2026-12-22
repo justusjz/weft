@@ -292,11 +292,15 @@ const RESOLVER_NAME: &str = "Host.Corp.Example";
 /// for `RESOLVER_NAME` (with any ID); whatever is one reaches the client
 /// unchanged but for the ID and the question's spelling.
 pub fn resolver_query(data: &[u8]) {
-    use crate::node::resolver::query::{Header, NotForwarded, Query};
+    use crate::node::resolver::query::{Header, NotForwarded, Query, cap_ttls};
     let Some((&kind, data)) = data.split_first() else {
         return;
     };
     if kind % 2 == 1 {
+        // a fallback's answer, whatever it is
+        let mut capped = data.to_vec();
+        cap_ttls(&mut capped, 10);
+        assert_eq!(capped.len(), data.len());
         let query = Query::parse(&dns::encode_query(0x1234, RESOLVER_NAME, 1)).expect("a query");
         let id = data
             .get(..2)

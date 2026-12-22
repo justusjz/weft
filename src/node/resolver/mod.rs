@@ -195,6 +195,11 @@ pub fn upstream() -> (Asking, Upstream) {
 /// is asked (or the underlying network's resolvers); over TCP, `tcp::TRY`.
 const ZONE_TRY: Duration = Duration::from_secs(1);
 
+/// How long clients may keep an answer the fallback gave, in seconds: the
+/// zone's servers may know the name soon. A device that was off comes back,
+/// while the public DNS lets clients keep "no such name" for a day.
+const FALLBACK_TTL: u32 = 10;
+
 /// A query waiting for its answer.
 struct Waiting {
     query: Query,
@@ -204,6 +209,8 @@ struct Waiting {
     /// The last reply from a zone's server that didn't know the name, for
     /// the client if nobody else answers.
     last: Option<Vec<u8>>,
+    /// Asked upstream because its zone's servers don't know the name.
+    fell_back: bool,
 }
 
 /// Who a waiting query waits for.
@@ -605,6 +612,7 @@ impl Resolver {
                 since: now,
                 stage: Stage::Upstream,
                 last: None,
+                fell_back: false,
             },
         );
         match forward {
@@ -710,6 +718,9 @@ impl Resolver {
             self.try_server(stack, key, forward, server + 1, now);
         } else if forward_entry.fallback {
             self.counters.fallbacks += 1;
+            if let Some(waiting) = self.waiting.get_mut(&key) {
+                waiting.fell_back = true;
+            }
             self.ask_upstream(stack, key);
         } else {
             let last = waiting.last.clone();
@@ -812,7 +823,11 @@ impl Resolver {
     /// it doesn't fit (the client asks again over TCP).
     fn finish(&mut self, stack: &mut Stack, key: u64, reply: Option<Vec<u8>>) {
         let Some(Waiting {
-            query, from, stage, ..
+            query,
+            from,
+            stage,
+            fell_back,
+            ..
         }) = self.waiting.remove(&key)
         else {
             return;
@@ -834,6 +849,9 @@ impl Resolver {
                     Stage::Zone { .. } => self.counters.zone_answers += 1,
                 }
                 reply[..2].copy_from_slice(&query.id());
+                if fell_back {
+                    query::cap_ttls(&mut reply, FALLBACK_TTL);
+                }
                 match from {
                     From::Udp(_) if reply.len() > query.udp_size() => query.truncated(&reply),
                     _ => reply,
@@ -1326,7 +1344,18 @@ mod tests {
         let (server, up) = sent(&mut r).remove(0);
         r.zone_reply(&mut stack, server, &zone_answer(&up, 5, false), now);
         let ask = upstream.queries.try_recv().unwrap();
-        r.answer(&mut stack, (ask.id, Some(zone_answer(&ask.msg, 0, false))));
+        // which the client may only keep for a short time
+        let with_soa = |ttl: u32| {
+            let mut msg = zone_answer(&ask.msg, 3, false);
+            msg[9] = 1;
+            msg.extend([0, 0, 6, 0, 1]);
+            msg.extend(ttl.to_be_bytes());
+            msg.extend([0, 0]);
+            msg
+        };
+        replies(&mut stack);
+        r.answer(&mut stack, (ask.id, Some(with_soa(86400))));
+        assert_eq!(replies(&mut stack), [with_soa(FALLBACK_TTL)]);
         // silent, and upstream fails too
         exchange(&mut stack, &mut r, vec![packet(17, 4001, 53, &q)], vec![]);
         sent(&mut r);

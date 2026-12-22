@@ -321,6 +321,41 @@ impl Query {
     }
 }
 
+/// Lower the TTLs of the records in `reply` to `max`, so that the client
+/// asks again soon. That covers "no such name" too: it's kept for as long
+/// as the SOA record's TTL says at most (RFC 2308). From a record on that
+/// isn't well-formed, the reply stays as it is.
+pub fn cap_ttls(reply: &mut [u8], max: u32) {
+    let Some(header) = Header::parse(reply) else {
+        return;
+    };
+    let mut pos = HEADER_LEN;
+    for _ in 0..header.questions {
+        let Some((_, next)) = read_name_as(reply, pos, false) else {
+            return;
+        };
+        pos = next + 4;
+    }
+    let records = [header.answers, header.authorities, header.additionals];
+    for _ in 0..records.into_iter().map(u32::from).sum() {
+        let Some((_, name_end)) = read_name_as(reply, pos, false) else {
+            return;
+        };
+        let Some((rtype, _, next)) = read_record(reply, pos) else {
+            return;
+        };
+        // after the type and class; OPT has flags there
+        if rtype != TYPE_OPT
+            && let Some(ttl) = reply
+                .get_mut(name_end + 4..)
+                .and_then(|r| r.first_chunk_mut::<4>())
+        {
+            *ttl = u32::from_be_bytes(*ttl).min(max).to_be_bytes();
+        }
+        pos = next;
+    }
+}
+
 /// Whether a reply (well-formed, or None) is a referral: not
 /// authoritative, no answer, and NS records in the authority section.
 fn referral(msg: &[u8], header: &Header, question_end: usize) -> Option<bool> {
@@ -402,6 +437,34 @@ pub mod tests {
         assert_eq!(q.udp_size(), 512);
         // the root
         assert!(Query::parse(&query(7, "", None)).is_ok());
+    }
+
+    #[test]
+    fn caps_ttls() {
+        // NXDOMAIN with a SOA record (a day), a record below the cap, and OPT
+        let mut reply = query(7, "laptop.internal", None);
+        reply[2] |= 0x80;
+        reply[3] = 0x83;
+        reply[9] = 2;
+        reply[11] = 1;
+        let ttls = |soa: u32| {
+            let mut msg = reply.clone();
+            for (rtype, ttl) in [(6, soa), (1, 5), (TYPE_OPT as u8, 0x8000)] {
+                msg.extend([0, 0, rtype, 0, 1]);
+                msg.extend(ttl.to_be_bytes());
+                msg.extend([0, 2, 1, 2]);
+            }
+            msg
+        };
+        let mut msg = ttls(86400);
+        cap_ttls(&mut msg, 10);
+        assert_eq!(msg, ttls(10));
+        // cut short: up to there
+        let mut msg = ttls(86400);
+        msg.pop();
+        cap_ttls(&mut msg, 10);
+        assert_eq!(msg, ttls(10)[..msg.len()]);
+        cap_ttls(&mut [0; 5], 10);
     }
 
     #[test]
