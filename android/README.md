@@ -81,7 +81,7 @@ Needs the Android SDK (with the NDK), a JDK 17 and Rust with the targets
 `aarch64-linux-android` and `x86_64-linux-android`:
 
     ./gradlew assembleDebug      # app/build/outputs/apk/debug/app-debug.apk
-    ./gradlew assembleRelease    # app/build/outputs/apk/release/app-release.apk
+    ./gradlew assembleRelease    # app/build/outputs/apk/release/app-release-unsigned.apk
 
 Gradle checks every plugin and library it downloads against the SHA-256 in
 `gradle/verification-metadata.xml` (Gradle's dependency verification), also
@@ -92,14 +92,9 @@ that nothing a warm cache skips is missed, and review the diff:
     GRADLE_USER_HOME=$(mktemp -d) ./gradlew --write-verification-metadata sha256 \
         assembleRelease assembleDebug
 
-Local release builds are signed with a (classical) key given as Gradle
-properties (e.g. in `~/.gradle/gradle.properties`) or environment variables,
-and unsigned without one:
-
-    weft.signing.storeFile       WEFT_SIGNING_STOREFILE
-    weft.signing.storePassword   WEFT_SIGNING_STOREPASSWORD
-    weft.signing.keyAlias        WEFT_SIGNING_KEYALIAS
-    weft.signing.keyPassword     WEFT_SIGNING_KEYPASSWORD
+Local release builds are always unsigned: signed releases are only built in
+CI (below). For a device, use the debug build, or sign a local release build
+with a key of your own (`apksigner sign --ks ...`).
 
 Updates must be signed with the same key as the installed app.
 

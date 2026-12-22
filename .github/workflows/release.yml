@@ -542,7 +542,7 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
             "ndk;$NDK_VERSION" "build-tools;$BUILD_TOOLS_VERSION" > /dev/null
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
-      # unsigned (no WEFT_SIGNING_* here, see app/build.gradle.kts): Gradle
+      # unsigned (Gradle never signs, see app/build.gradle.kts): Gradle
       # can't sign hybrid, apksigner does below
       - run: ./gradlew --no-daemon assembleRelease
         working-directory: android
