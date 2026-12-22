@@ -237,10 +237,19 @@ scripts/freebsd-vm.sh ssh 'cd weft && cargo test && cargo build --release && scr
 
 ## Roadmap
 
-- [ ] Metrics
-- [ ] Split DNS: the Android app asks before it uses a bundle's zones
-- [ ] Split DNS: the app's details for profiles without an enrollment
-- [ ] iOS app: tried on devices, and published
-- [ ] Weft's DNS resolver on Linux, Windows, macOS and FreeBSD
-- [ ] DNS over TCP: connections to zones' servers reused across queries
-- [ ] Independent security review
+Where Weft is going, roughly; nothing here has a date, and the order may change:
+
+- **More direct connections:** devices in the same local network find each other there, laptops
+  move between networks without a pause, and routers open ports by themselves where they can.
+- **DNS everywhere:** Weft's resolver on Linux, Windows, macOS and FreeBSD too, and names for the
+  devices in a network.
+- **Gateways:** any node as a gateway to other networks, set up from the enrollment server, with
+  several for the same network that take over for each other, and faster forwarding.
+- **Full tunnel on the desktop:** all of a computer's traffic through the network, as the phone
+  apps can already.
+- **Central management:** firewall rules for servers and other machines from the enrollment server
+  (users' own devices keep deciding for themselves), more of its settings in the web interface,
+  approving new devices, and rotating the CA.
+- **Easier to run:** metrics, starting with the system on Windows and macOS, and simpler updates.
+- **iOS app:** tried on devices, and published.
+- **Independent security review**
