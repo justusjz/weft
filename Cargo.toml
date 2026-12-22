@@ -19,10 +19,10 @@ path = "src/bin/weft-server.rs"
 required-features = ["server"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 
 [dependencies]
-weft-enroll = { path = "crates/weft-enroll", version = "0.3.0" }
+weft-enroll = { path = "crates/weft-enroll", version = "0.3.1" }
 arc-swap = "1.9.5"
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 arrayvec = "0.7.9"
@@ -126,7 +126,7 @@ opt-level = 3
 # model checking of the work queue's wake-ups: RUSTFLAGS="--cfg loom"
 # cargo test --release --lib work_queue
 [dev-dependencies]
-weft-enroll = { path = "crates/weft-enroll", version = "0.3.0", features = ["testing"] }
+weft-enroll = { path = "crates/weft-enroll", version = "0.3.1", features = ["testing"] }
 
 [target.'cfg(loom)'.dev-dependencies]
 loom = "0.7.3"
