@@ -219,10 +219,12 @@ enum Stage {
     /// The underlying network's resolvers.
     Upstream,
     /// The `server`th server of the `forward`th forward, under our `id`,
-    /// until `until`; over TCP if `tcp` (as the client asked).
+    /// until `until`; over TCP if `tcp` (as the client asked). The query
+    /// started at the `first`th.
     Zone {
         forward: usize,
         server: usize,
+        first: usize,
         id: u16,
         until: Instant,
         tcp: bool,
@@ -394,8 +396,7 @@ pub fn run(
                     (_, false, false) => zone_sockets.send(out.server, &out.msg),
                 };
                 if !sent {
-                    resolver.counters.silent += 1;
-                    resolver.next(&mut stack, key, now);
+                    resolver.silent(&mut stack, key, now);
                 }
             }
         }
@@ -491,6 +492,10 @@ pub fn run(
 struct Resolver {
     upstream: Asking,
     forwards: Vec<Forward>,
+    /// For each forward, the server that queries start at: the first one,
+    /// until it stays silent, then the next one, and so on. So a server
+    /// that's gone only delays the queries on their way by then.
+    current: Vec<usize>,
     routes: Routes,
     waiting: HashMap<u64, Waiting>,
     next_id: u64,
@@ -512,6 +517,7 @@ impl Resolver {
             upstream,
             forwards: forwards.to_vec(),
             routes: Routes::new(forwards),
+            current: vec![0; forwards.len()],
             waiting: HashMap::new(),
             next_id: 0,
             zone_ids: HashMap::new(),
@@ -532,6 +538,7 @@ impl Resolver {
         }
         self.routes = Routes::new(&zones.forwards);
         self.forwards = zones.forwards;
+        self.current = vec![0; self.forwards.len()];
         self.overlay_servers = zones.overlay_servers;
         // late replies to the old queries are dropped
         self.zone_ids.clear();
@@ -550,7 +557,7 @@ impl Resolver {
             // until routed again: nothing refers to the old zones
             waiting.stage = Stage::Upstream;
             match self.routes.route(&waiting.query.name, waiting.query.qtype) {
-                Some(forward) => self.try_server(stack, key, forward, 0, now),
+                Some(forward) => self.try_first(stack, key, forward, now),
                 None => self.ask_upstream(stack, key),
             }
         }
@@ -616,7 +623,7 @@ impl Resolver {
             },
         );
         match forward {
-            Some(forward) => self.try_server(stack, key, forward, 0, now),
+            Some(forward) => self.try_first(stack, key, forward, now),
             None => self.ask_upstream(stack, key),
         }
     }
@@ -636,13 +643,21 @@ impl Resolver {
         }
     }
 
-    /// Ask the `server`th server of the `forward`th forward.
+    /// Ask the `forward`th forward's servers, from the current one on.
+    fn try_first(&mut self, stack: &mut Stack, key: u64, forward: usize, now: Instant) {
+        let first = self.current[forward];
+        self.try_server(stack, key, forward, first, first, now);
+    }
+
+    /// Ask the `server`th server of the `forward`th forward, for a query
+    /// that started at the `first`th.
     fn try_server(
         &mut self,
         stack: &mut Stack,
         key: u64,
         forward: usize,
         server: usize,
+        first: usize,
         now: Instant,
     ) {
         let address = self.server_address(forward, server);
@@ -659,6 +674,7 @@ impl Resolver {
         waiting.stage = Stage::Zone {
             forward,
             server,
+            first,
             id,
             until,
             tcp,
@@ -695,6 +711,24 @@ impl Resolver {
         None
     }
 
+    /// A zone's server stayed silent (or can't be asked): later queries
+    /// start at the next one, and this one goes on.
+    fn silent(&mut self, stack: &mut Stack, key: u64, now: Instant) {
+        self.counters.silent += 1;
+        if let Some(Waiting {
+            stage: Stage::Zone {
+                forward, server, ..
+            },
+            ..
+        }) = self.waiting.get(&key)
+            // not if another query found out already
+            && self.current[*forward] == *server
+        {
+            self.current[*forward] = (server + 1) % self.forwards[*forward].servers.len();
+        }
+        self.next(stack, key, now);
+    }
+
     /// After a zone's server didn't know the name (or stayed silent):
     /// the next server, or the underlying network's resolvers, or the last
     /// reply (or SERVFAIL).
@@ -705,6 +739,7 @@ impl Resolver {
         let Stage::Zone {
             forward,
             server,
+            first,
             id,
             ..
         } = waiting.stage
@@ -714,8 +749,9 @@ impl Resolver {
         let address = self.server_address(forward, server);
         let forward_entry = &self.forwards[forward];
         self.zone_ids.remove(&(address, id));
-        if server + 1 < forward_entry.servers.len() {
-            self.try_server(stack, key, forward, server + 1, now);
+        let next = (server + 1) % forward_entry.servers.len();
+        if next != first {
+            self.try_server(stack, key, forward, next, first, now);
         } else if forward_entry.fallback {
             self.counters.fallbacks += 1;
             if let Some(waiting) = self.waiting.get_mut(&key) {
@@ -785,8 +821,7 @@ impl Resolver {
         {
             Some(reply) => self.server_reply(stack, done.key, reply, now),
             None => {
-                self.counters.silent += 1;
-                self.next(stack, done.key, now);
+                self.silent(stack, done.key, now);
             }
         }
     }
@@ -883,8 +918,7 @@ impl Resolver {
             self.finish(stack, key, None);
         }
         for key in silent {
-            self.counters.silent += 1;
-            self.next(stack, key, now);
+            self.silent(stack, key, now);
         }
     }
 
@@ -1154,6 +1188,60 @@ mod tests {
     }
 
     #[test]
+    fn stays_with_the_server_that_replies() {
+        let forwards = [forward(&["corp"], &["192.0.2.53", "192.0.2.54"], true)];
+        let (mut stack, mut r, upstream) = with_forwards(&forwards);
+        let first: SocketAddr = "192.0.2.53:53".parse().unwrap();
+        let second: SocketAddr = OTHER_SERVER.parse().unwrap();
+        let ask = |stack: &mut Stack, r: &mut Resolver, port| {
+            let q = query(port, "x.corp", None);
+            exchange(stack, r, vec![packet(17, port, 53, &q)], vec![]);
+        };
+        // refused: the server is there, and stays the first
+        ask(&mut stack, &mut r, 4000);
+        let now = Instant::now();
+        let (server, up) = sent(&mut r).remove(0);
+        assert_eq!(server, first);
+        r.zone_reply(&mut stack, server, &zone_answer(&up, 5, false), now);
+        let (server, up) = sent(&mut r).remove(0);
+        assert_eq!(server, second);
+        r.zone_reply(&mut stack, server, &zone_answer(&up, 0, false), now);
+        // silent, for two queries at once: both go on to the second
+        ask(&mut stack, &mut r, 4001);
+        ask(&mut stack, &mut r, 4002);
+        let asked = sent(&mut r);
+        assert!(asked.len() == 2 && asked.iter().all(|(s, _)| *s == first));
+        r.expire(&mut stack, Instant::now() + ZONE_TRY);
+        for (server, up) in sent(&mut r) {
+            assert_eq!(server, second);
+            r.zone_reply(&mut stack, server, &zone_answer(&up, 0, false), now);
+        }
+        assert!(r.waiting.is_empty());
+        // later ones start there, and still ask the first one after it
+        ask(&mut stack, &mut r, 4003);
+        let (server, up) = sent(&mut r).remove(0);
+        assert_eq!(server, second);
+        r.zone_reply(&mut stack, server, &zone_answer(&up, 5, false), now);
+        assert_eq!(sent(&mut r).remove(0).0, first);
+        assert!(upstream.queries.try_recv().is_err());
+        r.expire(&mut stack, Instant::now() + ZONE_TRY);
+        // each once, then the fallback
+        assert!(sent(&mut r).is_empty());
+        assert!(upstream.queries.try_recv().is_ok());
+        // the first's silence, asked second, changes nothing
+        ask(&mut stack, &mut r, 4004);
+        assert_eq!(sent(&mut r).remove(0).0, second);
+        // new zones start over
+        let forwards = vec![forward(&["corp"], &["192.0.2.53", "192.0.2.54"], false)];
+        let zones = Zones {
+            forwards,
+            ..Zones::default()
+        };
+        r.update(&mut stack, zones, now);
+        assert_eq!(sent(&mut r).remove(0).0, first);
+    }
+
+    #[test]
     fn tcp_queries_go_over_tcp() {
         let forwards = [forward(&["corp"], &["192.0.2.53", "192.0.2.54"], true)];
         let (mut stack, mut r, upstream) = with_forwards(&forwards);
@@ -1198,13 +1286,17 @@ mod tests {
         r.tcp_reply(&mut stack, done, now);
         assert!(r.waiting.is_empty());
         assert!(upstream.queries.try_recv().is_err());
-        // silence over TCP: the next after tcp::TRY
+        // silence over TCP: the next after tcp::TRY (it starts at the second,
+        // since the first failed)
         r.ask(&mut stack, incoming(&q), now);
         r.zone_out.clear();
         r.expire(&mut stack, now + ZONE_TRY);
         assert!(r.zone_out.is_empty());
         r.expire(&mut stack, now + tcp::TRY);
-        assert_eq!(r.zone_out.remove(0).server, OTHER_SERVER.parse().unwrap());
+        assert_eq!(
+            r.zone_out.remove(0).server,
+            "192.0.2.53:53".parse().unwrap()
+        );
     }
 
     #[test]

@@ -562,8 +562,9 @@ like `internal` is fine, the root isn't. At most 16 `[[dns.forward]]` entries, 6
 and 4 servers per entry; each zone may appear only once. The settings need `resolver = true`. An enrolled device also gets zones from its server's bundles (see "Split DNS"
 in [enrollment.md](enrollment.md)), which add to its own and turn the resolver on.
 
-The servers are asked in turn, over the transport the application used: queries over UDP go
-over UDP, each server getting 1 second at most (a truncated answer goes to the application as
+The servers are asked in turn, over the transport the application used, starting with the first
+one; once a server stays silent, later queries start with the next one, so that a server that's
+gone doesn't delay each of them. Queries over UDP go over UDP, each server getting 1 second at most (a truncated answer goes to the application as
 it is, for it to ask again over TCP); queries over TCP over TCP, with a connection per query,
 each server getting 2 seconds at most, and at most 16 such queries at once. A reply that refuses
 (REFUSED), fails (SERVFAIL) or refers elsewhere (a delegation instead of an answer) moves on to
