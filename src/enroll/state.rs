@@ -460,6 +460,7 @@ mod tests {
                 addresses: vec!["fd00::5/64".parse().unwrap()],
                 groups: vec![],
                 segments: vec![],
+                hostnames: vec![],
                 issued_at: 0,
                 not_after: 100,
                 public_key: key.public_key().clone(),

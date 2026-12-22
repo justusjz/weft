@@ -30,12 +30,13 @@ pub const CERTIFICATE_CONTEXT: &[u8] = b"weft certificate v1";
 const VERSION: u64 = 1;
 
 /// The TBS fields this version knows; others are ignored (see `RawTbs`).
-const KNOWN_FIELDS: [&str; 9] = [
+const KNOWN_FIELDS: [&str; 10] = [
     "version",
     "name",
     "addresses",
     "groups",
     "segments",
+    "hostnames",
     "issued_at",
     "not_after",
     "public_key",
@@ -89,6 +90,8 @@ struct RawTbs {
     /// Optional: absent means none, and it's left out then, so that
     /// certificates without segments encode as before.
     segments: Vec<String>,
+    /// Optional like `segments`.
+    hostnames: Vec<String>,
     issued_at: u64,
     not_after: u64,
     public_key: RawPublicKey,
@@ -103,6 +106,7 @@ impl RawTbs {
             addresses: tbs.addresses.iter().map(|n| n.to_wire().to_vec()).collect(),
             groups: tbs.groups.clone(),
             segments: tbs.segments.clone(),
+            hostnames: tbs.hostnames.clone(),
             issued_at: tbs.issued_at,
             not_after: tbs.not_after,
             public_key: RawPublicKey {
@@ -114,12 +118,9 @@ impl RawTbs {
     }
 
     fn to_value(&self) -> Value<'_> {
-        let segments = (!self.segments.is_empty()).then(|| {
-            (
-                "segments",
-                Value::Array(self.segments.iter().map(|s| s.as_str().into()).collect()),
-            )
-        });
+        // left out when empty
+        let segments = optional_names("segments", &self.segments);
+        let hostnames = optional_names("hostnames", &self.hostnames);
         Value::map(
             [
                 ("version", self.version.into()),
@@ -144,7 +145,8 @@ impl RawTbs {
                 ("issuer", self.issuer.as_slice().into()),
             ]
             .into_iter()
-            .chain(segments),
+            .chain(segments)
+            .chain(hostnames),
         )
     }
 
@@ -171,13 +173,8 @@ impl RawTbs {
                 .iter()
                 .map(|g| Some(g.as_text()?.to_owned()))
                 .collect::<Option<_>>()?,
-            segments: match f.get("segments") {
-                None => Vec::new(),
-                Some(s) => bounded(s, MAX_SEGMENTS)?
-                    .iter()
-                    .map(|s| Some(s.as_text()?.to_owned()))
-                    .collect::<Option<_>>()?,
-            },
+            segments: names(f.get("segments"), MAX_SEGMENTS)?,
+            hostnames: names(f.get("hostnames"), MAX_HOSTNAMES)?,
             issued_at: f.get("issued_at")?.as_uint()?,
             not_after: f.get("not_after")?.as_uint()?,
             public_key: RawPublicKey {
@@ -221,6 +218,23 @@ fn bounded<'v, 'a>(value: &'v Value<'a>, max: usize) -> Option<&'v [Value<'a>]> 
     value.as_array().filter(|items| items.len() <= max)
 }
 
+/// An optional field with a list of names: absent means none.
+fn names(value: Option<&Value>, max: usize) -> Option<Vec<String>> {
+    match value {
+        None => Some(Vec::new()),
+        Some(v) => bounded(v, max)?
+            .iter()
+            .map(|s| Some(s.as_text()?.to_owned()))
+            .collect(),
+    }
+}
+
+/// The field for `names`, left out if there are none.
+fn optional_names<'a>(field: &'a str, names: &'a [String]) -> Option<(&'a str, Value<'a>)> {
+    let items = || names.iter().map(|s| s.as_str().into()).collect();
+    (!names.is_empty()).then(|| (field, Value::Array(items())))
+}
+
 /// A certificate has at least one and at most this many addresses.
 pub const MAX_ADDRESSES: usize = 8;
 
@@ -245,6 +259,36 @@ pub fn valid_segments(segments: &[String]) -> bool {
             .all(|(i, s)| !segments[..i].contains(s))
 }
 
+/// A certificate has at most this many hostnames.
+pub const MAX_HOSTNAMES: usize = 8;
+
+/// A hostname has at most this many bytes (a DNS label).
+pub const MAX_HOSTNAME: usize = 63;
+
+/// Whether `name` is a hostname as certificates have them: a single label
+/// of 1 to `MAX_HOSTNAME` lowercase ASCII letters, digits and hyphens, not
+/// starting or ending with a hyphen.
+pub fn valid_hostname(name: &str) -> bool {
+    (1..=MAX_HOSTNAME).contains(&name.len())
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Whether `hostnames` are valid for a certificate: at most
+/// `MAX_HOSTNAMES`, each a `valid_hostname`, and none twice.
+pub fn valid_hostnames(hostnames: &[String]) -> bool {
+    // the count first: the check for duplicates is quadratic
+    hostnames.len() <= MAX_HOSTNAMES
+        && hostnames.iter().all(|h| valid_hostname(h))
+        && hostnames
+            .iter()
+            .enumerate()
+            .all(|(i, h)| !hostnames[..i].contains(h))
+}
+
 /// The contents of a certificate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tbs {
@@ -255,6 +299,10 @@ pub struct Tbs {
     pub groups: Vec<String>,
     /// The broadcast domains the node is in (see `valid_segments`).
     pub segments: Vec<String>,
+    /// The names the CA lets the node have in the network's DNS (see
+    /// `valid_hostnames`), without the zone. Several nodes can share one.
+    /// `name` is only a label, and gives the node no name in DNS.
+    pub hostnames: Vec<String>,
     /// Unix seconds. When the certificate was issued: only informational
     /// (for debugging), never checked, so that a peer whose clock is a bit
     /// behind the CA's accepts new certificates.
@@ -309,24 +357,23 @@ pub struct Certificate {
 }
 
 impl Certificate {
-    /// Issue a certificate signed by `ca`. Its addresses and segments must
-    /// be valid (`valid_addresses`, `valid_segments`), and it must fit
-    /// (`fits`).
+    /// Issue a certificate signed by `ca`. Its addresses, segments
+    /// and hostnames must be valid (`valid_addresses`, `valid_segments`,
+    /// `valid_hostnames`), and it must fit (`fits`).
     pub fn issue(tbs: Tbs, ca: &SigningKey) -> Certificate {
         Certificate::build(tbs, Some(ca))
     }
 
     /// An unsigned certificate, only valid where its ID is pinned. Its
-    /// addresses and segments must be valid (`valid_addresses`,
-    /// `valid_segments`), and it must fit (`fits`).
+    /// contents must be valid and fit, as for `issue`.
     pub fn unsigned(tbs: Tbs) -> Certificate {
         Certificate::build(tbs, None)
     }
 
     /// Whether a certificate with these contents, signed by `ca` (or
     /// unsigned), would be at most `MAX_CERTIFICATE_LEN` bytes long, as
-    /// `issue` and `unsigned` require. Its addresses and segments must be
-    /// valid.
+    /// `issue` and `unsigned` require. Its contents must be valid, as
+    /// for `issue`.
     pub fn fits(tbs: &Tbs, ca: Option<&PublicKey>) -> bool {
         let raw = RawTbs::new(tbs, ca);
         let bytes = RawCertificate {
@@ -341,6 +388,7 @@ impl Certificate {
     fn build(tbs: Tbs, ca: Option<&SigningKey>) -> Certificate {
         assert!(valid_addresses(&tbs.addresses));
         assert!(valid_segments(&tbs.segments));
+        assert!(valid_hostnames(&tbs.hostnames));
         let raw = RawTbs::new(&tbs, ca.map(SigningKey::public_key));
         let tbs_bytes = raw.encode();
         let signature = ca.map_or_else(Vec::new, |ca| ca.sign(CERTIFICATE_CONTEXT, &tbs_bytes));
@@ -381,7 +429,7 @@ impl Certificate {
             .collect::<Option<Vec<Prefix>>>()
             .filter(|n| valid_addresses(n))
             .ok_or(CertError::Malformed)?;
-        if !valid_segments(&tbs.segments) {
+        if !valid_segments(&tbs.segments) || !valid_hostnames(&tbs.hostnames) {
             return Err(CertError::Malformed);
         }
         // unsigned: neither an issuer nor a signature; signed: both
@@ -405,6 +453,7 @@ impl Certificate {
                 addresses,
                 groups: tbs.groups,
                 segments: tbs.segments,
+                hostnames: tbs.hostnames,
                 issued_at: tbs.issued_at,
                 not_after: tbs.not_after,
                 public_key,
@@ -634,6 +683,7 @@ mod tests {
             ],
             groups: vec!["servers".into(), "ssh".into()],
             segments: vec![],
+            hostnames: vec![],
             issued_at: NOW - 100,
             not_after: NOW + 100,
             public_key: key.public_key().clone(),
@@ -752,6 +802,7 @@ mod tests {
             addresses: vec!["fd00::1/64".parse::<Prefix>().unwrap().to_wire().to_vec()],
             groups: vec![],
             segments: vec![],
+            hostnames: vec![],
             issued_at: 0,
             not_after: 1,
             public_key: RawPublicKey {
@@ -944,6 +995,70 @@ mod tests {
         }
     }
 
+    #[test]
+    fn hostnames() {
+        let ca = SigningKey::generate();
+        let node = SigningKey::generate();
+        let anchors = TrustAnchors::new([anchor(&ca)]);
+        let field = |cert: &Certificate| -> Option<Value<'static>> {
+            let value = Value::decode(&cert.tbs_bytes).unwrap().into_owned();
+            value.fields().unwrap().get("hostnames").cloned()
+        };
+        // without hostnames, certificates encode as before they existed
+        assert_eq!(field(&Certificate::issue(tbs(&node), &ca)), None);
+        let with = Tbs {
+            hostnames: vec!["web1".into(), "web".into()],
+            ..tbs(&node)
+        };
+        let cert = Certificate::issue(with.clone(), &ca);
+        assert_eq!(
+            field(&cert),
+            Some(Value::Array(vec!["web1".into(), "web".into()]))
+        );
+        let decoded = Certificate::decode(cert.as_bytes()).unwrap();
+        assert_eq!(decoded.verify(&anchors, NOW), Ok(&with));
+        assert!(decoded.unknown_fields().is_empty());
+
+        for good in ["a", "7", "web-1", "xn--bcher-kva", &"x".repeat(63)] {
+            assert!(valid_hostname(good), "{good}");
+        }
+        let long = "x".repeat(64);
+        let bad = [
+            "",
+            "-a",
+            "a-",
+            "Web",
+            "a.b",
+            "a.",
+            "a_b",
+            "a b",
+            "*",
+            "b\u{fc}cher",
+            "a\0",
+            &long,
+        ];
+        for bad in bad {
+            assert!(!valid_hostname(bad), "{bad}");
+        }
+        // at most 8, none twice
+        let nine: Vec<String> = (0..9).map(|i| i.to_string()).collect();
+        assert!(valid_hostnames(&nine[..8]));
+        assert!(!valid_hostnames(&nine));
+        assert!(!valid_hostnames(&["a".into(), "a".into()]));
+        for hostnames in [
+            Value::Array(nine.iter().map(|s| s.as_str().into()).collect()),
+            Value::Array(vec!["a".into(), "a".into()]),
+            Value::Array(vec!["a.b".into()]),
+            Value::Array(vec![Value::Uint(1)]),
+            "web".into(),
+        ] {
+            let bytes = edited(&ca, &node, |m| {
+                m.push(("hostnames".into(), hostnames.clone().into_owned()))
+            });
+            assert_eq!(Certificate::decode(&bytes), Err(CertError::Malformed));
+        }
+    }
+
     /// Certificates are at most `MAX_CERTIFICATE_LEN` bytes long; the
     /// largest honest ones fit easily.
     #[test]
@@ -960,6 +1075,9 @@ mod tests {
             groups: (0..16).map(|i| format!("group-{i:02}")).collect(),
             segments: (0..MAX_SEGMENTS)
                 .map(|i| "s".repeat(60) + &i.to_string())
+                .collect(),
+            hostnames: (0..MAX_HOSTNAMES)
+                .map(|i| "h".repeat(62) + &i.to_string())
                 .collect(),
             ..tbs(&node)
         };

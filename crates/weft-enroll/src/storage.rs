@@ -716,6 +716,7 @@ pub fn conformance<S: Storage>(mut open: impl FnMut() -> S) {
             addresses: addresses.clone(),
             groups: vec!["staff".into()],
             segments: Vec::new(),
+            hostnames: Vec::new(),
             issued_at: 100,
             not_after: 500,
             public_key: key.clone(),

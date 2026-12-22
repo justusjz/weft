@@ -532,6 +532,7 @@ TBS {
     addresses: [bstr(17)],       // the node's addresses, see below
     groups: [text],
     ? segments: [text],         // optional, see Segments
+    ? hostnames: [text],        // optional, see below
     issued_at: uint,            // Unix seconds, see below
     not_after: uint,            // Unix seconds
     public_key: { algorithm: uint, key: bstr },
@@ -553,6 +554,15 @@ one.
 1 to 64 bytes of UTF-8 and none twice; otherwise the certificate is malformed. It's left out
 when empty, so absent means none. It doesn't restrict anything (it only lets the node take part
 in its segments' multicast), so older peers may ignore it like any unknown field.
+
+`hostnames` lists the names the CA lets the node have in the network's DNS, without the zone: at
+most 8, none twice, each a single label of 1 to 63 lowercase ASCII letters, digits and hyphens, not
+starting or ending with a hyphen (internationalized names as A-labels); otherwise the certificate
+is malformed. It's left out when empty, so absent means none. Several nodes can have the same
+hostname, for a service that runs on all of them; whether that's intended is for the CA to know, and
+nodes don't check it. Like `segments`, it doesn't restrict anything, so older peers may ignore it.
+`name` is no substitute: it's any text, only for people to read, so a node never gets a name in DNS
+from it.
 
 A `not_after` of 2^64 − 1 is a time that never comes, so the certificate never expires; nothing
 else treats it specially. Weft only creates such certificates unsigned (see Pinned Certificates):

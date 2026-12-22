@@ -404,6 +404,7 @@ fn identities() -> &'static Identities {
                     addresses: vec![crate::util::prefix::Prefix::new(address.into(), 64).unwrap()],
                     groups: vec!["fuzz".into()],
                     segments: vec![],
+                    hostnames: vec![],
                     issued_at: NOW - 1000,
                     not_after: NOW + 1000,
                     public_key: key.public_key().clone(),

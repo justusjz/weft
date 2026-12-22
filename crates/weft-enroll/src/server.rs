@@ -2073,6 +2073,7 @@ fn issue(
         addresses: addresses.to_vec(),
         groups: groups.to_vec(),
         segments: Vec::new(),
+        hostnames: Vec::new(),
         issued_at: now,
         not_after: now + settings.certificate_lifetime,
         public_key: key.clone(),

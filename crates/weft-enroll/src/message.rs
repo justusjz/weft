@@ -1408,6 +1408,7 @@ mod tests {
                 addresses: vec!["fd00::7/64".parse::<Prefix>().unwrap()],
                 groups: vec!["staff".into()],
                 segments: vec![],
+                hostnames: vec![],
                 issued_at: 1000,
                 not_after: 2000,
                 public_key: key.clone(),

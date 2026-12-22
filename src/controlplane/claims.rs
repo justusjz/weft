@@ -154,6 +154,7 @@ mod tests {
                 addresses: addresses.iter().map(|a| a.parse().unwrap()).collect(),
                 groups: vec![],
                 segments: vec![],
+                hostnames: vec![],
                 issued_at,
                 not_after: issued_at + 1000,
                 public_key: key.public_key().clone(),

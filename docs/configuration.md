@@ -208,6 +208,12 @@ other nodes name it to each other, so put the node's main address first. Other n
 configuration (`[hosts]`, `lighthouses`, `relays`) may name it by any of them, IPv4 ones in the
 usual form (`"10.42.0.2" = ["198.51.100.7:4242"]`).
 
+A certificate can also list hostnames, the node's names in the network's DNS (`weft sign --hostnames
+web1,web`): at most 8, each a single label of lowercase letters, digits and hyphens, without the
+zone. Several nodes can share one, for a service that runs on all of them. Only the CA decides who
+gets which name, and the certificate's `--name` is just a label. So far, nothing answers DNS queries
+for them yet.
+
 ### Pre-Shared Keys
 
 A network can have a pre-shared key (PSK) in addition to its CA: a hedge against broken

@@ -524,6 +524,7 @@ mod tests {
                 addresses: vec!["fd00::5/64".parse().unwrap()],
                 groups: vec!["staff".into()],
                 segments: vec![],
+                hostnames: vec![],
                 issued_at: 0,
                 not_after: u64::MAX / 2,
                 public_key: key.public_key().clone(),

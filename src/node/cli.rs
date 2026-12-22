@@ -16,8 +16,9 @@ use clap::{Args, Parser, Subcommand};
 use crate::{
     controlplane::{
         cert::{
-            Certificate, MAX_ADDRESSES, MAX_CERTIFICATE_LEN, MAX_SEGMENT_NAME, MAX_SEGMENTS, NEVER,
-            Tbs, TrustAnchor, valid_addresses, valid_segments,
+            Certificate, MAX_ADDRESSES, MAX_CERTIFICATE_LEN, MAX_HOSTNAME, MAX_HOSTNAMES,
+            MAX_SEGMENT_NAME, MAX_SEGMENTS, NEVER, Tbs, TrustAnchor, valid_addresses,
+            valid_hostnames, valid_segments,
         },
         psk::Psk,
         sign::{self, PublicKey, SigningKey},
@@ -326,6 +327,10 @@ struct CertificateArgs {
     /// Comma-separated segments: broadcast domains, at most 4
     #[arg(long, value_delimiter = ',')]
     segments: Vec<String>,
+    /// Comma-separated hostnames: the node's names in the network's DNS,
+    /// without the zone, at most 8. Several nodes can share one
+    #[arg(long, value_delimiter = ',')]
+    hostnames: Vec<String>,
     /// Validity from now: a number with a unit (s, m, h or d), or
     /// several, e.g. 15m, 12h, 1h30m or 365d. For `cert` only, also `forever`
     #[arg(long, value_parser = parse_validity)]
@@ -378,6 +383,22 @@ impl CertificateArgs {
                 ),
             ));
         }
+        let hostnames: Vec<String> = self
+            .hostnames
+            .iter()
+            .filter(|h| !h.is_empty())
+            .cloned()
+            .collect();
+        if !valid_hostnames(&hostnames) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "a certificate has at most {MAX_HOSTNAMES} hostnames, each only once, \
+                     of at most {MAX_HOSTNAME} lowercase letters, digits and hyphens (not at \
+                     the start or end), without dots"
+                ),
+            ));
+        }
         let public_key = files::decode_public_key(&files::read(&self.public_key)?)?;
         let now = now();
         let not_after = match self.valid_for {
@@ -398,6 +419,7 @@ impl CertificateArgs {
                 .cloned()
                 .collect(),
             segments,
+            hostnames,
             issued_at: now,
             not_after,
             public_key,
@@ -624,6 +646,9 @@ pub fn main() -> io::Result<()> {
                 safe_println!("  groups:     {}", tbs.groups.join(", "));
                 if !tbs.segments.is_empty() {
                     safe_println!("  segments:   {}", tbs.segments.join(", "));
+                }
+                if !tbs.hostnames.is_empty() {
+                    safe_println!("  hostnames:  {}", tbs.hostnames.join(", "));
                 }
                 safe_println!("  issued at:  {}", files::format_time(tbs.issued_at));
                 safe_println!("  not after:  {}", files::format_time(tbs.not_after));

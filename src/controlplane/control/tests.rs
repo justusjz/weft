@@ -312,6 +312,7 @@ fn make_identity(cas: &[SigningKey], spec: &NodeSpec) -> Identity {
         addresses: spec.addresses(),
         groups: spec.groups.iter().map(|g| g.to_string()).collect(),
         segments: spec.segments.iter().map(|(s, _)| s.to_string()).collect(),
+        hostnames: vec![],
         // later for every certificate, as for a CA issuing them one
         // after another (newer certificates win, see `Claims`)
         issued_at: real_now - 1000 + ISSUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),

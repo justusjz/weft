@@ -358,6 +358,7 @@ mod tests {
                 addresses: vec!["fd00::2/64".parse().unwrap()],
                 groups: vec![],
                 segments: vec![],
+                hostnames: vec![],
                 issued_at: 0,
                 not_after: now() + 86_400,
                 public_key: key.public_key().clone(),

@@ -63,7 +63,7 @@ letfun weft__weft_enroll__cert__Impl_3__decode(b: bitstring) = b.
 letfun weft__weft_enroll__cert__Impl_3__as_bytes(c: bitstring) = c.
 letfun weft__weft_enroll__cert__Impl_3__tbs(c: bitstring) =
   let mkcert(addr, pk, s) = c in
-  weft__weft_enroll__cert__Tbs__Tbs(tbs_other, addr, tbs_other, tbs_other, tbs_other, tbs_other, pk).
+  weft__weft_enroll__cert__Tbs__Tbs(tbs_other, addr, tbs_other, tbs_other, tbs_other, tbs_other, tbs_other, pk).
 (* anchors are the CA's public key; an Err ends the trace *)
 letfun weft__weft_enroll__cert__Impl_3__verify(c: bitstring, anchors: bitstring, now: bitstring) =
   let mkcert(addr, pk, s) = c in

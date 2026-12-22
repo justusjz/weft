@@ -1304,6 +1304,7 @@ mod tests {
                 addresses: vec![format!("fd00::{n}/64").parse().unwrap()],
                 groups: vec![],
                 segments: vec![],
+                hostnames: vec![],
                 issued_at: 0,
                 not_after: crate::node::now() + 86_400,
                 public_key: key.public_key().clone(),
