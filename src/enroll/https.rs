@@ -87,7 +87,7 @@ impl Resolver for Lookup {
 /// are looked up with it (in the sandbox), else with the system's
 /// resolver. Also the reference server's client for OIDC.
 pub fn agent(roots: &[Vec<u8>], lookup: Option<dns::Blocking>) -> Agent {
-    agent_with(roots, lookup, None, &Proxy::Environment)
+    agent_with(root_certs(roots), lookup, None, &Proxy::Environment)
 }
 
 /// Which HTTP proxy a client goes through.
@@ -102,22 +102,27 @@ pub enum Proxy {
     Configured(Option<String>),
 }
 
-/// Like `agent`, with connections from `tcp` (the parent's, in the
-/// sandbox, see `util::connector`) if given.
-fn agent_with(
-    roots: &[Vec<u8>],
-    lookup: Option<dns::Blocking>,
-    tcp: Option<Arc<connector::Blocking>>,
-    proxy: &Proxy,
-) -> Agent {
+/// These root certificates (DER).
+fn root_certs(roots: &[Vec<u8>]) -> RootCerts {
     let roots = roots
         .iter()
         .map(|der| Certificate::from_der(der).to_owned())
         .collect();
+    RootCerts::Specific(Arc::new(roots))
+}
+
+/// Like `agent`, with connections from `tcp` (the parent's, in the
+/// sandbox, see `util::connector`) if given.
+fn agent_with(
+    roots: RootCerts,
+    lookup: Option<dns::Blocking>,
+    tcp: Option<Arc<connector::Blocking>>,
+    proxy: &Proxy,
+) -> Agent {
     let tls = TlsConfig::builder()
         .provider(TlsProvider::Rustls)
         .unversioned_rustls_crypto_provider(provider())
-        .root_certs(RootCerts::Specific(Arc::new(roots)))
+        .root_certs(roots)
         .build();
     let mut config = Agent::config_builder()
         .tls_config(tls)
@@ -252,6 +257,23 @@ impl UreqTransport for Plain {
 }
 
 impl Https {
+    /// A transport that trusts what the system trusts, for the apps'
+    /// enrollment (`enroll::embedded`).
+    #[cfg(not(target_os = "ios"))]
+    pub fn system() -> io::Result<Https> {
+        Ok(Https::new(&system_roots()?, None))
+    }
+
+    /// iOS doesn't say which root certificates it trusts, but checks a
+    /// server's certificate itself (`SecTrust`), by its own roots and
+    /// those the user or their organization installed.
+    #[cfg(target_os = "ios")]
+    pub fn system() -> io::Result<Https> {
+        Ok(Https {
+            agent: agent_with(RootCerts::PlatformVerifier, None, None, &Proxy::Environment),
+        })
+    }
+
     /// A transport over `agent`'s client (see there).
     pub fn new(roots: &[Vec<u8>], lookup: Option<dns::Blocking>) -> Https {
         Https {
@@ -262,7 +284,7 @@ impl Https {
     /// Like `new`, through `proxy`.
     pub fn with_proxy(roots: &[Vec<u8>], lookup: Option<dns::Blocking>, proxy: &Proxy) -> Https {
         Https {
-            agent: agent_with(roots, lookup, None, proxy),
+            agent: agent_with(root_certs(roots), lookup, None, proxy),
         }
     }
 
@@ -275,7 +297,7 @@ impl Https {
         proxy: &Proxy,
     ) -> Https {
         Https {
-            agent: agent_with(roots, lookup, Some(tcp), proxy),
+            agent: agent_with(root_certs(roots), lookup, Some(tcp), proxy),
         }
     }
 }
@@ -301,7 +323,7 @@ impl Transport for Https {
 }
 
 /// The system's root certificates (DER).
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn system_roots() -> io::Result<Vec<Vec<u8>>> {
     let result = rustls_native_certs::load_native_certs();
     for error in &result.errors {

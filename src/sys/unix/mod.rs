@@ -1,26 +1,28 @@
-//! What the Unix backends (`linux`, also for Android, `macos` and
-//! `freebsd`) share: waiting with `poll`, the terminal, signals, the
+//! What the Unix backends (`linux`, also for Android, `macos`,
+//! `ios` and `freebsd`) share: waiting with `poll`, the terminal, signals, the
 //! system's files, control messages, and the channel between parent and
-//! node; the stop event of Linux and FreeBSD, and the UDP sockets and TUN
-//! devices of macOS and FreeBSD.
+//! node; the stop events (Linux's and FreeBSD's, and macOS's and iOS's), and
+//! the UDP sockets and TUN devices of macOS, iOS and FreeBSD.
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod api;
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
 pub mod bsd_tun;
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
 pub mod bsd_udp;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod channel;
 pub mod cmsg;
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 pub mod eventfd;
-#[cfg(not(target_os = "android"))]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub mod pipe_event;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod process;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod signals;
 pub mod stream;
 pub mod system;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod terminal;
 pub mod wait;

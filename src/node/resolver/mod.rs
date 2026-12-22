@@ -23,11 +23,13 @@ use crate::{
     util::prefix::Prefix,
 };
 
+mod compose;
 pub mod overlay;
 pub(crate) mod query;
 pub(crate) mod stack;
 mod tcp;
 pub use crate::weft_enroll::zones;
+pub use compose::{Question, Record};
 
 use query::{NotForwarded, Query, RCODE_SERVFAIL};
 use stack::{From, Incoming, Stack};
@@ -150,8 +152,8 @@ pub struct Ask {
 type Answer = (u64, Option<Vec<u8>>);
 
 /// The resolver's upstream, for whoever asks the underlying network's
-/// resolvers for it (on Android, the app, with `DnsResolver.rawQuery`):
-/// it takes the queries, and hands back the answers.
+/// resolvers for it (on Android, the app, with `DnsResolver.rawQuery`; on
+/// iOS, its extension, with `DNSServiceQueryRecord`, see `compose`): it takes the queries, and hands back the answers.
 #[derive(Clone)]
 pub struct Upstream {
     queries: Receiver<Ask>,

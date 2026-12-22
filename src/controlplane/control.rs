@@ -1206,7 +1206,7 @@ impl<'n, 'a> Control<'n, 'a> {
             .filter(|p| !before.contains(p))
             .collect();
         if !new.is_empty() {
-            let how = match cfg!(target_os = "android") {
+            let how = match cfg!(any(target_os = "android", target_os = "ios")) {
                 true => "in the app",
                 false => "weft accept (or weft reject)",
             };

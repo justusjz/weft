@@ -112,7 +112,7 @@ pub struct Config {
     #[serde(default)]
     pub windows_network_category: NetworkCategory,
     /// The local API's Unix socket, or on Windows its named pipe, for
-    /// `weft reload`. Unused on Android.
+    /// `weft reload`. Unused on Android and iOS.
     #[serde(default = "default_local_api")]
     pub local_api: String,
     /// Least severe log messages to show: error, warn, info or debug.
@@ -503,7 +503,7 @@ fn dns_servers<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<SocketAddr>, D::Er
 pub struct DnsSettings {
     /// Be the system's DNS resolver, on fixed addresses routed into the TUN
     /// device, forwarding every query to the underlying network's
-    /// resolvers (Android only, for now).
+    /// resolvers (Android and iOS only, for now).
     #[serde(default)]
     pub resolver: bool,
     /// Split DNS: zones whose queries go to servers of their own.
@@ -801,7 +801,7 @@ impl Config {
                             (am_lighthouse, am_relay)"
                     .into());
             }
-            if !cfg!(unix) || cfg!(target_os = "android") {
+            if !cfg!(unix) || cfg!(any(target_os = "android", target_os = "ios")) {
                 return Err("websocket_listen isn't supported on this system yet".into());
             }
         }
@@ -1114,11 +1114,11 @@ impl Config {
             .collect();
         self.lighthouses = network.lighthouses.clone();
         self.relays = network.relays.clone();
-        // the resolver runs only on Android so far
+        // the resolver runs only on Android and iOS so far
         self.add_bundle_zones(
             &network.dns_forward,
             &network.certificate.tbs().addresses,
-            cfg!(target_os = "android"),
+            cfg!(any(target_os = "android", target_os = "ios")),
         );
         let decisions = match optional(read(&dir.join(state::DECISIONS)))? {
             Some(text) => state::Decisions::parse(&text).unwrap_or_else(|e| {
@@ -1151,7 +1151,7 @@ impl Config {
 
     /// Add the bundle's routes the user accepted to our own, which win
     /// (see `enroll::state::Decisions`). Default routes are left out where
-    /// the node doesn't support them yet (all but Android).
+    /// the node doesn't support them yet (all but Android and iOS).
     fn add_bundle_routes(
         &mut self,
         routes: &[crate::enroll::message::Route],
@@ -1163,7 +1163,9 @@ impl Config {
         };
         self.offered_routes.clear();
         for route in routes {
-            let left_out = if route.prefix.len() == 0 && !cfg!(target_os = "android") {
+            let left_out = if route.prefix.len() == 0
+                && !cfg!(any(target_os = "android", target_os = "ios"))
+            {
                 Some("a default route, which this system doesn't take from the network yet")
             } else if self.routes.iter().any(|r| r.prefix == route.prefix) {
                 Some("the configuration routes it itself")
@@ -1210,7 +1212,7 @@ impl Config {
             return;
         }
         if !supported {
-            log::debug!("the bundle's split-DNS zones are only used on Android so far");
+            log::debug!("the bundle's split-DNS zones are only used on Android and iOS so far");
             return;
         }
         let mut left_out = |zones: Vec<String>, reason: String| {
@@ -1778,7 +1780,10 @@ ca = ["ca.crt"]
         let listen = "websocket_listen = \"127.0.0.1:8080\"\nwebsocket_path = \"/weft\"";
         let e = parse(listen, "").unwrap_err();
         assert!(e.contains("for lighthouses and relays"), "{e}");
-        if cfg!(all(unix, not(target_os = "android"))) {
+        if cfg!(all(
+            unix,
+            not(any(target_os = "android", target_os = "ios"))
+        )) {
             let c = parse(&format!("am_relay = true\n{listen}"), "").unwrap();
             assert_eq!(c.websocket_path, "/weft");
         }
@@ -1853,7 +1858,7 @@ ca = ["ca.crt"]
             .iter()
             .map(|r| (r.state, r.public))
             .collect();
-        let default = match cfg!(target_os = "android") {
+        let default = match cfg!(any(target_os = "android", target_os = "ios")) {
             true => RouteState::Accepted,
             false => RouteState::LeftOut,
         };

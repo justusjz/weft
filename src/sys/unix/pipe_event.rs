@@ -1,5 +1,5 @@
 //! The stop event: a pipe, whose read end `poll` sees as readable once
-//! something was written to it. macOS has no eventfd.
+//! something was written to it: on macOS and iOS, which have no eventfd.
 
 use std::{
     io,

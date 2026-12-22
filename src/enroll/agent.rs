@@ -144,8 +144,8 @@ pub fn finish_reauth(
 
 /// The local API's answer to the requests for the enrollment thread
 /// (signing in again, refreshing), for every mode the node runs in (not on
-/// Android, which has no local API).
-#[cfg(not(target_os = "android"))]
+/// Android and iOS, which have no local API).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn api_reauth(
     commands: Option<&Sender<Command>>,
     request: crate::node::api::Request,

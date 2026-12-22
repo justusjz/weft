@@ -24,10 +24,10 @@
 //! - `server_cli`: its command line, `weft-server`.
 //! - `agent`: the enrolled node's thread that polls and renews.
 //! - `embedded`: enrollment for apps that store the state themselves
-//!   (Android).
+//!   (Android, iOS).
 
 pub mod agent;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod cli;
 pub mod client;
 pub mod embedded;

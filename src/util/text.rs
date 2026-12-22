@@ -45,8 +45,8 @@ pub fn for_terminal(text: &str) -> Cow<'_, str> {
 }
 
 /// `println!`, through `for_terminal`.
-// for the command line, which the Android library doesn't have
-#[cfg(not(target_os = "android"))]
+// for the command line, which the apps' library doesn't have
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 macro_rules! safe_println {
     ($($arg:tt)*) => {
         println!("{}", $crate::util::text::for_terminal(&format!($($arg)*)))
@@ -54,15 +54,15 @@ macro_rules! safe_println {
 }
 
 /// `print!`, through `for_terminal`.
-// for the command line, which the Android library doesn't have
-#[cfg(not(target_os = "android"))]
+// for the command line, which the apps' library doesn't have
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 macro_rules! safe_print {
     ($($arg:tt)*) => {
         print!("{}", $crate::util::text::for_terminal(&format!($($arg)*)))
     };
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(crate) use {safe_print, safe_println};
 
 #[cfg(test)]

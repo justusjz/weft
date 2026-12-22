@@ -4,7 +4,7 @@
 //! is the same everywhere.
 //!
 //! One backend per system, chosen at build time: `linux` (also Android),
-//! `macos`, `freebsd` and `windows`; the Unix ones share `unix`. Each
+//! `macos`, `ios`, `freebsd` and `windows`; the Unix ones share `unix`. Each
 //! offers the same functions and types, which the modules here re-export
 //! and describe; the compiler checks them where they're used.
 
@@ -13,6 +13,9 @@
 mod imp;
 #[cfg(target_os = "macos")]
 #[path = "macos/mod.rs"]
+mod imp;
+#[cfg(target_os = "ios")]
+#[path = "ios/mod.rs"]
 mod imp;
 #[cfg(target_os = "freebsd")]
 #[path = "freebsd/mod.rs"]
@@ -23,25 +26,25 @@ mod imp;
 #[cfg(unix)]
 mod unix;
 
-// the local API, for the command line, which Android doesn't have
-#[cfg(not(target_os = "android"))]
+// the local API, for the command line, which Android and iOS don't have
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod api;
-// privilege separation (not on Android, where the app is the parent)
-#[cfg(not(target_os = "android"))]
+// privilege separation (not on Android and iOS, where the app is the parent)
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod channel;
 pub mod event;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod firewall;
-// for the command line, which Android doesn't have
-#[cfg(not(target_os = "android"))]
+// for the command line, which Android and iOS don't have
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod memory;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod process;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod signals;
 pub mod stream;
 pub mod system;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod terminal;
 pub mod tun;
 pub mod udp;

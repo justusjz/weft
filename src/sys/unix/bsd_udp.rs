@@ -1,4 +1,4 @@
-//! UDP on macOS and FreeBSD: `recvmsg` and `sendmsg`, one message per call
+//! UDP on macOS (and iOS) and FreeBSD: `recvmsg` and `sendmsg`, one message per call
 //! (macOS has no `recvmmsg`/`sendmmsg`; neither has receive coalescing or
 //! send segmentation), with the local address and ECN field of each
 //! datagram as control messages.
@@ -307,7 +307,7 @@ fn received(
             }
             // in_pktinfo: the interface index, the local address it was
             // sent to, then the destination (FreeBSD has none)
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             (libc::IPPROTO_IP, libc::IP_PKTINFO) => {
                 let addr: [u8; 4] = data.get(8..12)?.try_into().unwrap();
                 meta.local = Some(Ipv4Addr::from(addr).to_ipv6_mapped());

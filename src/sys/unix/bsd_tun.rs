@@ -77,7 +77,8 @@ impl Device {
         }
     }
 
-    /// A device the privileged parent created and handed over.
+    /// A device the privileged parent created and handed over, or, on iOS,
+    /// the end of a socket pair that stands for one (see `sys::ios::tun`).
     pub fn from_fd(fd: OwnedFd) -> io::Result<Device> {
         Device::new(fd, None)
     }
@@ -286,7 +287,7 @@ mod tests {
 
     #[test]
     fn headers() {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         assert_eq!(header(6), [0, 0, 0, 30]);
         #[cfg(target_os = "freebsd")]
         assert_eq!(header(6), [0, 0, 0, 28]);

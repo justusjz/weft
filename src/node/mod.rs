@@ -2,8 +2,8 @@
 //! and control planes together.
 
 // the command line, and running the node from it: on Linux, macOS, FreeBSD
-// and Windows, where the TUN device is ours to create (on Android, the app
-// has it)
+// and Windows, where the TUN device is ours to create (on Android and
+// iOS, the app has it)
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",
@@ -54,8 +54,8 @@ pub mod passphrase;
     windows
 ))]
 pub mod status;
-// privilege separation: with the command line (on Android, the app is
-// the parent)
+// privilege separation: with the command line (on Android and iOS,
+// the app is the parent)
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",

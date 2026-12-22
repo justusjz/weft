@@ -56,7 +56,7 @@ pub struct TunDevice {
 impl TunDevice {
     /// A device someone else set up, e.g. Android's `VpnService`, with
     /// its addresses and routes: plain IP packets, no virtio-net headers.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(unix)]
     pub fn from_fd(fd: std::os::fd::OwnedFd) -> io::Result<TunDevice> {
         Ok(TunDevice {
             device: Device::from_fd(fd)?,
@@ -69,7 +69,7 @@ impl TunDevice {
     /// One queue of a device the privileged parent created and handed
     /// over (see `node::privsep`), with the headers and offloads it
     /// created it with.
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn given(
         handles: Vec<crate::sys::channel::OwnedHandle>,
         vnet_hdr: bool,
@@ -98,7 +98,7 @@ impl TunDevice {
 }
 
 /// The superpackets a device takes, from how it was created.
-#[cfg_attr(target_os = "android", allow(dead_code))]
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 fn offload(vnet_hdr: bool, udp_offload: bool) -> TunOffload {
     match (vnet_hdr, udp_offload) {
         (false, _) => TunOffload::None,

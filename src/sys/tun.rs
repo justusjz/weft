@@ -13,10 +13,11 @@
 //!
 //! and `create(...)`, which creates a device we own, with our addresses and
 //! routes (see `Created`). The Linux backend also has `Device::from_fd`, a
-//! device someone else set up (Android's `VpnService`); and the others but
-//! Android `device.handles()` and `Device::from_handles(handles)`, to hand
-//! a device to another process (the node, see `node::privsep`): one file
-//! descriptor on Unix, a section and two events on Windows.
+//! device someone else set up (Android's `VpnService`), and so do the BSD
+//! ones (iOS); and all but Android and iOS `device.handles()` and
+//! `Device::from_handles(handles)`, to hand a device to another process
+//! (the node, see `node::privsep`): one file descriptor on Unix, a section
+//! and two events on Windows.
 
 use std::io;
 
@@ -49,22 +50,22 @@ pub fn create(
 }
 
 /// Set the MTU of the device named `name`, one we created (not on
-/// Android), on reload.
-#[cfg(not(target_os = "android"))]
+/// Android and iOS), on reload.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn set_mtu(name: &str, mtu: u16) -> io::Result<()> {
     super::imp::tun::set_mtu(name, mtu)
 }
 
 /// Route `prefix` to the device named `name`, one we created, on reload.
 /// Already there is fine.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn add_route(name: &str, prefix: Prefix) -> io::Result<()> {
     super::imp::tun::add_route(name, prefix)
 }
 
 /// Remove the route to `prefix` from the device named `name`, on reload.
 /// Already gone is fine.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn delete_route(name: &str, prefix: Prefix) -> io::Result<()> {
     super::imp::tun::delete_route(name, prefix)
 }

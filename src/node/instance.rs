@@ -49,12 +49,19 @@ use crate::{
     },
 };
 
+// How much a node may have in flight. iOS ends a packet tunnel extension
+// that takes more than about 50 MiB, and there a pool's unused buffers may
+// count too (its allocator may write zeros into them): all pools together
+// take at most about 30 MB there, about 120 MB elsewhere, mostly untouched.
 /// Capacity of every reorder ring, in work items.
-const RING_CAPACITY: usize = 256;
-const PENDING_BUFFERS: usize = 256;
+const RING_CAPACITY: usize = if SMALL { 32 } else { 256 };
+const PENDING_BUFFERS: usize = if SMALL { 32 } else { 256 };
 const PENDING_PER_PEER: usize = 16;
+/// Receive buffers: these, and as many for each input.
+const RECV_BUFFERS: (usize, usize) = if SMALL { (32, 32) } else { (512, 64) };
+const SMALL: bool = cfg!(target_os = "ios");
 /// Connections tracked at most.
-const CONNTRACK_MAX: usize = 65_536;
+const CONNTRACK_MAX: usize = if SMALL { 8192 } else { 65_536 };
 /// Connections opened by any one peer tracked at most, so that one peer
 /// can't fill the table (see `Conntrack`).
 const CONNTRACK_PER_PEER: usize = CONNTRACK_MAX / 16;
@@ -98,16 +105,28 @@ pub fn inspect(config: &Config) -> io::Result<Interface> {
     })
 }
 
+/// With `[dns] resolver`, the zones that have servers of their own (the
+/// profile's and the bundle's, `[[dns.forward]]`), for a system that asks
+/// its DNS servers only for the names of some zones (iOS). Not part of
+/// `Interface`: a running node takes new ones on a reload.
+pub fn zones(config: &Config) -> Vec<String> {
+    if !config.dns.resolver {
+        return Vec::new();
+    }
+    let zones = config.dns.forward.iter().flat_map(|f| &f.zones);
+    zones.map(ToString::to_string).collect()
+}
+
 /// With `[dns] resolver`, the resolver's addresses for our `addresses`
-/// (see `node::resolver`); an error where it can't run (only on Android so
-/// far).
+/// (see `node::resolver`); an error where it can't run (only on Android
+/// and iOS so far).
 fn resolver_addresses(config: &Config, addresses: &[Prefix]) -> io::Result<Vec<std::net::IpAddr>> {
     if !config.dns.resolver {
         return Ok(Vec::new());
     }
-    if cfg!(not(target_os = "android")) {
+    if cfg!(not(any(target_os = "android", target_os = "ios"))) {
         return Err(invalid(
-            "[dns] resolver is only supported on Android so far",
+            "[dns] resolver is only supported on Android and iOS so far",
         ));
     }
     let routes: Vec<Prefix> = config.routes.iter().map(|r| r.prefix).collect();
@@ -118,17 +137,18 @@ fn resolver_addresses(config: &Config, addresses: &[Prefix]) -> io::Result<Vec<s
 /// Where the node's TUN device comes from.
 pub enum Tun {
     /// Create it, with the addresses from our certificate and the routes,
-    /// name, MTU and queues from the configuration (not on Android).
-    #[cfg(not(target_os = "android"))]
+    /// name, MTU and queues from the configuration (not on Android and iOS).
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Create,
     /// A device someone else set up, with its addresses and routes, e.g.
-    /// Android's `VpnService`: one queue, plain packets without
-    /// virtio-net headers. Its MTU must be the configuration's.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    /// Android's `VpnService` (on iOS, a socket pair's end, see
+    /// `sys::ios::tun`): one queue, plain packets without virtio-net
+    /// headers. Its MTU must be the configuration's.
+    #[cfg(unix)]
     Fd(std::os::fd::OwnedFd),
     /// The queues of a device the privileged parent created (see
     /// `privsep`), each as its handles, and how.
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Given {
         queues: Vec<Vec<crate::sys::channel::OwnedHandle>>,
         vnet_hdr: bool,
@@ -211,7 +231,7 @@ impl Prepared {
     /// Like `new`, with the UDP sockets bound already (by the privileged
     /// parent, see `privsep`): as many as the configuration says, and the
     /// WebSocket listener if it says `websocket_listen`.
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn with_sockets(
         config: Config,
         system: &SystemInfo,
@@ -245,12 +265,12 @@ impl Prepared {
         let resolver = resolver_addresses(&config, &identity.certificate.tbs().addresses)?;
         // the files' texts (keys among them) aren't needed anymore
         config.forget_files();
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(unix)]
         let fixed_device = matches!(tun, Tun::Fd(_));
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(not(unix))]
         let fixed_device = false;
         let devices = match tun {
-            #[cfg(not(target_os = "android"))]
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             Tun::Create => crate::dataplane::tun::create_device(
                 config.tun_name.as_deref(),
                 &identity.certificate.tbs().addresses,
@@ -258,9 +278,9 @@ impl Prepared {
                 config.mtu,
                 config.tun_queues,
             )?,
-            #[cfg(any(target_os = "linux", target_os = "android"))]
+            #[cfg(unix)]
             Tun::Fd(fd) => vec![Arc::new(TunDevice::from_fd(fd)?)],
-            #[cfg(not(target_os = "android"))]
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             Tun::Given {
                 queues,
                 vnet_hdr,
@@ -522,7 +542,7 @@ impl Prepared {
             + usize::from(gateway.is_some());
         // every I/O thread holds up to 32 receive buffers, plus work in
         // flight
-        let recv_pool = BufferPool::new(512 + 64 * inputs, RECV_BUF_SIZE);
+        let recv_pool = BufferPool::new(RECV_BUFFERS.0 + RECV_BUFFERS.1 * inputs, RECV_BUF_SIZE);
         // enough for every ring slot plus one per worker and the control
         // thread, so outputs never run out; a relay's UDP inputs may need a
         // second one per slot for forwarded datagrams. Whoever drains a UDP
@@ -1356,9 +1376,9 @@ mod tests {
                 dns: vec![],
             }
         );
-        // the resolver: only on Android so far
+        // the resolver: only on Android and iOS so far
         let resolver = inspect(&config(&ca_key, &ca, 2, "[dns]\nresolver = true\n"));
-        if cfg!(target_os = "android") {
+        if cfg!(any(target_os = "android", target_os = "ios")) {
             assert_eq!(resolver.unwrap().dns, vec![IpAddr::V6(resolver::IPV6)]);
         } else {
             assert!(

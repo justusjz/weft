@@ -186,6 +186,19 @@ impl Query {
         [self.msg[0], self.msg[1]]
     }
 
+    /// Where the question ends.
+    pub fn question_end(&self) -> usize {
+        self.question_end
+    }
+
+    /// The question's class.
+    pub fn class(&self) -> u16 {
+        u16::from_be_bytes([
+            self.msg[self.question_end - 2],
+            self.msg[self.question_end - 1],
+        ])
+    }
+
     /// The query to send to a zone's server: the client's, under our `id`.
     pub fn upstream(&self, id: u16) -> Vec<u8> {
         let mut msg = self.msg.clone();

@@ -1,6 +1,7 @@
-//! Enrollment for an app that keeps the state itself (the Android app):
+//! Enrollment for an app that keeps the state itself (the Android and
+//! iOS apps):
 //! the state is one text (`State`) the app stores where it likes
-//! (encrypted, on Android), and hands back to start a node or the
+//! (encrypted), and hands back to start a node or the
 //! enrollment thread. Like the sandboxed node's parent (see
 //! `node::privsep`), the app learns of every change before it's used: the
 //! enrollment thread sends it the new state as an `Event::Store`, and goes
@@ -23,7 +24,7 @@ use crate::{
     enroll::{
         agent::{self, Agent, Command, Store},
         client::{self, Client, Error, Pending},
-        https::{Https, system_roots},
+        https::Https,
         message::{ErrorCode, Invite, Notice, SignedBundle, hex, normalize_handback_code},
         state,
     },
@@ -236,7 +237,7 @@ pub struct Enrolling {
 }
 
 fn client() -> io::Result<Client<Https>> {
-    Ok(Client::new(Https::new(&system_roots()?, None)))
+    Ok(Client::new(Https::system()?))
 }
 
 /// Start enrolling with `invite`, as `name` on `platform`, with a new key
@@ -454,7 +455,7 @@ impl Enrollment {
             .as_ref()
             .ok_or_else(|| io::Error::other("not an enrolled profile"))?;
         let agent = Agent::new(enrolled)?;
-        let https = Https::new(&system_roots()?, None);
+        let https = Https::system()?;
         let (commands, received) = bounded(4);
         // a few notices may wait while the app stores a state
         let (sender, events) = bounded(32);

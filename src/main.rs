@@ -13,7 +13,7 @@ fn main() {
     }
 }
 
-// Elsewhere (Android), Weft is a library only.
+// Elsewhere (Android, iOS), Weft is a library only.
 #[cfg(not(any(
     target_os = "linux",
     target_os = "macos",

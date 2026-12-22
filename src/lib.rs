@@ -1,6 +1,6 @@
 //! Weft as a library, for its binaries (`src/main.rs`, and with the feature
-//! `server` `src/bin/weft-server.rs`), the Android app's
-//! JNI bridge (`android/native`) and, with `cfg(fuzzing)` (set by
+//! `server` `src/bin/weft-server.rs`), the bridges of
+//! the apps for Android (`android/native`) and iOS (`ios/native`) and, with `cfg(fuzzing)` (set by
 //! cargo-fuzz), the fuzz targets in `fuzz/`. The modules stay private and
 //! only what these need is exported, so that the compiler still warns
 //! about unused code: in a library, everything public counts as used.
@@ -15,7 +15,7 @@
 // hax (verification/hax) builds with an older nightly, from before these
 // were stabilized
 #![cfg_attr(hax, feature(atomic_try_update, isolate_most_least_significant_one))]
-// Without the command line (Android), what only it uses (generating keys,
+// Without the command line (Android, iOS), what only it uses (generating keys,
 // issuing certificates, ...) is unused: Linux builds still catch dead code.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
@@ -45,17 +45,17 @@ mod test_mode;
 #[cfg(any(fuzzing, test))]
 pub mod fuzz;
 
-// For the Android app: check a configuration, and run a node on a TUN
+// For the Android and iOS apps: check a configuration, and run a node on a TUN
 // device it was handed.
 pub use node::{
     SystemInfo,
     config::Config,
-    instance::{Interface, Node, Prepared, Tun, inspect},
+    instance::{Interface, Node, Prepared, Tun, inspect, zones},
     logging::message as log_message,
-    resolver::{Ask, Upstream},
+    resolver::{Ask, Question, Record, Upstream},
 };
 pub use util::prefix::Prefix;
-// For the Android app: enrolling, with the state kept by the app.
+// For the Android and iOS apps: enrolling, with the state kept by the app.
 pub use enroll::embedded as enrollment;
 
 /// Run the command line interface.
