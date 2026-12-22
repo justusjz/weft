@@ -98,17 +98,22 @@ impl Decisions {
 
     /// Store them in `dir`, atomically.
     pub fn store(&self, dir: &Path) -> io::Result<()> {
+        let text = format!(
+            "# Which of the network's routes this device uses: weft accept and weft reject\n\
+             # write this file.\n{}",
+            self.text()
+        );
+        write(dir, DECISIONS, text.as_bytes(), false)
+    }
+
+    /// The file's text (without the comment), as `parse` reads it.
+    pub fn text(&self) -> String {
         let strings = |list: &[Prefix]| list.iter().map(Prefix::to_string).collect();
         let file = DecisionsFile {
             accepted_routes: strings(&self.accepted_routes),
             rejected_routes: strings(&self.rejected_routes),
         };
-        let text = toml::to_string(&file).map_err(io::Error::other)?;
-        let text = format!(
-            "# Which of the network's routes this device uses: weft accept and weft reject\n\
-             # write this file.\n{text}"
-        );
-        write(dir, DECISIONS, text.as_bytes(), false)
+        toml::to_string(&file).expect("strings serialize")
     }
 
     pub fn route(&self, prefix: Prefix) -> Decision {

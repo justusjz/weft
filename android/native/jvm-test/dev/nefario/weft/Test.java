@@ -16,7 +16,7 @@ public class Test {
         System.loadLibrary("weft_android");
         String profile = Files.readString(Path.of(args[0]));
 
-        Interface i = Weft.inspect(profile, null);
+        Interface i = Weft.inspect(profile, null, null);
         check(i.name.equals("phone"), "name " + i.name);
         check(Arrays.equals(i.addresses, new String[] {"fd00::2/64"}), "addresses " + Arrays.toString(i.addresses));
         check(Arrays.equals(i.routes, new String[] {"fd00::/64", "192.168.1.0/24"}), "routes " + Arrays.toString(i.routes));
@@ -24,13 +24,13 @@ public class Test {
         check(i.dns.length == 0, "dns " + Arrays.toString(i.dns));
 
         try {
-            Weft.inspect("this is not TOML", null);
+            Weft.inspect("this is not TOML", null, null);
             check(false, "a broken profile is rejected");
         } catch (IllegalArgumentException e) {
             check(e.getMessage().contains("line 1"), "a broken profile is rejected: " + e.getMessage());
         }
         try {
-            Weft.start(profile, null, -1, new String[] {"192.0.2.53"});
+            Weft.start(profile, null, null, -1, new String[] {"192.0.2.53"});
             check(false, "no TUN device is rejected");
         } catch (java.io.IOException e) {
             check(true, "no TUN device is rejected: " + e.getMessage());
@@ -70,10 +70,10 @@ public class Test {
         check(s.groups.length == 1 && s.groups[0].equals("staff"), "groups " + Arrays.toString(s.groups));
 
         String profile = Weft.defaultProfile();
-        Interface i = Weft.inspect(profile, p.state);
+        Interface i = Weft.inspect(profile, p.state, null);
         check(i.name.equals("phone") && i.addresses.length == 2, "an enrolled profile " + Arrays.toString(i.addresses));
         try {
-            Weft.inspect(profile, null);
+            Weft.inspect(profile, null, null);
             check(false, "an enrolled profile needs its state");
         } catch (IllegalArgumentException e) {
             check(true, "an enrolled profile needs its state: " + e.getMessage());
@@ -117,8 +117,21 @@ public class Test {
             Weft.stored(handle, null);
         }
         check(stores == 2, "renewed: the new key, then the certificate (" + stores + " states)");
-        Interface i = Weft.inspect(Weft.defaultProfile(), state);
+        Interface i = Weft.inspect(Weft.defaultProfile(), state, null);
         check(i.name.equals("tablet"), "the renewed state works");
+        // the server runs no lighthouse here, so it offers no routes; the
+        // decisions still go through
+        check(Weft.offeredRoutes(Weft.defaultProfile(), state, null).equals("[]"), "no routes offered");
+        String routes = Weft.decideRoutes(null, new String[] {"192.168.7.0/24"}, true);
+        routes = Weft.decideRoutes(routes, new String[] {"10.1.0.0/16"}, false);
+        check(routes.contains("\"192.168.7.0/24\"") && routes.contains("\"10.1.0.0/16\""), "decisions " + routes);
+        check(Weft.inspect(Weft.defaultProfile(), state, routes).name.equals("tablet"), "with decisions");
+        try {
+            Weft.decideRoutes(null, new String[] {"nonsense"}, true);
+            check(false, "a prefix that isn't one is refused");
+        } catch (IllegalArgumentException e) {
+            // expected
+        }
         Weft.stopEnrollment(handle);
         check(Weft.event(handle) == null, "stopped");
     }

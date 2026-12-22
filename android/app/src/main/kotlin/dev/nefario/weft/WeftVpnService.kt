@@ -43,6 +43,8 @@ class WeftVpnService : VpnService() {
         val iface: Interface,
         val enrolled: Boolean,
         var notAfter: Long,
+        /** The routes its network offers that the user hasn't decided on: told once about new ones. */
+        var undecided: Set<String>,
     )
 
     /** The running node. Main thread only, like everything here. */
@@ -128,7 +130,8 @@ class WeftVpnService : VpnService() {
                 }
                 notAfter = summary.notAfter
             }
-            val iface = Weft.inspect(profile, state)
+            val routes = profiles.routes(id)
+            val iface = Weft.inspect(profile, state, routes)
             // the profile's name (the network's), not the device's
             if (name.isEmpty()) name = iface.name
             State.write(this, State.Connecting(name))
@@ -163,8 +166,8 @@ class WeftVpnService : VpnService() {
             // the routes above go through the VPN either way
             builder.allowFamily(OsConstants.AF_INET).allowFamily(OsConstants.AF_INET6)
             val tun = builder.establish() ?: throw IllegalStateException("the VPN isn't allowed (anymore)")
-            val handle = Weft.start(profile, state, tun.detachFd(), dns)
-            running = Running(handle, id, name, iface, state != null, notAfter)
+            val handle = Weft.start(profile, state, routes, tun.detachFd(), dns)
+            running = Running(handle, id, name, iface, state != null, notAfter, undecided(profiles, id))
             ending += 1
             if (state != null) {
                 ending += 1
@@ -261,13 +264,24 @@ class WeftVpnService : VpnService() {
             Profiles(this).setReauth(current.profile, false)
             Notifications.signedIn(this)
         }
-        val iface = runCatching { Weft.inspect(Profiles(this).read(current.profile), state) }.getOrNull()
+        val profiles = Profiles(this)
+        val undecided = undecided(profiles, current.profile)
+        if (!current.undecided.containsAll(undecided)) {
+            Notifications.routes(this, current.name)
+        }
+        current.undecided = undecided
+        val iface = runCatching {
+            Weft.inspect(profiles.read(current.profile), state, profiles.routes(current.profile))
+        }.getOrNull()
         if (iface != current.iface) {
             Log.i(TAG, "the new certificate needs a new TUN device: connecting again")
             next = { connect(current.profile) }
             stopAll()
         }
     }
+
+    private fun undecided(profiles: Profiles, id: String): Set<String> =
+        profiles.offeredRoutes(id).filter { it.state == OfferedRoute.UNDECIDED }.map { it.prefix }.toSet()
 
     /** Signs in again (asked by the app): through the running node, or the enrollment thread alone. */
     private fun reauth(id: String) {

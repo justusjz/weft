@@ -358,6 +358,10 @@ is its own decision: it asks its user first, and uses only the routes the user a
   node reloads.
 - A node's own `[[routes]]` win over a bundle's route to the same network. Default routes
   (`0.0.0.0/0`, `::/0`) are only taken on Android so far.
+- The Android app asks about the routes when joining a network, marks a profile with routes not
+  decided on ("New routes: review"), and decides in its Routes dialog (⋮, Routes), which
+  connects again to use the new decisions (the routes are the VPN's). New routes in a later
+  bundle come with a notification. The decisions stay with the profile, encrypted like it.
 
 Notices are messages for the user, e.g. "New device *Pixel 9* joined your account". A device
 shows each notice once, i.e. those with an `id` higher than any it has shown. A bundle carries

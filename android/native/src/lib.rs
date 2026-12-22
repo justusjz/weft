@@ -1,12 +1,13 @@
 //! The JNI bridge: the native methods of the Kotlin object
 //! `dev.nefario.weft.Weft`.
 //!
-//! - `inspect(profile, state): Interface` checks a profile (a configuration
-//!   with inline keys, or an enrolled one with its state) and says what its
-//!   TUN device needs, for `VpnService.Builder`.
-//! - `start(profile, state, tunFd, dnsServers): Long` runs a node on the TUN
-//!   device the builder established, and returns a handle. With a state,
-//!   also its enrollment thread (see below).
+//! - `inspect(profile, state, routes): Interface` checks a profile (a
+//!   configuration with inline keys, or an enrolled one with its state and
+//!   the user's decisions on its network's routes) and says what its TUN
+//!   device needs, for `VpnService.Builder`.
+//! - `start(profile, state, routes, tunFd, dnsServers): Long` runs a node
+//!   on the TUN device the builder established, and returns a handle. With
+//!   a state, also its enrollment thread (see below).
 //! - `networkChanged(handle, dnsServers)`: the underlying network changed
 //!   (Wi-Fi, mobile data): tells the peers where we are now.
 //! - `stop(handle)` stops it (telling the peers); `await(handle): String?`
@@ -18,6 +19,9 @@
 //!   Progress` and, while it's pending, `collect(handle, code)`;
 //!   `cancel(handle)` forgets one. `Progress.state` is the new state.
 //! - `summary(state): Summary`, `defaultProfile(): String`.
+//! - `offeredRoutes(profile, state, routes): String`: the routes the
+//!   network offers, and what became of them (JSON, as in `weft status`);
+//!   `decideRoutes(routes, prefixes, accept): String` the new decisions.
 //! - The enrollment thread of a running node (its handle), or of a profile
 //!   alone (`startEnrollment(profile, state)`, while the VPN is off): the
 //!   app takes its events with `event(handle): Event?` (blocking, on a
@@ -114,33 +118,48 @@ fn optional(env: &Env, text: &JString) -> Result<Option<String>, Failure> {
     string(env, text).map(Some)
 }
 
-/// A profile, with its enrollment's state if it's enrolled.
-fn parse_texts(profile: &str, state: Option<&str>) -> Result<Config, Failure> {
+/// A profile, with its enrollment's state and the decisions on its routes
+/// if it's enrolled.
+fn parse_texts(
+    profile: &str,
+    state: Option<&str>,
+    routes: Option<&str>,
+) -> Result<Config, Failure> {
     match state {
         None => Config::parse(profile).map_err(Failure::Profile),
         Some(state) => {
             let state = State::parse(state).map_err(|e| Failure::Profile(e.to_string()))?;
-            enrollment::config(profile, &state).map_err(Failure::Profile)
+            enrollment::config(profile, &state, routes).map_err(Failure::Profile)
         }
     }
 }
 
-fn parse(env: &Env, profile: &JString, state: &JString) -> Result<Config, Failure> {
-    parse_texts(&string(env, profile)?, optional(env, state)?.as_deref())
+fn parse(
+    env: &Env,
+    profile: &JString,
+    state: &JString,
+    routes: &JString,
+) -> Result<Config, Failure> {
+    parse_texts(
+        &string(env, profile)?,
+        optional(env, state)?.as_deref(),
+        optional(env, routes)?.as_deref(),
+    )
 }
 
-/// `inspect(profile: String, state: String?): Interface`
+/// `inspect(profile: String, state: String?, routes: String?): Interface`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_nefario_weft_Weft_inspect<'caller>(
     mut unowned: EnvUnowned<'caller>,
     _class: JClass<'caller>,
     profile: JString<'caller>,
     state: JString<'caller>,
+    routes: JString<'caller>,
 ) -> JObject<'caller> {
     init_logging();
     unowned
         .with_env(|env| -> jni::errors::Result<JObject<'caller>> {
-            let interface = parse(env, &profile, &state).and_then(|config| {
+            let interface = parse(env, &profile, &state, &routes).and_then(|config| {
                 weft::inspect(&config).map_err(|e| Failure::Profile(e.to_string()))
             });
             let interface = match interface {
@@ -185,8 +204,8 @@ fn strings<'local>(
     Ok(array)
 }
 
-/// `start(profile: String, state: String?, tunFd: Int, dnsServers:
-/// Array<String>): Long`. Takes ownership of `tunFd` (from
+/// `start(profile: String, state: String?, routes: String?, tunFd: Int,
+/// dnsServers: Array<String>): Long`. Takes ownership of `tunFd` (from
 /// `ParcelFileDescriptor.detachFd()`), also if it fails. `dnsServers` are
 /// the underlying network's, used unless the profile sets `dns_servers`.
 /// With a state, the node's handle is also its enrollment thread's.
@@ -196,6 +215,7 @@ pub extern "system" fn Java_dev_nefario_weft_Weft_start<'caller>(
     _class: JClass<'caller>,
     profile: JString<'caller>,
     state: JString<'caller>,
+    routes: JString<'caller>,
     tun_fd: jint,
     dns_servers: JObjectArray<'caller, JString<'caller>>,
 ) -> jlong {
@@ -214,7 +234,7 @@ pub extern "system" fn Java_dev_nefario_weft_Weft_start<'caller>(
     unowned
         .with_env(|env| -> jni::errors::Result<jlong> {
             let servers = strings_from(env, &dns_servers)?;
-            match start(env, &profile, &state, tun, &servers) {
+            match start(env, &profile, &state, &routes, tun, &servers) {
                 Ok(handle) => Ok(handle),
                 Err(failure) => {
                     failure.throw(env);
@@ -236,12 +256,14 @@ fn start(
     env: &Env,
     profile: &JString,
     state: &JString,
+    routes: &JString,
     tun: OwnedFd,
     servers: &[String],
 ) -> Result<jlong, Failure> {
     let profile = string(env, profile)?;
     let state = optional(env, state)?;
-    let mut config = parse_texts(&profile, state.as_deref())?;
+    let routes = optional(env, routes)?;
+    let mut config = parse_texts(&profile, state.as_deref(), routes.as_deref())?;
     let android_dns = config.dns_servers.is_empty();
     if android_dns {
         config.dns_servers = dns_servers(servers);
@@ -252,7 +274,7 @@ fn start(
     let enrolled = match &state {
         Some(state) => Some((
             State::parse(state).map_err(Failure::Io)?,
-            parse_texts(&profile, Some(state))?,
+            parse_texts(&profile, Some(state), routes.as_deref())?,
         )),
         None => None,
     };
@@ -266,6 +288,7 @@ fn start(
         let apply = apply(
             node.clone(),
             profile,
+            routes,
             interface,
             android_dns.then(|| servers.to_vec()),
         );
@@ -289,10 +312,12 @@ fn start(
 /// What a running node does with a new state from its enrollment thread:
 /// reload, unless its TUN device needs other addresses, routes or MTU (the
 /// app then sets the VPN up anew, seeing the same in `inspect`); stop
-/// after a removal.
+/// after a removal. `routes`: the decisions it started with (the app
+/// connects again after new ones).
 fn apply(
     node: Arc<Node>,
     profile: String,
+    routes: Option<String>,
     interface: weft::Interface,
     servers: Option<Vec<String>>,
 ) -> enrollment::Apply {
@@ -301,7 +326,8 @@ fn apply(
             node.stop();
             return Ok(());
         }
-        let mut config = enrollment::config(&profile, state).map_err(io::Error::other)?;
+        let mut config =
+            enrollment::config(&profile, state, routes.as_deref()).map_err(io::Error::other)?;
         if weft::inspect(&config)? != interface {
             log::info!("the new certificate needs a new TUN device: the app restarts the VPN");
             return Ok(());
@@ -729,6 +755,48 @@ pub extern "system" fn Java_dev_nefario_weft_Weft_defaultProfile<'caller>(
     })
 }
 
+/// `offeredRoutes(profile: String, state: String, routes: String?):
+/// String`: the routes the network offers, and what became of them with
+/// the decisions `routes`, as a JSON array of `weft status`'s routes
+/// (`prefix`, `via`, `state`: accepted, rejected, undecided or left_out,
+/// `public`, `reason`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_nefario_weft_Weft_offeredRoutes<'caller>(
+    mut unowned: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    profile: JString<'caller>,
+    state: JString<'caller>,
+    routes: JString<'caller>,
+) -> JString<'caller> {
+    init_logging();
+    throwing(&mut unowned, |env| {
+        let config = parse(env, &profile, &state, &routes)?;
+        let json = serde_json::to_string(&config.offered_routes)
+            .map_err(|e| Failure::Io(io::Error::other(e)))?;
+        new_string(env, Some(&json))
+    })
+}
+
+/// `decideRoutes(routes: String?, prefixes: Array<String>, accept:
+/// Boolean): String`: the decisions `routes` with the routes to `prefixes`
+/// accepted (or rejected), for `inspect` and `start`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_nefario_weft_Weft_decideRoutes<'caller>(
+    mut unowned: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    routes: JString<'caller>,
+    prefixes: JObjectArray<'caller, JString<'caller>>,
+    accept: jni::sys::jboolean,
+) -> JString<'caller> {
+    throwing(&mut unowned, |env| {
+        let routes = optional(env, &routes)?;
+        let prefixes = strings_from(env, &prefixes).map_err(jni)?;
+        let text = enrollment::decide_routes(routes.as_deref(), &prefixes, accept)
+            .map_err(Failure::Profile)?;
+        new_string(env, Some(&text))
+    })
+}
+
 /// `startEnrollment(profile: String, state: String): Long`: the enrollment
 /// thread alone, while the VPN is off (never while it runs: both would
 /// renew).
@@ -744,7 +812,8 @@ pub extern "system" fn Java_dev_nefario_weft_Weft_startEnrollment<'caller>(
         let profile = string(env, &profile)?;
         let text = string(env, &state)?;
         let state = State::parse(&text).map_err(|e| Failure::Profile(e.to_string()))?;
-        let config = parse_texts(&profile, Some(&text))?;
+        // the thread renews and polls: no routes needed
+        let config = parse_texts(&profile, Some(&text), None)?;
         let thread = Enrollment::start(&config, &state, Box::new(|_: &State| Ok(())))
             .map_err(Failure::Io)?;
         let handle = next_handle();

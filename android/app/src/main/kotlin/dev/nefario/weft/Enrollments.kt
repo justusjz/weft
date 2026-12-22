@@ -74,6 +74,7 @@ object Notifications {
     /** Notices get IDs from here on; the VPN's is 1. */
     private const val FIRST_NOTICE = 100
     private const val REAUTH = 2
+    private const val ROUTES = 3
 
     private fun manager(context: Context): NotificationManager {
         val manager = context.getSystemService(NotificationManager::class.java)
@@ -117,6 +118,20 @@ object Notifications {
             .setAutoCancel(true)
             .build()
         manager(context).notify(REAUTH, notification)
+    }
+
+    /** The network offers new routes, which wait for the user to decide on them. */
+    fun routes(context: Context, profile: String) {
+        val text = context.getString(R.string.routes_new_text)
+        val notification = Notification.Builder(context, NOTICES)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(context.getString(R.string.routes_new_title, profile))
+            .setContentText(text)
+            .setStyle(Notification.BigTextStyle().bigText(text))
+            .setContentIntent(openApp(context))
+            .setAutoCancel(true)
+            .build()
+        manager(context).notify(ROUTES, notification)
     }
 
     fun signedIn(context: Context) {

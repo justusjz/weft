@@ -81,4 +81,23 @@
     <string name="crash_title">Weft crashed</string>
     <string name="crash_app">A bug in Weft ended the app. Please report it at github.com/justusjz/weft/issues, with this message (it may contain addresses or names from your network):</string>
     <string name="crash_vpn">A bug in Weft ended the VPN. Please report it at github.com/justusjz/weft/issues, with this message (it may contain addresses or names from your network):</string>
+    <string name="routes">Routes</string>
+    <string name="routes_intro">Networks the server offers to reach through Weft, e.g. a home network. Weft only uses those you accept.</string>
+    <string name="routes_none">This network offers no routes.</string>
+    <string name="routes_review">New routes: review</string>
+    <string name="routes_via">through %1$s</string>
+    <string name="routes_default">A default route: all of this phone\'s traffic goes through the network, instead of the Internet.</string>
+    <string name="routes_public">Public addresses: traffic to them goes through the network, instead of the Internet.</string>
+    <string name="routes_accepted">Used</string>
+    <string name="routes_rejected">Not used</string>
+    <string name="routes_undecided">Not used until you accept it</string>
+    <string name="routes_left_out">Left out: %1$s</string>
+    <string name="routes_accept">Use</string>
+    <string name="routes_reject">Don\'t use</string>
+    <string name="routes_accept_all">Use all new</string>
+    <string name="routes_reconnect">Weft connects again to use the new routes.</string>
+    <string name="routes_joined">The network also offers these routes. Use them?</string>
+    <string name="routes_not_now">Not now</string>
+    <string name="routes_new_title">New routes in %1$s</string>
+    <string name="routes_new_text">The network offers new routes. Open Weft to accept or reject them; until then, they aren\'t used.</string>
 </resources>

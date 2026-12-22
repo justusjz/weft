@@ -63,6 +63,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -118,6 +119,8 @@ private fun App(profiles: Profiles, invite: String?, inviteShown: () -> Unit) {
     var joining by remember { mutableStateOf<String?>(null) }
     var details by remember { mutableStateOf<Profile?>(null) }
     var signingIn by remember { mutableStateOf<Profile?>(null) }
+    /** Deciding on a profile's routes. */
+    var routing by remember { mutableStateOf<Profile?>(null) }
     /** Bumped when a profile's files may have changed (notices, signing in). */
     var changes by remember { mutableStateOf(0) }
     /** Why Weft ended a process of the app, not yet shown. */
@@ -248,10 +251,23 @@ private fun App(profiles: Profiles, invite: String?, inviteShown: () -> Unit) {
                                     style = MaterialTheme.typography.bodySmall,
                                 )
                             }
+                            val review = remember(changes, profile.id) {
+                                profile.enrolled &&
+                                    profiles.offeredRoutes(profile.id).any { it.state == OfferedRoute.UNDECIDED }
+                            }
+                            if (review) {
+                                Text(
+                                    stringResource(R.string.routes_review),
+                                    color = MaterialTheme.colorScheme.primary,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.clickable { routing = profile },
+                                )
+                            }
                         }
                         ProfileMenu(
                             profile,
                             onDetails = { details = profile },
+                            onRoutes = { routing = profile },
                             onRename = { renaming = profile },
                             onDelete = { deleting = profile },
                         )
@@ -273,6 +289,13 @@ private fun App(profiles: Profiles, invite: String?, inviteShown: () -> Unit) {
     }
     details?.let { profile ->
         changes.let { DetailsDialog(profiles, profile, onSignIn = { details = null; signingIn = profile }, onClose = { details = null }) }
+    }
+    routing?.let { profile ->
+        RoutesDialog(profiles, profile, running = selected == profile.id &&
+            (state is State.Running || state is State.Connecting)) {
+            routing = null
+            changes++
+        }
     }
     signingIn?.let { profile ->
         ReauthDialog(profile, onClose = { done ->
@@ -340,13 +363,20 @@ private fun App(profiles: Profiles, invite: String?, inviteShown: () -> Unit) {
 
 /** A profile's actions: its details (enrolled ones), renaming it, deleting it. */
 @Composable
-private fun ProfileMenu(profile: Profile, onDetails: () -> Unit, onRename: () -> Unit, onDelete: () -> Unit) {
+private fun ProfileMenu(
+    profile: Profile,
+    onDetails: () -> Unit,
+    onRoutes: () -> Unit,
+    onRename: () -> Unit,
+    onDelete: () -> Unit,
+) {
     var open by remember { mutableStateOf(false) }
     Box {
         TextButton(onClick = { open = true }) { Text("⋮") }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             if (profile.enrolled) {
                 DropdownMenuItem(text = { Text(stringResource(R.string.details)) }, onClick = { open = false; onDetails() })
+                DropdownMenuItem(text = { Text(stringResource(R.string.routes)) }, onClick = { open = false; onRoutes() })
             }
             DropdownMenuItem(text = { Text(stringResource(R.string.rename)) }, onClick = { open = false; onRename() })
             DropdownMenuItem(text = { Text(stringResource(R.string.delete)) }, onClick = { open = false; onDelete() })
@@ -393,7 +423,8 @@ private sealed interface Join {
     data class SignIn(val handle: Long, val url: String) : Join
     data class Waiting(val handle: Long) : Join
     /** Joined: [profile] was stored; traffic to [networks] goes through Weft. */
-    data class Done(val profile: Profile, val networks: List<String>) : Join
+    /** [routes]: those the network offers, for the user to decide on now. */
+    data class Done(val profile: Profile, val networks: List<String>, val routes: List<OfferedRoute>) : Join
 }
 
 /** Joining a network with an invite ([initial]); [onClose] gets the new profile, if any. */
@@ -439,9 +470,10 @@ private fun JoinDialog(initial: String, onClose: (Profile?) -> Unit) {
                 // what the network's certificate makes this device route:
                 // the user sees it before connecting
                 val networks = runCatching {
-                    Weft.inspect(Profiles(context).read(profile.id), progress.state).routes.toList()
+                    Weft.inspect(Profiles(context).read(profile.id), progress.state, null).routes.toList()
                 }.getOrDefault(emptyList())
-                step = Join.Done(profile, networks)
+                val routes = Profiles(context).offeredRoutes(profile.id).filter { it.state == OfferedRoute.UNDECIDED }
+                step = Join.Done(profile, networks, routes)
             }
             progress.error != null -> {
                 error = progress.error
@@ -513,6 +545,10 @@ private fun JoinDialog(initial: String, onClose: (Profile?) -> Unit) {
                             Text(current.networks.joinToString("\n").ifEmpty { stringResource(R.string.none) })
                         }
                         Text(stringResource(R.string.joined_remove), style = MaterialTheme.typography.bodySmall)
+                        if (current.routes.isNotEmpty()) {
+                            Text(stringResource(R.string.routes_joined))
+                            for (route in current.routes) RouteText(route)
+                        }
                     }
                 }
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
@@ -540,13 +576,23 @@ private fun JoinDialog(initial: String, onClose: (Profile?) -> Unit) {
                     code = ""
                     ask(current) { Weft.collect(current.handle, typed) }
                 }) { Text(stringResource(R.string.submit_code)) }
-                is Join.Done -> TextButton(onClick = { onClose(current.profile) }) { Text(stringResource(R.string.close)) }
+                is Join.Done -> if (current.routes.isEmpty()) {
+                    TextButton(onClick = { onClose(current.profile) }) { Text(stringResource(R.string.close)) }
+                } else {
+                    TextButton(onClick = {
+                        Profiles(context).decideRoutes(current.profile.id, current.routes.map { it.prefix }, true)
+                        onClose(current.profile)
+                    }) { Text(stringResource(R.string.routes_accept)) }
+                }
                 else -> {}
             }
         },
         dismissButton = {
             if (current !is Join.Done) {
                 TextButton(onClick = { close(null) }) { Text(stringResource(R.string.cancel)) }
+            } else if (current.routes.isNotEmpty()) {
+                // undecided: the profile's list asks again
+                TextButton(onClick = { onClose(current.profile) }) { Text(stringResource(R.string.routes_not_now)) }
             }
         },
     )
@@ -578,12 +624,114 @@ private fun copy(context: Context, text: String) {
     context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newRawUri("", Uri.parse(text)))
 }
 
+/** A route the network offers: where to, through which node, and what's special about it. */
+@Composable
+private fun RouteText(route: OfferedRoute) {
+    Column {
+        Text(route.prefix, fontFamily = FontFamily.Monospace)
+        Text(stringResource(R.string.routes_via, route.via), style = MaterialTheme.typography.bodySmall)
+        when {
+            route.default -> Text(
+                stringResource(R.string.routes_default),
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+            )
+            route.public -> Text(
+                stringResource(R.string.routes_public),
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+    }
+}
+
+/**
+ * The routes an enrolled profile's network offers, to accept or reject
+ * each. [running]: the VPN runs with this profile, and connects again for
+ * new decisions (the routes are the VPN's).
+ */
+@Composable
+private fun RoutesDialog(profiles: Profiles, profile: Profile, running: Boolean, onClose: () -> Unit) {
+    val context = LocalContext.current
+    var routes by remember { mutableStateOf(profiles.offeredRoutes(profile.id)) }
+    var changed by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val decide = { prefixes: List<String>, accept: Boolean ->
+        try {
+            profiles.decideRoutes(profile.id, prefixes, accept)
+            routes = profiles.offeredRoutes(profile.id)
+            changed = true
+        } catch (e: Exception) {
+            error = e.message ?: e.toString()
+        }
+    }
+    val close = {
+        if (changed && running) WeftVpnService.connect(context, profile.id)
+        onClose()
+    }
+    AlertDialog(
+        onDismissRequest = close,
+        title = { Text(stringResource(R.string.routes)) },
+        text = {
+            IgnoreObscuredTouches()
+            Column(
+                Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(stringResource(R.string.routes_intro), style = MaterialTheme.typography.bodySmall)
+                if (routes.isEmpty()) Text(stringResource(R.string.routes_none))
+                for (route in routes) {
+                    Column {
+                        RouteText(route)
+                        Text(
+                            when (route.state) {
+                                OfferedRoute.ACCEPTED -> stringResource(R.string.routes_accepted)
+                                OfferedRoute.REJECTED -> stringResource(R.string.routes_rejected)
+                                OfferedRoute.UNDECIDED -> stringResource(R.string.routes_undecided)
+                                else -> stringResource(R.string.routes_left_out, route.reason.orEmpty())
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        if (route.state != "left_out") {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (route.state != OfferedRoute.ACCEPTED) {
+                                    OutlinedButton(onClick = { decide(listOf(route.prefix), true) }) {
+                                        Text(stringResource(R.string.routes_accept))
+                                    }
+                                }
+                                if (route.state != OfferedRoute.REJECTED) {
+                                    OutlinedButton(onClick = { decide(listOf(route.prefix), false) }) {
+                                        Text(stringResource(R.string.routes_reject))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (changed && running) {
+                    Text(stringResource(R.string.routes_reconnect), style = MaterialTheme.typography.bodySmall)
+                }
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            }
+        },
+        confirmButton = { TextButton(onClick = close) { Text(stringResource(R.string.close)) } },
+        dismissButton = {
+            val undecided = routes.filter { it.state == OfferedRoute.UNDECIDED }.map { it.prefix }
+            if (undecided.size > 1) {
+                TextButton(onClick = { decide(undecided, true) }) { Text(stringResource(R.string.routes_accept_all)) }
+            }
+        },
+    )
+}
+
 /** An enrolled profile: its certificate, and the network's notices. */
 @Composable
 private fun DetailsDialog(profiles: Profiles, profile: Profile, onSignIn: () -> Unit, onClose: () -> Unit) {
     val summary = remember(profile) { profiles.state(profile.id)?.let { runCatching { Weft.summary(it) }.getOrNull() } }
     val networks = remember(profile) {
-        runCatching { Weft.inspect(profiles.read(profile.id), profiles.state(profile.id)).routes }.getOrNull()
+        runCatching {
+            Weft.inspect(profiles.read(profile.id), profiles.state(profile.id), profiles.routes(profile.id)).routes
+        }.getOrNull()
     }
     val notices = profiles.notices(profile.id)
     val none = stringResource(R.string.none)

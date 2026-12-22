@@ -32,8 +32,9 @@ data class Notice(val id: Long, val time: Long, val text: String)
  *
  * An enrolled profile has the local part of its configuration (`$id.bin`)
  * and the enrollment's state (`$id.state`, holding the key), which only
- * the VPN service changes (its enrollment threads). Its notices and
- * whether the user has to sign in again are kept beside them.
+ * the VPN service changes (its enrollment threads). Its notices, whether
+ * the user has to sign in again, and the user's decisions on its network's
+ * routes (`$id.routes`) are kept beside them.
  */
 class Profiles(private val context: Context) {
     private val dir = File(context.filesDir, "profiles").apply { mkdirs() }
@@ -50,14 +51,14 @@ class Profiles(private val context: Context) {
 
     /** Checks the profile ([Weft.inspect] throws if it's invalid) and stores it. */
     fun add(text: String): Profile {
-        val name = Weft.inspect(text, null).name
+        val name = Weft.inspect(text, null, null).name
         return store(name, text, null)
     }
 
     /** Stores a new enrollment's profile, with its [state]: named after the network. */
     fun addEnrolled(state: String): Profile {
         val profile = Weft.defaultProfile()
-        val name = Weft.summary(state).network.ifBlank { Weft.inspect(profile, state).name }
+        val name = Weft.summary(state).network.ifBlank { Weft.inspect(profile, state, null).name }
         return store(name, profile, state)
     }
 
@@ -100,6 +101,32 @@ class Profiles(private val context: Context) {
         context.sendBroadcast(Intent(State.ACTION_CHANGED).setPackage(context.packageName))
     }
 
+    /**
+     * The user's decisions on an enrolled profile's routes (see
+     * [Weft.decideRoutes]); null before the first.
+     */
+    fun routes(id: String): String? =
+        File(dir, "$id.routes").takeIf { it.exists() }?.let { String(decrypt(it.readBytes())) }
+
+    fun setRoutes(id: String, routes: String) {
+        File(dir, "$id.routes").writeBytes(encrypt(routes.toByteArray()))
+        changed()
+    }
+
+    /**
+     * The routes an enrolled profile's network offers, and what became of
+     * them; empty for one that isn't enrolled (or can't be read).
+     */
+    fun offeredRoutes(id: String): List<OfferedRoute> = runCatching {
+        val state = state(id) ?: return emptyList()
+        OfferedRoute.parse(Weft.offeredRoutes(read(id), state, routes(id)))
+    }.getOrDefault(emptyList())
+
+    /** Accepts (or rejects) the routes to [prefixes] from now on. */
+    fun decideRoutes(id: String, prefixes: List<String>, accept: Boolean) {
+        setRoutes(id, Weft.decideRoutes(routes(id), prefixes.toTypedArray(), accept))
+    }
+
     /** Whether the enrollment server wants the user to sign in again. */
     fun reauth(id: String): Boolean = File(dir, "$id.reauth").exists()
 
@@ -133,7 +160,7 @@ class Profiles(private val context: Context) {
     }
 
     fun delete(id: String) {
-        for (suffix in listOf("bin", "state", "state.tmp", "name", "reauth", "notices")) {
+        for (suffix in listOf("bin", "state", "state.tmp", "name", "reauth", "notices", "routes")) {
             File(dir, "$id.$suffix").delete()
         }
         if (selected() == id) selectedFile.delete()

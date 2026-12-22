@@ -318,8 +318,11 @@ pub fn default_profile() -> String {
 }
 
 /// The configuration of `profile` (which says `enrollment = "state"`) with
-/// `state`: as `Config::read_files` reads a state directory.
-pub fn config(profile: &str, state: &State) -> Result<Config, String> {
+/// `state`, and `routes`, the user's decisions on the network's routes
+/// (the text of `accepted.toml`, see `decide_routes`; none: none decided):
+/// as `Config::read_files` reads a state directory. The routes the network
+/// offers, and what became of them, are in `Config::offered_routes`.
+pub fn config(profile: &str, state: &State, routes: Option<&str>) -> Result<Config, String> {
     let mut config = Config::parse(profile)?;
     if config.enrollment.as_deref() != Some(Path::new(PLACEHOLDER)) {
         return Err(format!(
@@ -337,6 +340,8 @@ pub fn config(profile: &str, state: &State) -> Result<Config, String> {
                 key.clone()
             } else if path == dir.join(state::NEW_KEY) {
                 new_key.clone()
+            } else if path == dir.join(state::DECISIONS) {
+                routes.map(|text| Zeroizing::new(text.to_owned()))
             } else {
                 None
             };
@@ -344,6 +349,25 @@ pub fn config(profile: &str, state: &State) -> Result<Config, String> {
         })
         .map_err(|e| e.to_string())?;
     Ok(config)
+}
+
+/// The decisions on the network's routes (`routes`, as for `config`), with
+/// the routes to `prefixes` accepted (or rejected) from now on.
+pub fn decide_routes(
+    routes: Option<&str>,
+    prefixes: &[String],
+    accept: bool,
+) -> Result<String, String> {
+    let mut decisions = match routes {
+        Some(text) => state::Decisions::parse(text)?,
+        None => state::Decisions::default(),
+    };
+    for prefix in prefixes {
+        let parsed: crate::util::prefix::Prefix =
+            prefix.parse().map_err(|e| format!("{prefix}: {e}"))?;
+        decisions.decide_route(parsed.network(), accept);
+    }
+    Ok(decisions.text())
 }
 
 /// What the enrollment thread tells the app.
@@ -511,7 +535,10 @@ mod tests {
                     relays: vec![],
                     hosts: vec![("fd00::1".parse().unwrap(), vec!["192.0.2.1:4242".into()])],
                     dns_forward: Vec::new(),
-                    routes: Vec::new(),
+                    routes: vec![crate::enroll::message::Route {
+                        prefix: "192.168.1.0/24".parse().unwrap(),
+                        via: "fd00::1".parse().unwrap(),
+                    }],
                     poll_interval: 3600,
                     renew_after: u64::MAX / 4,
                 }),
@@ -520,6 +547,33 @@ mod tests {
             ca,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn routes_follow_the_decisions() {
+        use crate::controlplane::status::RouteState;
+        let ca = SigningKey::generate();
+        let key = SigningKey::generate();
+        let state = State::new(
+            &bundle(&ca, &key, false),
+            Some(&encode_key(LABEL_PRIVATE_KEY, &key)),
+            None,
+        );
+        let routed = |routes: Option<&str>| {
+            let config = config(&default_profile(), &state, routes).unwrap();
+            let used: Vec<String> = config.routes.iter().map(|r| r.prefix.to_string()).collect();
+            (used, config.offered_routes[0].state)
+        };
+        assert_eq!(routed(None), (vec![], RouteState::Undecided));
+        let accepted = decide_routes(None, &["192.168.1.0/24".into()], true).unwrap();
+        assert_eq!(
+            routed(Some(&accepted)),
+            (vec!["192.168.1.0/24".into()], RouteState::Accepted)
+        );
+        // host bits are the network's
+        let rejected = decide_routes(Some(&accepted), &["192.168.1.7/24".into()], false).unwrap();
+        assert_eq!(routed(Some(&rejected)), (vec![], RouteState::Rejected));
+        assert!(decide_routes(None, &["nonsense".into()], true).is_err());
     }
 
     #[test]
@@ -561,7 +615,7 @@ mod tests {
         assert!(pending.is_none());
 
         // the configuration takes the certificate and network from it
-        let config = config(&default_profile(), &renewed).unwrap();
+        let config = config(&default_profile(), &renewed, None).unwrap();
         assert_eq!(
             config.lighthouses,
             ["fd00::1".parse::<std::net::Ipv6Addr>().unwrap()]
@@ -577,7 +631,7 @@ mod tests {
     }
 
     fn config_err(state: &State) -> String {
-        config(&default_profile(), state).err().unwrap()
+        config(&default_profile(), state, None).err().unwrap()
     }
 
     #[test]

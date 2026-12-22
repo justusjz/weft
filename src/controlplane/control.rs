@@ -1206,10 +1206,13 @@ impl<'n, 'a> Control<'n, 'a> {
             .filter(|p| !before.contains(p))
             .collect();
         if !new.is_empty() {
+            let how = match cfg!(target_os = "android") {
+                true => "in the app",
+                false => "weft accept (or weft reject)",
+            };
             log::info!(
                 routes = new.join(",").as_str();
-                "the network offers routes this device doesn't use until they're accepted: \
-                 weft accept (or weft reject)"
+                "the network offers routes this device doesn't use until they're accepted: {how}"
             );
         }
         self.enrollment = enrollment;

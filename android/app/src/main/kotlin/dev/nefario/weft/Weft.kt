@@ -14,10 +14,12 @@ object Weft {
 
     /**
      * Checks a profile (a Weft configuration with its keys inline, or an
-     * enrolled one with its [state]), and says what its TUN device needs.
-     * Throws IllegalArgumentException with the reason if it's not valid.
+     * enrolled one with its [state] and [routes], the user's decisions on
+     * its network's routes, see [decideRoutes]), and says what its TUN
+     * device needs. Throws IllegalArgumentException with the reason if
+     * it's not valid.
      */
-    external fun inspect(profile: String, state: String?): Interface
+    external fun inspect(profile: String, state: String?, routes: String?): Interface
 
     /**
      * Runs a node on [tunFd], a TUN device from VpnService.Builder, which
@@ -25,9 +27,9 @@ object Weft {
      * underlying network's, for host names in the profile, unless it sets
      * dns_servers. Returns a handle; throws IOException if it can't start.
      * With a [state], the handle is also that of the node's enrollment
-     * thread (see [event]).
+     * thread (see [event]). [routes] as for [inspect].
      */
-    external fun start(profile: String, state: String?, tunFd: Int, dnsServers: Array<String>): Long
+    external fun start(profile: String, state: String?, routes: String?, tunFd: Int, dnsServers: Array<String>): Long
 
     /**
      * The network under the node changed (another one, or new addresses):
@@ -70,6 +72,19 @@ object Weft {
 
     /** The local part of an enrolled profile: everything outbound, inbound only replies and pings. */
     external fun defaultProfile(): String
+
+    /**
+     * The routes an enrolled profile's network offers, and what became of
+     * them with the decisions [routes] (JSON, see [OfferedRoute.parse]).
+     */
+    external fun offeredRoutes(profile: String, state: String, routes: String?): String
+
+    /**
+     * The decisions [routes] (null: none yet) with the routes to [prefixes]
+     * accepted, or rejected: what [inspect] and [start] take. Throws
+     * IllegalArgumentException if they don't parse.
+     */
+    external fun decideRoutes(routes: String?, prefixes: Array<String>, accept: Boolean): String
 
     /**
      * Runs an enrolled profile's enrollment thread while its VPN is off.
@@ -148,6 +163,44 @@ data class DnsStatus(val zones: List<Zone>, val leftOut: List<LeftOut>, val coun
             val counters = c?.keys()?.asSequence()?.associateWith { c.optLong(it) }.orEmpty()
             DnsStatus(zones, leftOut, counters)
         }.getOrNull()
+    }
+}
+
+/**
+ * A route an enrolled profile's network offers: to [prefix], through the
+ * node at [via]. [state]: accepted (used), rejected, undecided (not used
+ * until the user decides) or left_out (for [reason]). [public]: public
+ * addresses, which go through the network instead of the Internet then.
+ */
+data class OfferedRoute(
+    val prefix: String,
+    val via: String,
+    val state: String,
+    val public: Boolean,
+    val reason: String?,
+) {
+    /** A default route: all of the device's traffic. */
+    val default: Boolean get() = prefix.endsWith("/0")
+
+    companion object {
+        const val ACCEPTED = "accepted"
+        const val REJECTED = "rejected"
+        const val UNDECIDED = "undecided"
+
+        /** From [Weft.offeredRoutes]'s JSON; empty if it doesn't parse. */
+        fun parse(json: String): List<OfferedRoute> = runCatching {
+            val a = JSONArray(json)
+            (0 until a.length()).map {
+                val o = a.getJSONObject(it)
+                OfferedRoute(
+                    o.getString("prefix"),
+                    o.getString("via"),
+                    o.getString("state"),
+                    o.optBoolean("public"),
+                    if (o.has("reason")) o.getString("reason") else null,
+                )
+            }
+        }.getOrDefault(emptyList())
     }
 }
 
