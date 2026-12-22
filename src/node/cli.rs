@@ -260,26 +260,27 @@ enum Command {
         #[command(flatten)]
         node: NodeArgs,
     },
-    /// Use routes the network of a running enrolled node offers, or take
-    /// part in what its segments carry (all those not decided on yet
-    /// without arguments), through its local API: traffic to the routes
-    /// goes through the network from now on, and the segments' multicast
-    /// and broadcast to and from their members
+    /// Use routes and DNS zones the network of a running enrolled node
+    /// offers, or take part in what its segments carry (all those not
+    /// decided on yet without arguments, but nothing public), through its
+    /// local API: traffic to the routes, and lookups of the zones' names, go
+    /// through the network from now on, and the segments' multicast and
+    /// broadcast to and from their members
     Accept {
-        /// Routes' networks, segments, or <segment>=<destination>, as
-        /// `weft status` lists them
-        #[arg(value_name = "ROUTE|SEGMENT")]
+        /// Routes' networks, DNS zones, segments, or
+        /// <segment>=<destination>, as `weft status` lists them
+        #[arg(value_name = "ROUTE|ZONE|SEGMENT")]
         offers: Vec<String>,
         #[command(flatten)]
         node: NodeArgs,
     },
-    /// Don't use routes the network of a running enrolled node offers, or
-    /// what its segments carry (all those not decided on yet without
+    /// Don't use routes and DNS zones the network of a running enrolled node
+    /// offers, or what its segments carry (all those not decided on yet without
     /// arguments), through its local API
     Reject {
-        /// Routes' networks, segments, or <segment>=<destination>, as
-        /// `weft status` lists them
-        #[arg(value_name = "ROUTE|SEGMENT")]
+        /// Routes' networks, DNS zones, segments, or
+        /// <segment>=<destination>, as `weft status` lists them
+        #[arg(value_name = "ROUTE|ZONE|SEGMENT")]
         offers: Vec<String>,
         #[command(flatten)]
         node: NodeArgs,

@@ -15,8 +15,8 @@ final class Join {
         case signIn(handle: Int64, url: String)
         case waiting(handle: Int64)
         /// Joined: `profile` is stored; traffic to `networks` goes through
-        /// Weft. `routes`: those the network offers, to decide on now.
-        case done(Profile, networks: [String], routes: [OfferedRoute])
+        /// Weft. `offers`: the network's, to decide on now.
+        case done(Profile, networks: [String], offers: [Offer])
     }
 
     private(set) var step = Step.invite
@@ -103,8 +103,8 @@ final class Join {
                 // what the network's certificate makes this device route:
                 // the user sees it before connecting
                 let networks = (try? profiles.inspect(profile.id).routes) ?? []
-                let routes = profiles.offeredRoutes(profile.id).filter { $0.state == .undecided }
-                step = .done(profile, networks: networks, routes: routes)
+                let offers = profiles.offers(profile.id).filter { $0.state == .undecided }
+                step = .done(profile, networks: networks, offers: offers)
                 model.reload()
             } catch {
                 self.error = "Joining failed: \(error.localizedDescription)"
@@ -157,9 +157,10 @@ private struct JoinSteps: View {
                     Section {
                         Text("""
                             This invite is for a machine that is managed remotely. Whoever controls the server \
-                            can then open any of this device's ports to the network's other devices, and send \
-                            its traffic through the network, at any time and without asking. Don't agree for a \
-                            personal device. To change it later, delete the profile and join again.
+                            can then open any of this device's ports to the network's other devices, send \
+                            its traffic through the network, and answer its DNS lookups of any name, at any time \
+                            and without asking. Don't agree for a personal device. To change it later, delete \
+                            the profile and join again.
                             """)
                             .foregroundStyle(.red)
                     }
@@ -184,7 +185,7 @@ private struct JoinSteps: View {
                         // not this view's task: it ends with the step
                         Task { await join.poll(handle) }
                     }
-            case .done(_, let networks, let routes):
+            case .done(_, let networks, let offers):
                 Section {
                     Text(networks.isEmpty ? "none" : networks.joined(separator: "\n"))
                         .monospaced()
@@ -194,9 +195,9 @@ private struct JoinSteps: View {
                 } footer: {
                     Text("If that isn't what you expected, delete the profile before connecting.")
                 }
-                if !routes.isEmpty {
-                    Section("The network also offers these routes. Use them?") {
-                        ForEach(routes) { RouteText(route: $0) }
+                if !offers.isEmpty {
+                    Section("The network also offers these routes and names. Use them?") {
+                        ForEach(offers) { OfferText(offer: $0) }
                     }
                 }
             }
@@ -220,9 +221,9 @@ private struct JoinSteps: View {
 
     @ViewBuilder private var cancel: some View {
         switch join.step {
-        case .done(_, _, let routes):
+        case .done(_, _, let offers):
             // undecided: the list asks again
-            if !routes.isEmpty { Button("Not now") { dismiss() } }
+            if !offers.isEmpty { Button("Not now") { dismiss() } }
         default: Button("Cancel") { dismiss() }
         }
     }
@@ -236,13 +237,13 @@ private struct JoinSteps: View {
             }
         case .signIn(let handle, _):
             Button("Continue") { Task { await join.submitCode(handle) } }.disabled(join.code.isEmpty)
-        case .done(let profile, _, let routes):
-            if routes.isEmpty {
+        case .done(let profile, _, let offers):
+            if offers.isEmpty {
                 Button("Close") { dismiss() }
             } else {
                 Button("Use") {
                     do {
-                        try model.profiles?.decideRoutes(profile.id, routes.map(\.prefix), accept: true)
+                        try model.profiles?.decide(profile.id, offers.map(\.name), accept: true)
                     } catch {
                         model.message = error.localizedDescription
                     }

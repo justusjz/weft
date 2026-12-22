@@ -15,7 +15,7 @@ object Weft {
     /**
      * Checks a profile (a Weft configuration with its keys inline, or an
      * enrolled one with its [state] and [routes], the user's decisions on
-     * its network's routes, see [decideRoutes]), and says what its TUN
+     * what its network offers, see [decide]), and says what its TUN
      * device needs. Throws IllegalArgumentException with the reason if
      * it's not valid.
      */
@@ -66,8 +66,8 @@ object Weft {
 
     /**
      * What a profile enrolled as a machine starts with as its decisions
-     * (see [decideRoutes]): only with these does it take the server's
-     * firewall rules, and its routes without asking.
+     * (see [decide]): only with these does it take the server's firewall
+     * rules, and its routes and DNS zones without asking.
      */
     external fun machineDecisions(): String
 
@@ -83,17 +83,19 @@ object Weft {
     external fun defaultProfile(): String
 
     /**
-     * The routes an enrolled profile's network offers, and what became of
-     * them with the decisions [routes] (JSON, see [OfferedRoute.parse]).
+     * The routes and DNS zones an enrolled profile's network offers, and
+     * what became of them with the decisions [routes] (JSON, see
+     * [Offer.parse]).
      */
-    external fun offeredRoutes(profile: String, state: String, routes: String?): String
+    external fun offers(profile: String, state: String, routes: String?): String
 
     /**
-     * The decisions [routes] (null: none yet) with the routes to [prefixes]
-     * accepted, or rejected: what [inspect] and [start] take. Throws
-     * IllegalArgumentException if they don't parse.
+     * The decisions [routes] (null: none yet) with [names] (routes'
+     * prefixes and zones, see [Offer.name]) accepted, or rejected: what
+     * [inspect] and [start] take. Throws IllegalArgumentException if they
+     * don't parse.
      */
-    external fun decideRoutes(routes: String?, prefixes: Array<String>, accept: Boolean): String
+    external fun decide(routes: String?, names: Array<String>, accept: Boolean): String
 
     /**
      * Runs an enrolled profile's enrollment thread while its VPN is off.
@@ -150,14 +152,12 @@ object Weft {
 @Suppress("ArrayInDataClass")
 data class DnsQuery(val id: Long, val msg: ByteArray)
 
-/** Weft's DNS resolver: its zones, the bundle's zones left out, and its counters (`weft status dns`). */
-data class DnsStatus(val zones: List<Zone>, val leftOut: List<LeftOut>, val counters: Map<String, Long>) {
+/** Weft's DNS resolver: its zones and its counters (`weft status dns`). */
+data class DnsStatus(val zones: List<Zone>, val counters: Map<String, Long>) {
     data class Zone(val zones: List<String>, val servers: List<Server>, val fallback: Boolean)
 
     /** [overlay]: asked through Weft. */
     data class Server(val address: String, val overlay: Boolean)
-
-    data class LeftOut(val zones: List<String>, val reason: String)
 
     companion object {
         /** From [Weft.dnsStatus]'s JSON; null if it doesn't parse. */
@@ -173,50 +173,57 @@ data class DnsStatus(val zones: List<Zone>, val leftOut: List<LeftOut>, val coun
                     z.optBoolean("fallback", true),
                 )
             }
-            val leftOut = objects(o.optJSONArray("left_out")) {
-                LeftOut(strings(it.optJSONArray("zones")), it.optString("reason"))
-            }
             val c = o.optJSONObject("counters")
             val counters = c?.keys()?.asSequence()?.associateWith { c.optLong(it) }.orEmpty()
-            DnsStatus(zones, leftOut, counters)
+            DnsStatus(zones, counters)
         }.getOrNull()
     }
 }
 
 /**
- * A route an enrolled profile's network offers: to [prefix], through the
- * node at [via]. [state]: accepted (used), rejected, undecided (not used
- * until the user decides) or left_out (for [reason]). [public]: public
- * addresses, which go through the network instead of the Internet then.
+ * What an enrolled profile's network offers: a route to [name], a prefix,
+ * through the node at [via]; or, with [zone], DNS servers of its own, [via],
+ * for the names in the zone [name]. [state]: accepted (used), rejected,
+ * undecided (not used until the user decides) or left_out (for [reason]).
+ * [public]: it takes the place of something on the Internet, public
+ * addresses or names.
  */
-data class OfferedRoute(
-    val prefix: String,
+data class Offer(
+    val name: String,
+    val zone: Boolean,
     val via: String,
     val state: String,
     val public: Boolean,
     val reason: String?,
 ) {
     /** A default route: all of the device's traffic. */
-    val default: Boolean get() = prefix.endsWith("/0")
+    val default: Boolean get() = name.endsWith("/0")
 
     companion object {
         const val ACCEPTED = "accepted"
         const val REJECTED = "rejected"
         const val UNDECIDED = "undecided"
+        const val LEFT_OUT = "left_out"
 
-        /** From [Weft.offeredRoutes]'s JSON; empty if it doesn't parse. */
-        fun parse(json: String): List<OfferedRoute> = runCatching {
-            val a = JSONArray(json)
-            (0 until a.length()).map {
-                val o = a.getJSONObject(it)
-                OfferedRoute(
-                    o.getString("prefix"),
-                    o.getString("via"),
-                    o.getString("state"),
-                    o.optBoolean("public"),
-                    if (o.has("reason")) o.getString("reason") else null,
-                )
+        /** From [Weft.offers]'s JSON, the routes first; empty if it doesn't parse. */
+        fun parse(json: String): List<Offer> = runCatching {
+            val all = JSONObject(json)
+            fun offers(key: String, name: String, via: (JSONObject) -> String): List<Offer> {
+                val a = all.getJSONArray(key)
+                return (0 until a.length()).map {
+                    val o = a.getJSONObject(it)
+                    Offer(
+                        o.getString(name),
+                        key == "zones",
+                        via(o),
+                        o.getString("state"),
+                        o.optBoolean("public"),
+                        if (o.has("reason")) o.getString("reason") else null,
+                    )
+                }
             }
+            offers("routes", "prefix") { it.getString("via") } +
+                offers("zones", "zone") { it.getJSONArray("servers").join(", ").replace("\"", "") }
         }.getOrDefault(emptyList())
     }
 }
@@ -273,7 +280,7 @@ data class Summary(
     val notAfter: Long,
     val valid: Boolean,
     val removed: Boolean,
-    /** A machine: the server manages its firewall and routes. */
+    /** A machine: the server manages its firewall, routes and DNS zones. */
     val machine: Boolean,
 )
 

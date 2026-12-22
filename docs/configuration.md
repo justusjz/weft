@@ -412,7 +412,7 @@ port, and no other), and the node looks up the server's name itself, like the na
 in `[hosts]` (from the hosts file, then `dns_servers`). The parent checks every bundle against the
 stored one before storing it, so that a compromised node can't change the configuration.
 
-#### The Network's Routes
+#### The Network's Routes and Names
 
 The enrollment server may offer routes: networks behind its own lighthouse (see "Routes" in
 [enrollment-server.md](enrollment-server.md)). A device only uses those its user accepted:
@@ -422,13 +422,18 @@ The enrollment server may offer routes: networks behind its own lighthouse (see 
 weft accept 192.168.100.0/24      # traffic to it goes through the network from now on
 weft reject 192.168.100.0/24      # it doesn't
 weft accept friends               # take part in the segment "friends" (see Segments)
-weft accept                       # everything not decided on yet, but public routes
+weft accept                       # everything not decided on yet, but nothing public
 ```
 
 store the decision in `accepted.toml` in the enrollment's directory and reload the node (with
 `--network <name>` when several networks run). New routes in later bundles wait for a decision;
 the node logs once that there are some. The configuration's own `[[routes]]` win over the
 network's; default routes from the network aren't taken yet (except on Android and iOS).
+
+DNS zones work the same way: the network may have DNS servers of its own for names like those in
+`internal` (see "Split DNS" in [enrollment.md](enrollment.md)), and a device only sends them its
+queries once its user accepted the zone, with `weft accept internal`. So far, zones are only used
+on Android and iOS, where Weft's resolver runs.
 
 #### Machines
 
@@ -442,6 +447,7 @@ enrollment server manages (see "Machines" in [enrollment-server.md](enrollment-s
 - the network's routes are used without `weft accept`; `weft reject` still turns one off. Networks
   the machine is connected to itself stay direct, and routes containing the address of the
   enrollment server, a lighthouse or a relay are left out unless accepted;
+- its DNS zones are used without `weft accept`, too, where Weft's resolver runs;
 - `gateway_proxy` is on by default (Linux), so that the server can have it serve networks. Set
   `gateway_proxy = false` to do the forwarding on the system instead (see "External Routes");
 - it asks the server for changes about every minute instead of every hour.
@@ -577,7 +583,7 @@ a zone's own name go where its parent goes (the parent's servers have them). Zon
 names without a trailing dot, internationalized ones as A-labels (`xn--...`); a single label
 like `internal` is fine, the root isn't. At most 16 `[[dns.forward]]` entries, 64 zones in all
 and 4 servers per entry; each zone may appear only once. The settings need `resolver = true`. An enrolled device also gets zones from its server's bundles (see "Split DNS"
-in [enrollment.md](enrollment.md)), which add to its own and turn the resolver on.
+in [enrollment.md](enrollment.md)): those its user accepted add to its own and turn the resolver on.
 
 The servers are asked in turn, over the transport the application used, starting with the first
 one; once a server stays silent, later queries start with the next one, so that a server that's
@@ -1183,14 +1189,15 @@ registered with it, when they last did, the connections through it (who sent to 
 long ago), and the datagrams it forwarded and dropped. Both have requests of their own
 (`{"command":"hostmap"}`, `{"command":"relay"}`), since a large network makes them long.
 
-With `[dns] resolver`, `weft status dns` shows the resolver's zones (the bundle's included), with
-their servers (`(overlay)` for those asked through the overlay) and `fallback`; the bundle's
-zones it left out, and why; and its counters: `queries`, answered by a zone's server
+With `[dns] resolver`, `weft status dns` shows the resolver's zones (the bundle's accepted ones included), with
+their servers (`(overlay)` for those asked through the overlay) and `fallback`,
+and its counters: `queries`, answered by a zone's server
 (`zone_answers`) or the underlying network's resolvers (`upstream_answers`, fallbacks included),
 or with SERVFAIL (`servfail`); zones' servers' replies that passed a query on to the next
 (`passed_on`: REFUSED, SERVFAIL, a referral), servers that stayed silent or failed (`silent`),
 and queries that fell back to the underlying network's resolvers (`fallbacks`). In the apps, the
-connected profile's details show the same.
+connected profile's details show the same. `weft status` lists all of the bundle's zones, used,
+rejected, not decided on yet, or left out (with the reason).
 
 `--json` prints the node's answer (the local API's `{"command":"status"}`) instead. Its fields
 aren't stable yet: they may still change between releases.

@@ -192,7 +192,8 @@ pub struct Summary {
     pub valid: bool,
     /// The server removed the device.
     pub removed: bool,
-    /// It's a machine: the server manages its firewall and routes.
+    /// It's a machine: the server manages its firewall, routes and DNS
+    /// zones.
     pub machine: bool,
     /// The bundle's notices (the newest).
     pub notices: Vec<Notice>,
@@ -343,10 +344,10 @@ pub fn default_profile() -> String {
 }
 
 /// The configuration of `profile` (which says `enrollment = "state"`) with
-/// `state`, and `routes`, the user's decisions on the network's routes
-/// (the text of `accepted.toml`, see `decide_routes`; none: none decided):
-/// as `Config::read_files` reads a state directory. The routes the network
-/// offers, and what became of them, are in `Config::offered_routes`.
+/// `state`, and `routes`, the user's decisions on what the network offers
+/// (the text of `accepted.toml`, see `decide`; none: none decided): as
+/// `Config::read_files` reads a state directory. What the network offers,
+/// and what became of it, is in `offers`.
 pub fn config(profile: &str, state: &State, routes: Option<&str>) -> Result<Config, String> {
     let mut config = Config::parse(profile)?;
     if config.enrollment.as_deref() != Some(Path::new(PLACEHOLDER)) {
@@ -382,26 +383,42 @@ pub fn machine_decisions() -> String {
     state::Decisions::machine().text()
 }
 
-/// The decisions on the network's routes and segments (`routes`, as for
-/// `config`), with the routes to `prefixes` accepted (or rejected) from now
-/// on; `<segment>=<destination>` among them is what a segment carries.
-pub fn decide_routes(
-    routes: Option<&str>,
-    prefixes: &[String],
-    accept: bool,
-) -> Result<String, String> {
+/// What the network of `config` offers, and what became of it with the
+/// user's decisions, for the app.
+#[derive(serde::Serialize)]
+pub struct Offers<'a> {
+    routes: &'a [crate::controlplane::status::OfferedRoute],
+    zones: &'a [crate::controlplane::status::OfferedZone],
+    segments: &'a [crate::controlplane::status::OfferedDestination],
+}
+
+pub fn offers(config: &Config) -> Offers<'_> {
+    Offers {
+        routes: &config.offered_routes,
+        zones: &config.offered_zones,
+        segments: &config.offered_segments,
+    }
+}
+
+/// The decisions on what the network offers (`routes`, as for `config`),
+/// with `names` accepted (or rejected) from now on: routes' prefixes, DNS
+/// zones, and what segments carry, as `<segment>=<destination>`. Prefixes
+/// have a slash, zones never do.
+pub fn decide(routes: Option<&str>, names: &[String], accept: bool) -> Result<String, String> {
     let mut decisions = match routes {
         Some(text) => state::Decisions::parse(text)?,
         None => state::Decisions::default(),
     };
-    for prefix in prefixes {
-        if prefix.contains('=') {
-            decisions.decide_carried(prefix.parse()?, accept);
-            continue;
+    for name in names {
+        if name.contains('=') {
+            decisions.decide_carried(name.parse()?, accept);
+        } else if name.contains('/') {
+            let prefix: crate::util::prefix::Prefix =
+                name.parse().map_err(|e| format!("{name}: {e}"))?;
+            decisions.decide_route(prefix.network(), accept);
+        } else {
+            decisions.decide_zone(name.parse()?, accept);
         }
-        let parsed: crate::util::prefix::Prefix =
-            prefix.parse().map_err(|e| format!("{prefix}: {e}"))?;
-        decisions.decide_route(parsed.network(), accept);
     }
     Ok(decisions.text())
 }
@@ -611,15 +628,27 @@ mod tests {
             (used, config.offered_routes[0].state)
         };
         assert_eq!(routed(None), (vec![], RouteState::Undecided));
-        let accepted = decide_routes(None, &["192.168.1.0/24".into()], true).unwrap();
+        let accepted = decide(None, &["192.168.1.0/24".into()], true).unwrap();
         assert_eq!(
             routed(Some(&accepted)),
             (vec!["192.168.1.0/24".into()], RouteState::Accepted)
         );
         // host bits are the network's
-        let rejected = decide_routes(Some(&accepted), &["192.168.1.7/24".into()], false).unwrap();
+        let rejected = decide(Some(&accepted), &["192.168.1.7/24".into()], false).unwrap();
         assert_eq!(routed(Some(&rejected)), (vec![], RouteState::Rejected));
-        assert!(decide_routes(None, &["nonsense".into()], true).is_err());
+        let all: Vec<String> = ["10.0.0.0/8", "internal", "tv=224.0.0.1"]
+            .map(String::from)
+            .into();
+        let decided = state::Decisions::parse(&decide(None, &all, true).unwrap()).unwrap();
+        assert_eq!(
+            (
+                decided.accepted_routes.len(),
+                decided.accepted_zones.len(),
+                decided.accepted_segments.len()
+            ),
+            (1, 1, 1)
+        );
+        assert!(decide(None, &["no name".into()], true).is_err());
     }
 
     #[test]

@@ -356,22 +356,36 @@ its key, keeps the bundle to show why, and stops polling.
 A bundle's `dns.forward` adds zones to the device's own `[[dns.forward]]` (see "Split DNS" in
 [configuration.md](configuration.md)), and turns Weft's resolver on for them; so far only on
 Android and iOS, where the resolver runs, and other devices ignore them. What it uses is the device's
-own decision, as with routes: its own zones win over the bundle's, and it leaves out, with a
-warning, an entry whose server is one of its own addresses or is in the overlay without an address
-of its family, what goes beyond the limits together with its own zones, and all of them if an
+own decision, as with routes: it asks its user first, and uses only the zones the user accepted.
+Its own zones win over the bundle's, and whatever the user decides, it leaves out an entry whose
+server is one of its own addresses or is in the overlay without an address of its family, what goes beyond the limits together with its own zones, and all of them if an
 overlay network or route covers the resolver's addresses. These aren't reasons to refuse the
 bundle, which would hold back the rest, renewals included. A renewed bundle's zones replace
-the old ones in the running resolver; when that turns the resolver on or off, the app sets the
-VPN up anew.
+the old ones in the running resolver; when that, or a decision, turns
+the resolver on or off, the app sets the VPN up anew.
 
 The reference server uses this for the devices' own names, too: it adds its network's zone
 (`internal`), with its lighthouses as the servers (see "Names" in
 [enrollment-server.md](enrollment-server.md)).
 
-So far the device takes the zones without asking its user. So whoever can sign bundles (the
-server, or anyone with its CA key) can send the queries for any name, `example.com` as well as
-`internal`, to a server of their choice, on devices that use the resolver. Asking the user to
-confirm zones is planned.
+Asking matters because a zone can be any name. Whoever can sign bundles (the server, or anyone
+with its CA key) could otherwise send the queries for `example.com` as well as `internal` to a
+server of their choice, without the user ever noticing. The decisions work as for routes (see
+below), with the same commands and dialogs:
+
+- `weft accept internal` and `weft reject internal` decide, by the zone's name: the decision stays
+  when its servers change. Each zone needs its own, also one below a zone that's accepted
+  already, whose queries go to other servers from then on. If a segment has the same name,
+  `weft accept friends` is refused, and `weft accept friends.` (with a dot) is the zone.
+- Zones with names that may exist on the Internet are flagged, and only accepted by name, not by
+  `--yes` or a `weft accept` without names. The others are those that mean nothing there: below
+  `internal`, `intranet`, `private`, `corp`, `home`, `lan`, `local`, `test` or `home.arpa`, and
+  the reverse zones of private addresses. A company's `corp.example.com` is flagged, too: only
+  the user can tell that it's the company's.
+- Devices that took their zones before Weft asked (0.3 and earlier) have them wait for a decision
+  after the update: until then, those names are looked up as without Weft.
+- Where Weft's resolver doesn't run yet, `weft status` lists the zones as left out, and
+  `weft enroll` doesn't ask about them.
 
 ### Routes
 
@@ -397,7 +411,7 @@ uses only the routes the user accepted. Machines take them without asking (see M
 - `weft refresh` (or "Check for updates" in the apps) gets a route the admin just added
   without waiting for the next poll.
 - The apps ask about the routes when joining a network, mark a profile with routes not
-  decided on ("New routes: review"), and decide in their Routes dialog (in the profile's menu), which
+  decided on ("New routes or names: review"), and decide in their "Routes and names" dialog (in the profile's menu), which
   connects again to use the new decisions (the routes are the VPN's). New routes in a later
   bundle come with a notification. The decisions stay with the profile, encrypted like it.
 
@@ -478,6 +492,9 @@ Such a route yields to the machine's own networks: if the machine is in `192.168
 it keeps reaching it directly. On Linux and Windows, the route has a high metric for that; macOS
 and FreeBSD have only one route per network, so there the existing one stays, but if Weft's route
 is taken away later, the system's may go with it until the interface is set up again.
+
+**DNS zones:** a machine also uses the bundle's zones without asking, those with public names too,
+except for those rejected on it (see "Split DNS" above).
 
 **Timing:** a machine polls more often than other devices (every minute with the reference
 server), so changes arrive soon; `weft refresh` on the machine gets them at once. Polling costs

@@ -138,16 +138,18 @@ public class Test {
         check(stores == 2, "renewed: the new key, then the certificate (" + stores + " states)");
         Interface i = Weft.inspect(Weft.defaultProfile(), state, null);
         check(i.name.equals("tablet"), "the renewed state works");
-        // the server runs no lighthouse here, so it offers no routes; the
+        // the server runs no lighthouse here, so it offers nothing; the
         // decisions still go through
-        check(Weft.offeredRoutes(Weft.defaultProfile(), state, null).equals("[]"), "no routes offered");
-        String routes = Weft.decideRoutes(null, new String[] {"192.168.7.0/24"}, true);
-        routes = Weft.decideRoutes(routes, new String[] {"10.1.0.0/16"}, false);
-        check(routes.contains("\"192.168.7.0/24\"") && routes.contains("\"10.1.0.0/16\""), "decisions " + routes);
+        check(Weft.offers(Weft.defaultProfile(), state, null).equals("{\"routes\":[],\"zones\":[],\"segments\":[]}"), "nothing offered");
+        String routes = Weft.decide(null, new String[] {"192.168.7.0/24", "internal"}, true);
+        routes = Weft.decide(routes, new String[] {"10.1.0.0/16"}, false);
+        for (String name : new String[] {"192.168.7.0/24", "10.1.0.0/16", "internal"}) {
+            check(routes.contains("\"" + name + "\""), "decisions " + routes);
+        }
         check(Weft.inspect(Weft.defaultProfile(), state, routes).name.equals("tablet"), "with decisions");
         try {
-            Weft.decideRoutes(null, new String[] {"nonsense"}, true);
-            check(false, "a prefix that isn't one is refused");
+            Weft.decide(null, new String[] {"no name"}, true);
+            check(false, "neither a prefix nor a zone: refused");
         } catch (IllegalArgumentException e) {
             // expected
         }

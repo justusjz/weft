@@ -129,14 +129,15 @@ enum Weft {
         try result(weft_default_profile())
     }
 
-    static func offeredRoutes(profile: String, state: String, routes: String?) throws -> [OfferedRoute] {
-        try result(weft_offered_routes(profile, state, routes))
+    static func offers(profile: String, state: String, routes: String?) throws -> [Offer] {
+        let offers: Offers = try result(weft_offers(profile, state, routes))
+        return offers.all
     }
 
-    /// The decisions `routes` with the routes to `prefixes` accepted, or
-    /// rejected.
-    static func decideRoutes(_ routes: String?, prefixes: [String], accept: Bool) throws -> String {
-        try result(weft_decide_routes(routes, prefixes.joined(separator: "\n"), accept))
+    /// The decisions `routes` with `names` (routes' prefixes and zones, see
+    /// `Offer.name`) accepted, or rejected.
+    static func decide(_ routes: String?, names: [String], accept: Bool) throws -> String {
+        try result(weft_decide(routes, names.joined(separator: "\n"), accept))
     }
 
     /// Runs an enrolled profile's enrollment thread while its tunnel is
@@ -274,19 +275,8 @@ struct DNSStatus: Codable, Equatable {
         let overlay: Bool
     }
 
-    struct LeftOut: Codable, Equatable {
-        let zones: [String]
-        let reason: String
-    }
-
     let zones: [Zone]
-    let leftOut: [LeftOut]
     let counters: [String: Int64]
-
-    enum CodingKeys: String, CodingKey {
-        case zones, counters
-        case leftOut = "left_out"
-    }
 }
 
 /// An invite: the server, the CA's fingerprint, whether it has an
@@ -324,13 +314,14 @@ struct Summary: Decodable {
     let notAfter: UInt64
     let valid: Bool
     let removed: Bool
-    /// A machine: the server manages its firewall and routes.
+    /// A machine: the server manages its firewall, routes and DNS zones.
     let machine: Bool
 }
 
-/// A route an enrolled profile's network offers: to `prefix`, through the
-/// node at `via`.
-struct OfferedRoute: Decodable, Equatable, Identifiable {
+/// What an enrolled profile's network offers: a route to `name`, a prefix,
+/// through the node at `via`; or, with `zone`, DNS servers of its own,
+/// `via`, for the names in the zone `name`.
+struct Offer: Equatable, Identifiable {
     enum State: String, Decodable {
         case accepted, rejected
         /// Not used until the user decides.
@@ -339,17 +330,49 @@ struct OfferedRoute: Decodable, Equatable, Identifiable {
         case leftOut = "left_out"
     }
 
-    let prefix: String
+    let name: String
+    let zone: Bool
     let via: String
     let state: State
-    /// Public addresses, which go through the network instead of the
-    /// Internet then.
+    /// It takes the place of something on the Internet: public addresses
+    /// or names.
     let `public`: Bool
     let reason: String?
 
-    var id: String { prefix }
+    var id: String { name }
     /// A default route: all of the device's traffic.
-    var isDefault: Bool { prefix.hasSuffix("/0") }
+    var isDefault: Bool { name.hasSuffix("/0") }
+}
+
+/// What `weft_offers` gives.
+private struct Offers: Decodable {
+    struct Route: Decodable {
+        let prefix, via: String
+        let state: Offer.State
+        let `public`: Bool
+        let reason: String?
+    }
+
+    struct Zone: Decodable {
+        let zone: String
+        let servers: [String]
+        let state: Offer.State
+        let `public`: Bool
+        let reason: String?
+    }
+
+    let routes: [Route]
+    let zones: [Zone]
+
+    var all: [Offer] {
+        routes.map {
+            Offer(name: $0.prefix, zone: false, via: $0.via, state: $0.state, public: $0.public, reason: $0.reason)
+        } + zones.map {
+            Offer(
+                name: $0.zone, zone: true, via: $0.servers.joined(separator: ", "), state: $0.state,
+                public: $0.public, reason: $0.reason)
+        }
+    }
 }
 
 /// What an enrollment thread tells the app.

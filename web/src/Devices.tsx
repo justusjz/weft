@@ -201,7 +201,7 @@ export default function DevicesPage() {
                       </small>
                       <Show when={device.machine}>
                         <div>
-                          <span class="tag" title="This server manages its firewall and routes">
+                          <span class="tag" title="This server manages its firewall, routes and DNS zones">
                             machine
                           </span>
                           <Show when={!device.removed && !device.up_to_date}>

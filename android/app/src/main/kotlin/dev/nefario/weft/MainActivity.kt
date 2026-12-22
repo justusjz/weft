@@ -119,8 +119,8 @@ private fun App(profiles: Profiles, invite: String?, inviteShown: () -> Unit) {
     var joining by remember { mutableStateOf<String?>(null) }
     var details by remember { mutableStateOf<Profile?>(null) }
     var signingIn by remember { mutableStateOf<Profile?>(null) }
-    /** Deciding on a profile's routes. */
-    var routing by remember { mutableStateOf<Profile?>(null) }
+    /** Deciding on what a profile's network offers. */
+    var deciding by remember { mutableStateOf<Profile?>(null) }
     /** Bumped when a profile's files may have changed (notices, signing in). */
     var changes by remember { mutableStateOf(0) }
     /** Why Weft ended a process of the app, not yet shown. */
@@ -276,22 +276,21 @@ private fun App(profiles: Profiles, invite: String?, inviteShown: () -> Unit) {
                                 )
                             }
                             val review = remember(changes, profile.id) {
-                                profile.enrolled &&
-                                    profiles.offeredRoutes(profile.id).any { it.state == OfferedRoute.UNDECIDED }
+                                profile.enrolled && profiles.undecided(profile.id).isNotEmpty()
                             }
                             if (review) {
                                 Text(
-                                    stringResource(R.string.routes_review),
+                                    stringResource(R.string.offers_review),
                                     color = MaterialTheme.colorScheme.primary,
                                     style = MaterialTheme.typography.bodySmall,
-                                    modifier = Modifier.clickable { routing = profile },
+                                    modifier = Modifier.clickable { deciding = profile },
                                 )
                             }
                         }
                         ProfileMenu(
                             profile,
                             onDetails = { details = profile },
-                            onRoutes = { routing = profile },
+                            onOffers = { deciding = profile },
                             onRefresh = { WeftVpnService.refresh(context, profile.id) },
                             onRename = { renaming = profile },
                             onDelete = { deleting = profile },
@@ -315,10 +314,10 @@ private fun App(profiles: Profiles, invite: String?, inviteShown: () -> Unit) {
     details?.let { profile ->
         changes.let { DetailsDialog(profiles, profile, onSignIn = { details = null; signingIn = profile }, onClose = { details = null }) }
     }
-    routing?.let { profile ->
-        RoutesDialog(profiles, profile, changes, running = selected == profile.id &&
+    deciding?.let { profile ->
+        OffersDialog(profiles, profile, changes, running = selected == profile.id &&
             (state is State.Running || state is State.Connecting)) {
-            routing = null
+            deciding = null
             changes++
         }
     }
@@ -391,7 +390,7 @@ private fun App(profiles: Profiles, invite: String?, inviteShown: () -> Unit) {
 private fun ProfileMenu(
     profile: Profile,
     onDetails: () -> Unit,
-    onRoutes: () -> Unit,
+    onOffers: () -> Unit,
     onRefresh: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
@@ -402,7 +401,7 @@ private fun ProfileMenu(
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             if (profile.enrolled) {
                 DropdownMenuItem(text = { Text(stringResource(R.string.details)) }, onClick = { open = false; onDetails() })
-                DropdownMenuItem(text = { Text(stringResource(R.string.routes)) }, onClick = { open = false; onRoutes() })
+                DropdownMenuItem(text = { Text(stringResource(R.string.offers)) }, onClick = { open = false; onOffers() })
                 DropdownMenuItem(text = { Text(stringResource(R.string.refresh)) }, onClick = { open = false; onRefresh() })
             }
             DropdownMenuItem(text = { Text(stringResource(R.string.rename)) }, onClick = { open = false; onRename() })
@@ -450,8 +449,8 @@ private sealed interface Join {
     data class SignIn(val handle: Long, val url: String) : Join
     data class Waiting(val handle: Long) : Join
     /** Joined: [profile] was stored; traffic to [networks] goes through Weft. */
-    /** [routes]: those the network offers, for the user to decide on now. */
-    data class Done(val profile: Profile, val networks: List<String>, val routes: List<OfferedRoute>) : Join
+    /** [offers]: what the network offers, for the user to decide on now. */
+    data class Done(val profile: Profile, val networks: List<String>, val offers: List<Offer>) : Join
 }
 
 /** Joining a network with an invite ([initial]); [onClose] gets the new profile, if any. */
@@ -502,8 +501,8 @@ private fun JoinDialog(initial: String, onClose: (Profile?) -> Unit) {
                     val profiles = Profiles(context)
                     Weft.inspect(profiles.read(profile.id), progress.state, profiles.routes(profile.id)).routes.toList()
                 }.getOrDefault(emptyList())
-                val routes = Profiles(context).offeredRoutes(profile.id).filter { it.state == OfferedRoute.UNDECIDED }
-                step = Join.Done(profile, networks, routes)
+                val offers = Profiles(context).offers(profile.id).filter { it.state == Offer.UNDECIDED }
+                step = Join.Done(profile, networks, offers)
             }
             progress.error != null -> {
                 error = progress.error
@@ -578,9 +577,9 @@ private fun JoinDialog(initial: String, onClose: (Profile?) -> Unit) {
                             Text(current.networks.joinToString("\n").ifEmpty { stringResource(R.string.none) })
                         }
                         Text(stringResource(R.string.joined_remove), style = MaterialTheme.typography.bodySmall)
-                        if (current.routes.isNotEmpty()) {
-                            Text(stringResource(R.string.routes_joined))
-                            for (route in current.routes) RouteText(route)
+                        if (current.offers.isNotEmpty()) {
+                            Text(stringResource(R.string.offers_joined))
+                            for (offer in current.offers) OfferText(offer)
                         }
                     }
                 }
@@ -611,13 +610,13 @@ private fun JoinDialog(initial: String, onClose: (Profile?) -> Unit) {
                     code = ""
                     ask(current) { Weft.collect(current.handle, typed) }
                 }) { Text(stringResource(R.string.submit_code)) }
-                is Join.Done -> if (current.routes.isEmpty()) {
+                is Join.Done -> if (current.offers.isEmpty()) {
                     TextButton(onClick = { onClose(current.profile) }) { Text(stringResource(R.string.close)) }
                 } else {
                     TextButton(onClick = {
-                        Profiles(context).decideRoutes(current.profile.id, current.routes.map { it.prefix }, true)
+                        Profiles(context).decide(current.profile.id, current.offers.map { it.name }, true)
                         onClose(current.profile)
-                    }) { Text(stringResource(R.string.routes_accept)) }
+                    }) { Text(stringResource(R.string.offers_accept)) }
                 }
                 else -> {}
             }
@@ -625,9 +624,9 @@ private fun JoinDialog(initial: String, onClose: (Profile?) -> Unit) {
         dismissButton = {
             if (current !is Join.Done) {
                 TextButton(onClick = { close(null) }) { Text(stringResource(R.string.cancel)) }
-            } else if (current.routes.isNotEmpty()) {
+            } else if (current.offers.isNotEmpty()) {
                 // undecided: the profile's list asks again
-                TextButton(onClick = { onClose(current.profile) }) { Text(stringResource(R.string.routes_not_now)) }
+                TextButton(onClick = { onClose(current.profile) }) { Text(stringResource(R.string.offers_not_now)) }
             }
         },
     )
@@ -659,20 +658,24 @@ private fun copy(context: Context, text: String) {
     context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newRawUri("", Uri.parse(text)))
 }
 
-/** A route the network offers: where to, through which node, and what's special about it. */
+/** What the network offers: a route or a DNS zone, through which nodes, and what's special about it. */
 @Composable
-private fun RouteText(route: OfferedRoute) {
+private fun OfferText(offer: Offer) {
     Column {
-        Text(route.prefix, fontFamily = FontFamily.Monospace)
-        Text(stringResource(R.string.routes_via, route.via), style = MaterialTheme.typography.bodySmall)
-        when {
-            route.default -> Text(
-                stringResource(R.string.routes_default),
-                color = MaterialTheme.colorScheme.error,
-                style = MaterialTheme.typography.bodySmall,
-            )
-            route.public -> Text(
-                stringResource(R.string.routes_public),
+        Text(offer.name, fontFamily = FontFamily.Monospace)
+        Text(
+            stringResource(if (offer.zone) R.string.offers_zone_via else R.string.offers_route_via, offer.via),
+            style = MaterialTheme.typography.bodySmall,
+        )
+        val warning = when {
+            offer.default -> R.string.offers_default
+            offer.public && offer.zone -> R.string.offers_public_zone
+            offer.public -> R.string.offers_public_route
+            else -> null
+        }
+        warning?.let {
+            Text(
+                stringResource(it),
                 color = MaterialTheme.colorScheme.error,
                 style = MaterialTheme.typography.bodySmall,
             )
@@ -681,21 +684,21 @@ private fun RouteText(route: OfferedRoute) {
 }
 
 /**
- * The routes an enrolled profile's network offers, to accept or reject
- * each. [running]: the VPN runs with this profile, and connects again for
- * new decisions (the routes are the VPN's).
+ * The routes and DNS zones an enrolled profile's network offers, to accept
+ * or reject each. [running]: the VPN runs with this profile, and connects
+ * again for new decisions (the routes and the resolver are the VPN's).
  */
 @Composable
-private fun RoutesDialog(profiles: Profiles, profile: Profile, changes: Int, running: Boolean, onClose: () -> Unit) {
+private fun OffersDialog(profiles: Profiles, profile: Profile, changes: Int, running: Boolean, onClose: () -> Unit) {
     val context = LocalContext.current
     // read again when the profile's files changed (e.g. a new configuration)
-    var routes by remember(changes) { mutableStateOf(profiles.offeredRoutes(profile.id)) }
+    var offers by remember(changes) { mutableStateOf(profiles.offers(profile.id)) }
     var changed by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    val decide = { prefixes: List<String>, accept: Boolean ->
+    val decide = { names: List<String>, accept: Boolean ->
         try {
-            profiles.decideRoutes(profile.id, prefixes, accept)
-            routes = profiles.offeredRoutes(profile.id)
+            profiles.decide(profile.id, names, accept)
+            offers = profiles.offers(profile.id)
             changed = true
         } catch (e: Exception) {
             error = e.message ?: e.toString()
@@ -707,37 +710,37 @@ private fun RoutesDialog(profiles: Profiles, profile: Profile, changes: Int, run
     }
     AlertDialog(
         onDismissRequest = close,
-        title = { Text(stringResource(R.string.routes)) },
+        title = { Text(stringResource(R.string.offers)) },
         text = {
             IgnoreObscuredTouches()
             Column(
                 Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text(stringResource(R.string.routes_intro), style = MaterialTheme.typography.bodySmall)
-                if (routes.isEmpty()) Text(stringResource(R.string.routes_none))
-                for (route in routes) {
+                Text(stringResource(R.string.offers_intro), style = MaterialTheme.typography.bodySmall)
+                if (offers.isEmpty()) Text(stringResource(R.string.offers_none))
+                for (offer in offers) {
                     Column {
-                        RouteText(route)
+                        OfferText(offer)
                         Text(
-                            when (route.state) {
-                                OfferedRoute.ACCEPTED -> stringResource(R.string.routes_accepted)
-                                OfferedRoute.REJECTED -> stringResource(R.string.routes_rejected)
-                                OfferedRoute.UNDECIDED -> stringResource(R.string.routes_undecided)
-                                else -> stringResource(R.string.routes_left_out, route.reason.orEmpty())
+                            when (offer.state) {
+                                Offer.ACCEPTED -> stringResource(R.string.offers_accepted)
+                                Offer.REJECTED -> stringResource(R.string.offers_rejected)
+                                Offer.UNDECIDED -> stringResource(R.string.offers_undecided)
+                                else -> stringResource(R.string.offers_left_out, offer.reason.orEmpty())
                             },
                             style = MaterialTheme.typography.titleSmall,
                         )
-                        if (route.state != "left_out") {
+                        if (offer.state != Offer.LEFT_OUT) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                if (route.state != OfferedRoute.ACCEPTED) {
-                                    OutlinedButton(onClick = { decide(listOf(route.prefix), true) }) {
-                                        Text(stringResource(R.string.routes_accept))
+                                if (offer.state != Offer.ACCEPTED) {
+                                    OutlinedButton(onClick = { decide(listOf(offer.name), true) }) {
+                                        Text(stringResource(R.string.offers_accept))
                                     }
                                 }
-                                if (route.state != OfferedRoute.REJECTED) {
-                                    OutlinedButton(onClick = { decide(listOf(route.prefix), false) }) {
-                                        Text(stringResource(R.string.routes_reject))
+                                if (offer.state != Offer.REJECTED) {
+                                    OutlinedButton(onClick = { decide(listOf(offer.name), false) }) {
+                                        Text(stringResource(R.string.offers_reject))
                                     }
                                 }
                             }
@@ -745,7 +748,7 @@ private fun RoutesDialog(profiles: Profiles, profile: Profile, changes: Int, run
                     }
                 }
                 if (changed && running) {
-                    Text(stringResource(R.string.routes_reconnect), style = MaterialTheme.typography.bodySmall)
+                    Text(stringResource(R.string.offers_reconnect), style = MaterialTheme.typography.bodySmall)
                 }
                 OutlinedButton(onClick = { WeftVpnService.refresh(context, profile.id) }) {
                     Text(stringResource(R.string.refresh))
@@ -755,9 +758,9 @@ private fun RoutesDialog(profiles: Profiles, profile: Profile, changes: Int, run
         },
         confirmButton = { TextButton(onClick = close) { Text(stringResource(R.string.close)) } },
         dismissButton = {
-            val undecided = routes.filter { it.state == OfferedRoute.UNDECIDED }.map { it.prefix }
+            val undecided = offers.filter { it.state == Offer.UNDECIDED }.map { it.name }
             if (undecided.size > 1) {
-                TextButton(onClick = { decide(undecided, true) }) { Text(stringResource(R.string.routes_accept_all)) }
+                TextButton(onClick = { decide(undecided, true) }) { Text(stringResource(R.string.offers_accept_all)) }
             }
         },
     )
@@ -835,7 +838,7 @@ private fun DetailsDialog(profiles: Profiles, profile: Profile, onSignIn: () -> 
     )
 }
 
-/** The running resolver's zones, those left out, and how its queries went. */
+/** The running resolver's zones, and how its queries went. */
 @Composable
 private fun DnsDetails(dns: DnsStatus) {
     Text(stringResource(R.string.dns), style = MaterialTheme.typography.titleSmall)
@@ -846,12 +849,6 @@ private fun DnsDetails(dns: DnsStatus) {
         }
         val text = if (zone.fallback) R.string.dns_zone else R.string.dns_zone_no_fallback
         Text(stringResource(text, zone.zones.joinToString(", "), servers.joinToString(", ")))
-    }
-    for (left in dns.leftOut) {
-        Text(
-            stringResource(R.string.dns_left_out, left.zones.joinToString(", "), left.reason),
-            color = MaterialTheme.colorScheme.error,
-        )
     }
     fun n(key: String) = dns.counters[key] ?: 0L
     if (n("queries") > 0) {

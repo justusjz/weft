@@ -47,10 +47,8 @@ pub struct Status {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DnsStatus {
-    /// `[[dns.forward]]`, the bundle's included, in order.
+    /// `[[dns.forward]]`, the bundle's accepted ones included, in order.
     pub zones: Vec<ZoneStatus>,
-    /// The bundle's entries the node doesn't use, and why.
-    pub left_out: Vec<LeftOutStatus>,
     pub counters: DnsCounters,
 }
 
@@ -68,13 +66,6 @@ pub struct ZoneServerStatus {
     pub address: String,
     /// Asked through the overlay, rather than the underlying network.
     pub overlay: bool,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct LeftOutStatus {
-    pub zones: Vec<String>,
-    pub reason: String,
 }
 
 /// The resolver's queries since the start.
@@ -116,7 +107,8 @@ pub struct EnrollmentStatus {
     /// reject` write.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub dir: String,
-    /// The device is a machine: the server manages its firewall and routes.
+    /// The device is a machine: the server manages its firewall, routes and DNS
+    /// zones.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub machine: bool,
     /// The bundle's routes, and whether the device uses them.
@@ -125,6 +117,9 @@ pub struct EnrollmentStatus {
     /// What the device's segments carry, and whether it takes part.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub segments: Vec<OfferedDestination>,
+    /// The bundle's split-DNS zones, and whether the device uses them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zones: Vec<OfferedZone>,
 }
 
 /// A multicast or broadcast destination a segment in the bundle carries.
@@ -155,7 +150,23 @@ pub struct OfferedRoute {
     pub reason: Option<String>,
 }
 
-/// What became of a route, or of a segment's destination.
+/// A split-DNS zone the network offers in the bundle.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfferedZone {
+    pub zone: String,
+    /// The DNS servers for it.
+    pub servers: Vec<String>,
+    pub state: RouteState,
+    /// Names that may exist on the Internet: the network's servers answer
+    /// for them instead (see `zones::is_private`).
+    #[serde(default)]
+    pub public: bool,
+    /// Why it's left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// What became of a route, of a segment's destination, or of a zone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteState {

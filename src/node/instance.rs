@@ -124,7 +124,7 @@ fn resolver_addresses(config: &Config, addresses: &[Prefix]) -> io::Result<Vec<s
     if !config.dns.resolver {
         return Ok(Vec::new());
     }
-    if cfg!(not(any(target_os = "android", target_os = "ios"))) {
+    if !resolver::SUPPORTED {
         return Err(invalid(
             "[dns] resolver is only supported on Android and iOS so far",
         ));
@@ -926,7 +926,6 @@ impl Prepared {
                     let zones = resolver::Zones {
                         forwards: config.dns.forward.clone(),
                         overlay_servers,
-                        left_out: config.dns.left_out.clone(),
                     };
                     let overlay = resolver_pipeline
                         .as_ref()
@@ -1135,7 +1134,6 @@ impl Node {
                     resolver::Zones {
                         forwards,
                         overlay_servers,
-                        left_out: config.dns.left_out.clone(),
                     },
                 ))
             }

@@ -62,7 +62,7 @@ for.
 An enrolled profile has no firewall rules (everything outbound, inbound
 only replies and pings), unless it joined as a machine, which the app asks
 about if the invite is for one: then the server adds inbound rules, and
-its routes are used without asking (see "Machines" in docs/enrollment.md).
+its routes and DNS zones are used without asking (see "Machines" in docs/enrollment.md).
 Its certificate, CAs, lighthouses and relays come from the server. The app keeps the enrollment's state encrypted like profiles, and
 the VPN service owns its enrollment thread: while connected, it polls the
 server, renews the certificate (with a new key) and reloads; the server's

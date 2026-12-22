@@ -25,7 +25,10 @@ use crate::{
         message::{Networks, SignedBundle, Signers, networks},
         segments::{self, Forward},
     },
-    node::files::{LABEL_PRIVATE_KEY, decode_key, decode_pem, encode_key, encode_pem, read_secret},
+    node::{
+        files::{LABEL_PRIVATE_KEY, decode_key, decode_pem, encode_key, encode_pem, read_secret},
+        resolver::zones,
+    },
     util::prefix::Prefix,
 };
 
@@ -44,7 +47,8 @@ pub const FILES: [&str; 4] = [BUNDLE, KEY, NEW_KEY, DECISIONS];
 /// may change, the decision stays.
 ///
 /// The same for what its segments carry (see "Segments" there): by segment
-/// and destination.
+/// and destination; and for its DNS zones (see "Split DNS" there): by name,
+/// whatever servers they have.
 ///
 /// And whether it's a machine (see "Machines" there).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -58,6 +62,31 @@ pub struct Decisions {
     pub rejected_routes: Vec<Prefix>,
     pub accepted_segments: Vec<Carried>,
     pub rejected_segments: Vec<Carried>,
+    pub accepted_zones: Vec<Zone>,
+    pub rejected_zones: Vec<Zone>,
+}
+
+/// A split-DNS zone's name, e.g. `internal`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Zone(String);
+
+impl std::str::FromStr for Zone {
+    type Err = String;
+
+    /// Also as people write it: in any case, and with a trailing dot.
+    fn from_str(text: &str) -> Result<Zone, String> {
+        let name = text.strip_suffix('.').unwrap_or(text).to_ascii_lowercase();
+        match zones::is_valid(&name) {
+            true => Ok(Zone(name)),
+            false => Err(format!("{text:?} isn't a DNS zone ({})", zones::SYNTAX)),
+        }
+    }
+}
+
+impl std::fmt::Display for Zone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// A destination a segment carries, e.g. `friends=224.0.0.167:53317`.
@@ -101,9 +130,13 @@ struct DecisionsFile {
     accepted_segments: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     rejected_segments: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    accepted_zones: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rejected_zones: Vec<String>,
 }
 
-/// What the user decided on a route, or on what a segment carries.
+/// What the user decided on a route, a zone, or what a segment carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
     Accepted,
@@ -137,6 +170,8 @@ impl Decisions {
             rejected_routes: prefixes(file.rejected_routes),
             accepted_segments: entries(file.accepted_segments),
             rejected_segments: entries(file.rejected_segments),
+            accepted_zones: entries(file.accepted_zones),
+            rejected_zones: entries(file.rejected_zones),
         })
     }
 
@@ -155,8 +190,8 @@ impl Decisions {
     /// Store them in `dir`, atomically.
     pub fn store(&self, dir: &Path) -> io::Result<()> {
         let text = format!(
-            "# Which of the network's routes, and of what its segments carry, this device\n\
-             # uses: weft accept and weft reject\n\
+            "# Which of the network's routes and DNS zones, and of what its segments carry,\n\
+             # this device uses: weft accept and weft reject\n\
              # write this file. machine: weft enroll wrote it, enroll again to change it.\n{}",
             self.text()
         );
@@ -174,6 +209,8 @@ impl Decisions {
             rejected_routes: strings(&self.rejected_routes),
             accepted_segments: strings(&self.accepted_segments),
             rejected_segments: strings(&self.rejected_segments),
+            accepted_zones: strings(&self.accepted_zones),
+            rejected_zones: strings(&self.rejected_zones),
         };
         toml::to_string(&file).expect("strings serialize")
     }
@@ -223,6 +260,27 @@ impl Decisions {
         match accept {
             true => self.accepted_segments.push(carried),
             false => self.rejected_segments.push(carried),
+        }
+    }
+
+    /// By its name in lowercase, as in a bundle.
+    pub fn zone(&self, zone: &str) -> Decision {
+        if self.rejected_zones.iter().any(|z| z.0 == zone) {
+            Decision::Rejected
+        } else if self.accepted_zones.iter().any(|z| z.0 == zone) {
+            Decision::Accepted
+        } else {
+            Decision::Undecided
+        }
+    }
+
+    /// Accept (or reject) a DNS zone from now on.
+    pub fn decide_zone(&mut self, zone: Zone, accept: bool) {
+        self.accepted_zones.retain(|z| *z != zone);
+        self.rejected_zones.retain(|z| *z != zone);
+        match accept {
+            true => self.accepted_zones.push(zone),
+            false => self.rejected_zones.push(zone),
         }
     }
 }
@@ -563,6 +621,17 @@ mod tests {
         assert_eq!(Decisions::parse(&decisions.text()), Ok(decisions));
         let parsed = Decisions::parse("accepted_segments = [\"a\", \"a=x\", \"a=ff02::fb\"]");
         assert_eq!(parsed.unwrap().accepted_segments.len(), 1);
+        // zones: by name
+        let mut decisions = Decisions::default();
+        decisions.decide_zone("Internal.".parse().unwrap(), true);
+        decisions.decide_zone("example.org".parse().unwrap(), true);
+        decisions.decide_zone("example.org".parse().unwrap(), false);
+        assert_eq!(decisions.zone("internal"), Decision::Accepted);
+        assert_eq!(decisions.zone("a.internal"), Decision::Undecided);
+        assert_eq!(decisions.zone("example.org"), Decision::Rejected);
+        assert_eq!(Decisions::parse(&decisions.text()), Ok(decisions));
+        let parsed = Decisions::parse("accepted_zones = [\"lan\", \"no zone\", \"\", \"a/b\"]");
+        assert_eq!(parsed.unwrap().accepted_zones.len(), 1);
         // a machine stays one, whatever is decided on its routes
         let mut decisions = Decisions::machine();
         decisions.decide_route("10.0.0.0/8".parse().unwrap(), false);

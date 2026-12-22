@@ -588,6 +588,14 @@ case $SCENARIO in
     inb ip route show | grep -q 10.77.0.0/16 || fail "the accepted route isn't on the device"
     inb python3 -I "$DIR/echo.py" tcp 10.77.0.5 7 | grep -q "ok" ||
       fail "no TCP through the route accepted again"
+    # the zone: decided on by name like the route, but not used on Linux yet
+    "$BIN" status $DEVAPI | grep -q "internal via fd00::1: left out" ||
+      fail "the zone isn't listed: $("$BIN" status $DEVAPI)"
+    "$BIN" accept internal $DEVAPI | grep -q "accepted internal, but it's left out" ||
+      fail "accepting the zone"
+    grep -q '^accepted_zones = \["internal"\]' "$DEVSTATE/accepted.toml" ||
+      fail "the zone's decision isn't stored: $(cat "$DEVSTATE/accepted.toml")"
+    "$BIN" accept corp.example $DEVAPI 2>/dev/null && fail "accepted a zone that isn't offered"
     kill $ECHO $LPID
     # another route, from the web interface: the lighthouse serves it at once
     CSRF=$(curl -s --cacert tls-ca.pem -H "Cookie: $COOKIE" "$ORIGIN/admin/api/session" |

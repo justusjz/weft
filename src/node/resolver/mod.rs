@@ -35,9 +35,7 @@ use query::{NotForwarded, Query, RCODE_SERVFAIL};
 use stack::{From, Incoming, Stack};
 use zones::{Forward, Routes};
 
-use crate::controlplane::status::{
-    DnsCounters, DnsStatus, LeftOutStatus, ZoneServerStatus, ZoneStatus,
-};
+use crate::controlplane::status::{DnsCounters, DnsStatus, ZoneServerStatus, ZoneStatus};
 
 pub use crate::weft_enroll::zones::{IPV4, IPV6};
 
@@ -106,6 +104,9 @@ pub fn overlay_servers(
     Ok(servers)
 }
 
+/// Whether the resolver runs on this system.
+pub const SUPPORTED: bool = cfg!(any(target_os = "android", target_os = "ios"));
+
 /// Our addresses that queries to zones' servers in the overlay come
 /// from: the first of each family.
 pub fn overlay_sources(addresses: &[Prefix]) -> Vec<IpAddr> {
@@ -125,9 +126,6 @@ pub fn overlay_sources(addresses: &[Prefix]) -> Vec<IpAddr> {
 pub struct Zones {
     pub forwards: Vec<Forward>,
     pub overlay_servers: Vec<IpAddr>,
-    /// The bundle's entries left out (see `Config::add_bundle_zones`), for
-    /// the status.
-    pub left_out: Vec<LeftOutStatus>,
 }
 
 /// New zones on their way to the resolver at most.
@@ -355,7 +353,6 @@ pub fn run(
     let _ = SystemRandom::new().fill(&mut seed);
     let mut stack = Stack::new(addresses, mtu, u64::from_ne_bytes(seed));
     let mut resolver = Resolver::new(upstream, &zones.forwards, zones.overlay_servers);
-    resolver.left_out = zones.left_out;
     let mut tcp = tcp::Pool::new();
     let overlay_replies = overlay.as_ref().map_or_else(never, |o| o.replies.clone());
     loop {
@@ -506,7 +503,6 @@ struct Resolver {
     zone_out: Vec<Out>,
     /// The servers in the overlay (see `overlay_servers`).
     overlay_servers: Vec<IpAddr>,
-    left_out: Vec<LeftOutStatus>,
     counters: DnsCounters,
     random: SystemRandom,
 }
@@ -523,7 +519,6 @@ impl Resolver {
             zone_ids: HashMap::new(),
             zone_out: Vec::new(),
             overlay_servers,
-            left_out: Vec::new(),
             counters: DnsCounters::default(),
             random: SystemRandom::new(),
         }
@@ -532,7 +527,6 @@ impl Resolver {
     /// New zones (if they are): the queries waiting for zones' servers
     /// start over under them (those waiting for upstream keep waiting).
     fn update(&mut self, stack: &mut Stack, zones: Zones, now: Instant) {
-        self.left_out = zones.left_out;
         if zones.forwards == self.forwards && zones.overlay_servers == self.overlay_servers {
             return;
         }
@@ -583,7 +577,6 @@ impl Resolver {
             .collect();
         DnsStatus {
             zones,
-            left_out: self.left_out.clone(),
             counters: self.counters,
         }
     }
@@ -1397,7 +1390,6 @@ mod tests {
         let zones = Zones {
             forwards: vec![forward(&["x.corp"], &["fd42::53"], false)],
             overlay_servers: vec!["fd42::53".parse().unwrap()],
-            ..Zones::default()
         };
         r.update(&mut stack, zones, now);
         let moved = r.zone_out.remove(0);

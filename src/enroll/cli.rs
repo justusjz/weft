@@ -14,7 +14,7 @@ use clap::Args;
 use crate::{
     controlplane::{
         sign::{self, SigningKey},
-        status::{OfferedDestination, OfferedRoute, RouteState},
+        status::{OfferedDestination, OfferedRoute, OfferedZone, RouteState},
     },
     enroll::{
         client::{Client, Enrollment, Error},
@@ -22,7 +22,10 @@ use crate::{
         message::{ErrorCode, Invite, normalize_handback_code, same_origin},
         state,
     },
-    node::{files, networks, now},
+    node::{
+        files, networks, now,
+        resolver::{self, zones},
+    },
     util::prefix::Prefix,
 };
 
@@ -58,8 +61,9 @@ pub struct EnrollArgs {
     /// Signature algorithm of the device's key
     #[arg(long, default_value = "mldsa65-p384", value_parser = parse_algorithm)]
     algorithm: u16,
-    /// Don't ask before enrolling, and accept the routes the network
-    /// offers, and what the device's segments carry (see weft accept). For a machine's invite, --machine too
+    /// Don't ask before enrolling, and accept the private routes and DNS
+    /// zones the network offers, and what the device's segments carry (see
+    /// weft accept). For a machine's invite, --machine too
     #[arg(long)]
     yes: bool,
     /// Enroll as a machine: the enrollment server manages this device's
@@ -343,7 +347,7 @@ pub fn enroll(args: EnrollArgs) -> io::Result<()> {
                 );
                 let decisions = if invite.machine {
                     safe_println!(
-                        "It's a machine: the enrollment server manages its firewall and routes."
+                        "It's a machine: the enrollment server manages its firewall, routes and DNS zones."
                     );
                     Some(state::Decisions::machine())
                 } else {
@@ -428,18 +432,78 @@ server above can then, at any time and without asking on this device:
   - open any of its ports to the network's other devices
   - let them reach the networks this device is connected to
   - route traffic from this device through the network
+  - answer this device's DNS lookups, of any name they choose
 Only agree for a machine you want managed like that, not for a personal
 device. To change it later, the device has to be enrolled again.";
 
-/// The user's decisions at enrollment, on the network's routes and on what
-/// the device's segments carry (see `decide`). None if there's nothing to
+/// The user's decisions at enrollment, on the network's routes, on what the
+/// device's segments carry, and on the DNS zones (see `decide`). None if there's nothing to
 /// decide on, or no terminal.
 fn first_decisions(
     network: &crate::enroll::message::Network,
     yes: bool,
 ) -> io::Result<Option<state::Decisions>> {
     let routes = first_routes(network, yes)?;
-    first_segments(network, yes, routes)
+    let decisions = first_segments(network, yes, routes)?;
+    // elsewhere, there's nothing to decide on yet
+    match resolver::SUPPORTED {
+        true => first_zones(network, yes, decisions),
+        false => Ok(decisions),
+    }
+}
+
+/// The DNS zones, as `first_routes` does the routes: added to `decisions`.
+fn first_zones(
+    network: &crate::enroll::message::Network,
+    yes: bool,
+    decisions: Option<state::Decisions>,
+) -> io::Result<Option<state::Decisions>> {
+    let offered: Vec<(&String, Vec<String>)> = network
+        .dns_forward
+        .iter()
+        .flat_map(|f| {
+            let servers: Vec<String> = f.servers.iter().map(|s| s.to_string()).collect();
+            f.zones.iter().map(move |zone| (zone, servers.clone()))
+        })
+        .collect();
+    if offered.is_empty() {
+        return Ok(decisions);
+    }
+    safe_println!("The network has DNS servers of its own for the names in these zones:");
+    for (zone, servers) in &offered {
+        let note = match zones::is_private(zone) {
+            true => "",
+            false => " (public names: the network's servers answer for them, not the Internet's)",
+        };
+        safe_println!("  {zone} via {}{note}", servers.join(", "));
+    }
+    if !yes && !io::stdin().is_terminal() {
+        safe_println!("Not decided: weft accept or weft reject, once the network runs.");
+        return Ok(decisions);
+    }
+    let accept = yes || {
+        let answer = ask("Look these names up through the network? [y/N] ")?;
+        answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")
+    };
+    let mut decisions = decisions.unwrap_or_default();
+    let mut waiting = false;
+    for (zone, _) in offered {
+        // --yes doesn't let the network answer for public names: those
+        // wait for weft accept, as public addresses do
+        match yes && !zones::is_private(zone) {
+            true => waiting = true,
+            false => decisions.decide_zone(zone.parse().map_err(io::Error::other)?, accept),
+        }
+    }
+    match (accept, waiting) {
+        (true, false) => safe_println!("Accepted; weft reject undoes that."),
+        (true, true) => safe_println!(
+            "Accepted the private ones; the public ones wait: weft accept <zone>, once the \
+             network runs."
+        ),
+        (false, _) => safe_println!("Rejected; weft accept undoes that."),
+    }
+    Ok(Some(decisions))
 }
 
 /// What the segments carry, as `first_routes` does the routes: added to
@@ -580,6 +644,7 @@ pub fn refresh(api: &str) -> io::Result<()> {
 enum Offer<'a> {
     Route(Prefix, &'a OfferedRoute),
     Carried(state::Carried, &'a OfferedDestination),
+    Zone(state::Zone, &'a OfferedZone),
 }
 
 impl Offer<'_> {
@@ -587,22 +652,28 @@ impl Offer<'_> {
         match self {
             Offer::Route(_, r) => r.state,
             Offer::Carried(_, d) => d.state,
+            Offer::Zone(_, z) => z.state,
         }
     }
 
-    /// A route to public addresses.
+    /// A route to public addresses, or a zone with public names.
     fn is_public(&self) -> bool {
-        matches!(self, Offer::Route(_, r) if r.public)
+        match self {
+            Offer::Route(_, r) => r.public,
+            Offer::Carried(..) => false,
+            Offer::Zone(_, z) => z.public,
+        }
     }
 
-    /// Whether `text`, an argument, names it: a route's prefix, a segment
-    /// (all it carries), or `<segment>=<destination>`.
+    /// Whether `text`, an argument, names it: a route's prefix, a zone, a
+    /// segment (all it carries), or `<segment>=<destination>`.
     fn is_named(&self, text: &str) -> bool {
         match self {
             Offer::Route(prefix, _) => text.parse() == Ok(*prefix),
             Offer::Carried(c, _) => {
                 c.segment == text || text.parse::<state::Carried>().as_ref() == Ok(c)
             }
+            Offer::Zone(zone, _) => text.parse().as_ref() == Ok(zone),
         }
     }
 
@@ -615,6 +686,21 @@ impl Offer<'_> {
         match (self, accept, self.state()) {
             (Offer::Route(p, r), true, RouteState::LeftOut) => left_out(p, &r.reason),
             (Offer::Carried(c, d), true, RouteState::LeftOut) => left_out(c, &d.reason),
+            (Offer::Zone(zone, z), true, RouteState::LeftOut) => left_out(zone, &z.reason),
+            (Offer::Zone(zone, z), true, _) => {
+                let servers = for_terminal(&z.servers.join(", ")).into_owned();
+                let public = match z.public {
+                    true => ", which may exist on the Internet",
+                    false => "",
+                };
+                format!(
+                    "accepted {zone}: the network's DNS servers ({servers}) answer for its \
+                     names{public}"
+                )
+            }
+            (Offer::Zone(zone, _), false, _) => {
+                format!("rejected {zone}: its names aren't looked up through the network")
+            }
             (Offer::Route(prefix, r), true, _) => {
                 let via = for_terminal(&r.via);
                 match r.public {
@@ -641,7 +727,7 @@ impl Offer<'_> {
 }
 
 /// `weft accept` (`accept`) and `weft reject`: decide on the routes the
-/// running node's network offers and what its segments carry, those
+/// running node's network offers, its DNS zones and what its segments carry, those
 /// `named` (all undecided ones without any), through its local API: it
 /// says which there are and where its enrollment keeps the decisions (see
 /// `state::Decisions`), and reloads once they're stored.
@@ -659,8 +745,8 @@ pub fn decide(api: &str, named: &[String], accept: bool) -> io::Result<()> {
     };
     let Some(enrollment) = status.enrollment.filter(|e| !e.dir.is_empty()) else {
         return Err(io::Error::other(
-            "this node isn't enrolled: its routes and segments are in its configuration \
-             ([[routes]], [segments.<name>])",
+            "this node isn't enrolled: its routes, segments and DNS zones are in its \
+             configuration ([[routes]], [segments.<name>], [[dns.forward]])",
         ));
     };
     let routes = enrollment
@@ -674,7 +760,11 @@ pub fn decide(api: &str, named: &[String], accept: bool) -> io::Result<()> {
         };
         Some(Offer::Carried(carried, d))
     });
-    let offers: Vec<Offer> = routes.chain(carried).collect();
+    let zones = enrollment
+        .zones
+        .iter()
+        .filter_map(|z| Some(Offer::Zone(z.zone.parse().ok()?, z)));
+    let offers: Vec<Offer> = routes.chain(carried).chain(zones).collect();
     let chosen = choose(&offers, named, accept).map_err(io::Error::other)?;
     if chosen.is_empty() {
         return Ok(());
@@ -685,6 +775,7 @@ pub fn decide(api: &str, named: &[String], accept: bool) -> io::Result<()> {
         match offer {
             Offer::Route(prefix, _) => decisions.decide_route(*prefix, accept),
             Offer::Carried(c, _) => decisions.decide_carried(c.clone(), accept),
+            Offer::Zone(zone, _) => decisions.decide_zone(zone.clone(), accept),
         }
     }
     decisions.store(&dir)?;
@@ -715,13 +806,22 @@ fn choose<'a, 'b>(
     if !named.is_empty() {
         let mut chosen: Vec<&Offer> = Vec::new();
         for text in named {
-            let before = chosen.len();
-            chosen.extend(offers.iter().filter(|o| o.is_named(text)));
-            if chosen.len() == before {
+            let named: Vec<&Offer> = offers.iter().filter(|o| o.is_named(text)).collect();
+            if named.is_empty() {
                 return Err(format!(
-                    "the network offers no route or segment {text} (weft status lists them)"
+                    "the network offers no route, DNS zone or segment {text} (weft status lists \
+                     them)"
                 ));
             }
+            // never one that wasn't meant
+            let zones = named.iter().filter(|o| matches!(o, Offer::Zone(..)));
+            if ![0, named.len()].contains(&zones.count()) {
+                return Err(format!(
+                    "{text} is both a DNS zone and a segment: {text}. (with a dot) is the zone, \
+                     {text}=<destination> what the segment carries"
+                ));
+            }
+            chosen.extend(named);
         }
         return Ok(chosen);
     }
@@ -731,11 +831,12 @@ fn choose<'a, 'b>(
         .collect();
     if undecided.is_empty() {
         return Err(
-            "no routes or segments wait for a decision (weft status lists them): name one".into(),
+            "nothing waits for a decision (weft status lists what the network offers): name one"
+                .into(),
         );
     }
-    // public addresses only when named: they leave the Internet for
-    // the network, which a server mustn't slip in with the rest
+    // public addresses and names only when named: they leave the Internet
+    // for the network, which a server mustn't slip in with the rest
     let (public, chosen): (Vec<&Offer>, Vec<&Offer>) =
         undecided.into_iter().partition(|o| accept && o.is_public());
     if !public.is_empty() {
@@ -744,10 +845,11 @@ fn choose<'a, 'b>(
             .filter_map(|o| match o {
                 Offer::Route(prefix, _) => Some(prefix.to_string()),
                 Offer::Carried(..) => None,
+                Offer::Zone(zone, _) => Some(zone.to_string()),
             })
             .collect();
         safe_println!(
-            "not accepting public addresses without naming them: weft accept {}",
+            "not accepting public addresses or names without naming them: weft accept {}",
             public.join(" ")
         );
     }
@@ -796,7 +898,9 @@ pub fn describe_bundle(text: &str) -> io::Result<String> {
                 ));
             }
             if let Some(machine) = &n.machine {
-                out.push_str("  machine:    the server manages its firewall and routes\n");
+                out.push_str(
+                    "  machine:    the server manages its firewall, routes and DNS zones\n",
+                );
                 for rule in &machine.inbound {
                     out.push_str(&format!(
                         "  inbound:    {}\n",
@@ -851,6 +955,22 @@ mod tests {
             destination("224.0.0.167:53317", Undecided),
             destination("[ff02::fb]:5353", Accepted),
         ];
+        let zones = [
+            ("internal", false),
+            ("example.org", true),
+            ("friends", false),
+        ]
+        .map(|(zone, public)| OfferedZone {
+            zone: zone.into(),
+            servers: vec!["fd00::1".into()],
+            state: if zone == "friends" {
+                Accepted
+            } else {
+                Undecided
+            },
+            public,
+            reason: None,
+        });
         let offers: Vec<Offer> = routes
             .iter()
             .map(|r| Offer::Route(r.prefix.parse().unwrap(), r))
@@ -858,6 +978,11 @@ mod tests {
                 let carried = format!("{}={}", d.segment, d.destination);
                 Offer::Carried(carried.parse().unwrap(), d)
             }))
+            .chain(
+                zones
+                    .iter()
+                    .map(|z| Offer::Zone(z.zone.parse().unwrap(), z)),
+            )
             .collect();
         let choose = |named: &[&str], accept| {
             let named: Vec<String> = named.iter().map(|n| n.to_string()).collect();
@@ -870,11 +995,20 @@ mod tests {
             )
         };
         // what waits, but public addresses only when named
-        assert_eq!(choose(&[], true), Ok(vec![0, 2]));
-        assert_eq!(choose(&[], false), Ok(vec![0, 1, 2]));
+        assert_eq!(choose(&[], true), Ok(vec![0, 2, 4]));
+        assert_eq!(choose(&[], false), Ok(vec![0, 1, 2, 4, 5]));
         assert_eq!(choose(&["8.8.8.0/24"], true), Ok(vec![1]));
+        assert_eq!(choose(&["Example.org."], true), Ok(vec![5]));
         // a segment with all it carries, or one destination
-        assert_eq!(choose(&["friends"], true), Ok(vec![2, 3]));
+        assert_eq!(
+            super::choose(&offers[..6], &["friends".into()], true)
+                .unwrap()
+                .len(),
+            2
+        );
+        // not when a zone has the same name
+        assert!(choose(&["friends"], true).unwrap_err().contains("both"));
+        assert_eq!(choose(&["friends."], true), Ok(vec![6]));
         assert_eq!(choose(&["friends=[ff02::fb]:5353"], false), Ok(vec![3]));
         for bad in [
             "tv",
@@ -882,7 +1016,7 @@ mod tests {
             "friends=224.0.0.167",
             "tv=[ff02::fb]:5353",
         ] {
-            assert!(choose(&["friends", bad], true).is_err(), "{bad}");
+            assert!(choose(&["internal", bad], true).is_err(), "{bad}");
         }
     }
 }

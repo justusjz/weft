@@ -8,6 +8,8 @@ use std::{
 
 use serde::{Deserialize, Deserializer, de::Error};
 
+use crate::prefix::Prefix;
+
 /// The node's DNS resolver's IPv6 address: in a unique local prefix of its own
 /// (random global ID 98fb495e44, RFC 4193), so that it collides with no
 /// overlay.
@@ -78,6 +80,50 @@ pub fn is_valid(name: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
         })
+}
+
+/// Top-level names that don't exist on the Internet: reserved for private
+/// networks (`internal` by ICANN, `test` by RFC 6761), or in wide use there
+/// and not to be delegated (RFC 6762, appendix G).
+const PRIVATE_TLDS: [&str; 8] = [
+    "internal", "intranet", "private", "corp", "home", "lan", "local", "test",
+];
+
+/// Whether `zone` (well-formed) has only names that mean nothing on the
+/// Internet: a private top-level name, `home.arpa` (RFC 8375), or the
+/// reverse zone of private addresses (see `message::is_private`), with
+/// what's below them. A network that answers for any other zone replaces
+/// names that may exist.
+pub fn is_private(zone: &str) -> bool {
+    let tld = zone.rsplit('.').next().unwrap_or(zone);
+    PRIVATE_TLDS.contains(&tld)
+        || zone == "home.arpa"
+        || zone.ends_with(".home.arpa")
+        || reverse_prefix(zone).is_some_and(crate::message::is_private)
+}
+
+/// The addresses whose names are in the reverse zone `zone`
+/// (`10.in-addr.arpa`: 10.0.0.0/8), if it is one.
+fn reverse_prefix(zone: &str) -> Option<Prefix> {
+    let labels = |rest: &str, max: usize| -> Option<Vec<String>> {
+        let labels: Vec<String> = rest.split('.').rev().map(String::from).collect();
+        (labels.len() <= max).then_some(labels)
+    };
+    if let Some(rest) = zone.strip_suffix(".in-addr.arpa") {
+        let mut octets = [0; 4];
+        let labels = labels(rest, octets.len())?;
+        for (octet, label) in octets.iter_mut().zip(&labels) {
+            *octet = label.parse().ok()?;
+        }
+        return Prefix::new(IpAddr::V4(octets.into()), 8 * labels.len() as u8);
+    }
+    let labels = labels(zone.strip_suffix(".ip6.arpa")?, 32)?;
+    let mut address: u128 = 0;
+    for (i, label) in labels.iter().enumerate() {
+        let nibble = u128::from_str_radix(label, 16).ok().filter(|n| *n < 16)?;
+        address |= nibble << (124 - 4 * i);
+    }
+    Prefix::new(IpAddr::V6(Ipv6Addr::from(address)), 4 * labels.len() as u8)
 }
 
 /// Checks the form of `forwards`: within the limits, each with at least one
@@ -176,6 +222,46 @@ mod tests {
             zones: zones.iter().map(|z| z.to_string()).collect(),
             servers: servers.iter().map(|s| s.parse().unwrap()).collect(),
             fallback: true,
+        }
+    }
+
+    #[test]
+    fn private_zones() {
+        for private in [
+            "internal",
+            "nas.internal",
+            "lan",
+            "home.arpa",
+            "x.home.arpa",
+            "10.in-addr.arpa",
+            "1.168.192.in-addr.arpa",
+            "20.172.in-addr.arpa",
+            "d.f.ip6.arpa",
+            "2.4.0.0.d.f.ip6.arpa",
+        ] {
+            assert!(is_private(private), "{private}");
+        }
+        for public in [
+            "com",
+            "example.com",
+            "internal.example.com",
+            "notinternal",
+            "arpa",
+            "myhome.arpa",
+            "in-addr.arpa",
+            "ip6.arpa",
+            // more than the private addresses
+            "172.in-addr.arpa",
+            "192.in-addr.arpa",
+            "f.ip6.arpa",
+            "8.8.in-addr.arpa",
+            // not reverse names
+            "x.in-addr.arpa",
+            "300.in-addr.arpa",
+            "1.1.1.1.10.in-addr.arpa",
+            "fd.ip6.arpa",
+        ] {
+            assert!(!is_private(public), "{public}");
         }
     }
 

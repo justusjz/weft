@@ -19,9 +19,9 @@
 //!   Progress` and, while it's pending, `collect(handle, code)`;
 //!   `cancel(handle)` forgets one. `Progress.state` is the new state.
 //! - `summary(state): Summary`, `defaultProfile(): String`.
-//! - `offeredRoutes(profile, state, routes): String`: the routes the
+//! - `offers(profile, state, routes): String`: the routes and DNS zones the
 //!   network offers, and what became of them (JSON, as in `weft status`);
-//!   `decideRoutes(routes, prefixes, accept): String` the new decisions.
+//!   `decide(routes, names, accept): String` the new decisions.
 //! - The enrollment thread of a running node (its handle), or of a profile
 //!   alone (`startEnrollment(profile, state)`, while the VPN is off): the
 //!   app takes its events with `event(handle): Event?` (blocking, on a
@@ -408,9 +408,8 @@ pub extern "system" fn Java_dev_nefario_weft_Weft_dnsQuery<'caller>(
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
-/// `dnsStatus(handle: Long): String?`: with `[dns] resolver`, its zones,
-/// the bundle's zones left out, and its counters, as the JSON of `weft
-/// status --json`'s `dns`; `null` without a resolver, or once the node has
+/// `dnsStatus(handle: Long): String?`: with `[dns] resolver`, its zones
+/// and its counters, as the JSON of `weft status --json`'s `dns`; `null` without a resolver, or once the node has
 /// stopped. Blocks for a moment at most (call it off the main thread).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_nefario_weft_Weft_dnsStatus<'caller>(
@@ -761,13 +760,15 @@ pub extern "system" fn Java_dev_nefario_weft_Weft_defaultProfile<'caller>(
     })
 }
 
-/// `offeredRoutes(profile: String, state: String, routes: String?):
-/// String`: the routes the network offers, and what became of them with
-/// the decisions `routes`, as a JSON array of `weft status`'s routes
-/// (`prefix`, `via`, `state`: accepted, rejected, undecided or left_out,
-/// `public`, `reason`).
+/// `offers(profile: String, state: String, routes: String?): String`: the
+/// routes and DNS zones the network offers, and what became of them with
+/// the decisions `routes`, as JSON: `routes` and `zones`, as in `weft
+/// status`'s enrollment (`prefix` and `via`, or `zone` and `servers`;
+/// `state`: accepted, rejected, undecided or left_out, `public`, `reason`);
+/// and what its segments carry, as `segments` (`segment`, `destination`,
+/// `state`, `reason`).
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_nefario_weft_Weft_offeredRoutes<'caller>(
+pub extern "system" fn Java_dev_nefario_weft_Weft_offers<'caller>(
     mut unowned: EnvUnowned<'caller>,
     _class: JClass<'caller>,
     profile: JString<'caller>,
@@ -777,28 +778,28 @@ pub extern "system" fn Java_dev_nefario_weft_Weft_offeredRoutes<'caller>(
     init_logging();
     throwing(&mut unowned, |env| {
         let config = parse(env, &profile, &state, &routes)?;
-        let json = serde_json::to_string(&config.offered_routes)
+        let json = serde_json::to_string(&enrollment::offers(&config))
             .map_err(|e| Failure::Io(io::Error::other(e)))?;
         new_string(env, Some(&json))
     })
 }
 
-/// `decideRoutes(routes: String?, prefixes: Array<String>, accept:
-/// Boolean): String`: the decisions `routes` with the routes to `prefixes`
-/// accepted (or rejected), for `inspect` and `start`.
+/// `decide(routes: String?, names: Array<String>, accept: Boolean):
+/// String`: the decisions `routes` with `names` (routes' prefixes,
+/// zones, and `<segment>=<destination>`) accepted (or rejected), for `inspect` and `start`.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_nefario_weft_Weft_decideRoutes<'caller>(
+pub extern "system" fn Java_dev_nefario_weft_Weft_decide<'caller>(
     mut unowned: EnvUnowned<'caller>,
     _class: JClass<'caller>,
     routes: JString<'caller>,
-    prefixes: JObjectArray<'caller, JString<'caller>>,
+    names: JObjectArray<'caller, JString<'caller>>,
     accept: jni::sys::jboolean,
 ) -> JString<'caller> {
     throwing(&mut unowned, |env| {
         let routes = optional(env, &routes)?;
-        let prefixes = strings_from(env, &prefixes).map_err(jni)?;
-        let text = enrollment::decide_routes(routes.as_deref(), &prefixes, accept)
-            .map_err(Failure::Profile)?;
+        let names = strings_from(env, &names).map_err(jni)?;
+        let text =
+            enrollment::decide(routes.as_deref(), &names, accept).map_err(Failure::Profile)?;
         new_string(env, Some(&text))
     })
 }

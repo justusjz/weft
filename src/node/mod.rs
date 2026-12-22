@@ -332,6 +332,7 @@ fn settings(config: &Config) -> Settings {
                 machine: config.machine,
                 routes: config.offered_routes.clone(),
                 segments: config.offered_segments.clone(),
+                zones: config.offered_zones.clone(),
             }
         }),
     }

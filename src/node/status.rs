@@ -54,6 +54,31 @@ fn segment_line(s: &crate::controlplane::status::OfferedDestination) -> String {
     format!("{name}, {destination}: {state}")
 }
 
+/// One of the bundle's DNS zones, for the overview.
+fn zone_line(z: &crate::controlplane::status::OfferedZone) -> String {
+    use crate::controlplane::status::RouteState;
+    let zone = printable(&z.zone);
+    let public = match z.public {
+        true => ", public names",
+        false => "",
+    };
+    let state = match z.state {
+        RouteState::Accepted => "used".to_string(),
+        RouteState::Rejected => format!("rejected (weft accept {zone} to use it)"),
+        RouteState::Undecided => {
+            format!("not used until accepted: weft accept {zone} (or weft reject)")
+        }
+        RouteState::LeftOut => format!(
+            "left out: {}",
+            printable(z.reason.as_deref().unwrap_or("?"))
+        ),
+    };
+    format!(
+        "{zone} via {}{public}: {state}",
+        printable(&z.servers.join(", "))
+    )
+}
+
 /// Text from elsewhere (the enrollment server), without control
 /// characters, which could do things in a terminal.
 fn printable(text: &str) -> String {
@@ -159,7 +184,7 @@ pub fn overview(status: &Status, now: u64, earlier: Option<&Earlier>) -> String 
         if enrollment.machine {
             let _ = writeln!(
                 out,
-                "             a machine: that server manages its firewall and routes"
+                "             a machine: that server manages its firewall, routes and DNS zones"
             );
         }
         for (i, notice) in enrollment.notices.iter().enumerate() {
@@ -178,6 +203,10 @@ pub fn overview(status: &Status, now: u64, earlier: Option<&Earlier>) -> String 
         for (i, destination) in enrollment.segments.iter().enumerate() {
             let label = if i == 0 { "segments:" } else { "" };
             let _ = writeln!(out, "{label:<13}{}", segment_line(destination));
+        }
+        for (i, zone) in enrollment.zones.iter().enumerate() {
+            let label = if i == 0 { "dns zones:" } else { "" };
+            let _ = writeln!(out, "{label:<13}{}", zone_line(zone));
         }
     }
     let t = &status.traffic;
@@ -200,13 +229,9 @@ pub fn overview(status: &Status, now: u64, earlier: Option<&Earlier>) -> String 
     }
     if let Some(dns) = &status.dns {
         let zones: usize = dns.zones.iter().map(|z| z.zones.len()).sum();
-        let left_out = match dns.left_out.len() {
-            0 => String::new(),
-            n => format!(", {n} of the bundle's left out"),
-        };
         let _ = writeln!(
             out,
-            "dns:         resolver, {zones} zone{}{left_out} (see `weft status dns`)",
+            "dns:         resolver, {zones} zone{} (see `weft status dns`)",
             if zones == 1 { "" } else { "s" }
         );
     }
@@ -551,8 +576,8 @@ pub fn counters(status: &Status) -> String {
     out
 }
 
-/// The resolver's zones (the bundle's included), the bundle's left out, and
-/// its counters.
+/// The resolver's zones (the bundle's accepted ones included), and its
+/// counters.
 pub fn dns(status: &Status) -> String {
     let Some(dns) = &status.dns else {
         return "no DNS resolver ([dns] resolver is off)\n".into();
@@ -582,17 +607,6 @@ pub fn dns(status: &Status) -> String {
             ]);
         }
         table(&mut out, &rows);
-    }
-    if !dns.left_out.is_empty() {
-        out.push_str("\nleft out of the bundle:\n");
-        for left in &dns.left_out {
-            let _ = writeln!(
-                out,
-                "  {}: {}",
-                printable(&left.zones.join(", ")),
-                printable(&left.reason)
-            );
-        }
     }
     let shown: Vec<_> = fields(&dns.counters)
         .into_iter()
@@ -1026,7 +1040,8 @@ fd00::9  - (relay)  down   -                 -       -         -
     #[test]
     fn enrollment() {
         use crate::controlplane::status::{
-            EnrollmentStatus, NoticeStatus, OfferedDestination, OfferedRoute, RouteState,
+            EnrollmentStatus, NoticeStatus, OfferedDestination, OfferedRoute, OfferedZone,
+            RouteState,
         };
         let status = Status {
             enrollment: Some(EnrollmentStatus {
@@ -1072,6 +1087,22 @@ fd00::9  - (relay)  down   -                 -       -         -
                     reason: None,
                 })
                 .into(),
+                zones: vec![
+                    OfferedZone {
+                        zone: "internal".into(),
+                        servers: vec!["fd00::1".into(), "fd00::2".into()],
+                        state: RouteState::Undecided,
+                        public: false,
+                        reason: None,
+                    },
+                    OfferedZone {
+                        zone: "example.org".into(),
+                        servers: vec!["10.0.0.53".into()],
+                        state: RouteState::LeftOut,
+                        public: true,
+                        reason: Some("the configuration has it itself".into()),
+                    },
+                ],
                 ..Default::default()
             }),
             peers: vec![],
@@ -1082,13 +1113,15 @@ fd00::9  - (relay)  down   -                 -       -         -
             "\
 enrollment:  https://enroll.example.com
              the network's configuration expired 1970-01-09 00:00:00 UTC: the server hasn't been reached for days
-             a machine: that server manages its firewall and routes
+             a machine: that server manages its firewall, routes and DNS zones
 notices:     1970-01-02 00:00:00 UTC  New device phone joined [2J
              1970-01-03 00:00:00 UTC  Bye
 routes:      10.77.0.0/16 via fd00::1: not used until accepted: weft accept 10.77.0.0/16 (or weft reject)
              8.8.8.0/24 via fd00::1, public addresses: used
 segments:    friends, 224.0.0.167:53317: used
              tv 2, 224.0.0.167:53317: not used until accepted: weft accept 'tv 2=224.0.0.167:53317' (or weft reject)
+dns zones:   internal via fd00::1, fd00::2: not used until accepted: weft accept internal (or weft reject)
+             example.org via 10.0.0.53, public names: left out: the configuration has it itself
 "
         ), "{text}");
     }
@@ -1280,9 +1313,7 @@ handshakes failed:
 
     #[test]
     fn dns_zones_and_counters() {
-        use crate::controlplane::status::{
-            DnsCounters, DnsStatus, LeftOutStatus, ZoneServerStatus, ZoneStatus,
-        };
+        use crate::controlplane::status::{DnsCounters, DnsStatus, ZoneServerStatus, ZoneStatus};
         let mut status = status();
         assert_eq!(dns(&status), "no DNS resolver ([dns] resolver is off)\n");
         let server = |address: &str, overlay| ZoneServerStatus {
@@ -1302,10 +1333,6 @@ handshakes failed:
                     fallback: true,
                 },
             ],
-            left_out: vec![LeftOutStatus {
-                zones: vec!["lab".into()],
-                reason: "the configuration has them itself".into(),
-            }],
             counters: DnsCounters {
                 queries: 12,
                 zone_answers: 4,
@@ -1322,9 +1349,6 @@ ZONES                          SERVERS                         FALLBACK
 corp.example, 10.in-addr.arpa  fd42::53 (overlay), 192.0.2.53  no
 lab                            10.0.0.53 (overlay)             yes
 
-left out of the bundle:
-  lab: the configuration has them itself
-
 queries:
   fallbacks         2
   queries           12
@@ -1333,9 +1357,10 @@ queries:
   zone_answers      4
 "
         );
-        assert!(super::overview(&status, 0, None).contains(
-            "dns:         resolver, 3 zones, 1 of the bundle's left out (see `weft status dns`)"
-        ));
+        assert!(
+            super::overview(&status, 0, None)
+                .contains("dns:         resolver, 3 zones (see `weft status dns`)")
+        );
     }
 
     #[test]

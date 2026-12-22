@@ -1,21 +1,25 @@
 import SwiftUI
 
-/// A route the network offers: where to, through which node, and what's
-/// special about it.
-struct RouteText: View {
-    let route: OfferedRoute
+/// What the network offers: a route or a DNS zone, through which nodes, and
+/// what's special about it.
+struct OfferText: View {
+    let offer: Offer
 
     var body: some View {
         VStack(alignment: .leading) {
-            Text(route.prefix).monospaced()
-            Text("through \(route.via)").font(.footnote).foregroundStyle(.secondary)
-            if route.isDefault {
+            Text(offer.name).monospaced()
+            Text(offer.zone ? "names ending in this, looked up at \(offer.via)" : "through \(offer.via)")
+                .font(.footnote).foregroundStyle(.secondary)
+            if offer.isDefault {
                 warning("""
                     A default route: all of this device's traffic goes through the network, instead of the \
                     Internet.
                     """)
-            } else if route.public {
-                warning("Public addresses: traffic to them goes through the network, instead of the Internet.")
+            } else if offer.public {
+                warning(
+                    offer.zone
+                        ? "Public names: this network says where they lead, instead of the Internet."
+                        : "Public addresses: traffic to them goes through the network, instead of the Internet.")
             }
         }
     }
@@ -25,43 +29,43 @@ struct RouteText: View {
     }
 }
 
-/// The routes an enrolled profile's network offers, to accept or reject
-/// each. A tunnel that runs with the profile connects again for new
-/// decisions: the routes are the tunnel's.
-struct RoutesView: View {
+/// The routes and DNS zones an enrolled profile's network offers, to accept
+/// or reject each. A tunnel that runs with the profile connects again for
+/// new decisions: the routes and the resolver are the tunnel's.
+struct OffersView: View {
     @Environment(Model.self) private var model
     @Environment(\.dismiss) private var dismiss
     let profile: Profile
-    @State private var routes: [OfferedRoute] = []
+    @State private var offers: [Offer] = []
     @State private var changed = false
     @State private var error: String?
 
     private var undecided: [String] {
-        routes.filter { $0.state == .undecided }.map(\.prefix)
+        offers.filter { $0.state == .undecided }.map(\.name)
     }
 
     var body: some View {
         NavigationStack {
             List {
                 Section {
-                    if routes.isEmpty { Text("This network offers no routes.") }
-                    ForEach(routes) { row($0) }
+                    if offers.isEmpty { Text("This network offers no routes or names.") }
+                    ForEach(offers) { row($0) }
                     if undecided.count > 1 {
                         Button("Use all new") { decide(undecided, true) }
                     }
                 } header: {
                     Text("""
-                        Networks the server offers to reach through Weft, e.g. a home network. Weft only uses \
-                        those you accept.
+                        Networks to reach through Weft, e.g. a home network, and names the network has DNS \
+                        servers of its own for, e.g. of its devices. Weft only uses those you accept.
                         """)
                         .textCase(nil)
                 } footer: {
-                    if changed && model.runs(profile) { Text("Weft connects again to use the new routes.") }
+                    if changed && model.runs(profile) { Text("Weft connects again to use your choices.") }
                 }
                 Button("Check for updates") { Task { await model.refresh(profile) } }
                 if let error { Text(error).foregroundStyle(.red) }
             }
-            .navigationTitle("Routes")
+            .navigationTitle("Routes and names")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Close") { dismiss() } }
@@ -76,12 +80,12 @@ struct RoutesView: View {
     }
 
     private func load() {
-        routes = model.profiles?.offeredRoutes(profile.id) ?? []
+        offers = model.profiles?.offers(profile.id) ?? []
     }
 
-    private func decide(_ prefixes: [String], _ accept: Bool) {
+    private func decide(_ names: [String], _ accept: Bool) {
         do {
-            try model.profiles?.decideRoutes(profile.id, prefixes, accept: accept)
+            try model.profiles?.decide(profile.id, names, accept: accept)
             changed = true
             error = nil
         } catch {
@@ -91,26 +95,26 @@ struct RoutesView: View {
         model.reload()
     }
 
-    private func row(_ route: OfferedRoute) -> some View {
+    private func row(_ offer: Offer) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            RouteText(route: route)
-            Text(state(route)).font(.subheadline.bold())
-            if route.state != .leftOut {
+            OfferText(offer: offer)
+            Text(state(offer)).font(.subheadline.bold())
+            if offer.state != .leftOut {
                 HStack {
-                    if route.state != .accepted { Button("Use") { decide([route.prefix], true) } }
-                    if route.state != .rejected { Button("Don't use") { decide([route.prefix], false) } }
+                    if offer.state != .accepted { Button("Use") { decide([offer.name], true) } }
+                    if offer.state != .rejected { Button("Don't use") { decide([offer.name], false) } }
                 }
                 .buttonStyle(.bordered)
             }
         }
     }
 
-    private func state(_ route: OfferedRoute) -> String {
-        switch route.state {
+    private func state(_ offer: Offer) -> String {
+        switch offer.state {
         case .accepted: "Used"
         case .rejected: "Not used"
         case .undecided: "Not used until you accept it"
-        case .leftOut: "Left out: \(route.reason ?? "")"
+        case .leftOut: "Left out: \(offer.reason ?? "")"
         }
     }
 }
@@ -162,7 +166,7 @@ struct DetailsView: View {
             if summary.removed {
                 Text("Removed from the network by its enrollment server.").foregroundStyle(.red)
             } else {
-                if summary.machine { Text("A machine: the server manages its firewall and routes.") }
+                if summary.machine { Text("A machine: the server manages its firewall, routes and DNS zones.") }
                 LabeledContent("Addresses", value: list(summary.addresses))
                 LabeledContent("Groups", value: list(summary.groups))
                 if let networks { LabeledContent("Networks through Weft", value: list(networks)) }
@@ -188,7 +192,7 @@ struct DetailsView: View {
     }
 }
 
-/// The running resolver's zones, those left out, and how its queries went.
+/// The running resolver's zones, and how its queries went.
 private struct DNSDetails: View {
     let dns: DNSStatus
 
@@ -196,10 +200,6 @@ private struct DNSDetails: View {
         Section("DNS") {
             if dns.zones.isEmpty { Text("Every name goes to the network's DNS servers.") }
             ForEach(Array(dns.zones.enumerated()), id: \.offset) { Text(text($0.element)) }
-            ForEach(Array(dns.leftOut.enumerated()), id: \.offset) { left in
-                Text("Not used: \(left.element.zones.joined(separator: ", ")) (\(left.element.reason))")
-                    .foregroundStyle(.red)
-            }
             if n("queries") > 0 {
                 Text("""
                     \(n("queries")) queries: \(n("zone_answers")) answered by these servers, \

@@ -2,7 +2,7 @@
 
 A VPN app that runs a Weft node on an iPhone or iPad, with what the Android
 app has: importing profiles, joining a network with an invite, renewing and
-signing in again, deciding on a network's routes, its notices, and split
+signing in again, deciding on a network's routes and DNS zones, its notices, and split
 DNS. Needs iOS 17 or newer.
 
 **Nobody has run it on a device yet**, and it isn't published: Apple only

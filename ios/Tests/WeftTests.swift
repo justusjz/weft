@@ -103,7 +103,7 @@ final class WeftTests: XCTestCase {
         XCTAssertFalse(one.enrolled)
         XCTAssertEqual(try profiles.read(one.id), text)
         XCTAssertNil(try profiles.state(one.id))
-        XCTAssertEqual(profiles.offeredRoutes(one.id), [])
+        XCTAssertEqual(profiles.offers(one.id), [])
         XCTAssertEqual(try profiles.inspect(two.id).addresses.last, "10.42.0.2/24")
 
         // the first is selected, until the user chooses
@@ -166,12 +166,12 @@ final class WeftTests: XCTestCase {
         XCTAssertNil(Packets(999))
     }
 
-    func testDefaultProfileAndRoutes() throws {
+    func testDefaultProfileAndDecisions() throws {
         XCTAssertTrue(try Weft.defaultProfile().contains("enrollment = \"state\""))
-        let accepted = try Weft.decideRoutes(nil, prefixes: ["192.168.1.0/24", "fd01::/64"], accept: true)
-        let both = try Weft.decideRoutes(accepted, prefixes: ["fd01::/64"], accept: false)
+        let accepted = try Weft.decide(nil, names: ["192.168.1.0/24", "fd01::/64", "internal"], accept: true)
+        let both = try Weft.decide(accepted, names: ["internal"], accept: false)
         XCTAssertNotEqual(accepted, both)
-        XCTAssertThrowsError(try Weft.decideRoutes("nonsense", prefixes: ["fd01::/64"], accept: true))
+        XCTAssertThrowsError(try Weft.decide("nonsense", names: ["fd01::/64"], accept: true))
     }
 
     /// The app and its extension talk to each other in JSON.
@@ -180,12 +180,11 @@ final class WeftTests: XCTestCase {
         guard case .reauthCode("id", "ABC") = try JSONDecoder().decode(Request.self, from: request) else {
             return XCTFail("\(String(decoding: request, as: UTF8.self))")
         }
-        let status = #"{"zones":[{"zones":["a"],"servers":[{"address":"10.0.0.1:53","overlay":true}],"fallback":true}],"left_out":[{"zones":["b"],"reason":"r"}],"counters":{"queries":3}}"#
+        let status = #"{"zones":[{"zones":["a"],"servers":[{"address":"10.0.0.1:53","overlay":true}],"fallback":true}],"counters":{"queries":3}}"#
         let dns = try JSONDecoder().decode(DNSStatus.self, from: Data(status.utf8))
         let answer = try JSONEncoder().encode(Answer(refreshed: .tooSoon, dns: dns))
         let decoded = try JSONDecoder().decode(Answer.self, from: answer)
         XCTAssertEqual(decoded.dns, dns)
-        XCTAssertEqual(decoded.dns?.leftOut.first?.reason, "r")
         XCTAssertEqual(decoded.refreshed, .tooSoon)
     }
 

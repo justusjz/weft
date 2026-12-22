@@ -6,8 +6,8 @@
 // Those that say they block belong on a thread of their own.
 //
 // `state` and `routes` are an enrolled profile's state and the user's
-// decisions on its network's routes; both NULL for one that isn't enrolled,
-// `routes` also before the first decision.
+// decisions on its network's routes and DNS zones; both NULL for one that
+// isn't enrolled, `routes` also before the first decision.
 
 #ifndef WEFT_H
 #define WEFT_H
@@ -84,7 +84,7 @@ char *weft_dns_next(int64_t handle);
 // the records as JSON: [{"name", "type", "class", "ttl", "data": [bytes]}].
 void weft_dns_answer(int64_t handle, uint64_t id, int rcode, const char *_Nullable records);
 
-// The zones, the bundle's zones left out, and the counters, as "dns" in `weft
+// The zones, and the counters, as "dns" in `weft
 // status --json`; null without a resolver. Blocks for a moment.
 char *weft_dns_status(int64_t handle);
 
@@ -112,18 +112,21 @@ char *weft_summary(const char *state);
 // The local part of an enrolled profile.
 char *weft_default_profile(void);
 
-// The routes the network offers, and what became of them: [{"prefix", "via",
-// "state": "accepted", "rejected", "undecided" or "left_out", "public",
-// "reason"}].
-char *weft_offered_routes(const char *profile, const char *_Nullable state,
-                          const char *_Nullable routes);
+// The routes and DNS zones the network offers, what its segments carry, and
+// what became of it:
+// {"routes": [{"prefix", "via", "state", "public", "reason"}], "zones":
+// [{"zone", "servers", "state", "public", "reason"}], "segments":
+// [{"segment", "destination", "state", "reason"}]}, with the "state"
+// "accepted", "rejected", "undecided" or "left_out".
+char *weft_offers(const char *profile, const char *_Nullable state, const char *_Nullable routes);
 
-// The decisions `routes`, with the routes to `prefixes` (one per line)
-// accepted, or rejected.
-char *weft_decide_routes(const char *_Nullable routes, const char *prefixes, bool accept);
+// The decisions `routes`, with `names` (routes' prefixes, zones and
+// <segment>=<destination>, one per line) accepted, or rejected.
+char *weft_decide(const char *_Nullable routes, const char *names, bool accept);
 
 // The decisions (`routes`) of a profile that enrolled as a machine: only with
-// these does it take the server's firewall rules, and routes without asking.
+// these does it take the server's firewall rules, and routes and
+// zones without asking.
 char *weft_machine_decisions(void);
 
 // Runs the enrollment thread alone: its handle. Never while a node runs with

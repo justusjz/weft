@@ -44,7 +44,7 @@ class WeftVpnService : VpnService() {
         val iface: Interface,
         val enrolled: Boolean,
         var notAfter: Long,
-        /** The routes its network offers that the user hasn't decided on: told once about new ones. */
+        /** What its network offers that the user hasn't decided on: told once about new ones. */
         var undecided: Set<String>,
     )
 
@@ -169,7 +169,7 @@ class WeftVpnService : VpnService() {
             builder.allowFamily(OsConstants.AF_INET).allowFamily(OsConstants.AF_INET6)
             val tun = builder.establish() ?: throw IllegalStateException("the VPN isn't allowed (anymore)")
             val handle = Weft.start(profile, state, routes, tun.detachFd(), dns)
-            running = Running(handle, id, name, iface, state != null, notAfter, undecided(profiles, id))
+            running = Running(handle, id, name, iface, state != null, notAfter, profiles.undecided(id))
             ending += 1
             if (state != null) {
                 ending += 1
@@ -267,9 +267,9 @@ class WeftVpnService : VpnService() {
             Notifications.signedIn(this)
         }
         val profiles = Profiles(this)
-        val undecided = undecided(profiles, current.profile)
+        val undecided = profiles.undecided(current.profile)
         if (!current.undecided.containsAll(undecided)) {
-            Notifications.routes(this, current.name)
+            Notifications.offers(this, current.name)
         }
         current.undecided = undecided
         val iface = runCatching {
@@ -281,9 +281,6 @@ class WeftVpnService : VpnService() {
             stopAll()
         }
     }
-
-    private fun undecided(profiles: Profiles, id: String): Set<String> =
-        profiles.offeredRoutes(id).filter { it.state == OfferedRoute.UNDECIDED }.map { it.prefix }.toSet()
 
     /** Signs in again (asked by the app): through the running node, or the enrollment thread alone. */
     private fun reauth(id: String) {

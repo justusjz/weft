@@ -12,7 +12,7 @@ enum Request: Codable {
     /// The resolver's status: `Answer.dns`, without if there is no resolver.
     case dnsStatus(profile: String)
     /// Start the node anew, with the selected profile as it is now (another
-    /// one, or new decisions on its routes): an empty answer, right away.
+    /// one, or new decisions on what its network offers): an empty answer, right away.
     case reconnect
 }
 

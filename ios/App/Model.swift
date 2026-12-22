@@ -22,14 +22,14 @@ struct Invite: Identifiable {
 enum Sheet: Identifiable {
     case join(Invite)
     case details(Profile)
-    case routes(Profile)
+    case offers(Profile)
     case signIn(Profile)
 
     var id: String {
         switch self {
         case .join(let invite): "join \(invite.id)"
         case .details(let profile): "details \(profile.id)"
-        case .routes(let profile): "routes \(profile.id)"
+        case .offers(let profile): "offers \(profile.id)"
         case .signIn(let profile): "sign in \(profile.id)"
         }
     }
@@ -44,15 +44,15 @@ final class Model {
     private(set) var selected: String?
     /// The profiles whose user has to sign in again.
     private(set) var reauthNeeded: Set<String> = []
-    /// Those with routes to decide on.
-    private(set) var routesToReview: Set<String> = []
+    /// Those whose networks offer something to decide on.
+    private(set) var offersToReview: Set<String> = []
     private(set) var status: NEVPNStatus = .invalid
     private(set) var onDemand = false
     private(set) var report = Report()
     /// Why Weft ended the app or the extension, not yet seen.
     private(set) var crashes: [Crash] = []
     /// Counted up when a profile's files may have changed (notices, signing
-    /// in, routes): views that read them look again.
+    /// in, decisions): views that read them look again.
     private(set) var changes = 0
 
     /// Something to tell the user, e.g. why an import failed.
@@ -92,7 +92,7 @@ final class Model {
         selected = profiles?.selected()
         let enrolled = list.filter(\.enrolled).map(\.id)
         reauthNeeded = Set(enrolled.filter { profiles?.reauth($0) ?? false })
-        routesToReview = Set(enrolled.filter { !(profiles?.undecidedRoutes($0).isEmpty ?? true) })
+        offersToReview = Set(enrolled.filter { !(profiles?.undecided($0).isEmpty ?? true) })
         status = tunnel.status
         onDemand = tunnel.onDemand
         report = Report.read()

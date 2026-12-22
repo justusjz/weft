@@ -19,7 +19,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         var interface: Interface
         /// Until when the certificate is valid; 0 if not enrolled.
         var notAfter: UInt64
-        /// The routes its network offers that the user hasn't decided on:
+        /// What its network offers that the user hasn't decided on:
         /// told once about new ones.
         var undecided: Set<String>
         let watcher: NetworkWatcher
@@ -158,7 +158,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         let watcher = NetworkWatcher(handle: handle, resolvers: resolvers, resolver: resolver, queue: queue)
         running = Running(
             handle: handle, profile: profile, interface: interface,
-            notAfter: notAfter, undecided: profiles.undecidedRoutes(id),
+            notAfter: notAfter, undecided: profiles.undecided(id),
             watcher: watcher)
         if let owner {
             ending += 1
@@ -318,9 +318,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             profiles.setReauth(id, false)
             Notifications.signedIn()
         }
-        let undecided = profiles.undecidedRoutes(id)
+        let undecided = profiles.undecided(id)
         if !undecided.isSubset(of: current.undecided) {
-            Notifications.routes(current.profile.name)
+            Notifications.offers(current.profile.name)
         }
         current.undecided = undecided
         let interface = try? profiles.inspect(id)

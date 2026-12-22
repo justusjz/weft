@@ -203,9 +203,12 @@ fn enrolls() {
 
         let profile = result(weft_default_profile()).unwrap();
         let profile = c(profile.as_str().unwrap());
-        let offered = weft_offered_routes(profile.as_ptr(), state.as_ptr(), ptr::null());
-        assert_eq!(result(offered), Ok(Value::Array(vec![])));
-        let decided = weft_decide_routes(ptr::null(), c"192.168.1.0/24\n".as_ptr(), true);
+        let offered = weft_offers(profile.as_ptr(), state.as_ptr(), ptr::null());
+        assert_eq!(
+            result(offered),
+            Ok(serde_json::json!({"routes": [], "zones": [], "segments": []}))
+        );
+        let decided = weft_decide(ptr::null(), c"192.168.1.0/24\ninternal\n".as_ptr(), true);
         let decided = c(result(decided).unwrap().as_str().unwrap());
         let interface = weft_inspect(profile.as_ptr(), state.as_ptr(), decided.as_ptr());
         assert_eq!(result(interface).unwrap()["name"], summary["name"]);

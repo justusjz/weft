@@ -194,30 +194,31 @@ final class Profiles: @unchecked Sendable {
         Changes.post()
     }
 
-    /// The user's decisions on the network's routes; nil before the first.
+    /// The user's decisions on what the network offers; nil before the first.
     func routes(_ id: String) throws -> String? {
         exists(id, "routes") ? try open(id, "routes") : nil
     }
 
-    /// The routes an enrolled profile's network offers, and what became of
-    /// them; empty for one that isn't enrolled, or can't be read.
-    func offeredRoutes(_ id: String) -> [OfferedRoute] {
+    /// The routes and DNS zones an enrolled profile's network offers, and
+    /// what became of them; empty for one that isn't enrolled, or can't be
+    /// read.
+    func offers(_ id: String) -> [Offer] {
         do {
             guard let state = try state(id) else { return [] }
-            return try Weft.offeredRoutes(profile: read(id), state: state, routes: routes(id))
+            return try Weft.offers(profile: read(id), state: state, routes: routes(id))
         } catch {
-            Log.error("can't read a profile's routes: \(error.localizedDescription)")
+            Log.error("can't read what a profile's network offers: \(error.localizedDescription)")
             return []
         }
     }
 
-    func undecidedRoutes(_ id: String) -> Set<String> {
-        Set(offeredRoutes(id).filter { $0.state == .undecided }.map(\.prefix))
+    func undecided(_ id: String) -> Set<String> {
+        Set(offers(id).filter { $0.state == .undecided }.map(\.name))
     }
 
-    /// Accepts (or rejects) the routes to `prefixes` from now on.
-    func decideRoutes(_ id: String, _ prefixes: [String], accept: Bool) throws {
-        try seal(id, "routes", Weft.decideRoutes(routes(id), prefixes: prefixes, accept: accept))
+    /// Accepts (or rejects) `names` (see `Offer.name`) from now on.
+    func decide(_ id: String, _ names: [String], accept: Bool) throws {
+        try seal(id, "routes", Weft.decide(routes(id), names: names, accept: accept))
     }
 
     /// What the profile's tunnel needs, as it is now.

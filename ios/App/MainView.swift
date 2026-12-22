@@ -38,7 +38,7 @@ struct MainView: View {
             switch sheet {
             case .join(let invite): JoinView(invite: invite.text)
             case .details(let profile): DetailsView(profile: profile)
-            case .routes(let profile): RoutesView(profile: profile)
+            case .offers(let profile): OffersView(profile: profile)
             case .signIn(let profile): SignInView(profile: profile)
             }
         }
@@ -93,8 +93,8 @@ struct MainView: View {
                 .contentShape(Rectangle())
             }
             .accessibilityAddTraits(profile.id == model.selected ? .isSelected : [])
-            if model.routesToReview.contains(profile.id) {
-                Button("New routes") { model.sheet = .routes(profile) }.font(.footnote)
+            if model.offersToReview.contains(profile.id) {
+                Button("New routes or names") { model.sheet = .offers(profile) }.font(.footnote)
             }
             menu(profile)
         }
@@ -106,7 +106,7 @@ struct MainView: View {
         Menu {
             if profile.enrolled {
                 Button("Details") { model.sheet = .details(profile) }
-                Button("Routes") { model.sheet = .routes(profile) }
+                Button("Routes and names") { model.sheet = .offers(profile) }
                 Button("Check for updates") { Task { await model.refresh(profile) } }
             }
             Button("Rename") {

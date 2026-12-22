@@ -14,8 +14,8 @@ public class Weft {
     public static native void cancel(long handle);
     public static native Summary summary(String state);
     public static native String defaultProfile();
-    public static native String offeredRoutes(String profile, String state, String routes);
-    public static native String decideRoutes(String routes, String[] prefixes, boolean accept);
+    public static native String offers(String profile, String state, String routes);
+    public static native String decide(String routes, String[] names, boolean accept);
     public static native String machineDecisions();
     public static native long startEnrollment(String profile, String state);
     public static native void stopEnrollment(long handle);

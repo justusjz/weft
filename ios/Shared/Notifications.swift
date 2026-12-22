@@ -2,7 +2,7 @@ import Foundation
 import UserNotifications
 
 /// The notifications about enrollments: notices, signing in again, and new
-/// routes. Shown only if the user allowed the app to.
+/// routes or DNS zones. Shown only if the user allowed the app to.
 enum Notifications {
     static func allow() {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
@@ -24,11 +24,15 @@ enum Notifications {
         show("reauth", title: "Sign in again to stay in \(profile)", text: Texts.reauth)
     }
 
-    /// The network offers new routes, which wait for the user to decide.
-    static func routes(_ profile: String) {
+    /// The network offers new routes or DNS zones, which wait for the user
+    /// to decide.
+    static func offers(_ profile: String) {
         show(
-            "routes", title: "New routes in \(profile)",
-            text: "The network offers new routes. Open Weft to accept or reject them; until then, they aren't used.")
+            "routes", title: "New routes or names in \(profile)",
+            text: """
+                The network offers new routes or names. Open Weft to accept or reject them; until then, they \
+                aren't used.
+                """)
     }
 
     static func signedIn() {

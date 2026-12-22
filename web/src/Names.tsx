@@ -34,7 +34,7 @@ export default function NamesPage() {
   };
   const submit = (event: SubmitEvent) => {
     event.preventDefault();
-    save(zone(), "Saved. Devices use the zone from when they next ask the server.");
+    save(zone(), "Saved. Devices get the zone when they next ask the server, and use it once their users accept it.");
   };
   const turnOff = () => {
     const sure = confirm("Turn names off? Devices then only reach each other by address.");
@@ -53,7 +53,8 @@ export default function NamesPage() {
         shows and changes them. The server's lighthouse answers for the devices connected to it.
       </p>
       <p class="muted">
-        So far only the Android and iOS apps look names up. They can reach any device by its name.
+        So far only the Android and iOS apps look names up, once their users accept the zone. They can
+        reach any device by its name.
       </p>
       <Show when={status() && status()!.lighthouse === null}>
         <p class="notice error">

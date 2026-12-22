@@ -1197,10 +1197,8 @@ impl<'n, 'a> Control<'n, 'a> {
         self.handle_timeouts(Instant::now());
     }
 
-    /// Apply a new configuration. Settings that need a restart (the
-    /// largest ciphertext, from the MTU) are ignored.
-    /// The enrollment from now on: routes the network offers, and what its
-    /// segments carry, that wait for the user's decision, and weren't
+    /// The enrollment from now on: routes and DNS zones the network offers,
+    /// and what its segments carry, that wait for the user's decision, and weren't
     /// waiting before, are logged once.
     fn set_enrollment(&mut self, enrollment: Option<EnrollmentStatus>) {
         use crate::controlplane::status::RouteState;
@@ -1216,6 +1214,13 @@ impl<'n, 'a> Control<'n, 'a> {
             segments
                 .filter(|s| s.state == RouteState::Undecided)
                 .map(|s| format!("{}={}", s.segment, s.destination))
+                .collect()
+        };
+        let zones = |e: &Option<EnrollmentStatus>| -> Vec<String> {
+            let zones = e.iter().flat_map(|e| &e.zones);
+            zones
+                .filter(|z| z.state == RouteState::Undecided)
+                .map(|z| z.zone.clone())
                 .collect()
         };
         let how = match cfg!(any(target_os = "android", target_os = "ios")) {
@@ -1234,6 +1239,14 @@ impl<'n, 'a> Control<'n, 'a> {
                  part in until it's accepted: {how}"
             );
         }
+        let waiting = new(zones(&enrollment), zones(&self.enrollment));
+        if !waiting.is_empty() {
+            log::info!(
+                zones = waiting.join(",").as_str();
+                "the network has DNS servers for zones this device doesn't use until they're \
+                 accepted: {how}"
+            );
+        }
         let new = new(routes(&enrollment), routes(&self.enrollment));
         if !new.is_empty() {
             log::info!(
@@ -1244,6 +1257,8 @@ impl<'n, 'a> Control<'n, 'a> {
         self.enrollment = enrollment;
     }
 
+    /// Apply a new configuration. Settings that need a restart (the
+    /// largest ciphertext, from the MTU) are ignored.
     pub fn reload(&mut self, reload: Reload, now: Instant) {
         let Reload { identity, settings } = reload;
         let Settings {

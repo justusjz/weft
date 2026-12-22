@@ -34,7 +34,7 @@ data class Notice(val id: Long, val time: Long, val text: String)
  * and the enrollment's state (`$id.state`, holding the key), which only
  * the VPN service changes (its enrollment threads). Its notices, whether
  * the user has to sign in again, and the user's decisions on its network's
- * routes, and whether it's a machine (`$id.routes`), are kept beside them.
+ * routes and DNS zones, and whether it's a machine (`$id.routes`), are kept beside them.
  */
 class Profiles(private val context: Context) {
     private val dir = File(context.filesDir, "profiles").apply { mkdirs() }
@@ -106,8 +106,8 @@ class Profiles(private val context: Context) {
     }
 
     /**
-     * The user's decisions on an enrolled profile's routes (see
-     * [Weft.decideRoutes]); null before the first.
+     * The user's decisions on what an enrolled profile's network offers
+     * (see [Weft.decide]); null before the first.
      */
     fun routes(id: String): String? =
         File(dir, "$id.routes").takeIf { it.exists() }?.let { String(decrypt(it.readBytes())) }
@@ -118,17 +118,22 @@ class Profiles(private val context: Context) {
     }
 
     /**
-     * The routes an enrolled profile's network offers, and what became of
-     * them; empty for one that isn't enrolled (or can't be read).
+     * The routes and DNS zones an enrolled profile's network offers, and
+     * what became of them; empty for one that isn't enrolled (or can't be
+     * read).
      */
-    fun offeredRoutes(id: String): List<OfferedRoute> = runCatching {
+    fun offers(id: String): List<Offer> = runCatching {
         val state = state(id) ?: return emptyList()
-        OfferedRoute.parse(Weft.offeredRoutes(read(id), state, routes(id)))
+        Offer.parse(Weft.offers(read(id), state, routes(id)))
     }.getOrDefault(emptyList())
 
-    /** Accepts (or rejects) the routes to [prefixes] from now on. */
-    fun decideRoutes(id: String, prefixes: List<String>, accept: Boolean) {
-        setRoutes(id, Weft.decideRoutes(routes(id), prefixes.toTypedArray(), accept))
+    /** The names of those the user hasn't decided on. */
+    fun undecided(id: String): Set<String> =
+        offers(id).filter { it.state == Offer.UNDECIDED }.map { it.name }.toSet()
+
+    /** Accepts (or rejects) [names] (see [Offer.name]) from now on. */
+    fun decide(id: String, names: List<String>, accept: Boolean) {
+        setRoutes(id, Weft.decide(routes(id), names.toTypedArray(), accept))
     }
 
     /** Whether the enrollment server wants the user to sign in again. */

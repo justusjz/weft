@@ -612,7 +612,7 @@ pub extern "C" fn weft_default_profile() -> *mut c_char {
 /// # Safety
 /// The strings are null or C strings that live for the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn weft_offered_routes(
+pub unsafe extern "C" fn weft_offers(
     profile: *const c_char,
     state: *const c_char,
     routes: *const c_char,
@@ -621,22 +621,22 @@ pub unsafe extern "C" fn weft_offered_routes(
     let (profile, state, routes) = unsafe { (string(profile), optional(state), optional(routes)) };
     answer(
         parse(&profile, state.as_deref(), routes.as_deref())
-            .and_then(|config| serde_json::to_value(&config.offered_routes).map_err(text)),
+            .and_then(|config| serde_json::to_value(enrollment::offers(&config)).map_err(text)),
     )
 }
 
 /// # Safety
 /// The strings are null or C strings that live for the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn weft_decide_routes(
+pub unsafe extern "C" fn weft_decide(
     routes: *const c_char,
-    prefixes: *const c_char,
+    names: *const c_char,
     accept: bool,
 ) -> *mut c_char {
     // SAFETY: C strings, as the caller promises
-    let (routes, prefixes) = unsafe { (optional(routes), string(prefixes)) };
-    let prefixes: Vec<String> = prefixes.lines().map(String::from).collect();
-    answer(enrollment::decide_routes(routes.as_deref(), &prefixes, accept).map(Value::from))
+    let (routes, names) = unsafe { (optional(routes), string(names)) };
+    let names: Vec<String> = names.lines().map(String::from).collect();
+    answer(enrollment::decide(routes.as_deref(), &names, accept).map(Value::from))
 }
 
 #[unsafe(no_mangle)]
