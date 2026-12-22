@@ -33,12 +33,17 @@ impl GatewayTap {
 
     /// If `packet` (a plain IP packet the firewall let in) is for a
     /// network we serve rather than for us: hand it to the proxy, and
-    /// whether it went (`false`: the queue is full, it's dropped). `None`
-    /// if it's ours.
+    /// whether it went (`false`: dropped, since the queue is full or it's
+    /// for another overlay address). `None` if it's ours.
     pub fn take(&self, packet: &[u8], addressing: &Addressing) -> Option<bool> {
         let dst = destination(packet)?;
         if addressing.own.contains(dst) {
             return None;
+        }
+        // a served network that covers the overlay (e.g. a default route):
+        // its addresses are certificates', never reached through us
+        if addressing.in_overlay(dst) {
+            return Some(false);
         }
         let sent = self.packets.try_send(packet.to_vec()).is_ok();
         if sent {
@@ -75,9 +80,13 @@ mod tests {
         let us: IpAddr = "fd00::1".parse().unwrap();
         let addressing = Addressing::new(
             PrefixSet::new([Prefix::host(us)]),
-            PrefixSet::new(["192.168.1.0/24".parse().unwrap()]),
+            PrefixSet::new(["0.0.0.0/0".parse().unwrap()]),
             Default::default(),
-        );
+        )
+        .with_networks(&[
+            "fd00::1/64".parse().unwrap(),
+            "10.42.0.1/24".parse().unwrap(),
+        ]);
         let mut v6 = vec![0x60; 40];
         v6[24..40].copy_from_slice(&"fd00::1".parse::<Ipv6Addr>().unwrap().octets());
         assert_eq!(tap.take(&v6, &addressing), None);
@@ -89,5 +98,13 @@ mod tests {
         // the queue is full
         assert_eq!(tap.take(&v4, &addressing), Some(false));
         assert_eq!(tap.take(&[0x45, 0], &addressing), None);
+        // never to the overlay, though served
+        while rx.try_recv().is_ok() {}
+        let mut overlay = v4.clone();
+        overlay[16..20].copy_from_slice(&[10, 42, 0, 7]);
+        assert_eq!(tap.take(&overlay, &addressing), Some(false));
+        v6[24..40].copy_from_slice(&"fd00::7".parse::<Ipv6Addr>().unwrap().octets());
+        assert_eq!(tap.take(&v6, &addressing), Some(false));
+        assert!(rx.try_recv().is_err());
     }
 }

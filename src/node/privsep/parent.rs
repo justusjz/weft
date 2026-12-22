@@ -6,7 +6,7 @@
 
 use std::{
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::Path,
     process::ExitStatus,
     sync::atomic::{AtomicBool, Ordering},
@@ -409,9 +409,10 @@ impl Gateway {
     }
 
     /// Open a socket for the node's proxy, and send it over. Only to the
-    /// networks it serves: the node may be compromised.
+    /// networks it serves, and never to this machine's loopback (which a
+    /// default route covers): the node may be compromised.
     fn open(&self, link: &Link, id: u64, kind: SocketKind, addr: SocketAddr) -> io::Result<()> {
-        let socket = if self.on && self.served.load().contains_unicast(addr.ip()) {
+        let socket = if self.on && Gateway::allowed(&self.served.load(), addr.ip()) {
             open_socket(kind, addr)
         } else {
             crate::limited!(
@@ -427,6 +428,15 @@ impl Gateway {
             Err(e) => (Err(e.to_string()), Vec::new()),
         };
         link.send(&ToNode::Opened { id, result }, &fds)
+    }
+
+    /// Whether the proxy may reach `ip`: in a served network, a single
+    /// host's, not loopback or unspecified, and no IPv4 address within an
+    /// IPv6 one (a dual-stack socket reaches the IPv4 address).
+    fn allowed(served: &PrefixSet, ip: IpAddr) -> bool {
+        // ::ffff:a.b.c.d and the old ::a.b.c.d (::1 and :: too)
+        let embedded = matches!(ip, IpAddr::V6(v6) if v6.to_ipv4().is_some());
+        !embedded && !ip.is_loopback() && !ip.is_unspecified() && served.contains_unicast(ip)
     }
 }
 
@@ -748,57 +758,67 @@ mod tests {
         let config = |text: &str| {
             crate::node::config::Config::parse(&format!(
                 "listen = \"[::]:4242\"\ncertificate = \"c\"\nkey = \"k\"\nca = [\"ca\"]\n{text}\n\
-                 [[inbound]]\nproto = \"any\"\nlocal_cidrs = [\"127.0.0.0/8\"]\n"
+                 [[inbound]]\nproto = \"any\"\nlocal_cidrs = [\"192.0.2.0/24\", \"127.0.0.0/8\"]\n"
             ))
             .unwrap()
         };
-        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let addr = server.local_addr().unwrap();
-        let gateway = Gateway::new(&config("gateway_proxy = true"));
-        gateway.open(&parent, 1, SocketKind::Udp, addr).unwrap();
-        let (answer, fds) = node.recv::<ToNode>(MAX_TO_NODE).unwrap().unwrap();
-        assert!(matches!(
-            answer,
-            ToNode::Opened {
-                id: 1,
-                result: Ok(())
+        let opened = |id| match node.recv::<ToNode>(MAX_TO_NODE).unwrap().unwrap() {
+            (ToNode::Opened { id: got, result }, fds) => {
+                assert_eq!(got, id);
+                assert_eq!(fds.len(), usize::from(result.is_ok()));
+                result
             }
-        ));
-        let [fd] = <[_; 1]>::try_from(fds).unwrap();
-        let socket = std::net::UdpSocket::from(fd);
-        socket.send(b"hi").unwrap();
-        let mut buf = [0; 2];
-        assert_eq!(
-            server.recv_from(&mut buf).unwrap().1,
-            socket.local_addr().unwrap()
-        );
-        // outside the served networks, or without gateway_proxy: refused
+            _ => panic!("not Opened"),
+        };
+        // a UDP socket connects without asking the network: only a system
+        // without any route to 192.0.2.0/24 refuses it
+        let gateway = Gateway::new(&config("gateway_proxy = true"));
+        let addr: SocketAddr = "192.0.2.1:9".parse().unwrap();
+        gateway.open(&parent, 1, SocketKind::Udp, addr).unwrap();
+        if let Err(e) = opened(1) {
+            assert!(e.contains("unreachable"), "{e}");
+        }
+        // outside the served networks, to loopback though served, or
+        // without gateway_proxy: refused
         for (gateway, to) in [
             (&gateway, "10.0.0.1:53".parse().unwrap()),
+            (&gateway, "127.0.0.1:53".parse().unwrap()),
             (&Gateway::new(&config("")), addr),
         ] {
             gateway.open(&parent, 2, SocketKind::Tcp, to).unwrap();
-            let (answer, fds) = node.recv::<ToNode>(MAX_TO_NODE).unwrap().unwrap();
-            assert!(fds.is_empty());
-            assert!(matches!(
-                answer,
-                ToNode::Opened {
-                    id: 2,
-                    result: Err(_)
-                }
-            ));
+            assert!(opened(2).is_err(), "{to}");
         }
         // the served networks follow reloads
         let none = "listen = \"[::]:4242\"\ncertificate = \"c\"\nkey = \"k\"\nca = [\"ca\"]";
         gateway.reload(&crate::node::config::Config::parse(none).unwrap());
         gateway.open(&parent, 3, SocketKind::Udp, addr).unwrap();
-        let (answer, _) = node.recv::<ToNode>(MAX_TO_NODE).unwrap().unwrap();
-        assert!(matches!(
-            answer,
-            ToNode::Opened {
-                id: 3,
-                result: Err(_)
-            }
-        ));
+        assert!(opened(3).is_err());
+    }
+
+    #[test]
+    fn the_gateway_proxy_never_reaches_loopback() {
+        let served = PrefixSet::new(["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()]);
+        let allowed = |ip: &str| Gateway::allowed(&served, ip.parse().unwrap());
+        for ip in ["192.0.2.1", "2001:db8::1", "fd00::1", "10.1.2.3"] {
+            assert!(allowed(ip), "{ip}");
+        }
+        for ip in [
+            "127.0.0.1",
+            "127.1.2.3",
+            "0.0.0.0",
+            "::1",
+            "::",
+            "::ffff:127.0.0.1",
+            "::ffff:192.0.2.1",
+            "::127.0.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "ff02::1",
+        ] {
+            assert!(!allowed(ip), "{ip}");
+        }
+        let narrow = PrefixSet::new(["192.168.1.0/24".parse().unwrap()]);
+        assert!(Gateway::allowed(&narrow, "192.168.1.7".parse().unwrap()));
+        assert!(!Gateway::allowed(&narrow, "192.168.2.7".parse().unwrap()));
     }
 }

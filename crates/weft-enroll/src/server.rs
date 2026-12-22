@@ -187,13 +187,16 @@ impl Settings {
                     route.prefix.network()
                 ));
             }
-            // overlay addresses belong to certificates, never to a gateway
-            if self.networks.iter().any(|range| {
-                range.network.network().covers(route.prefix)
-                    || route.prefix.covers(range.network.network())
-            }) {
+            // overlay addresses belong to certificates, never to a gateway;
+            // a route may cover them (e.g. a default route): devices send
+            // them to the certificates' owners all the same
+            if self
+                .networks
+                .iter()
+                .any(|range| range.network.network().covers(route.prefix))
+            {
                 return Err(format!(
-                    "routes: {} overlaps the network's own addresses",
+                    "routes: {} is within the network's own addresses",
                     route.prefix
                 ));
             }
@@ -2751,12 +2754,26 @@ mod tests {
         let prefixes: Vec<String> = routes.iter().map(|r| r.prefix.to_string()).collect();
         assert_eq!(prefixes, ["192.168.1.0/24", "2001:db8::/48"]);
         assert!(routes.iter().all(|r| r.via == via));
-        // checked: no host bits, nothing of the overlay's own
-        for bad in ["192.168.1.1/24", "10.0.0.0/16", "fd00::/48"] {
+        // checked: no host bits, nothing within the overlay
+        for bad in [
+            "192.168.1.1/24",
+            "10.0.0.0/24",
+            "10.0.0.128/25",
+            "fd00::/80",
+        ] {
             with_routes.routes = vec![route(bad, &[])];
             assert!(
                 server.set_settings(with_routes.clone()).unwrap().is_err(),
                 "{bad}"
+            );
+        }
+        // covering it is fine: devices send the overlay's own addresses to
+        // their certificates' owners first
+        for good in ["10.0.0.0/16", "fd00::/48", "0.0.0.0/0", "::/0"] {
+            with_routes.routes = vec![route(good, &[])];
+            assert!(
+                server.set_settings(with_routes.clone()).unwrap().is_ok(),
+                "{good}"
             );
         }
     }
