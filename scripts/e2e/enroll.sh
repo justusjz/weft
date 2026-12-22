@@ -201,7 +201,7 @@ unshare -n sleep 1000 &
 BPID=$!
 DEV= DEV2= CPID= LH= SERVER= DNSD=
 # also when a step fails (set -e)
-trap 'kill $DEV $DEV2 $LH $SERVER $DNSD $IDP $PROXY $BPID $CPID 2>/dev/null || true' EXIT
+trap 'kill $DEV $DEV2 $LH $SERVER $DNSD $IDP $PROXY $BPID $CPID $LPID 2>/dev/null || true' EXIT
 sleep 0.2
 inb() { nsenter -t $BPID -n -- "$@"; }
 ip link add va type veth peer name vb
@@ -231,6 +231,7 @@ if [ -n "$SIGNS_IN" ]; then
   sleep 0.5
 fi
 PROXY=
+LPID=
 if [ "$SCENARIO" = proxy ]; then
   python3 -I "$DIR/connect_proxy.py" 10.9.0.1 3128 "$WORK/proxy.log" &
   PROXY=$!
@@ -523,16 +524,26 @@ case $SCENARIO in
       fail "no gateway_proxy for the lighthouse: $(cat server/lighthouse.toml)"
     grep -A3 "^\[\[inbound\]\]" server/lighthouse.toml | grep -q '"10.77.0.0/16"' ||
       fail "the lighthouse doesn't serve the route: $(cat server/lighthouse.toml)"
-    # phone accepted it at enrollment (--yes): a host there (an address of
-    # namespace A, the lighthouse's) answers through the lighthouse's proxy
-    ip link add net77 type dummy; ip addr add 10.77.0.1/16 dev net77; ip link set net77 up
-    python3 -I "$DIR/echo.py" server 7 &
+    # phone accepted it at enrollment (--yes): a host there (in a namespace
+    # of its own, behind namespace A, the lighthouse's: the proxy never
+    # reaches the lighthouse's own addresses) answers through the
+    # lighthouse's proxy
+    unshare -n sleep 1000 &
+    LPID=$!
+    ip link add net77 type veth peer name lan77
+    ip link set lan77 netns $LPID
+    ip addr add 10.77.0.1/16 dev net77; ip link set net77 up
+    nsenter -t $LPID -n -- sh -c 'ip addr add 10.77.0.5/16 dev lan77; ip link set lan77 up'
+    nsenter -t $LPID -n -- python3 -I "$DIR/echo.py" server 7 &
     ECHO=$!
     sleep 0.5
     "$BIN" status $DEVAPI | grep -q "10.77.0.0/16 via fd00::1: used" ||
       fail "the route isn't used: $("$BIN" status $DEVAPI)"
-    inb python3 -I "$DIR/echo.py" tcp 10.77.0.1 7 | grep -q "ok" || fail "no TCP through the route"
-    inb python3 -I "$DIR/echo.py" udp 10.77.0.1 7 | grep -q "ok" || fail "no UDP through the route"
+    inb python3 -I "$DIR/echo.py" tcp 10.77.0.5 7 | grep -q "ok" || fail "no TCP through the route"
+    inb python3 -I "$DIR/echo.py" udp 10.77.0.5 7 | grep -q "ok" || fail "no UDP through the route"
+    # but not to the lighthouse's own address there
+    inb python3 -I "$DIR/echo.py" tcp 10.77.0.1 7 2>/dev/null | grep -q "ok" &&
+      fail "TCP through the route to the lighthouse's machine itself"
     # rejected: gone from the device; accepted again: back
     "$BIN" reject 10.77.0.0/16 $DEVAPI
     inb ip route show | grep -q 10.77.0.0/16 && fail "the rejected route is still on the device"
@@ -540,9 +551,9 @@ case $SCENARIO in
       fail "the route isn't rejected: $("$BIN" status $DEVAPI)"
     "$BIN" accept 10.77.0.0/16 $DEVAPI
     inb ip route show | grep -q 10.77.0.0/16 || fail "the accepted route isn't on the device"
-    inb python3 -I "$DIR/echo.py" tcp 10.77.0.1 7 | grep -q "ok" ||
+    inb python3 -I "$DIR/echo.py" tcp 10.77.0.5 7 | grep -q "ok" ||
       fail "no TCP through the route accepted again"
-    kill $ECHO
+    kill $ECHO $LPID
     # another route, from the web interface: the lighthouse serves it at once
     CSRF=$(curl -s --cacert tls-ca.pem -H "Cookie: $COOKIE" "$ORIGIN/admin/api/session" |
       sed 's/.*"csrf":"\([^"]*\)".*/\1/')
