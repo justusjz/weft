@@ -330,3 +330,21 @@ div.stack {
   flex-direction: column;
   gap: 1.2em;
 }
+
+.hostnames {
+  font-size: 0.9em;
+  margin-top: 0.2em;
+}
+
+.hostnames button.small {
+  font-size: 1em;
+  margin-left: 0;
+}
+
+form.names-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4em;
+  margin-top: 0.4em;
+  max-width: 20em;
+}

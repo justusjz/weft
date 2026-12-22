@@ -1,5 +1,6 @@
-import { Show, createSignal } from "solid-js";
-import { post } from "./api";
+import { Show, createResource, createSignal } from "solid-js";
+import { get, post } from "./api";
+import { isHostname } from "./hostnames";
 import Qr, { joinLink } from "./Qr";
 import { onLink } from "./router";
 
@@ -19,6 +20,10 @@ const list = (text: string) =>
 // An invite with a new enrollment code: for one device, which gets the
 // name and groups given here.
 export default function Invite() {
+  // the zone of the names in DNS, if there are any
+  const [names] = createResource(() =>
+    get<{ zone: string | null }>("names").catch(() => ({ zone: null })),
+  );
   const [name, setName] = createSignal("");
   const [groups, setGroups] = createSignal("");
   const [addresses, setAddresses] = createSignal("");
@@ -83,6 +88,26 @@ export default function Invite() {
                 value={name()}
                 onInput={(e) => setName(e.currentTarget.value)}
               />
+              <Show when={names()?.zone}>
+                {(zone) => (
+                  <Show
+                    when={name() === "" || isHostname(name())}
+                    fallback={
+                      <small class="error">
+                        Only letters, digits and hyphens (not at the start or end): it's the
+                        device's name in DNS, too.
+                      </small>
+                    }
+                  >
+                    <small>
+                      Its name in DNS:{" "}
+                      <span class="mono">
+                        {name().toLowerCase() || "alice-laptop"}.{zone()}
+                      </span>
+                    </small>
+                  </Show>
+                )}
+              </Show>
             </label>
             <label>
               <span>Groups</span>

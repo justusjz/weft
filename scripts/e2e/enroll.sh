@@ -641,6 +641,32 @@ case $SCENARIO in
     for i in $(seq 1 30); do [ "$(starts)" -ge 2 ] && break; sleep 1; done
     [ "$(starts)" -ge 2 ] || fail "the lighthouse didn't restart: $(tail -5 server.log)"
     names "after the lighthouse's restart"
+    # a further name, from the web interface: laptop has it once it renewed
+    api() {
+      curl -s --cacert tls-ca.pem -H "Cookie: $COOKIE" -H "Origin: $ORIGIN" -H "X-CSRF-Token: $CSRF" \
+        -H "Content-Type: application/json" --data "$2" "$ORIGIN/admin/api/$1"
+    }
+    resolves() {
+      for i in $(seq 1 90); do
+        GOT=$(inb python3 -I "$DIR/dnsq.py" --aaaa fd00::1 "$1" || true)
+        [ "$GOT" = "$2" ] && return
+        sleep 1
+      done
+      fail "$1 is \"$GOT\", not \"$2\""
+    }
+    LAPTOP=$("$SERVER_BIN" devices | awk '/laptop/ {print $1}')
+    api devices/hostnames "{\"id\": \"$LAPTOP\", \"hostnames\": [\"phone\"]}" |
+      grep -q "phone is a device's own name" || fail "laptop could be called phone"
+    [ "$(api devices/hostnames "{\"id\": \"$LAPTOP\", \"hostnames\": [\"Files\"]}")" = "{}" ] ||
+      fail "a further name for laptop"
+    resolves files.internal fd00::3
+    # another zone, then none: the lighthouse reloads, then restarts
+    [ "$(api names '{"zone": "home.arpa"}')" = "{}" ] || fail "changing the zone"
+    resolves files.home.arpa fd00::3
+    resolves files.internal REFUSED
+    [ "$(api names '{"zone": null}')" = "{}" ] || fail "turning names off"
+    for i in $(seq 1 10); do grep -q "dns.serve" server/lighthouse.toml || break; sleep 1; done
+    grep -q "dns.serve" server/lighthouse.toml && fail "the lighthouse still serves names"
     ;;
   remove)
     ID=$("$SERVER_BIN" devices | awk '{print $1}')

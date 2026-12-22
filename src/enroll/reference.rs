@@ -433,9 +433,12 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
                     })?;
                     sign_in.configure(oidc, false);
                 }
-                // new routes: in bundles from now on, and the lighthouse
-                // serves them (it's updated below)
-                if path == "/admin/api/routes" && request.method == "POST" && response.status == 200 {
+                // new routes, or another zone for the names: in bundles from
+                // now on, and the lighthouse serves them (it's updated below)
+                if ["/admin/api/routes", "/admin/api/names"].contains(&path)
+                    && request.method == "POST"
+                    && response.status == 200
+                {
                     let stored = server.transaction(|_, tx| {
                         settings::load(tx).map_err(crate::enroll::store::StoreError::new)
                     })?;
@@ -443,7 +446,7 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
                         network.url.clone_from(&url);
                         match server.set_settings(network.settings(ca)?)? {
                             Ok(()) => {}
-                            Err(e) => log::warn!(error = e.as_str(); "the new routes can't be used"),
+                            Err(e) => log::warn!(error = e.as_str(); "the new settings can't be used"),
                         }
                     }
                 }

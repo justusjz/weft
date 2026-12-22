@@ -78,6 +78,17 @@ pub trait Network {
         who: &str,
         now: u64,
     ) -> Result<std::result::Result<(), String>>;
+    /// The zone of the devices' hostnames, if they have any.
+    fn hostname_zone(&self) -> Option<String>;
+    /// Give a device `names` in DNS besides its own (by `who`); Err with
+    /// what's wrong.
+    fn set_hostnames(
+        &mut self,
+        id: DeviceId,
+        names: Vec<String>,
+        who: &str,
+        now: u64,
+    ) -> Result<std::result::Result<(), String>>;
     /// Log `text`, and put it into the audit log.
     fn note(&mut self, now: u64, text: String) -> Result<()>;
 }
@@ -169,6 +180,28 @@ impl<D: Directory> Network for Server<D> {
             Ok(groups) => Server::set_groups(self, id, groups, who, now),
             Err(e) => Ok(Err(e)),
         }
+    }
+
+    fn hostname_zone(&self) -> Option<String> {
+        self.settings().hostname_zone.clone()
+    }
+
+    fn set_hostnames(
+        &mut self,
+        id: DeviceId,
+        names: Vec<String>,
+        who: &str,
+        now: u64,
+    ) -> Result<std::result::Result<(), String>> {
+        // DNS doesn't tell upper from lower case
+        let mut names: Vec<String> = names
+            .iter()
+            .map(|n| n.trim().to_ascii_lowercase())
+            .filter(|n| !n.is_empty())
+            .collect();
+        names.sort();
+        names.dedup();
+        Server::set_hostnames(self, id, names, who, now)
     }
 }
 
@@ -624,6 +657,8 @@ fn api(db: &mut impl Db, site: &Site, request: &Request, path: &str, now: u64) -
         ("sign-in", true) => set_sign_in(db, &session, request, now)?,
         ("routes", false) => routes(db)?,
         ("routes", true) => set_routes(db, &session, request, now)?,
+        ("names", false) => names(db)?,
+        ("names", true) => set_names(db, &session, request, now)?,
         _ => match db.network() {
             None => api_error(409, "the network isn't set up yet"),
             Some(network) => manage(network, &session, request, path, post, now)?,
@@ -847,19 +882,7 @@ fn set_routes(
             groups,
         });
     }
-    let done = db.tx(|tx| {
-        let Some((mut network, ca, _)) = settings::load(tx).map_err(StoreError::new)? else {
-            return Ok(Err("the network isn't set up yet".to_owned()));
-        };
-        network.routes.clone_from(&routes);
-        // checked as the server will: host bits, the overlay, how many
-        if let Err(e) = network.settings(ca.clone()) {
-            return Ok(Err(e.to_string()));
-        }
-        settings::store_settings(tx, &network, &ca).map_err(StoreError::new)?;
-        Ok(Ok(()))
-    })?;
-    if let Err(e) = done {
+    if let Err(e) = change_settings(db, |network| network.routes.clone_from(&routes))? {
         return Ok(api_error(400, &e));
     }
     let list: Vec<String> = routes
@@ -872,6 +895,75 @@ fn set_routes(
     let text = match list.is_empty() {
         true => format!("{} removed the routes", session.name),
         false => format!("{} set the routes: {}", session.name, list.join("; ")),
+    };
+    db.note(now, text)?;
+    Ok(json(200, &serde_json::json!({})))
+}
+
+/// Store the network's settings with `change` applied, if they'll do:
+/// checked as the server will. Err with what's wrong. The server takes them
+/// once the request is answered (see `reference::run`).
+fn change_settings(
+    db: &mut impl Db,
+    change: impl Fn(&mut settings::NetworkSettings),
+) -> Result<std::result::Result<(), String>> {
+    db.tx(|tx| {
+        let Some((mut network, ca, _)) = settings::load(tx).map_err(StoreError::new)? else {
+            return Ok(Err("the network isn't set up yet".to_owned()));
+        };
+        change(&mut network);
+        if let Err(e) = network.settings(ca.clone()) {
+            return Ok(Err(e.to_string()));
+        }
+        settings::store_settings(tx, &network, &ca).map_err(StoreError::new)?;
+        Ok(Ok(()))
+    })
+}
+
+/// The zone of the devices' names in DNS (`[dns] zone`): null if they have
+/// none.
+fn names(db: &mut impl Db) -> Result<Response> {
+    let Some((network, _, _)) = db.tx(|tx| settings::load(tx).map_err(StoreError::new))? else {
+        return Ok(api_error(409, "the network isn't set up yet"));
+    };
+    let zone = Some(network.dns.zone).filter(|z| !z.is_empty());
+    Ok(json(200, &serde_json::json!({ "zone": zone })))
+}
+
+/// Set the zone of the devices' names; null turns names off.
+fn set_names(
+    db: &mut impl Db,
+    session: &AdminSession,
+    request: &Request,
+    now: u64,
+) -> Result<Response> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Names {
+        zone: Option<String>,
+    }
+    let Ok(new) = serde_json::from_slice::<Names>(&request.body) else {
+        return Ok(api_error(400, "malformed request"));
+    };
+    let zone = match new.zone {
+        None => String::new(),
+        Some(zone) => {
+            let zone = zone.trim().trim_matches('.').to_ascii_lowercase();
+            if zone.is_empty() {
+                return Ok(api_error(400, "the zone is missing"));
+            }
+            zone
+        }
+    };
+    if let Err(e) = change_settings(db, |network| network.dns.zone.clone_from(&zone))? {
+        return Ok(api_error(400, &e));
+    }
+    let text = match zone.is_empty() {
+        true => format!("{} turned the devices' names in DNS off", session.name),
+        false => format!(
+            "{} set the zone of the devices' names: {zone}",
+            session.name
+        ),
     };
     db.note(now, text)?;
     Ok(json(200, &serde_json::json!({})))
@@ -899,6 +991,7 @@ fn manage(
                         "user": d.user,
                         "addresses": d.addresses.iter().map(ToString::to_string).collect::<Vec<_>>(),
                         "groups": d.groups,
+                        "hostnames": d.hostnames,
                         "not_after": d.not_after,
                         "renewed_at": d.renewed_at,
                         "removed": d.removed,
@@ -906,7 +999,11 @@ fn manage(
                     })
                 })
                 .collect();
-            json(200, &serde_json::json!({ "devices": devices, "now": now }))
+            let zone = network.hostname_zone();
+            json(
+                200,
+                &serde_json::json!({ "devices": devices, "now": now, "zone": zone }),
+            )
         }
         ("devices/remove", true) => {
             #[derive(serde::Deserialize)]
@@ -952,6 +1049,27 @@ fn manage(
                 return Ok(api_error(400, "malformed request"));
             };
             match network.set_groups(id, groups, &session.name, now)? {
+                Ok(()) => json(200, &serde_json::json!({})),
+                Err(e) => api_error(409, &e),
+            }
+        }
+        ("devices/hostnames", true) => {
+            #[derive(serde::Deserialize)]
+            struct Hostnames {
+                id: String,
+                /// Besides the device's own name.
+                hostnames: Vec<String>,
+            }
+            let Some((id, hostnames)) = serde_json::from_slice::<Hostnames>(&request.body)
+                .ok()
+                .and_then(|h| {
+                    let id = crate::enroll::message::parse_hex_bytes(&h.id)?;
+                    Some((DeviceId::try_from(id.as_slice()).ok()?, h.hostnames))
+                })
+            else {
+                return Ok(api_error(400, "malformed request"));
+            };
+            match network.set_hostnames(id, hostnames, &session.name, now)? {
                 Ok(()) => json(200, &serde_json::json!({})),
                 Err(e) => api_error(409, &e),
             }
@@ -1704,6 +1822,55 @@ mod tests {
             entries[0]["text"],
             "alice made an enrollment code for phone"
         );
+    }
+
+    #[test]
+    fn sets_the_zone_of_the_names() {
+        let mut store = Store::memory();
+        let site = Site {
+            url: Some(URL),
+            secure: true,
+            status: None,
+            sign_in: None,
+        };
+        let (cookie, csrf) = sign_in(&mut store, &site, 1000);
+        let post = |store: &mut Store, path: &str, body: serde_json::Value| {
+            handle(
+                store,
+                &site,
+                &api_post(path, &body.to_string(), &cookie, &csrf),
+                1002,
+            )
+            .status
+        };
+        let zone = |store: &mut Store| {
+            let request = request("GET", "/admin/api/names", "", Some(&cookie));
+            body(&handle(store, &site, &request, 1003))["zone"].clone()
+        };
+        let setup = serde_json::json!({ "name": "net", "networks": ["fd00::/64"] });
+        assert_eq!(post(&mut store, "setup", setup), 200);
+        assert_eq!(zone(&mut store), "internal");
+        for bad in [
+            serde_json::json!({ "zone": " . " }),
+            serde_json::json!({ "zone": "my home" }),
+            serde_json::json!({ "zone": 1 }),
+            serde_json::json!({ "zone": "home", "x": 1 }),
+        ] {
+            assert_eq!(post(&mut store, "names", bad.clone()), 400, "{bad}");
+        }
+        assert_eq!(zone(&mut store), "internal");
+        for (new, stored) in [
+            (
+                serde_json::json!(" Home.Arpa. "),
+                serde_json::json!("home.arpa"),
+            ),
+            (serde_json::Value::Null, serde_json::Value::Null),
+            (serde_json::json!("internal"), serde_json::json!("internal")),
+        ] {
+            let request = serde_json::json!({ "zone": new });
+            assert_eq!(post(&mut store, "names", request), 200);
+            assert_eq!(zone(&mut store), stored);
+        }
     }
 
     fn code_json(name: &str, valid_for: u64) -> String {

@@ -1,5 +1,6 @@
 import { For, Show, createResource, createSignal } from "solid-js";
 import { get, post } from "./api";
+import { isHostname } from "./hostnames";
 import { onLink } from "./router";
 import { dateTime, relative } from "./time";
 
@@ -10,6 +11,8 @@ interface Device {
   user: string | null;
   addresses: string[];
   groups: string[];
+  // in DNS, without the zone: its own name's first
+  hostnames: string[];
   not_after: number;
   renewed_at: number | null;
   removed: boolean;
@@ -19,16 +22,26 @@ interface Device {
 interface Devices {
   devices: Device[];
   now: number;
+  // of the names in DNS; null: there are none
+  zone: string | null;
 }
+
+const list = (text: string) =>
+  text
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s !== "");
 
 export default function DevicesPage() {
   const [data, { refetch }] = createResource(() => get<Devices>("devices"));
   const [showRemoved, setShowRemoved] = createSignal(false);
   const [error, setError] = createSignal("");
   const [notice, setNotice] = createSignal("");
-  // the device whose groups are being edited, and the text
-  const [editing, setEditing] = createSignal<string | null>(null);
-  const [groupsText, setGroupsText] = createSignal("");
+  // the device whose groups or names are being edited, and the text
+  const [editing, setEditing] = createSignal<{ id: string; what: "groups" | "names" } | null>(
+    null,
+  );
+  const [text, setText] = createSignal("");
 
   const shown = () =>
     (data()?.devices ?? [])
@@ -50,30 +63,58 @@ export default function DevicesPage() {
     refetch();
   };
 
-  const edit = (device: Device) => {
-    setEditing(device.id);
-    setGroupsText(device.groups.join(", "));
+  const edit = (device: Device, what: "groups" | "names") => {
+    setEditing({ id: device.id, what });
+    setText((what === "groups" ? device.groups : further(device)).join(", "));
     setError("");
   };
+  const isEditing = (device: Device, what: "groups" | "names") =>
+    editing()?.id === device.id && editing()?.what === what;
 
-  const saveGroups = async (device: Device) => {
+  const save = async (path: string, body: unknown, done: string) => {
     setError("");
-    const groups = groupsText()
-      .split(",")
-      .map((g) => g.trim())
-      .filter((g) => g !== "");
     try {
-      await post("devices/groups", { id: device.id, groups });
+      await post(path, body);
       setEditing(null);
-      setNotice(
-        `${device.name} gets its new groups when it next asks the server, within the poll ` +
-          "interval (an hour by default). Its current certificate, with the old groups, is " +
-          "blocked one poll interval from now.",
-      );
+      setNotice(done);
       refetch();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
+  };
+
+  const saveGroups = (device: Device) =>
+    save(
+      "devices/groups",
+      { id: device.id, groups: list(text()) },
+      `${device.name} gets its new groups when it next asks the server, within the poll ` +
+        "interval (an hour by default). Its current certificate, with the old groups, is " +
+        "blocked one poll interval from now.",
+    );
+
+  const saveNames = (device: Device) => {
+    const hostnames = list(text()).map((n) => n.toLowerCase());
+    const lost = further(device).some((n) => !hostnames.includes(n));
+    save(
+      "devices/hostnames",
+      { id: device.id, hostnames },
+      `${device.name} gets its new names when it next asks the server, within the poll ` +
+        "interval (an hour by default)." +
+        (lost
+          ? " Its current certificate, with the old names, is blocked one poll interval from now."
+          : ""),
+    );
+  };
+
+  const own = (device: Device) => device.name.toLowerCase();
+  // the names an admin gave it, besides its own
+  const further = (device: Device) => device.hostnames.filter((n) => n !== own(device));
+  // why its own name isn't in DNS, if so
+  const unnamed = (device: Device) => {
+    if (device.removed || device.hostnames.length > 0) return "";
+    return isHostname(device.name)
+      ? "No name in DNS: another device has the same."
+      : "No name in DNS: only letters, digits and hyphens work there.";
   };
 
   // groups come from the identity provider for users' devices
@@ -125,13 +166,73 @@ export default function DevicesPage() {
                         {device.managed ? "the server's lighthouse" : device.platform}
                         {device.user ? ` · ${device.user}` : ""}
                       </small>
+                      <Show when={data()!.zone !== null && !device.removed}>
+                        <Show
+                          when={isEditing(device, "names")}
+                          fallback={
+                            <div class="hostnames">
+                              <For each={device.hostnames}>
+                                {(name) => (
+                                  <div class="mono">
+                                    {name}
+                                    <span class="muted">.{data()!.zone}</span>
+                                  </div>
+                                )}
+                              </For>
+                              <Show when={unnamed(device)}>
+                                <small>{unnamed(device)} </small>
+                              </Show>
+                              <Show when={!device.managed}>
+                                <button class="link small" onClick={() => edit(device, "names")}>
+                                  {device.hostnames.length === 0
+                                    ? "Give it one"
+                                    : further(device).length === 0
+                                      ? "Add a name"
+                                      : "Edit names"}
+                                </button>
+                              </Show>
+                            </div>
+                          }
+                        >
+                          <form
+                            class="names-edit"
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              saveNames(device);
+                            }}
+                          >
+                            <input
+                              value={text()}
+                              placeholder="e.g. files, photos"
+                              aria-label="Names in DNS"
+                              onInput={(e) => setText(e.currentTarget.value)}
+                              ref={(el) => setTimeout(() => el.focus())}
+                            />
+                            <small>
+                              Comma-separated, without <span class="mono">.{data()!.zone}</span>
+                              {device.hostnames.includes(own(device))
+                                ? `; besides ${own(device)}, which it keeps`
+                                : ""}
+                              . Several devices can share one, e.g. for a service on all of them.
+                            </small>
+                            <div class="row">
+                              <button class="primary" type="submit">
+                                Save
+                              </button>
+                              <button type="button" onClick={() => setEditing(null)}>
+                                Cancel
+                              </button>
+                            </div>
+                          </form>
+                        </Show>
+                      </Show>
                     </td>
                     <td class="mono">
                       <For each={device.addresses}>{(a) => <div>{a}</div>}</For>
                     </td>
                     <td>
                       <Show
-                        when={editing() === device.id}
+                        when={isEditing(device, "groups")}
                         fallback={
                           <>
                             <For
@@ -141,7 +242,7 @@ export default function DevicesPage() {
                               {(g) => <span class="tag">{g}</span>}
                             </For>
                             <Show when={editable(device)}>
-                              <button class="link small" onClick={() => edit(device)}>
+                              <button class="link small" onClick={() => edit(device, "groups")}>
                                 Edit
                               </button>
                             </Show>
@@ -156,9 +257,9 @@ export default function DevicesPage() {
                           }}
                         >
                           <input
-                            value={groupsText()}
+                            value={text()}
                             placeholder="comma-separated"
-                            onInput={(e) => setGroupsText(e.currentTarget.value)}
+                            onInput={(e) => setText(e.currentTarget.value)}
                             ref={(el) => setTimeout(() => el.focus())}
                           />
                           <button class="primary" type="submit">

@@ -740,7 +740,6 @@ where
         self.op(|op| op.remove(id, now))
     }
 
-    /// The devices, for the admin.
     /// Give the device `id` new groups (by `who`, for the audit log): see
     /// `change_groups`. Err with what's wrong, if it can't have them.
     pub fn set_groups(
@@ -816,6 +815,9 @@ where
                 }
                 if *name != own {
                     hostnames.push(name.clone());
+                } else if !hostnames.contains(name) {
+                    // it had none: another device had the same name
+                    hostnames.insert(0, name.clone());
                 }
             }
             if !valid_hostnames(&hostnames) {
@@ -889,6 +891,7 @@ where
         }
     }
 
+    /// The devices, for the admin.
     pub fn devices(&mut self) -> Result<Vec<DeviceSummary>> {
         self.op(|op| {
             Ok(op
@@ -3097,6 +3100,14 @@ mod tests {
             &current_bundle(&mut server, &keys[1], 8700),
             &keys[0]
         ));
+        // without its own name (once another device's, say), it can get it
+        server.with_tx(|tx| {
+            let mut device = tx.device(&ids[1])?.unwrap();
+            device.hostnames.clear();
+            tx.put_device(&ids[1], &device)
+        });
+        assert_eq!(set(&mut server, 1, &["db", "web2"], 8800), Ok(()));
+        assert_eq!(hostnames(&mut server, 1), ["web2", "db"]);
     }
 
     #[test]

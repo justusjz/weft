@@ -192,7 +192,7 @@ the last entries of the audit log (`--last`, default 100).
 The server has a web interface at `<url>/admin/`: it sets the network up, and then shows its
 devices (removes them, and changes the groups of those enrolled with codes), makes invites with
 enrollment codes (valid for up to 30 days, as with `weft-server code`), edits the routes (see
-"Routes"), and shows the audit log and the server's status (see "The Server's Own Lighthouse").
+"Routes") and the devices' names (see "Names"), and shows the audit log and the server's status (see "The Server's Own Lighthouse").
 An invite comes with a QR code of a link to the server's join page (`<url>/join#...`, see
 "Invites" in [enrollment.md](enrollment.md)), which opens the invite in the Android app. A device with new groups renews at its next poll, for a certificate with them, and its old key is
 blocked a poll interval after the change (see "Changing Groups" in [enrollment.md](enrollment.md));
@@ -379,8 +379,9 @@ first ones.
 ## Names
 
 Devices can reach each other by name: with `--lighthouse`, the device `laptop` is
-`laptop.internal`. This is on by default, also for networks from before it existed; `zone` in
-`[dns]` of an imported configuration sets another zone, or none.
+`laptop.internal`. This is on by default, also for networks from before it existed. The web
+interface's Names page sets another zone, or turns names off (`zone` in `[dns]` of an imported
+configuration is the first one).
 
 The names are in the certificates (`hostnames`, see "Names for Nodes" in
 [configuration.md](configuration.md)), and the server's own lighthouses answer for the devices
@@ -395,8 +396,16 @@ A device's hostname is its name in lowercase. With a zone, `weft-server code` an
 interface therefore only take names that are hostnames (letters, digits and hyphens, at most 63)
 and that no other device has. Devices from before the zone keep their names, and are asked to
 renew at their next poll, for a certificate with the hostname. Those whose name isn't a hostname
-(`Alice's phone`), or that share it with another device, get none: enroll them again under
-another name. The lighthouses of several replicas share the hostname `lighthouse`.
+(`Alice's phone`), or that share it with another device, get none until they're given one (see
+below).
+
+The web interface's Devices page shows each device's hostnames, and gives it further ones, e.g.
+`files` for the service that runs there; at most 8 with its own. Several devices can share one of
+these: the lighthouse answers with the addresses of those that are connected. None can be another
+device's own name. A device gets a new name when it next asks the server, with a new certificate;
+if it lost one, its old key is blocked a poll interval later, as for groups.
+
+The lighthouses of several replicas share the hostname `lighthouse`.
 
 ## State and Audit Log
 

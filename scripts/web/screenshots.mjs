@@ -8,10 +8,12 @@
 //   node scripts/web/screenshots.mjs <origin> <link> <out dir> [steps...]
 //
 // Steps: setup (fills the setup form, submits), invite (creates an
-// invite), groups (edits the first editable device's groups), passkeys
+// invite), groups (edits the first editable device's groups), hostnames
+// (gives the first device without further names some), names-on (turns
+// names on, if they're off), passkeys
 // (adds a passkey with a virtual authenticator, signs out, and signs in
 // with it: the server's URL must be https or http://localhost), or any
-// page's path (devices, audit, status, sign-in); each writes
+// page's path (devices, names, audit, status, sign-in); each writes
 // <out dir>/<step>.png.
 import { spawn } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
@@ -119,6 +121,28 @@ for (const step of steps) {
     await evaluate(`document.querySelector("form.inline-edit button.primary").click()`);
     await sleep(1000);
     await shot("groups");
+  } else if (step === "names-on") {
+    await goto(`${origin}/admin/names`);
+    await evaluate(`document.querySelector("form button.primary").click()`);
+    await sleep(1000);
+    await shot("names-on");
+    if (!(await evaluate(`document.body.innerText.includes("Turn off")`))) {
+      errors.push("names aren't on: " + (await evaluate("document.body.innerText")));
+    }
+  } else if (step === "hostnames") {
+    await goto(`${origin}/admin/`);
+    await shot("devices");
+    await evaluate(
+      `[...document.querySelectorAll("button")].find((b) => b.textContent === "Add a name").click()`,
+    );
+    await sleep(300);
+    await fill("form.names-edit input", "Files, web");
+    await shot("hostnames-edit");
+    await evaluate(`document.querySelector("form.names-edit button.primary").click()`);
+    await sleep(1000);
+    await shot("hostnames");
+    const named = await evaluate(`document.querySelector(".hostnames").parentElement.parentElement.parentElement.innerText.includes("files.")`);
+    if (!named) errors.push("no new hostname: " + (await evaluate("document.body.innerText")));
   } else if (step === "passkeys") {
     await send("WebAuthn.enable", { enableUI: false });
     await send("WebAuthn.addVirtualAuthenticator", {
