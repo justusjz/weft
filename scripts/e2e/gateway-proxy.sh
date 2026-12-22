@@ -111,6 +111,10 @@ except ConnectionRefusedError:
 except Exception as e:
     print('WRONG:', e)
 "
+echo "--- a path smaller than the TUN MTU (as through PPPoE): the proxy's TCP still gets through"
+ip link set va mtu 1400; inb ip link set vb mtu 1400
+python3 -I "$DIR/echo.py" tcp 10.2.0.7 7
+ip link set va mtu 1500; inb ip link set vb mtu 1500
 echo "--- throughput"
 python3 -I "$DIR/tput.py" client 10.2.0.7 5001 "$SECS"
 sleep 0.5

@@ -49,6 +49,9 @@ use packet::Parsed;
 /// The kinds of sockets the proxy asks for.
 pub use crate::node::privsep::SocketKind as Kind;
 
+/// The smallest MTU IPv6 allows.
+const IPV6_MIN_MTU: u16 = 1280;
+
 /// The most sockets the proxy holds at once.
 pub const MAX_SOCKETS: usize = tcp::MAX_CONNECTIONS + udp::MAX_FLOWS;
 
@@ -232,6 +235,19 @@ pub fn run(
         for packet in packets.try_iter() {
             match packet::parse(&packet) {
                 Some(Parsed::Tcp(syn)) => {
+                    // Our TCP stack doesn't learn the path's MTU (the
+                    // tunnel's answer that a packet is too big goes
+                    // nowhere), and the path to a peer may take less than
+                    // the TUN MTU (PPPoE, mobile networks, relays): we send
+                    // in packets of at most IPv6's minimum MTU, which the
+                    // tunnel always carries (in fragments of its own if
+                    // need be; IPv4 may be fragmented, see
+                    // `packet::allow_fragments`). What peers send us stays
+                    // as large as their MTU allows.
+                    let mut packet = packet;
+                    if syn.is_some() {
+                        packet::clamp_mss(&mut packet, IPV6_MIN_MTU);
+                    }
                     if let Some((id, to)) = tcp.input(packet, syn, &mut ids, now)
                         && let Err(e) = open(id, Kind::Tcp, to)
                     {
@@ -276,7 +292,10 @@ pub fn run(
         udp.poll(now);
         while !output.is_empty() {
             // what doesn't fit is lost, as on a congested link
-            let batch: Vec<Vec<u8>> = output.drain(..output.len().min(BATCH)).collect();
+            let mut batch: Vec<Vec<u8>> = output.drain(..output.len().min(BATCH)).collect();
+            for packet in &mut batch {
+                packet::allow_fragments(packet);
+            }
             injector.send(&batch);
         }
 

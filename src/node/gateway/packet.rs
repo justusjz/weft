@@ -184,6 +184,75 @@ fn ip_packet(
     }
 }
 
+/// Lower the MSS a SYN announces, so that what we send back fits in packets
+/// of at most `max` bytes (MSS clamping, as routers do): our TCP stack
+/// doesn't learn the path's MTU. Its checksum stays as it is: nothing checks
+/// it here (see the module), and it may be a partial one.
+pub fn clamp_mss(packet: &mut [u8], max: u16) {
+    let (ip_header, end) = match packet.first().map(|b| b >> 4) {
+        Some(4) => match Ipv4Packet::new_checked(&*packet) {
+            Ok(ip) => (usize::from(ip.header_len()), usize::from(ip.total_len())),
+            Err(_) => return,
+        },
+        Some(6) => match Ipv6Packet::new_checked(&*packet) {
+            Ok(ip) => (40, 40 + usize::from(ip.payload_len())),
+            Err(_) => return,
+        },
+        _ => return,
+    };
+    // the IP and the TCP header (without options) come off
+    let limit = usize::from(max).saturating_sub(ip_header + 20);
+    let limit = u16::try_from(limit).unwrap_or(u16::MAX);
+    let Some(tcp) = packet.get_mut(ip_header..end) else {
+        return;
+    };
+    let Some(&offset) = tcp.get(12) else {
+        return;
+    };
+    let header = usize::from(offset >> 4) * 4;
+    let Some(options) = tcp.get_mut(20..header) else {
+        return;
+    };
+    let mut i = 0;
+    while let Some(&kind) = options.get(i) {
+        match kind {
+            // the end of the options
+            0 => return,
+            // no-operation
+            1 => i += 1,
+            _ => {
+                let len = match options.get(i + 1) {
+                    Some(&len) if len >= 2 => usize::from(len),
+                    _ => return,
+                };
+                if kind == 2 && len == 4 {
+                    if let Some(mss) = options.get_mut(i + 2..i + 4)
+                        && u16::from_be_bytes([mss[0], mss[1]]) > limit
+                    {
+                        mss.copy_from_slice(&limit.to_be_bytes());
+                    }
+                    return;
+                }
+                i += len;
+            }
+        }
+    }
+}
+
+/// Let an IPv4 packet be fragmented (clear Don't Fragment, which smoltcp
+/// sets on all of them): the tunnel then fragments what's too big for the
+/// path, rather than answer the proxy that it is, which it can't take in.
+/// We sent it, so it's ours to decide; IPv6 packets stay as they are.
+pub fn allow_fragments(packet: &mut [u8]) {
+    let Ok(mut ip) = Ipv4Packet::new_checked(packet) else {
+        return;
+    };
+    if ip.version() == 4 && ip.dont_frag() {
+        ip.set_dont_frag(false);
+        ip.fill_checksum();
+    }
+}
+
 /// The reset that refuses the connection `syn` opens (RFC 9293 3.10.7.1).
 pub fn tcp_reset(syn: &Syn) -> Option<Vec<u8>> {
     let (src, dst) = (IpAddress::from(syn.to.ip()), IpAddress::from(syn.from.ip()));
@@ -279,6 +348,74 @@ pub fn parse_echo_reply(ipv4: bool, msg: &[u8]) -> Option<(u16, &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn syns_announce_at_most_what_fits() {
+        // a SYN with no-operations, a window scale and an MSS of 1380
+        let syn = |v6: bool, mss: u16| {
+            let (from, to): (IpAddr, IpAddr) = match v6 {
+                true => ("fd00::2".parse().unwrap(), "fd00:1::7".parse().unwrap()),
+                false => ("10.42.0.2".parse().unwrap(), "192.168.1.7".parse().unwrap()),
+            };
+            let mss = mss.to_be_bytes();
+            let options = [1, 3, 3, 7, 2, 4, mss[0], mss[1]];
+            ip_packet(from, to, IpProtocol::Tcp, 28, |buf| {
+                buf[12] = 7 << 4;
+                buf[13] = 0x02;
+                buf[20..].copy_from_slice(&options);
+            })
+            .unwrap()
+        };
+        let mss = |packet: &[u8]| {
+            let at = packet.len() - 2;
+            u16::from_be_bytes([packet[at], packet[at + 1]])
+        };
+        for (v6, clamped) in [(false, 1240), (true, 1220)] {
+            let mut packet = syn(v6, 1380);
+            assert!(matches!(parse(&packet), Some(Parsed::Tcp(Some(_)))));
+            clamp_mss(&mut packet, 1280);
+            assert_eq!(mss(&packet), clamped);
+            // smaller ones stay
+            let mut packet = syn(v6, 536);
+            clamp_mss(&mut packet, 1280);
+            assert_eq!(mss(&packet), 536);
+        }
+        // broken options: nothing happens, nothing panics
+        let mut packet = syn(false, 1380);
+        let len = packet.len();
+        packet[len - 4] = 2;
+        packet[len - 3] = 0;
+        let before = packet.clone();
+        clamp_mss(&mut packet, 1280);
+        assert_eq!(packet, before);
+        for cut in 0..packet.len() {
+            clamp_mss(&mut packet[..cut].to_vec(), 1280);
+        }
+    }
+
+    #[test]
+    fn ipv4_packets_may_be_fragmented() {
+        let from: SocketAddr = "192.168.1.7:53".parse().unwrap();
+        let to: SocketAddr = "10.42.0.2:5000".parse().unwrap();
+        let mut packet = udp(from, to, &[7; 1300]).unwrap();
+        assert!(Ipv4Packet::new_checked(&packet[..]).unwrap().dont_frag());
+        allow_fragments(&mut packet);
+        let ip = Ipv4Packet::new_checked(&packet[..]).unwrap();
+        assert!(!ip.dont_frag() && ip.verify_checksum());
+        assert_eq!(
+            parse(&packet).is_some(),
+            parse(&udp(from, to, &[7; 1300]).unwrap()).is_some()
+        );
+        // IPv6 stays as it is
+        let v6 = udp(
+            "[fd00::7]:53".parse().unwrap(),
+            "[fd00::2]:5000".parse().unwrap(),
+            b"x",
+        );
+        let mut changed = v6.clone().unwrap();
+        allow_fragments(&mut changed);
+        assert_eq!(Some(changed), v6);
+    }
 
     #[test]
     fn datagrams_both_ways() {
