@@ -224,7 +224,8 @@ unshare -Urn scripts/e2e/nodes.sh target/release/weft 4 5   # two nodes, 4 threa
 
 `lighthouse.sh`, `nat.sh` (hole punching through real NATs), `relay.sh` (symmetric NATs),
 `pmtu.sh` (path MTU discovery), `routes.sh` (external routes), `segments.sh` (multicast and
-broadcast in segments), `hostnames.sh` (a lighthouse's DNS server), `reload.sh`, `restart.sh` (clean shutdown) and `names.sh` (host names in
+broadcast in segments), `hostnames.sh` (a lighthouse's DNS server),
+`machine.sh` (firewall rules and routes from the enrollment server), `reload.sh`, `restart.sh` (clean shutdown) and `names.sh` (host names in
 `[hosts]`) work the same way; `e2e.sh` benchmarks the
 data plane alone (build with `--features insecure-test-mode`). `macos.sh` runs a node on macOS,
 as root (in CI). `freebsd.sh` runs two nodes on FreeBSD, one in a vnet jail, as root; FreeBSD's
@@ -243,13 +244,12 @@ Where Weft is going, roughly; nothing here has a date, and the order may change:
   move between networks without a pause, and routers open ports by themselves where they can.
 - **DNS everywhere:** Weft's resolver on Linux, Windows, macOS and FreeBSD too, and names for the
   devices in a network.
-- **Gateways:** any node as a gateway to other networks, set up from the enrollment server, with
-  several for the same network that take over for each other, and faster forwarding.
+- **Gateways:** several for the same network that take over for each other, machines on other
+  systems than Linux, and faster forwarding.
 - **Full tunnel on the desktop:** all of a computer's traffic through the network, as the phone
   apps can already.
-- **Central management:** firewall rules for servers and other machines from the enrollment server
-  (users' own devices keep deciding for themselves), more of its settings in the web interface,
-  approving new devices, and rotating the CA.
+- **Central management:** firewall rules shared by several machines, more of the enrollment
+  server's settings in the web interface, approving new devices, and rotating the CA.
 - **Easier to run:** metrics, starting with the system on Windows and macOS, and simpler updates.
 - **iOS app:** tried on devices, and published.
 - **Independent security review**

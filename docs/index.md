@@ -79,6 +79,9 @@ If you know [Nebula](https://github.com/slackhq/nebula), this is its model.
 - **Site to site:** a node on a LAN serves it to the rest of the network
   ([external routes](configuration.md#external-routes)), so that offices, labs or a home
   network are reachable without a VPN concentrator.
+- **Servers and gateways managed from one place:** enrolled as machines, their firewall rules and
+  routes come from the enrollment server's web interface
+  ([machines](enrollment-server.md#machines)); people's own devices keep deciding for themselves.
 - **Remote access** for admins and staff to servers and internal networks, through NATs on both
   sides, including from Android phones.
 - **A small personal VPN** without a CA: laptop, phone and home server, each trusting the others

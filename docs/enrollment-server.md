@@ -137,10 +137,11 @@ upgrades so, with no change on the devices.
 | `certificate_lifetime` | `"30d"` | How long devices' certificates are valid; they're renewed at about half of it |
 | `bundle_lifetime` | `"3d"` | How long a bundle is valid; the server re-signs bundles about daily |
 | `poll_interval` | `"1h"` | How often devices ask for a new bundle (at least a minute) |
+| `machine_poll_interval` | `"1m"` | The same for machines: how soon changes to their firewall rules and routes arrive (at least a minute, which costs each machine about 15 MB of traffic per day) |
 | `lighthouses`, `relays` | none | The network's lighthouses and relays besides the replicas' own, for the devices' configuration |
 | `[hosts]` | none | Underlay addresses of the lighthouses and relays, as in a node's `[hosts]` |
 | `[[blocked]]` | none | Blocked certificates and keys, as in a node's `[[blocked]]`; the keys of removed devices are added by the server |
-| `[[routes]]` | none | Networks behind the server's own lighthouse, for the devices: `prefix` (e.g. `"192.168.100.0/24"`) and `groups` (the groups whose devices get it; none: every device), at most 32, see "Routes" below |
+| `[[routes]]` | none | Networks behind the server's own lighthouse or a machine, for the devices: `prefix` (e.g. `"192.168.100.0/24"`), `groups` (the groups whose devices get it; none: every device) and `gateway` (the machine's device ID; none: the lighthouse), at most 32, see "Routes" below |
 | `[[dns.forward]]` | none | Split DNS for the devices: zones with servers of their own, as in a node's `[[dns.forward]]` (`zones`, `servers`, `fallback`), with its limits; Android and iOS devices turn their resolver on for them (see "Split DNS" in [enrollment.md](enrollment.md)) |
 | `zone` in `[dns]` | `"internal"` | The DNS zone of the devices' names, see "Names" below; `""` turns names off |
 | `[oidc]` | none | Signing in with an identity provider, see below |
@@ -187,12 +188,44 @@ The admin commands talk to the running server through the admin socket (`--admin
 `WEFT_SERVER_ADMIN`, as for `weft-server run`). Only root can use it. `weft-server audit` prints
 the last entries of the audit log (`--last`, default 100).
 
+## Machines
+
+Servers, gateways and other devices that belong to nobody can be enrolled as **machines**: this
+server then manages their inbound firewall rules, the networks they serve and their routes.
+Users' devices keep deciding all that for themselves.
+
+```
+weft-server code --name nas --groups servers --machine
+```
+
+or "A machine, managed here" when inviting a device in the web interface makes an invite for one.
+`weft enroll` says what it means and asks; without a terminal, it takes both `--yes` and
+`--machine`. The Android and iOS apps ask too. It can't be changed later: to turn a device into a
+machine, or a machine into an ordinary device, remove it and enroll it again.
+
+- **Firewall rules:** the web interface's Devices page edits a machine's rules: a protocol, ports,
+  and who may connect (everyone in the network, groups, or addresses), at most 96. They are
+  added to the `[[inbound]]` rules in the machine's own configuration, which this server doesn't
+  see and can't take back. The audit log records each change.
+- **Networks behind it:** the Routes page can send a network through a machine instead of the
+  server's lighthouse (see "Routes").
+- **Routes** its groups allow, a machine uses without anyone accepting them there, except those
+  that would cut it off from this server or the lighthouses. That is only checked where these are
+  given as IP addresses: if they have names, don't give machines a route that covers them.
+
+Changes arrive within a minute (`machine_poll_interval`), or at once with `weft refresh` on the
+machine. The Devices page shows "changes not confirmed yet" until the machine has asked again with
+its newest configuration, so up to one interval after it took effect.
+
+Whoever controls this server can open any port on every machine and reach the networks they are
+connected to. See "Machines" in [enrollment.md](enrollment.md) for the details.
+
 ## The Web Interface
 
 The server has a web interface at `<url>/admin/`: it sets the network up, and then shows its
 devices (removes them, and changes the groups of those enrolled with codes), makes invites with
-enrollment codes (valid for up to 30 days, as with `weft-server code`), edits the routes (see
-"Routes") and the devices' names (see "Names"), and shows the audit log and the server's status (see "The Server's Own Lighthouse").
+enrollment codes (valid for up to 30 days, as with `weft-server code`), edits the firewall rules
+of machines (see "Machines"), the routes (see "Routes") and the devices' names (see "Names"), and shows the audit log and the server's status (see "The Server's Own Lighthouse").
 An invite comes with a QR code of a link to the server's join page (`<url>/join#...`, see
 "Invites" in [enrollment.md](enrollment.md)), which opens the invite in the Android app. A device with new groups renews at its next poll, for a certificate with them, and its old key is
 blocked a poll interval after the change (see "Changing Groups" in [enrollment.md](enrollment.md));
@@ -348,9 +381,14 @@ prefix = "10.77.0.0/16"
 groups = ["staff"]          # only devices of users in "staff" get this one
 ```
 
+A route can also go through a machine (see "Machines") instead of the lighthouse: "Through" on
+the web interface's Routes page, or `gateway` with the machine's device ID. The machine gets the
+firewall rules for it by itself, reaches the network through its own gateway proxy, and must run
+Linux. What follows about the lighthouse's proxy and firewall goes for it too.
+
 Devices get the routes their groups allow in their bundles, through the lighthouse's overlay
-address (with several replicas, the first one's). A device only uses a route once its user
-accepted it: `weft enroll` asks, `weft accept` and `weft reject` decide later (see "Routes" in
+address (with several replicas, the first one's). A device other than a machine only uses a route
+once its user accepted it: `weft enroll` asks, `weft accept` and `weft reject` decide later (see "Routes" in
 [enrollment.md](enrollment.md)). A route may not lie within the network's own addresses, but may cover them (devices still
 reach those directly). A default
 route (`0.0.0.0/0`, `::/0`) and public prefixes are allowed; devices point them out when asking.

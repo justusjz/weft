@@ -388,7 +388,7 @@ and relays, and `[hosts]` entries for them. So an enrolled node can't have `cert
 `ca`, `[[blocked]]`, `lighthouses` or `relays` of its own; everything else stays in its
 configuration file: firewall rules, `[[routes]]`, `trusted`, `[hosts]` for other peers (merged
 with the bundle's), and the node's own settings. Those are the node's to decide, not the
-server's.
+server's, unless it was enrolled as a machine (see "Machines" below).
 
 While it runs, the node asks the server for a new bundle within a minute of starting, then about
 once an hour (the server decides; `weft refresh` asks at once, e.g. for a route just added, at
@@ -428,6 +428,22 @@ store the decision in `accepted.toml` in the enrollment's directory and reload t
 `--network <name>` when several networks run). New routes in later bundles wait for a decision;
 the node logs once that there are some. The configuration's own `[[routes]]` win over the
 network's; default routes from the network aren't taken yet (except on Android and iOS).
+
+#### Machines
+
+An invite can be for a machine: a device that belongs to nobody, whose firewall and routes the
+enrollment server manages (see "Machines" in [enrollment-server.md](enrollment-server.md)).
+`weft enroll` says so and asks; with `--yes`, it also needs `--machine`. The node remembers it
+(`machine = true` in `accepted.toml`; the server can't set it), until it's enrolled again. Then:
+
+- the server's inbound rules are added to the configuration's `[[inbound]]`; `weft print` shows
+  them, and `weft status` that the node is a machine;
+- the network's routes are used without `weft accept`; `weft reject` still turns one off. Networks
+  the machine is connected to itself stay direct, and routes containing the address of the
+  enrollment server, a lighthouse or a relay are left out unless accepted;
+- `gateway_proxy` is on by default (Linux), so that the server can have it serve networks. Set
+  `gateway_proxy = false` to do the forwarding on the system instead (see "External Routes");
+- it asks the server for changes about every minute instead of every hour.
 
 ### Networks
 
@@ -873,7 +889,7 @@ local_cidrs = ["192.168.100.0/24"]
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `gateway_proxy` | `false` | Reach the networks served by `local_cidrs` through Weft's own proxy (Linux only); changes need a restart |
+| `gateway_proxy` | `false` (`true` on machines, see "Machines") | Reach the networks served by `local_cidrs` through Weft's own proxy (Linux only); changes need a restart |
 
 What it carries:
 

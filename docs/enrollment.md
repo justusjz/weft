@@ -30,10 +30,12 @@ The server can ask the user to sign in again, and can remove the device.
 
 What the device receives is a **bundle**: the network's part of its configuration, signed by
 the CA. It contains the device's certificate, the CAs, the blocklist, the lighthouses, the
-relays and the underlay addresses of hosts. Everything else (firewall rules, routes, settings
-like `listen` or `tun_name`) stays in the device's local configuration. In particular, routes
-decide which peer is trusted as a gateway for which networks (certificates don't say anything
-about that), and firewall rules protect the device; neither should be up to the server.
+relays and the underlay addresses of hosts, and it can offer routes and split DNS. Everything
+else (firewall rules, settings like `listen` or `tun_name`) stays in the device's local
+configuration. In particular, routes decide which peer is trusted as a gateway for which networks
+(certificates don't say anything about that), so the device's user decides on them; and firewall
+rules protect the device. Neither is up to the server, except on a **machine**: a device that
+belongs to nobody and was enrolled to be managed by the server (see Machines).
 
 ## Trust
 
@@ -57,7 +59,9 @@ about that), and firewall rules protect the device; neither should be up to the 
   can't take over an existing device.
 - **The server is a trust anchor.** Its CA signs certificates and bundles, and a bundle decides
   which CAs a device trusts. Whoever takes over the server controls the network until the CA is
-  rotated and the server rebuilt; protect it accordingly.
+  rotated and the server rebuilt; protect it accordingly. On users' devices, it still can't open
+  ports or change routes. On machines, it can do both, at any time (see Machines): whoever takes
+  over the server, or its CA key, reaches every service on them and the networks behind them.
 
 Pre-shared keys (see wire-format.md) are never part of a bundle. Over TLS, a PSK would be only
 as secret as TLS's key exchange, which is exactly the kind of algorithm a PSK is a hedge
@@ -76,6 +80,7 @@ weft://enroll?server=https%3A%2F%2Fweft.example.com&ca=sha256:4f0c…e1&code=…
 | `server`  | Required: the server's URL, percent-encoded. It must be `https`; clients may accept `http` for loopback addresses, for testing. It may contain a path; requests go below it (see Transport) |
 | `ca`      | Recommended: `sha256:` and the CA's fingerprint (64 hexadecimal digits, as `weft print` shows it), see Algorithms in wire-format.md |
 | `code`    | Optional: a one-time enrollment code, made by an admin or by tooling, which the server already tied to a name, groups and possibly addresses. Without it, the user signs in |
+| `machine` | Optional, only `1`: the device enrolls as a machine, which the server manages (see Machines). Only with a `code` |
 
 Clients ignore parameters they don't know. They always ask the user before they enroll, showing
 the server's host name: an invite decides which network the device joins.
@@ -153,7 +158,7 @@ otherwise, and devices that don't send it still work.
 
 | Type | Fields | Signed by | Answers |
 |------|--------|-----------|---------|
-| `enroll` | `name: text`, `platform: text`, `? code: text` | the new key | `ok`, `pending` |
+| `enroll` | `name: text`, `platform: text`, `? code: text`, `? machine: true` | the new key | `ok`, `pending` |
 | `collect` | `enrollment: bstr`, `? code: text` | the key that started the enrollment | `ok`, `pending` |
 | `config` | `serial: uint` | the current key | `ok`, `unchanged` |
 | `renew` | `new_key: { algorithm: uint, key: bstr }` | the current key and the new one | `ok` |
@@ -167,6 +172,7 @@ for it (see Answers).
   `android` and `ios`, or another lowercase word; servers use it only for display.
 - **`code` in Enroll** is the invite's enrollment code; **`code` in Collect** is the hand-back
   code the user typed in (see Signing In).
+- **`machine`** says that whoever enrolls the device agreed to it being a machine (see Machines).
 
 ## Answers
 
@@ -238,6 +244,7 @@ Bundle {
     ? hosts: [Host],
     ? dns: DNS,                 // split DNS; absent if removed
     ? routes: [Route],          // networks behind gateways; absent if removed
+    ? machine: Machine,         // only for machines; absent if removed
     renew_after: uint,          // Unix seconds; absent if removed
     poll_interval: uint,        // seconds; absent if removed
     ? notices: [Notice],
@@ -266,6 +273,17 @@ Route {
                                 // prefix length (+96 for IPv4), no host bits set
     via: bstr(16),              // the gateway's overlay address
 }
+Machine {
+    ? inbound: [Rule],          // firewall rules
+}
+Rule {
+    proto: text,                // "any", "icmp", "tcp" or "udp"
+    ? ports: [uint, uint],      // first and last, for tcp and udp; absent: all
+    ? groups: [text],           // peers in one of these groups, or
+    ? cidrs: [bstr(17)],        // with an address in one of these networks; neither: all peers
+    ? local_cidrs: [bstr(17)],  // networks behind the device it serves with this rule;
+                                // absent: the rule is for the device's own addresses
+}
 Forward {
     zones: [text],              // at least one
     servers: [bstr(16)],        // at least one, port 53
@@ -290,7 +308,8 @@ in all and 4 servers each; zones lowercase, without a trailing dot, internationa
 A-labels, none twice; no server twice in a forward, and none at the resolver's addresses. A
 `dns` that breaks any of this makes the bundle malformed. Nodes up to 0.2.4 ignore `dns`. At
 most 32 `routes`, each a network (no host bits set); nodes up to 0.3.x ignore them (see
-Routes).
+Routes). At most 128 `inbound` rules, with at most 32 `groups` or `cidrs` and 4096 `local_cidrs`
+each; a rule the device doesn't understand doesn't make the bundle malformed (see Machines).
 
 A device accepts a bundle only if:
 
@@ -347,8 +366,9 @@ confirm zones is planned.
 A bundle's `routes` are networks that don't run Weft, behind gateways in the overlay, as a
 node's `[[routes]]` (see "External Routes" in [configuration.md](configuration.md)): the
 reference server hands out the networks its own lighthouse serves, to the devices whose groups
-they're for, through that lighthouse. As with the certificate's networks, what a device routes
-is its own decision: it asks its user first, and uses only the routes the user accepted.
+they're for, through that lighthouse, or those a machine serves, through the machine. As with the
+certificate's networks, what a device routes is its own decision: it asks its user first, and
+uses only the routes the user accepted. Machines take them without asking (see Machines).
 
 - `weft enroll` lists the routes of the first bundle and asks whether to use them, flagging
   public addresses (traffic to them would no longer go to the Internet) and default routes.
@@ -368,6 +388,63 @@ is its own decision: it asks its user first, and uses only the routes the user a
   decided on ("New routes: review"), and decide in their Routes dialog (in the profile's menu), which
   connects again to use the new decisions (the routes are the VPN's). New routes in a later
   bundle come with a notification. The decisions stay with the profile, encrypted like it.
+
+### Machines
+
+A machine is a device that belongs to nobody and is managed remotely, e.g. a server or a gateway.
+On a machine, the enrollment server also decides on inbound firewall rules, the networks the
+device serves to others, and its routes. It can be any device, on any platform.
+
+**Becoming one** takes both sides, and only happens at enrollment:
+
+- The admin makes an enrollment code for a machine; the invite has `machine=1`. Devices of users
+  can't be machines, so there is no such invite without a code.
+- The client says clearly what that means, and enrolls only if whoever is enrolling the device
+  agrees; it then sends `machine: true` in Enroll. (`weft enroll` asks, and needs `--machine`
+  besides `--yes`; the apps ask in a dialog.) A client that doesn't know machines ignores the
+  parameter and sends no `machine`.
+- The server answers `denied` if the code is for a machine and the request doesn't say so, or the
+  other way around, without using the code up.
+- The device stores its consent itself (`machine = true` in `accepted.toml`, or in the app's
+  encrypted state). A device without it ignores a bundle's `machine`, with a warning, whatever the
+  server says: a server can't turn a user's device into a machine later. To change it in either
+  direction, the device is enrolled again.
+
+**Firewall rules:** the `inbound` rules of the bundle's `machine` are added to the device's own
+`[[inbound]]` (see "Firewall" in [configuration.md](configuration.md)). Rules only ever allow, so
+the server can open more, but can't close what the device's own configuration opens. There are no
+outbound rules. A rule with anything the device doesn't understand (a field, a protocol, an empty
+list) is left out with a warning, since an unknown field may restrict it: a rule is never read as
+allowing more than it says. `weft print` shows the rules.
+
+**Networks it serves:** a rule with `local_cidrs` makes the machine a gateway to networks behind
+it; other devices get a route through it. On Linux, machines reach these networks through Weft's
+gateway proxy unless their configuration says otherwise (`gateway_proxy`), so nothing needs to be
+set up on them.
+
+**Routes:** a machine uses the bundle's routes without asking, public ones too, except for:
+
+- those rejected on it (`weft reject`);
+- those that contain the enrollment server's address or an endpoint of a lighthouse or relay, as
+  far as the bundle gives them as IP addresses: the machine would cut itself off, and could no
+  longer be told otherwise. `weft accept` uses such a route anyway. Names aren't looked up, so with
+  a server given by name, the admin has to take care of this. On Android and iOS, Weft's own
+  traffic never goes into the tunnel, so nothing is left out;
+- default routes, which only Android and iOS take so far.
+
+Such a route yields to the machine's own networks: if the machine is in `192.168.1.0/24` itself,
+it keeps reaching it directly. On Linux and Windows, the route has a high metric for that; macOS
+and FreeBSD have only one route per network, so there the existing one stays, but if Weft's route
+is taken away later, the system's may go with it until the interface is set up again.
+
+**Timing:** a machine polls more often than other devices (every minute with the reference
+server), so changes arrive soon; `weft refresh` on the machine gets them at once. Polling costs
+about 10 KB per request, most of it for the TLS handshake and post-quantum signatures: about
+15 MB per day at one a minute. The device signs every request and the server checks it; the
+server signs only when there is a new bundle. Raise the interval for machines on metered
+connections.
+
+### Notices
 
 Notices are messages for the user, e.g. "New device *Pixel 9* joined your account". A device
 shows each notice once, i.e. those with an `id` higher than any it has shown. A bundle carries
@@ -612,7 +689,7 @@ only be used to enroll a new device, so this is where they show.
 
 | Value | Recommended |
 |-------|-------------|
-| `poll_interval` | 1 hour; clients treat values below 60 seconds as 60 |
+| `poll_interval` | 1 hour, 1 minute for machines; clients treat values below 60 seconds as 60 |
 | Bundle lifetime (`expires` − `issued_at`) | 3 days |
 | `renew_after` | half the certificate's lifetime; the time the bundle is issued, when the groups changed |
 | Pending enrollment | 30 minutes |
