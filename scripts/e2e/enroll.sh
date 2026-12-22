@@ -32,6 +32,9 @@
 #           the one configured by hand; a second device (in namespace A)
 #           finds the first through it. Certificates live 2 minutes: the
 #           server renews the lighthouse's, and the devices still connect
+#   segments as builtin, but both devices are put into a segment in the web
+#           interface: they renew, and get each other's multicast once both
+#           accepted it (weft accept)
 #   setup   as builtin, but the server starts with an empty database, and
 #           the network is set up in its web interface (curl plays the
 #           browser) instead of imported. With SETUP_OIDC=1, signing in
@@ -66,6 +69,7 @@ case $SCENARIO in
   oidc) CERT_LIFETIME=1d POLL=1m ;;
   proxy) CERT_LIFETIME=1d POLL=1m ;;
   builtin) CERT_LIFETIME=2m POLL=1m ;;
+  segments) CERT_LIFETIME=1d POLL=1m ;;
   setup) CERT_LIFETIME=30d POLL=1h ;;
   *) echo "unknown scenario $SCENARIO"; exit 2 ;;
 esac
@@ -88,7 +92,7 @@ fi
 
 # the server's own lighthouse
 BUILTIN=
-case $SCENARIO in builtin | setup) BUILTIN=1 ;; esac
+case $SCENARIO in builtin | segments | setup) BUILTIN=1 ;; esac
 
 HOST=10.9.0.1
 SAN=IP:10.9.0.1
@@ -196,6 +200,11 @@ $([ "$SCENARIO" = proxy ] && echo 'proxy = "http://10.9.0.1:3128"')
 [[inbound]]
 proto = "icmp"
 CONF
+if [ "$SCENARIO" = segments ]; then
+  # reports often, for the segment's members; the firewall for LocalSend
+  sed -i '1i report_interval = 2' dev.toml
+  printf '\n[[inbound]]\nproto = "udp"\nport = 53317\n' >> dev.toml
+fi
 
 unshare -n sleep 1000 &
 BPID=$!
@@ -667,6 +676,89 @@ case $SCENARIO in
     [ "$(api names '{"zone": null}')" = "{}" ] || fail "turning names off"
     for i in $(seq 1 10); do grep -q "dns.serve" server/lighthouse.toml || break; sleep 1; done
     grep -q "dns.serve" server/lighthouse.toml && fail "the lighthouse still serves names"
+    ;;
+  segments)
+    CSRF=$(curl -s --cacert tls-ca.pem -H "Cookie: $COOKIE" "$ORIGIN/admin/api/session" |
+      sed 's/.*"csrf":"\([^"]*\)".*/\1/')
+    api() {
+      curl -s --cacert tls-ca.pem -H "Cookie: $COOKIE" -H "Origin: $ORIGIN" -H "X-CSRF-Token: $CSRF" \
+        -H "Content-Type: application/json" --data "$2" "$ORIGIN/admin/api/$1"
+    }
+    [ "$(api segments '{"segments": [{"name": "friends", "forward": ["224.0.0.167:53317", "192.0.2.1"]}]}')" != "{}" ] ||
+      fail "a segment with a unicast address"
+    [ "$(api segments '{"segments": [{"name": "friends", "forward": ["224.0.0.167:53317", "224.0.0.251:5353"]}]}')" = "{}" ] ||
+      fail "defining the segment"
+    for name in phone laptop; do
+      ID=$("$SERVER_BIN" devices | awk "/$name/ {print \$1}")
+      [ "$(api devices/segments "{\"id\": \"$ID\", \"segments\": [\"friends\"]}")" = "{}" ] ||
+        fail "putting $name into the segment"
+    done
+    api segments '{"segments": []}' | grep -q "take its devices out first" ||
+      fail "the segment could be removed with devices in it"
+    # what laptop gets of three packets phone sends to the group
+    cat > group.py <<'PY'
+import socket, sys
+own, listen = sys.argv[1], sys.argv[2] == "listen"
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+if listen:
+    s.bind(("224.0.0.167", 53317))
+    s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                 socket.inet_aton("224.0.0.167") + socket.inet_aton(own))
+    s.settimeout(3)
+    got = 0
+    try:
+        while got < 3:
+            s.recvfrom(2048)
+            got += 1
+    except TimeoutError:
+        pass
+    print(got)
+else:
+    s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(own))
+    for i in range(3):
+        s.sendto(b"announce", ("224.0.0.167", 53317))
+PY
+    multicast() {
+      inc python3 -I group.py 10.42.0.3 listen > group.got &
+      LISTEN=$!
+      sleep 0.5
+      inb python3 -I group.py 10.42.0.2 send
+      wait $LISTEN
+      cat group.got
+    }
+    # refreshed, they're asked to renew at once, and get the segment with
+    # the certificate that lists it, but don't take part in it by themselves
+    LAPAPI="--local-api $WORK/dev2.sock"
+    "$BIN" refresh $DEVAPI > /dev/null || fail "weft refresh"
+    "$BIN" refresh $LAPAPI > /dev/null || fail "weft refresh for laptop"
+    waits="friends, 224.0.0.167:53317: not used until accepted: weft accept friends=224.0.0.167:53317"
+    for api in "$DEVAPI" "$LAPAPI"; do
+      for i in $(seq 1 90); do "$BIN" status $api | grep -q "$waits" && break; sleep 1; done
+      "$BIN" status $api | grep -q "$waits" || fail "the segment doesn't wait: $("$BIN" status $api)"
+    done
+    grep -q "carry multicast or broadcast this device doesn't take part in" dev.log ||
+      fail "the waiting segment isn't logged"
+    sleep 3
+    GOT=$(multicast)
+    [ "$GOT" = 0 ] || fail "$GOT packets before anyone accepted"
+    "$BIN" accept friends=224.0.0.167:53317 $DEVAPI
+    sleep 3
+    GOT=$(multicast)
+    [ "$GOT" = 0 ] || fail "$GOT packets before laptop accepted"
+    "$BIN" accept friends $LAPAPI
+    # laptop's members, and phone's, come with their next reports
+    sleep 5
+    GOT=$(multicast)
+    [ "$GOT" = 3 ] || fail "$GOT of 3 packets with the segment accepted"
+    "$BIN" status $DEVAPI | grep -q "friends, 224.0.0.167:53317: used" || fail "not used on phone"
+    "$BIN" status $DEVAPI | grep -q "friends, 224.0.0.251:5353: not used until" ||
+      fail "phone accepted more than it was told"
+    "$BIN" reject friends $LAPAPI
+    GOT=$(multicast)
+    [ "$GOT" = 0 ] || fail "$GOT packets after laptop rejected"
+    if grep -q "isn't in our certificate" dev.log dev2.log; then
+      fail "a segment came before the certificate that lists it"
+    fi
     ;;
   remove)
     ID=$("$SERVER_BIN" devices | awk '{print $1}')

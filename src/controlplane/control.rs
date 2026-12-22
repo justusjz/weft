@@ -1199,27 +1199,43 @@ impl<'n, 'a> Control<'n, 'a> {
 
     /// Apply a new configuration. Settings that need a restart (the
     /// largest ciphertext, from the MTU) are ignored.
-    /// The enrollment from now on: routes the network offers that wait for
-    /// the user's decision, and weren't waiting before, are logged once.
+    /// The enrollment from now on: routes the network offers, and what its
+    /// segments carry, that wait for the user's decision, and weren't
+    /// waiting before, are logged once.
     fn set_enrollment(&mut self, enrollment: Option<EnrollmentStatus>) {
         use crate::controlplane::status::RouteState;
-        let undecided = |e: &Option<EnrollmentStatus>| -> Vec<String> {
-            e.iter()
-                .flat_map(|e| &e.routes)
+        let routes = |e: &Option<EnrollmentStatus>| -> Vec<String> {
+            let routes = e.iter().flat_map(|e| &e.routes);
+            routes
                 .filter(|r| r.state == RouteState::Undecided)
                 .map(|r| r.prefix.clone())
                 .collect()
         };
-        let before = undecided(&self.enrollment);
-        let new: Vec<String> = undecided(&enrollment)
-            .into_iter()
-            .filter(|p| !before.contains(p))
-            .collect();
+        let segments = |e: &Option<EnrollmentStatus>| -> Vec<String> {
+            let segments = e.iter().flat_map(|e| &e.segments);
+            segments
+                .filter(|s| s.state == RouteState::Undecided)
+                .map(|s| format!("{}={}", s.segment, s.destination))
+                .collect()
+        };
+        let how = match cfg!(any(target_os = "android", target_os = "ios")) {
+            true => "in the app",
+            false => "weft accept (or weft reject)",
+        };
+        let new = |mut now: Vec<String>, before: Vec<String>| {
+            now.retain(|p| !before.contains(p));
+            now
+        };
+        let waiting = new(segments(&enrollment), segments(&self.enrollment));
+        if !waiting.is_empty() {
+            log::info!(
+                segments = waiting.join(",").as_str();
+                "the network's segments carry multicast or broadcast this device doesn't take \
+                 part in until it's accepted: {how}"
+            );
+        }
+        let new = new(routes(&enrollment), routes(&self.enrollment));
         if !new.is_empty() {
-            let how = match cfg!(any(target_os = "android", target_os = "ios")) {
-                true => "in the app",
-                false => "weft accept (or weft reject)",
-            };
             log::info!(
                 routes = new.join(",").as_str();
                 "the network offers routes this device doesn't use until they're accepted: {how}"

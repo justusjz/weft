@@ -12,7 +12,10 @@ use std::{
 use clap::Args;
 
 use crate::{
-    controlplane::sign::{self, SigningKey},
+    controlplane::{
+        sign::{self, SigningKey},
+        status::{OfferedDestination, OfferedRoute, RouteState},
+    },
     enroll::{
         client::{Client, Enrollment, Error},
         https::{Https, system_roots},
@@ -20,6 +23,7 @@ use crate::{
         state,
     },
     node::{files, networks, now},
+    util::prefix::Prefix,
 };
 
 /// Where enrolled devices keep their key and bundle by default.
@@ -55,7 +59,7 @@ pub struct EnrollArgs {
     #[arg(long, default_value = "mldsa65-p384", value_parser = parse_algorithm)]
     algorithm: u16,
     /// Don't ask before enrolling, and accept the routes the network
-    /// offers (see weft accept). For a machine's invite, --machine too
+    /// offers, and what the device's segments carry (see weft accept). For a machine's invite, --machine too
     #[arg(long)]
     yes: bool,
     /// Enroll as a machine: the enrollment server manages this device's
@@ -343,7 +347,7 @@ pub fn enroll(args: EnrollArgs) -> io::Result<()> {
                     );
                     Some(state::Decisions::machine())
                 } else {
-                    first_routes(network, args.yes)?
+                    first_decisions(network, args.yes)?
                 };
                 if let Some(dir) = &args.state {
                     state::store_enrollment(dir, &key, &bundle, decisions.as_ref())?;
@@ -427,7 +431,66 @@ server above can then, at any time and without asking on this device:
 Only agree for a machine you want managed like that, not for a personal
 device. To change it later, the device has to be enrolled again.";
 
-/// The routes the network offers at enrollment (see `decide_routes`):
+/// The user's decisions at enrollment, on the network's routes and on what
+/// the device's segments carry (see `decide`). None if there's nothing to
+/// decide on, or no terminal.
+fn first_decisions(
+    network: &crate::enroll::message::Network,
+    yes: bool,
+) -> io::Result<Option<state::Decisions>> {
+    let routes = first_routes(network, yes)?;
+    first_segments(network, yes, routes)
+}
+
+/// What the segments carry, as `first_routes` does the routes: added to
+/// `decisions`.
+fn first_segments(
+    network: &crate::enroll::message::Network,
+    yes: bool,
+    decisions: Option<state::Decisions>,
+) -> io::Result<Option<state::Decisions>> {
+    let carried: Vec<state::Carried> = network
+        .segments
+        .iter()
+        .flat_map(|s| {
+            s.forward.iter().map(|&destination| state::Carried {
+                segment: s.name.clone(),
+                destination,
+            })
+        })
+        .collect();
+    if carried.is_empty() {
+        return Ok(decisions);
+    }
+    safe_println!(
+        "This device is in segments of the network, which carry multicast or broadcast between \
+         their members:"
+    );
+    for c in &carried {
+        safe_println!("  {}: UDP to {}", for_terminal(&c.segment), c.destination);
+    }
+    if !yes && !io::stdin().is_terminal() {
+        safe_println!("Not decided: weft accept or weft reject, once the network runs.");
+        return Ok(decisions);
+    }
+    let accept = yes || {
+        let answer = ask("Send this to the members, and take it from them? [y/N] ")?;
+        answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")
+    };
+    let mut decisions = decisions.unwrap_or_default();
+    for c in carried {
+        decisions.decide_carried(c, accept);
+    }
+    match accept {
+        true => safe_println!("Accepted; weft reject undoes that. {FIREWALL_NOTE}"),
+        false => safe_println!("Rejected; weft accept undoes that."),
+    }
+    Ok(Some(decisions))
+}
+
+const FIREWALL_NOTE: &str = "The firewall still needs [[inbound]] rules for what arrives.";
+
+/// The routes the network offers at enrollment (see `decide`):
 /// shown, and accepted or rejected together, as the user answers (all
 /// accepted with `yes`). None without routes; without a terminal, they
 /// wait for `weft accept`.
@@ -501,7 +564,7 @@ pub fn refresh(api: &str) -> io::Result<()> {
     match response.refreshed.as_deref() {
         Some("updated") => safe_println!(
             "got a new configuration from the enrollment server; the node uses it now \
-             (weft status shows it, with routes that wait for weft accept)"
+             (weft status shows it, with what waits for weft accept)"
         ),
         Some("too_soon") => safe_println!(
             "asked less than a minute ago: not again yet (the node also asks by itself, regularly)"
@@ -511,17 +574,78 @@ pub fn refresh(api: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Something `weft accept` and `weft reject` decide on, as the running node
+/// lists it.
+enum Offer<'a> {
+    Route(Prefix, &'a OfferedRoute),
+    Carried(state::Carried, &'a OfferedDestination),
+}
+
+impl Offer<'_> {
+    fn state(&self) -> RouteState {
+        match self {
+            Offer::Route(_, r) => r.state,
+            Offer::Carried(_, d) => d.state,
+        }
+    }
+
+    /// A route to public addresses.
+    fn is_public(&self) -> bool {
+        matches!(self, Offer::Route(_, r) if r.public)
+    }
+
+    /// Whether `text`, an argument, names it: a route's prefix, a segment
+    /// (all it carries), or `<segment>=<destination>`.
+    fn is_named(&self, text: &str) -> bool {
+        match self {
+            Offer::Route(prefix, _) => text.parse() == Ok(*prefix),
+            Offer::Carried(c, _) => {
+                c.segment == text || text.parse::<state::Carried>().as_ref() == Ok(c)
+            }
+        }
+    }
+
+    /// What was decided, for the user.
+    fn decided(&self, accept: bool) -> String {
+        let left_out = |what: &dyn std::fmt::Display, reason: &Option<String>| {
+            let reason = for_terminal(reason.as_deref().unwrap_or("?"));
+            format!("accepted {what}, but it's left out: {reason}")
+        };
+        match (self, accept, self.state()) {
+            (Offer::Route(p, r), true, RouteState::LeftOut) => left_out(p, &r.reason),
+            (Offer::Carried(c, d), true, RouteState::LeftOut) => left_out(c, &d.reason),
+            (Offer::Route(prefix, r), true, _) => {
+                let via = for_terminal(&r.via);
+                match r.public {
+                    true => format!(
+                        "accepted {prefix}: traffic to these public addresses goes through the \
+                         network (via {via}), not the Internet"
+                    ),
+                    false => format!("accepted {prefix}: through the network, via {via}"),
+                }
+            }
+            (Offer::Route(prefix, _), false, _) => {
+                format!("rejected {prefix}: not through the network")
+            }
+            (Offer::Carried(c, _), true, _) => format!(
+                "accepted UDP to {}: to and from the members of {}",
+                c.destination, c.segment
+            ),
+            (Offer::Carried(c, _), false, _) => format!(
+                "rejected UDP to {}: not to or from the members of {}",
+                c.destination, c.segment
+            ),
+        }
+    }
+}
+
 /// `weft accept` (`accept`) and `weft reject`: decide on the routes the
-/// running node's network offers, `prefixes` (all undecided ones without
-/// any), through its local API: it says which there are and where its
-/// enrollment keeps the decisions (see `state::Decisions`), and reloads
-/// once they're stored.
-pub fn decide_routes(api: &str, prefixes: &[String], accept: bool) -> io::Result<()> {
-    use crate::{
-        controlplane::status::RouteState,
-        node::api::{self, Request},
-        util::prefix::Prefix,
-    };
+/// running node's network offers and what its segments carry, those
+/// `named` (all undecided ones without any), through its local API: it
+/// says which there are and where its enrollment keeps the decisions (see
+/// `state::Decisions`), and reloads once they're stored.
+pub fn decide(api: &str, named: &[String], accept: bool) -> io::Result<()> {
+    use crate::node::api::{self, Request};
     let response = api::request(api, &Request::Status)?;
     let status = match (response.status, response.error) {
         (Some(status), _) => status,
@@ -534,59 +658,33 @@ pub fn decide_routes(api: &str, prefixes: &[String], accept: bool) -> io::Result
     };
     let Some(enrollment) = status.enrollment.filter(|e| !e.dir.is_empty()) else {
         return Err(io::Error::other(
-            "this node isn't enrolled: its routes are in its configuration ([[routes]])",
+            "this node isn't enrolled: its routes and segments are in its configuration \
+             ([[routes]], [segments.<name>])",
         ));
     };
-    let offered: Vec<(Prefix, &crate::controlplane::status::OfferedRoute)> = enrollment
+    let routes = enrollment
         .routes
         .iter()
-        .filter_map(|r| Some((r.prefix.parse::<Prefix>().ok()?, r)))
-        .collect();
-    let chosen: Vec<_> = if prefixes.is_empty() {
-        let undecided = || {
-            offered
-                .iter()
-                .filter(|(_, r)| r.state == RouteState::Undecided)
+        .filter_map(|r| Some(Offer::Route(r.prefix.parse().ok()?, r)));
+    let carried = enrollment.segments.iter().filter_map(|d| {
+        let carried = state::Carried {
+            segment: d.segment.clone(),
+            destination: d.destination.parse().ok()?,
         };
-        if undecided().next().is_none() {
-            return Err(io::Error::other(
-                "no routes wait for a decision (weft status lists them): name one",
-            ));
-        }
-        // public addresses only when named: they leave the Internet for
-        // the network, which a server mustn't slip in with the rest
-        let public: Vec<String> = undecided()
-            .filter(|(_, r)| accept && r.public)
-            .map(|(p, _)| p.to_string())
-            .collect();
-        if !public.is_empty() {
-            safe_println!(
-                "not accepting public addresses without naming them: weft accept {}",
-                public.join(" ")
-            );
-        }
-        let chosen: Vec<_> = undecided().filter(|(_, r)| !(accept && r.public)).collect();
-        if chosen.is_empty() {
-            return Ok(());
-        }
-        chosen
-    } else {
-        let mut chosen = Vec::new();
-        for text in prefixes {
-            let prefix = text
-                .parse::<Prefix>()
-                .map_err(|e| io::Error::other(format!("{text}: {e}")))?;
-            let route = offered.iter().find(|(p, _)| *p == prefix).ok_or_else(|| {
-                io::Error::other(format!("the network offers no route to {prefix}"))
-            })?;
-            chosen.push(route);
-        }
-        chosen
-    };
+        Some(Offer::Carried(carried, d))
+    });
+    let offers: Vec<Offer> = routes.chain(carried).collect();
+    let chosen = choose(&offers, named, accept).map_err(io::Error::other)?;
+    if chosen.is_empty() {
+        return Ok(());
+    }
     let dir = PathBuf::from(&enrollment.dir);
     let mut decisions = state::Decisions::load(&dir)?;
-    for (prefix, _) in &chosen {
-        decisions.decide_route(*prefix, accept);
+    for offer in &chosen {
+        match offer {
+            Offer::Route(prefix, _) => decisions.decide_route(*prefix, accept),
+            Offer::Carried(c, _) => decisions.decide_carried(c.clone(), accept),
+        }
     }
     decisions.store(&dir)?;
     let reloaded = api::request(api, &Request::Reload)?;
@@ -596,22 +694,63 @@ pub fn decide_routes(api: &str, prefixes: &[String], accept: bool) -> io::Result
             reloaded.error.unwrap_or_default()
         )));
     }
-    for (prefix, route) in chosen {
-        let via = for_terminal(&route.via);
-        match (accept, &route.state) {
-            (true, RouteState::LeftOut) => safe_println!(
-                "accepted {prefix}, but it's left out: {}",
-                for_terminal(route.reason.as_deref().unwrap_or("?"))
-            ),
-            (true, _) if route.public => safe_println!(
-                "accepted {prefix}: traffic to these public addresses goes through the network \
-                 (via {via}), not the Internet"
-            ),
-            (true, _) => safe_println!("accepted {prefix}: through the network, via {via}"),
-            (false, _) => safe_println!("rejected {prefix}: not through the network"),
-        }
+    for offer in &chosen {
+        safe_println!("{}", offer.decided(accept));
+    }
+    let carried = |o: &&Offer| matches!(o, Offer::Carried(..)) && o.state() != RouteState::LeftOut;
+    if accept && chosen.iter().any(carried) {
+        safe_println!("{FIREWALL_NOTE}");
     }
     Ok(())
+}
+
+/// The offers `decide` decides on: those `named`, or all undecided ones.
+/// Err: one isn't there, or nothing waits.
+fn choose<'a, 'b>(
+    offers: &'b [Offer<'a>],
+    named: &[String],
+    accept: bool,
+) -> Result<Vec<&'b Offer<'a>>, String> {
+    if !named.is_empty() {
+        let mut chosen: Vec<&Offer> = Vec::new();
+        for text in named {
+            let before = chosen.len();
+            chosen.extend(offers.iter().filter(|o| o.is_named(text)));
+            if chosen.len() == before {
+                return Err(format!(
+                    "the network offers no route or segment {text} (weft status lists them)"
+                ));
+            }
+        }
+        return Ok(chosen);
+    }
+    let undecided: Vec<&Offer> = offers
+        .iter()
+        .filter(|o| o.state() == RouteState::Undecided)
+        .collect();
+    if undecided.is_empty() {
+        return Err(
+            "no routes or segments wait for a decision (weft status lists them): name one".into(),
+        );
+    }
+    // public addresses only when named: they leave the Internet for
+    // the network, which a server mustn't slip in with the rest
+    let (public, chosen): (Vec<&Offer>, Vec<&Offer>) =
+        undecided.into_iter().partition(|o| accept && o.is_public());
+    if !public.is_empty() {
+        let public: Vec<String> = public
+            .iter()
+            .filter_map(|o| match o {
+                Offer::Route(prefix, _) => Some(prefix.to_string()),
+                Offer::Carried(..) => None,
+            })
+            .collect();
+        safe_println!(
+            "not accepting public addresses without naming them: weft accept {}",
+            public.join(" ")
+        );
+    }
+    Ok(chosen)
 }
 
 /// Show a stored bundle (for `weft print`).
@@ -647,6 +786,14 @@ pub fn describe_bundle(text: &str) -> io::Result<String> {
                     .collect();
                 out.push_str(&format!("  routes:     {}\n", routes.join(", ")));
             }
+            for s in &n.segments {
+                let forward: Vec<String> = s.forward.iter().map(|f| f.to_string()).collect();
+                out.push_str(&format!(
+                    "  segment:    {}: {}\n",
+                    s.name,
+                    forward.join(", ")
+                ));
+            }
             if let Some(machine) = &n.machine {
                 out.push_str("  machine:    the server manages its firewall and routes\n");
                 for rule in &machine.inbound {
@@ -673,4 +820,68 @@ pub fn describe_bundle(text: &str) -> io::Result<String> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chooses_offers() {
+        use RouteState::{Accepted, Undecided};
+        let route = |prefix: &str, state, public| OfferedRoute {
+            prefix: prefix.into(),
+            via: "fd00::1".into(),
+            state,
+            public,
+            reason: None,
+        };
+        let destination = |destination: &str, state| OfferedDestination {
+            segment: "friends".into(),
+            destination: destination.into(),
+            state,
+            reason: None,
+        };
+        let routes = [
+            route("192.168.1.0/24", Undecided, false),
+            route("8.8.8.0/24", Undecided, true),
+        ];
+        let destinations = [
+            destination("224.0.0.167:53317", Undecided),
+            destination("[ff02::fb]:5353", Accepted),
+        ];
+        let offers: Vec<Offer> = routes
+            .iter()
+            .map(|r| Offer::Route(r.prefix.parse().unwrap(), r))
+            .chain(destinations.iter().map(|d| {
+                let carried = format!("{}={}", d.segment, d.destination);
+                Offer::Carried(carried.parse().unwrap(), d)
+            }))
+            .collect();
+        let choose = |named: &[&str], accept| {
+            let named: Vec<String> = named.iter().map(|n| n.to_string()).collect();
+            let chosen = super::choose(&offers, &named, accept)?;
+            Ok::<_, String>(
+                chosen
+                    .iter()
+                    .map(|c| offers.iter().position(|o| std::ptr::eq(*c, o)).unwrap())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        // what waits, but public addresses only when named
+        assert_eq!(choose(&[], true), Ok(vec![0, 2]));
+        assert_eq!(choose(&[], false), Ok(vec![0, 1, 2]));
+        assert_eq!(choose(&["8.8.8.0/24"], true), Ok(vec![1]));
+        // a segment with all it carries, or one destination
+        assert_eq!(choose(&["friends"], true), Ok(vec![2, 3]));
+        assert_eq!(choose(&["friends=[ff02::fb]:5353"], false), Ok(vec![3]));
+        for bad in [
+            "tv",
+            "10.0.0.0/8",
+            "friends=224.0.0.167",
+            "tv=[ff02::fb]:5353",
+        ] {
+            assert!(choose(&["friends", bad], true).is_err(), "{bad}");
+        }
+    }
 }

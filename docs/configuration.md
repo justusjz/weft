@@ -421,7 +421,8 @@ The enrollment server may offer routes: networks behind its own lighthouse (see 
 ```
 weft accept 192.168.100.0/24      # traffic to it goes through the network from now on
 weft reject 192.168.100.0/24      # it doesn't
-weft accept                       # all private routes not decided on yet
+weft accept friends               # take part in the segment "friends" (see Segments)
+weft accept                       # everything not decided on yet, but public routes
 ```
 
 store the decision in `accepted.toml` in the enrollment's directory and reload the node (with
@@ -946,6 +947,10 @@ The firewall rules see segment packets as if they were for the node's own addres
 LocalSend, allow UDP 53317 (the announcements) and TCP 53317 (the transfers) inbound, e.g. for a
 group. If more than 32 nodes of a segment are online at a time, the lighthouses keep the 32 with
 the newest certificates, and log a warning.
+
+An enrollment server can put a device into segments and say what they carry; the device then takes
+part in what its user accepted (`weft accept`, see "Segments" in [enrollment.md](enrollment.md)).
+A `[segments.<name>]` in the configuration replaces the server's for that segment.
 
 Applications must send to the TUN device: on Linux, a multicast route to it helps where they
 leave the choice to the system, e.g. `ip route add 224.0.0.167/32 dev weft0`.

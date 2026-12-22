@@ -44,6 +44,10 @@ pub struct Config {
     /// `add_bundle_routes`).
     #[serde(skip)]
     pub offered_routes: Vec<crate::controlplane::status::OfferedRoute>,
+    /// What the bundle's segments carry, and what became of it (see
+    /// `add_bundle_segments`).
+    #[serde(skip)]
+    pub offered_segments: Vec<crate::controlplane::status::OfferedDestination>,
     /// The enrollment is a machine's (see `enroll::state::Decisions`): the
     /// bundle's firewall rules are among `inbound`.
     #[serde(skip)]
@@ -1179,14 +1183,19 @@ impl Config {
             Some(text) => state::Decisions::parse(&text).unwrap_or_else(|e| {
                 log::warn!(
                     error:% = e;
-                    "can't read accepted.toml: using none of the network's routes, nor a \
-                     machine's firewall rules"
+                    "can't read accepted.toml: using none of the network's routes and \
+                     segments, nor a machine's firewall rules"
                 );
                 state::Decisions::default()
             }),
             None => state::Decisions::default(),
         };
         self.add_bundle_routes(&network.routes, &decisions, &underlay(bundle.bundle()));
+        self.add_bundle_segments(
+            &network.segments,
+            &decisions,
+            &network.certificate.tbs().addresses,
+        );
         self.add_bundle_rules(network.machine.as_ref(), &decisions);
         for (address, endpoints) in &network.hosts {
             let entries = self.hosts.entry(*address).or_default();
@@ -1269,6 +1278,61 @@ impl Config {
                 public: !crate::enroll::message::is_private(route.prefix),
                 reason: left_out.map(str::to_string),
             });
+        }
+    }
+
+    /// Add what the bundle's segments carry, as far as the user accepted it
+    /// (see `enroll::state::Decisions`); a machine takes what it hasn't
+    /// rejected. A segment of the configuration's own stays as it is, and
+    /// destinations segments can't carry, with our `addresses`, are left
+    /// out.
+    fn add_bundle_segments(
+        &mut self,
+        segments: &[crate::enroll::segments::Segment],
+        decisions: &crate::enroll::state::Decisions,
+        addresses: &[Prefix],
+    ) {
+        use crate::{
+            controlplane::status::{OfferedDestination, RouteState},
+            enroll::state::{Carried, Decision},
+        };
+        self.offered_segments.clear();
+        for segment in segments {
+            let own = self.segments.contains_key(&segment.name);
+            let mut used = Vec::new();
+            for &destination in &segment.forward {
+                let left_out = if own {
+                    Some("the configuration has the segment itself")
+                } else if !destination.is_possible(addresses) {
+                    Some("neither a multicast address nor a broadcast address of this device's")
+                } else {
+                    None
+                };
+                let carried = Carried {
+                    segment: segment.name.clone(),
+                    destination,
+                };
+                let state = match (left_out, decisions.carried(&carried)) {
+                    (Some(_), _) => RouteState::LeftOut,
+                    (None, Decision::Accepted) => RouteState::Accepted,
+                    (None, Decision::Rejected) => RouteState::Rejected,
+                    (None, Decision::Undecided) if decisions.machine => RouteState::Accepted,
+                    (None, Decision::Undecided) => RouteState::Undecided,
+                };
+                if state == RouteState::Accepted {
+                    used.push(destination);
+                }
+                self.offered_segments.push(OfferedDestination {
+                    segment: segment.name.clone(),
+                    destination: destination.to_string(),
+                    state,
+                    reason: left_out.map(str::to_string),
+                });
+            }
+            if !used.is_empty() {
+                self.segments
+                    .insert(segment.name.clone(), SegmentConfig { forward: used });
+            }
         }
     }
 
@@ -2067,6 +2131,64 @@ ca = ["ca.crt"]
         config.add_bundle_routes(&bundle[..1], &Decisions::default(), &[]);
         assert!(config.routes.is_empty());
         assert_eq!(config.offered_routes[0].state, RouteState::Undecided);
+    }
+
+    #[test]
+    fn bundle_segments() {
+        use crate::{
+            controlplane::status::RouteState::{self, *},
+            enroll::{segments::Segment, state::Decisions},
+        };
+        let segment = |name: &str, forward: &[&str]| Segment {
+            name: name.into(),
+            forward: forward.iter().map(|f| f.parse().unwrap()).collect(),
+        };
+        let bundle = [
+            segment("friends", &["224.0.0.167:53317", "224.0.0.251:5353"]),
+            segment("tv", &["224.0.0.167:53317", "10.42.0.255", "192.0.2.1"]),
+            segment("own", &["224.0.0.167:53317"]),
+        ];
+        let addresses = ["10.42.0.7/24".parse().unwrap()];
+        let read = |decisions: &Decisions| {
+            let mut config = Config::parse(&format!(
+                "{EXAMPLE}\n[segments.own]\nforward = [\"224.0.0.1\"]\n"
+            ))
+            .unwrap();
+            config.add_bundle_segments(&bundle, decisions, &addresses);
+            let states: Vec<RouteState> = config.offered_segments.iter().map(|s| s.state).collect();
+            let used: Vec<String> = config
+                .segments()
+                .iter()
+                .flat_map(|(name, list)| list.iter().map(move |f| format!("{name}={f}")))
+                .collect();
+            (states, used)
+        };
+        // nothing without a decision, but on a machine
+        let mut decisions = Decisions::default();
+        assert_eq!(
+            read(&decisions),
+            (
+                vec![Undecided, Undecided, Undecided, Undecided, LeftOut, LeftOut],
+                vec!["own=224.0.0.1".to_string()]
+            )
+        );
+        // by segment and destination
+        decisions.decide_carried("friends=224.0.0.167:53317".parse().unwrap(), true);
+        decisions.decide_carried("tv=10.42.0.255".parse().unwrap(), false);
+        decisions.decide_carried("own=224.0.0.167:53317".parse().unwrap(), true);
+        let (states, used) = read(&decisions);
+        assert_eq!(
+            states,
+            [Accepted, Undecided, Undecided, Rejected, LeftOut, LeftOut]
+        );
+        assert_eq!(used, ["friends=224.0.0.167:53317", "own=224.0.0.1"]);
+        decisions.machine = true;
+        let (states, used) = read(&decisions);
+        assert_eq!(
+            states,
+            [Accepted, Accepted, Accepted, Rejected, LeftOut, LeftOut]
+        );
+        assert_eq!(used.len(), 4);
     }
 
     /// A machine takes the server's rules and routes; any other device

@@ -318,8 +318,8 @@ A-labels, none twice; no server twice in a forward, and none at the resolver's a
 `dns` that breaks any of this makes the bundle malformed. Nodes up to 0.2.4 ignore `dns`. At
 most 32 `routes`, each a network (no host bits set); nodes up to 0.3.x ignore them (see
 Routes). At most 4 `segments` with 16 destinations each, no name and no destination of a segment
-twice; names have 1 to 64 bytes, no `/`, `=`, `,` or control characters, and no spaces at the
-start or end; IPv6 destinations are multicast addresses, and ports aren't 0. Nodes up to 0.3.x
+twice; names have 1 to 64 bytes: letters, digits, `-`, `_`, `.` and spaces, no `-` at the start and
+no space at either end; IPv6 destinations are multicast addresses, and ports aren't 0. Nodes up to 0.3.x
 ignore them (see Segments). At most 128 `inbound` rules, with at most 32 `groups` or `cidrs` and 4096 `local_cidrs`
 each; a rule the device doesn't understand doesn't make the bundle malformed (see Machines).
 
@@ -410,6 +410,23 @@ devices into segments one by one; they have nothing to do with groups. When it d
 device to renew (`renew_after`), and sends a segment only once the certificate lists it. When it
 takes a device out of one, it also blocks the device's current key after a poll interval, as when
 it loses a group.
+
+What a device takes part in is its own decision, as with routes. It asks its user first, for each
+destination of each segment: the same destination in another segment has other members. Until it's
+accepted, the device neither sends to it nor takes it from the others. Machines take them without
+asking, except those rejected on them.
+
+- `weft enroll` lists what the first bundle's segments carry and asks once for all of it;
+  `--yes` accepts it.
+- What comes later waits, and is logged once. `weft status` lists it with its state.
+- `weft accept` and `weft reject` decide, beside routes: `weft accept friends` on all a segment
+  carries at the moment, `weft accept friends=224.0.0.167:53317` on one destination, and without
+  arguments on everything undecided. The decisions go into `accepted.toml` too.
+- A segment in the node's own configuration (`[segments.<name>]`) stays as it is there: the
+  bundle's destinations for it are left out. So are destinations a segment can't carry, i.e.
+  neither multicast nor a broadcast address of the device's networks.
+
+Accepting opens nothing in the firewall: what arrives still needs an `[[inbound]]` rule.
 
 ### Machines
 

@@ -96,19 +96,20 @@ pub struct Segment {
 }
 
 /// What's wrong with a segment's name, if anything. Stricter than in
-/// certificates (`cert::valid_segments`): names are arguments of
-/// `weft accept`, beside prefixes and `name=destination`, and of
-/// `weft sign`, separated by commas.
+/// certificates (`cert::valid_segments`): devices show their users
+/// commands with the names (`weft accept <name>`), to copy into a shell,
+/// where other characters could mean something.
 pub fn check_name(name: &str) -> Result<(), String> {
     if name.is_empty() || name.len() > MAX_SEGMENT_NAME {
         return Err(format!(
             "segment {name:?}: names have 1 to {MAX_SEGMENT_NAME} bytes"
         ));
     }
-    if name.trim() != name || name.contains(['/', '=', ',']) || name.chars().any(char::is_control) {
+    let allowed = |c: char| c.is_alphanumeric() || "-_. ".contains(c);
+    if name.trim() != name || name.starts_with('-') || !name.chars().all(allowed) {
         return Err(format!(
-            "segment {name:?}: names have no '/', '=', ',' or control characters, and no spaces \
-             at the start or end"
+            "segment {name:?}: names have letters, digits, '-', '_', '.' and spaces, and don't \
+             start with '-' or a space, nor end with one"
         ));
     }
     Ok(())
@@ -208,9 +209,23 @@ mod tests {
             forward: list.iter().map(|f| forward(f)).collect(),
         };
         let friends = segment("friends", &["224.0.0.167:53317", "224.0.0.167"]);
-        assert_eq!(validate(&[friends.clone(), segment("tv 2", &[])]), Ok(()));
+        assert_eq!(
+            validate(&[friends.clone(), segment("Büro-tv 2", &[])]),
+            Ok(())
+        );
         assert!(validate(&[friends.clone(), friends]).is_err());
-        for bad in ["", " a", "a/b", "a=b", "a,b", "a\nb", &"x".repeat(65)] {
+        for bad in [
+            "",
+            " a",
+            "-a",
+            "a/b",
+            "a=b",
+            "a,b",
+            "a\nb",
+            "$(a)",
+            "a'b",
+            &"x".repeat(65),
+        ] {
             assert!(validate(&[segment(bad, &[])]).is_err(), "{bad:?}");
         }
         for bad in ["fd00::1", "224.0.0.1:0"] {

@@ -331,6 +331,7 @@ fn settings(config: &Config) -> Settings {
                 dir: enrolled.dir.display().to_string(),
                 machine: config.machine,
                 routes: config.offered_routes.clone(),
+                segments: config.offered_segments.clone(),
             }
         }),
     }

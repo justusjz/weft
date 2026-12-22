@@ -260,20 +260,27 @@ enum Command {
         #[command(flatten)]
         node: NodeArgs,
     },
-    /// Use routes the network of a running enrolled node offers (all those
-    /// not decided on yet without PREFIX), through its local API: traffic
-    /// to them goes through the network from now on
+    /// Use routes the network of a running enrolled node offers, or take
+    /// part in what its segments carry (all those not decided on yet
+    /// without arguments), through its local API: traffic to the routes
+    /// goes through the network from now on, and the segments' multicast
+    /// and broadcast to and from their members
     Accept {
-        /// The routes' networks, as `weft status` lists them
-        prefixes: Vec<String>,
+        /// Routes' networks, segments, or <segment>=<destination>, as
+        /// `weft status` lists them
+        #[arg(value_name = "ROUTE|SEGMENT")]
+        offers: Vec<String>,
         #[command(flatten)]
         node: NodeArgs,
     },
-    /// Don't use routes the network of a running enrolled node offers (all
-    /// those not decided on yet without PREFIX), through its local API
+    /// Don't use routes the network of a running enrolled node offers, or
+    /// what its segments carry (all those not decided on yet without
+    /// arguments), through its local API
     Reject {
-        /// The routes' networks, as `weft status` lists them
-        prefixes: Vec<String>,
+        /// Routes' networks, segments, or <segment>=<destination>, as
+        /// `weft status` lists them
+        #[arg(value_name = "ROUTE|SEGMENT")]
+        offers: Vec<String>,
         #[command(flatten)]
         node: NodeArgs,
     },
@@ -747,11 +754,11 @@ pub fn main() -> io::Result<()> {
             crate::enroll::cli::reauth(&node.api, server)
         }
         Command::Refresh { node } => crate::enroll::cli::refresh(&node.node()?.api),
-        Command::Accept { prefixes, node } => {
-            crate::enroll::cli::decide_routes(&node.node()?.api, &prefixes, true)
+        Command::Accept { offers, node } => {
+            crate::enroll::cli::decide(&node.node()?.api, &offers, true)
         }
-        Command::Reject { prefixes, node } => {
-            crate::enroll::cli::decide_routes(&node.node()?.api, &prefixes, false)
+        Command::Reject { offers, node } => {
+            crate::enroll::cli::decide(&node.node()?.api, &offers, false)
         }
         Command::Reload { node } => {
             let response = api::request(&node.node()?.api, &Request::Reload)?;

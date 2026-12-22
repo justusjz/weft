@@ -122,6 +122,21 @@ pub struct EnrollmentStatus {
     /// The bundle's routes, and whether the device uses them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<OfferedRoute>,
+    /// What the device's segments carry, and whether it takes part.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub segments: Vec<OfferedDestination>,
+}
+
+/// A multicast or broadcast destination a segment in the bundle carries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfferedDestination {
+    pub segment: String,
+    /// E.g. `224.0.0.167:53317`.
+    pub destination: String,
+    pub state: RouteState,
+    /// Why it's left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// A route the network offers in the bundle.
@@ -140,6 +155,7 @@ pub struct OfferedRoute {
     pub reason: Option<String>,
 }
 
+/// What became of a route, or of a segment's destination.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteState {

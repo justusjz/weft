@@ -21,7 +21,10 @@ use std::{
 
 use crate::{
     controlplane::sign::SigningKey,
-    enroll::message::{Networks, SignedBundle, Signers, networks},
+    enroll::{
+        message::{Networks, SignedBundle, Signers, networks},
+        segments::{self, Forward},
+    },
     node::files::{LABEL_PRIVATE_KEY, decode_key, decode_pem, encode_key, encode_pem, read_secret},
     util::prefix::Prefix,
 };
@@ -40,6 +43,9 @@ pub const FILES: [&str; 4] = [BUNDLE, KEY, NEW_KEY, DECISIONS];
 /// and none they haven't decided on yet. By prefix: the network's gateway
 /// may change, the decision stays.
 ///
+/// The same for what its segments carry (see "Segments" there): by segment
+/// and destination.
+///
 /// And whether it's a machine (see "Machines" there).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Decisions {
@@ -50,6 +56,36 @@ pub struct Decisions {
     pub machine: bool,
     pub accepted_routes: Vec<Prefix>,
     pub rejected_routes: Vec<Prefix>,
+    pub accepted_segments: Vec<Carried>,
+    pub rejected_segments: Vec<Carried>,
+}
+
+/// A destination a segment carries, e.g. `friends=224.0.0.167:53317`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Carried {
+    pub segment: String,
+    pub destination: Forward,
+}
+
+impl std::str::FromStr for Carried {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Carried, String> {
+        let (segment, destination) = text
+            .split_once('=')
+            .ok_or_else(|| format!("{text:?} isn't <segment>=<destination>"))?;
+        segments::check_name(segment)?;
+        Ok(Carried {
+            segment: segment.to_owned(),
+            destination: destination.parse()?,
+        })
+    }
+}
+
+impl std::fmt::Display for Carried {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}={}", self.segment, self.destination)
+    }
 }
 
 /// `Decisions` in the file.
@@ -61,9 +97,13 @@ struct DecisionsFile {
     accepted_routes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     rejected_routes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    accepted_segments: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rejected_segments: Vec<String>,
 }
 
-/// What the user decided on a route.
+/// What the user decided on a route, or on what a segment carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
     Accepted,
@@ -72,25 +112,31 @@ pub enum Decision {
 }
 
 impl Decisions {
-    /// The file's text; entries that aren't prefixes are left out, with a
-    /// warning (a mistake in the file mustn't keep the node from running).
+    /// The file's text; entries that aren't what they should be are left out,
+    /// with a warning (a mistake in the file mustn't keep the node from running).
     pub fn parse(text: &str) -> Result<Decisions, String> {
         let file: DecisionsFile = toml::from_str(text).map_err(|e| e.to_string())?;
-        let prefixes = |list: Vec<String>| {
+        fn entries<T: std::str::FromStr<Err = String>>(list: Vec<String>) -> Vec<T> {
             list.into_iter()
-                .filter_map(|p| match p.parse::<Prefix>() {
-                    Ok(prefix) => Some(prefix.network()),
-                    Err(e) => {
-                        log::warn!(entry = p.as_str(), error:% = e; "left out an entry of accepted.toml");
-                        None
-                    }
+                .filter_map(|text| {
+                    text.parse()
+                        .inspect_err(|e| {
+                            log::warn!(entry = text.as_str(), error:% = e; "left out an entry of accepted.toml");
+                        })
+                        .ok()
                 })
                 .collect()
+        }
+        let prefixes = |list| {
+            let prefixes = entries::<Prefix>(list).into_iter();
+            prefixes.map(Prefix::network).collect()
         };
         Ok(Decisions {
             machine: file.machine,
             accepted_routes: prefixes(file.accepted_routes),
             rejected_routes: prefixes(file.rejected_routes),
+            accepted_segments: entries(file.accepted_segments),
+            rejected_segments: entries(file.rejected_segments),
         })
     }
 
@@ -109,7 +155,8 @@ impl Decisions {
     /// Store them in `dir`, atomically.
     pub fn store(&self, dir: &Path) -> io::Result<()> {
         let text = format!(
-            "# Which of the network's routes this device uses: weft accept and weft reject\n\
+            "# Which of the network's routes, and of what its segments carry, this device\n\
+             # uses: weft accept and weft reject\n\
              # write this file. machine: weft enroll wrote it, enroll again to change it.\n{}",
             self.text()
         );
@@ -118,11 +165,15 @@ impl Decisions {
 
     /// The file's text (without the comment), as `parse` reads it.
     pub fn text(&self) -> String {
-        let strings = |list: &[Prefix]| list.iter().map(Prefix::to_string).collect();
+        fn strings<T: ToString>(list: &[T]) -> Vec<String> {
+            list.iter().map(T::to_string).collect()
+        }
         let file = DecisionsFile {
             machine: self.machine,
             accepted_routes: strings(&self.accepted_routes),
             rejected_routes: strings(&self.rejected_routes),
+            accepted_segments: strings(&self.accepted_segments),
+            rejected_segments: strings(&self.rejected_segments),
         };
         toml::to_string(&file).expect("strings serialize")
     }
@@ -152,6 +203,26 @@ impl Decisions {
         match accept {
             true => self.accepted_routes.push(prefix),
             false => self.rejected_routes.push(prefix),
+        }
+    }
+
+    pub fn carried(&self, carried: &Carried) -> Decision {
+        if self.rejected_segments.contains(carried) {
+            Decision::Rejected
+        } else if self.accepted_segments.contains(carried) {
+            Decision::Accepted
+        } else {
+            Decision::Undecided
+        }
+    }
+
+    /// Accept (or reject) what a segment carries from now on.
+    pub fn decide_carried(&mut self, carried: Carried, accept: bool) {
+        self.accepted_segments.retain(|c| *c != carried);
+        self.rejected_segments.retain(|c| *c != carried);
+        match accept {
+            true => self.accepted_segments.push(carried),
+            false => self.rejected_segments.push(carried),
         }
     }
 }
@@ -479,6 +550,19 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.accepted_routes, [a]);
         assert!(Decisions::parse("accepted_routes = 5").is_err());
+        // what segments carry: by segment and destination
+        let mut decisions = Decisions::default();
+        let friends: Carried = "friends=224.0.0.167:53317".parse().unwrap();
+        let tv: Carried = "tv 2=224.0.0.167:53317".parse().unwrap();
+        decisions.decide_carried(friends.clone(), true);
+        assert_eq!(decisions.carried(&tv), Decision::Undecided);
+        decisions.decide_carried(tv.clone(), true);
+        decisions.decide_carried(tv.clone(), false);
+        assert_eq!(decisions.carried(&friends), Decision::Accepted);
+        assert_eq!(decisions.carried(&tv), Decision::Rejected);
+        assert_eq!(Decisions::parse(&decisions.text()), Ok(decisions));
+        let parsed = Decisions::parse("accepted_segments = [\"a\", \"a=x\", \"a=ff02::fb\"]");
+        assert_eq!(parsed.unwrap().accepted_segments.len(), 1);
         // a machine stays one, whatever is decided on its routes
         let mut decisions = Decisions::machine();
         decisions.decide_route("10.0.0.0/8".parse().unwrap(), false);

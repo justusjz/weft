@@ -382,8 +382,9 @@ pub fn machine_decisions() -> String {
     state::Decisions::machine().text()
 }
 
-/// The decisions on the network's routes (`routes`, as for `config`), with
-/// the routes to `prefixes` accepted (or rejected) from now on.
+/// The decisions on the network's routes and segments (`routes`, as for
+/// `config`), with the routes to `prefixes` accepted (or rejected) from now
+/// on; `<segment>=<destination>` among them is what a segment carries.
 pub fn decide_routes(
     routes: Option<&str>,
     prefixes: &[String],
@@ -394,6 +395,10 @@ pub fn decide_routes(
         None => state::Decisions::default(),
     };
     for prefix in prefixes {
+        if prefix.contains('=') {
+            decisions.decide_carried(prefix.parse()?, accept);
+            continue;
+        }
         let parsed: crate::util::prefix::Prefix =
             prefix.parse().map_err(|e| format!("{prefix}: {e}"))?;
         decisions.decide_route(parsed.network(), accept);

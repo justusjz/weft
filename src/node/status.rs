@@ -31,6 +31,29 @@ fn route_line(route: &crate::controlplane::status::OfferedRoute) -> String {
     format!("{prefix} via {}{public}: {state}", printable(&route.via))
 }
 
+/// What one of the bundle's segments carries, for the overview.
+fn segment_line(s: &crate::controlplane::status::OfferedDestination) -> String {
+    use crate::controlplane::status::RouteState;
+    let (name, destination) = (printable(&s.segment), printable(&s.destination));
+    // names have no quotes (see `segments::check_name`), but spaces
+    let argument = match name.contains(' ') {
+        true => format!("'{name}={destination}'"),
+        false => format!("{name}={destination}"),
+    };
+    let state = match s.state {
+        RouteState::Accepted => "used".to_string(),
+        RouteState::Rejected => format!("rejected (weft accept {argument} to use it)"),
+        RouteState::Undecided => {
+            format!("not used until accepted: weft accept {argument} (or weft reject)")
+        }
+        RouteState::LeftOut => format!(
+            "left out: {}",
+            printable(s.reason.as_deref().unwrap_or("?"))
+        ),
+    };
+    format!("{name}, {destination}: {state}")
+}
+
 /// Text from elsewhere (the enrollment server), without control
 /// characters, which could do things in a terminal.
 fn printable(text: &str) -> String {
@@ -151,6 +174,10 @@ pub fn overview(status: &Status, now: u64, earlier: Option<&Earlier>) -> String 
         for (i, route) in enrollment.routes.iter().enumerate() {
             let label = if i == 0 { "routes:" } else { "" };
             let _ = writeln!(out, "{label:<13}{}", route_line(route));
+        }
+        for (i, destination) in enrollment.segments.iter().enumerate() {
+            let label = if i == 0 { "segments:" } else { "" };
+            let _ = writeln!(out, "{label:<13}{}", segment_line(destination));
         }
     }
     let t = &status.traffic;
@@ -999,7 +1026,7 @@ fd00::9  - (relay)  down   -                 -       -         -
     #[test]
     fn enrollment() {
         use crate::controlplane::status::{
-            EnrollmentStatus, NoticeStatus, OfferedRoute, RouteState,
+            EnrollmentStatus, NoticeStatus, OfferedDestination, OfferedRoute, RouteState,
         };
         let status = Status {
             enrollment: Some(EnrollmentStatus {
@@ -1034,6 +1061,17 @@ fd00::9  - (relay)  down   -                 -       -         -
                         reason: None,
                     },
                 ],
+                segments: [
+                    ("friends", RouteState::Accepted),
+                    ("tv 2", RouteState::Undecided),
+                ]
+                .map(|(segment, state)| OfferedDestination {
+                    segment: segment.into(),
+                    destination: "224.0.0.167:53317".into(),
+                    state,
+                    reason: None,
+                })
+                .into(),
                 ..Default::default()
             }),
             peers: vec![],
@@ -1049,6 +1087,8 @@ notices:     1970-01-02 00:00:00 UTC  New device phone joined [2J
              1970-01-03 00:00:00 UTC  Bye
 routes:      10.77.0.0/16 via fd00::1: not used until accepted: weft accept 10.77.0.0/16 (or weft reject)
              8.8.8.0/24 via fd00::1, public addresses: used
+segments:    friends, 224.0.0.167:53317: used
+             tv 2, 224.0.0.167:53317: not used until accepted: weft accept 'tv 2=224.0.0.167:53317' (or weft reject)
 "
         ), "{text}");
     }
