@@ -157,8 +157,8 @@ final class TunnelTests: XCTestCase {
         guard let invite = ProcessInfo.processInfo.environment["WEFT_TEST_INVITE"] else {
             throw XCTSkip("needs a server (swift.sh)")
         }
-        let state = try XCTUnwrap(Weft.enroll(invite: invite, name: "phone").state)
-        let profile = try profiles.addEnrolled(state: state)
+        let state = try XCTUnwrap(Weft.enroll(invite: invite, name: "phone", machine: false).state)
+        let profile = try profiles.addEnrolled(state: state, machine: false)
         XCTAssertEqual(profile.name, "test CA")
         let provider = PacketTunnelProvider()
         XCTAssertNil(start(provider))

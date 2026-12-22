@@ -162,6 +162,7 @@ struct DetailsView: View {
             if summary.removed {
                 Text("Removed from the network by its enrollment server.").foregroundStyle(.red)
             } else {
+                if summary.machine { Text("A machine: the server manages its firewall and routes.") }
                 LabeledContent("Addresses", value: list(summary.addresses))
                 LabeledContent("Groups", value: list(summary.groups))
                 if let networks { LabeledContent("Networks through Weft", value: list(networks)) }

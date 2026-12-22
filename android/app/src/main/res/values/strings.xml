@@ -39,6 +39,9 @@
     <string name="join_ca">CA: %1$s</string>
     <string name="join_no_ca">CA: not given in the invite (trusted as the server says)</string>
     <string name="join_warning">Only join networks you were invited to by someone you trust, with an invite you got from them directly.</string>
+    <string name="join_machine_title">Let this server manage the phone\'s firewall?</string>
+    <string name="join_machine">This invite is for a machine that is managed remotely. Whoever controls the server can then open any of this phone\'s ports to the network\'s other devices, and send its traffic through the network, at any time and without asking. Don\'t agree for a personal device. To change it later, delete the profile and join again.</string>
+    <string name="join_as_machine">Join as a machine</string>
     <string name="joined_title">Joined</string>
     <string name="joined_networks">When connected, traffic to these networks goes through Weft:</string>
     <string name="joined_remove">If that isn\'t what you expected, delete the profile before connecting.</string>
@@ -63,6 +66,7 @@
     <string name="details_networks">Networks through Weft: %1$s</string>
     <string name="details_expires">Certificate expires: %1$s</string>
     <string name="details_expired">The certificate has expired.</string>
+    <string name="details_machine">A machine: the server manages its firewall and routes.</string>
     <string name="details_removed">Removed from the network by its enrollment server.</string>
     <string name="dns">DNS</string>
     <string name="dns_no_zones">Every name goes to the network\'s DNS servers.</string>

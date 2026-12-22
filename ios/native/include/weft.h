@@ -90,14 +90,15 @@ char *weft_dns_status(int64_t handle);
 
 // --- Enrollment
 
-// {"server", "ca" (or null), "code"}
+// {"server", "ca" (or null), "code", "machine"}
 char *weft_read_invite(const char *invite);
 
 // Starts enrolling this device; blocks. Done: {"state"}; the user signs in,
 // and enters the code the page shows: {"handle", "url"}; waiting for
 // approval: {"handle"}; failed: {"error", "again", "handle"}, `again` if
-// another code may be tried.
-char *weft_enroll(const char *invite, const char *name);
+// another code may be tried. `machine`: the user agreed that the server
+// manages the device, which an invite for a machine needs.
+char *weft_enroll(const char *invite, const char *name, bool machine);
 
 // Goes on with the code, or without one: approved meanwhile? Blocks.
 char *weft_collect(int64_t handle, const char *_Nullable code);
@@ -105,7 +106,7 @@ char *weft_collect(int64_t handle, const char *_Nullable code);
 void weft_cancel(int64_t handle);
 
 // {"server", "network", "name", "addresses", "groups", "notAfter" (Unix
-// seconds), "valid", "removed"}
+// seconds), "valid", "removed", "machine"}
 char *weft_summary(const char *state);
 
 // The local part of an enrolled profile.
@@ -120,6 +121,10 @@ char *weft_offered_routes(const char *profile, const char *_Nullable state,
 // The decisions `routes`, with the routes to `prefixes` (one per line)
 // accepted, or rejected.
 char *weft_decide_routes(const char *_Nullable routes, const char *prefixes, bool accept);
+
+// The decisions (`routes`) of a profile that enrolled as a machine: only with
+// these does it take the server's firewall rules, and routes without asking.
+char *weft_machine_decisions(void);
 
 // Runs the enrollment thread alone: its handle. Never while a node runs with
 // the same profile: both would renew.

@@ -153,6 +153,31 @@ fn errors() {
     }
 }
 
+/// Joining as a machine, which the user has to agree to: run by test.sh.
+#[test]
+#[ignore = "needs a server (test.sh)"]
+fn enrolls_as_a_machine() {
+    init();
+    let invite = c(&std::env::var("WEFT_TEST_MACHINE").unwrap());
+    // SAFETY: C strings or null, for the whole block
+    unsafe {
+        let info = result(weft_read_invite(invite.as_ptr())).unwrap();
+        assert_eq!(info["machine"], true);
+        let name = c"kiosk".as_ptr();
+        assert!(result(weft_enroll(invite.as_ptr(), name, false)).is_err());
+        let progress = result(weft_enroll(invite.as_ptr(), name, true)).unwrap();
+        let state = c(progress["state"].as_str().unwrap());
+        assert_eq!(
+            result(weft_summary(state.as_ptr())).unwrap()["machine"],
+            true
+        );
+        let profile = c(result(weft_default_profile()).unwrap().as_str().unwrap());
+        let decisions = c(result(weft_machine_decisions()).unwrap().as_str().unwrap());
+        let interface = weft_inspect(profile.as_ptr(), state.as_ptr(), decisions.as_ptr());
+        assert_eq!(result(interface).unwrap()["name"], "kiosk");
+    }
+}
+
 /// Joining a network of a real server, renewing, and a node of the enrolled
 /// device: run by test.sh, which starts the server.
 #[test]
@@ -165,7 +190,8 @@ fn enrolls() {
         let info = result(weft_read_invite(invite.as_ptr())).unwrap();
         assert!(info["server"].as_str().unwrap().starts_with("http"));
         assert_eq!(info["code"], true);
-        let progress = result(weft_enroll(invite.as_ptr(), c"phone".as_ptr())).unwrap();
+        assert_eq!(info["machine"], false);
+        let progress = result(weft_enroll(invite.as_ptr(), c"phone".as_ptr(), false)).unwrap();
         let state = c(progress["state"].as_str().unwrap());
         let summary = result(weft_summary(state.as_ptr())).unwrap();
         assert_eq!(summary["network"], "test CA");

@@ -104,23 +104,26 @@ final class Profiles: @unchecked Sendable {
     @discardableResult
     func add(_ text: String) throws -> Profile {
         let name = try Weft.inspect(profile: text, state: nil, routes: nil).name
-        return try store(name: name, profile: text, state: nil)
+        return try store(name: name, profile: text, state: nil, routes: nil)
     }
 
     /// Stores a new enrollment's profile: named after the network.
-    func addEnrolled(state: String) throws -> Profile {
+    /// `machine`: the user enrolled it as one.
+    func addEnrolled(state: String, machine: Bool) throws -> Profile {
         let profile = try Weft.defaultProfile()
         let network = try Weft.summary(state: state).network
         let name = network.isEmpty
             ? try Weft.inspect(profile: profile, state: state, routes: nil).name
             : network
-        return try store(name: name, profile: profile, state: state)
+        let routes = machine ? try Weft.machineDecisions() : nil
+        return try store(name: name, profile: profile, state: state, routes: routes)
     }
 
-    private func store(name: String, profile: String, state: String?) throws -> Profile {
+    private func store(name: String, profile: String, state: String?, routes: String?) throws -> Profile {
         let id = UUID().uuidString
         do {
             try seal(id, "bin", profile)
+            if let routes { try seal(id, "routes", routes) }
             if let state { try seal(id, "state", state) }
             // last: this one lists it
             try write(id, "name", Data(name.utf8))

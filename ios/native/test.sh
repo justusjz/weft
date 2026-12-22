@@ -13,5 +13,5 @@ WORK=$(mktemp -d)
 SERVER=
 trap '[ -z "$SERVER" ] || kill "$SERVER"; rm -rf "$WORK"' EXIT
 . ./server.sh
-WEFT_TEST_INVITE=$(invite) \
+WEFT_TEST_INVITE=$(invite) WEFT_TEST_MACHINE=$(machine_invite) \
   cargo test --locked --test bridge enrolls -- --ignored

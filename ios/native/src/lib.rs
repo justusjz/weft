@@ -519,8 +519,9 @@ pub unsafe extern "C" fn weft_read_invite(invite: *const c_char) -> *mut c_char 
     // SAFETY: a C string, as the caller promises
     let invite = unsafe { string(invite) };
     answer(
-        enrollment::read_invite(&invite)
-            .map(|info| json!({ "server": info.server, "ca": info.ca, "code": info.code })),
+        enrollment::read_invite(&invite).map(
+            |i| json!({ "server": i.server, "ca": i.ca, "code": i.code, "machine": i.machine }),
+        ),
     )
 }
 
@@ -549,11 +550,15 @@ fn went_on(
 /// # Safety
 /// The strings are null or C strings that live for the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn weft_enroll(invite: *const c_char, name: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn weft_enroll(
+    invite: *const c_char,
+    name: *const c_char,
+    machine: bool,
+) -> *mut c_char {
     // SAFETY: C strings, as the caller promises
     let (invite, name) = unsafe { (string(invite), string(name)) };
     answer(
-        enrollment::enroll(&invite, &name, "ios")
+        enrollment::enroll(&invite, &name, "ios", machine)
             .and_then(|(enrolling, progress)| went_on(next_handle(), enrolling, Ok(progress))),
     )
 }
@@ -594,6 +599,7 @@ pub unsafe extern "C" fn weft_summary(state: *const c_char) -> *mut c_char {
             "notAfter": s.not_after,
             "valid": s.valid,
             "removed": s.removed,
+            "machine": s.machine,
         })
     }))
 }
@@ -631,6 +637,11 @@ pub unsafe extern "C" fn weft_decide_routes(
     let (routes, prefixes) = unsafe { (optional(routes), string(prefixes)) };
     let prefixes: Vec<String> = prefixes.lines().map(String::from).collect();
     answer(enrollment::decide_routes(routes.as_deref(), &prefixes, accept).map(Value::from))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn weft_machine_decisions() -> *mut c_char {
+    answer(Ok(enrollment::machine_decisions().into()))
 }
 
 fn add_thread(handle: Handle, enrollment: Enrollment) {

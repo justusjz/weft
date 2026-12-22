@@ -58,9 +58,18 @@ object Weft {
 
     /**
      * Starts enrolling this device as [name] (blocks: not on the main
-     * thread). Throws IOException if the server refuses.
+     * thread). [machine]: the user agreed that the server manages it, which
+     * an invite for a machine needs ([InviteInfo.machine]). Throws
+     * IOException if the server refuses.
      */
-    external fun enroll(invite: String, name: String): Progress
+    external fun enroll(invite: String, name: String, machine: Boolean): Progress
+
+    /**
+     * What a profile enrolled as a machine starts with as its decisions
+     * (see [decideRoutes]): only with these does it take the server's
+     * firewall rules, and its routes without asking.
+     */
+    external fun machineDecisions(): String
 
     /** Goes on with the sign-in page's [code], or without one: approved meanwhile? Blocks. */
     external fun collect(handle: Long, code: String?): Progress
@@ -238,8 +247,11 @@ data class Interface(
             .hashCode()
 }
 
-/** An invite: the server, the CA's fingerprint, whether it has an enrollment code. */
-data class InviteInfo(val server: String, val ca: String?, val code: Boolean)
+/**
+ * An invite: the server, the CA's fingerprint, whether it has an enrollment
+ * code, and whether it's for a machine, whose firewall the server manages.
+ */
+data class InviteInfo(val server: String, val ca: String?, val code: Boolean, val machine: Boolean)
 
 /**
  * How an enrollment goes on: done with [state]; or, kept as [handle], the
@@ -261,6 +273,8 @@ data class Summary(
     val notAfter: Long,
     val valid: Boolean,
     val removed: Boolean,
+    /** A machine: the server manages its firewall and routes. */
+    val machine: Boolean,
 )
 
 /** What an enrollment thread tells the app. */

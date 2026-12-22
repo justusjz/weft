@@ -26,6 +26,8 @@ final class Join {
 
     /// The enrollment Weft keeps, to cancel when the user gives up.
     private var pending: Int64?
+    /// The user agreed to a machine's invite.
+    private var machine = false
     private var closed = false
     private let model: Model
 
@@ -45,12 +47,14 @@ final class Join {
         }
     }
 
-    func enroll() async {
+    /// `machine`: as the user confirmed.
+    func enroll(machine: Bool) async {
+        self.machine = machine
         let invite = invite
         // the server names the device (the invite's name, or one of its
         // own): this is only what the protocol asks for
         let device = UIDevice.current.model
-        await ask { try Weft.enroll(invite: invite, name: device) }
+        await ask { try Weft.enroll(invite: invite, name: device, machine: machine) }
     }
 
     func submitCode(_ handle: Int64) async {
@@ -95,7 +99,7 @@ final class Join {
             pending = nil
             do {
                 guard let profiles = model.profiles else { throw Weft.Failure(message: "The profiles can't be read.") }
-                let profile = try profiles.addEnrolled(state: state)
+                let profile = try profiles.addEnrolled(state: state, machine: machine)
                 // what the network's certificate makes this device route:
                 // the user sees it before connecting
                 let networks = (try? profiles.inspect(profile.id).routes) ?? []
@@ -149,6 +153,17 @@ private struct JoinSteps: View {
                     .autocorrectionDisabled()
                     .onSubmit { join.read() }
             case .confirm(let info):
+                if info.machine {
+                    Section {
+                        Text("""
+                            This invite is for a machine that is managed remotely. Whoever controls the server \
+                            can then open any of this device's ports to the network's other devices, and send \
+                            its traffic through the network, at any time and without asking. Don't agree for a \
+                            personal device. To change it later, delete the profile and join again.
+                            """)
+                            .foregroundStyle(.red)
+                    }
+                }
                 Section {
                     LabeledContent("Server", value: info.server)
                     LabeledContent("CA", value: info.ca ?? "not given in the invite (trusted as the server says)")
@@ -197,7 +212,7 @@ private struct JoinSteps: View {
 
     private var title: String {
         switch join.step {
-        case .confirm: "Join this network?"
+        case .confirm(let info): info.machine ? "Let this server manage the firewall?" : "Join this network?"
         case .done: "Joined"
         default: "Join a network"
         }
@@ -215,7 +230,10 @@ private struct JoinSteps: View {
     @ViewBuilder private var confirm: some View {
         switch join.step {
         case .invite: Button("Continue") { join.read() }.disabled(join.invite.isEmpty)
-        case .confirm: Button("Join") { Task { await join.enroll() } }
+        case .confirm(let info):
+            Button(info.machine ? "Join as a machine" : "Join") {
+                Task { await join.enroll(machine: info.machine) }
+            }
         case .signIn(let handle, _):
             Button("Continue") { Task { await join.submitCode(handle) } }.disabled(join.code.isEmpty)
         case .done(let profile, _, let routes):

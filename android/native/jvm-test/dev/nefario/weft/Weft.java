@@ -9,13 +9,14 @@ public class Weft {
     public static native String await(long handle);
 
     public static native InviteInfo readInvite(String invite);
-    public static native Progress enroll(String invite, String name) throws java.io.IOException;
+    public static native Progress enroll(String invite, String name, boolean machine) throws java.io.IOException;
     public static native Progress collect(long handle, String code) throws java.io.IOException;
     public static native void cancel(long handle);
     public static native Summary summary(String state);
     public static native String defaultProfile();
     public static native String offeredRoutes(String profile, String state, String routes);
     public static native String decideRoutes(String routes, String[] prefixes, boolean accept);
+    public static native String machineDecisions();
     public static native long startEnrollment(String profile, String state);
     public static native void stopEnrollment(long handle);
     public static native Event event(long handle);

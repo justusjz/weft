@@ -34,7 +34,7 @@ data class Notice(val id: Long, val time: Long, val text: String)
  * and the enrollment's state (`$id.state`, holding the key), which only
  * the VPN service changes (its enrollment threads). Its notices, whether
  * the user has to sign in again, and the user's decisions on its network's
- * routes (`$id.routes`) are kept beside them.
+ * routes, and whether it's a machine (`$id.routes`), are kept beside them.
  */
 class Profiles(private val context: Context) {
     private val dir = File(context.filesDir, "profiles").apply { mkdirs() }
@@ -52,14 +52,17 @@ class Profiles(private val context: Context) {
     /** Checks the profile ([Weft.inspect] throws if it's invalid) and stores it. */
     fun add(text: String): Profile {
         val name = Weft.inspect(text, null, null).name
-        return store(name, text, null)
+        return store(name, text, null, null)
     }
 
-    /** Stores a new enrollment's profile, with its [state]: named after the network. */
-    fun addEnrolled(state: String): Profile {
+    /**
+     * Stores a new enrollment's profile, with its [state]: named after the
+     * network. [machine]: the user enrolled it as one.
+     */
+    fun addEnrolled(state: String, machine: Boolean): Profile {
         val profile = Weft.defaultProfile()
         val name = Weft.summary(state).network.ifBlank { Weft.inspect(profile, state, null).name }
-        return store(name, profile, state)
+        return store(name, profile, state, if (machine) Weft.machineDecisions() else null)
     }
 
     /** Gives the profile [id] another name, only here (the server never sees it). */
@@ -68,9 +71,10 @@ class Profiles(private val context: Context) {
         changed()
     }
 
-    private fun store(name: String, profile: String, state: String?): Profile {
+    private fun store(name: String, profile: String, state: String?, routes: String?): Profile {
         val id = UUID.randomUUID().toString()
         File(dir, "$id.bin").writeBytes(encrypt(profile.toByteArray()))
+        routes?.let { setRoutes(id, it) }
         state?.let { writeState(id, it) }
         File(dir, "$id.name").writeText(name)
         if (selected() == null) select(id)

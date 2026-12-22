@@ -98,9 +98,17 @@ enum Weft {
         try result(weft_read_invite(invite))
     }
 
-    /// Starts enrolling this device. Blocks.
-    static func enroll(invite: String, name: String) throws -> Progress {
-        try result(weft_enroll(invite, name))
+    /// Starts enrolling this device. `machine`: the user agreed that the
+    /// server manages it, which an invite for a machine needs. Blocks.
+    static func enroll(invite: String, name: String, machine: Bool) throws -> Progress {
+        try result(weft_enroll(invite, name, machine))
+    }
+
+    /// What a profile enrolled as a machine starts with as its decisions:
+    /// only with these does it take the server's firewall rules, and its
+    /// routes without asking.
+    static func machineDecisions() throws -> String {
+        try result(weft_machine_decisions())
     }
 
     /// Goes on with the sign-in page's code, or without one: approved
@@ -281,12 +289,14 @@ struct DNSStatus: Codable, Equatable {
     }
 }
 
-/// An invite: the server, the CA's fingerprint, and whether it has an
-/// enrollment code.
+/// An invite: the server, the CA's fingerprint, whether it has an
+/// enrollment code, and whether it's for a machine, whose firewall the
+/// server manages.
 struct InviteInfo: Decodable, Equatable {
     let server: String
     let ca: String?
     let code: Bool
+    let machine: Bool
 }
 
 /// How an enrollment goes on: done with `state`; or, kept as `handle`, the
@@ -314,6 +324,8 @@ struct Summary: Decodable {
     let notAfter: UInt64
     let valid: Bool
     let removed: Bool
+    /// A machine: the server manages its firewall and routes.
+    let machine: Bool
 }
 
 /// A route an enrolled profile's network offers: to `prefix`, through the

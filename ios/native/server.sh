@@ -1,6 +1,7 @@
 # Runs a real enrollment server for tests, over plain HTTP on loopback, with
 # certificates for 20 seconds: sourced, with ROOT (the checkout) and WORK (an
-# empty directory). Leaves its process in SERVER; `invite` makes an invite.
+# empty directory). Leaves its process in SERVER; `invite` makes an
+# invite, `machine_invite` one for a machine.
 # Needs weft and weft-server in target/release (cargo build --release;
 # cargo build --release --features server --bin weft-server).
 W=$ROOT/target/release/weft
@@ -32,4 +33,7 @@ for _ in $(seq 50); do
 done
 invite() {
   "$S" code --admin "$WORK/server.sock" --name phone --groups staff
+}
+machine_invite() {
+  "$S" code --admin "$WORK/server.sock" --name kiosk --machine
 }

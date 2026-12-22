@@ -15,7 +15,7 @@
 //!
 //! Enrollment (see `weft::enrollment`): the app keeps the state, a text,
 //! encrypted like profiles.
-//! - `readInvite(invite): InviteInfo`, then `enroll(invite, name):
+//! - `readInvite(invite): InviteInfo`, then `enroll(invite, name, machine):
 //!   Progress` and, while it's pending, `collect(handle, code)`;
 //!   `cancel(handle)` forgets one. `Progress.state` is the new state.
 //! - `summary(state): Summary`, `defaultProfile(): String`.
@@ -577,11 +577,12 @@ pub extern "system" fn Java_dev_nefario_weft_Weft_readInvite<'caller>(
         let ca = new_string(env, info.ca.as_deref())?;
         env.new_object(
             jni_str!("dev/nefario/weft/InviteInfo"),
-            jni_sig!((java.lang.String, java.lang.String, jboolean) -> void),
+            jni_sig!((java.lang.String, java.lang.String, jboolean, jboolean) -> void),
             &[
                 JValue::Object(&server),
                 JValue::Object(&ca),
                 JValue::Bool(info.code),
+                JValue::Bool(info.machine),
             ],
         )
         .map_err(jni)
@@ -646,19 +647,21 @@ fn went_on<'local>(
     }
 }
 
-/// `enroll(invite: String, name: String): Progress`: blocks (network).
+/// `enroll(invite: String, name: String, machine: Boolean): Progress`:
+/// blocks (network). `machine`: the user agreed to that.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_nefario_weft_Weft_enroll<'caller>(
     mut unowned: EnvUnowned<'caller>,
     _class: JClass<'caller>,
     invite: JString<'caller>,
     name: JString<'caller>,
+    machine: jni::sys::jboolean,
 ) -> JObject<'caller> {
     init_logging();
     throwing(&mut unowned, |env| {
         let invite = string(env, &invite)?;
         let name = string(env, &name)?;
-        let (enrolling, progress) = enrollment::enroll(&invite, &name, "android")
+        let (enrolling, progress) = enrollment::enroll(&invite, &name, "android", machine)
             .map_err(|e| Failure::Io(io::Error::other(e)))?;
         went_on(env, next_handle(), enrolling, Ok(progress))
     })
@@ -728,6 +731,7 @@ pub extern "system" fn Java_dev_nefario_weft_Weft_summary<'caller>(
                 java.lang.String[],
                 jlong,
                 jboolean,
+                jboolean,
                 jboolean
             ) -> void),
             &[
@@ -739,6 +743,7 @@ pub extern "system" fn Java_dev_nefario_weft_Weft_summary<'caller>(
                 JValue::Long(summary.not_after.min(i64::MAX as u64) as jlong),
                 JValue::Bool(summary.valid),
                 JValue::Bool(summary.removed),
+                JValue::Bool(summary.machine),
             ],
         )
         .map_err(jni)
@@ -795,6 +800,18 @@ pub extern "system" fn Java_dev_nefario_weft_Weft_decideRoutes<'caller>(
         let text = enrollment::decide_routes(routes.as_deref(), &prefixes, accept)
             .map_err(Failure::Profile)?;
         new_string(env, Some(&text))
+    })
+}
+
+/// `machineDecisions(): String`: the decisions (`routes`) of a profile that
+/// enrolled as a machine, stored before its state.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_nefario_weft_Weft_machineDecisions<'caller>(
+    mut unowned: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) -> JString<'caller> {
+    throwing(&mut unowned, |env| {
+        new_string(env, Some(&enrollment::machine_decisions()))
     })
 }
 

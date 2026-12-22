@@ -56,6 +56,7 @@ for _ in $(seq 50); do
 done
 INVITE=$("$S" code --admin "$WORK/server.sock" --name phone --groups staff)
 SECOND=$("$S" code --admin "$WORK/server.sock" --name tablet)
+MACHINE=$("$S" code --admin "$WORK/server.sock" --name kiosk --machine)
 javac -d "$WORK/classes" dev/nefario/weft/*.java
 java --enable-native-access=ALL-UNNAMED -Djava.library.path=../target/release -cp "$WORK/classes" \
-  dev.nefario.weft.Test "$WORK/profile.toml" "$INVITE" "$SECOND"
+  dev.nefario.weft.Test "$WORK/profile.toml" "$INVITE" "$SECOND" "$MACHINE"

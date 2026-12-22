@@ -140,6 +140,7 @@ impl State {
             not_after: tbs.map_or(0, |t| t.not_after),
             valid: state::certificate_valid(&self.bundle, now()),
             removed: network.is_none(),
+            machine: network.is_some_and(|n| n.machine.is_some()),
             notices: bundle.notices.clone(),
         }
     }
@@ -191,6 +192,8 @@ pub struct Summary {
     pub valid: bool,
     /// The server removed the device.
     pub removed: bool,
+    /// It's a machine: the server manages its firewall and routes.
+    pub machine: bool,
     /// The bundle's notices (the newest).
     pub notices: Vec<Notice>,
 }
@@ -202,6 +205,9 @@ pub struct InviteInfo {
     pub ca: Option<String>,
     /// Whether it has an enrollment code (otherwise the user signs in).
     pub code: bool,
+    /// The device enrolls as a machine, whose firewall and routes the
+    /// server manages: the user has to agree to that.
+    pub machine: bool,
 }
 
 pub fn read_invite(text: &str) -> Result<InviteInfo, String> {
@@ -210,6 +216,7 @@ pub fn read_invite(text: &str) -> Result<InviteInfo, String> {
         server: invite.server,
         ca: invite.ca.map(|ca| hex(&ca)),
         code: invite.code.is_some(),
+        machine: invite.machine,
     })
 }
 
@@ -241,9 +248,24 @@ fn client() -> io::Result<Client<Https>> {
 }
 
 /// Start enrolling with `invite`, as `name` on `platform`, with a new key
-/// of `weft enroll`'s default algorithm.
-pub fn enroll(invite: &str, name: &str, platform: &str) -> Result<(Enrolling, Progress), String> {
+/// of `weft enroll`'s default algorithm. `machine`: the user agreed to
+/// enroll as a machine, which such an invite needs (and no other takes);
+/// the app then keeps `machine_decisions` as the profile's decisions, from
+/// the start.
+pub fn enroll(
+    invite: &str,
+    name: &str,
+    platform: &str,
+    machine: bool,
+) -> Result<(Enrolling, Progress), String> {
     let invite = Invite::parse(invite)?;
+    if invite.machine != machine {
+        return Err(match invite.machine {
+            true => "this invite is for a machine managed by the server: that has to be confirmed",
+            false => "this invite isn't for a machine",
+        }
+        .into());
+    }
     let mut client = client().map_err(|e| e.to_string())?;
     // as `weft enroll`'s default
     let algorithm = crate::controlplane::sign::algorithm_from_name("mldsa65-p384").expect("known");
@@ -352,6 +374,12 @@ pub fn config(profile: &str, state: &State, routes: Option<&str>) -> Result<Conf
         })
         .map_err(|e| e.to_string())?;
     Ok(config)
+}
+
+/// The decisions of a device that just enrolled as a machine (`routes`, as
+/// for `config`): only with these does it take the server's firewall rules.
+pub fn machine_decisions() -> String {
+    state::Decisions::machine().text()
 }
 
 /// The decisions on the network's routes (`routes`, as for `config`), with

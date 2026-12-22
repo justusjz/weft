@@ -49,6 +49,25 @@ public class Test {
             enroll(args[1]);
             renew(args[2]);
         }
+        if (args.length > 3) {
+            machine(args[3]);
+        }
+    }
+
+    // Enrolling as a machine: only if the user agreed to it.
+    static void machine(String invite) throws Exception {
+        check(Weft.readInvite(invite).machine, "a machine's invite");
+        try {
+            Weft.enroll(invite, "kiosk", false);
+            check(false, "a machine has to be confirmed");
+        } catch (java.io.IOException e) {
+            check(true, "a machine has to be confirmed: " + e.getMessage());
+        }
+        String state = Weft.enroll(invite, "kiosk", true).state;
+        check(Weft.summary(state).machine, "enrolled as a machine");
+        String decisions = Weft.machineDecisions();
+        check(decisions.contains("machine = true"), "decisions " + decisions.trim());
+        check(Weft.inspect(Weft.defaultProfile(), state, decisions).name.equals("kiosk"), "with its decisions");
     }
 
     // Enrolling with a code at the reference server, then the enrollment thread.
@@ -60,9 +79,9 @@ public class Test {
             check(true, "a broken invite is rejected: " + e.getMessage());
         }
         InviteInfo info = Weft.readInvite(invite);
-        check(info.server.startsWith("http://127.0.0.1:") && info.ca != null && info.code, "invite " + info.server);
+        check(info.server.startsWith("http://127.0.0.1:") && info.ca != null && info.code && !info.machine, "invite " + info.server);
 
-        Progress p = Weft.enroll(invite, "phone");
+        Progress p = Weft.enroll(invite, "phone", false);
         check(p.state != null && p.url == null && p.error == null, "enrolled with the code");
         Summary s = Weft.summary(p.state);
         check(s.name.equals("phone") && s.valid && !s.removed, "summary " + s.name + " " + Arrays.toString(s.addresses));
@@ -80,7 +99,7 @@ public class Test {
         }
 
         try {
-            Weft.enroll(invite, "phone");
+            Weft.enroll(invite, "phone", false);
             check(false, "the code is used up");
         } catch (java.io.IOException e) {
             check(true, "the code is used up: " + e.getMessage());
@@ -103,7 +122,7 @@ public class Test {
     // The enrollment thread renews: the app gets the state with the new
     // key, then the one with the new certificate, and stores each.
     static void renew(String invite) throws Exception {
-        String state = Weft.enroll(invite, "tablet").state;
+        String state = Weft.enroll(invite, "tablet", false).state;
         long notAfter = Weft.summary(state).notAfter;
         long handle = Weft.startEnrollment(Weft.defaultProfile(), state);
         int stores = 0;

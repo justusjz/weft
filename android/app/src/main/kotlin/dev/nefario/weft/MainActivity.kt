@@ -465,6 +465,8 @@ private fun JoinDialog(initial: String, onClose: (Profile?) -> Unit) {
     var error by remember { mutableStateOf<String?>(null) }
     /** The enrollment kept by the library, to cancel when the dialog closes. */
     var pending by remember { mutableStateOf(0L) }
+    /** The user agreed to a machine's invite. */
+    var machine by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         if (initial.isNotEmpty()) {
@@ -488,7 +490,7 @@ private fun JoinDialog(initial: String, onClose: (Profile?) -> Unit) {
             progress.state != null -> {
                 pending = 0L
                 val profile = try {
-                    Profiles(context).addEnrolled(progress.state)
+                    Profiles(context).addEnrolled(progress.state, machine)
                 } catch (e: Exception) {
                     error = context.getString(R.string.enroll_failed, e.message ?: e.toString())
                     step = previous
@@ -497,7 +499,8 @@ private fun JoinDialog(initial: String, onClose: (Profile?) -> Unit) {
                 // what the network's certificate makes this device route:
                 // the user sees it before connecting
                 val networks = runCatching {
-                    Weft.inspect(Profiles(context).read(profile.id), progress.state, null).routes.toList()
+                    val profiles = Profiles(context)
+                    Weft.inspect(profiles.read(profile.id), progress.state, profiles.routes(profile.id)).routes.toList()
                 }.getOrDefault(emptyList())
                 val routes = Profiles(context).offeredRoutes(profile.id).filter { it.state == OfferedRoute.UNDECIDED }
                 step = Join.Done(profile, networks, routes)
@@ -542,7 +545,7 @@ private fun JoinDialog(initial: String, onClose: (Profile?) -> Unit) {
             Text(
                 stringResource(
                     when (current) {
-                        is Join.Confirm -> R.string.join_title
+                        is Join.Confirm -> if (current.info.machine) R.string.join_machine_title else R.string.join_title
                         is Join.Done -> R.string.joined_title
                         else -> R.string.join_network
                     },
@@ -559,6 +562,9 @@ private fun JoinDialog(initial: String, onClose: (Profile?) -> Unit) {
                         singleLine = true,
                     )
                     is Join.Confirm -> {
+                        if (current.info.machine) {
+                            Text(stringResource(R.string.join_machine), color = MaterialTheme.colorScheme.error)
+                        }
                         Text(stringResource(R.string.join_server, current.info.server))
                         Text(current.info.ca?.let { stringResource(R.string.join_ca, it) } ?: stringResource(R.string.join_no_ca))
                         Text(stringResource(R.string.join_warning), style = MaterialTheme.typography.bodySmall)
@@ -596,8 +602,10 @@ private fun JoinDialog(initial: String, onClose: (Profile?) -> Unit) {
                     // the server names the device (the invite's name, or one of
                     // its own): this is only what the protocol asks for
                     val device = Build.MODEL?.takeIf { it.isNotBlank() } ?: "android"
-                    ask(current) { Weft.enroll(text, device) }
-                }) { Text(stringResource(R.string.join)) }
+                    val asMachine = current.info.machine
+                    machine = asMachine
+                    ask(current) { Weft.enroll(text, device, asMachine) }
+                }) { Text(stringResource(if (current.info.machine) R.string.join_as_machine else R.string.join)) }
                 is Join.SignIn -> TextButton(enabled = code.isNotBlank(), onClick = {
                     val typed = code
                     code = ""
@@ -795,6 +803,7 @@ private fun DetailsDialog(profiles: Profiles, profile: Profile, onSignIn: () -> 
                     if (it.removed) {
                         Text(stringResource(R.string.details_removed), color = MaterialTheme.colorScheme.error)
                     } else {
+                        if (it.machine) Text(stringResource(R.string.details_machine))
                         Text(stringResource(R.string.details_addresses, it.addresses.joinToString(", ")))
                         Text(stringResource(R.string.details_groups, it.groups.joinToString(", ").ifEmpty { none }))
                         networks?.let { n -> Text(stringResource(R.string.details_networks, n.joinToString(", ").ifEmpty { none })) }
