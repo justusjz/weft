@@ -1259,7 +1259,8 @@ messages of unknown type.
 A peer that removes a tunnel on purpose sends Close through it first: when it shuts down (through
 every tunnel it has), when it stops trusting the other peer's certificate (see Lifecycle), when
 that certificate expires (by its clock: the other peer's may be behind), and when the tunnel
-expires. Each peer expires tunnels by its own `tunnel_lifetime`; without the
+expires. A node that shuts down sends Close through its relayed tunnels first: a relay
+that got one forwards nothing for the node any more. Each peer expires tunnels by its own `tunnel_lifetime`; without the
 Close, a peer with a longer lifetime would keep every tunnel the other replaced by a rekey until
 its own lifetime ends.
 The receiver removes the tunnel the Close arrived on, and only that one: a Close that is delayed

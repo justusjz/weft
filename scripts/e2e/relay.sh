@@ -103,6 +103,11 @@ sleep 0.5
 echo "--- weft status hostmap (L)"; "$BIN" status --config l.toml hostmap
 echo "--- weft status relay (L)"; "$BIN" status --config l.toml relay
 echo "--- weft status (A): what L saw of A"; inns $A "$BIN" status --config a.toml | grep -E "^(listen|reports):"
+# B stops: A hears it, though B leaves its relay too
+kill $BP; sleep 1
+FAILED=
+grep -q 'tunnel removed peer=fd00::3 reason="closed by the peer"' a.log ||
+  { echo "FAIL: A didn't hear that B stopped"; FAILED=1; }
 # the bracket keeps these patterns from matching the shell running them
 kill $S $LP $AP $BP 2>/dev/null || true
 pkill -f "[t]put.py server" || true
@@ -110,3 +115,4 @@ pkill -f "[w]eft run --config" || true
 kill $RA $RB $A $B 2>/dev/null || true
 wait 2>/dev/null || true
 for n in l a b; do echo "--- $n.log"; cat $n.log; done
+[ -z "$FAILED" ]

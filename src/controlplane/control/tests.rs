@@ -3299,6 +3299,28 @@ fn relayed_tunnel() {
     assert!(ids.len() >= 2, "never rekeyed");
 }
 
+/// The relay forwards nothing for a node whose Close it got, so the peers
+/// behind it have to hear first. The order of the peers is random: several
+/// networks.
+#[test]
+fn shutdown_reaches_peers_behind_a_relay() {
+    for round in 0..20 {
+        let mut sim = relay_net(|_, _| {});
+        sim.advance(Duration::from_secs(1));
+        sim.handshake_via(1, 2, 0);
+        sim.advance(Duration::from_secs(1));
+        // A, or B, whose relay it is
+        let (stops, stays) = if round % 2 == 0 { (1, 2) } else { (2, 1) };
+        assert_eq!(sim.tunnels(stays, stops), 1);
+        let now = sim.now;
+        sim.nodes[stops].control.shutdown(now);
+        sim.collect(stops);
+        sim.advance(Duration::from_millis(100));
+        assert_eq!(sim.tunnels(stays, stops), 0, "round {round}");
+        assert_eq!(sim.tunnels(0, stops), 0);
+    }
+}
+
 /// A relay names the sender of each datagram it delivers, and answers go
 /// back to that name. B must only answer a relayed message 1 if the
 /// initiator's certificate is for the named sender.

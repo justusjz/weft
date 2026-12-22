@@ -3800,10 +3800,6 @@ impl<'n, 'a> Control<'n, 'a> {
         }
     }
 
-    /// Shutting down: tell the peer of every tunnel, so that they don't
-    /// keep sending into them until they go dead (with a restart, their
-    /// packets would get lost for that long). The tunnels stay until the
-    /// process exits.
     /// The network under the node changed, e.g. a phone moved from Wi-Fi
     /// to mobile data, and our address with it:
     /// - packets leave from the address the kernel chooses, not one that
@@ -4159,12 +4155,20 @@ impl<'n, 'a> Control<'n, 'a> {
         }
     }
 
+    /// Shutting down: tell the peer of every tunnel, so that they don't
+    /// keep sending into them until they go dead (with a restart, their
+    /// packets would get lost for that long). The tunnels stay until the
+    /// process exits.
+    ///
+    /// The relayed ones first: a relay forwards nothing for us any more
+    /// once it got the Close for its own tunnel.
     pub fn shutdown(&mut self, now: Instant) {
-        let tunnels: Vec<TunnelId> = self
+        let (relayed, direct): (Vec<_>, Vec<_>) = self
             .peers
             .values()
-            .flat_map(|p| p.tunnels.iter().map(|t| t.tunnel.id()))
-            .collect();
+            .flat_map(|p| p.tunnels.iter().map(|t| &t.tunnel))
+            .partition(|t| t.endpoint().is_relayed());
+        let tunnels: Vec<TunnelId> = relayed.iter().chain(&direct).map(|t| t.id()).collect();
         for &id in &tunnels {
             self.send_close(id, now);
         }
