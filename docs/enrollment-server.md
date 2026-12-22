@@ -190,8 +190,8 @@ the last entries of the audit log (`--last`, default 100).
 
 The server has a web interface at `<url>/admin/`: it sets the network up, and then shows its
 devices (removes them, and changes the groups of those enrolled with codes), makes invites with
-enrollment codes (valid for up to 30 days, as with `weft-server code`), and shows the audit log
-and the server's status (see "The Server's Own Lighthouse").
+enrollment codes (valid for up to 30 days, as with `weft-server code`), edits the routes (see
+"Routes"), and shows the audit log and the server's status (see "The Server's Own Lighthouse").
 An invite comes with a QR code of a link to the server's join page (`<url>/join#...`, see
 "Invites" in [enrollment.md](enrollment.md)), which opens the invite in the Android app. A device with new groups renews at its next poll, for a certificate with them, and its old key is
 blocked a poll interval after the change (see "Changing Groups" in [enrollment.md](enrollment.md));
@@ -350,7 +350,8 @@ groups = ["staff"]          # only devices of users in "staff" get this one
 Devices get the routes their groups allow in their bundles, through the lighthouse's overlay
 address (with several replicas, the first one's). A device only uses a route once its user
 accepted it: `weft enroll` asks, `weft accept` and `weft reject` decide later (see "Routes" in
-[enrollment.md](enrollment.md)). A route may not overlap the network's own addresses. A default
+[enrollment.md](enrollment.md)). A route may not lie within the network's own addresses, but may cover them (devices still
+reach those directly). A default
 route (`0.0.0.0/0`, `::/0`) and public prefixes are allowed; devices point them out when asking.
 
 The lighthouse doesn't forward packets through the kernel: it runs with `gateway_proxy` (see
@@ -358,10 +359,17 @@ The lighthouse doesn't forward packets through the kernel: it runs with `gateway
 connections, UDP flows and pings itself and opens its own sockets to the destinations. So the
 machine needs no IP forwarding and no NAT, the destinations see the server's address, and
 nothing else of the overlay reaches them. Pings need the server's group in
-`net.ipv4.ping_group_range` (e.g. `sysctl net.ipv4.ping_group_range="0 2147483647"`; in Docker,
-`--sysctl` or `sysctls:` in the compose file); without it, the lighthouse logs once and doesn't
-answer them. The lighthouse's firewall lets each route's groups in to it, and only to it. Routes
-need Linux; changing them takes a restart of the server, which restarts its lighthouse.
+`net.ipv4.ping_group_range`, which Docker allows in its containers; elsewhere, e.g.
+`sysctl net.ipv4.ping_group_range="0 2147483647"`. Without it, the lighthouse logs once and
+doesn't answer them. The lighthouse's firewall lets each route's groups in to it, and only to it. The
+proxy never connects to the machine's loopback addresses, nor to the overlay's (which a default
+route covers): those stay out of reach. Routes need Linux.
+
+The web interface's Routes page edits them (the audit log records each change): the server
+takes them at once, devices get them with their next bundle, and the lighthouse reloads
+(restarts, for its first route or after its last one, to turn its proxy on or off). Other
+replicas take them when they start again. `[[routes]]` of an imported configuration are only the
+first ones.
 
 ## State and Audit Log
 

@@ -609,6 +609,8 @@ fn api(db: &mut impl Db, site: &Site, request: &Request, path: &str, now: u64) -
         ("passkeys/remove", true) => passkeys::remove(db, &session, request, now)?,
         ("sign-in", false) => sign_in_settings(db, site)?,
         ("sign-in", true) => set_sign_in(db, &session, request, now)?,
+        ("routes", false) => routes(db)?,
+        ("routes", true) => set_routes(db, &session, request, now)?,
         _ => match db.network() {
             None => api_error(409, "the network isn't set up yet"),
             Some(network) => manage(network, &session, request, path, post, now)?,
@@ -769,6 +771,94 @@ fn set_sign_in(
             session.name, config.issuer, config.client_id
         ),
         None => format!("{} turned signing in off", session.name),
+    };
+    db.note(now, text)?;
+    Ok(json(200, &serde_json::json!({})))
+}
+
+/// The routes the server's lighthouse serves (`[[routes]]`), each with
+/// whether it's a default route or public: devices point that out.
+fn routes(db: &mut impl Db) -> Result<Response> {
+    let Some((network, _, _)) = db.tx(|tx| settings::load(tx).map_err(StoreError::new))? else {
+        return Ok(api_error(409, "the network isn't set up yet"));
+    };
+    let routes: Vec<_> = network
+        .routes
+        .iter()
+        .map(|r| {
+            let prefix = r.prefix.parse::<Prefix>().ok();
+            serde_json::json!({
+                "prefix": r.prefix,
+                "groups": r.groups,
+                "default": prefix.is_some_and(|p| p.len() == 0),
+                "public": prefix.is_some_and(|p| !crate::enroll::message::is_private(p)),
+            })
+        })
+        .collect();
+    Ok(json(200, &serde_json::json!({ "routes": routes })))
+}
+
+/// Replace the routes the server's lighthouse serves. The server takes
+/// them at once (see `reference::run`): devices get them with their next
+/// bundle, and the lighthouse reloads (or restarts, for its first route or
+/// after its last one).
+fn set_routes(
+    db: &mut impl Db,
+    session: &AdminSession,
+    request: &Request,
+    now: u64,
+) -> Result<Response> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Routes {
+        routes: Vec<settings::RouteSetting>,
+    }
+    let Ok(new) = serde_json::from_slice::<Routes>(&request.body) else {
+        return Ok(api_error(400, "malformed request"));
+    };
+    let mut routes = Vec::with_capacity(new.routes.len());
+    for route in new.routes {
+        let prefix = route.prefix.trim();
+        if prefix.parse::<Prefix>().is_err() {
+            return Ok(api_error(
+                400,
+                &format!("{prefix:?} isn't a prefix, e.g. 192.168.1.0/24"),
+            ));
+        }
+        let groups = match clean_groups(&route.groups) {
+            Ok(groups) => groups,
+            Err(e) => return Ok(api_error(400, &format!("{prefix}: {e}"))),
+        };
+        routes.push(settings::RouteSetting {
+            prefix: prefix.to_owned(),
+            groups,
+        });
+    }
+    let done = db.tx(|tx| {
+        let Some((mut network, ca, _)) = settings::load(tx).map_err(StoreError::new)? else {
+            return Ok(Err("the network isn't set up yet".to_owned()));
+        };
+        network.routes.clone_from(&routes);
+        // checked as the server will: overlaps, host bits, how many
+        if let Err(e) = network.settings(ca.clone()) {
+            return Ok(Err(e.to_string()));
+        }
+        settings::store_settings(tx, &network, &ca).map_err(StoreError::new)?;
+        Ok(Ok(()))
+    })?;
+    if let Err(e) = done {
+        return Ok(api_error(400, &e));
+    }
+    let list: Vec<String> = routes
+        .iter()
+        .map(|r| match r.groups.is_empty() {
+            true => r.prefix.clone(),
+            false => format!("{} ({})", r.prefix, r.groups.join(", ")),
+        })
+        .collect();
+    let text = match list.is_empty() {
+        true => format!("{} removed the routes", session.name),
+        false => format!("{} set the routes: {}", session.name, list.join("; ")),
     };
     db.note(now, text)?;
     Ok(json(200, &serde_json::json!({})))
@@ -1185,6 +1275,88 @@ mod tests {
         let (settings, ca, _) = settings::load(&tx).unwrap().unwrap();
         assert_eq!(settings.url, URL);
         assert_eq!(ca.name.as_deref(), Some("net"));
+    }
+
+    #[test]
+    fn sets_the_routes() {
+        let mut store = Store::memory();
+        let site = Site {
+            url: Some(URL),
+            secure: true,
+            status: None,
+            sign_in: None,
+        };
+        let (cookie, csrf) = sign_in(&mut store, &site, 1000);
+        let post = |store: &mut Store, path: &str, body: serde_json::Value| {
+            handle(
+                store,
+                &site,
+                &api_post(path, &body.to_string(), &cookie, &csrf),
+                1002,
+            )
+        };
+        let get = |store: &mut Store| {
+            body(&handle(
+                store,
+                &site,
+                &request("GET", "/admin/api/routes", "", Some(&cookie)),
+                1003,
+            ))
+        };
+        let routes = |list: serde_json::Value| serde_json::json!({ "routes": list });
+        let setup = serde_json::json!({ "name": "net", "networks": ["fd00::/64", "10.42.0.0/24"] });
+        assert_eq!(
+            post(&mut store, "routes", routes(serde_json::json!([]))).status,
+            400
+        );
+        assert_eq!(post(&mut store, "setup", setup).status, 200);
+        assert_eq!(get(&mut store)["routes"], serde_json::json!([]));
+        // checked as the server does
+        for bad in [
+            serde_json::json!([{ "prefix": "nonsense" }]),
+            serde_json::json!([{ "prefix": "192.168.1.1/24" }]),
+            serde_json::json!([{ "prefix": "10.42.0.128/25" }]),
+            serde_json::json!([{ "prefix": "192.168.1.0/24", "groups": ["a,b"] }]),
+            serde_json::json!([{ "prefix": "192.168.1.0/24", "via": "x" }]),
+        ] {
+            let response = post(&mut store, "routes", routes(bad.clone()));
+            assert_eq!(response.status, 400, "{bad}");
+        }
+        let ok = post(
+            &mut store,
+            "routes",
+            routes(serde_json::json!([
+                { "prefix": " 192.168.1.0/24 ", "groups": ["staff", " ", "admins", "staff"] },
+                { "prefix": "0.0.0.0/0" },
+                { "prefix": "203.0.113.0/24" },
+            ])),
+        );
+        assert_eq!(ok.status, 200, "{}", String::from_utf8_lossy(&ok.body));
+        assert_eq!(
+            get(&mut store)["routes"],
+            serde_json::json!([
+                { "prefix": "192.168.1.0/24", "groups": ["admins", "staff"], "default": false, "public": false },
+                { "prefix": "0.0.0.0/0", "groups": [], "default": true, "public": true },
+                { "prefix": "203.0.113.0/24", "groups": [], "default": false, "public": true },
+            ])
+        );
+        let tx = store.begin().unwrap();
+        let (network, ca, _) = settings::load(&tx).unwrap().unwrap();
+        assert_eq!(network.settings(ca).unwrap().routes.len(), 3);
+        assert!(
+            tx.audit_log(10)
+                .unwrap()
+                .iter()
+                .any(|(_, text)| text.ends_with(
+                    "set the routes: 192.168.1.0/24 (admins, staff); 0.0.0.0/0; 203.0.113.0/24"
+                ))
+        );
+        drop(tx);
+        assert_eq!(
+            post(&mut store, "routes", routes(serde_json::json!([]))).status,
+            200
+        );
+        assert_eq!(get(&mut store)["routes"], serde_json::json!([]));
     }
 
     #[test]

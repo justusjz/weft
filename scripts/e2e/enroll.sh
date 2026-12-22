@@ -543,6 +543,21 @@ case $SCENARIO in
     inb python3 -I "$DIR/echo.py" tcp 10.77.0.1 7 | grep -q "ok" ||
       fail "no TCP through the route accepted again"
     kill $ECHO
+    # another route, from the web interface: the lighthouse serves it at once
+    CSRF=$(curl -s --cacert tls-ca.pem -H "Cookie: $COOKIE" "$ORIGIN/admin/api/session" |
+      sed 's/.*"csrf":"\([^"]*\)".*/\1/')
+    curl -s --cacert tls-ca.pem -H "Cookie: $COOKIE" -H "Origin: $ORIGIN" -H "X-CSRF-Token: $CSRF" \
+      -H "Content-Type: application/json" \
+      --data '{"routes": [{"prefix": "10.77.0.0/16", "groups": ["staff"]}, {"prefix": "10.78.0.0/24"}]}' \
+      "$ORIGIN/admin/api/routes" > routes.json
+    [ "$(cat routes.json)" = "{}" ] || fail "setting the routes: $(cat routes.json)"
+    curl -s --cacert tls-ca.pem -H "Cookie: $COOKIE" "$ORIGIN/admin/api/routes" |
+      grep -q '"prefix":"10.78.0.0/24"' || fail "the new route isn't listed"
+    for i in $(seq 1 10); do grep -q '"10.78.0.0/24"' server/lighthouse.toml && break; sleep 1; done
+    grep -q '"10.78.0.0/24"' server/lighthouse.toml ||
+      fail "the lighthouse doesn't serve the new route: $(cat server/lighthouse.toml)"
+    "$SERVER_BIN" audit | grep -q "set the routes: 10.77.0.0/16 (staff); 10.78.0.0/24" ||
+      fail "no audit entry for the routes"
     # the status page: the lighthouse runs, knows both devices, and its log
     # comes through (it asks the lighthouse every 15 s)
     for i in $(seq 1 20); do
@@ -570,6 +585,17 @@ case $SCENARIO in
     DEV2=$!
     sleep 2
     pings "after the lighthouse's renewal"
+    # without routes, the lighthouse runs without its proxy: restarted
+    routes_json() {
+      curl -s --cacert tls-ca.pem -H "Cookie: $COOKIE" -H "Origin: $ORIGIN" -H "X-CSRF-Token: $CSRF" \
+        -H "Content-Type: application/json" --data "{\"routes\": $1}" "$ORIGIN/admin/api/routes"
+    }
+    [ "$(routes_json '[]')" = "{}" ] || fail "removing the routes"
+    for i in $(seq 1 10); do grep -q "^gateway_proxy" server/lighthouse.toml || break; sleep 1; done
+    grep -q "^gateway_proxy" server/lighthouse.toml && fail "gateway_proxy without routes"
+    starts() { grep -c "INFO started name=lighthouse" server.log; }
+    for i in $(seq 1 30); do [ "$(starts)" -ge 2 ] && break; sleep 1; done
+    [ "$(starts)" -ge 2 ] || fail "the lighthouse didn't restart: $(tail -5 server.log)"
     ;;
   remove)
     ID=$("$SERVER_BIN" devices | awk '{print $1}')

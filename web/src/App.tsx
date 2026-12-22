@@ -7,6 +7,7 @@ import { navigate, onLink, path } from "./router";
 import { signIn as passkeySignIn, supported as passkeysSupported } from "./webauthn";
 import { ApiError, Session, get, post, setCsrf } from "./api";
 import Passkeys from "./Passkeys";
+import Routes from "./Routes";
 import Setup from "./Setup";
 import SignIn from "./SignIn";
 import Status, { LighthouseWarning } from "./Status";
@@ -112,6 +113,13 @@ export default function App() {
                   Invite
                 </a>
                 <a
+                  href="/admin/routes"
+                  classList={{ active: path() === "/routes" }}
+                  onClick={onLink("/routes")}
+                >
+                  Routes
+                </a>
+                <a
                   href="/admin/sign-in"
                   classList={{ active: path() === "/sign-in" }}
                   onClick={onLink("/sign-in")}
@@ -158,6 +166,9 @@ export default function App() {
                 </Match>
                 <Match when={path() === "/audit"}>
                   <Audit />
+                </Match>
+                <Match when={path() === "/routes"}>
+                  <Routes />
                 </Match>
                 <Match when={path() === "/sign-in"}>
                   <SignIn />

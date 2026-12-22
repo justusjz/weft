@@ -825,7 +825,9 @@ What it carries:
 
 Nothing else (other protocols, IP fragments, ICMP errors from the hosts) is carried. The node,
 in its sandbox, can't open sockets itself: the privileged parent opens them for it, only to the
-served networks (as they are after the last reload).
+served networks (as they are after the last reload), and never to loopback addresses, even if a
+served network covers them (e.g. `0.0.0.0/0`). Packets to overlay addresses other than the
+gateway's own are dropped, rather than reaching those nodes from the gateway.
 
 ### Segments
 
