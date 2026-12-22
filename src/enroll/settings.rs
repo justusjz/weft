@@ -24,10 +24,10 @@ use crate::enroll::store::Transaction as _;
 use crate::{
     controlplane::{cert::TrustAnchor, sign::SigningKey},
     enroll::{
-        message::{Blocked, BlockedEntry, parse_hex, valid_server},
+        message::{Blocked, BlockedEntry, parse_hex, parse_hex_bytes, valid_server},
         oidc::OidcConfig,
         seal::Sealer,
-        server::{AddressRange, ServedRoute, Settings},
+        server::{AddressRange, DeviceId, ServedRoute, Settings},
         store::{Store, Tx},
     },
     node::{
@@ -69,6 +69,12 @@ pub struct NetworkSettings {
     pub bundle_lifetime: String,
     #[serde(default = "default_poll_interval")]
     pub poll_interval: String,
+    /// As `poll_interval`, for machines: how soon changes to their
+    /// firewall rules and routes take effect. Only written if it's set
+    /// (default: 1m), so that versions from before it can still read the
+    /// settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_poll_interval: Option<String>,
     /// Lighthouses and relays besides the replicas' own.
     #[serde(default)]
     pub lighthouses: Vec<String>,
@@ -93,8 +99,9 @@ pub struct NetworkSettings {
     /// Blocked certificates and keys, as in a node's `[[blocked]]`.
     #[serde(default)]
     pub blocked: Vec<crate::node::config::Blocked>,
-    /// Networks the server's own lighthouse serves as a gateway (see
-    /// `ServedRoute`): `[[routes]]` with `prefix` and `groups`.
+    /// Networks the server's own lighthouse or a machine serves as a
+    /// gateway (see `ServedRoute`): `[[routes]]` with `prefix`, `groups`
+    /// and `gateway`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<RouteSetting>,
 }
@@ -108,6 +115,23 @@ pub struct RouteSetting {
     /// Who gets it: devices in one of them (all, if empty).
     #[serde(default)]
     pub groups: Vec<String>,
+    /// The machine that serves it, by its device ID; without one, the
+    /// replicas' own lighthouses do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
+}
+
+impl RouteSetting {
+    /// The `gateway`'s ID; Err: what's given isn't one.
+    pub fn gateway(&self) -> Result<Option<DeviceId>, String> {
+        let Some(text) = &self.gateway else {
+            return Ok(None);
+        };
+        parse_hex_bytes(text)
+            .and_then(|id| DeviceId::try_from(id.as_slice()).ok())
+            .map(Some)
+            .ok_or_else(|| format!("{text:?} is no device ID"))
+    }
 }
 
 /// The settings' `[dns]`.
@@ -142,6 +166,8 @@ fn is_default_zone(zone: &str) -> bool {
 
 /// Devices a user may enroll by signing in, at once.
 const MAX_DEVICES_PER_USER: usize = 16;
+/// `machine_poll_interval` by default.
+const MACHINE_POLL_INTERVAL: u64 = 60;
 
 fn default_certificate_lifetime() -> String {
     "30d".into()
@@ -239,6 +265,9 @@ impl NetworkSettings {
                 Ok(ServedRoute {
                     prefix,
                     groups: r.groups.clone(),
+                    gateway: r
+                        .gateway()
+                        .map_err(|e| invalid(format!("routes: {}: {e}", r.prefix)))?,
                 })
             })
             .collect::<io::Result<Vec<_>>>()?;
@@ -250,6 +279,10 @@ impl NetworkSettings {
             certificate_lifetime: duration("certificate_lifetime", &self.certificate_lifetime)?,
             bundle_lifetime: duration("bundle_lifetime", &self.bundle_lifetime)?,
             poll_interval: duration("poll_interval", &self.poll_interval)?.max(60),
+            machine_poll_interval: match &self.machine_poll_interval {
+                Some(text) => duration("machine_poll_interval", text)?.max(60),
+                None => MACHINE_POLL_INTERVAL,
+            },
             max_devices_per_user: MAX_DEVICES_PER_USER,
             lighthouses: self
                 .lighthouses
@@ -356,6 +389,7 @@ pub fn new_network(
         certificate_lifetime: default_certificate_lifetime(),
         bundle_lifetime: default_bundle_lifetime(),
         poll_interval: default_poll_interval(),
+        machine_poll_interval: None,
         routes: Vec::new(),
         lighthouses: Vec::new(),
         relays: Vec::new(),
@@ -479,6 +513,7 @@ pub struct ConfigFile {
     pub bundle_lifetime: String,
     #[serde(default = "default_poll_interval")]
     pub poll_interval: String,
+    pub machine_poll_interval: Option<String>,
     #[serde(default)]
     pub lighthouses: Vec<String>,
     #[serde(default)]
@@ -543,6 +578,7 @@ impl ConfigFile {
             certificate_lifetime: self.certificate_lifetime,
             bundle_lifetime: self.bundle_lifetime,
             poll_interval: self.poll_interval,
+            machine_poll_interval: self.machine_poll_interval,
             lighthouses: self.lighthouses,
             relays: self.relays,
             extra_cas,

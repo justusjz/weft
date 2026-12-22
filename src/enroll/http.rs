@@ -574,6 +574,7 @@ mod tests {
             certificate_lifetime: 86400,
             bundle_lifetime: 86400,
             poll_interval: 60,
+            machine_poll_interval: 60,
             max_devices_per_user: 16,
             lighthouses: vec![],
             relays: vec![],
@@ -592,6 +593,7 @@ mod tests {
                     groups: vec![],
                     user: None,
                     addresses: None,
+                    machine: false,
                     expires: u64::MAX,
                 },
                 0,
@@ -617,6 +619,7 @@ mod tests {
             server: url,
             ca: Some(anchor.public_key.fingerprint()),
             code: Some(code),
+            machine: false,
         };
         let mut client = Client::new(Https::new(&[], None));
         let enrollment = client

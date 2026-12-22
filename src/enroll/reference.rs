@@ -168,6 +168,9 @@ pub enum AdminRequest {
         addresses: Vec<String>,
         /// Seconds.
         valid_for: u64,
+        /// The device enrolls as a machine (see `Grant::machine`).
+        #[serde(default)]
+        machine: bool,
     },
     /// The invite without a code, for users who sign in (with OIDC).
     Invite,
@@ -209,6 +212,8 @@ pub struct DeviceInfo {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    #[serde(default)]
+    pub machine: bool,
     pub removed: bool,
 }
 
@@ -1196,12 +1201,14 @@ fn administer(
             groups,
             addresses,
             valid_for,
+            machine,
         } => {
             let code = web::NewCode {
                 name,
                 groups,
                 addresses,
                 valid_for,
+                machine,
             };
             match web::Network::create_code(server, code, now()) {
                 Ok(Ok(invite)) => AdminResponse {
@@ -1223,6 +1230,7 @@ fn administer(
                 server: url.to_owned(),
                 ca: Some(ca),
                 code: None,
+                machine: false,
             };
             AdminResponse {
                 ok: true,
@@ -1248,6 +1256,7 @@ fn administer(
                         id: hex(&d.id),
                         name: d.name,
                         user: d.user,
+                        machine: d.machine,
                         removed: d.removed,
                     })
                     .collect(),

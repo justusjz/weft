@@ -155,6 +155,11 @@ enum ServerCommand {
         /// How long the code can be used, e.g. 1d
         #[arg(long, default_value = "7d", value_parser = parse_duration)]
         valid_for: u64,
+        /// The device is a machine: this server manages its firewall rules
+        /// and the networks it serves. Whoever enrolls it has to agree, and
+        /// it stays one until it's enrolled again
+        #[arg(long)]
+        machine: bool,
     },
     /// Print the invite without a code, for users who sign in (with
     /// [oidc]): the same for everyone
@@ -246,6 +251,7 @@ pub fn main() -> io::Result<()> {
             groups,
             addresses,
             valid_for,
+            machine,
         } => {
             let response = reference::admin(
                 &server.admin()?,
@@ -254,6 +260,7 @@ pub fn main() -> io::Result<()> {
                     groups,
                     addresses,
                     valid_for,
+                    machine,
                 },
             )?;
             safe_println!("{}", response.invite.unwrap_or_default());
@@ -268,10 +275,11 @@ pub fn main() -> io::Result<()> {
             let response = reference::admin(&server.admin()?, &AdminRequest::Devices)?;
             for device in response.devices {
                 safe_println!(
-                    "{}  {}{}{}",
+                    "{}  {}{}{}{}",
                     device.id,
                     device.name,
                     device.user.map(|u| format!("  ({u})")).unwrap_or_default(),
+                    if device.machine { "  machine" } else { "" },
                     if device.removed { "  removed" } else { "" }
                 );
             }

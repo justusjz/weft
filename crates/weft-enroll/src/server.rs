@@ -24,8 +24,9 @@ use super::{
     log_limit::limited,
     message::{
         Answer, Blocked, BlockedEntry, Body, Bundle, ErrorCode, Invite, MAX_ADDRESSES, MAX_BLOCKED,
-        MAX_BUNDLE, MAX_CAS, MAX_CLOCK_SKEW, MAX_ENDPOINTS, MAX_HOSTS, MAX_ROUTES, Network, Notice,
-        Request, Route, SignedBundle, hex, new_handback_code,
+        MAX_BUNDLE, MAX_CAS, MAX_CLOCK_SKEW, MAX_ENDPOINTS, MAX_HOSTS, MAX_ROUTES, MAX_RULES,
+        Machine, Network, Notice, Proto, Request, Route, Rule, SignedBundle, hex,
+        new_handback_code,
     },
     prefix::{Prefix, to_mapped},
     sign::{PublicKey, SigningKey},
@@ -67,6 +68,9 @@ const HANDBACK_TRIES: u32 = 5;
 const MAX_NOTICES: usize = 16;
 /// Longest device name taken from a request.
 const MAX_NAME: usize = 64;
+/// Firewall rules an admin gives a machine at most: a bundle has room for
+/// one per route besides.
+pub const MAX_MACHINE_RULES: usize = MAX_RULES - MAX_ROUTES;
 
 /// What the server hands out, and how.
 #[derive(Clone, Debug)]
@@ -103,20 +107,27 @@ pub struct Settings {
     /// `[dns.serve]`), and bundles send the zone's queries there. None:
     /// certificates have no hostnames.
     pub hostname_zone: Option<String>,
-    /// Networks the managed nodes serve (the replicas' own lighthouses, as
-    /// gateways): devices get those of them their groups allow, routed
-    /// through the first managed node (see `Network::routes`). None
-    /// without a managed node.
+    /// Networks behind gateways: devices get those of them their groups
+    /// allow (see `Network::routes`), and the gateways the firewall rules
+    /// to serve them.
     pub routes: Vec<ServedRoute>,
+    /// `poll_interval` for machines: shorter, so that changes to their
+    /// firewall rules take effect soon.
+    pub machine_poll_interval: u64,
 }
 
-/// A network the managed nodes serve, for devices in one of `groups`
-/// (every device, if empty).
+/// A network behind a gateway, for devices in one of `groups` (every
+/// device, if empty).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServedRoute {
     /// No host bits set.
     pub prefix: Prefix,
     pub groups: Vec<String>,
+    /// The machine that serves it (see `Grant::machine`); None: the
+    /// managed nodes (the replicas' own lighthouses), devices route it
+    /// through the first one. Nobody gets the route while there's no such
+    /// device.
+    pub gateway: Option<DeviceId>,
 }
 
 impl ServedRoute {
@@ -242,6 +253,7 @@ impl Settings {
             && self.dns_forward == other.dns_forward
             && self.hostname_zone == other.hostname_zone
             && self.routes == other.routes
+            && self.machine_poll_interval == other.machine_poll_interval
     }
 }
 
@@ -287,6 +299,12 @@ pub struct Grant {
     pub user: Option<String>,
     /// Fixed addresses; None: allocated.
     pub addresses: Option<Vec<Prefix>>,
+    /// The device enrolls as a machine: the server manages its firewall
+    /// rules (`Server::set_rules`) and the networks it serves
+    /// (`ServedRoute::gateway`). Its user has to agree to that when it
+    /// enrolls, and it stays so: only enrolling again changes it. Not with
+    /// a `user`.
+    pub machine: bool,
     /// Unix seconds.
     pub expires: u64,
 }
@@ -353,6 +371,12 @@ pub struct DeviceSummary {
     pub renewed_at: Option<u64>,
     pub removed: bool,
     pub managed: bool,
+    /// It's a machine, with these firewall rules (see `Device::rules`).
+    pub machine: bool,
+    pub rules: Vec<Rule>,
+    /// For a machine: it has everything the server configured (it asked
+    /// again with the newest bundle).
+    pub up_to_date: bool,
 }
 
 pub struct Server<D, S> {
@@ -618,6 +642,9 @@ where
         now: u64,
     ) -> Result<std::result::Result<String, String>> {
         let code = hex(&random::<12>());
+        if grant.machine && grant.user.is_some() {
+            return Ok(Err("a machine belongs to nobody: not for a user".into()));
+        }
         self.op(|op| {
             if let Some(addresses) = &grant.addresses
                 && let Err(e) = op.check_fixed(addresses, now)?
@@ -852,6 +879,64 @@ where
         })
     }
 
+    /// Give the machine `id` the firewall rules `rules` (by `who`, for the
+    /// audit log), instead of those it had: it gets them with its next
+    /// bundle. Err with what's wrong, if it can't have them: only machines
+    /// take rules, and the networks they serve come from
+    /// `Settings::routes`.
+    pub fn set_rules(
+        &mut self,
+        id: DeviceId,
+        rules: Vec<Rule>,
+        who: &str,
+        now: u64,
+    ) -> Result<std::result::Result<(), String>> {
+        if rules.len() > MAX_MACHINE_RULES {
+            return Ok(Err(format!("at most {MAX_MACHINE_RULES} rules")));
+        }
+        for (i, rule) in rules.iter().enumerate() {
+            if let Err(e) = rule.check() {
+                return Ok(Err(format!("rule {}: {e}", i + 1)));
+            }
+            if !rule.local_cidrs.is_empty() {
+                return Ok(Err(format!(
+                    "rule {}: the networks a machine serves are routes",
+                    i + 1
+                )));
+            }
+        }
+        self.op(|op| {
+            let Some(mut device) = op.tx.device(&id)? else {
+                return Ok(Err("no such device".into()));
+            };
+            if device.removed {
+                return Ok(Err("it's removed".into()));
+            }
+            if !device.machine {
+                return Ok(Err(
+                    "it didn't enroll as a machine: its firewall is its own".into(),
+                ));
+            }
+            if device.rules == rules {
+                return Ok(Ok(()));
+            }
+            let listed: Vec<String> = rules.iter().map(describe).collect();
+            let text = format!(
+                "{who} set {}'s firewall rules: {}",
+                device.name,
+                match listed.is_empty() {
+                    true => "none".into(),
+                    false => listed.join("; "),
+                }
+            );
+            device.rules.clone_from(&rules);
+            device.dirty = true;
+            op.tx.put_device(&id, &device)?;
+            op.log(now, text)?;
+            Ok(Ok(()))
+        })
+    }
+
     /// Upkeep: call it every minute or so (the reference server does).
     /// It forgets expired pending enrollments and nonces (requests don't,
     /// to keep their transactions small), and once revoked keys take
@@ -888,18 +973,27 @@ where
                 .first()
                 .map(|ca| ca.public_key.fingerprint()),
             code,
+            machine: false,
         }
     }
 
     /// The devices, for the admin.
     pub fn devices(&mut self) -> Result<Vec<DeviceSummary>> {
         self.op(|op| {
+            let generation = op.generation()?;
             Ok(op
                 .tx
                 .devices()?
                 .into_iter()
                 .map(|(id, d)| DeviceSummary {
                     id,
+                    up_to_date: !d.dirty
+                        && d.generation == generation
+                        && d.bundle
+                            .as_ref()
+                            .is_some_and(|b| b.bundle().serial == d.confirmed),
+                    machine: d.machine,
+                    rules: d.rules,
                     not_after: d.certificate.tbs().not_after,
                     name: d.name,
                     platform: d.platform,
@@ -937,7 +1031,10 @@ where
                 Vec::new(),
                 None,
                 key.clone(),
-                true,
+                DeviceKind {
+                    managed: true,
+                    machine: false,
+                },
                 now,
             )?
             else {
@@ -1133,7 +1230,8 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
                 name,
                 platform,
                 code,
-            } => self.enroll(request, name, platform, code.as_deref(), ctx),
+                machine,
+            } => self.enroll(request, name, platform, code.as_deref(), *machine, ctx),
             Body::Collect { enrollment, code } => {
                 self.collect(request, enrollment, code.as_deref(), ctx)
             }
@@ -1149,8 +1247,15 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         name: &str,
         platform: &str,
         code: Option<&str>,
+        machine: bool,
         ctx: &Context,
     ) -> Result<Answer> {
+        let denied = |message: &str| Answer::Error {
+            error: ErrorCode::Denied,
+            message: Some(message.into()),
+            time: None,
+            retry_after: None,
+        };
         // a key is only ever used for one device
         if self.key_use.is_some() {
             return Ok(Answer::error(ErrorCode::Malformed));
@@ -1170,6 +1275,18 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
                 Some(grant) if ctx.now <= grant.expires => grant,
                 _ => return Ok(Answer::error(ErrorCode::Code)),
             };
+            // both sides have to say so: the admin, and the device's user,
+            // who sees it before enrolling. The code stays valid
+            if grant.machine != machine {
+                return Ok(denied(match grant.machine {
+                    true => {
+                        "This enrollment code is for a machine, whose firewall the server manages, \
+                         but the device didn't agree to that: use the whole invite, with a \
+                         version of Weft that knows machines."
+                    }
+                    false => "This enrollment code isn't for a machine.",
+                }));
+            }
             // a user's device has the user's groups now (otherwise its
             // first poll would change them, and renew)
             let groups = match &grant.user {
@@ -1205,7 +1322,10 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
                 groups,
                 grant.addresses,
                 request.key.clone(),
-                false,
+                DeviceKind {
+                    managed: false,
+                    machine,
+                },
                 ctx.now,
             )?;
             // used up only once it worked
@@ -1216,6 +1336,10 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
                     let text = match &grant.user {
                         Some(user) => format!(
                             "{} enrolled with an enrollment code, for {user}",
+                            grant.name
+                        ),
+                        None if machine => format!(
+                            "{} enrolled with an enrollment code, as a machine",
                             grant.name
                         ),
                         None => format!("{} enrolled with an enrollment code", grant.name),
@@ -1233,6 +1357,11 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
                 }
                 None => Ok(Answer::error(ErrorCode::Internal)),
             };
+        }
+        if machine {
+            return Ok(denied(
+                "Machines enroll with an enrollment code, not by signing in.",
+            ));
         }
         // one pending enrollment per key: a new one replaces the last,
         // which could otherwise make a second device with the same key
@@ -1350,7 +1479,7 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
                     groups,
                     None,
                     pending.key,
-                    false,
+                    DeviceKind::default(),
                     ctx.now,
                 )?
                 else {
@@ -1573,6 +1702,11 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
                 ctx.now >= b.issued_at + (b.expires - b.issued_at) / 2
             });
         if serial == current && !stale {
+            // it has this bundle: told the admin, for a machine
+            if device.machine && device.confirmed != serial {
+                device.confirmed = serial;
+                self.tx.put_device(&id, &device)?;
+            }
             return Ok(Answer::Unchanged);
         }
         self.ok_with(id, device, ctx.now)
@@ -1841,9 +1975,10 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         groups: Vec<String>,
         addresses: Option<Vec<Prefix>>,
         key: PublicKey,
-        managed: bool,
+        kind: DeviceKind,
         now: u64,
     ) -> Result<Option<DeviceId>> {
+        let DeviceKind { managed, machine } = kind;
         // its own name, unless another device has it by now
         let mut hostnames = Vec::new();
         if self.settings.hostname_zone.is_some() {
@@ -1929,6 +2064,9 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
             endpoint: None,
             relay: false,
             renew_requested: false,
+            machine,
+            rules: Vec::new(),
+            confirmed: 0,
         };
         // the device first: its keys refer to it
         self.tx.put_device(&id, &device)?;
@@ -2127,24 +2265,11 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         let inputs = self.tx.bundle_inputs(now)?;
         let blocked = self.blocklist_for(&inputs, now, Some(id));
         // through the first managed node, which serves them
-        let gateway = inputs
+        let lighthouse = inputs
             .managed
             .first()
             .map(|(_, node)| to_mapped(node.addresses[0].addr()));
-        let groups = &device.certificate.tbs().groups;
-        let routes = match gateway {
-            Some(via) => self
-                .settings
-                .routes
-                .iter()
-                .filter(|r| r.allows(groups))
-                .map(|r| Route {
-                    prefix: r.prefix,
-                    via,
-                })
-                .collect(),
-            None => Vec::new(),
-        };
+        let routes = self.routes_for(id, &device, lighthouse)?;
         let dns_forward = self.dns_forward(&device.addresses, &inputs.managed);
         let (lighthouses, relays, hosts) = self.lighthouses(inputs.managed);
         let serial = device.bundle.as_ref().map_or(1, |b| b.bundle().serial + 1);
@@ -2157,12 +2282,23 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
             hosts,
             dns_forward,
             routes,
+            machine: device.machine.then(|| {
+                let mut inbound = device.rules.clone();
+                inbound.extend(gateway_rules(&self.settings.routes, Some(id)));
+                Machine {
+                    inbound,
+                    left_out: 0,
+                }
+            }),
             renew_after: if device.renew_requested {
                 now
             } else {
                 renew_after(&device.certificate)
             },
-            poll_interval: self.settings.poll_interval,
+            poll_interval: match device.machine {
+                true => self.settings.machine_poll_interval,
+                false => self.settings.poll_interval,
+            },
         });
         let bundle = SignedBundle::issue(
             Bundle {
@@ -2200,6 +2336,56 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         device.dirty = false;
         self.tx.put_device(&id, &device)?;
         Ok(Some(bundle))
+    }
+
+    /// The routes `device` (with ID `id`) gets: those its groups allow,
+    /// through their gateways (`lighthouse`: the managed nodes'), each
+    /// network once. Not to networks it serves itself.
+    fn routes_for(
+        &self,
+        id: DeviceId,
+        device: &Device,
+        lighthouse: Option<Ipv6Addr>,
+    ) -> Result<Vec<Route>> {
+        let groups = &device.certificate.tbs().groups;
+        let served = |prefix: Prefix| {
+            self.settings
+                .routes
+                .iter()
+                .any(|r| r.prefix == prefix && r.gateway == Some(id))
+        };
+        let mut gateways: HashMap<DeviceId, Option<Ipv6Addr>> = HashMap::new();
+        let mut routes: Vec<Route> = Vec::new();
+        for route in &self.settings.routes {
+            if !route.allows(groups)
+                || served(route.prefix)
+                || routes.iter().any(|r| r.prefix == route.prefix)
+            {
+                continue;
+            }
+            let via = match route.gateway {
+                None => lighthouse,
+                Some(gateway) => match gateways.get(&gateway) {
+                    Some(via) => *via,
+                    None => {
+                        let via = self
+                            .tx
+                            .device(&gateway)?
+                            .filter(|g| g.machine && !g.removed)
+                            .map(|g| to_mapped(g.addresses[0].addr()));
+                        gateways.insert(gateway, via);
+                        via
+                    }
+                },
+            };
+            if let Some(via) = via {
+                routes.push(Route {
+                    prefix: route.prefix,
+                    via,
+                });
+            }
+        }
+        Ok(routes)
     }
 
     /// The split-DNS zones for a device with `addresses`: the configured
@@ -2295,6 +2481,77 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         }
         entries
     }
+}
+
+/// What kind of device `Op::create_device` makes.
+#[derive(Clone, Copy, Default)]
+struct DeviceKind {
+    managed: bool,
+    machine: bool,
+}
+
+/// The firewall rules that make `gateway` (None: the managed nodes) serve
+/// its `routes`, each to the groups it's for (everyone without any). The
+/// most specific route decides, as in a routing table: a broader route's
+/// rule leaves out the routes within it (also those through other
+/// gateways), or a default route for everyone would open a LAN that's only
+/// for admins (devices pick their own routes).
+pub fn gateway_rules(routes: &[ServedRoute], gateway: Option<DeviceId>) -> Vec<Rule> {
+    routes
+        .iter()
+        .filter(|route| route.gateway == gateway)
+        .map(|route| {
+            let within: Vec<Prefix> = routes
+                .iter()
+                .map(|r| r.prefix)
+                .filter(|&p| p != route.prefix && route.prefix.covers(p))
+                .collect();
+            Rule {
+                proto: Proto::Any,
+                ports: None,
+                groups: route.groups.clone(),
+                cidrs: Vec::new(),
+                local_cidrs: without(route.prefix, &within),
+            }
+        })
+        .filter(|rule| !rule.local_cidrs.is_empty())
+        .collect()
+}
+
+/// The prefixes that make up `prefix` without the `holes`.
+fn without(prefix: Prefix, holes: &[Prefix]) -> Vec<Prefix> {
+    if holes.iter().any(|h| h.covers(prefix)) {
+        return Vec::new();
+    }
+    if !holes.iter().any(|h| prefix.covers(*h)) {
+        return vec![prefix];
+    }
+    // some hole is within: split in halves (it's longer, so they exist)
+    let len = prefix.len() + 1;
+    let v4 = prefix.addr().is_ipv4();
+    let low = bits(prefix.network().addr());
+    let width = if v4 { 32 } else { 128 };
+    [low, low | 1 << (width - u32::from(len))]
+        .into_iter()
+        .filter_map(|at| Prefix::new(from_bits(v4, at), len))
+        .flat_map(|half| without(half, holes))
+        .collect()
+}
+
+/// A machine's rule, for the audit log.
+fn describe(rule: &Rule) -> String {
+    let ports = match rule.ports {
+        None => String::new(),
+        Some((first, last)) if first == last => format!(" {first}"),
+        Some((first, last)) => format!(" {first}-{last}"),
+    };
+    let cidrs: Vec<String> = rule.cidrs.iter().map(Prefix::to_string).collect();
+    let from = match (rule.groups.is_empty(), cidrs.is_empty()) {
+        (false, _) => rule.groups.join(", "),
+        (true, false) => cidrs.join(", "),
+        (true, true) => "everyone".into(),
+    };
+    format!("{}{ports} from {from}", rule.proto.name())
 }
 
 /// Groups or hostnames, for the audit log.
@@ -2455,6 +2712,7 @@ pub mod testing {
             dns_forward: Vec::new(),
             hostname_zone: None,
             routes: Vec::new(),
+            machine_poll_interval: 60,
         }
     }
 
@@ -2504,6 +2762,7 @@ pub mod testing {
             name: "laptop".into(),
             platform: "linux".into(),
             code: None,
+            machine: false,
         }
     }
 
@@ -2580,6 +2839,7 @@ pub mod testing {
                     groups: vec![],
                     user: None,
                     addresses: Some(vec!["fd00::99/64".parse().unwrap()]),
+                    machine: false,
                     expires: 1000,
                 },
                 100,
@@ -2824,6 +3084,7 @@ mod tests {
                     groups: vec!["staff".into()],
                     user: None,
                     addresses: None,
+                    machine: false,
                     expires: t + 1000,
                 },
                 t,
@@ -2834,6 +3095,7 @@ mod tests {
             name: name.into(),
             platform: "linux".into(),
             code: Some(code),
+            machine: false,
         };
         let Answer::Ok { bundle } = send(server, key, None, body, t) else {
             panic!()
@@ -2929,6 +3191,7 @@ mod tests {
             groups: vec![],
             user: None,
             addresses: None,
+            machine: false,
             expires: 1_000_000,
         }
     }
@@ -3181,6 +3444,7 @@ mod tests {
         let route = |prefix: &str, groups: &[&str]| ServedRoute {
             prefix: prefix.parse().unwrap(),
             groups: groups.iter().map(|g| g.to_string()).collect(),
+            gateway: None,
         };
         with_routes.routes = vec![
             route("192.168.1.0/24", &[]),
@@ -3238,6 +3502,197 @@ mod tests {
         }
     }
 
+    /// `body` for `code`, as a machine or not.
+    fn enroll_as(code: &str, machine: bool) -> Body {
+        Body::Enroll {
+            name: "x".into(),
+            platform: "linux".into(),
+            code: Some(code.into()),
+            machine,
+        }
+    }
+
+    fn enroll_machine(
+        server: &mut TestServer,
+        key: &SigningKey,
+        name: &str,
+        t: u64,
+    ) -> (DeviceId, Bundle) {
+        let grant = Grant {
+            machine: true,
+            ..grant(name)
+        };
+        let code = server.create_code(grant, t).unwrap().unwrap();
+        let answer = send(server, key, None, enroll_as(&code, true), t);
+        let Answer::Ok { bundle } = answer else {
+            panic!("{answer:?}")
+        };
+        let bundle = SignedBundle::decode(&bundle).unwrap().bundle().clone();
+        (bundle.device.as_slice().try_into().unwrap(), bundle)
+    }
+
+    /// Both the code and the device have to say that it's a machine; and it
+    /// belongs to nobody.
+    #[test]
+    fn machines_agree_to_it() {
+        let (mut server, _) = server();
+        let mut code = |machine| {
+            let grant = Grant {
+                machine,
+                ..grant("m")
+            };
+            server.create_code(grant, 100).unwrap().unwrap()
+        };
+        let (machine, other) = (code(true), code(false));
+        let denied = |answer: &Answer| {
+            matches!(
+                answer,
+                Answer::Error {
+                    error: ErrorCode::Denied,
+                    ..
+                }
+            )
+        };
+        let key = SigningKey::generate();
+        let mut enroll =
+            |code: &str, machine| send(&mut server, &key, None, enroll_as(code, machine), 110);
+        assert!(denied(&enroll(&machine, false)));
+        assert!(denied(&enroll(&other, true)));
+        // the codes are still good
+        assert!(matches!(enroll(&machine, true), Answer::Ok { .. }));
+        let summary = &server.devices().unwrap()[0];
+        assert!(summary.machine && summary.user.is_none());
+        // not by signing in, nor for a user
+        let body = Body::Enroll {
+            name: "x".into(),
+            platform: "linux".into(),
+            code: None,
+            machine: true,
+        };
+        assert!(denied(&send(
+            &mut server,
+            &SigningKey::generate(),
+            None,
+            body,
+            120
+        )));
+        let owned = Grant {
+            machine: true,
+            user: Some("alice".into()),
+            ..grant("m2")
+        };
+        assert!(server.create_code(owned, 100).unwrap().is_err());
+    }
+
+    #[test]
+    fn machines_get_rules() {
+        let (mut server, _) = server();
+        let key = SigningKey::generate();
+        let (id, first) = enroll_machine(&mut server, &key, "nas", 100);
+        let network = first.network.unwrap();
+        assert_eq!(network.machine, Some(Machine::default()));
+        assert_eq!(network.poll_interval, 60);
+        let rule = Rule {
+            proto: Proto::Tcp,
+            ports: Some((22, 22)),
+            groups: vec!["admins".into()],
+            cidrs: vec![],
+            local_cidrs: vec![],
+        };
+        let up_to_date = |server: &mut TestServer| server.devices().unwrap()[0].up_to_date;
+        let poll = |serial| Body::Config { serial };
+        // it has its first bundle once it asked again with it
+        assert!(!up_to_date(&mut server));
+        assert_eq!(
+            send(&mut server, &key, None, poll(first.serial), 160),
+            Answer::Unchanged
+        );
+        assert!(up_to_date(&mut server));
+        let set = |server: &mut TestServer, id, rules: &[Rule]| {
+            server.set_rules(id, rules.to_vec(), "root", 170).unwrap()
+        };
+        set(&mut server, id, std::slice::from_ref(&rule)).unwrap();
+        assert!(!up_to_date(&mut server));
+        let next = current_bundle(&mut server, &key, 220);
+        assert!(next.serial > first.serial);
+        let machine = next.network.unwrap().machine.unwrap();
+        assert_eq!(machine.inbound, std::slice::from_ref(&rule));
+        assert!(!up_to_date(&mut server));
+        send(&mut server, &key, None, poll(next.serial), 280);
+        assert!(up_to_date(&mut server));
+        assert!(
+            server
+                .audit()
+                .iter()
+                .any(|(_, text)| text == "root set nas's firewall rules: tcp 22 from admins")
+        );
+        // checked, and the networks it serves come from the routes
+        let mut bad = rule.clone();
+        bad.proto = Proto::Any;
+        assert!(set(&mut server, id, &[bad]).is_err());
+        let mut serves = rule.clone();
+        serves.local_cidrs = vec!["192.168.1.0/24".parse().unwrap()];
+        assert!(set(&mut server, id, &[serves]).is_err());
+        let many = vec![rule.clone(); MAX_MACHINE_RULES + 1];
+        assert!(set(&mut server, id, &many).is_err());
+
+        // others take none, and their bundles say nothing about it
+        let laptop = SigningKey::generate();
+        let bundle = enroll_with_code(&mut server, &laptop, "laptop", 300);
+        let network = bundle.bundle().network.as_ref().unwrap();
+        assert_eq!((&network.machine, network.poll_interval), (&None, 3600));
+        let laptop = bundle.bundle().device.as_slice().try_into().unwrap();
+        assert!(set(&mut server, laptop, &[rule]).is_err());
+    }
+
+    /// A machine as a gateway: it gets the rules to serve its networks,
+    /// and the others the routes through it, until it's removed.
+    #[test]
+    fn machines_serve_routes() {
+        let (mut server, anchor) = server();
+        let (key, laptop) = (SigningKey::generate(), SigningKey::generate());
+        let (id, first) = enroll_machine(&mut server, &key, "nas", 100);
+        enroll_with_code(&mut server, &laptop, "laptop", 100);
+        let mut with_routes = settings(&anchor);
+        let route = |prefix: &str, groups: &[&str], gateway| ServedRoute {
+            prefix: prefix.parse().unwrap(),
+            groups: groups.iter().map(|g| g.to_string()).collect(),
+            gateway,
+        };
+        with_routes.routes = vec![
+            route("192.168.0.0/16", &["staff"], Some(id)),
+            route("192.168.0.0/16", &[], Some(id)),
+            // through nobody: there's no managed node, no such device
+            route("192.168.1.0/24", &[], None),
+            route("192.168.2.0/24", &[], Some([9; 16])),
+        ];
+        server.set_settings(with_routes).unwrap().unwrap();
+        let own = current_bundle(&mut server, &key, 200).network.unwrap();
+        assert_eq!(own.routes, []);
+        let inbound = own.machine.unwrap().inbound;
+        assert_eq!(inbound.len(), 2);
+        assert_eq!(inbound[0].groups, ["staff"]);
+        // without the networks within that others serve
+        let serves = |addr: &str| {
+            let addr = addr.parse().unwrap();
+            inbound[0].local_cidrs.iter().any(|p| p.contains(addr))
+        };
+        assert!(serves("192.168.0.1") && serves("192.168.3.1"));
+        assert!(!serves("192.168.1.1") && !serves("192.168.2.1"));
+        let routes =
+            |server: &mut TestServer, t| current_bundle(server, &laptop, t).network.unwrap().routes;
+        let via = to_mapped(first.network.unwrap().certificate.tbs().addresses[0].addr());
+        assert_eq!(
+            routes(&mut server, 200),
+            [Route {
+                prefix: "192.168.0.0/16".parse().unwrap(),
+                via
+            }]
+        );
+        server.remove(id, 300).unwrap();
+        assert_eq!(routes(&mut server, 310), []);
+    }
+
     #[test]
     fn enrolls_with_a_code() {
         let (mut server, anchor) = server();
@@ -3248,6 +3703,7 @@ mod tests {
                     groups: vec!["devices".into()],
                     user: None,
                     addresses: Some(vec!["fd00::99/64".parse().unwrap()]),
+                    machine: false,
                     expires: 1000,
                 },
                 100,
@@ -3259,6 +3715,7 @@ mod tests {
             name: "x".into(),
             platform: "linux".into(),
             code: Some(code.into()),
+            machine: false,
         };
         let Answer::Ok { bundle } = send(&mut server, &key, None, body(&code), 100) else {
             panic!()
@@ -3291,6 +3748,7 @@ mod tests {
                 groups: vec!["ignored".into()],
                 user: Some("alice".into()),
                 addresses: None,
+                machine: false,
                 expires: 1000,
             };
             server.create_code(grant, 100).unwrap().unwrap()
@@ -3299,6 +3757,7 @@ mod tests {
             name: "x".into(),
             platform: "linux".into(),
             code: Some(code),
+            machine: false,
         };
         // the directory doesn't allow alice: nothing enrolls, the code stays
         let allow = |server: &mut TestServer, allowed| {
@@ -3509,6 +3968,7 @@ mod tests {
                     groups: (0..3000).map(|i| format!("group-{i:04}")).collect(),
                     user: None,
                     addresses: None,
+                    machine: false,
                     expires: 1000,
                 },
                 100,
@@ -3519,6 +3979,7 @@ mod tests {
             name: "x".into(),
             platform: "linux".into(),
             code: Some(code),
+            machine: false,
         };
         let key = SigningKey::generate();
         assert_eq!(
@@ -3549,6 +4010,7 @@ mod tests {
                     groups: vec![],
                     user: None,
                     addresses: Some(fixed.clone()),
+                    machine: false,
                     expires: 1000,
                 },
                 100,
@@ -3583,6 +4045,7 @@ mod tests {
             groups: vec![],
             user: None,
             addresses: Some(alice.clone()),
+            machine: false,
             expires: 1000,
         };
         let refused = server.create_code(clash.clone(), 150).unwrap();
@@ -3594,6 +4057,7 @@ mod tests {
             name: "x".into(),
             platform: "linux".into(),
             code: Some(code.clone()),
+            machine: false,
         };
         for at in [200, 201] {
             assert_eq!(
@@ -3614,6 +4078,7 @@ mod tests {
             name: "lap\ntop\u{202e}\u{1b}[2J".into(),
             platform: "li\rnux".into(),
             code: None,
+            machine: false,
         };
         assert!(matches!(
             send(&mut server, &SigningKey::generate(), None, body, 100),
@@ -4255,6 +4720,7 @@ mod tests {
                 groups: vec![],
                 user: None,
                 addresses: Some(addresses.iter().map(|a| a.parse().unwrap()).collect()),
+                machine: false,
                 expires: 1000,
             };
             server.create_code(grant, 100).unwrap()
@@ -4348,6 +4814,7 @@ mod tests {
                     groups: vec![],
                     user: None,
                     addresses: None,
+                    machine: false,
                     expires: 1000,
                 },
                 100,
@@ -4358,6 +4825,7 @@ mod tests {
             name: "printer".into(),
             platform: "linux".into(),
             code: Some(code),
+            machine: false,
         };
         let (answer, enroll) = calls(&mut server, &key, None, body, 200);
         assert!(matches!(answer, Answer::Ok { .. }));
@@ -4390,6 +4858,7 @@ mod tests {
                     groups: vec![],
                     user: None,
                     addresses: None,
+                    machine: false,
                     expires: 1000,
                 },
                 100,
@@ -4400,6 +4869,7 @@ mod tests {
             name: "printer".into(),
             platform: "linux".into(),
             code: Some(code),
+            machine: false,
         };
         let key = SigningKey::generate();
         storage.conflict_next(ATTEMPTS as usize);

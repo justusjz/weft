@@ -23,7 +23,7 @@ use crate::util::prefix::Prefix;
 
 use crate::enroll::{
     http::{Request, Response},
-    message::hex,
+    message::{Proto, Rule, hex},
     passkeys,
     reference::page,
     server::{DeviceId, DeviceSummary, Grant},
@@ -89,8 +89,83 @@ pub trait Network {
         who: &str,
         now: u64,
     ) -> Result<std::result::Result<(), String>>;
+    /// Give a machine the firewall rules `rules` (by `who`); Err with
+    /// what's wrong.
+    fn set_rules(
+        &mut self,
+        id: DeviceId,
+        rules: Vec<RuleSetting>,
+        who: &str,
+        now: u64,
+    ) -> Result<std::result::Result<(), String>>;
     /// Log `text`, and put it into the audit log.
     fn note(&mut self, now: u64, text: String) -> Result<()>;
+}
+
+/// A machine's firewall rule, as the web interface has it.
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleSetting {
+    /// "any", "icmp", "tcp" or "udp".
+    proto: String,
+    /// "22" or "8000-8100" (TCP and UDP); null: all.
+    #[serde(default)]
+    ports: Option<String>,
+    /// From devices in one of these groups, or with one of these addresses
+    /// (or networks); from all without either.
+    #[serde(default)]
+    groups: Vec<String>,
+    #[serde(default)]
+    cidrs: Vec<String>,
+}
+
+impl RuleSetting {
+    fn new(rule: &Rule) -> RuleSetting {
+        RuleSetting {
+            proto: rule.proto.name().into(),
+            ports: rule.ports.map(|(first, last)| match first == last {
+                true => first.to_string(),
+                false => format!("{first}-{last}"),
+            }),
+            groups: rule.groups.clone(),
+            cidrs: rule.cidrs.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    fn rule(&self) -> std::result::Result<Rule, String> {
+        let proto = [Proto::Any, Proto::Icmp, Proto::Tcp, Proto::Udp]
+            .into_iter()
+            .find(|p| p.name() == self.proto)
+            .ok_or_else(|| format!("{:?} is no protocol", self.proto))?;
+        let ports = match self.ports.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(text) => {
+                let (first, last) = text.split_once('-').unwrap_or((text, text));
+                match (first.trim().parse(), last.trim().parse()) {
+                    (Ok(first), Ok(last)) => Some((first, last)),
+                    _ => return Err(format!("{text:?} is no port, or range like 8000-8100")),
+                }
+            }
+        };
+        let cidrs = self
+            .cidrs
+            .iter()
+            .map(|c| c.trim())
+            .filter(|c| !c.is_empty())
+            .map(|c| {
+                c.parse::<Prefix>()
+                    .or_else(|_| c.parse::<std::net::IpAddr>().map(Prefix::host))
+                    .map_err(|_| format!("{c:?} is no address or prefix"))
+            })
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(Rule {
+            proto,
+            ports,
+            groups: clean_groups(&self.groups)?,
+            cidrs,
+            local_cidrs: Vec::new(),
+        })
+    }
 }
 
 /// An enrollment code to make.
@@ -105,6 +180,9 @@ pub struct NewCode {
     pub addresses: Vec<String>,
     /// Seconds.
     pub valid_for: u64,
+    /// The device enrolls as a machine (see `Grant::machine`).
+    #[serde(default)]
+    pub machine: bool,
 }
 
 /// How long an enrollment code may be valid at most.
@@ -156,9 +234,15 @@ impl<D: Directory> Network for Server<D> {
             groups,
             user: None,
             addresses,
+            machine: code.machine,
             expires: now.saturating_add(code.valid_for),
         };
-        Ok(Server::create_code(self, grant, now)?.map(|code| self.invite(Some(code)).encode()))
+        let machine = code.machine;
+        Ok(Server::create_code(self, grant, now)?.map(|code| {
+            let mut invite = self.invite(Some(code));
+            invite.machine = machine;
+            invite.encode()
+        }))
     }
 
     fn audit_log(&mut self, limit: usize) -> Result<Vec<(u64, String)>> {
@@ -202,6 +286,23 @@ impl<D: Directory> Network for Server<D> {
         names.sort();
         names.dedup();
         Server::set_hostnames(self, id, names, who, now)
+    }
+
+    fn set_rules(
+        &mut self,
+        id: DeviceId,
+        rules: Vec<RuleSetting>,
+        who: &str,
+        now: u64,
+    ) -> Result<std::result::Result<(), String>> {
+        let mut parsed = Vec::with_capacity(rules.len());
+        for (i, rule) in rules.iter().enumerate() {
+            match rule.rule() {
+                Ok(rule) => parsed.push(rule),
+                Err(e) => return Ok(Err(format!("rule {}: {e}", i + 1))),
+            }
+        }
+        Server::set_rules(self, id, parsed, who, now)
     }
 }
 
@@ -690,6 +791,7 @@ fn sign_in_settings(db: &mut impl Db, site: &Site) -> Result<Response> {
             server: url.to_owned(),
             ca: Some(ca.public_key.fingerprint()),
             code: None,
+            machine: false,
         }
         .encode()
     });
@@ -824,8 +926,9 @@ fn set_sign_in(
     Ok(json(200, &serde_json::json!({})))
 }
 
-/// The routes the server's lighthouse serves (`[[routes]]`), each with
-/// whether it's a default route or public: devices point that out.
+/// The network's routes (`[[routes]]`), each with the machine that serves
+/// it (null: the server's lighthouses), and whether it's a default route or
+/// public: devices point that out.
 fn routes(db: &mut impl Db) -> Result<Response> {
     let Some((network, _, _)) = db.tx(|tx| settings::load(tx).map_err(StoreError::new))? else {
         return Ok(api_error(409, "the network isn't set up yet"));
@@ -838,6 +941,7 @@ fn routes(db: &mut impl Db) -> Result<Response> {
             serde_json::json!({
                 "prefix": r.prefix,
                 "groups": r.groups,
+                "gateway": r.gateway,
                 "default": prefix.is_some_and(|p| p.len() == 0),
                 "public": prefix.is_some_and(|p| !crate::enroll::message::is_private(p)),
             })
@@ -846,10 +950,10 @@ fn routes(db: &mut impl Db) -> Result<Response> {
     Ok(json(200, &serde_json::json!({ "routes": routes })))
 }
 
-/// Replace the routes the server's lighthouse serves. The server takes
-/// them at once (see `reference::run`): devices get them with their next
-/// bundle, and the lighthouse reloads (or restarts, for its first route or
-/// after its last one).
+/// Replace the network's routes. The server takes them at once (see
+/// `reference::run`): devices get them with their next bundle, as do the
+/// machines that serve them, and the lighthouse reloads (or restarts, for
+/// its first route or after its last one).
 fn set_routes(
     db: &mut impl Db,
     session: &AdminSession,
@@ -880,16 +984,28 @@ fn set_routes(
         routes.push(settings::RouteSetting {
             prefix: prefix.to_owned(),
             groups,
+            gateway: route.gateway,
         });
     }
+    let names = match gateways(db, &routes)? {
+        Ok(names) => names,
+        Err(e) => return Ok(api_error(400, &e)),
+    };
     if let Err(e) = change_settings(db, |network| network.routes.clone_from(&routes))? {
         return Ok(api_error(400, &e));
     }
     let list: Vec<String> = routes
         .iter()
-        .map(|r| match r.groups.is_empty() {
-            true => r.prefix.clone(),
-            false => format!("{} ({})", r.prefix, r.groups.join(", ")),
+        .zip(&names)
+        .map(|(r, gateway)| {
+            let through = match gateway {
+                Some(name) => format!(" through {name}"),
+                None => String::new(),
+            };
+            match r.groups.is_empty() {
+                true => format!("{}{through}", r.prefix),
+                false => format!("{} ({}){through}", r.prefix, r.groups.join(", ")),
+            }
         })
         .collect();
     let text = match list.is_empty() {
@@ -898,6 +1014,57 @@ fn set_routes(
     };
     db.note(now, text)?;
     Ok(json(200, &serde_json::json!({})))
+}
+
+/// The names of the machines the `routes` go through, one per route (None:
+/// the server's lighthouses). A new one has to be a machine that can serve
+/// a network; Err if it can't. Those that routes went through before are
+/// left alone: removing a device doesn't stand in the way of other changes.
+fn gateways(
+    db: &mut impl Db,
+    routes: &[settings::RouteSetting],
+) -> Result<std::result::Result<Vec<Option<String>>, String>> {
+    if routes.iter().all(|r| r.gateway.is_none()) {
+        return Ok(Ok(vec![None; routes.len()]));
+    }
+    db.tx(|tx| {
+        let before: Vec<DeviceId> = settings::load(tx)
+            .map_err(StoreError::new)?
+            .map(|(network, _, _)| network.routes)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|r| r.gateway().ok()?)
+            .collect();
+        let mut names = Vec::with_capacity(routes.len());
+        for route in routes {
+            let id = match route.gateway() {
+                Ok(Some(id)) => id,
+                Ok(None) => {
+                    names.push(None);
+                    continue;
+                }
+                Err(e) => return Ok(Err(format!("{}: {e}", route.prefix))),
+            };
+            let device = tx.device(&id)?;
+            let name = device.as_ref().map_or_else(|| hex(&id), |d| d.name.clone());
+            if !before.contains(&id) {
+                let wrong = match &device {
+                    None => Some("there's no such device"),
+                    Some(d) if d.removed => Some("it's removed"),
+                    Some(d) if !d.machine => Some("only machines can serve networks"),
+                    // the proxy that needs nothing set up on the machine
+                    // is there on Linux only (see `node::gateway`)
+                    Some(d) if d.platform != "linux" => Some("only machines on Linux can"),
+                    Some(_) => None,
+                };
+                if let Some(wrong) = wrong {
+                    return Ok(Err(format!("{}: through {name}: {wrong}", route.prefix)));
+                }
+            }
+            names.push(Some(name));
+        }
+        Ok(Ok(names))
+    })
 }
 
 /// Store the network's settings with `change` applied, if they'll do:
@@ -996,6 +1163,9 @@ fn manage(
                         "renewed_at": d.renewed_at,
                         "removed": d.removed,
                         "managed": d.managed,
+                        "machine": d.machine,
+                        "rules": d.rules.iter().map(RuleSetting::new).collect::<Vec<_>>(),
+                        "up_to_date": d.up_to_date,
                     })
                 })
                 .collect();
@@ -1074,16 +1244,37 @@ fn manage(
                 Err(e) => api_error(409, &e),
             }
         }
+        ("devices/rules", true) => {
+            #[derive(serde::Deserialize)]
+            struct Rules {
+                id: String,
+                rules: Vec<RuleSetting>,
+            }
+            let Some((id, rules)) = serde_json::from_slice::<Rules>(&request.body)
+                .ok()
+                .and_then(|r| {
+                    let id = crate::enroll::message::parse_hex_bytes(&r.id)?;
+                    Some((DeviceId::try_from(id.as_slice()).ok()?, r.rules))
+                })
+            else {
+                return Ok(api_error(400, "malformed request"));
+            };
+            match network.set_rules(id, rules, &session.name, now)? {
+                Ok(()) => json(200, &serde_json::json!({})),
+                Err(e) => api_error(409, &e),
+            }
+        }
         ("codes", true) => {
             let Ok(code) = serde_json::from_slice::<NewCode>(&request.body) else {
                 return Ok(api_error(400, "malformed request"));
             };
             let name = code.name.trim().to_owned();
+            let what = if code.machine { "machine " } else { "" };
             match network.create_code(code, now)? {
                 Ok(invite) => {
                     network.note(
                         now,
-                        format!("{} made an enrollment code for {name}", session.name),
+                        format!("{} made an enrollment code for {what}{name}", session.name),
                     )?;
                     json(200, &serde_json::json!({ "invite": invite }))
                 }
@@ -1109,7 +1300,12 @@ const MAX_AUDIT: usize = 500;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::weft_enroll::{cert::TrustAnchor, server::testing::Fake, sign::SigningKey};
+    use crate::weft_enroll::{
+        cert::TrustAnchor,
+        message::{Answer, Body},
+        server::testing::{self, Fake},
+        sign::SigningKey,
+    };
 
     /// weft-enroll's test server, on this database.
     fn test_server() -> (Server<Fake>, TrustAnchor) {
@@ -1472,9 +1668,9 @@ mod tests {
         assert_eq!(
             get(&mut store)["routes"],
             serde_json::json!([
-                { "prefix": "192.168.1.0/24", "groups": ["admins", "staff"], "default": false, "public": false },
-                { "prefix": "0.0.0.0/0", "groups": [], "default": true, "public": true },
-                { "prefix": "203.0.113.0/24", "groups": [], "default": false, "public": true },
+                { "prefix": "192.168.1.0/24", "groups": ["admins", "staff"], "gateway": null, "default": false, "public": false },
+                { "prefix": "0.0.0.0/0", "groups": [], "gateway": null, "default": true, "public": true },
+                { "prefix": "203.0.113.0/24", "groups": [], "gateway": null, "default": false, "public": true },
             ])
         );
         let tx = store.begin().unwrap();
@@ -1822,6 +2018,107 @@ mod tests {
             entries[0]["text"],
             "alice made an enrollment code for phone"
         );
+    }
+
+    /// A machine from its code to its firewall rules.
+    #[test]
+    fn manages_machines() {
+        let (mut server, _) = test_server();
+        let site = Site {
+            url: Some(URL),
+            secure: true,
+            status: None,
+            sign_in: None,
+        };
+        let (cookie, csrf) = sign_in(&mut server, &site, 1000);
+        let post = |server: &mut Server<_>, path: &str, body: serde_json::Value| {
+            handle(
+                server,
+                &site,
+                &api_post(path, &body.to_string(), &cookie, &csrf),
+                1001,
+            )
+        };
+        let mut enroll = |name: &str, machine: bool| {
+            let made = post(
+                &mut server,
+                "codes",
+                serde_json::json!({ "name": name, "valid_for": 600, "machine": machine }),
+            );
+            let invite = body(&made)["invite"].as_str().unwrap().to_owned();
+            let invite = crate::enroll::message::Invite::parse(&invite).unwrap();
+            assert_eq!(invite.machine, machine);
+            let key = SigningKey::generate();
+            let enroll = Body::Enroll {
+                name: name.into(),
+                platform: "linux".into(),
+                code: invite.code,
+                machine: invite.machine,
+            };
+            let answer = testing::send(&mut server, &key, None, enroll, 1002);
+            assert!(matches!(answer, Answer::Ok { .. }), "{answer:?}");
+        };
+        enroll("nas", true);
+        enroll("laptop", false);
+        let devices = |server: &mut Server<_>| {
+            let request = request("GET", "/admin/api/devices", "", Some(&cookie));
+            let list = body(&handle(server, &site, &request, 1003))["devices"].clone();
+            let find = |name: &str| {
+                let mut all = list.as_array().unwrap().iter();
+                all.find(|d| d["name"] == name).unwrap().clone()
+            };
+            (find("nas"), find("laptop"))
+        };
+        let (nas, laptop) = devices(&mut server);
+        assert_eq!(
+            (&nas["machine"], &laptop["machine"]),
+            (&true.into(), &false.into())
+        );
+        let rules = serde_json::json!([
+            { "proto": "tcp", "ports": "22", "groups": ["admins"], "cidrs": [] },
+            { "proto": "udp", "ports": "8000-8100", "groups": [], "cidrs": ["fd00::7/128"] },
+            { "proto": "icmp", "ports": null, "groups": [], "cidrs": [] },
+        ]);
+        let set = |server: &mut Server<_>, id: &serde_json::Value, rules: serde_json::Value| {
+            let request = serde_json::json!({ "id": id, "rules": rules });
+            post(server, "devices/rules", request).status
+        };
+        assert_eq!(set(&mut server, &nas["id"], rules.clone()), 200);
+        let (nas, laptop) = devices(&mut server);
+        assert_eq!(nas["rules"], rules);
+        assert_eq!(nas["up_to_date"], false);
+        assert_eq!(set(&mut server, &laptop["id"], rules.clone()), 409);
+        for (bad, status) in [
+            (serde_json::json!([{ "proto": "sctp" }]), 409),
+            (serde_json::json!([{ "proto": "any", "ports": "22" }]), 409),
+            (serde_json::json!([{ "proto": "tcp", "ports": "ssh" }]), 409),
+            (serde_json::json!([{ "proto": "tcp", "ports": "22-" }]), 409),
+            (serde_json::json!([{ "proto": "tcp", "cidrs": ["x"] }]), 409),
+            (
+                serde_json::json!([{ "proto": "tcp", "local_cidrs": ["10.0.0.0/8"] }]),
+                400,
+            ),
+        ] {
+            assert_eq!(set(&mut server, &nas["id"], bad.clone()), status, "{bad}");
+        }
+        assert_eq!(devices(&mut server).0["rules"], rules);
+
+        // routes through it, but not through the laptop
+        let through = |id: &serde_json::Value| {
+            let id = id.as_str().unwrap().to_owned();
+            [settings::RouteSetting {
+                prefix: "192.168.1.0/24".into(),
+                groups: vec![],
+                gateway: Some(id),
+            }]
+        };
+        assert_eq!(
+            gateways(&mut server, &through(&nas["id"])).unwrap(),
+            Ok(vec![Some("nas".to_owned())])
+        );
+        for other in [laptop["id"].clone(), "00".repeat(16).into(), "x".into()] {
+            assert!(gateways(&mut server, &through(&other)).unwrap().is_err());
+        }
     }
 
     #[test]

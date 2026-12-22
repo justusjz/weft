@@ -62,6 +62,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
         certificate_lifetime: 30 * 86400,
         bundle_lifetime: 7 * 86400,
         poll_interval: 3600,
+        machine_poll_interval: 60,
         max_devices_per_user: 16,
         lighthouses: vec!["fd00:1::1".parse()?],
         relays: vec![],
@@ -83,6 +84,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
         groups: vec!["devices".into()],
         user: None,
         addresses: None,
+        machine: false,
         expires: now + 86400,
     };
     // Err: what's wrong with the grant's fixed addresses
@@ -97,6 +99,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
         name: "printer".into(),
         platform: "linux".into(),
         code: Some(code),
+        machine: false,
     };
     let mut request = Request::new(url, now, key.public_key(), body);
     let context = Context {

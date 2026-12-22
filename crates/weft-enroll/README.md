@@ -31,8 +31,9 @@ weft-enroll = { git = "https://github.com/justusjz/weft", rev = "<commit>" }
 2. **`server::Settings`**: the URL devices use (exactly as in invites), the CAs bundles list
    (the signing CA among them), the overlay networks (`AddressRange`: certificates get the
    network's prefix length, addresses come from its `pool`, e.g. a /64 of a /48), reserved
-   addresses, lighthouses, relays, hosts, blocklist entries, split DNS (`dns_forward`), and the
-   lifetimes. `Settings::check` tells whether the lists fit into bundles, and the pools into
+   addresses, lighthouses, relays, hosts, blocklist entries, split DNS (`dns_forward`), networks
+   behind gateways (`routes`), how often devices poll (`machine_poll_interval` for machines), and
+   the lifetimes. `Settings::check` tells whether the lists fit into bundles, and the pools into
    their networks.
 3. **Storage**: anything that implements `storage::Storage`; see below.
 4. **A `server::Directory`**: asked at every renewal whether a user may still renew, and with
@@ -66,7 +67,14 @@ replicas) work together: give each worker its own.
 - `create_code` makes an enrollment code for a `Grant` (name, groups or a user, fixed addresses
   or not, expiry), or says what's wrong with its fixed addresses (each in another network, in their
   order, with its prefix length, and free; reserved ones and those outside the pools are
-  fine); `invite` makes the `weft://enroll?...` link with or without a code.
+  fine); `invite` makes the `weft://enroll?...` link with or without a code (set its `machine`
+  for a machine's code).
+- **Machines** (`Grant::machine`) belong to nobody, and let the server manage their firewall:
+  whoever enrolls one has to agree to that, and it stays one until it's enrolled again.
+  `set_rules` sets the rules of one, which it applies besides its own; it also serves the
+  `Settings::routes` that have it as `gateway` (it gets the rules for that by itself, see
+  `gateway_rules`). It polls every `machine_poll_interval`, so changes arrive soon, and
+  `DeviceSummary::up_to_date` tells once it has them.
 - `devices`, `set_groups`, `remove`, `require_reauth` (a user has to sign in again on all of
   their devices, e.g. when the identity provider says so), `audit_log`, `note`.
 - Call `maintain` every minute or so (the reference server does): it forgets expired pending
@@ -75,7 +83,7 @@ replicas) work together: give each worker its own.
   blocklist once they're due. Once per minute across all replicas is enough; more is harmless.
 - `transaction` runs a closure with the directory in one of the storage's transactions.
 - Settings changes: `set_settings`. If anything bundles carry changed (URL, CAs, lighthouses,
-  relays, hosts, blocklist entries, split DNS, poll interval), every device gets a new bundle at
+  relays, hosts, blocklist entries, split DNS, routes, poll intervals), every device gets a new bundle at
   its next poll; otherwise they'd keep the old one until it's half expired. With replicas, each
   one calls it once it has the new settings (the last call makes sure no bundle from old ones
   stays current). If the settings changed while no server ran, call `settings_changed`: a new
@@ -98,7 +106,8 @@ reason.
 Each `Transaction` method is a query, and against a remote database a round trip. The server
 keeps them few (`MemoryStorage::calls` counts them, and a test pins the numbers): two for an
 unchanged poll (`key_state`, `add_nonce`), four for a poll with a new bundle (`bundle_inputs`
-and `put_device` too), eight for a renewal, plus `begin` and `commit`, and whatever the
+and `put_device` too), eight for a renewal, one more (`put_device`) for a machine's first poll
+with a new bundle, plus `begin` and `commit`, and whatever the
 `Directory` reads. That's with a storage that implements the coarser reads `key_state` and
 `bundle_inputs` itself, in one query each; their defaults call the finer methods (four and three
 calls).

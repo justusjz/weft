@@ -51,6 +51,13 @@ const MAX_ZONE_LEN: usize = 253;
 pub const MAX_ENDPOINTS: usize = 8;
 pub const MAX_BLOCKED: usize = 65_536;
 const MAX_NOTICES: usize = 16;
+/// A machine's firewall rules in a bundle at most (see `Machine`).
+pub const MAX_RULES: usize = 128;
+/// Groups or prefixes of peers in one of them at most, and prefixes on the
+/// device's side (many, where a served network leaves out others).
+pub const MAX_RULE_PEERS: usize = 32;
+const MAX_RULE_LOCAL: usize = 4096;
+const MAX_GROUP_LEN: usize = 256;
 
 /// The letters of hand-back codes: none that are easily confused (B/8,
 /// G/6, I/1, O/0, S/5, Z/2).
@@ -135,6 +142,9 @@ pub enum Body {
         name: String,
         platform: String,
         code: Option<String>,
+        /// The device's user agreed that the server manages its firewall
+        /// (see `Invite::machine`).
+        machine: bool,
     },
     Collect {
         enrollment: Vec<u8>,
@@ -208,9 +218,13 @@ impl Request {
                 name,
                 platform,
                 code,
+                machine,
             } => {
                 fields.push(("name", name.as_str().into()));
                 fields.push(("platform", platform.as_str().into()));
+                if *machine {
+                    fields.push(("machine", true.into()));
+                }
                 if let Some(code) = code {
                     fields.push(("code", code.as_str().into()));
                 }
@@ -239,6 +253,7 @@ impl Request {
                     name: text("name")?,
                     platform: text("platform")?,
                     code: optional(&f, "code", |v| bounded_text(v, MAX_TEXT))?,
+                    machine: optional(&f, "machine", Value::as_bool)?.unwrap_or(false),
                 },
                 "collect" => Body::Collect {
                     enrollment: bounded_bytes(f.get("enrollment")?, MAX_ID)?,
@@ -557,8 +572,160 @@ pub struct Network {
     /// a device routes of them is its own decision (it asks its user, see
     /// "Routes" in docs/enrollment.md). Empty if none.
     pub routes: Vec<Route>,
+    /// What the server configures on a machine; None for other devices.
+    /// A device only takes it if it enrolled as a machine (see "Machines"
+    /// in docs/enrollment.md).
+    pub machine: Option<Machine>,
     pub renew_after: u64,
     pub poll_interval: u64,
+}
+
+/// What the server configures on a machine: a device whose user agreed to
+/// that when it enrolled.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Machine {
+    /// Firewall rules, besides the device's own.
+    pub inbound: Vec<Rule>,
+    /// Rules this version doesn't understand (a later one's, say): not in
+    /// `inbound`. Rules only ever allow, so leaving one out is safe.
+    pub left_out: usize,
+}
+
+/// A firewall rule, as a node's `[[inbound]]`: what peers may send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rule {
+    pub proto: Proto,
+    /// First and last port (TCP and UDP only); None: all.
+    pub ports: Option<(u16, u16)>,
+    /// Peers in one of these groups, or with an address in one of `cidrs`
+    /// (not both); all peers if both are empty.
+    pub groups: Vec<String>,
+    pub cidrs: Vec<Prefix>,
+    /// The networks behind the device it serves with this rule; empty: the
+    /// rule is for the device's own addresses.
+    pub local_cidrs: Vec<Prefix>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Proto {
+    Any,
+    Icmp,
+    Tcp,
+    Udp,
+}
+
+impl Proto {
+    pub fn name(self) -> &'static str {
+        match self {
+            Proto::Any => "any",
+            Proto::Icmp => "icmp",
+            Proto::Tcp => "tcp",
+            Proto::Udp => "udp",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Proto> {
+        [Proto::Any, Proto::Icmp, Proto::Tcp, Proto::Udp]
+            .into_iter()
+            .find(|p| p.name() == name)
+    }
+}
+
+impl Rule {
+    /// What's wrong with it, if anything.
+    pub fn check(&self) -> Result<(), String> {
+        if let Some((first, last)) = self.ports {
+            if !matches!(self.proto, Proto::Tcp | Proto::Udp) {
+                return Err("ports are only for tcp and udp".into());
+            }
+            if first > last {
+                return Err(format!("the ports {first}-{last} end before they start"));
+            }
+        }
+        if !self.groups.is_empty() && !self.cidrs.is_empty() {
+            return Err("a rule is for groups or for addresses: make two rules for both".into());
+        }
+        if self.groups.len() > MAX_RULE_PEERS || self.cidrs.len() > MAX_RULE_PEERS {
+            return Err(format!(
+                "at most {MAX_RULE_PEERS} groups or addresses in a rule"
+            ));
+        }
+        if self
+            .groups
+            .iter()
+            .any(|g| g.is_empty() || g.len() > MAX_GROUP_LEN || g.chars().any(char::is_control))
+        {
+            return Err("a group's name is empty, too long, or has control characters".into());
+        }
+        if self.local_cidrs.len() > MAX_RULE_LOCAL {
+            return Err(format!(
+                "at most {MAX_RULE_LOCAL} served networks in a rule"
+            ));
+        }
+        Ok(())
+    }
+
+    fn encode(&self) -> Value<'_> {
+        let prefixes = |list: &[Prefix]| {
+            Value::Array(list.iter().map(|p| p.to_wire().to_vec().into()).collect())
+        };
+        let mut fields = vec![("proto", self.proto.name().into())];
+        if let Some((first, last)) = self.ports {
+            let ports = [first, last].map(|p| Value::from(u64::from(p)));
+            fields.push(("ports", Value::Array(ports.to_vec())));
+        }
+        if !self.groups.is_empty() {
+            let groups = self.groups.iter().map(|g| Value::from(g.as_str()));
+            fields.push(("groups", Value::Array(groups.collect())));
+        }
+        if !self.cidrs.is_empty() {
+            fields.push(("cidrs", prefixes(&self.cidrs)));
+        }
+        if !self.local_cidrs.is_empty() {
+            fields.push(("local_cidrs", prefixes(&self.local_cidrs)));
+        }
+        Value::map(fields)
+    }
+
+    /// None if this version doesn't understand it: also with a field it
+    /// doesn't know, which may restrict the rule, and with an empty list,
+    /// which mustn't mean "everyone".
+    fn decode(value: &Value) -> Option<Rule> {
+        let f = value
+            .fields()
+            .filter(|f| f.only(&["proto", "ports", "groups", "cidrs", "local_cidrs"]))?;
+        let prefixes = |name, max| {
+            let list = list(&f, name, max, |v| Prefix::from_wire(v.as_bytes()?))?;
+            (f.get(name).is_none() || !list.is_empty()).then_some(list)
+        };
+        let groups = list(&f, "groups", MAX_RULE_PEERS, |v| {
+            bounded_text(v, MAX_GROUP_LEN)
+        })?;
+        (f.get("groups").is_none() || !groups.is_empty()).then_some(())?;
+        let rule = Rule {
+            proto: Proto::from_name(f.get("proto")?.as_text()?)?,
+            ports: optional(&f, "ports", |v| match v.as_array()? {
+                [first, last] => Some((first.as_uint()?, last.as_uint()?)),
+                _ => None,
+            })?,
+            groups,
+            cidrs: prefixes("cidrs", MAX_RULE_PEERS)?,
+            local_cidrs: prefixes("local_cidrs", MAX_RULE_LOCAL)?,
+        };
+        rule.check().ok()?;
+        Some(rule)
+    }
+}
+
+/// Rules as a database keeps them (see `storage::Device::rules`).
+pub fn encode_rules(rules: &[Rule]) -> Vec<u8> {
+    Value::Array(rules.iter().map(Rule::encode).collect()).encode()
+}
+
+/// None if a rule is malformed.
+pub fn decode_rules(bytes: &[u8]) -> Option<Vec<Rule>> {
+    let value = Value::decode(bytes)?;
+    value.as_array()?.iter().map(Rule::decode).collect()
 }
 
 /// A network behind a gateway (a node that serves it), as a node's
@@ -937,6 +1104,14 @@ fn encode_bundle(bundle: &Bundle, issuer: &Fingerprint) -> Vec<u8> {
                 });
                 fields.push(("routes", Value::Array(routes.collect())));
             }
+            if let Some(machine) = &n.machine {
+                let mut map = Vec::new();
+                if !machine.inbound.is_empty() {
+                    let rules = machine.inbound.iter().map(Rule::encode);
+                    map.push(("inbound", Value::Array(rules.collect())));
+                }
+                fields.push(("machine", Value::map(map)));
+            }
             fields.push(("renew_after", n.renew_after.into()));
             fields.push(("poll_interval", n.poll_interval.into()));
         }
@@ -1084,6 +1259,15 @@ fn decode_network(f: &Fields) -> Option<Network> {
             via: address(r.get("via")?)?,
         })
     })?;
+    let machine = optional(f, "machine", |v| {
+        let m = v.fields()?;
+        let rules = list(&m, "inbound", MAX_RULES, |v| Some(Rule::decode(v)))?;
+        let left_out = rules.iter().filter(|r| r.is_none()).count();
+        Some(Machine {
+            inbound: rules.into_iter().flatten().collect(),
+            left_out,
+        })
+    })?;
     Some(Network {
         certificate,
         cas,
@@ -1093,6 +1277,7 @@ fn decode_network(f: &Fields) -> Option<Network> {
         hosts,
         dns_forward,
         routes,
+        machine,
         renew_after: f.get("renew_after")?.as_uint()?,
         poll_interval: f.get("poll_interval")?.as_uint()?,
     })
@@ -1193,6 +1378,10 @@ pub struct Invite {
     pub server: String,
     pub ca: Option<Fingerprint>,
     pub code: Option<String>,
+    /// The device enrolls as a machine: the server manages its firewall
+    /// and the networks it serves, which its user has to agree to. The
+    /// server refuses the code if the device doesn't say so.
+    pub machine: bool,
 }
 
 impl Invite {
@@ -1231,6 +1420,7 @@ impl Invite {
             server: String::new(),
             ca: None,
             code: None,
+            machine: false,
         };
         let mut seen = Vec::new();
         for pair in query.split('&') {
@@ -1252,6 +1442,8 @@ impl Invite {
                     invite.code = Some(value);
                 }
                 "code" => return Err("invalid code".into()),
+                "machine" if value == "1" => invite.machine = true,
+                "machine" => return Err("invalid machine: only 1".into()),
                 // later versions may add parameters
                 _ => {}
             }
@@ -1283,6 +1475,9 @@ impl Invite {
         if let Some(code) = &self.code {
             text.push_str("&code=");
             text.push_str(&percent_encode(code));
+        }
+        if self.machine {
+            text.push_str("&machine=1");
         }
         text
     }
@@ -1439,6 +1634,7 @@ mod tests {
                 )],
                 dns_forward: Vec::new(),
                 routes: Vec::new(),
+                machine: None,
                 renew_after: 1500,
                 poll_interval: 3600,
             }),
@@ -1471,6 +1667,13 @@ mod tests {
                 name: "laptop".into(),
                 platform: "linux".into(),
                 code: Some("abc".into()),
+                machine: false,
+            },
+            Body::Enroll {
+                name: "gateway".into(),
+                platform: "linux".into(),
+                code: Some("abc".into()),
+                machine: true,
             },
             Body::Collect {
                 enrollment: vec![9; 16],
@@ -2056,11 +2259,93 @@ mod tests {
     }
 
     #[test]
+    fn rules() {
+        let rule = |proto, ports, groups: &[&str], cidrs: &[&str], local: &[&str]| {
+            let prefixes = |list: &[&str]| list.iter().map(|p| p.parse().unwrap()).collect();
+            Rule {
+                proto,
+                ports,
+                groups: groups.iter().map(|g| g.to_string()).collect(),
+                cidrs: prefixes(cidrs),
+                local_cidrs: prefixes(local),
+            }
+        };
+        let good = vec![
+            rule(Proto::Any, None, &[], &[], &[]),
+            rule(Proto::Tcp, Some((22, 22)), &["admins"], &[], &[]),
+            rule(Proto::Udp, Some((1, 65535)), &[], &["fd00::7/128"], &[]),
+            rule(Proto::Any, None, &["a", "b"], &[], &["192.168.1.0/24"]),
+        ];
+        assert_eq!(decode_rules(&encode_rules(&good)), Some(good.clone()));
+        for bad in [
+            rule(Proto::Any, Some((22, 22)), &[], &[], &[]),
+            rule(Proto::Icmp, Some((22, 22)), &[], &[], &[]),
+            rule(Proto::Tcp, Some((23, 22)), &[], &[], &[]),
+            rule(Proto::Tcp, None, &["a"], &["fd00::7/128"], &[]),
+            rule(Proto::Tcp, None, &[""], &[], &[]),
+        ] {
+            assert!(bad.check().is_err(), "{bad:?}");
+        }
+
+        // in a bundle: those this version doesn't understand are left out,
+        // not the whole bundle, and never read as something broader
+        let (ca, anchor) = ca();
+        let key = SigningKey::generate();
+        let mut plain = bundle(&ca, &anchor, key.public_key(), 5);
+        plain.network.as_mut().unwrap().machine = Some(Machine {
+            inbound: good.clone(),
+            left_out: 0,
+        });
+        let issuer = ca.public_key().fingerprint();
+        let encoded = encode_bundle(&plain, &issuer);
+        let (decoded, _) = decode_bundle(&encoded).unwrap();
+        assert_eq!(decoded.network.unwrap().machine.unwrap().inbound, good);
+        let mut value = Value::decode(&encoded).unwrap().into_owned();
+        let tcp =
+            |extra: (&'static str, Value<'static>)| Value::map([("proto", "tcp".into()), extra]);
+        let strange = vec![
+            Value::map([("proto", "sctp".into())]),
+            tcp(("only_at_night", true.into())),
+            tcp(("groups", Value::Array(vec![]))),
+            tcp(("cidrs", Value::Array(vec![]))),
+            tcp(("ports", Value::Array(vec![22u64.into()]))),
+            tcp(("ports", Value::Array(vec![22u64.into(), 65536u64.into()]))),
+            Value::map([("proto", "icmp".into())]),
+        ];
+        for (name, field) in value.as_map_mut().unwrap() {
+            if name.as_text() == Some("machine") {
+                *field = Value::map([("inbound", Value::Array(strange.clone()))]);
+            }
+        }
+        let (decoded, _) = decode_bundle(&value.encode()).unwrap();
+        let machine = decoded.network.unwrap().machine.unwrap();
+        assert_eq!(machine.left_out, 6);
+        assert_eq!(machine.inbound, [rule(Proto::Icmp, None, &[], &[], &[])]);
+    }
+
+    #[test]
+    fn machine_invites() {
+        let mut invite = Invite {
+            server: SERVER.into(),
+            ca: None,
+            code: Some("abc".into()),
+            machine: true,
+        };
+        let text = invite.encode();
+        assert!(text.ends_with("&machine=1"));
+        assert_eq!(Invite::parse(&text), Ok(invite.clone()));
+        assert!(Invite::parse(&text.replace("machine=1", "machine=0")).is_err());
+        invite.machine = false;
+        assert_eq!(Invite::parse(&invite.encode()), Ok(invite));
+    }
+
+    #[test]
     fn invites() {
         let invite = Invite {
             server: "https://weft.example.com/net".into(),
             ca: Some([0xab; 32]),
             code: Some("x y&z".into()),
+            machine: false,
         };
         let text = invite.encode();
         assert!(text.starts_with("weft://enroll?server=https%3A%2F%2Fweft.example.com%2Fnet"));

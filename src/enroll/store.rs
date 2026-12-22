@@ -27,7 +27,7 @@ use crate::{
         sign::{Fingerprint, PublicKey},
     },
     enroll::{
-        message::{Notice, SignedBundle},
+        message::{Notice, SignedBundle, decode_rules, encode_rules},
         seal::Sealer,
         server::{DeviceId, Grant, User},
     },
@@ -191,6 +191,14 @@ const MIGRATIONS: &[&str] = &[
     // 6: the devices' hostnames (see `Device::hostnames`); NULL: none
     "
     ALTER TABLE devices ADD COLUMN hostname_list BLOB;
+    ",
+    // 7: machines (see `Device::machine`), their firewall rules (NULL:
+    // none), and the bundle they have
+    "
+    ALTER TABLE devices ADD COLUMN machine BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE devices ADD COLUMN rule_list BLOB;
+    ALTER TABLE devices ADD COLUMN confirmed BIGINT NOT NULL DEFAULT 0;
+    ALTER TABLE codes ADD COLUMN machine BOOLEAN NOT NULL DEFAULT FALSE;
     ",
 ];
 
@@ -409,7 +417,8 @@ fn device_id(bytes: Vec<u8>) -> Result<DeviceId> {
 const DEVICE_COLUMNS: &str = "name, platform, owner, address_list, group_list, certificate, \
                               key_history, renewal, renewed_at, bundle, generation, dirty, \
                               notices, next_notice, removed, reauth, managed, replica, \
-                              endpoint, relay, renew_requested, hostname_list";
+                              endpoint, relay, renew_requested, hostname_list, \
+                              machine, rule_list, confirmed";
 
 /// A device from a row of `DEVICE_COLUMNS` (after `skip` others).
 fn device_row(row: &Row, skip: usize) -> rusqlite::Result<Result<Device>> {
@@ -420,6 +429,9 @@ fn device_row(row: &Row, skip: usize) -> rusqlite::Result<Result<Device>> {
     let renewed_at: Option<i64> = row.get(skip + 8)?;
     let (addresses, groups, keys, notices) = (blob(3)?, blob(4)?, blob(6)?, blob(12)?);
     let hostnames: Option<Vec<u8>> = row.get(skip + 21)?;
+    let machine: bool = row.get(skip + 22)?;
+    let rules: Option<Vec<u8>> = row.get(skip + 23)?;
+    let confirmed = uint(row, skip + 24)?;
     let fields = (
         row.get::<_, String>(skip)?,
         row.get::<_, String>(skip + 1)?,
@@ -491,6 +503,12 @@ fn device_row(row: &Row, skip: usize) -> rusqlite::Result<Result<Device>> {
             endpoint,
             relay,
             renew_requested,
+            machine,
+            rules: match rules {
+                None => Vec::new(),
+                Some(list) => decode_rules(&list).ok_or_else(|| malformed("rules"))?,
+            },
+            confirmed,
         })
     })())
 }
@@ -543,7 +561,7 @@ impl Transaction for Tx<'_> {
             &format!(
                 "INSERT OR REPLACE INTO devices (id, {DEVICE_COLUMNS})
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                         ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)"
+                         ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)"
             ),
             params![
                 id.as_slice(),
@@ -569,6 +587,9 @@ impl Transaction for Tx<'_> {
                 d.relay,
                 d.renew_requested,
                 encode_texts(&d.hostnames),
+                d.machine,
+                encode_rules(&d.rules),
+                int(d.confirmed),
             ],
         )?;
         Ok(())
@@ -763,7 +784,8 @@ impl Transaction for Tx<'_> {
     fn code(&self, code: &str) -> Result<Option<Grant>> {
         self.0
             .query_row(
-                "SELECT name, group_list, address_list, expires, owner FROM codes WHERE code = ?1",
+                "SELECT name, group_list, address_list, expires, owner, machine
+                 FROM codes WHERE code = ?1",
                 [code],
                 |row| {
                     Ok((
@@ -772,11 +794,12 @@ impl Transaction for Tx<'_> {
                         row.get::<_, Option<Vec<u8>>>(2)?,
                         uint(row, 3)?,
                         row.get::<_, Option<String>>(4)?,
+                        row.get::<_, bool>(5)?,
                     ))
                 },
             )
             .optional()?
-            .map(|(name, groups, addresses, expires, user)| {
+            .map(|(name, groups, addresses, expires, user, machine)| {
                 Ok(Grant {
                     name,
                     groups: decode_texts(&groups).ok_or_else(|| malformed("groups"))?,
@@ -785,6 +808,7 @@ impl Transaction for Tx<'_> {
                         None => None,
                         Some(a) => Some(decode_prefixes(&a).ok_or_else(|| malformed("addresses"))?),
                     },
+                    machine,
                     expires,
                 })
             })
@@ -793,8 +817,9 @@ impl Transaction for Tx<'_> {
 
     fn put_code(&self, code: &str, grant: &Grant) -> Result<()> {
         self.0.execute(
-            "INSERT OR REPLACE INTO codes (code, name, group_list, address_list, expires, owner)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT OR REPLACE INTO codes
+                 (code, name, group_list, address_list, expires, owner, machine)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 code,
                 grant.name,
@@ -802,6 +827,7 @@ impl Transaction for Tx<'_> {
                 grant.addresses.as_deref().map(encode_prefixes),
                 int(grant.expires),
                 grant.user,
+                grant.machine,
             ],
         )?;
         Ok(())

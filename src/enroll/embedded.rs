@@ -551,6 +551,7 @@ mod tests {
                         via: "fd00::1".parse().unwrap(),
                     }],
                     poll_interval: 3600,
+                    machine: None,
                     renew_after: u64::MAX / 4,
                 }),
                 notices: vec![],

@@ -24,7 +24,7 @@ use std::{
 
 use super::{
     cert::Certificate,
-    message::{Notice, SignedBundle},
+    message::{Notice, Rule, SignedBundle},
     prefix::Prefix,
     server::{DeviceId, Grant, User},
     sign::{Fingerprint, PublicKey},
@@ -135,6 +135,15 @@ pub struct Device {
     /// Its groups or hostnames changed: it's asked to renew now (see `renew_after` in
     /// its bundle), for a certificate with the new ones.
     pub renew_requested: bool,
+    /// It enrolled as a machine (see `Grant::machine`): the server manages
+    /// its firewall. Never changes.
+    pub machine: bool,
+    /// A machine's firewall rules (see `message::encode_rules`), besides
+    /// those for the networks it serves.
+    pub rules: Vec<Rule>,
+    /// A machine's newest bundle it asked again with, by serial: it has
+    /// that one (0: none yet).
+    pub confirmed: u64,
 }
 
 /// What a pending enrollment is for.
@@ -709,6 +718,7 @@ impl Transaction for MemoryTx<'_> {
 pub fn conformance<S: Storage>(mut open: impl FnMut() -> S) {
     use crate::{
         cert::Tbs,
+        message::Proto,
         sign::{Fingerprint, SigningKey},
     };
 
@@ -754,6 +764,15 @@ pub fn conformance<S: Storage>(mut open: impl FnMut() -> S) {
             endpoint: None,
             relay: false,
             renew_requested: false,
+            machine: true,
+            rules: vec![Rule {
+                proto: Proto::Tcp,
+                ports: Some((22, 23)),
+                groups: vec!["admins".into()],
+                cidrs: vec![],
+                local_cidrs: vec![],
+            }],
+            confirmed: 7,
         }
     };
     let same = |a: &Device, b: &Device| format!("{a:?}") == format!("{b:?}");
@@ -853,6 +872,7 @@ pub fn conformance<S: Storage>(mut open: impl FnMut() -> S) {
         groups: vec!["devices".into()],
         user: None,
         addresses: addresses.map(|a| vec![a.parse().unwrap()]),
+        machine: false,
         expires,
     };
     tx.put_code("c1", &grant(100, Some("fd00::9/64"))).unwrap();
@@ -878,6 +898,13 @@ pub fn conformance<S: Storage>(mut open: impl FnMut() -> S) {
         tx.code("c3").unwrap().unwrap().user.as_deref(),
         Some("alice")
     );
+    assert!(!tx.code("c3").unwrap().unwrap().machine);
+    let machine = Grant {
+        machine: true,
+        ..grant(300, None)
+    };
+    tx.put_code("c3", &machine).unwrap();
+    assert!(tx.code("c3").unwrap().unwrap().machine);
     tx.delete_code("c3").unwrap();
     assert_eq!(
         tx.code_addresses(100).unwrap(),

@@ -160,6 +160,9 @@ fn import_server(tx: &Tx, bytes: &[u8]) -> io::Result<(usize, usize)> {
                 relay: false,
                 renew_requested: false,
                 hostnames: Vec::new(),
+                machine: false,
+                rules: Vec::new(),
+                confirmed: 0,
             },
         ))
     };
@@ -209,6 +212,7 @@ fn import_server(tx: &Tx, bytes: &[u8]) -> io::Result<(usize, usize)> {
                         None => None,
                         Some(a) => Some(prefixes(a)?),
                     },
+                    machine: false,
                     expires: c.get("expires")?.as_uint()?,
                 },
             ))

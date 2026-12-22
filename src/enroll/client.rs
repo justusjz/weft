@@ -255,6 +255,7 @@ impl<T: Transport> Client<T> {
             name: name.to_owned(),
             platform: platform.to_owned(),
             code: invite.code.clone(),
+            machine: invite.machine,
         };
         let answer = self.send(&invite.server, &key, None, body, now)?;
         self.enrollment(invite.clone(), key, answer, now)
@@ -471,6 +472,7 @@ pub(crate) mod tests {
             server: URL.into(),
             ca: Some(anchor.public_key.fingerprint()),
             code: None,
+            machine: false,
         };
         let settings = Settings {
             url: URL.into(),
@@ -480,6 +482,7 @@ pub(crate) mod tests {
             certificate_lifetime: 86400,
             bundle_lifetime: 3 * 86400,
             poll_interval: 3600,
+            machine_poll_interval: 60,
             max_devices_per_user: 16,
             lighthouses: vec![],
             relays: vec![],
@@ -585,6 +588,7 @@ pub(crate) mod tests {
                         groups: vec![],
                         user: None,
                         addresses: None,
+                        machine: false,
                         expires: 2000,
                     },
                     1000,

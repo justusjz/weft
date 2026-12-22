@@ -17,7 +17,7 @@
 use std::{
     collections::VecDeque,
     io::{self, BufRead, Write},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::SocketAddr,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread::{self, JoinHandle},
@@ -32,7 +32,7 @@ use crate::{
     controlplane::sign::{MLDSA65_P384, SigningKey},
     enroll::{
         message::{Blocked, BlockedEntry, hex},
-        server::{DeviceId, ManagedNode, renew_after},
+        server::{DeviceId, ManagedNode, ServedRoute, gateway_rules, renew_after},
         store::{Directory, Server},
     },
     node::{
@@ -177,61 +177,16 @@ pub struct Checked {
     hostmap: crate::controlplane::status::Hostmap,
 }
 
-/// The firewall rules that make the lighthouse serve the network's routes,
-/// each to the groups it's for (everyone without any). The most specific
-/// route decides, as in a routing table: a broader route's rule leaves out
-/// the routes within it, or a default route for everyone would open a LAN
-/// that's only for admins (devices pick their own routes).
-fn gateway_rules(routes: &[crate::weft_enroll::server::ServedRoute]) -> Vec<NodeRule> {
-    routes
-        .iter()
-        .map(|route| {
-            let within: Vec<Prefix> = routes
-                .iter()
-                .map(|r| r.prefix)
-                .filter(|&p| p != route.prefix && route.prefix.covers(p))
-                .collect();
-            NodeRule {
-                proto: "any",
-                groups: (!route.groups.is_empty()).then(|| route.groups.clone()),
-                local_cidrs: without(route.prefix, &within)
-                    .iter()
-                    .map(Prefix::to_string)
-                    .collect(),
-            }
-        })
-        .filter(|rule| !rule.local_cidrs.is_empty())
-        .collect()
-}
-
-/// The prefixes that make up `prefix` without the `holes`.
-fn without(prefix: Prefix, holes: &[Prefix]) -> Vec<Prefix> {
-    if holes.iter().any(|h| h.covers(prefix)) {
-        return Vec::new();
-    }
-    if !holes.iter().any(|h| prefix.covers(*h)) {
-        return vec![prefix];
-    }
-    // some hole is within: split in halves (it's longer, so they exist)
-    let len = prefix.len() + 1;
-    let (low, high) = match prefix.network().addr() {
-        IpAddr::V4(a) => (
-            IpAddr::V4(a),
-            IpAddr::V4(Ipv4Addr::from_bits(
-                a.to_bits() | 1 << (32 - u32::from(len)),
-            )),
-        ),
-        IpAddr::V6(a) => (
-            IpAddr::V6(a),
-            IpAddr::V6(Ipv6Addr::from_bits(
-                a.to_bits() | 1 << (128 - u32::from(len)),
-            )),
-        ),
-    };
-    [low, high]
+/// The rules that make the lighthouse serve the network's routes that go
+/// through it (see `gateway_rules`).
+fn node_rules(routes: &[ServedRoute]) -> Vec<NodeRule> {
+    gateway_rules(routes, None)
         .into_iter()
-        .filter_map(|addr| Prefix::new(addr, len))
-        .flat_map(|half| without(half, holes))
+        .map(|rule| NodeRule {
+            proto: rule.proto.name(),
+            groups: (!rule.groups.is_empty()).then_some(rule.groups),
+            local_cidrs: rule.local_cidrs.iter().map(Prefix::to_string).collect(),
+        })
         .collect()
 }
 
@@ -389,6 +344,7 @@ impl Lighthouse {
                 },
             })
             .collect();
+        let inbound = node_rules(&server.settings().routes);
         let config = NodeConfig {
             listen: self.config.listen.to_string(),
             key: self.dir.join(KEY_FILE).display().to_string(),
@@ -398,12 +354,12 @@ impl Lighthouse {
             am_relay: self.config.relay,
             lock_memory: self.config.lock_memory,
             local_api: &self.config.local_api,
-            gateway_proxy: cfg!(target_os = "linux") && !server.settings().routes.is_empty(),
+            gateway_proxy: cfg!(target_os = "linux") && !inbound.is_empty(),
             dns: server.settings().hostname_zone.clone().map(|zone| NodeDns {
                 serve: NodeServe { zone },
             }),
             blocked,
-            inbound: gateway_rules(&server.settings().routes),
+            inbound,
         };
         let text = toml::to_string(&config).map_err(io::Error::other)?;
         Ok(format!(
@@ -736,18 +692,18 @@ fn stop(mut child: Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::weft_enroll::server::ServedRoute;
 
     fn route(prefix: &str, groups: &[&str]) -> ServedRoute {
         ServedRoute {
             prefix: prefix.parse().unwrap(),
             groups: groups.iter().map(|g| g.to_string()).collect(),
+            gateway: None,
         }
     }
 
     #[test]
     fn the_most_specific_route_decides() {
-        let rules = gateway_rules(&[
+        let rules = node_rules(&[
             route("0.0.0.0/0", &["staff"]),
             route("192.168.1.0/24", &["admins"]),
             route("192.168.1.0/24", &["admins"]),
@@ -776,11 +732,18 @@ mod tests {
         assert!(rules[3].local_cidrs.contains(&"fc00::/8".to_string()));
         assert_eq!(rules[4].local_cidrs, vec!["fd00::/8"]);
         // a route all covered by narrower ones needs no rule
-        let rules = gateway_rules(&[
+        let rules = node_rules(&[
             route("10.0.0.0/23", &[]),
             route("10.0.0.0/24", &["a"]),
             route("10.0.1.0/24", &["b"]),
         ]);
         assert_eq!(rules.len(), 2);
+        // through a machine: not the lighthouse's, but not reached through
+        // a broader route of its own either
+        let mut elsewhere = route("10.0.0.0/24", &["a"]);
+        elsewhere.gateway = Some([1; 16]);
+        let rules = node_rules(&[route("10.0.0.0/23", &[]), elsewhere]);
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].local_cidrs, ["10.0.1.0/24"]);
     }
 }
