@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Weft
+GenericName=VPN
+GenericName[de]=VPN
+Comment=Connect this computer to Weft networks
+Comment[de]=Verbindet diesen Computer mit Weft-Netzwerken
+Exec=weft-desktop %u
+Icon=dev.nefario.weft
+Terminal=false
+Categories=Network;
+Keywords=VPN;Weft;Network;Overlay;
+MimeType=x-scheme-handler/weft;
+StartupNotify=true
+StartupWMClass=dev.nefario.weft
