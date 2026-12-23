@@ -225,15 +225,15 @@ jobs:
             .
             desktop
       - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-x11-0 xvfb xdotool dbus-x11 libglib2.0-bin libegl1 libgl1-mesa-dri
-      - run: cargo fmt --check
+      - run: ../.github/scripts/annotate-failure.sh cargo fmt --check
         working-directory: desktop
-      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: ../.github/scripts/annotate-failure.sh cargo clippy --locked --all-targets -- -D warnings
         working-directory: desktop
-      - run: cargo test --locked
+      - run: ../.github/scripts/annotate-failure.sh cargo test --locked
         working-directory: desktop
-      - run: cargo build --release --locked
-      - run: cargo build --release --locked --features server --bin weft-server
-      - run: cargo build --release --locked
+      - run: .github/scripts/annotate-failure.sh cargo build --release --locked
+      - run: .github/scripts/annotate-failure.sh cargo build --release --locked --features server --bin weft-server
+      - run: ../.github/scripts/annotate-failure.sh cargo build --release --locked
         working-directory: desktop
       - run: .github/scripts/annotate-failure.sh xvfb-run -a dbus-run-session -- scripts/e2e/desktop.sh desktop/target/release/weft-desktop
       - run: .github/scripts/annotate-failure.sh sudo scripts/e2e/service.sh target/release/weft
@@ -264,12 +264,12 @@ jobs:
           workspaces: |
             .
             desktop
-      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: ../.github/scripts/annotate-failure.sh cargo clippy --locked --all-targets -- -D warnings
         working-directory: desktop
-      - run: cargo test --locked
+      - run: ../.github/scripts/annotate-failure.sh cargo test --locked
         working-directory: desktop
-      - run: cargo build --release --locked
-      - run: cargo build --release --locked
+      - run: .github/scripts/annotate-failure.sh cargo build --release --locked
+      - run: ../.github/scripts/annotate-failure.sh cargo build --release --locked
         working-directory: desktop
       - run: .github/scripts/annotate-failure.sh sudo python3 -I scripts/e2e/service_system.py target/release/weft
       - run: .github/scripts/annotate-failure.sh desktop/macos/package.sh 0.0.0-ci target/release/weft desktop/target/release/weft-desktop
@@ -308,12 +308,12 @@ jobs:
           workspaces: |
             .
             desktop
-      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: ../.github/scripts/annotate-failure.sh cargo clippy --locked --all-targets -- -D warnings
         working-directory: desktop
-      - run: cargo test --locked
+      - run: ../.github/scripts/annotate-failure.sh cargo test --locked
         working-directory: desktop
-      - run: cargo build --release --locked
-      - run: cargo build --release --locked
+      - run: .github/scripts/annotate-failure.sh cargo build --release --locked
+      - run: ../.github/scripts/annotate-failure.sh cargo build --release --locked
         working-directory: desktop
       - run: .github/scripts/annotate-failure.sh python -I scripts/e2e/service_system.py target/release/weft.exe
       - run: |
