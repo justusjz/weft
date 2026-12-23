@@ -20,7 +20,14 @@ all-features = true
 unmaintained = "all"
 unsound = "all"
 yanked = "deny"
-ignore = []
+ignore = [
+    # unmaintained, without a known vulnerability or an upgrade. The GUI runs
+    # with the user's rights only, and Weft itself has none of these
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser reads the fonts we ship and those of X11's window frames" },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant is part of zbus 6 now; ksni and accesskit still use zbus 5" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names: the same" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: the same" },
+]
 
 [licenses]
 # Permissive licenses only; a dependency under any other fails the check.
@@ -34,11 +41,8 @@ allow = [
     "MIT-0",
     "0BSD",
     "Unicode-3.0",
-    "BSL-1.0",
     "Unlicense",
     "Zlib",
-    # Mozilla's list of certificate authorities, as data
-    "CDLA-Permissive-2.0",
     # the fonts in egui, for symbols
     "OFL-1.1",
     "Ubuntu-font-1.0",
