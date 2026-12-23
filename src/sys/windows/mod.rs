@@ -7,6 +7,7 @@
 
 pub mod api;
 pub mod channel;
+pub mod dns;
 pub mod event;
 pub mod firewall;
 mod ipconfig;

@@ -19,6 +19,8 @@ pub mod eventfd;
 pub mod pipe_event;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod process;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub mod resolv_conf;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod signals;
 pub mod stream;

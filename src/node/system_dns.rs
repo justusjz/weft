@@ -4,6 +4,11 @@
 //! node can't, and tells the node the DNS servers of the system's networks,
 //! which it asks for what the zones' servers don't know.
 //!
+//! What others do to the system's DNS meanwhile (another network, a DHCP
+//! client) is noticed every few seconds, and what outlives us is undone in
+//! the end; or, if we were killed, by the next Weft that starts, or `weft
+//! restore-dns`.
+//!
 //! The resolver's addresses are the same for every node, so only one per
 //! machine can have zones.
 
@@ -131,11 +136,21 @@ impl SystemDns {
         }
     }
 
-    /// The system's DNS servers, if they aren't those the node knows. Only
-    /// looks while there are zones.
+    /// Make sure that the system still asks the resolver, and look which DNS
+    /// servers it has otherwise: those, if they aren't the ones the node
+    /// knows. Only while there are zones.
     pub fn new_servers(&mut self) -> Option<Vec<SocketAddr>> {
-        self.current.as_ref()?;
+        let current = self.current.as_ref()?;
         let servers = dns::servers();
+        match dns::keep(&self.name, &current.addresses, &current.zones) {
+            Ok(false) => {}
+            Ok(true) => log::info!("the system's DNS settings changed: it asks Weft again"),
+            Err(e) => crate::limited!(
+                log::Level::Warn,
+                error:% = e;
+                "can't have the system ask Weft for the DNS zones' names"
+            ),
+        }
         if servers == self.servers {
             return None;
         }
@@ -146,6 +161,28 @@ impl SystemDns {
     /// How long until `new_servers` should be asked again, if at all.
     pub fn next_check(&self) -> Option<Duration> {
         self.current.is_some().then_some(CHECK)
+    }
+}
+
+/// What outlives the TUN device; the rest goes with it.
+impl Drop for SystemDns {
+    fn drop(&mut self) {
+        if dns::STAYS
+            && self.current.take().is_some()
+            && let Err(e) = dns::clear(&self.name)
+        {
+            log::error!(error:% = e; "can't restore the system's DNS settings");
+        }
+    }
+}
+
+/// Undo what a Weft that's gone left behind in the system's DNS settings,
+/// before they're read.
+pub fn recover() {
+    match dns::recover() {
+        Ok(false) => {}
+        Ok(true) => log::warn!("restored the DNS settings: Weft wasn't stopped cleanly before"),
+        Err(e) => log::warn!(error:% = e; "can't restore the system's DNS settings"),
     }
 }
 

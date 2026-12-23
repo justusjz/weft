@@ -237,6 +237,10 @@ enum Command {
         #[arg(long)]
         network: Option<String>,
     },
+    /// Restore the system's DNS settings if a node that was killed left its
+    /// own behind; those of a running node stay. A node does this when it
+    /// starts, too
+    RestoreDns,
     /// The node's process, which `run` starts with the sandbox: not for
     /// starting by hand
     #[command(hide = true)]
@@ -534,6 +538,9 @@ fn protect_memory() -> io::Result<()> {
 }
 
 pub fn main() -> io::Result<()> {
+    // fails unless elevated: then nothing Weft trusts is created
+    #[cfg(windows)]
+    let _ = sys::system::own_as_administrators();
     match Cli::parse().command {
         Command::Ca {
             name,
@@ -749,6 +756,16 @@ pub fn main() -> io::Result<()> {
             crate::node::daemon::run(&config)
         }
         Command::Node => crate::node::privsep::node::run(),
+        Command::RestoreDns => {
+            println!(
+                "{}",
+                match crate::sys::dns::recover()? {
+                    true => "restored the system's DNS settings",
+                    false => "nothing to restore: no DNS settings of a node that's gone",
+                }
+            );
+            Ok(())
+        }
         Command::Reauth { node } => {
             let node = node.node()?;
             let server = node.enrollment_server()?;

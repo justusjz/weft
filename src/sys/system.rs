@@ -13,6 +13,8 @@
 //!   that only the system's administrators can get at it and at `files` in
 //!   it (on Unix, the files' own modes do that, see `restrict`)
 
+#[cfg(windows)]
+pub use super::imp::system::own_as_administrators;
 pub use super::imp::system::{
     DNS_SETTINGS, dns_servers, hosts_file, protect, restrict, secure_state,
 };

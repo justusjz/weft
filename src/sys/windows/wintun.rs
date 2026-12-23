@@ -29,7 +29,7 @@ use std::{
     os::windows::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawHandle,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
     ptr,
@@ -47,16 +47,21 @@ use windows_sys::{
                 ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
                 SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
             },
-            DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, IsWellKnownSid,
-            OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-            PSID, SECURITY_ATTRIBUTES, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+            CreateWellKnownSid, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+            IsWellKnownSid, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+            PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE,
+            SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_OWNER, TokenOwner,
+            WinBuiltinAdministratorsSid, WinLocalSystemSid,
         },
         Storage::FileSystem::{
             CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
             FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, READ_CONTROL,
             WRITE_DAC,
         },
-        System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+        System::{
+            LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+            Threading::{GetCurrentProcess, OpenProcessToken},
+        },
     },
     core::{GUID, PCWSTR},
 };
@@ -71,8 +76,10 @@ const DLL: &[u8] = include_bytes!("../../../vendor/wintun/bin/arm64/wintun.dll")
 const DLL_SHA256: &str = "f7ba89005544be9d85231a9e0d5f23b2d15b3311667e2dad0debd344918a3f80";
 
 /// SYSTEM and Administrators: full access, inherited by what's inside; no
-/// access list inherited from `%ProgramData%` (protected).
-const DIRECTORY_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+/// access list inherited from `%ProgramData%` (protected). Owned by
+/// Administrators, as we check: by default, it would be the user in some
+/// setups (e.g. without UAC).
+const DIRECTORY_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 /// The same for a file.
 const FILE_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
 
@@ -243,6 +250,49 @@ fn set_dacl(handle: &File, sddl: &str) -> io::Result<()> {
             e => Err(io::Error::from_raw_os_error(e as i32)),
         }
     })?
+}
+
+/// Let Administrators own what this process creates from now on, if it runs
+/// elevated, as Windows does by default with UAC: without it (e.g. the
+/// built-in Administrator), the user would, and `owned_by_us` refuses that.
+pub fn own_as_administrators() -> io::Result<()> {
+    let mut administrators = [0u8; SECURITY_MAX_SID_SIZE as usize];
+    let mut size = SECURITY_MAX_SID_SIZE;
+    // SAFETY: a buffer of `size` bytes, enough for any SID
+    if unsafe {
+        CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            ptr::null_mut(),
+            administrators.as_mut_ptr().cast(),
+            &mut size,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let mut token = ptr::null_mut();
+    // SAFETY: our own process, and a live out pointer
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_DEFAULT, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a new handle that nothing else owns
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let owner = TOKEN_OWNER {
+        Owner: administrators.as_mut_ptr().cast(),
+    };
+    // SAFETY: a live token handle; the owner points to a live SID
+    if unsafe {
+        SetTokenInformation(
+            token.as_raw_handle(),
+            TokenOwner,
+            (&raw const owner).cast(),
+            size_of::<TOKEN_OWNER>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Whether the object behind `handle` (opened with READ_CONTROL) is owned

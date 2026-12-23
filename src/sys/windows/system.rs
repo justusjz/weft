@@ -4,10 +4,11 @@ use std::{fs::OpenOptions, net::SocketAddr, path::PathBuf};
 
 pub const DNS_SETTINGS: &str = "the network adapters' DNS settings";
 
-/// The system's DNS servers: not read yet (`GetAdaptersAddresses` to come),
-/// so `dns_servers` must be set.
+pub use super::wintun::own_as_administrators;
+
+/// The network adapters' DNS servers.
 pub fn dns_servers() -> Vec<SocketAddr> {
-    Vec::new()
+    super::dns::servers()
 }
 
 /// `%SystemRoot%\System32\drivers\etc\hosts`.
