@@ -15,10 +15,11 @@
 #
 # Weft runs as two processes: a parent, which reads the configuration and
 # its files, sets up the TUN device and sockets, and starts the node, which
-# runs the tunnels in its own sandbox (no capabilities, Landlock with no file
-# access, seccomp). Both run as root, with at most the two capabilities
+# runs the tunnels in its own sandbox (hardly any capabilities, Landlock with no file
+# access, seccomp). Both run as root, with at most the three capabilities
 # Weft needs (CAP_NET_ADMIN for the TUN device and its routes, CAP_IPC_LOCK
-# to lock its memory); the node drops them. The settings below are a second
+# to lock its memory, CAP_NET_RAW to keep its own connections out of the
+# tunnel); the node drops those it doesn't need. The settings below are a second
 # layer around that. There is deliberately no SystemCallFilter=: the node
 # installs its own seccomp filter, and a second list here would only break
 # when the two drift apart.
@@ -43,8 +44,8 @@ RestartSec=5s
 # cleanly); anything left gets SIGKILL after the timeout
 KillMode=mixed
 
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_IPC_LOCK
-AmbientCapabilities=CAP_NET_ADMIN CAP_IPC_LOCK
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_IPC_LOCK CAP_NET_RAW
+AmbientCapabilities=CAP_NET_ADMIN CAP_IPC_LOCK CAP_NET_RAW
 NoNewPrivileges=yes
 UMask=0077
 # the local API's socket; kept when one node stops, since others may use

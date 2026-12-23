@@ -32,7 +32,10 @@ use std::{
 use zeroize::Zeroizing;
 
 use super::{SystemInfo, config::Config, files, invalid};
-use crate::sys::channel::{Channel, OwnedHandle, Passed};
+use crate::sys::{
+    channel::{Channel, OwnedHandle, Passed},
+    underlay::Underlay,
+};
 use crate::util::cbor::{Fields, Value};
 
 /// The largest message the node takes from the parent: the configuration
@@ -71,6 +74,9 @@ pub enum ToNode {
     /// The DNS servers of the system's networks are others now (see
     /// `system_dns`).
     UsualServers(Vec<SocketAddr>),
+    /// The node's own sockets have to use these interfaces from now on (see
+    /// `node::full_tunnel`).
+    Underlay(Underlay),
 }
 
 /// From the node to the parent.
@@ -124,6 +130,8 @@ pub struct Loaded {
     pub files: Vec<(PathBuf, Secret)>,
     /// `Config::no_resolver`.
     pub no_resolver: Option<String>,
+    /// `Config::no_default_route`.
+    pub no_default_route: Option<String>,
     pub system: SystemInfo,
 }
 
@@ -142,6 +150,12 @@ impl Loaded {
         let mut config = Config::parse(&text).map_err(context)?;
         before_files(&config)?;
         config.set_system_dns(super::resolver::check().err());
+        config.no_default_route = crate::sys::default_route::check().err();
+        // before the parent drops it
+        #[cfg(target_os = "linux")]
+        if let Some(missing) = super::sandbox::missing_capability() {
+            config.no_default_route.get_or_insert(missing);
+        }
         config.finish_renewal();
         config.warn_exposed_secrets();
         let mut read = Vec::new();
@@ -155,6 +169,7 @@ impl Loaded {
             config: Secret(text),
             files: read,
             no_resolver: config.no_resolver.clone(),
+            no_default_route: config.no_default_route.clone(),
             system,
         };
         Ok((loaded, config))
@@ -164,6 +179,7 @@ impl Loaded {
     pub fn config(&self) -> io::Result<Config> {
         let mut config = Config::parse(&self.config.0).map_err(invalid)?;
         config.set_system_dns(self.no_resolver.clone());
+        config.no_default_route.clone_from(&self.no_default_route);
         config.read_files(|path| {
             self.files
                 .iter()
@@ -265,6 +281,13 @@ impl Message for ToNode {
             ToNode::UsualServers(servers) => {
                 message("usual_servers", [("servers", addresses(servers))])
             }
+            ToNode::Underlay(Underlay { v4, v6 }) => {
+                let index = |name, index: &Option<u32>| index.map(|i| (name, u64::from(i).into()));
+                message(
+                    "underlay",
+                    index("v4", v4).into_iter().chain(index("v6", v6)),
+                )
+            }
         })
     }
 
@@ -306,6 +329,17 @@ impl Message for ToNode {
             "usual_servers" => {
                 let f = strict(value, &["type", "servers"])?;
                 ToNode::UsualServers(addresses_from(f.get("servers")?)?)
+            }
+            "underlay" => {
+                let f = strict(value, &["type", "v4", "v6"])?;
+                let index = |name| match f.get(name) {
+                    Some(index) => index.as_uint().map(Some),
+                    None => Some(None),
+                };
+                ToNode::Underlay(Underlay {
+                    v4: index("v4")?,
+                    v6: index("v6")?,
+                })
             }
             _ => return None,
         })
@@ -399,19 +433,35 @@ impl Loaded {
             ("hosts", self.system.hosts.as_str().into()),
             ("usual_servers", addresses(&self.system.usual_servers)),
         ]);
-        let no_resolver = self.no_resolver.as_deref();
+        let reasons = [
+            ("no_resolver", &self.no_resolver),
+            ("no_default_route", &self.no_default_route),
+        ];
         let fields = [
             ("config", self.config.0.as_str().into()),
             ("files", Value::Array(files)),
             ("system", system),
         ];
-        Ok(Value::map(fields.into_iter().chain(
-            no_resolver.map(|reason| ("no_resolver", reason.into())),
-        )))
+        Ok(Value::map(
+            fields.into_iter().chain(
+                reasons
+                    .into_iter()
+                    .filter_map(|(name, reason)| Some((name, reason.as_deref()?.into()))),
+            ),
+        ))
     }
 
     fn from_value(value: &Value) -> Option<Loaded> {
-        let f = strict(value, &["config", "files", "system", "no_resolver"])?;
+        let f = strict(
+            value,
+            &[
+                "config",
+                "files",
+                "system",
+                "no_resolver",
+                "no_default_route",
+            ],
+        )?;
         let files = f
             .get("files")?
             .as_array()?
@@ -422,14 +472,15 @@ impl Loaded {
             })
             .collect::<Option<_>>()?;
         let system = strict(f.get("system")?, &["dns_servers", "hosts", "usual_servers"])?;
-        let no_resolver = match f.get("no_resolver") {
-            None => None,
-            Some(reason) => Some(reason.as_text()?.to_owned()),
+        let reason = |name| match f.get(name) {
+            None => Some(None),
+            Some(reason) => reason.as_text().map(|r| Some(r.to_owned())),
         };
         Some(Loaded {
             config: Secret::from(f.get("config")?)?,
             files,
-            no_resolver,
+            no_resolver: reason("no_resolver")?,
+            no_default_route: reason("no_default_route")?,
             system: SystemInfo {
                 dns_servers: addresses_from(system.get("dns_servers")?)?,
                 hosts: system.get("hosts")?.as_text()?.to_owned(),
@@ -526,6 +577,7 @@ mod tests {
                 usual_servers: vec!["[fe80::1%3]:53".parse().unwrap()],
             },
             no_resolver: Some("no DNS".into()),
+            no_default_route: Some("no route".into()),
         }
     }
 
@@ -563,6 +615,17 @@ mod tests {
             loaded().system.usual_servers
         );
         assert_eq!(start.loaded.no_resolver.as_deref(), Some("no DNS"));
+        assert_eq!(start.loaded.no_default_route.as_deref(), Some("no route"));
+
+        for (v4, v6) in [(None, None), (Some(4), None), (Some(4), Some(1 << 20))] {
+            let sent = Underlay { v4, v6 };
+            parent.send(&ToNode::Underlay(sent), &[]).unwrap();
+            let (got, _) = node.recv::<ToNode>(MAX_TO_NODE).unwrap().unwrap();
+            assert!(
+                matches!(got, ToNode::Underlay(got) if got == sent),
+                "{got:?}"
+            );
+        }
 
         for message in [
             ToParent::Started,

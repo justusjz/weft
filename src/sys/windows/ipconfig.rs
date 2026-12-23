@@ -26,7 +26,10 @@ use windows_sys::Win32::{
     Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6, IpDadStatePreferred, SOCKADDR_INET},
 };
 
-use crate::{sys::tun::Route, util::prefix::Prefix};
+use crate::{
+    sys::{default_route::Family, tun::Route},
+    util::prefix::Prefix,
+};
 
 /// How long to wait for a new adapter's IP interfaces to appear.
 const APPEAR_TIMEOUT: Duration = Duration::from_secs(5);
@@ -42,6 +45,13 @@ fn family(ip: IpAddr) -> ADDRESS_FAMILY {
     match ip {
         IpAddr::V4(_) => AF_INET,
         IpAddr::V6(_) => AF_INET6,
+    }
+}
+
+fn address_family(family: Family) -> ADDRESS_FAMILY {
+    match family {
+        Family::V4 => AF_INET,
+        Family::V6 => AF_INET6,
     }
 }
 
@@ -107,35 +117,70 @@ pub fn add_route(luid: NET_LUID_LH, route: Route) -> io::Result<()> {
 
 /// Whether another adapter has a route to just `address`.
 pub fn has_other_host_route(luid: NET_LUID_LH, address: IpAddr) -> io::Result<bool> {
+    has_other_route(luid, Prefix::host(address))
+}
+
+/// Whether another adapter has a route to just the network `prefix`.
+pub fn has_other_route(luid: NET_LUID_LH, prefix: Prefix) -> io::Result<bool> {
+    let network = prefix.network();
+    let rows = routes(Family::of(network.addr()))?;
+    Ok(rows.iter().any(|row| {
+        let to = &row.DestinationPrefix;
+        // SAFETY: rows of the family asked for; a LUID is plain data
+        unsafe {
+            let same = match network.addr() {
+                IpAddr::V4(ip) => to.Prefix.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes() == ip.octets(),
+                IpAddr::V6(ip) => to.Prefix.Ipv6.sin6_addr.u.Byte == ip.octets(),
+            };
+            same && to.PrefixLength == network.len() && row.InterfaceLuid.Value != luid.Value
+        }
+    }))
+}
+
+/// The system's routes of `family`.
+fn routes(family: Family) -> io::Result<Vec<MIB_IPFORWARD_ROW2>> {
     let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
     // SAFETY: a live value for the table, freed below
-    check(unsafe { GetIpForwardTable2(family(address), &mut table) })?;
+    check(unsafe { GetIpForwardTable2(address_family(family), &mut table) })?;
     // SAFETY: the table Windows allocated, with its number of rows
-    let rows = unsafe {
+    let rows: &[MIB_IPFORWARD_ROW2] = unsafe {
         std::slice::from_raw_parts(
             (&raw const (*table).Table).cast(),
             (*table).NumEntries as usize,
         )
     };
-    let found = rows.iter().any(|row: &MIB_IPFORWARD_ROW2| {
-        // SAFETY: rows of the family asked for; a LUID is plain data
-        unsafe {
-            let to = &row.DestinationPrefix;
-            let same = match address {
-                IpAddr::V4(ip) => {
-                    to.PrefixLength == 32
-                        && to.Prefix.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes() == ip.octets()
-                }
-                IpAddr::V6(ip) => {
-                    to.PrefixLength == 128 && to.Prefix.Ipv6.sin6_addr.u.Byte == ip.octets()
-                }
-            };
-            same && row.InterfaceLuid.Value != luid.Value
-        }
-    });
+    let rows = rows.to_vec();
     // SAFETY: the table from above, freed once
     unsafe { FreeMibTable(table.cast()) };
-    Ok(found)
+    Ok(rows)
+}
+
+/// The index of the interface with the system's default route of `family`,
+/// not counting the adapter `luid`: the connected one with the lowest
+/// metric, the route's and the interface's together.
+pub fn default_interface(luid: NET_LUID_LH, family: Family) -> io::Result<Option<u32>> {
+    let mut best: Option<(u32, u32)> = None;
+    for route in routes(family)? {
+        // SAFETY: a LUID is plain data
+        let ours = unsafe { route.InterfaceLuid.Value == luid.Value };
+        if route.DestinationPrefix.PrefixLength != 0 || ours {
+            continue;
+        }
+        let mut interface: MIB_IPINTERFACE_ROW = Default::default();
+        // SAFETY: a live row
+        unsafe { InitializeIpInterfaceEntry(&mut interface) };
+        interface.Family = address_family(family);
+        interface.InterfaceLuid = route.InterfaceLuid;
+        // SAFETY: a live row with the family and LUID set
+        if unsafe { GetIpInterfaceEntry(&mut interface) } != 0 || !interface.Connected {
+            continue;
+        }
+        let metric = route.Metric.saturating_add(interface.Metric);
+        if best.is_none_or(|(lowest, _)| metric < lowest) {
+            best = Some((metric, route.InterfaceIndex));
+        }
+    }
+    Ok(best.map(|(_, index)| index))
 }
 
 /// Remove `route` from the adapter. Already gone is fine.

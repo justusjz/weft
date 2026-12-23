@@ -95,7 +95,7 @@ fn work(jobs: &Receiver<Job>, done: &Sender<Done>) {
 }
 
 fn connect(server: SocketAddr, until: Instant) -> io::Result<TcpStream> {
-    TcpStream::connect_timeout(&server, left(until)?)
+    crate::sys::underlay::connect_timeout(server, left(until)?)
 }
 
 /// Ask over the connection `stream`, until `until` at most: one query, its

@@ -5,7 +5,9 @@
 //! - adding its addresses, like `ip addr add`;
 //! - adding a route to a network behind another node (see `routes`), like
 //!   `ip route add <prefix> dev <tun>`, and removing it on reload, like
-//!   `ip route del <prefix> dev <tun>`.
+//!   `ip route del <prefix> dev <tun>`;
+//! - a default route in a table of its own, and the rules that lead there
+//!   (see `default_route`), like `ip rule add` and `ip rule del`.
 
 use std::{io, net::IpAddr, os::fd::AsRawFd};
 
@@ -13,7 +15,7 @@ use nix::sys::socket::{
     AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType, recv, sendto, socket,
 };
 
-use crate::sys::tun::Route;
+use crate::sys::{default_route::Family, tun::Route};
 
 const NLMSG_HEADER_LEN: usize = 16;
 const RTATTR_HEADER_LEN: usize = 4;
@@ -116,6 +118,86 @@ fn route_body(if_index: u32, route: Route) -> Vec<u8> {
     body
 }
 
+/// `default dev <if_index>` in `table`: an `rtmsg` and its attributes.
+fn default_body(if_index: u32, family: Family, table: u32) -> Vec<u8> {
+    let mut body = vec![
+        address_family(family),
+        0,
+        0,
+        0,
+        // which one says RTA_TABLE
+        libc::RT_TABLE_UNSPEC,
+        libc::RTPROT_BOOT,
+        libc::RT_SCOPE_LINK,
+        libc::RTN_UNICAST,
+    ];
+    body.extend_from_slice(&0u32.to_ne_bytes());
+    body.extend(attr(libc::RTA_OIF, &if_index.to_ne_bytes()));
+    body.extend(attr(libc::RTA_TABLE, &table.to_ne_bytes()));
+    body
+}
+
+fn address_family(family: Family) -> u8 {
+    match family {
+        Family::V4 => libc::AF_INET as u8,
+        Family::V6 => libc::AF_INET6 as u8,
+    }
+}
+
+/// A policy rule: `lookup <table>`.
+#[derive(Clone, Copy, Debug)]
+pub struct Rule {
+    pub family: Family,
+    pub priority: u32,
+    pub table: u32,
+    /// Leave the table's default route out (`suppress_prefixlength 0`).
+    pub suppress_default: bool,
+    /// Only for packets without this mark (`not fwmark`).
+    pub unless_mark: Option<u32>,
+}
+
+/// `linux/fib_rules.h`, which `libc` has only in part.
+mod fib {
+    pub const FR_ACT_TO_TBL: u8 = 1;
+    pub const RULE_INVERT: u32 = 2;
+    pub const FRA_PRIORITY: u16 = 6;
+    pub const FRA_FWMARK: u16 = 10;
+    pub const FRA_SUPPRESS_PREFIXLEN: u16 = 14;
+    pub const FRA_TABLE: u16 = 15;
+    pub const FRA_FWMASK: u16 = 16;
+}
+
+/// `rule`: a `fib_rule_hdr` and its attributes.
+fn rule_body(rule: Rule) -> Vec<u8> {
+    // family, destination and source prefix lengths, TOS, table (which one
+    // says FRA_TABLE), two reserved bytes, action, flags
+    let mut body = vec![
+        address_family(rule.family),
+        0,
+        0,
+        0,
+        libc::RT_TABLE_UNSPEC,
+        0,
+        0,
+        fib::FR_ACT_TO_TBL,
+    ];
+    let flags = match rule.unless_mark {
+        Some(_) => fib::RULE_INVERT,
+        None => 0,
+    };
+    body.extend_from_slice(&flags.to_ne_bytes());
+    body.extend(attr(fib::FRA_PRIORITY, &rule.priority.to_ne_bytes()));
+    body.extend(attr(fib::FRA_TABLE, &rule.table.to_ne_bytes()));
+    if rule.suppress_default {
+        body.extend(attr(fib::FRA_SUPPRESS_PREFIXLEN, &0u32.to_ne_bytes()));
+    }
+    if let Some(mark) = rule.unless_mark {
+        body.extend(attr(fib::FRA_FWMARK, &mark.to_ne_bytes()));
+        body.extend(attr(fib::FRA_FWMASK, &u32::MAX.to_ne_bytes()));
+    }
+    body
+}
+
 /// The result in the kernel's answer to request `seq`: its acknowledgement
 /// (an error message with code 0) or error.
 fn parse_ack(answer: &[u8], seq: u32) -> io::Result<()> {
@@ -185,6 +267,105 @@ pub fn delete_route(if_index: u32, route: Route) -> io::Result<()> {
     request(&delete_route_request(if_index, route, 1), 1)
 }
 
+/// Add a default route through the interface with index `if_index` in
+/// `table`; `AlreadyExists` if it has one, of any interface.
+pub fn add_default(if_index: u32, family: Family, table: u32) -> io::Result<()> {
+    let body = default_body(if_index, family, table);
+    request(&create_request(libc::RTM_NEWROUTE, 1, &body), 1)
+}
+
+pub fn delete_default(if_index: u32, family: Family, table: u32) -> io::Result<()> {
+    let body = default_body(if_index, family, table);
+    let flags = libc::NLM_F_REQUEST | libc::NLM_F_ACK;
+    request(&message(libc::RTM_DELROUTE, flags, 1, &body), 1)
+}
+
+/// Add a policy rule; `AlreadyExists` if the same is there.
+pub fn add_rule(rule: Rule) -> io::Result<()> {
+    request(&create_request(libc::RTM_NEWRULE, 1, &rule_body(rule)), 1)
+}
+
+pub fn delete_rule(rule: Rule) -> io::Result<()> {
+    let flags = libc::NLM_F_REQUEST | libc::NLM_F_ACK;
+    let body = rule_body(rule);
+    request(&message(libc::RTM_DELRULE, flags, 1, &body), 1)
+}
+
+/// What `reverse_path_filters` calls the setting for all interfaces.
+pub const ALL_INTERFACES: i32 = -1;
+
+/// `linux/netconf.h`, which `libc` doesn't have.
+mod netconf {
+    pub const RTM_NEWNETCONF: u16 = 80;
+    pub const RTM_GETNETCONF: u16 = 82;
+    pub const NETCONFA_IFINDEX: u16 = 1;
+    pub const NETCONFA_RP_FILTER: u16 = 3;
+}
+
+/// The IPv4 reverse path filtering (`rp_filter`) of every interface, by its
+/// index, and `ALL_INTERFACES`, like `ip netconf`.
+pub fn reverse_path_filters() -> io::Result<Vec<(i32, u32)>> {
+    let fd = socket(
+        AddressFamily::Netlink,
+        SockType::Raw,
+        SockFlag::SOCK_CLOEXEC,
+        SockProtocol::NetlinkRoute,
+    )?;
+    let flags = libc::NLM_F_REQUEST | libc::NLM_F_DUMP;
+    // netconfmsg: the family, padded
+    let body = [libc::AF_INET as u8, 0, 0, 0];
+    let request = message(netconf::RTM_GETNETCONF, flags, 1, &body);
+    let to = NetlinkAddr::new(0, 0);
+    sendto(fd.as_raw_fd(), &request, &to, MsgFlags::empty())?;
+    let mut filters = Vec::new();
+    // the size the kernel's dumps fit in
+    let mut answer = vec![0u8; 32 << 10];
+    loop {
+        let n = recv(fd.as_raw_fd(), &mut answer, MsgFlags::empty())?;
+        if parse_filters(&answer[..n], &mut filters)? {
+            return Ok(filters);
+        }
+    }
+}
+
+/// Add what one part of the answer says to `filters`; whether it's the last.
+fn parse_filters(mut answer: &[u8], filters: &mut Vec<(i32, u32)>) -> io::Result<bool> {
+    let malformed = || io::Error::new(io::ErrorKind::InvalidData, "unexpected netlink answer");
+    let int = |bytes: &[u8]| Some(i32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?));
+    while !answer.is_empty() {
+        let len = int(answer).ok_or_else(malformed)? as usize;
+        let one = answer.get(NLMSG_HEADER_LEN..len).ok_or_else(malformed)?;
+        let kind = u16::from_ne_bytes([answer[4], answer[5]]);
+        answer = &answer[len.next_multiple_of(4).min(answer.len())..];
+        if kind == libc::NLMSG_DONE as u16 {
+            return Ok(true);
+        }
+        if kind == libc::NLMSG_ERROR as u16 {
+            let code = int(one).ok_or_else(malformed)?;
+            return Err(io::Error::from_raw_os_error(-code));
+        }
+        if kind != netconf::RTM_NEWNETCONF {
+            continue;
+        }
+        let mut attrs = one.get(4..).ok_or_else(malformed)?;
+        let (mut index, mut filter) = (None, None);
+        while let Some(&[a, b, c, d]) = attrs.get(..4) {
+            let len = usize::from(u16::from_ne_bytes([a, b]));
+            let value = attrs.get(4..len).ok_or_else(malformed)?;
+            match u16::from_ne_bytes([c, d]) {
+                netconf::NETCONFA_IFINDEX => index = int(value),
+                netconf::NETCONFA_RP_FILTER => filter = int(value),
+                _ => {}
+            }
+            attrs = &attrs[len.next_multiple_of(4).min(attrs.len())..];
+        }
+        if let Some((index, filter)) = index.zip(filter) {
+            filters.push((index, filter as u32));
+        }
+    }
+    Ok(false)
+}
+
 /// Set the MTU of the interface with index `if_index`.
 pub fn set_mtu(if_index: u32, mtu: u16) -> io::Result<()> {
     request(&set_link_request(if_index, mtu, false, 1), 1)
@@ -198,6 +379,32 @@ pub fn set_mtu_and_up(if_index: u32, mtu: u16) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_filters() {
+        let conf = |index: i32, filter: i32| {
+            let mut body = vec![libc::AF_INET as u8, 0, 0, 0];
+            body.extend(attr(netconf::NETCONFA_IFINDEX, &index.to_ne_bytes()));
+            // forwarding
+            body.extend(attr(2, &1i32.to_ne_bytes()));
+            body.extend(attr(netconf::NETCONFA_RP_FILTER, &filter.to_ne_bytes()));
+            message(netconf::RTM_NEWNETCONF, 0, 1, &body)
+        };
+        let mut filters = Vec::new();
+        let first = [conf(1, 0), conf(2, 2)].concat();
+        assert!(!parse_filters(&first, &mut filters).unwrap());
+        let done = message(libc::NLMSG_DONE as u16, 0, 1, &[0; 4]);
+        let last = [conf(ALL_INTERFACES, 1), done].concat();
+        assert!(parse_filters(&last, &mut filters).unwrap());
+        assert_eq!(filters, [(1, 0), (2, 2), (ALL_INTERFACES, 1)]);
+        assert!(parse_filters(&first[..first.len() - 1], &mut filters).is_err());
+        let refused = message(libc::NLMSG_ERROR as u16, 0, 1, &(-1i32).to_ne_bytes());
+        let e = parse_filters(&refused, &mut filters).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(1));
+        // the kernel's own
+        let own = reverse_path_filters().unwrap();
+        assert!(own.iter().any(|f| f.0 == ALL_INTERFACES), "{own:?}");
+    }
 
     #[test]
     fn link_request_layout() {

@@ -150,8 +150,8 @@ export default function RoutesPage() {
                         <div class="mono">{route.prefix}</div>
                         <Show when={route.default}>
                           <small>
-                            A default route: all of a device's traffic. Desktop devices don't
-                            take it yet.
+                            A default route: all of a device's traffic. Devices point that out;
+                            FreeBSD doesn't take it yet.
                           </small>
                         </Show>
                         <Show when={!route.default && route.public}>

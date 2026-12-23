@@ -126,7 +126,7 @@ fn run_node() -> io::Result<()> {
     )?;
     drop(loaded);
     // before any thread starts, so that they all inherit it
-    enter_sandbox(sandbox, lock_memory, tcp)?;
+    enter_sandbox(sandbox, lock_memory, tcp, true)?;
     let node = prepared.start()?;
     link.send(&ToParent::Started, &[])?;
 
@@ -197,25 +197,25 @@ fn run_node() -> io::Result<()> {
 /// The enrollment thread's HTTPS client, made before the sandbox: the
 /// system's root certificates are files.
 fn enrollment_client(config: &crate::node::config::Config, loaded: &Loaded) -> io::Result<Https> {
-    Ok(Https::sandboxed(
+    Ok(Https::node(
         &https::system_roots()?,
         crate::node::enrollment_lookup(config, &loaded.system),
         &config.enrollment_proxy(),
     ))
 }
 
-/// Enter the sandbox; with `tcp`, using TCP connections (see
-/// `sandbox::enter`).
-fn enter_sandbox(sandbox: Sandbox, lock_memory: bool, tcp: bool) -> io::Result<()> {
+/// Enter the sandbox; with `tcp`, using TCP connections, and with `tunnel`,
+/// with a TUN device (see `sandbox::enter`).
+fn enter_sandbox(sandbox: Sandbox, lock_memory: bool, tcp: bool, tunnel: bool) -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    crate::node::sandbox::enter(lock_memory, sandbox == Sandbox::Log, tcp)?;
+    crate::node::sandbox::enter(lock_memory, sandbox == Sandbox::Log, tcp, tunnel)?;
     #[cfg(target_os = "macos")]
     crate::node::seatbelt::enter()?;
     // never without the sandbox (`check_supported` refuses it before)
     #[cfg(target_os = "freebsd")]
     Err::<(), _>(invalid("no sandbox for the node on FreeBSD yet"))?;
     #[cfg(not(target_os = "linux"))]
-    let _ = (sandbox, lock_memory, tcp);
+    let _ = (sandbox, lock_memory, tcp, tunnel);
     Ok(())
 }
 
@@ -235,7 +235,7 @@ fn wait(link: &Link, loaded: Loaded, fds: Vec<OwnedHandle>) -> io::Result<()> {
         .ok_or_else(|| invalid("told to wait, but not enrolled"))?;
     let agent = Agent::new(enrolled)?;
     let https = enrollment_client(&config, &loaded)?;
-    enter_sandbox(config.sandbox, config.lock_memory, true)?;
+    enter_sandbox(config.sandbox, config.lock_memory, true, false)?;
     drop((config, loaded));
 
     let api_handle = api.handle();
@@ -363,6 +363,7 @@ fn serve(
                 let _ = stored.try_send(result);
             }
             ToNode::UsualServers(servers) => node.usual_servers(servers),
+            ToNode::Underlay(underlay) => sys::underlay::set(underlay),
             ToNode::Stop => {
                 node.stop();
                 return;

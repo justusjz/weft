@@ -4,7 +4,8 @@
 //! by threads created afterwards).
 //!
 //! The node stays root, but without capabilities, so it can't change the
-//! system anymore. Root still owns many files and processes, though, which
+//! system anymore. One stays if it opens connections, to mark them (see
+//! `mark_capability`): it also allows raw sockets, but seccomp doesn't. Root still owns many files and processes, though, which
 //! file permissions and signals don't protect against root without
 //! capabilities: Landlock forbids all file access (the parent reads the
 //! configuration and its files for the node), and seccomp limits the
@@ -20,7 +21,7 @@
 //! glibc and musl builds (they differ, e.g. `clone` vs `clone3`, `open` vs
 //! `openat`, `sendmsg` vs `sendmmsg`), plus rare but legitimate calls.
 
-use std::{collections::BTreeMap, io};
+use std::{collections::BTreeMap, io, sync::OnceLock};
 
 use caps::{CapSet, Capability, CapsHashSet};
 use landlock::{
@@ -49,11 +50,72 @@ fn error(what: &str, e: impl std::fmt::Display) -> io::Error {
 /// some (see `privsep::connects`; the gateway proxy also opens UDP and ping
 /// sockets), or accepts them on a listener it got, as a lighthouse or
 /// relay. It binds no socket: seccomp forbids `bind`. Without `tcp`, it
-/// opens none either.
-pub fn enter(keep_ipc_lock: bool, log_only: bool, tcp: bool) -> io::Result<()> {
+/// opens none either. With `tunnel`, there may be a default route through the
+/// tunnel, which connections have to stay out of: with `tcp`, too, the
+/// capability to mark them stays (see `mark_capability`).
+pub fn enter(keep_ipc_lock: bool, log_only: bool, tcp: bool, tunnel: bool) -> io::Result<()> {
+    let mark = match tcp && tunnel {
+        true => mark_capability(),
+        false => None,
+    };
+    if mark == Some(Capability::CAP_NET_ADMIN) {
+        log::warn!(
+            "this kernel is older than Linux 5.17: the sandboxed node keeps broader permissions \
+             than it needs (CAP_NET_ADMIN instead of CAP_NET_RAW), to keep its connections out of \
+             the tunnel. Please update the kernel"
+        );
+    }
     landlock()?;
-    drop_capabilities(keep_ipc_lock)?;
+    drop_capabilities(keep_ipc_lock, mark)?;
     seccomp(log_only, tcp)
+}
+
+/// The capability to mark sockets (`SO_MARK`, see `sys::underlay`):
+/// `CAP_NET_RAW` since Linux 5.17, `CAP_NET_ADMIN` before. Both allow more:
+/// raw and packet sockets, and changing the network's setup, which takes
+/// netlink sockets or ioctls. seccomp allows none of these. `None` if the
+/// process doesn't have it. Tried out the first time (some distributions'
+/// older kernels take `CAP_NET_RAW`, too), since the parent drops it later.
+fn mark_capability() -> Option<Capability> {
+    static FOUND: OnceLock<Option<Capability>> = OnceLock::new();
+    *FOUND.get_or_init(|| {
+        let has = |cap| caps::has_cap(None, CapSet::Permitted, cap).unwrap_or(false);
+        if has(Capability::CAP_NET_RAW) && marks_with(Capability::CAP_NET_RAW).unwrap_or(false) {
+            return Some(Capability::CAP_NET_RAW);
+        }
+        (has(Capability::CAP_NET_ADMIN) && !takes_net_raw()).then_some(Capability::CAP_NET_ADMIN)
+    })
+}
+
+/// Whether this thread can mark a socket with only `cap`.
+fn marks_with(cap: Capability) -> io::Result<bool> {
+    let failed = |e| error("capabilities", e);
+    let before = caps::read(None, CapSet::Effective).map_err(failed)?;
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    caps::set(None, CapSet::Effective, &[cap].into()).map_err(failed)?;
+    let marked = socket2::SockRef::from(&socket).set_mark(crate::sys::underlay::MARK);
+    caps::set(None, CapSet::Effective, &before).map_err(failed)?;
+    Ok(marked.is_ok())
+}
+
+/// Whether the kernel's version says that `CAP_NET_RAW` is enough.
+fn takes_net_raw() -> bool {
+    nix::sys::utsname::uname().is_ok_and(|name| {
+        let release = name.release().to_string_lossy();
+        let mut numbers = release.split(|c: char| !c.is_ascii_digit());
+        let mut number = || numbers.next()?.parse::<u32>().ok();
+        number().zip(number()).is_some_and(|v| v >= (5, 17))
+    })
+}
+
+/// Why the sandboxed node can't have a default route through the tunnel, if
+/// it couldn't mark its connections.
+pub fn missing_capability() -> Option<String> {
+    mark_capability().is_none().then(|| {
+        "Weft needs CAP_NET_RAW for it, to keep its own connections out of the tunnel (with \
+         systemd, in CapabilityBoundingSet= and AmbientCapabilities=)"
+            .into()
+    })
 }
 
 fn landlock() -> io::Result<()> {
@@ -84,13 +146,9 @@ fn landlock() -> io::Result<()> {
     Ok(())
 }
 
-fn drop_capabilities(keep_ipc_lock: bool) -> io::Result<()> {
-    let keep: CapsHashSet = if keep_ipc_lock {
-        [Capability::CAP_IPC_LOCK].into()
-    } else {
-        CapsHashSet::new()
-    };
-    keep_only(&keep)
+fn drop_capabilities(keep_ipc_lock: bool, mark: Option<Capability>) -> io::Result<()> {
+    let ipc_lock = keep_ipc_lock.then_some(Capability::CAP_IPC_LOCK);
+    keep_only(&ipc_lock.into_iter().chain(mark).collect())
 }
 
 /// Limit the privileged parent (see `privsep`) to the capabilities it
@@ -405,6 +463,8 @@ fn tcp_rules(
             sockopt(libc::SOL_SOCKET, libc::SO_RCVTIMEO),
             sockopt(libc::SOL_SOCKET, libc::SO_SNDTIMEO),
             sockopt(libc::SOL_SOCKET, libc::SO_KEEPALIVE),
+            // out of the tunnel (see `sys::underlay`)
+            sockopt(libc::SOL_SOCKET, libc::SO_MARK),
             sockopt(libc::IPPROTO_TCP, libc::TCP_NODELAY),
             sockopt(libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT),
         ],
@@ -448,7 +508,7 @@ mod tests {
         let (a, b) = crate::sys::channel::Channel::test_pair();
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         landlock().unwrap();
-        drop_capabilities(false).unwrap();
+        drop_capabilities(false, None).unwrap();
         assert!(caps::read(None, CapSet::Effective).unwrap().is_empty());
         assert!(caps::read(None, CapSet::Permitted).unwrap().is_empty());
         seccomp(false, false).unwrap();
@@ -496,7 +556,7 @@ mod tests {
             return;
         };
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        enter(false, false, false).unwrap();
+        enter(false, false, false, false).unwrap();
         eprintln!("entered");
         let _ = match call.to_str().unwrap() {
             // signal-driven I/O: with F_SETOWN/F_SETSIG, the kernel would
@@ -541,7 +601,7 @@ mod tests {
             return;
         };
         let call = call.to_str().unwrap();
-        enter(false, false, call != "no-tcp").unwrap();
+        enter(false, false, call != "no-tcp", true).unwrap();
         eprintln!("entered");
         let _ = match call {
             "no-tcp" => Socket::new(Domain::IPV4, Type::STREAM, None).map(drop),
@@ -550,6 +610,10 @@ mod tests {
             "unix-datagram" => Socket::new(Domain::UNIX, Type::DGRAM, None).map(drop),
             "netlink" => Socket::new(Domain::from(libc::AF_NETLINK), Type::RAW, None).map(drop),
             "raw" => Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::UDP)).map(drop),
+            "raw-v6" => Socket::new(Domain::IPV6, Type::RAW, Some(Protocol::UDP)).map(drop),
+            "packet" => Socket::new(Domain::PACKET, Type::DGRAM, None).map(drop),
+            // changes an interface, with CAP_NET_ADMIN (e.g. SIOCSIFFLAGS)
+            "ioctl" => interface_ioctl(),
             "bind" => std::net::UdpSocket::bind("127.0.0.1:0").map(drop),
             other => panic!("unknown call {other}"),
         };
@@ -557,9 +621,40 @@ mod tests {
         std::process::exit(0);
     }
 
+    /// `SIOCGIFFLAGS`, on a socket the node may have.
+    #[allow(unsafe_code)]
+    fn interface_ioctl() -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let socket =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
+        // SAFETY: an `ifreq`, all zeros, which outlives the call
+        let result = unsafe {
+            let mut request: libc::ifreq = std::mem::zeroed();
+            libc::ioctl(
+                socket.as_raw_fd(),
+                libc::SIOCGIFFLAGS as _,
+                &raw mut request,
+            )
+        };
+        match result {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
     #[test]
     fn sandbox_kills_on_forbidden_sockets() {
-        for call in ["no-tcp", "unix", "unix-datagram", "netlink", "raw", "bind"] {
+        for call in [
+            "no-tcp",
+            "unix",
+            "unix-datagram",
+            "netlink",
+            "raw",
+            "raw-v6",
+            "packet",
+            "ioctl",
+            "bind",
+        ] {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -602,8 +697,20 @@ mod tests {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = server.local_addr().unwrap();
         let datagrams = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let mut https = Https::sandboxed(&[], None, &Proxy::Configured(None));
-        enter(false, false, true).unwrap();
+        let mut https = Https::node(&[], None, &Proxy::Configured(None));
+        // `enter`'s steps: no capability stays but the one for marks, if
+        // there is any
+        let mark = mark_capability();
+        landlock().unwrap();
+        drop_capabilities(false, mark).unwrap();
+        let effective = caps::read(None, CapSet::Effective).unwrap();
+        assert_eq!(effective, mark.into_iter().collect());
+        seccomp(false, true).unwrap();
+        let socket =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        let marked = socket.set_mark(crate::sys::underlay::MARK);
+        assert_eq!(marked.is_ok(), mark.is_some(), "{marked:?}");
+        eprintln!("marks with {mark:?}");
         // the HTTP client
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -651,7 +758,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let doorbell = Doorbell::new().unwrap();
         let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        enter(false, false, true).unwrap();
+        enter(false, false, true, true).unwrap();
         let timeout = std::time::Duration::from_secs(5);
         // opening one (see `websocket::io::connect` and `prepare`)
         let stream = TcpStream::connect(server.local_addr().unwrap()).unwrap();
@@ -700,7 +807,7 @@ mod tests {
         };
         let dir = PathBuf::from(dir);
         crate::node::logging::init();
-        enter(false, true, false).unwrap();
+        enter(false, true, false, false).unwrap();
         assert!(fs::read_to_string(dir.join("readable")).is_err());
         // outside the allowlist, so logged and carried out, and then
         // Landlock refuses it

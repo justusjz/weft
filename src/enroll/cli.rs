@@ -574,7 +574,8 @@ fn first_routes(
     safe_println!("The network routes these networks through it:");
     for route in &network.routes {
         let note = if route.prefix.len() == 0 {
-            " (a default route: all traffic; this system doesn't take it from the network yet)"
+            " (a default route: all of this device's traffic goes through the network, not just \
+             that to it)"
         } else if !crate::enroll::message::is_private(route.prefix) {
             " (public addresses: what this device sends there goes through the network, not \
              the Internet)"

@@ -100,7 +100,9 @@ With the sandbox (the default, on Linux), Weft runs as two processes, both calle
 privileged parent reads the configuration and the files it refers to, creates the TUN device,
 binds the sockets and the local API's socket, and starts the node: the same executable again
 (the hidden command `weft node`, only for this), handed all of that. The node runs the tunnels.
-It drops all capabilities (except `CAP_IPC_LOCK`, while memory is locked) and sandboxes itself:
+It drops all capabilities (except `CAP_IPC_LOCK`, while memory is locked, and one to mark the
+connections it opens, so that they stay out of the tunnel: `CAP_NET_RAW`, or on kernels before
+Linux 5.17, with a warning, `CAP_NET_ADMIN`) and sandboxes itself:
 with Landlock (Linux 5.13 or later), it can't open any file, and with seccomp, it can only make
 the system calls it needs while running; any other kills it. Weft refuses to start if the node
 can't enter the sandbox. The sandbox takes away what root can do and other programs can't. It
@@ -115,8 +117,8 @@ enrollment server (which the parent checks itself, see "Enrollment"). For a relo
 hands them over. The parent handles the
 stop signals and `SIGHUP`, stops the node, and exits when the node does: with an error if the
 node stopped on its own (e.g. killed by seccomp, which the parent logs as `signal: 31 (SIGSYS)`).
-Once the node runs, the parent keeps only `CAP_NET_ADMIN` (to change the TUN device's MTU on
-reload) and, while memory is locked, `CAP_IPC_LOCK`. So the configuration's files can be anywhere,
+Once the node runs, the parent keeps only `CAP_NET_ADMIN` (to change the TUN device's MTU and
+routes on reload) and, while memory is locked, `CAP_IPC_LOCK`. So the configuration's files can be anywhere,
 but file permissions apply to the parent even as root: the files must be readable by the user Weft
 runs as, e.g. owned by root with mode 600 (a key owned by another user, as with files mounted into
 a container from the host, isn't). Weft checks this at startup, so that a reload can't fail on it
@@ -426,7 +428,8 @@ weft accept                       # everything not decided on yet, but nothing p
 store the decision in `accepted.toml` in the enrollment's directory and reload the node (with
 `--network <name>` when several networks run). New routes in later bundles wait for a decision;
 the node logs once that there are some. The configuration's own `[[routes]]` win over the
-network's; default routes from the network aren't taken yet (except on Android and iOS).
+network's. A default route (`0.0.0.0/0`, `::/0`) sends all of the device's traffic through the
+network (see "Full Tunnel").
 
 DNS zones work the same way: the network may have DNS servers of its own for names like those in
 `internal` (see "Split DNS" in [enrollment.md](enrollment.md)), and a device only sends them its
@@ -687,8 +690,8 @@ this, Weft reserves ports on that address (one for UDP, 64 for TCP, which limits
 TCP to 64 at once, each port free again 10 seconds after its connection), so that no
 application gets them, and takes the replies to them out of the tunnels. Replies split into
 IPv4 fragments aren't taken: their servers seem silent. Other servers are asked from Weft's
-own sockets, which use the underlying network (the app is excluded from its own VPN; on computers, the
-system's routes decide).
+own sockets, which use the underlying network, also with a full tunnel (see "Full Tunnel"; on
+Android and iOS, the app is excluded from its own VPN).
 
 A reload applies changes to the zones and their servers to the running resolver: the queries
 waiting for a zone's server start over under the new zones, and late replies to them from the
@@ -1028,6 +1031,58 @@ connects only to the served networks (as they are after the last reload). Even i
 addresses, so not to services behind its reverse proxy either), nor to link-local addresses
 (cloud metadata services, at `169.254.169.254`). Packets to overlay addresses other than the
 gateway's own are dropped, rather than reaching those nodes from the gateway.
+
+### Full Tunnel
+
+A default route sends everything that no more specific route covers through a gateway, which then
+is a computer's way to the Internet:
+
+```toml
+[[routes]]
+prefix = "0.0.0.0/0"
+via = "fd00::5"
+
+[[routes]]
+prefix = "::/0"
+via = "fd00::5"
+```
+
+The gateway needs a rule for these networks (`local_cidrs = ["0.0.0.0/0", "::/0"]`), and a way
+there like for any other (its proxy is the simplest one). From an enrollment server, the route
+waits for `weft accept 0.0.0.0/0`, or "Accept" in the app. This works on Linux, macOS and Windows,
+and on Android and iOS; on FreeBSD not yet: there, a default route from the network is left out, and
+one in the configuration is an error.
+
+- **Weft's own packets** (to its peers, WebSocket URLs, the enrollment server, and the DNS
+  servers it asks itself, `dns_servers` or the system's) stay in the underlying network. If the
+  computer moves to another one, they do as well, within a few seconds.
+- **The local network** stays in reach directly, since its route is more specific; so do the
+  networks of other VPNs.
+- **Only the routed family** goes through the network: with only `0.0.0.0/0`, IPv6 goes past it.
+  Give both, even if the gateway has no IPv6: it then can't be used, instead of going past.
+- **DNS:** the system's DNS servers stay the same, and queries go through the network like
+  everything else, except to servers in the local network (often the router), and those Weft asks
+  itself for names outside the DNS zones. So don't rely on a full tunnel to hide names from the
+  local network.
+- **While the gateway can't be reached,** nothing goes to the Internet: the traffic isn't sent
+  past the network. That ends when Weft stops, however it does.
+- **One network per machine** can have a default route. If another one has it already, Weft logs
+  an error, and the network works without.
+- **Machines** (enrolled with a code, see [enrollment.md](enrollment.md)) don't use a default route
+  from the network unless someone runs `weft accept` on them, since their answers to the Internet
+  would go into the tunnel.
+
+How it works differs: on Linux, the route is in a routing table of its own (30565), which
+two policy rules for each family lead to (priorities 30564 and 30565, see `ip rule`), except for
+sockets with Weft's mark (`0x77650000`). With the sandbox, that needs
+`CAP_NET_RAW` (which root and Docker containers have, and Weft's systemd unit gives it), without which there's no default route. This needs loose reverse path filtering, or none: with
+the strict one (`net.ipv4.conf.*.rp_filter = 1`, the default on RHEL), the kernel drops the peers'
+packets, and Weft leaves the route out and says so; `sysctl -w net.ipv4.conf.all.rp_filter=2`
+changes that. On macOS and Windows, two routes to half the addresses each (`0.0.0.0/1` and
+`128.0.0.0/1`) come before the system's own default route, and Weft's sockets are bound to the
+interface with that one (on macOS, which gets a default route just for such sockets). So peers that are only reachable through another interface, e.g. in a
+second local network, are only reached through a relay meanwhile, and `dns_servers` on this
+computer itself (`127.0.0.1`) can't be asked.
 
 ### Segments
 

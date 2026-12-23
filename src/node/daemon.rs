@@ -25,6 +25,7 @@ use super::{
     api::{self, Request, Response},
     config::Config,
     files,
+    full_tunnel::FullTunnel,
     instance::{Prepared, Tun},
     invalid, logging,
     system_dns::SystemDns,
@@ -239,6 +240,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     // everything from the file system the node needs, now
     privsep::parent::secure_enrollment(&config)?;
     config.set_system_dns(super::resolver::check().err());
+    config.no_default_route = sys::default_route::check().err();
     config.finish_renewal();
     config.warn_exposed_secrets();
     config.read_files(files::read_secret)?;
@@ -259,6 +261,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     };
     let proxy = config.enrollment_proxy();
     let system = SystemInfo::read(&config)?;
+    let lookup = super::enrollment_lookup(&config, &system);
     let prepared = Prepared::new(config, &system, Tun::Create)?;
     let device = DeviceSettings::new(prepared.tun_name().into(), prepared.config());
     let _firewall = open_firewall(prepared.config(), prepared.port(), prepared.tun_name())?;
@@ -271,19 +274,28 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     if let Err(e) = system_dns.apply(system_dns.wanted(prepared.config())) {
         log::error!("{e}");
     }
+    // in this process, its sockets know already
+    let tell = |_| Ok(());
+    let mut full_tunnel = FullTunnel::new(prepared.tun_name().into());
+    if let Err(e) = full_tunnel.apply(FullTunnel::wanted(prepared.config()), &tell) {
+        log::error!("{e}");
+    }
     let node = prepared.start()?;
     let signals_handle = signals.handle();
     let api_handle = api.handle();
     // one at a time, whether by signal or the local API
-    let reloading = Mutex::new(system_dns);
+    let reloading = Mutex::new((full_tunnel, system_dns));
     let reload_now = || {
-        let mut system_dns = reloading.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reloading = reloading.lock().unwrap_or_else(|e| e.into_inner());
+        let (full_tunnel, system_dns) = &mut *reloading;
         let reloaded = reload(config_path).and_then(|config| {
             let (level, wanted) = (config.log_level, DeviceSettings::of(&config));
-            let zones = system_dns.wanted(&config);
+            let (zones, defaults) = (system_dns.wanted(&config), FullTunnel::wanted(&config));
             node.reload(config)?;
             device.apply(wanted)?;
-            system_dns.apply(zones)?;
+            // the zones, too, if there can't be a default route
+            let tunnel = full_tunnel.apply(defaults, &tell);
+            system_dns.apply(zones).and(tunnel)?;
             if let Some(servers) = system_dns.new_servers() {
                 node.usual_servers(servers);
             }
@@ -353,15 +365,18 @@ fn run_node(config_path: &Path) -> io::Result<()> {
                         })
                     })
             });
-        // other DNS servers of the system, or someone who changed its settings
+        // other DNS servers of the system or another network, or someone who
+        // changed its settings
         let reloading = &reloading;
         let spawned = spawned.and_then(|_| {
             thread::Builder::new()
-                .name("system-dns".into())
+                .name("system".into())
                 .spawn_scoped(scope, move || {
-                    let check = super::system_dns::CHECK;
+                    let check = super::full_tunnel::CHECK.min(super::system_dns::CHECK);
                     while let Err(RecvTimeoutError::Timeout) = dns_stopped.recv_timeout(check) {
-                        let mut system_dns = reloading.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut reloading = reloading.lock().unwrap_or_else(|e| e.into_inner());
+                        let (full_tunnel, system_dns) = &mut *reloading;
+                        full_tunnel.check(&tell);
                         if let Some(servers) = system_dns.new_servers() {
                             node.usual_servers(servers);
                         }
@@ -384,9 +399,9 @@ fn run_node(config_path: &Path) -> io::Result<()> {
                             }
                         },
                     };
-                    if let Err(e) =
-                        agent::run(agent, Https::with_proxy(&roots, &proxy), store, &commands)
-                    {
+                    // out of the tunnel, whatever the system's routes are
+                    let https = Https::node(&roots, lookup, &proxy);
+                    if let Err(e) = agent::run(agent, https, store, &commands) {
                         log::error!(error:% = e; "enrollment failed");
                     }
                 })
@@ -485,6 +500,7 @@ fn reload(path: &Path) -> io::Result<Config> {
     let mut config = Config::load(path).map_err(invalid)?;
     warn_if_readable(path, &config);
     config.set_system_dns(super::resolver::check().err());
+    config.no_default_route = sys::default_route::check().err();
     config.finish_renewal();
     config.warn_exposed_secrets();
     config.read_files(files::read_secret)?;

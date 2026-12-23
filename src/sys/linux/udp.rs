@@ -65,6 +65,7 @@ pub fn bind(addr: SocketAddrV6) -> io::Result<UdpSocket> {
     setsockopt(&socket, sockopt::Ipv6RecvTClass, &true)?;
     setsockopt(&socket, sockopt::IpRecvTos, &true)?;
     set_path_mtu_options(&socket)?;
+    crate::sys::underlay::exempt(&socket, addr.into());
     socket.bind(&SockAddr::from(addr))?;
     Ok(socket.into())
 }

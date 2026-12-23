@@ -31,7 +31,6 @@ use arrayvec::ArrayVec;
 use aws_lc_rs::rand;
 use base64::Engine;
 use crossbeam_channel::{Sender, TrySendError};
-use socket2::{Domain, Protocol, Socket, Type};
 
 use super::{
     SharedWebSocketStats, WebSocketStats,
@@ -49,7 +48,10 @@ use crate::{
         tx::SendGroup,
         udp::ECN_NOT_ECT,
     },
-    sys::stream::{self as sys_stream, PollEntry},
+    sys::{
+        stream::{self as sys_stream, PollEntry},
+        underlay,
+    },
     util::{
         stop::Stop,
         websocket::{self, Decoder, Event, MAX_HEADER, MAX_MESSAGE, Role},
@@ -193,20 +195,6 @@ impl Conn {
     fn done(&self) -> bool {
         self.closing && !self.wants_write()
     }
-}
-
-/// Start a non-blocking TCP connection to `addr`.
-fn connect(addr: std::net::SocketAddr) -> io::Result<TcpStream> {
-    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
-    socket.set_nonblocking(true)?;
-    match socket.connect(&addr.into()) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-        #[cfg(unix)]
-        Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
-        Err(e) => return Err(e),
-    }
-    Ok(TcpStream::from(socket))
 }
 
 /// Set up a connection's socket.
@@ -474,7 +462,7 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
             key: client::new_key(),
             early: Vec::new(),
         });
-        let Ok(socket) = connect(target.addr).and_then(prepare) else {
+        let Ok(socket) = underlay::connect(target.addr).and_then(prepare) else {
             self.stats.connect_failed += 1;
             self.closed(id, true);
             return;

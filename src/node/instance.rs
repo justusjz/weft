@@ -164,6 +164,9 @@ pub struct Prepared {
     identity: Identity,
     devices: Vec<Arc<TunDevice>>,
     sockets: Vec<UdpSocket>,
+    /// The same ones, which `sys::underlay` keeps out of the tunnel for as
+    /// long as these are here.
+    followed: Vec<Arc<UdpSocket>>,
     /// Whether the kernel supports UDP GSO.
     gso: bool,
     dns: Option<dns::Client>,
@@ -318,6 +321,11 @@ impl Prepared {
             Some(_) => websocket::max_connections(descriptors),
             None => 0,
         };
+        let followed = sockets
+            .iter()
+            .map(|s| s.try_clone().map(Arc::new))
+            .collect::<io::Result<Vec<_>>>()?;
+        followed.iter().for_each(crate::sys::underlay::follow);
         let port = sockets[0].local_addr()?.port();
         let gso = gso_supported(&sockets[0]);
         if !gso {
@@ -371,6 +379,7 @@ impl Prepared {
             identity,
             devices,
             sockets,
+            followed,
             gso,
             dns,
             dns_replies,
@@ -472,6 +481,7 @@ impl Prepared {
             identity,
             devices,
             sockets,
+            followed: _followed,
             gso,
             dns,
             dns_replies,

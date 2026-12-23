@@ -62,8 +62,8 @@ If you know [Nebula](https://github.com/slackhq/nebula), this is its model.
 - **Fast.** The data plane is multithreaded, and spreads even a single TCP connection across
   cores, with GSO/GRO on both sides: about 20 Gbit/s for one connection between two nodes on the
   same machine. Your network will be the limit before Weft is, in most cases.
-- **Defence in depth.** The running node is a separate process without capabilities, in a
-  sandbox (Landlock and seccomp on Linux) where it can't open files or start programs. Its memory
+- **Defence in depth.** The running node is a separate process with hardly any capabilities, in
+  a sandbox (Landlock and seccomp on Linux) where it can't open files or start programs. Its memory
   is locked, so keys don't end up in swap, and kept out of core dumps. The CA key is encrypted
   with a passphrase. Certificates can be blocked even while a CA still vouches for them.
 - **Simple to run.** A single static binary and one TOML file per node. Configuration, firewall

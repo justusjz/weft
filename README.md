@@ -66,7 +66,7 @@ has the details; [docs/enrollment-server.md](docs/enrollment-server.md) describe
   anymore
 - `weft status`: the node and its peers (state, path, tunnel parameters, traffic and rates with `--watch`), counters, firewall rule hits, hostmaps and relays, also as JSON
 - Hardening: memory locked (no keys in swap) and kept out of core dumps, the CA key encrypted with
-  a passphrase, and the running node in a separate process, sandboxed (no capabilities, Landlock
+  a passphrase, and the running node in a separate process, sandboxed (hardly any capabilities, Landlock
   and seccomp, no file access)
 - A single static binary, also as a Docker image built from scratch
 
@@ -154,9 +154,9 @@ Optionally, `weft psk` creates a pre-shared key for the whole network, as a hedg
 public-key cryptography (see [docs/configuration.md](docs/configuration.md), "Pre-Shared Keys").
 
 The node needs `CAP_NET_ADMIN` for its TUN device, and `CAP_IPC_LOCK` to lock its memory, so that
-keys can't end up in swap (or root for both). Without `CAP_IPC_LOCK`, it refuses to start unless
+keys can't end up in swap (or root for both); for a full tunnel, also `CAP_NET_RAW`. Without `CAP_IPC_LOCK`, it refuses to start unless
 `lock_memory = false` is set. A privileged parent process reads the configuration and its files
-and sets everything up; the node itself runs in a process of its own, without capabilities, in a
+and sets everything up; the node itself runs in a process of its own, with hardly any capabilities, in a
 sandbox (Landlock and seccomp). See [docs/configuration.md](docs/configuration.md) for the configuration file.
 
 ## Docker
@@ -248,8 +248,8 @@ Where Weft is going, roughly; nothing here has a date, and the order may change:
 - **DNS in several networks at once:** so far, only one of a machine's networks can have zones.
 - **Gateways:** machines on other systems than Linux, noticing when the network behind a gateway
   is out of reach, and faster forwarding.
-- **Full tunnel on the desktop:** all of a computer's traffic through the network, as the phone
-  apps can already.
+- **Full tunnel on FreeBSD:** all of a computer's traffic through the network, as on the other
+  systems.
 - **Central management:** firewall rules shared by several machines, more of the enrollment
   server's settings in the web interface, approving new devices, and rotating the CA.
 - **Easier to run:** metrics, starting with the system on Windows and macOS, and simpler updates.

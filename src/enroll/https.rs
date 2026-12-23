@@ -4,9 +4,10 @@
 //! given (normally the system's, see `system_roots`).
 
 use std::{
-    io,
-    net::{IpAddr, SocketAddr},
-    sync::Arc,
+    fmt,
+    io::{self, Read, Write},
+    net::{IpAddr, SocketAddr, TcpStream},
+    sync::{Arc, Weak},
     time::Duration,
 };
 
@@ -17,7 +18,10 @@ use ureq::{
     tls::{Certificate, RootCerts, TlsConfig, TlsProvider},
     unversioned::{
         resolver::{ResolvedSocketAddrs, Resolver},
-        transport::{DefaultConnector, NextTimeout},
+        transport::{
+            Buffers, ConnectProxyConnector, ConnectionDetails, Connector, Either, LazyBuffers,
+            NextTimeout, RustlsConnector, ShutdownHandle, Transport as UreqTransport,
+        },
     },
 };
 
@@ -110,7 +114,8 @@ fn root_certs(roots: &[Vec<u8>]) -> RootCerts {
 }
 
 /// Like `agent`, through `proxy`; without `lookup`, names are looked up
-/// with the system's resolver.
+/// with the system's resolver. With it, as a node's, connections stay out
+/// of the tunnel.
 fn agent_with(roots: RootCerts, lookup: Option<Lookup>, proxy: &Proxy) -> Agent {
     let tls = TlsConfig::builder()
         .provider(TlsProvider::Rustls)
@@ -130,8 +135,118 @@ fn agent_with(roots: RootCerts, lookup: Option<Lookup>, proxy: &Proxy) -> Agent 
     }
     let config = config.build();
     match lookup {
-        Some(lookup) => Agent::with_parts(config, DefaultConnector::default(), lookup),
+        // through a proxy, the connection to it is ours, too, and the
+        // CONNECT over it is ureq's (as in its own chain)
+        Some(lookup) => Agent::with_parts(
+            config,
+            ConnectProxyConnector::default()
+                .chain(Underlay)
+                .chain(RustlsConnector::default()),
+            lookup,
+        ),
         None => config.new_agent(),
+    }
+}
+
+/// TCP connections that stay out of the tunnel (see `sys::underlay`):
+/// tries the addresses in turn, like ureq's own connector, unless an
+/// earlier one in the chain (the proxy's) has a connection already.
+struct Underlay;
+
+impl fmt::Debug for Underlay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Underlay")
+    }
+}
+
+impl<In: UreqTransport> Connector<In> for Underlay {
+    type Out = Either<In, Plain>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        if let Some(transport) = chained {
+            return Ok(Some(Either::A(transport)));
+        }
+        let timeout = details.timeout.not_zero().unwrap_or(TIMEOUT.into());
+        let mut last = None;
+        for addr in details.addrs.iter() {
+            match crate::sys::underlay::connect_timeout(*addr, *timeout) {
+                Ok(stream) => {
+                    let config = details.config;
+                    let transport = Plain {
+                        stream: Arc::new(stream),
+                        buffers: LazyBuffers::new(
+                            config.input_buffer_size(),
+                            config.output_buffer_size(),
+                        ),
+                    };
+                    let handle = Arc::downgrade(&transport.stream) as Weak<dyn ShutdownHandle>;
+                    (details.register_shutdown)(handle)?;
+                    return Ok(Some(Either::B(transport)));
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.map_or(ureq::Error::ConnectionFailed, ureq::Error::Io))
+    }
+}
+
+/// A plain TCP connection, under TLS (see `Underlay`).
+struct Plain {
+    stream: Arc<TcpStream>,
+    buffers: LazyBuffers,
+}
+
+impl fmt::Debug for Plain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Plain")
+    }
+}
+
+/// A timeout as an error ureq knows.
+fn timed_out(e: io::Error, timeout: &NextTimeout) -> ureq::Error {
+    match e.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => ureq::Error::Timeout(timeout.reason),
+        _ => ureq::Error::Io(e),
+    }
+}
+
+impl UreqTransport for Plain {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        &mut self.buffers
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        let timeout = timeout.for_write();
+        self.stream
+            .set_write_timeout(timeout.not_zero().map(|t| *t))?;
+        let output = &self.buffers.output()[..amount];
+        (&*self.stream)
+            .write_all(output)
+            .map_err(|e| timed_out(e, &timeout))
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        let timeout = timeout.for_read();
+        self.stream
+            .set_read_timeout(timeout.not_zero().map(|t| *t))?;
+        let input = self.buffers.input_append_buf();
+        let amount = loop {
+            match (&*self.stream).read(input) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                result => break result.map_err(|e| timed_out(e, &timeout))?,
+            }
+        };
+        self.buffers.input_appended(amount);
+        Ok(amount > 0)
+    }
+
+    fn is_open(&mut self) -> bool {
+        // one request per connection: never reused
+        false
     }
 }
 
@@ -167,10 +282,10 @@ impl Https {
         }
     }
 
-    /// For the sandboxed node: through `proxy`, with names looked up by
-    /// `lookup` only (without it, only addresses work), never by the
-    /// system's resolver, which reads files.
-    pub fn sandboxed(roots: &[Vec<u8>], lookup: Option<dns::Blocking>, proxy: &Proxy) -> Https {
+    /// For the node: through `proxy`, with names looked up by `lookup` only
+    /// (without it, only addresses work), never by the system's resolver,
+    /// which reads files, and may ask through the tunnel.
+    pub fn node(roots: &[Vec<u8>], lookup: Option<dns::Blocking>, proxy: &Proxy) -> Https {
         Https {
             agent: agent_with(root_certs(roots), Some(Lookup(lookup)), proxy),
         }
