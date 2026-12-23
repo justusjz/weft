@@ -125,24 +125,38 @@ impl State {
 
     /// What the app shows about it.
     pub fn summary(&self) -> Summary {
-        let bundle = self.bundle.bundle();
-        let network = bundle.network.as_ref();
-        let tbs = network.map(|n| n.certificate.tbs());
-        let network_name = state::network_name(&self.bundle);
-        Summary {
-            server: bundle.server.clone(),
-            network: network_name.unwrap_or_default(),
-            name: tbs.map(|t| t.name.clone()).unwrap_or_default(),
-            addresses: tbs.map_or_else(Vec::new, |t| {
-                t.addresses.iter().map(ToString::to_string).collect()
-            }),
-            groups: tbs.map_or_else(Vec::new, |t| t.groups.clone()),
-            not_after: tbs.map_or(0, |t| t.not_after),
-            valid: state::certificate_valid(&self.bundle, now()),
-            removed: network.is_none(),
-            machine: network.is_some_and(|n| n.machine.is_some()),
-            notices: bundle.notices.clone(),
-        }
+        summary(&self.bundle)
+    }
+
+    /// Store a finished enrollment in the state directory `dir`, for the
+    /// desktop's service (see `state::store_enrollment`).
+    pub fn store(&self, dir: &Path, decisions: Option<&state::Decisions>) -> io::Result<()> {
+        let (key, _) = self.keys();
+        let key = key.ok_or_else(|| io::Error::other("the state has no key"))?;
+        let key = decode_key(LABEL_PRIVATE_KEY, &key)?;
+        state::store_enrollment(dir, &key, &self.bundle, decisions)
+    }
+}
+
+/// What the app shows about an enrollment.
+pub fn summary(signed: &SignedBundle) -> Summary {
+    let bundle = signed.bundle();
+    let network = bundle.network.as_ref();
+    let tbs = network.map(|n| n.certificate.tbs());
+    let network_name = state::network_name(signed);
+    Summary {
+        server: bundle.server.clone(),
+        network: network_name.unwrap_or_default(),
+        name: tbs.map(|t| t.name.clone()).unwrap_or_default(),
+        addresses: tbs.map_or_else(Vec::new, |t| {
+            t.addresses.iter().map(ToString::to_string).collect()
+        }),
+        groups: tbs.map_or_else(Vec::new, |t| t.groups.clone()),
+        not_after: tbs.map_or(0, |t| t.not_after),
+        valid: state::certificate_valid(signed, now()),
+        removed: network.is_none(),
+        machine: network.is_some_and(|n| n.machine.is_some()),
+        notices: bundle.notices.clone(),
     }
 }
 

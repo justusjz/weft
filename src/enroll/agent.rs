@@ -9,13 +9,20 @@
 //! on every poll and renewal; after an error, retries after a minute,
 //! doubling up to the poll interval (at most an hour).
 
-use std::{io, time::Duration};
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use aws_lc_rs::rand;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 
 use crate::{
-    controlplane::sign::SigningKey,
+    controlplane::{sign::SigningKey, status::Status},
     enroll::{
         client::{Client, Device, Error, Transport, Update},
         message::{ErrorCode, Notice, SignedBundle},
@@ -181,6 +188,20 @@ pub fn api_reauth(
     }
 }
 
+/// Whether the user has to sign in again, as the enrollment thread last
+/// heard from the server.
+#[derive(Clone, Default)]
+pub struct SignIn(Arc<AtomicBool>);
+
+impl SignIn {
+    /// The node's `status`, which doesn't know, with the answer.
+    pub fn fill(&self, status: &mut Status) {
+        if let Some(enrollment) = &mut status.enrollment {
+            enrollment.sign_in = self.0.load(Ordering::Relaxed);
+        }
+    }
+}
+
 /// The thread's state, from an enrolled node's configuration (made before
 /// the node takes it).
 pub struct Agent {
@@ -197,6 +218,8 @@ pub struct Agent {
     shown: u64,
     /// The user has to sign in again (logged once).
     reauth: bool,
+    /// The same, for `weft status` and the desktop app.
+    sign_in: SignIn,
     /// The bundle's expiry was reported.
     expired: bool,
     /// Signing in again, started from the local API: the enrollment to
@@ -246,6 +269,16 @@ impl Agent {
         crate::enroll::message::server_host_port(&self.bundle.bundle().server)
     }
 
+    /// For the answers to `Request::Status` (see `SignIn`).
+    pub fn sign_in(&self) -> SignIn {
+        self.sign_in.clone()
+    }
+
+    fn set_reauth(&mut self, reauth: bool) {
+        self.reauth = reauth;
+        self.sign_in.0.store(reauth, Ordering::Relaxed);
+    }
+
     /// The enrollment's state directory.
     pub fn dir(&self) -> &std::path::Path {
         &self.dir
@@ -269,6 +302,7 @@ impl Agent {
                 .max()
                 .unwrap_or(0),
             reauth: false,
+            sign_in: SignIn::default(),
             signing_in: None,
             removed: false,
             expired: false,
@@ -477,7 +511,7 @@ impl Agent {
                     if let Err(e) = store.bundle(&bundle) {
                         return Ok(Err(format!("can't store the new configuration: {e}")));
                     }
-                    self.reauth = false;
+                    self.set_reauth(false);
                     self.adopt(bundle, store, now);
                 }
                 Ok(Update::Unchanged | Update::Reauth) => {}
@@ -519,7 +553,7 @@ impl Agent {
                     return Ok(Err((e, false)));
                 }
                 self.signing_in = None;
-                self.reauth = false;
+                self.set_reauth(false);
                 self.adopt(bundle, store, now);
                 log::info!("signed in again");
                 Ok(Ok(()))
@@ -600,12 +634,12 @@ impl Agent {
                     self.failed(&Error::Transport(e.to_string()), now);
                     return Ok(true);
                 }
-                self.reauth = false;
+                self.set_reauth(false);
                 self.adopt(bundle, store, now);
             }
             Ok(Update::Reauth) => {
                 if !self.reauth {
-                    self.reauth = true;
+                    self.set_reauth(true);
                     store.reauth();
                     log::warn!(
                         server = self.bundle.bundle().server.as_str();

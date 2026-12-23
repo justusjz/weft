@@ -181,6 +181,12 @@ pub fn overview(status: &Status, now: u64, earlier: Option<&Earlier>) -> String 
                 format_time(enrollment.bundle_expires)
             );
         }
+        if enrollment.sign_in {
+            let _ = writeln!(
+                out,
+                "             wants you to sign in again to stay in the network: weft reauth"
+            );
+        }
         if enrollment.machine {
             let _ = writeln!(
                 out,
@@ -1049,6 +1055,7 @@ fd00::9  - (relay)  down   -                 -       -         -
             enrollment: Some(EnrollmentStatus {
                 server: "https://enroll.example.com".into(),
                 bundle_expires: 86_400 * 8,
+                sign_in: true,
                 machine: true,
                 notices: vec![
                     NoticeStatus {
@@ -1115,6 +1122,7 @@ fd00::9  - (relay)  down   -                 -       -         -
             "\
 enrollment:  https://enroll.example.com
              the network's configuration expired 1970-01-09 00:00:00 UTC: the server hasn't been reached for days
+             wants you to sign in again to stay in the network: weft reauth
              a machine: that server manages its firewall, routes and DNS zones
 notices:     1970-01-02 00:00:00 UTC  New device phone joined [2J
              1970-01-03 00:00:00 UTC  Bye

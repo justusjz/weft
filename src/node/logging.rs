@@ -196,7 +196,7 @@ fn relay_into(mut from: impl io::Read, mut write_line: impl FnMut(&[u8])) {
 }
 
 /// RFC 3339 in UTC, with milliseconds.
-fn timestamp(t: SystemTime) -> String {
+pub fn timestamp(t: SystemTime) -> String {
     let since = t.duration_since(UNIX_EPOCH).unwrap_or_default();
     let secs = since.as_secs();
     let (days, rest) = (secs / 86_400, secs % 86_400);

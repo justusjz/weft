@@ -7,5 +7,6 @@ pub mod memory;
 pub mod tun;
 
 pub use super::unix::{
-    api, bsd_udp as udp, channel, eventfd as event, process, signals, system, terminal, wait,
+    api, bsd_udp as udp, channel, eventfd as event, process, service, signals, system, terminal,
+    wait,
 };

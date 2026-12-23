@@ -51,6 +51,33 @@ fn check_name(name: &str) -> io::Result<()> {
     }
 }
 
+/// Where the networks' directories are.
+pub fn base() -> PathBuf {
+    BASE.into()
+}
+
+/// All networks (those with a configuration), by name.
+pub fn list() -> io::Result<Vec<String>> {
+    let mut names = std::collections::BTreeSet::new();
+    for base in std::iter::once(BASE).chain(LEGACY) {
+        let entries = match std::fs::read_dir(base) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(io::Error::new(e.kind(), format!("{base}: {e}"))),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(name) = name.to_str().filter(|n| valid_name(n))
+                && entry.path().join(CONFIG_FILE).exists()
+            {
+                names.insert(name.to_owned());
+            }
+        }
+    }
+    Ok(names.into_iter().collect())
+}
+
 /// The network's directory (whether it exists or not).
 pub fn dir(name: &str) -> PathBuf {
     Path::new(BASE).join(name)
