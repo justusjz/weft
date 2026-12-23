@@ -207,9 +207,10 @@ stop
 [ "$(rules)" = 0 ] || fail "rules stay behind without the sandbox"
 
 # strict reverse path filtering would drop our peers' packets: refused
-if sysctl -qw net.ipv4.conf.wifi.rp_filter=1 2>/dev/null; then
+# (the higher one of an interface's own setting and that for all counts)
+if sysctl -qw net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.wifi.rp_filter=1 2>/dev/null; then
   cp with.toml c.toml
-  ! "$BIN" run --config c.toml 2>strict.log || fail "strict filtering isn't refused"
+  ! timeout 10 "$BIN" run --config c.toml 2>strict.log || fail "strict filtering isn't refused"
   grep -q "rp_filter=2" strict.log || { cat strict.log; fail "strict filtering: no hint"; }
   sysctl -qw net.ipv4.conf.all.rp_filter=2
   start
