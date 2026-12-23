@@ -619,6 +619,21 @@ impl TrustAnchors {
         self.pinned.contains(id)
     }
 
+    /// Whether `verify` would still accept a certificate it accepted before,
+    /// from what's left of it: its ID, its CA's fingerprint, and its key's.
+    /// Its own expiry isn't checked.
+    pub fn still_trusts(
+        &self,
+        id: &Fingerprint,
+        issuer: Option<&Fingerprint>,
+        key: &Fingerprint,
+        now: u64,
+    ) -> bool {
+        !self.blocked.certificates.contains(id)
+            && !self.blocked.keys.contains(key)
+            && (self.is_pinned(id) || issuer.is_some_and(|ca| !self.find(ca, now).is_empty()))
+    }
+
     fn find(&self, fingerprint: &Fingerprint, now: u64) -> Vec<&TrustAnchor> {
         self.by_fingerprint
             .get(fingerprint)

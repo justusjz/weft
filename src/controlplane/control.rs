@@ -244,6 +244,8 @@ struct OurStream {
     /// The host name we connected to (the URL's or the proxy's), to look
     /// it up again once the connection closes.
     name: Option<Name>,
+    /// A handshake failed on it: no other goes there before this.
+    not_before: Option<Instant>,
 }
 
 /// Everything configurable about the control thread.
@@ -1404,6 +1406,7 @@ impl<'n, 'a> Control<'n, 'a> {
         // check every peer again: its certificate may not be valid with
         // the new CAs anymore, and its rules may have changed
         let unix = self.unix(now);
+        self.claims.recheck(&self.identity.anchors, unix);
         let peers: Vec<Ipv6Addr> = self.peers.keys().copied().collect();
         for peer in peers {
             let count = self.peers[&peer].tunnels.len();
@@ -1849,6 +1852,15 @@ impl<'n, 'a> Control<'n, 'a> {
         let session = self.sessions.get_mut(id).expect("checked");
         let endpoints: Vec<Endpoint> = session.transport.endpoints().collect();
         let allocator = &mut self.allocator;
+        // room for what we'll keep (about: a KEM's ciphertext is no larger
+        // than message 1, more or less), before the expensive part (the
+        // signature): `allocate` comes right before that
+        let budget = &self.budget;
+        let expected = data.len()
+            + 2 * (self.identity.certificate.as_bytes().len()
+                + self.identity.key.public_key().signature_len()
+                + data.len());
+        let mut full = false;
         let (claims, identity) = (&self.claims, &self.identity);
         let mut allocated = None;
         // through a relay, the initiator must be the sender the relay
@@ -1882,6 +1894,12 @@ impl<'n, 'a> Control<'n, 'a> {
                         fits(cert.tbs().address()) && trust_check(claims, identity, cert).is_ok()
                     },
                     || {
+                        // given back at once: nothing else takes it until
+                        // we know how much it is
+                        full = budget.try_charge(expected).is_none();
+                        if full {
+                            return None;
+                        }
                         let id = allocator.allocate()?;
                         allocated = Some(id);
                         Some(id.raw())
@@ -1898,6 +1916,11 @@ impl<'n, 'a> Control<'n, 'a> {
         };
         let (tunnel_id, address, message_2) = match result {
             Ok(answer) => answer,
+            Err(_) if full => {
+                self.handshake_counters.refuse("responder memory full");
+                self.sessions.remove(id);
+                return;
+            }
             Err(e) => {
                 // anyone can send message 1
                 crate::limited!(
@@ -2202,6 +2225,13 @@ impl<'n, 'a> Control<'n, 'a> {
         } = session.role
         {
             let retry_at = session.transport.started() + self.transport_config.give_up;
+            // whoever is at the other end (e.g. a reverse proxy) could have
+            // us start over as fast as it answers
+            if let Some(Endpoint::Stream(stream)) = bad
+                && let Some(stream) = self.streams.get_mut(&stream)
+            {
+                stream.not_before = Some(now + self.transport_config.give_up);
+            }
             if let Some(p) = self.peers.get_mut(&peer) {
                 p.initiating.retain(|h| h != id);
                 p.retry_at = Some(retry_at);
@@ -2261,6 +2291,14 @@ impl<'n, 'a> Control<'n, 'a> {
                     .any(|&p| self.connecting(p) || self.lookups.contains_key(&p))
             })
             .collect()
+    }
+
+    /// `peer`'s relays, as a lighthouse says, without us and itself: nothing
+    /// gets to it that way.
+    fn usable_relays(&self, peer: Ipv6Addr, relays: Vec<Ipv6Addr>) -> Vec<Ipv6Addr> {
+        let us = self.shared.our_overlay;
+        let relays = relays.into_iter().map(|r| self.resolve(r));
+        relays.filter(|&r| r != us && r != peer).collect()
     }
 
     fn need_tunnel(&mut self, addr: Ipv6Addr, now: Instant) {
@@ -2438,12 +2476,7 @@ impl<'n, 'a> Control<'n, 'a> {
                     || (same_place && (failed || !self.failed_paths.avoid(peer, a, now)))
             })
             .collect();
-        let us = self.shared.our_overlay;
-        let relays: Vec<Ipv6Addr> = relays
-            .into_iter()
-            .map(|r| self.resolve(r))
-            .filter(|&r| r != us && r != peer)
-            .collect();
+        let relays = self.usable_relays(peer, relays);
         let p = self.peers.entry(peer).or_default();
         p.addrs = addrs;
         p.relays = relays.clone();
@@ -2785,8 +2818,9 @@ impl<'n, 'a> Control<'n, 'a> {
             return None;
         }
         self.websocket_url(*peer)?;
-        if self.streams.values().any(|s| s.peer == *peer) {
-            return Some(session.transport.started());
+        if let Some(stream) = self.streams.values().find(|s| s.peer == *peer) {
+            let started = session.transport.started();
+            return Some(stream.not_before.map_or(started, |t| started.max(t)));
         }
         // a new connection: one per handshake time at most, until a tunnel
         // comes up (handshakes start over, e.g. with smaller fragments)
@@ -2876,7 +2910,12 @@ impl<'n, 'a> Control<'n, 'a> {
         {
             return None;
         }
-        self.streams.insert(id, OurStream { peer, name });
+        let stream = OurStream {
+            peer,
+            name,
+            not_before: None,
+        };
+        self.streams.insert(id, stream);
         self.peers.entry(peer).or_default().websocket_next =
             Some(now + self.transport_config.give_up);
         Some(id)
@@ -4681,7 +4720,7 @@ impl<'n, 'a> Control<'n, 'a> {
                 .get(&overlay)
                 .is_some_and(|p| p.probing.is_some())
             {
-                let relays: Vec<Ipv6Addr> = relays.iter().map(|&r| self.resolve(r)).collect();
+                let relays = self.usable_relays(overlay, relays);
                 let p = self.peers.get_mut(&overlay).unwrap();
                 if !relays.is_empty() {
                     p.relays = relays;

@@ -34,6 +34,9 @@ use crate::{
 
 struct Claim {
     id: Fingerprint,
+    /// The CA's, and the certificate's key's: for `recheck`.
+    issuer: Option<Fingerprint>,
+    key: Fingerprint,
     issued_at: u64,
     /// Unix seconds: when the certificate expires, and the claim with it.
     not_after: u64,
@@ -94,8 +97,11 @@ impl Claims {
         debug_assert!(self.allows(certificate, anchors));
         let tbs = certificate.tbs();
         let ours = rank(certificate, anchors);
+        let key = tbs.public_key.fingerprint();
         let claim = || Claim {
             id: *certificate.id(),
+            issuer: certificate.issuer().copied(),
+            key,
             issued_at: tbs.issued_at,
             not_after: tbs.not_after,
         };
@@ -123,6 +129,16 @@ impl Claims {
         self.by_address
             .retain(|_, claim| !superseded.contains(&claim.id));
         superseded
+    }
+
+    /// With other trust `anchors` (a reload): forget the claims of
+    /// certificates that aren't trusted anymore, e.g. blocked now, and what
+    /// they superseded. They'd keep the addresses' rightful owner out until
+    /// they expire, although nobody can use them.
+    pub fn recheck(&mut self, anchors: &TrustAnchors, now: u64) {
+        let trusted = |c: &Claim| anchors.still_trusts(&c.id, c.issuer.as_ref(), &c.key, now);
+        self.by_address.retain(|_, claim| trusted(claim));
+        self.superseded.retain(|_, s| trusted(&s.by));
     }
 
     /// Forget what expired by `now` (Unix seconds).
@@ -234,6 +250,53 @@ mod tests {
         assert_eq!(claims.len(), (1, 0));
         claims.expire(1201);
         assert_eq!(claims.len(), (0, 0));
+    }
+
+    /// Blocking a certificate, or its key, or removing its CA, gives its
+    /// addresses back.
+    #[test]
+    fn claims_end_with_the_trust() {
+        use crate::controlplane::cert::{Blocklist, TrustAnchor};
+        let (ca, other_ca) = (SigningKey::generate(), SigningKey::generate());
+        let anchors = |cas: &[&SigningKey]| {
+            TrustAnchors::new(cas.iter().map(|ca| TrustAnchor {
+                public_key: ca.public_key().clone(),
+                name: None,
+                not_after: None,
+            }))
+        };
+        let both = anchors(&[&ca, &other_ca]);
+        let old = cert(&ca, &["fd00::1/64"], 100);
+        let thief = cert(&other_ca, &["fd00::1/64"], 200);
+        let certificates = Blocklist {
+            certificates: [*thief.id()].into(),
+            ..Blocklist::default()
+        };
+        let keys = Blocklist {
+            keys: [thief.tbs().public_key.fingerprint()].into(),
+            ..Blocklist::default()
+        };
+        for now_trusted in [
+            anchors(&[&ca]),
+            anchors(&[&ca, &other_ca]).with_blocklist(certificates),
+            anchors(&[&ca, &other_ca]).with_blocklist(keys),
+        ] {
+            let mut claims = Claims::default();
+            claims.claim(&old, &both);
+            claims.claim(&thief, &both);
+            // the same anchors change nothing
+            claims.recheck(&both, 300);
+            assert!(!claims.allows(&old, &both));
+            claims.recheck(&now_trusted, 300);
+            assert!(claims.allows(&old, &now_trusted));
+            assert_eq!(claims.len(), (0, 0));
+        }
+        // pinned, it needs no CA
+        let pinned = anchors(&[&ca]).with_pinned([*thief.id()]);
+        let mut claims = Claims::default();
+        claims.claim(&thief, &both);
+        claims.recheck(&pinned, 300);
+        assert!(!claims.allows(&old, &pinned));
     }
 
     #[test]
