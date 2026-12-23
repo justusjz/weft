@@ -1,0 +1,20 @@
+# Temporary: only the desktop app's tests, on a branch of their own.
+name: Desktop
+on:
+  push:
+    branches: ["claude/desktop-ci-linux"]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with: {toolchain: stable}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: cargo build --release --locked && WEFT_WEB=0 cargo build --release --locked --features server --bin weft-server
+      - run: LIMIT=400 .github/scripts/annotate-failure.sh sudo scripts/e2e/service.sh target/release/weft
