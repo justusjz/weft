@@ -1,0 +1,19 @@
+# Temporary: only the desktop app's tests, on a branch of their own.
+name: Desktop
+on:
+  push:
+    branches: ["claude/desktop-ci-bsd"]
+permissions:
+  contents: read
+jobs:
+  freebsd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env: {FREEBSD_VM_VERSION: "15.1"}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - run: .github/scripts/setup-qemu.sh
+      - run: scripts/freebsd-vm.sh start && scripts/freebsd-vm.sh setup && scripts/freebsd-vm.sh sync
+      - run: .github/scripts/annotate-failure.sh scripts/freebsd-vm.sh ssh 'cd weft && cargo build --locked --release'
+      - run: LIMIT=400 .github/scripts/annotate-failure.sh scripts/freebsd-vm.sh ssh 'cd weft && python3 -I scripts/e2e/service_system.py target/release/weft'
