@@ -6,7 +6,6 @@
 
 use std::{
     io,
-    net::{IpAddr, SocketAddr},
     path::Path,
     process::ExitStatus,
     sync::atomic::{AtomicBool, Ordering},
@@ -16,9 +15,7 @@ use std::{
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 
-use super::{
-    Link, Loaded, MAX_TO_PARENT, Requester, SocketKind, Start, ToNode, ToParent, TunInfo, tcp_ports,
-};
+use super::{Link, Loaded, MAX_TO_PARENT, Start, ToNode, ToParent, TunInfo};
 use crate::{
     dataplane::{udp::bind_sockets, websocket},
     enroll::{message::SignedBundle, state},
@@ -33,7 +30,6 @@ use crate::{
         process::{Child, Killer, spawn_node},
         signals::{Signal, Signals},
     },
-    util::prefix::PrefixSet,
 };
 
 /// How long the parent waits for the node to apply a reload.
@@ -204,7 +200,6 @@ pub fn run(config_path: &Path) -> io::Result<()> {
 
     let stopping = AtomicBool::new(false);
     let removed = AtomicBool::new(false);
-    let gateway = &Gateway::new(&config);
     let signals_handle = signals.handle();
     let (reloads_tx, reloads) = bounded::<Asked>(4);
     let (replies_tx, replies) = bounded::<Result<(), String>>(1);
@@ -256,7 +251,6 @@ pub fn run(config_path: &Path) -> io::Result<()> {
                                     link,
                                     &replies,
                                     &device,
-                                    gateway,
                                     &mut system_dns,
                                 ),
                                 Err(RecvTimeoutError::Timeout) => Ok(()),
@@ -280,15 +274,12 @@ pub fn run(config_path: &Path) -> io::Result<()> {
                     })
             });
         let enrollment = config.enrollment.as_deref();
-        let ports = tcp_ports(&config);
         let result = spawned.and_then(|_| {
             serve(
                 link,
                 &reloads_tx,
                 &replies_tx,
                 enrollment,
-                &ports,
-                gateway,
                 stopping,
                 &removed,
             )
@@ -373,8 +364,6 @@ fn serve(
     reloads: &Sender<Asked>,
     replies: &Sender<Result<(), String>>,
     enrollment: Option<&Path>,
-    ports: &[u16],
-    gateway: &Gateway,
     stopping: &AtomicBool,
     removed: &AtomicBool,
 ) -> io::Result<()> {
@@ -412,137 +401,8 @@ fn serve(
                     let _ = reloads.try_send(Asked::Enrollment);
                 }
             }
-            ToParent::Connect {
-                requester,
-                id,
-                addr,
-            } => connect_for(link, ports, requester, id, addr)?,
-            ToParent::Open { id, kind, addr } => gateway.open(link, id, kind, addr)?,
         }
     }
-}
-
-/// The networks the node's gateway proxy may reach (see `node::gateway`):
-/// those it serves, with `gateway_proxy` at the start (which only takes
-/// effect on a restart), as the configuration has them since the last
-/// reload.
-pub struct Gateway {
-    on: bool,
-    served: arc_swap::ArcSwap<PrefixSet>,
-}
-
-impl Gateway {
-    pub fn new(config: &crate::node::config::Config) -> Gateway {
-        Gateway {
-            on: config.uses_gateway_proxy(),
-            served: arc_swap::ArcSwap::from_pointee(config.rules().served()),
-        }
-    }
-
-    fn reload(&self, config: &crate::node::config::Config) {
-        self.served.store(config.rules().served().into());
-    }
-
-    /// Open a socket for the node's proxy, and send it over. Only to the
-    /// networks it serves, and never to this machine's loopback (which a
-    /// default route covers): the node may be compromised.
-    fn open(&self, link: &Link, id: u64, kind: SocketKind, addr: SocketAddr) -> io::Result<()> {
-        let socket = if self.on && Gateway::allowed(&self.served.load(), addr.ip()) {
-            open_socket(kind, addr)
-        } else {
-            crate::limited!(
-                log::Level::Warn,
-                addr:% = addr;
-                "the node asked for a socket outside the networks its gateway proxy serves, \
-                 refused"
-            );
-            Err(io::Error::other(format!("{} isn't served", addr.ip())))
-        };
-        let (result, fds) = match &socket {
-            Ok(socket) => (Ok(()), vec![channel::borrow(socket)]),
-            Err(e) => (Err(e.to_string()), Vec::new()),
-        };
-        link.send(&ToNode::Opened { id, result }, &fds)
-    }
-
-    /// Whether the proxy may reach `ip`: in a served network, a single
-    /// host's, not loopback or unspecified, and no IPv4 address within an
-    /// IPv6 one (a dual-stack socket reaches the IPv4 address).
-    fn allowed(served: &PrefixSet, ip: IpAddr) -> bool {
-        // ::ffff:a.b.c.d and the old ::a.b.c.d (::1 and :: too)
-        let embedded = matches!(ip, IpAddr::V6(v6) if v6.to_ipv4().is_some());
-        !embedded && !ip.is_loopback() && !ip.is_unspecified() && served.contains_unicast(ip)
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn open_socket(kind: SocketKind, addr: SocketAddr) -> io::Result<std::os::fd::OwnedFd> {
-    crate::node::gateway::open(kind, addr)
-}
-
-/// The gateway proxy runs on Linux only.
-#[cfg(not(target_os = "linux"))]
-fn open_socket(
-    _kind: SocketKind,
-    _addr: SocketAddr,
-) -> io::Result<crate::sys::channel::OwnedHandle> {
-    Err(io::Error::other("not supported on this system"))
-}
-
-/// Open a TCP connection for the node (see `ToParent::Connect`), and send
-/// it the socket, still connecting: we don't wait for it, the node does.
-/// Only to `ports`: the node may be compromised.
-fn connect_for(
-    link: &Link,
-    ports: &[u16],
-    requester: Requester,
-    id: u64,
-    addr: SocketAddr,
-) -> io::Result<()> {
-    let socket = if ports.contains(&addr.port()) {
-        connect(addr)
-    } else {
-        crate::limited!(
-            log::Level::Warn,
-            addr:% = addr;
-            "the node asked for a TCP connection to a port it doesn't use, refused"
-        );
-        Err(io::Error::other(format!(
-            "port {} isn't allowed",
-            addr.port()
-        )))
-    };
-    let (result, fds) = match &socket {
-        Ok(socket) => (Ok(()), vec![channel::borrow_socket(socket)]),
-        Err(e) => (Err(e.to_string()), Vec::new()),
-    };
-    let answer = ToNode::Connected {
-        requester,
-        id,
-        result,
-    };
-    link.send(&answer, &fds)
-}
-
-/// A non-blocking TCP connection to `addr`, under way.
-#[cfg(unix)]
-fn connect(addr: SocketAddr) -> io::Result<std::net::TcpStream> {
-    use socket2::{Domain, Protocol, Socket, Type};
-    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
-    socket.set_nonblocking(true)?;
-    match socket.connect(&addr.into()) {
-        Ok(()) => {}
-        Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-        Err(e) => return Err(e),
-    }
-    Ok(socket.into())
-}
-
-/// The node connects itself on Windows (see `node::connector`).
-#[cfg(not(unix))]
-fn connect(_addr: SocketAddr) -> io::Result<std::net::TcpStream> {
-    Err(io::Error::other("not supported on this system"))
 }
 
 /// Store what an enrolled node's thread sends (a bundle checked again: the
@@ -618,7 +478,6 @@ fn wait_for_certificate(config: &crate::node::config::Config, loaded: Loaded) ->
     let stopping = AtomicBool::new(false);
     let signals_handle = signals.handle();
     let enrollment = config.enrollment.as_deref();
-    let ports = tcp_ports(config);
     let (gone_tx, gone) = bounded::<()>(0);
     let killer = child.killer();
     let result = thread::scope(|scope| {
@@ -638,7 +497,7 @@ fn wait_for_certificate(config: &crate::node::config::Config, loaded: Loaded) ->
                         }
                     }
                 });
-        let result = spawned.and_then(|_| serve_waiting(link, enrollment, &ports));
+        let result = spawned.and_then(|_| serve_waiting(link, enrollment));
         link.close();
         signals_handle.close();
         drop(gone_tx);
@@ -662,7 +521,7 @@ fn wait_for_certificate(config: &crate::node::config::Config, loaded: Loaded) ->
 
 /// The waiting node's messages, until a valid certificate is stored (then
 /// it's told to stop), the device was removed, or the node is gone.
-fn serve_waiting(link: &Link, enrollment: Option<&Path>, ports: &[u16]) -> io::Result<Waited> {
+fn serve_waiting(link: &Link, enrollment: Option<&Path>) -> io::Result<Waited> {
     loop {
         let Some((message, fds)) = link.recv::<ToParent>(MAX_TO_PARENT)? else {
             return Ok(Waited::Gone);
@@ -674,7 +533,7 @@ fn serve_waiting(link: &Link, enrollment: Option<&Path>, ports: &[u16]) -> io::R
             ToParent::ReloadRequest => {
                 link.send(&ToNode::ReloadAnswer(Err(crate::node::WAITING.into())), &[])?
             }
-            ToParent::Started | ToParent::Reloaded(_) | ToParent::Open { .. } => {
+            ToParent::Started | ToParent::Reloaded(_) => {
                 return Err(io::Error::other(
                     "a message the node can't send while waiting",
                 ));
@@ -693,11 +552,6 @@ fn serve_waiting(link: &Link, enrollment: Option<&Path>, ports: &[u16]) -> io::R
                 link.send(&ToNode::Stop, &[])?;
                 return Ok(waited);
             }
-            ToParent::Connect {
-                requester,
-                id,
-                addr,
-            } => connect_for(link, ports, requester, id, addr)?,
         }
     }
 }
@@ -709,7 +563,6 @@ fn reload(
     link: &Link,
     replies: &Receiver<Result<(), String>>,
     device: &DeviceSettings,
-    gateway: &Gateway,
     system_dns: &mut SystemDns,
 ) -> Result<(), String> {
     let (loaded, config) = Loaded::read(config_path, |_| Ok(())).map_err(|e| e.to_string())?;
@@ -724,7 +577,6 @@ fn reload(
     device
         .apply(DeviceSettings::of(&config))
         .map_err(|e| e.to_string())?;
-    gateway.reload(&config);
     logging::set_level(config.log_level);
     system_dns
         .apply(system_dns.wanted(&config))
@@ -743,120 +595,4 @@ fn wait(child: &mut Child, kill: bool) -> io::Result<ExitStatus> {
         let _ = child.kill();
     }
     child.wait()
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use crate::node::privsep::MAX_TO_NODE;
-
-    /// The parent connects for the node, to its ports only, and hands over
-    /// the socket while it's connecting.
-    #[test]
-    fn connects_for_the_node_to_its_ports_only() {
-        let (parent, node) = Channel::test_pair();
-        let (parent, node) = (Link::new(parent), Link::new(node));
-        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = server.local_addr().unwrap();
-        connect_for(&parent, &[addr.port()], Requester::WebSocket, 5, addr).unwrap();
-        let (answer, fds) = node.recv::<ToNode>(MAX_TO_NODE).unwrap().unwrap();
-        assert!(matches!(
-            answer,
-            ToNode::Connected {
-                requester: Requester::WebSocket,
-                id: 5,
-                result: Ok(())
-            }
-        ));
-        let [fd] = <[_; 1]>::try_from(fds).unwrap();
-        let stream = channel::tcp_stream(fd);
-        let (accepted, _) = server.accept().unwrap();
-        assert_eq!(accepted.peer_addr().unwrap(), stream.local_addr().unwrap());
-        // another port: refused, without a socket
-        let other: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        connect_for(&parent, &[addr.port()], Requester::Enrollment, 6, other).unwrap();
-        let (answer, fds) = node.recv::<ToNode>(MAX_TO_NODE).unwrap().unwrap();
-        assert!(fds.is_empty());
-        assert!(matches!(
-            answer,
-            ToNode::Connected {
-                requester: Requester::Enrollment,
-                id: 6,
-                result: Err(_)
-            }
-        ));
-    }
-    /// The parent opens the gateway proxy's sockets only to the networks
-    /// the node serves, and only with gateway_proxy.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn opens_sockets_for_the_gateway_proxy_into_served_networks_only() {
-        let (parent, node) = Channel::test_pair();
-        let (parent, node) = (Link::new(parent), Link::new(node));
-        let config = |text: &str| {
-            crate::node::config::Config::parse(&format!(
-                "listen = \"[::]:4242\"\ncertificate = \"c\"\nkey = \"k\"\nca = [\"ca\"]\n{text}\n\
-                 [[inbound]]\nproto = \"any\"\nlocal_cidrs = [\"192.0.2.0/24\", \"127.0.0.0/8\"]\n"
-            ))
-            .unwrap()
-        };
-        let opened = |id| match node.recv::<ToNode>(MAX_TO_NODE).unwrap().unwrap() {
-            (ToNode::Opened { id: got, result }, fds) => {
-                assert_eq!(got, id);
-                assert_eq!(fds.len(), usize::from(result.is_ok()));
-                result
-            }
-            _ => panic!("not Opened"),
-        };
-        // a UDP socket connects without asking the network: only a system
-        // without any route to 192.0.2.0/24 refuses it
-        let gateway = Gateway::new(&config("gateway_proxy = true"));
-        let addr: SocketAddr = "192.0.2.1:9".parse().unwrap();
-        gateway.open(&parent, 1, SocketKind::Udp, addr).unwrap();
-        if let Err(e) = opened(1) {
-            assert!(e.contains("unreachable"), "{e}");
-        }
-        // outside the served networks, to loopback though served, or
-        // without gateway_proxy: refused
-        for (gateway, to) in [
-            (&gateway, "10.0.0.1:53".parse().unwrap()),
-            (&gateway, "127.0.0.1:53".parse().unwrap()),
-            (&Gateway::new(&config("")), addr),
-        ] {
-            gateway.open(&parent, 2, SocketKind::Tcp, to).unwrap();
-            assert!(opened(2).is_err(), "{to}");
-        }
-        // the served networks follow reloads
-        let none = "listen = \"[::]:4242\"\ncertificate = \"c\"\nkey = \"k\"\nca = [\"ca\"]";
-        gateway.reload(&crate::node::config::Config::parse(none).unwrap());
-        gateway.open(&parent, 3, SocketKind::Udp, addr).unwrap();
-        assert!(opened(3).is_err());
-    }
-
-    #[test]
-    fn the_gateway_proxy_never_reaches_loopback() {
-        let served = PrefixSet::new(["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()]);
-        let allowed = |ip: &str| Gateway::allowed(&served, ip.parse().unwrap());
-        for ip in ["192.0.2.1", "2001:db8::1", "fd00::1", "10.1.2.3"] {
-            assert!(allowed(ip), "{ip}");
-        }
-        for ip in [
-            "127.0.0.1",
-            "127.1.2.3",
-            "0.0.0.0",
-            "::1",
-            "::",
-            "::ffff:127.0.0.1",
-            "::ffff:192.0.2.1",
-            "::127.0.0.1",
-            "224.0.0.1",
-            "255.255.255.255",
-            "ff02::1",
-        ] {
-            assert!(!allowed(ip), "{ip}");
-        }
-        let narrow = PrefixSet::new(["192.168.1.0/24".parse().unwrap()]);
-        assert!(Gateway::allowed(&narrow, "192.168.1.7".parse().unwrap()));
-        assert!(!Gateway::allowed(&narrow, "192.168.2.7".parse().unwrap()));
-    }
 }

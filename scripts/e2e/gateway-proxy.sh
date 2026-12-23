@@ -4,7 +4,7 @@
 # through Weft's own proxy. B doesn't forward (ip_forward stays off), and H
 # has no route back to the overlay: only the proxy, whose connections come
 # from B's own address in H's network, gets through. TCP, UDP and pings,
-# with B in its sandbox (the parent opens the proxy's sockets). Needs no
+# with B in its sandbox. Needs no
 # root, only user namespaces:
 #
 #   cargo build --release

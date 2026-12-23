@@ -34,8 +34,9 @@ const PROFILE: &str = r#"
 (deny default)
 ; datagrams to and from peers and DNS servers, on the sockets the node
 ; has (the parent's, and the DNS client's from before the sandbox), and
-; the WebSocket connections the parent connects for it: IP only, so that
-; no Unix socket of another program (a local daemon's) can be reached
+; the TCP connections it opens (to WebSocket URLs, the enrollment server
+; and DNS servers): IP only, so that no Unix socket of another program (a
+; local daemon's) can be reached
 (allow network-outbound (remote ip "*:*"))
 (allow network-inbound (local ip "*:*"))
 ; the C library and Rust's standard library read a few (e.g. the CPU
@@ -140,8 +141,7 @@ mod tests {
         // a socket from before, as the node has from the parent
         let before = UdpSocket::bind("127.0.0.1:0").unwrap();
         let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
-        // the channel to the parent, and a TCP connection the parent
-        // connected (both from before)
+        // the channel to the parent, and a TCP connection, both from before
         let (mut channel, mut parent) = UnixStream::pair().unwrap();
         let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut tcp = TcpStream::connect(tcp_listener.local_addr().unwrap()).unwrap();
@@ -161,6 +161,17 @@ mod tests {
         tcp_peer.read_exact(&mut [0u8; 2]).unwrap();
         tcp_peer.write_all(b"sw").unwrap();
         tcp.read_exact(&mut [0u8; 2]).unwrap();
+        // and a new connection, opened inside
+        let timeout = std::time::Duration::from_secs(5);
+        let mut opened =
+            TcpStream::connect_timeout(&tcp_listener.local_addr().unwrap(), timeout).unwrap();
+        opened.set_nodelay(true).unwrap();
+        opened.set_read_timeout(Some(timeout)).unwrap();
+        let (mut accepted, _) = tcp_listener.accept().unwrap();
+        opened.write_all(b"new").unwrap();
+        accepted.read_exact(&mut [0u8; 3]).unwrap();
+        accepted.write_all(b"wen").unwrap();
+        opened.read_exact(&mut [0u8; 3]).unwrap();
         // but no other program's Unix socket
         assert!(
             UnixStream::connect(&path).is_err(),

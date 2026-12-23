@@ -264,11 +264,6 @@ impl Agent {
         Agent::new_at(enrolled, now())
     }
 
-    /// The enrollment server's host (an IPv6 address in brackets) and port.
-    pub fn server(&self) -> Option<(String, u16)> {
-        crate::enroll::message::server_host_port(&self.bundle.bundle().server)
-    }
-
     /// For the answers to `Request::Status` (see `SignIn`).
     pub fn sign_in(&self) -> SignIn {
         self.sign_in.clone()

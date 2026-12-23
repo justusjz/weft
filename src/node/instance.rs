@@ -43,7 +43,6 @@ use crate::{
     },
     node::config::Config,
     util::{
-        connector::{Connected, Connector},
         prefix::{Prefix, PrefixSet},
         stop::Stop,
     },
@@ -179,8 +178,6 @@ pub struct Prepared {
     /// connections (see `resolver::Own`).
     usual_servers: Option<Vec<SocketAddr>>,
     new_servers: (Sender<Vec<SocketAddr>>, Receiver<Vec<SocketAddr>>),
-    resolver_connector: Connector,
-    resolver_connected: (Sender<Connected>, Receiver<Connected>),
     /// New zones for the resolver, on a reload (see `Node::reload`).
     zones: (Sender<resolver::Zones>, Receiver<resolver::Zones>),
     /// Requests for the resolver's status (see `Node::status`).
@@ -208,25 +205,10 @@ pub struct Prepared {
     /// limit of open descriptors (read here, before the sandbox).
     websocket_max_connections: usize,
     doorbell: Option<Arc<Doorbell>>,
-    /// Who opens the WebSocket thread's connections (see
-    /// `util::connector`), and where the answers arrive if someone else
-    /// does.
-    connector: Connector,
-    connected: Option<Receiver<Connected>>,
-    /// With `gateway_proxy`: the proxy's parts, made here (its doorbell is
-    /// a socket pair, which the sandbox doesn't allow later).
+    /// With `gateway_proxy`: the proxy's doorbell, made here (it's a socket
+    /// pair, which the sandbox doesn't allow later).
     #[cfg(target_os = "linux")]
-    gateway: Option<GatewayParts>,
-}
-
-/// The gateway proxy's doorbell, who opens its sockets, and where the
-/// answers arrive (see `node::gateway`).
-#[cfg(target_os = "linux")]
-struct GatewayParts {
-    doorbell: Arc<Doorbell>,
-    answers: crate::node::gateway::Answers,
-    answers_rx: Receiver<(u64, io::Result<std::os::fd::OwnedFd>)>,
-    open: crate::node::gateway::Open,
+    gateway: Option<Arc<Doorbell>>,
 }
 
 impl Prepared {
@@ -315,21 +297,12 @@ impl Prepared {
             .transpose()?
             .map(Arc::new);
         #[cfg(target_os = "linux")]
-        let gateway = match config.uses_gateway_proxy() {
-            true => {
-                let doorbell = Arc::new(Doorbell::new()?);
-                let (answers, answers_rx) = crate::node::gateway::Answers::new(doorbell.clone());
-                Some(GatewayParts {
-                    doorbell,
-                    open: crate::node::gateway::direct(answers.clone()),
-                    answers,
-                    answers_rx,
-                })
-            }
-            false => None,
-        };
-        // the proxy's sockets come out of the same descriptors (running out
-        // would also lose a socket the parent sends, and stop the node)
+        let gateway = config
+            .uses_gateway_proxy()
+            .then(Doorbell::new)
+            .transpose()?
+            .map(Arc::new);
+        // the proxy's sockets come out of the same descriptors
         #[cfg(target_os = "linux")]
         let proxy_descriptors = match config.uses_gateway_proxy() {
             true => crate::node::gateway::MAX_SOCKETS as u64,
@@ -405,8 +378,6 @@ impl Prepared {
             upstream: (!resolver.is_empty()).then(resolver::upstream),
             usual_servers,
             new_servers: bounded(resolver::ZONES_QUEUE),
-            resolver_connector: Connector::Direct,
-            resolver_connected: bounded(resolver::MAX_WAITING),
             zones: bounded(resolver::ZONES_QUEUE),
             dns_status: bounded(1),
             zone_sockets,
@@ -420,32 +391,9 @@ impl Prepared {
             websocket_listener,
             websocket_max_connections,
             doorbell,
-            connector: Connector::Direct,
-            connected: None,
             #[cfg(target_os = "linux")]
             gateway,
         })
-    }
-
-    /// Have `connector` open the WebSocket thread's connections (the
-    /// parent's, in the sandbox): see `Node::connected` for its answers.
-    pub fn set_connector(&mut self, connector: Connector) {
-        self.connector = connector;
-    }
-
-    /// Have `connector` open the DNS resolver's TCP connections: see
-    /// `Node::resolver_connected` for its answers.
-    pub fn set_resolver_connector(&mut self, connector: Connector) {
-        self.resolver_connector = connector;
-    }
-
-    /// Have `open` open the gateway proxy's sockets (the parent's, in the
-    /// sandbox): see `Node::gateway_opened` for its answers.
-    #[cfg(target_os = "linux")]
-    pub fn set_gateway_open(&mut self, open: crate::node::gateway::Open) {
-        if let Some(gateway) = &mut self.gateway {
-            gateway.open = open;
-        }
     }
 
     /// The UDP port the node listens on.
@@ -471,7 +419,7 @@ impl Prepared {
     /// Start the node's threads. They run in a thread of the node's own,
     /// which owns what they share; errors after this point are returned
     /// by `Node::wait`.
-    pub fn start(mut self) -> io::Result<Node> {
+    pub fn start(self) -> io::Result<Node> {
         let tbs = self.identity.certificate.tbs();
         let addresses = tbs.addresses.clone();
         log::info!(
@@ -489,26 +437,11 @@ impl Prepared {
         }
         let (commands_tx, commands_rx) = bounded(1);
         let (events_tx, events_rx) = bounded(16);
-        let websocket_connected = match (&self.connector, &self.doorbell) {
-            (Connector::Broker(_), Some(doorbell)) => {
-                let (tx, rx) = bounded(CONNECTED_CAPACITY);
-                self.connected = Some(rx);
-                Some(WebSocketConnected {
-                    tx,
-                    doorbell: doorbell.clone(),
-                })
-            }
-            _ => None,
-        };
         let node = Node {
-            #[cfg(target_os = "linux")]
-            gateway_answers: self.gateway.as_ref().map(|g| g.answers.clone()),
             upstream: self.upstream.as_ref().map(|(_, upstream)| upstream.clone()),
             zones: self.upstream.is_some().then(|| self.zones.0.clone()),
             new_servers: self.new_servers.0.clone(),
-            resolver_connected: self.resolver_connected.0.clone(),
             dns_status: self.upstream.is_some().then(|| self.dns_status.0.clone()),
-            websocket_connected,
             config: self.config.clone(),
             fixed_device: self.fixed_device,
             addresses,
@@ -547,8 +480,6 @@ impl Prepared {
             upstream,
             usual_servers,
             new_servers: (_, new_servers),
-            resolver_connector,
-            resolver_connected: (_, resolver_connected),
             zones: (_, new_zones),
             dns_status: (_, dns_status),
             zone_sockets,
@@ -558,8 +489,6 @@ impl Prepared {
             websocket_listener,
             websocket_max_connections,
             doorbell,
-            connector,
-            connected,
             #[cfg(target_os = "linux")]
             gateway,
             ..
@@ -639,9 +568,9 @@ impl Prepared {
         // gateway proxy
         let (gateway_tx, gateway_rx) = bounded::<Vec<u8>>(crate::dataplane::gateway::QUEUE);
         #[cfg(target_os = "linux")]
-        let gateway_tap = gateway
-            .as_ref()
-            .map(|g| crate::dataplane::gateway::GatewayTap::new(gateway_tx, g.doorbell.clone()));
+        let gateway_tap = gateway.as_ref().map(|doorbell| {
+            crate::dataplane::gateway::GatewayTap::new(gateway_tx, doorbell.clone())
+        });
         #[cfg(not(target_os = "linux"))]
         let gateway_tap = {
             drop(gateway_tx);
@@ -877,8 +806,6 @@ impl Prepared {
                         work_txs.next().expect("a work queue per input"),
                         shared.control.clone(),
                         &stop,
-                        connector,
-                        connected,
                     )?;
                     websocket_stats = Some(io.shared_stats());
                     thread::Builder::new()
@@ -908,25 +835,19 @@ impl Prepared {
                 }
 
                 #[cfg(target_os = "linux")]
-                if let (Some(parts), Some(pipeline), Some(producer), Some(work)) = (
+                if let (Some(doorbell), Some(pipeline), Some(producer), Some(work)) = (
                     gateway,
                     gateway_pipeline.as_ref(),
                     gateway_producer,
                     gateway_work,
                 ) {
                     let injector = Injector::new(&recv_pool, pipeline, producer, work);
-                    let (stop, mtu) = (&stop, config.mtu);
+                    let (addressing, stop, mtu) = (&shared.addressing, &stop, config.mtu);
                     thread::Builder::new().name("gateway".into()).spawn_scoped(
                         scope,
                         move || {
                             crate::node::gateway::run(
-                                gateway_rx,
-                                &parts.doorbell,
-                                parts.open,
-                                parts.answers_rx,
-                                injector,
-                                mtu,
-                                stop,
+                                gateway_rx, &doorbell, addressing, injector, mtu, stop,
                             )
                         },
                     )?;
@@ -976,8 +897,6 @@ impl Prepared {
                     let own = resolver::Own {
                         servers: usual_servers,
                         new_servers,
-                        connector: resolver_connector,
-                        connected: resolver_connected,
                     };
                     thread::Builder::new()
                         .name("resolver".into())
@@ -1095,67 +1014,22 @@ pub struct Node {
     commands: Sender<Command>,
     events: Sender<Event>,
     thread: Mutex<Option<JoinHandle<io::Result<()>>>>,
-    /// Where the answers to the WebSocket thread's requests for
-    /// connections go (see `Prepared::set_connector`).
-    websocket_connected: Option<WebSocketConnected>,
-    /// Where the answers to the gateway proxy's requests for sockets go
-    /// (see `Prepared::set_gateway_open`).
-    #[cfg(target_os = "linux")]
-    gateway_answers: Option<crate::node::gateway::Answers>,
     upstream: Option<resolver::Upstream>,
     /// With `[dns] resolver`: where new zones go, on a reload.
     zones: Option<Sender<resolver::Zones>>,
-    /// Where the resolver learns of other DNS servers, and the answers to
-    /// its requests for connections go.
+    /// Where the resolver learns of other DNS servers.
     new_servers: Sender<Vec<SocketAddr>>,
-    resolver_connected: Sender<Connected>,
     /// With `[dns] resolver`: where requests for its status go.
     dns_status: Option<Sender<Sender<DnsStatus>>>,
 }
 
-/// The WebSocket thread's answers (see `Node::connected`), and its doorbell
-/// to wake it for them.
-struct WebSocketConnected {
-    tx: Sender<Connected>,
-    doorbell: Arc<Doorbell>,
-}
-
-/// Answers on their way to the WebSocket thread at most: it asks for one
-/// connection at a time per relay or lighthouse.
-const CONNECTED_CAPACITY: usize = 256;
-
 impl Node {
-    /// The answer to the WebSocket thread's request for connection `id`
-    /// (see `Prepared::set_connector`): the socket, still connecting.
-    pub fn connected(&self, id: u64, result: io::Result<std::net::TcpStream>) {
-        if let Some(connected) = &self.websocket_connected
-            && connected.tx.try_send((id, result)).is_ok()
-        {
-            connected.doorbell.ring();
-        }
-    }
-
-    /// The answer to the DNS resolver's request for connection `id` (see
-    /// `Prepared::set_resolver_connector`).
-    pub fn resolver_connected(&self, id: u64, result: io::Result<std::net::TcpStream>) {
-        let _ = self.resolver_connected.try_send((id, result));
-    }
-
     /// The system's networks have other DNS servers now: the resolver asks
     /// those for what the zones' servers don't know, unless `dns_servers`
     /// says which.
     pub fn usual_servers(&self, servers: Vec<SocketAddr>) {
         if self.config.dns_servers.is_empty() {
             let _ = self.new_servers.try_send(resolver::usual_servers(&servers));
-        }
-    }
-
-    /// The answer to the gateway proxy's request for socket `id` (see
-    /// `Prepared::set_gateway_open`).
-    #[cfg(target_os = "linux")]
-    pub fn gateway_opened(&self, id: u64, socket: io::Result<std::os::fd::OwnedFd>) {
-        if let Some(answers) = &self.gateway_answers {
-            answers.send(id, socket);
         }
     }
 
@@ -1251,14 +1125,11 @@ impl Node {
                 "gateway_proxy",
                 config.uses_gateway_proxy() != running.uses_gateway_proxy(),
             ),
-            // the parent connects for the node only to the ports it had at
-            // the start, and the WebSocket thread only starts if it had any
+            // the WebSocket thread only starts if it's needed at the start
+            // (and only then does the sandbox allow its sockets)
             (
-                "WebSocket URLs on other ports, or through another proxy",
-                !config
-                    .websocket_ports()
-                    .iter()
-                    .all(|port| running.websocket_ports().contains(port)),
+                "the first WebSocket URLs",
+                config.opens_websockets() && !running.uses_websocket(),
             ),
         ];
         for (name, changed) in restart {

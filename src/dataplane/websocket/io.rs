@@ -30,7 +30,7 @@ use std::{
 use arrayvec::ArrayVec;
 use aws_lc_rs::rand;
 use base64::Engine;
-use crossbeam_channel::{Receiver, Sender, TrySendError};
+use crossbeam_channel::{Sender, TrySendError};
 use socket2::{Domain, Protocol, Socket, Type};
 
 use super::{
@@ -51,7 +51,6 @@ use crate::{
     },
     sys::stream::{self as sys_stream, PollEntry},
     util::{
-        connector::{Connected, Connector},
         stop::Stop,
         websocket::{self, Decoder, Event, MAX_HEADER, MAX_MESSAGE, Role},
         work_queue,
@@ -196,12 +195,6 @@ impl Conn {
     }
 }
 
-/// A connection asked for (see `WebSocketIo::connect`), and when.
-struct Requested {
-    setup: Box<Setup>,
-    at: Instant,
-}
-
 /// Start a non-blocking TCP connection to `addr`.
 fn connect(addr: std::net::SocketAddr) -> io::Result<TcpStream> {
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
@@ -216,22 +209,12 @@ fn connect(addr: std::net::SocketAddr) -> io::Result<TcpStream> {
     Ok(TcpStream::from(socket))
 }
 
-/// Set up a connection's socket (ours, or one we were given).
+/// Set up a connection's socket.
 fn prepare(socket: TcpStream) -> io::Result<TcpStream> {
     socket.set_nonblocking(true)?;
     socket.set_nodelay(true)?;
     let _ = sys_stream::limit_unsent(&socket, KERNEL_UNSENT);
     Ok(socket)
-}
-
-/// Queue `datagram` as a frame for a connection that isn't open yet.
-/// Returns `false` if it doesn't fit.
-fn queue_early(queue: &mut Vec<u8>, datagram: &[u8], masks: &mut MaskKeys) -> bool {
-    if datagram.len() > MAX_MESSAGE || queue.len() + MAX_HEADER + datagram.len() > MAX_UNSENT {
-        return false;
-    }
-    websocket::encode_binary(queue, datagram, Some(masks.next()));
-    true
 }
 
 /// Masking keys for our frames, from the system's randomness a batch at a
@@ -273,12 +256,6 @@ pub struct WebSocketIo<'n, 'a> {
     /// Closed connections the control thread doesn't know about yet (see
     /// `report_closed`).
     unreported: VecDeque<StreamId>,
-    /// Who opens our connections (see `util::connector`), and where the
-    /// answers arrive if someone else does.
-    connector: Connector,
-    connected: Option<Receiver<Connected>>,
-    /// Connections asked for and not answered yet (see `connect`).
-    requested: HashMap<StreamId, Requested>,
     pub stats: WebSocketStats,
     /// Where `stats` are published, for `weft status`.
     shared_stats: Arc<SharedWebSocketStats>,
@@ -296,8 +273,6 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
         work: work_queue::Sender<Work<'n, 'a>>,
         control: Sender<ControlEvent>,
         stop: &'n Stop,
-        connector: Connector,
-        connected: Option<Receiver<Connected>>,
     ) -> io::Result<WebSocketIo<'n, 'a>> {
         if let Some(listener) = &listener {
             listener.socket.set_nonblocking(true)?;
@@ -321,9 +296,6 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
             pending: ArrayVec::new(),
             accept_paused: None,
             unreported: VecDeque::new(),
-            connector,
-            connected,
-            requested: HashMap::new(),
             stats: WebSocketStats::default(),
             shared_stats: Arc::default(),
         })
@@ -360,7 +332,7 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
             match command {
                 StreamCommand::Connect { id, target } => self.connect(id, target, now),
                 StreamCommand::Close { id } => {
-                    if self.conns.remove(&id).is_some() || self.requested.remove(&id).is_some() {
+                    if self.conns.remove(&id).is_some() {
                         self.closed(id, true);
                     }
                 }
@@ -374,14 +346,6 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
         while let Some(output) = self.streams.try_recv() {
             any = true;
             self.send_output(output, now);
-        }
-        while let Some((id, result)) = self.connected.as_ref().and_then(|c| c.try_recv().ok()) {
-            any = true;
-            // an answer for a connection that's gone closes its socket
-            if let Some(requested) = self.requested.remove(&StreamId(id)) {
-                let socket = result.and_then(prepare);
-                self.connecting(StreamId(id), requested.setup, socket, requested.at);
-            }
         }
         any
     }
@@ -502,9 +466,7 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
         }
     }
 
-    /// Open connection `id` to `target`: ourselves, or by asking the
-    /// connector (then it opens once the answer arrives, see
-    /// `take_queued`).
+    /// Open connection `id` to `target`.
     fn connect(&mut self, id: StreamId, target: Target, now: Instant) {
         let setup = Box::new(Setup {
             url: target.url,
@@ -512,39 +474,14 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
             key: client::new_key(),
             early: Vec::new(),
         });
-        match &self.connector {
-            Connector::Direct => {
-                let socket = connect(target.addr).and_then(prepare);
-                self.connecting(id, setup, socket, now);
-            }
-            Connector::Broker(ask) => {
-                if ask(id.0, target.addr).is_err() {
-                    self.stats.connect_failed += 1;
-                    self.closed(id, true);
-                    return;
-                }
-                self.requested.insert(id, Requested { setup, at: now });
-            }
-        }
-    }
-
-    /// Connection `id`, asked for at `at`, is under way on `socket` (or
-    /// failed to start).
-    fn connecting(
-        &mut self,
-        id: StreamId,
-        setup: Box<Setup>,
-        socket: io::Result<TcpStream>,
-        at: Instant,
-    ) {
-        let Ok(socket) = socket else {
+        let Ok(socket) = connect(target.addr).and_then(prepare) else {
             self.stats.connect_failed += 1;
             self.closed(id, true);
             return;
         };
         self.stats.connected += 1;
         self.conns
-            .insert(id, Conn::new(socket, true, State::Connecting(setup), at));
+            .insert(id, Conn::new(socket, true, State::Connecting(setup), now));
     }
 
     /// `conn` can take more (or finished connecting). Returns `false` if it
@@ -714,17 +651,6 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
             };
             let size = usize::from(group.segment_size).max(1);
             let datagrams = group.datagrams.chunks(size);
-            if let Some(requested) = self.requested.get_mut(&id) {
-                // not connecting yet: queued like while connecting
-                for datagram in datagrams {
-                    if !queue_early(&mut requested.setup.early, datagram, &mut self.masks) {
-                        self.stats.send_dropped += 1;
-                        continue;
-                    }
-                    self.stats.sent += 1;
-                }
-                continue;
-            }
             let Some(conn) = self.conns.get_mut(&id).filter(|c| !c.closing) else {
                 self.stats.send_dropped += datagrams.len() as u64;
                 continue;
@@ -788,18 +714,6 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
             if let Some(conn) = self.conns.remove(&id) {
                 self.keep(id, conn, false);
             }
-        }
-        // asked for, and never answered
-        let unanswered: Vec<StreamId> = self
-            .requested
-            .iter()
-            .filter(|(_, r)| now - r.at > SETUP_TIMEOUT)
-            .map(|(&id, _)| id)
-            .collect();
-        for id in unanswered {
-            self.requested.remove(&id);
-            self.stats.connect_failed += 1;
-            self.closed(id, true);
         }
     }
 

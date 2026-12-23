@@ -12,7 +12,6 @@
 use std::{
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpStream},
-    os::fd::OwnedFd,
     time::{Duration, Instant},
 };
 
@@ -23,9 +22,8 @@ use smoltcp::{
 };
 
 use super::{
-    Ids, Upstream,
+    Kind, Open,
     packet::{self, Syn},
-    tcp_stream,
 };
 use crate::node::resolver::stack::Packets;
 
@@ -58,8 +56,8 @@ struct Connection {
     syn: Option<(Vec<u8>, Syn)>,
     /// smoltcp's socket, once our connection is up.
     handle: Option<SocketHandle>,
-    upstream: Upstream<TcpStream>,
-    /// Since when we've asked for, or waited for, our own connection.
+    upstream: TcpStream,
+    /// Since when we've waited for our own connection.
     since: Instant,
     /// Whether our own connection is up.
     connected: bool,
@@ -111,16 +109,10 @@ impl Proxy {
         }
     }
 
-    /// Take a TCP packet from a peer (`syn`: if it opens a connection).
-    /// Returns the connection of our own to ask for, if it's a new one
-    /// (within the limits: otherwise smoltcp resets it).
-    pub fn input(
-        &mut self,
-        packet: Vec<u8>,
-        syn: Option<Syn>,
-        ids: &mut Ids,
-        now: Instant,
-    ) -> Option<(u64, SocketAddr)> {
+    /// Take a TCP packet from a peer (`syn`: if it opens a connection). A
+    /// new one gets a connection of our own from `open` (within the limits:
+    /// otherwise smoltcp resets it).
+    pub fn input(&mut self, packet: Vec<u8>, syn: Option<Syn>, open: Open, now: Instant) {
         if let Some(syn) = syn {
             if let Some(c) = self
                 .connections
@@ -130,7 +122,7 @@ impl Proxy {
                 // sent again while we connect: the latest counts
                 if c.syn.is_some() {
                     c.syn = Some((packet, syn));
-                    return None;
+                    return;
                 }
             } else if self.connections.len() < MAX_CONNECTIONS
                 && self
@@ -140,13 +132,20 @@ impl Proxy {
                     .count()
                     < PER_PEER
             {
-                let id = ids.next();
+                let upstream = match open(Kind::Tcp, syn.to) {
+                    Ok(fd) => TcpStream::from(fd),
+                    Err(e) => {
+                        report(syn.to, &e);
+                        self.resets.extend(packet::tcp_reset(&syn));
+                        return;
+                    }
+                };
                 self.connections.push(Connection {
                     from: syn.from,
                     to: syn.to,
                     syn: Some((packet, syn)),
                     handle: None,
-                    upstream: Upstream::Asked(id),
+                    upstream,
                     since: now,
                     connected: false,
                     to_upstream: Vec::new(),
@@ -156,11 +155,10 @@ impl Proxy {
                     closed: false,
                     refused: false,
                 });
-                return Some((id, syn.to));
+                return;
             }
         }
         self.ingress(packet);
-        None
     }
 
     /// Hand smoltcp a packet, right away: a socket listening for a SYN
@@ -173,37 +171,6 @@ impl Proxy {
             .poll_ingress_single(now, &mut self.device, &mut self.sockets)
             != PollIngressSingleResult::None
         {}
-    }
-
-    /// The answer for socket `id`, if it's ours; otherwise it's given back.
-    pub fn opened(&mut self, id: u64, socket: io::Result<OwnedFd>) -> Option<io::Result<OwnedFd>> {
-        let Some(c) = self
-            .connections
-            .iter_mut()
-            .find(|c| matches!(c.upstream, Upstream::Asked(asked) if asked == id))
-        else {
-            return Some(socket);
-        };
-        match socket {
-            Ok(fd) => c.upstream = Upstream::Open(tcp_stream(fd)),
-            Err(e) => {
-                report(c.to, &e);
-                fail(c, &mut self.sockets, &mut self.resets);
-            }
-        }
-        None
-    }
-
-    /// Asking for socket `id` failed.
-    pub fn failed(&mut self, id: u64) {
-        // (the caller said why)
-        if let Some(c) = self
-            .connections
-            .iter_mut()
-            .find(|c| matches!(c.upstream, Upstream::Asked(asked) if asked == id))
-        {
-            fail(c, &mut self.sockets, &mut self.resets);
-        }
     }
 
     /// Pass data on both ways, end what has ended, and put what smoltcp
@@ -257,12 +224,9 @@ impl Proxy {
     /// Our connections to wait for.
     pub fn entries<'a>(&'a self, entries: &mut Vec<crate::sys::stream::PollEntry<'a>>) {
         for c in &self.connections {
-            let Some(stream) = c.upstream.socket() else {
-                continue;
-            };
             let read = c.connected && !c.upstream_eof && c.from_upstream.len() < CHUNK;
             let write = !c.connected || !c.to_upstream.is_empty();
-            entries.push(crate::sys::stream::entry(stream, read, write));
+            entries.push(crate::sys::stream::entry(&c.upstream, read, write));
         }
     }
 
@@ -270,17 +234,9 @@ impl Proxy {
     /// order.
     pub fn ready(&mut self, ready: &[(bool, bool)], now: Instant) {
         let mut started = Vec::new();
-        let open = self
-            .connections
-            .iter_mut()
-            .enumerate()
-            .filter(|(_, c)| c.upstream.socket().is_some());
-        for ((i, c), &(readable, writable)) in open.zip(ready) {
+        for ((i, c), &(readable, writable)) in self.connections.iter_mut().enumerate().zip(ready) {
             if writable && !c.connected {
-                let Upstream::Open(stream) = &c.upstream else {
-                    continue;
-                };
-                match stream.take_error() {
+                match c.upstream.take_error() {
                     Ok(None) => {
                         c.connected = true;
                         c.since = now;
@@ -293,9 +249,10 @@ impl Proxy {
                 }
                 continue;
             }
-            let (Some(handle), Upstream::Open(stream)) = (c.handle, &mut c.upstream) else {
+            let Some(handle) = c.handle else {
                 continue;
             };
+            let stream = &mut c.upstream;
             let socket = self.sockets.get_mut::<tcp::Socket>(handle);
             if readable && read(&mut c.from_upstream, &mut c.upstream_eof, stream).is_err() {
                 socket.abort();
@@ -383,9 +340,10 @@ fn pump(c: &mut Connection, sockets: &mut SocketSet, resets: &mut Vec<Vec<u8>>, 
         }
         return;
     }
-    let (Some(handle), Upstream::Open(stream)) = (c.handle, &mut c.upstream) else {
+    let Some(handle) = c.handle else {
         return;
     };
+    let stream = &mut c.upstream;
     let socket = sockets.get_mut::<tcp::Socket>(handle);
     if !socket.is_open() {
         return;

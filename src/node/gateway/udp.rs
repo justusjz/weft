@@ -9,15 +9,13 @@
 //! go back with the peer's.
 
 use std::{
-    collections::VecDeque,
     io,
     net::{IpAddr, SocketAddr, UdpSocket},
-    os::fd::OwnedFd,
     time::{Duration, Instant},
 };
 
 use super::{
-    Ids, Upstream, datagram_socket,
+    Kind, Open,
     packet::{self, Datagram, Echo},
 };
 use crate::sys::stream::{PollEntry, entry};
@@ -28,8 +26,6 @@ pub const PER_PEER: usize = 128;
 /// How long a UDP flow lives without datagrams either way, and a ping flow.
 const UDP_IDLE: Duration = Duration::from_secs(60);
 const PING_IDLE: Duration = Duration::from_secs(10);
-/// Datagrams waiting for a flow's socket at most.
-const WAITING: usize = 16;
 /// Datagrams read from a socket per wakeup at most.
 const READS: usize = 64;
 
@@ -57,10 +53,7 @@ impl Key {
 
 struct Flow {
     key: Key,
-    upstream: Upstream<UdpSocket>,
-    /// What to send once the socket is there (pings: as the socket takes
-    /// them).
-    waiting: VecDeque<Vec<u8>>,
+    upstream: UdpSocket,
     last: Instant,
 }
 
@@ -77,111 +70,61 @@ impl Proxy {
         }
     }
 
-    /// A datagram from a peer. Returns the socket to ask for, if it starts
-    /// a flow.
-    pub fn input(
-        &mut self,
-        datagram: &Datagram,
-        ids: &mut Ids,
-        now: Instant,
-    ) -> Option<(u64, SocketAddr)> {
+    /// A datagram from a peer. If it starts a flow, that gets its socket
+    /// from `open`.
+    pub fn input(&mut self, datagram: &Datagram, open: Open, now: Instant) {
         let key = Key::Udp {
             from: datagram.from,
             to: datagram.to,
         };
-        self.send(key, datagram.payload.to_vec(), datagram.to, ids, now)
+        self.send(key, datagram.payload, datagram.to, open, now);
     }
 
-    /// An echo request from a peer. Returns the socket to ask for, if it
-    /// starts a flow.
-    pub fn echo(&mut self, echo: &Echo, ids: &mut Ids, now: Instant) -> Option<(u64, SocketAddr)> {
+    /// An echo request from a peer, like `input`.
+    pub fn echo(&mut self, echo: &Echo, open: Open, now: Instant) {
         let key = Key::Ping {
             from: echo.from,
             to: echo.to,
             ident: echo.ident,
         };
         let request = packet::echo_request(echo.to.is_ipv4(), echo.seq, echo.data);
-        self.send(key, request, SocketAddr::new(echo.to, 0), ids, now)
+        self.send(key, &request, SocketAddr::new(echo.to, 0), open, now);
     }
 
-    fn send(
-        &mut self,
-        key: Key,
-        msg: Vec<u8>,
-        to: SocketAddr,
-        ids: &mut Ids,
-        now: Instant,
-    ) -> Option<(u64, SocketAddr)> {
+    fn send(&mut self, key: Key, msg: &[u8], to: SocketAddr, open: Open, now: Instant) {
         if let Some(flow) = self.flows.iter_mut().find(|f| f.key == key) {
             flow.last = now;
-            match &flow.upstream {
-                // lost if it can't go right away, as on any congested link
-                Upstream::Open(socket) => {
-                    let _ = socket.send(&msg);
-                }
-                Upstream::Asked(_) => {
-                    if flow.waiting.len() < WAITING {
-                        flow.waiting.push_back(msg);
-                    }
-                }
-            }
-            return None;
+            // lost if it can't go right away, as on any congested link
+            let _ = flow.upstream.send(msg);
+            return;
         }
         let peer = key.peer();
         if self.flows.len() >= MAX_FLOWS
             || self.flows.iter().filter(|f| f.key.peer() == peer).count() >= PER_PEER
         {
-            return None;
-        }
-        let id = ids.next();
-        self.flows.push(Flow {
-            key,
-            upstream: Upstream::Asked(id),
-            waiting: VecDeque::from([msg]),
-            last: now,
-        });
-        Some((id, to))
-    }
-
-    /// The answer for socket `id`, if it's ours (otherwise it's dropped).
-    pub fn opened(&mut self, id: u64, socket: io::Result<OwnedFd>, now: Instant) {
-        let Some(at) = self
-            .flows
-            .iter()
-            .position(|f| matches!(f.upstream, Upstream::Asked(asked) if asked == id))
-        else {
             return;
-        };
-        match socket {
-            Ok(fd) => {
-                let flow = &mut self.flows[at];
-                let socket = datagram_socket(fd);
-                for msg in flow.waiting.drain(..) {
-                    let _ = socket.send(&msg);
-                }
-                flow.upstream = Upstream::Open(socket);
-                flow.last = now;
-            }
-            Err(e) => {
-                let to = match self.flows[at].key {
-                    Key::Udp { to, .. } => to.to_string(),
-                    Key::Ping { to, .. } => to.to_string(),
-                };
-                crate::limited!(
-                    log::Level::Warn,
-                    to = to.as_str(),
-                    error:% = e;
-                    "the gateway proxy couldn't open a socket"
-                );
-                self.flows.swap_remove(at);
-            }
         }
-    }
-
-    /// Asking for socket `id` failed.
-    pub fn failed(&mut self, id: u64) {
-        self.flows
-            .retain(|f| !matches!(f.upstream, Upstream::Asked(asked) if asked == id));
+        let kind = match key {
+            Key::Udp { .. } => Kind::Udp,
+            Key::Ping { .. } => Kind::Ping,
+        };
+        match open(kind, to) {
+            Ok(fd) => {
+                let upstream = UdpSocket::from(fd);
+                let _ = upstream.send(msg);
+                self.flows.push(Flow {
+                    key,
+                    upstream,
+                    last: now,
+                });
+            }
+            Err(e) => crate::limited!(
+                log::Level::Warn,
+                to:% = to.ip(),
+                error:% = e;
+                "the gateway proxy couldn't open a socket"
+            ),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -202,9 +145,7 @@ impl Proxy {
     /// Our sockets to wait for.
     pub fn entries<'a>(&'a self, entries: &mut Vec<PollEntry<'a>>) {
         for flow in &self.flows {
-            if let Some(socket) = flow.upstream.socket() {
-                entries.push(entry(socket, true, false));
-            }
+            entries.push(entry(&flow.upstream, true, false));
         }
     }
 
@@ -216,20 +157,13 @@ impl Proxy {
         now: Instant,
         output: &mut impl Extend<Vec<u8>>,
     ) {
-        let open = self
-            .flows
-            .iter_mut()
-            .filter(|f| f.upstream.socket().is_some());
         let mut buf = vec![0u8; 64 * 1024];
-        for (flow, &(readable, _)) in open.zip(ready) {
-            let Upstream::Open(socket) = &flow.upstream else {
-                continue;
-            };
+        for (flow, &(readable, _)) in self.flows.iter_mut().zip(ready) {
             if !readable {
                 continue;
             }
             for _ in 0..READS {
-                let n = match socket.recv(&mut buf) {
+                let n = match flow.upstream.recv(&mut buf) {
                     Ok(n) => n,
                     // errors (e.g. ICMP errors for UDP) aren't passed on
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
