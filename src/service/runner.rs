@@ -85,7 +85,9 @@ impl Runner {
 fn last_error<'a>(lines: impl DoubleEndedIterator<Item = &'a str>) -> Option<String> {
     let mut logged = None;
     for line in lines.rev() {
-        if let Some(error) = line.strip_prefix("error: ") {
+        // from the journal, with a time and a level
+        let text = line.split_once(" INFO ").map_or(line, |(_, text)| text);
+        if let Some(error) = text.strip_prefix("error: ") {
             return Some(error.to_owned());
         }
         if logged.is_none()
@@ -107,9 +109,11 @@ mod systemd {
         collections::HashMap,
         io,
         process::{Command, Stdio},
+        time::{Duration, UNIX_EPOCH},
     };
 
     use super::{Run, State, last_error};
+    use crate::node::logging::timestamp;
 
     fn unit(network: &str) -> String {
         // a valid name (see `networks::valid_name`) needs no escaping
@@ -199,18 +203,50 @@ mod systemd {
         stopped.map(|_| ())
     }
 
+    /// The unit's last messages in the journal, as a node outside of systemd
+    /// writes them (see `node::logging`).
     pub fn log(network: &str, lines: u32) -> io::Result<String> {
-        run(
+        let output = run(
             "journalctl",
             &[
                 "--no-pager",
-                "--output=cat",
+                "--output=json",
+                "--output-fields=PRIORITY,MESSAGE",
                 "--unit",
                 &unit(network),
                 "--lines",
                 &lines.to_string(),
             ],
-        )
+        )?;
+        let lines: Vec<String> = output.lines().filter_map(message).collect();
+        Ok(lines.join("\n"))
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        #[serde(rename = "__REALTIME_TIMESTAMP")]
+        microseconds: String,
+        #[serde(rename = "PRIORITY")]
+        priority: Option<String>,
+        #[serde(rename = "MESSAGE")]
+        message: Option<String>,
+    }
+
+    /// One entry; `None` without a text (or one that isn't UTF-8).
+    pub(super) fn message(entry: &str) -> Option<String> {
+        let entry: Entry = serde_json::from_str(entry).ok()?;
+        let since = Duration::from_micros(entry.microseconds.parse().ok()?);
+        let level = match entry.priority.as_deref() {
+            Some("0" | "1" | "2" | "3") => "ERROR",
+            Some("4") => "WARN",
+            Some("7") => "DEBUG",
+            _ => "INFO",
+        };
+        Some(format!(
+            "{} {level} {}",
+            timestamp(UNIX_EPOCH.checked_add(since)?),
+            entry.message?
+        ))
     }
 }
 
@@ -478,6 +514,19 @@ UnitFileState=
         assert_eq!(states["gone"], run(State::Stopped, false));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn journal_entries() {
+        let entry = r#"{"__REALTIME_TIMESTAMP":"1798078533328000","PRIORITY":"3","MESSAGE":"it broke","_BOOT_ID":"x"}"#;
+        assert_eq!(
+            systemd::message(entry).unwrap(),
+            "2026-12-24T02:15:33.328Z ERROR it broke"
+        );
+        // not UTF-8
+        let entry = r#"{"__REALTIME_TIMESTAMP":"1","MESSAGE":[104,255]}"#;
+        assert_eq!(systemd::message(entry), None);
+    }
+
     #[test]
     fn errors_from_the_log() {
         let error = |log: &str| last_error(log.lines());
@@ -488,6 +537,10 @@ UnitFileState=
         assert_eq!(
             error("T INFO started name=x\nT ERROR it broke\nT INFO stopping"),
             Some("it broke".into())
+        );
+        assert_eq!(
+            error("T INFO error: no key\nT INFO nothing to restore"),
+            Some("no key".into())
         );
         assert_eq!(error("T ERROR before\nT INFO started name=x"), None);
     }

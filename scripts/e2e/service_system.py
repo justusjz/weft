@@ -100,7 +100,7 @@ def nodes():
         found = run("powershell.exe", "-NoProfile", "-Command", script, ok=False).split()
         return [int(p) for p in found if p.isdigit()]
     # not its sandboxed child, which has other arguments or none
-    lines = run("ps", "-axwwo", "pid=,command=").splitlines()
+    lines = run("ps", "-axww", "-o", "pid=", "-o", "command=").splitlines()
     return [int(l.split()[0]) for l in lines if " run " in l and " --network home" in l]
 
 

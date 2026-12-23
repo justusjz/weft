@@ -142,6 +142,16 @@ expect alice "$NETWORKS" '[(x["prefix"], x["state"]) for x in n["e2e-ca"]["enrol
   "[('10.77.0.0/16', 'undecided')]"
 [ "$(stat -c %a /var/lib/weft/e2e-ca)" = 700 ] || fail "others may read the network's directory"
 
+echo "- a network that can't start says why"
+CONFIG=/var/lib/weft/e2e-ca/config.toml
+cp -p $CONFIG config.before
+sed -i "s/^listen = .*/listen = '203.0.113.1:4242'/" $CONFIG
+expect alice '{"command": "connect", "network": "e2e-ca"}' 'r["ok"]' True
+failed() { ask bob "$NETWORKS" 'n["e2e-ca"]["state"], n["e2e-ca"].get("error")' | grep "'failed', '.*assign"; }
+wait_for "no error" failed
+expect alice '{"command": "disconnect", "network": "e2e-ca"}' 'r["ok"]' True
+cat config.before > $CONFIG
+
 echo "- connect: bob may, too"
 expect bob '{"command": "connect", "network": "e2e-ca"}' 'r["ok"]' True
 connected() { [ "$(ask bob "$NETWORKS" 'n["e2e-ca"]["state"]')" = connected ]; }
