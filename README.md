@@ -248,8 +248,8 @@ Where Weft is going, roughly; nothing here has a date, and the order may change:
 - **DNS in several networks at once:** so far, only one of a machine's networks can have zones.
 - **Gateways:** several for the same network that take over for each other, machines on other
   systems than Linux, and faster forwarding.
-- **Full tunnel on the desktop:** all of a computer's traffic through the network, as the phone
-  apps can already.
+- **Full tunnel on FreeBSD:** all of a computer's traffic through the network, as on the other
+  systems.
 - **Central management:** firewall rules shared by several machines, more of the enrollment
   server's settings in the web interface, approving new devices, and rotating the CA.
 - **Easier to run:** metrics, starting with the system on Windows and macOS, and simpler updates.

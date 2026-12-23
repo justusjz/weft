@@ -36,12 +36,16 @@ crate::util::counters::counters! {
     }
 }
 
-/// Bind the listener for WebSocket connections (`websocket_listen`).
+/// Bind the listener for WebSocket connections (`websocket_listen`). On
+/// Linux, those it accepts inherit its mark, so that answers don't go into
+/// the tunnel either.
 pub fn bind(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpListener> {
-    std::net::TcpListener::bind(addr).map_err(|e| {
+    let listener = std::net::TcpListener::bind(addr).map_err(|e| {
         std::io::Error::new(
             e.kind(),
             format!("can't listen for WebSocket connections on {addr}: {e}"),
         )
-    })
+    })?;
+    crate::sys::underlay::exempt(&listener, addr);
+    Ok(listener)
 }

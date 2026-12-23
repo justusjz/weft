@@ -402,7 +402,11 @@ impl Client {
             let socket = UdpSocket::bind(SocketAddr::new(any, 0))
                 .and_then(|socket| socket.set_nonblocking(true).map(|()| socket));
             match socket {
-                Ok(socket) => Ok(Some(Arc::new(socket))),
+                Ok(socket) => {
+                    let socket = Arc::new(socket);
+                    crate::sys::underlay::follow(&socket);
+                    Ok(Some(socket))
+                }
                 Err(_) if !needed => Ok(None),
                 Err(e) => Err(e),
             }
@@ -726,8 +730,8 @@ pub fn receive(sockets: &[Arc<UdpSocket>], replies: &Sender<DnsReply>, stop: &St
 pub struct Blocking {
     hosts: HashMap<String, Vec<IpAddr>>,
     servers: Vec<SocketAddr>,
-    v4: Option<UdpSocket>,
-    v6: Option<UdpSocket>,
+    v4: Option<Arc<UdpSocket>>,
+    v6: Option<Arc<UdpSocket>>,
 }
 
 /// How long one receive waits, so that a try ends in time.
@@ -741,6 +745,8 @@ impl Blocking {
                 .then(|| UdpSocket::bind(SocketAddr::new(any, 0)).ok())
                 .flatten()
                 .filter(|s| s.set_read_timeout(Some(BLOCKING_POLL)).is_ok())
+                .map(Arc::new)
+                .inspect(crate::sys::underlay::follow)
         };
         Blocking {
             v4: socket(Ipv4Addr::UNSPECIFIED.into()),

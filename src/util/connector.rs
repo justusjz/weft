@@ -40,6 +40,23 @@ impl fmt::Debug for Connector {
     }
 }
 
+/// Start a non-blocking TCP connection to `addr`, which stays out of the
+/// tunnel (see `sys::underlay`).
+pub fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    crate::sys::underlay::exempt(&socket, addr);
+    socket.set_nonblocking(true)?;
+    match socket.connect(&addr.into()) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
+        Err(e) => return Err(e),
+    }
+    Ok(TcpStream::from(socket))
+}
+
 /// A blocking connection through a broker, for a client that asks for
 /// one connection at a time (the enrollment thread): ask, and wait for
 /// the answer and for the connection to be established, within `timeout`.
@@ -67,6 +84,20 @@ impl Blocking {
             next_id: Default::default(),
         };
         (blocking, tx)
+    }
+
+    /// One that connects itself (see `connect`).
+    pub fn direct() -> Blocking {
+        let (tx, answers) = crossbeam_channel::bounded(1);
+        Blocking {
+            ask: Arc::new(move |id, addr| {
+                // one at a time: there's room for the answer
+                let _ = tx.try_send((id, connect(addr)));
+                Ok(())
+            }),
+            answers,
+            next_id: Default::default(),
+        }
     }
 
     /// A connected (blocking) socket to `addr`.

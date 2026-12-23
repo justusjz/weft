@@ -7,6 +7,7 @@
 
 pub mod api;
 pub mod channel;
+pub mod default_route;
 pub mod dns;
 pub mod event;
 pub mod firewall;
@@ -22,5 +23,6 @@ pub mod system;
 pub mod terminal;
 pub mod tun;
 pub mod udp;
+pub mod underlay;
 pub mod wait;
 mod wintun;

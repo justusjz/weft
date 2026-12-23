@@ -12,7 +12,7 @@ use std::{
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 
-use crate::util::connector::{Connected, Connector, wait_connected};
+use crate::util::connector::{self, Connected, Connector, wait_connected};
 
 /// At most this many threads, so this many queries to servers over TCP at
 /// once; more wait for one (as long as they're still worth asking).
@@ -143,7 +143,10 @@ fn work(jobs: &Receiver<(Job, Option<TcpStream>)>, done: &Sender<Done>) {
 }
 
 fn connect(server: SocketAddr, until: Instant) -> io::Result<TcpStream> {
-    TcpStream::connect_timeout(&server, left(until)?)
+    let socket = connector::connect(server)?;
+    wait_connected(&socket, until)?;
+    socket.set_nonblocking(false)?;
+    Ok(socket)
 }
 
 /// Ask over the connection `stream`, until `until` at most: one query, its

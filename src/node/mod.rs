@@ -28,6 +28,8 @@ pub mod config;
 pub mod daemon;
 pub mod dns;
 pub mod files;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod full_tunnel;
 // Weft's own proxy for served networks (`gateway_proxy`)
 #[cfg(target_os = "linux")]
 pub mod gateway;
@@ -182,11 +184,10 @@ fn load_identity(config: &Config) -> io::Result<Identity> {
 
 /// Warn about routes over part of our overlay networks: they're kept for
 /// the rest (if there is any), but overlay addresses never go through
-/// their gateways (the
-/// overlay's addresses are the certificates' to give out; see
-/// `Addressing::gateway`).
+/// their gateways (the overlay's addresses are the certificates' to give out; see
+/// `Addressing::gateway`). A default route covers everything, as it's meant to.
 fn warn_overlapping_routes(config: &Config, addresses: &[crate::util::prefix::Prefix]) {
-    for route in &config.routes {
+    for route in config.routes.iter().filter(|r| r.prefix.len() > 0) {
         let overlapping = addresses
             .iter()
             .map(|a| a.network())

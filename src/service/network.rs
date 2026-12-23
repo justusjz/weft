@@ -67,6 +67,7 @@ fn fill(network: &mut Network, named: bool, no_resolver: Option<String>) -> io::
     let rules = std::mem::take(&mut config.inbound);
     network.inbound = rules.into_iter().map(Rule::from).collect();
     config.set_system_dns(no_resolver);
+    config.no_default_route = crate::sys::default_route::check().err();
     config.finish_renewal();
     config.read_files(files::read_secret)?;
     match &mut network.enrollment {

@@ -57,6 +57,10 @@ pub struct Config {
     /// before `read_files`. The sandboxed node couldn't find out itself.
     #[serde(skip)]
     pub no_resolver: Option<String>,
+    /// Why the system can't have a default route through Weft, if so (see
+    /// `sys::default_route`; set by whoever creates the TUN device).
+    #[serde(skip)]
+    pub no_default_route: Option<String>,
     /// Whether we set up the system's DNS ourselves (see
     /// `set_system_dns`), not an app that hands us its TUN device.
     #[serde(skip)]
@@ -1057,6 +1061,15 @@ impl Config {
         &mut self,
         mut read: impl FnMut(&Path) -> io::Result<Zeroizing<String>>,
     ) -> io::Result<()> {
+        // the network's are left out instead (see `add_bundle_routes`)
+        if let Some(reason) = &self.no_default_route
+            && let Some(route) = self.routes.iter().find(|r| r.prefix.len() == 0)
+        {
+            return Err(io::Error::other(format!(
+                "[[routes]] can't have {}: {reason}",
+                route.prefix
+            )));
+        }
         if let Some(dir) = self.enrollment.clone() {
             self.apply_enrollment(&dir, &mut read)?;
         }
@@ -1234,11 +1247,13 @@ impl Config {
 
     /// Add the bundle's routes the user accepted to our own, which win
     /// (see `enroll::state::Decisions`). Default routes are left out where
-    /// the node doesn't support them yet (all but Android and iOS).
+    /// the system can't have them (see `no_default_route`).
     ///
     /// A machine takes those it hasn't rejected, unless they cover one of
     /// `underlay`, the addresses it reaches the network itself through: it
-    /// would lose the network, and with it whoever could undo that. Android
+    /// would lose the network, and with it whoever could undo that. Nor a
+    /// default route: whoever reaches the machine from the Internet would
+    /// lose it, since its answers would go into the tunnel. Android
     /// and iOS never send Weft's own packets into its tunnel.
     fn add_bundle_routes(
         &mut self,
@@ -1252,17 +1267,22 @@ impl Config {
         };
         self.offered_routes.clear();
         for route in routes {
-            let left_out = if route.prefix.len() == 0
-                && !cfg!(any(target_os = "android", target_os = "ios"))
+            let undecided_machine = decisions.machine
+                && decisions.route(route.prefix) == Decision::Undecided
+                && !cfg!(any(target_os = "android", target_os = "ios"));
+            let no_default = self.no_default_route.as_deref();
+            let left_out = if let Some(reason) = no_default
+                && route.prefix.len() == 0
             {
-                Some("a default route, which this system doesn't take from the network yet")
+                Some(reason)
             } else if self.routes.iter().any(|r| r.prefix == route.prefix) {
                 Some("the configuration routes it itself")
-            } else if decisions.machine
-                && decisions.route(route.prefix) == Decision::Undecided
-                && !cfg!(any(target_os = "android", target_os = "ios"))
-                && underlay.iter().any(|&a| route.prefix.contains(a))
-            {
+            } else if undecided_machine && route.prefix.len() == 0 {
+                Some(
+                    "all of this machine's traffic would go through the network, and it couldn't \
+                     be reached from the Internet anymore; weft accept uses it anyway",
+                )
+            } else if undecided_machine && underlay.iter().any(|&a| route.prefix.contains(a)) {
                 Some(
                     "the enrollment server, a lighthouse or a relay is in it, which this device \
                      would lose; weft accept uses it anyway",
@@ -1270,6 +1290,7 @@ impl Config {
             } else {
                 None
             };
+            let reason = left_out.map(str::to_string);
             let mut take = |yields| {
                 self.routes.push(Route {
                     prefix: route.prefix,
@@ -1278,7 +1299,7 @@ impl Config {
                 });
                 RouteState::Accepted
             };
-            let state = match (left_out, decisions.route(route.prefix)) {
+            let state = match (&reason, decisions.route(route.prefix)) {
                 (Some(_), _) => RouteState::LeftOut,
                 (None, Decision::Accepted) => take(false),
                 (None, Decision::Rejected) => RouteState::Rejected,
@@ -1290,7 +1311,7 @@ impl Config {
                 via: route.via.to_canonical().to_string(),
                 state,
                 public: !crate::enroll::message::is_private(route.prefix),
-                reason: left_out.map(str::to_string),
+                reason,
             });
         }
     }
@@ -1408,10 +1429,12 @@ impl Config {
             .unwrap_or(self.machine && cfg!(target_os = "linux"))
     }
 
-    /// The routes to the TUN device.
+    /// The routes to the TUN device, but default routes, which take more
+    /// than that (see `node::full_tunnel`).
     pub fn device_routes(&self) -> Vec<crate::sys::tun::Route> {
         self.routes
             .iter()
+            .filter(|r| r.prefix.len() > 0)
             .map(|r| crate::sys::tun::Route {
                 prefix: r.prefix,
                 yields: r.yields,
@@ -2141,16 +2164,15 @@ ca = ["ca.crt"]
         decisions.decide_route("0.0.0.0/0".parse().unwrap(), true);
         config.add_bundle_routes(&bundle, &decisions, &[]);
         let used: Vec<String> = config.routes.iter().map(|r| r.prefix.to_string()).collect();
-        assert_eq!(used, ["10.1.0.0/16", "10.77.0.0/16", "8.8.8.0/24"]);
+        assert_eq!(
+            used,
+            ["10.1.0.0/16", "10.77.0.0/16", "8.8.8.0/24", "0.0.0.0/0"]
+        );
         let states: Vec<(RouteState, bool)> = config
             .offered_routes
             .iter()
             .map(|r| (r.state, r.public))
             .collect();
-        let default = match cfg!(any(target_os = "android", target_os = "ios")) {
-            true => RouteState::Accepted,
-            false => RouteState::LeftOut,
-        };
         assert_eq!(
             states,
             [
@@ -2158,9 +2180,20 @@ ca = ["ca.crt"]
                 (RouteState::Rejected, false),
                 (RouteState::Accepted, true),
                 (RouteState::LeftOut, false),
-                (default, true),
+                (RouteState::Accepted, true),
             ]
         );
+        // where the system can't have it
+        config.routes.truncate(1);
+        config.no_default_route = Some("not here".into());
+        config.add_bundle_routes(&bundle, &decisions, &[]);
+        assert!(config.routes.iter().all(|r| r.prefix.len() > 0));
+        assert_eq!(config.offered_routes[4].state, RouteState::LeftOut);
+        assert_eq!(config.offered_routes[4].reason.as_deref(), Some("not here"));
+        // nor in the configuration itself
+        config.routes[0].prefix = "::/0".parse().unwrap();
+        let refused = config.read_files(|_| unreachable!()).unwrap_err();
+        assert_eq!(refused.to_string(), "[[routes]] can't have ::/0: not here");
         // nothing decided: nothing used
         let mut config = Config::parse(
             "listen = \"0.0.0.0:4242\"\ncertificate = \"a.crt\"\nkey = \"a.key\"\n\
@@ -2304,6 +2337,7 @@ ca = ["ca.crt"]
             route("10.78.0.0/16"),
             route("203.0.113.0/24"),
             route("198.51.100.0/24"),
+            route("0.0.0.0/0"),
         ];
         let mut decisions = Decisions::machine();
         decisions.decide_route("10.78.0.0/16".parse().unwrap(), false);
@@ -2320,15 +2354,19 @@ ca = ["ca.crt"]
                 RouteState::Accepted,
                 RouteState::Rejected,
                 cut_off,
-                RouteState::Accepted
+                RouteState::Accepted,
+                // only once someone decided
+                cut_off,
             ]
         );
         assert!(config.device_routes().iter().all(|r| r.yields));
         // decided here: used, and before others
+        decisions.decide_route("0.0.0.0/0".parse().unwrap(), true);
         decisions.decide_route("203.0.113.0/24".parse().unwrap(), true);
         config.routes.clear();
         config.add_bundle_routes(&routes, &decisions, &server);
         assert_eq!(config.offered_routes[2].state, RouteState::Accepted);
+        assert_eq!(config.offered_routes[4].state, RouteState::Accepted);
         let route = &config.device_routes()[1];
         assert_eq!(
             (route.prefix.to_string().as_str(), route.yields),

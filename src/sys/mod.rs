@@ -33,6 +33,8 @@ pub mod api;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod channel;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod default_route;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod dns;
 pub mod event;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -54,4 +56,5 @@ pub mod system;
 pub mod terminal;
 pub mod tun;
 pub mod udp;
+pub mod underlay;
 pub mod wait;

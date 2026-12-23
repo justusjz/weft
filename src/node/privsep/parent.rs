@@ -24,7 +24,9 @@ use crate::{
     enroll::{message::SignedBundle, state},
     node::{
         daemon::{DeviceSettings, open_firewall, protect_memory, warn_if_readable},
-        files, load_identity, logging, now,
+        files,
+        full_tunnel::FullTunnel,
+        load_identity, logging, now,
         system_dns::SystemDns,
     },
     sys::{
@@ -136,6 +138,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
         &config,
         loaded.system.usual_servers.clone(),
     );
+    let mut full_tunnel = FullTunnel::new(tun.name.clone());
     config.forget_files();
 
     let (mut ours, theirs) = Channel::pair()?;
@@ -239,12 +242,17 @@ pub fn run(config_path: &Path) -> io::Result<()> {
                 thread::Builder::new()
                     .name("reload".into())
                     .spawn_scoped(scope, move || {
-                        // the network works without that, too
+                        let tell = |underlay| link.send(&ToNode::Underlay(underlay), &[]);
+                        // the network works without these, too
+                        if let Err(e) = full_tunnel.apply(FullTunnel::wanted(running), &tell) {
+                            log::error!("{e}");
+                        }
                         if let Err(e) = system_dns.apply(system_dns.wanted(running)) {
                             log::error!("{e}");
                         }
                         loop {
-                            let asked = match system_dns.next_check() {
+                            let checks = [system_dns.next_check(), full_tunnel.next_check()];
+                            let asked = match checks.into_iter().flatten().min() {
                                 Some(after) => reloads.recv_timeout(after),
                                 None => reloads
                                     .recv()
@@ -257,11 +265,13 @@ pub fn run(config_path: &Path) -> io::Result<()> {
                                     &replies,
                                     &device,
                                     gateway,
+                                    &mut full_tunnel,
                                     &mut system_dns,
                                 ),
                                 Err(RecvTimeoutError::Timeout) => Ok(()),
                                 Err(RecvTimeoutError::Disconnected) => return,
                             };
+                            full_tunnel.check(&tell);
                             if let Some(servers) = system_dns.new_servers() {
                                 let _ = link.send(&ToNode::UsualServers(servers), &[]);
                             }
@@ -527,16 +537,7 @@ fn connect_for(
 /// A non-blocking TCP connection to `addr`, under way.
 #[cfg(unix)]
 fn connect(addr: SocketAddr) -> io::Result<std::net::TcpStream> {
-    use socket2::{Domain, Protocol, Socket, Type};
-    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
-    socket.set_nonblocking(true)?;
-    match socket.connect(&addr.into()) {
-        Ok(()) => {}
-        Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-        Err(e) => return Err(e),
-    }
-    Ok(socket.into())
+    crate::util::connector::connect(addr)
 }
 
 /// The node connects itself on Windows (see `node::connector`).
@@ -710,6 +711,7 @@ fn reload(
     replies: &Receiver<Result<(), String>>,
     device: &DeviceSettings,
     gateway: &Gateway,
+    full_tunnel: &mut FullTunnel,
     system_dns: &mut SystemDns,
 ) -> Result<(), String> {
     let (loaded, config) = Loaded::read(config_path, |_| Ok(())).map_err(|e| e.to_string())?;
@@ -726,9 +728,12 @@ fn reload(
         .map_err(|e| e.to_string())?;
     gateway.reload(&config);
     logging::set_level(config.log_level);
-    system_dns
-        .apply(system_dns.wanted(&config))
-        .map_err(|e| e.to_string())
+    // the zones, too, if there can't be a default route
+    let tunnel = full_tunnel.apply(FullTunnel::wanted(&config), &|underlay| {
+        link.send(&ToNode::Underlay(underlay), &[])
+    });
+    let dns = system_dns.apply(system_dns.wanted(&config));
+    tunnel.and(dns).map_err(|e| e.to_string())
 }
 
 /// Wait for the node to exit; kill it first if it misbehaved.

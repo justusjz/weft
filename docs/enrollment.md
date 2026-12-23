@@ -407,7 +407,9 @@ uses only the routes the user accepted. Machines take them without asking (see M
   enrollment's state directory, by prefix (a decision stays when the gateway changes), and the
   node reloads.
 - A node's own `[[routes]]` win over a bundle's route to the same network. Default routes
-  (`0.0.0.0/0`, `::/0`) are only taken on Android and iOS so far.
+  (`0.0.0.0/0`, `::/0`) are left out where the system can't have them: on FreeBSD so far, and on
+  Linux with strict reverse path filtering (see "Full Tunnel" in
+  [configuration.md](configuration.md)).
 - `weft refresh` (or "Check for updates" in the apps) gets a route the admin just added
   without waiting for the next poll.
 - The apps ask about the routes when joining a network, mark a profile with routes not
@@ -487,7 +489,8 @@ set up on them.
   longer be told otherwise. `weft accept` uses such a route anyway. Names aren't looked up, so with
   a server given by name, the admin has to take care of this. On Android and iOS, Weft's own
   traffic never goes into the tunnel, so nothing is left out;
-- default routes, which only Android and iOS take so far.
+- default routes: whoever reaches the machine from the Internet would lose it, since its answers
+  would go into the tunnel. `weft accept` uses one anyway.
 
 Such a route yields to the machine's own networks: if the machine is in `192.168.1.0/24` itself,
 it keeps reaching it directly. On Linux and Windows, the route has a high metric for that; macOS

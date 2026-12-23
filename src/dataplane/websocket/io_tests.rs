@@ -494,7 +494,7 @@ fn broker(delay: Duration, refused: Option<std::net::SocketAddr>) -> Broker {
             thread::sleep(delay);
             let socket = match Some(addr) == refused {
                 true => Err(io::Error::other("refused")),
-                false => connect(addr),
+                false => connector::connect(addr),
             };
             tx.send((id, socket)).unwrap();
             doorbell.ring();

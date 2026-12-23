@@ -345,7 +345,9 @@ impl ZoneSockets {
         let bind = |addr: &str| {
             let socket = UdpSocket::bind(addr).ok()?;
             socket.set_nonblocking(true).ok()?;
-            Some(Arc::new(socket))
+            let socket = Arc::new(socket);
+            crate::sys::underlay::follow(&socket);
+            Some(socket)
         };
         ZoneSockets {
             v4: bind("0.0.0.0:0"),

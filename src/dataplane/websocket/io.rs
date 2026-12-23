@@ -31,7 +31,6 @@ use arrayvec::ArrayVec;
 use aws_lc_rs::rand;
 use base64::Engine;
 use crossbeam_channel::{Receiver, Sender, TrySendError};
-use socket2::{Domain, Protocol, Socket, Type};
 
 use super::{
     SharedWebSocketStats, WebSocketStats,
@@ -51,7 +50,7 @@ use crate::{
     },
     sys::stream::{self as sys_stream, PollEntry},
     util::{
-        connector::{Connected, Connector},
+        connector::{self, Connected, Connector},
         stop::Stop,
         websocket::{self, Decoder, Event, MAX_HEADER, MAX_MESSAGE, Role},
         work_queue,
@@ -200,20 +199,6 @@ impl Conn {
 struct Requested {
     setup: Box<Setup>,
     at: Instant,
-}
-
-/// Start a non-blocking TCP connection to `addr`.
-fn connect(addr: std::net::SocketAddr) -> io::Result<TcpStream> {
-    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
-    socket.set_nonblocking(true)?;
-    match socket.connect(&addr.into()) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-        #[cfg(unix)]
-        Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
-        Err(e) => return Err(e),
-    }
-    Ok(TcpStream::from(socket))
 }
 
 /// Set up a connection's socket (ours, or one we were given).
@@ -514,7 +499,7 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
         });
         match &self.connector {
             Connector::Direct => {
-                let socket = connect(target.addr).and_then(prepare);
+                let socket = connector::connect(target.addr).and_then(prepare);
                 self.connecting(id, setup, socket, now);
             }
             Connector::Broker(ask) => {

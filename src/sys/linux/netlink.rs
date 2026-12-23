@@ -5,7 +5,9 @@
 //! - adding its addresses, like `ip addr add`;
 //! - adding a route to a network behind another node (see `routes`), like
 //!   `ip route add <prefix> dev <tun>`, and removing it on reload, like
-//!   `ip route del <prefix> dev <tun>`.
+//!   `ip route del <prefix> dev <tun>`;
+//! - a default route in a table of its own, and the rules that lead there
+//!   (see `default_route`), like `ip rule add` and `ip rule del`.
 
 use std::{io, net::IpAddr, os::fd::AsRawFd};
 
@@ -13,7 +15,7 @@ use nix::sys::socket::{
     AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType, recv, sendto, socket,
 };
 
-use crate::sys::tun::Route;
+use crate::sys::{default_route::Family, tun::Route};
 
 const NLMSG_HEADER_LEN: usize = 16;
 const RTATTR_HEADER_LEN: usize = 4;
@@ -116,6 +118,86 @@ fn route_body(if_index: u32, route: Route) -> Vec<u8> {
     body
 }
 
+/// `default dev <if_index>` in `table`: an `rtmsg` and its attributes.
+fn default_body(if_index: u32, family: Family, table: u32) -> Vec<u8> {
+    let mut body = vec![
+        address_family(family),
+        0,
+        0,
+        0,
+        // which one says RTA_TABLE
+        libc::RT_TABLE_UNSPEC,
+        libc::RTPROT_BOOT,
+        libc::RT_SCOPE_LINK,
+        libc::RTN_UNICAST,
+    ];
+    body.extend_from_slice(&0u32.to_ne_bytes());
+    body.extend(attr(libc::RTA_OIF, &if_index.to_ne_bytes()));
+    body.extend(attr(libc::RTA_TABLE, &table.to_ne_bytes()));
+    body
+}
+
+fn address_family(family: Family) -> u8 {
+    match family {
+        Family::V4 => libc::AF_INET as u8,
+        Family::V6 => libc::AF_INET6 as u8,
+    }
+}
+
+/// A policy rule: `lookup <table>`.
+#[derive(Clone, Copy, Debug)]
+pub struct Rule {
+    pub family: Family,
+    pub priority: u32,
+    pub table: u32,
+    /// Leave the table's default route out (`suppress_prefixlength 0`).
+    pub suppress_default: bool,
+    /// Only for packets without this mark (`not fwmark`).
+    pub unless_mark: Option<u32>,
+}
+
+/// `linux/fib_rules.h`, which `libc` has only in part.
+mod fib {
+    pub const FR_ACT_TO_TBL: u8 = 1;
+    pub const RULE_INVERT: u32 = 2;
+    pub const FRA_PRIORITY: u16 = 6;
+    pub const FRA_FWMARK: u16 = 10;
+    pub const FRA_SUPPRESS_PREFIXLEN: u16 = 14;
+    pub const FRA_TABLE: u16 = 15;
+    pub const FRA_FWMASK: u16 = 16;
+}
+
+/// `rule`: a `fib_rule_hdr` and its attributes.
+fn rule_body(rule: Rule) -> Vec<u8> {
+    // family, destination and source prefix lengths, TOS, table (which one
+    // says FRA_TABLE), two reserved bytes, action, flags
+    let mut body = vec![
+        address_family(rule.family),
+        0,
+        0,
+        0,
+        libc::RT_TABLE_UNSPEC,
+        0,
+        0,
+        fib::FR_ACT_TO_TBL,
+    ];
+    let flags = match rule.unless_mark {
+        Some(_) => fib::RULE_INVERT,
+        None => 0,
+    };
+    body.extend_from_slice(&flags.to_ne_bytes());
+    body.extend(attr(fib::FRA_PRIORITY, &rule.priority.to_ne_bytes()));
+    body.extend(attr(fib::FRA_TABLE, &rule.table.to_ne_bytes()));
+    if rule.suppress_default {
+        body.extend(attr(fib::FRA_SUPPRESS_PREFIXLEN, &0u32.to_ne_bytes()));
+    }
+    if let Some(mark) = rule.unless_mark {
+        body.extend(attr(fib::FRA_FWMARK, &mark.to_ne_bytes()));
+        body.extend(attr(fib::FRA_FWMASK, &u32::MAX.to_ne_bytes()));
+    }
+    body
+}
+
 /// The result in the kernel's answer to request `seq`: its acknowledgement
 /// (an error message with code 0) or error.
 fn parse_ack(answer: &[u8], seq: u32) -> io::Result<()> {
@@ -183,6 +265,30 @@ pub fn add_route(if_index: u32, route: Route) -> io::Result<()> {
 /// Remove `route` through the interface with index `if_index`.
 pub fn delete_route(if_index: u32, route: Route) -> io::Result<()> {
     request(&delete_route_request(if_index, route, 1), 1)
+}
+
+/// Add a default route through the interface with index `if_index` in
+/// `table`; `AlreadyExists` if it has one, of any interface.
+pub fn add_default(if_index: u32, family: Family, table: u32) -> io::Result<()> {
+    let body = default_body(if_index, family, table);
+    request(&create_request(libc::RTM_NEWROUTE, 1, &body), 1)
+}
+
+pub fn delete_default(if_index: u32, family: Family, table: u32) -> io::Result<()> {
+    let body = default_body(if_index, family, table);
+    let flags = libc::NLM_F_REQUEST | libc::NLM_F_ACK;
+    request(&message(libc::RTM_DELROUTE, flags, 1, &body), 1)
+}
+
+/// Add a policy rule; `AlreadyExists` if the same is there.
+pub fn add_rule(rule: Rule) -> io::Result<()> {
+    request(&create_request(libc::RTM_NEWRULE, 1, &rule_body(rule)), 1)
+}
+
+pub fn delete_rule(rule: Rule) -> io::Result<()> {
+    let flags = libc::NLM_F_REQUEST | libc::NLM_F_ACK;
+    let body = rule_body(rule);
+    request(&message(libc::RTM_DELRULE, flags, 1, &body), 1)
 }
 
 /// Set the MTU of the interface with index `if_index`.

@@ -271,7 +271,8 @@ fn enrollment_client(
     #[cfg(not(unix))]
     {
         let _ = link;
-        Ok((Https::with_proxy(&roots, lookup, proxy), None))
+        let tcp = Arc::new(crate::util::connector::Blocking::direct());
+        Ok((Https::brokered(&roots, lookup, tcp, proxy), None))
     }
 }
 
@@ -496,6 +497,7 @@ fn serve(
                 let _ = (id, result);
             }
             ToNode::UsualServers(servers) => node.usual_servers(servers),
+            ToNode::Underlay(underlay) => sys::underlay::set(underlay),
             ToNode::Stop => {
                 node.stop();
                 return;

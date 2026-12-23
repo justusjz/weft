@@ -2,10 +2,12 @@
 //! FreeBSD; waiting, the terminal, signals and the system's files with
 //! Linux too (`unix`).
 
+pub mod default_route;
 pub mod dns;
 pub mod installed;
 pub mod memory;
 pub mod tun;
+pub mod underlay;
 
 pub use super::unix::{
     api, bsd_udp as udp, channel, pipe_event as event, process, service, signals, system, terminal,

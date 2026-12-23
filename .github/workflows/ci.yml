@@ -66,6 +66,7 @@ jobs:
       - run: command -v nft || sudo apt-get install -y nftables
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: .github/scripts/annotate-failure.sh unshare -Urn scripts/e2e/websocket.sh target/release/weft
+      - run: .github/scripts/annotate-failure.sh unshare -Urn scripts/e2e/full-tunnel.sh target/release/weft
       # DNS zones, in the ways Linux has: /etc/resolv.conf alone,
       # NetworkManager (with and without dnsmasq), systemd-resolved,
       # openresolv and Debian's resolvconf, with the systemd unit
@@ -111,6 +112,7 @@ jobs:
       - run: unshare -Urn scripts/e2e/nodes.sh target/release/weft
       - run: command -v nft || sudo apt-get install -y nftables
       - run: .github/scripts/annotate-failure.sh unshare -Urn scripts/e2e/websocket.sh target/release/weft
+      - run: .github/scripts/annotate-failure.sh unshare -Urn scripts/e2e/full-tunnel.sh target/release/weft
       - run: .github/scripts/install-tools.sh nfpm
       - run: .github/scripts/package-linux.sh 0.0.0-ci target/release/weft arm64
       - run: |
@@ -140,6 +142,9 @@ jobs:
       # DNS zones, through the system: two real nodes, with Wintun
       - run: cargo build --release --locked
       - run: .github/scripts/annotate-failure.sh python -I scripts/e2e/dns_system.py target/release/weft.exe
+        shell: bash
+      # a default route through the network; cuts the runner off for a moment
+      - run: .github/scripts/annotate-failure.sh python -I scripts/e2e/full_tunnel_system.py target/release/weft.exe
         shell: bash
       # what the release attaches (see release.yml), so that it keeps working
       - run: .github/scripts/install-tools.sh
@@ -172,6 +177,8 @@ jobs:
       - run: .github/scripts/annotate-failure.sh sudo scripts/e2e/macos.sh target/release/weft
       # DNS zones, through the system
       - run: .github/scripts/annotate-failure.sh sudo python3 -I scripts/e2e/dns_system.py target/release/weft
+      # a default route through the network; cuts the runner off for a moment
+      - run: .github/scripts/annotate-failure.sh sudo python3 -I scripts/e2e/full_tunnel_system.py target/release/weft
       # what the release attaches (see release.yml), so that it keeps
       # working: the universal binary, including Apple silicon
       - run: .github/scripts/install-tools.sh

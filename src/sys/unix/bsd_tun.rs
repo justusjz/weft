@@ -266,6 +266,27 @@ pub fn add_host_route(interface: &str, address: IpAddr) -> io::Result<()> {
     )
 }
 
+/// The interface of the route to just the network `prefix`, if any.
+#[cfg(target_os = "macos")]
+pub(in crate::sys) fn route_interface(prefix: Prefix) -> io::Result<Option<String>> {
+    let family = match prefix.addr() {
+        IpAddr::V4(_) => "-inet",
+        IpAddr::V6(_) => "-inet6",
+    };
+    let output = Command::new(ROUTE)
+        .args(["-n", "get", family, "-net", &prefix.network().to_string()])
+        .env("LC_ALL", "C")
+        .output()?;
+    let output = String::from_utf8_lossy(&output.stdout);
+    let field = |name: &str| {
+        let line = output.lines().find_map(|l| l.trim().strip_prefix(name));
+        line.map(str::trim)
+    };
+    // the system's own default route, which has no such mask
+    let half = matches!(field("mask:"), Some("128.0.0.0" | "8000::"));
+    Ok(field("interface:").filter(|_| half).map(str::to_string))
+}
+
 /// What the system says about its route to `address`.
 #[cfg(not(target_os = "ios"))]
 fn get_route(address: IpAddr) -> io::Result<String> {
