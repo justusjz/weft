@@ -578,7 +578,9 @@ others go where they went before, whether Weft runs or not:
 | System | How | Queries Weft gets |
 |--------|-----|-------------------|
 | Linux with `systemd-resolved`: the only `nameserver` in `/etc/resolv.conf` is `127.0.0.53`, as on Ubuntu and Fedora | the zones and the resolver's addresses for Weft's own network interface, with `resolvectl` | the zones' |
-| other Linux systems, FreeBSD | the resolver's addresses in `/etc/resolv.conf` | all |
+| Linux with NetworkManager's `dnsmasq` (`dns=dnsmasq`) | the zones and the resolver's addresses for the `dnsmasq`, in `/etc/NetworkManager/dnsmasq.d/weft.conf` | the zones' |
+| Linux and FreeBSD where `resolvconf` writes `/etc/resolv.conf` (openresolv, FreeBSD's, or Debian's) | the resolver's addresses, given to `resolvconf` | all |
+| other Linux and FreeBSD systems, also with NetworkManager alone | the resolver's addresses in `/etc/resolv.conf` | all |
 | macOS | a resolver for the zones in the system's configuration (`scutil --dns` shows it) | the zones' |
 | Windows | rules in the Name Resolution Policy Table (`Get-DnsClientNrptPolicy` shows them) | the zones' |
 
@@ -589,15 +591,28 @@ to another network, and whether something else changed the system's settings, an
 again.
 
 **`/etc/resolv.conf`:** Weft keeps the file as it was in `/etc/resolv.conf.before-weft` (a symbolic
-link stays one), and takes the `search` and `options` lines over. NetworkManager, DHCP clients and
-`resolvconf` may go on writing it: Weft takes the servers they write, and puts its own back.
+link stays one), and takes the `search` and `options` lines over. NetworkManager and DHCP clients
+may go on writing it: Weft takes the servers they write, and puts its own back.
 If Weft is killed, the file stays, and no name resolves until it's restored: by the systemd unit at once, by the next start
 of Weft, or by `weft restore-dns`. The privileged parent writes it, so `/etc` must be writable for
 it, as the systemd unit allows (a unit with `ProtectSystem=strict` of one's own needs
-`ReadWritePaths=/etc`). A `dnsmasq` on the same machine that programs ask and that takes its servers
+`ReadWritePaths=/etc`, and `/run/resolvconf` for `resolvconf`). A `dnsmasq` on the same machine that programs ask and that takes its servers
 from `/etc/resolv.conf`, its default, would ask Weft, which asks it: Weft then doesn't use zones, and says so; set
 `no-resolv` or `resolv-file` in `dnsmasq.conf` (NetworkManager's `dns=dnsmasq` is fine). In a
 container, the file is the container's: only programs in it can look the zones' names up.
+
+**`resolvconf`:** Weft tells it its resolver, as DHCP clients and VPNs tell it theirs, and leaves the file
+alone. openresolv leaves the other servers out meanwhile (`resolvconf -x`); Debian's `resolvconf`
+lists them after Weft's, for when that doesn't answer. If Weft is killed, the entry goes in the same ways as
+above, or with a restart of the system. Where the entry has no effect, e.g. because
+`name_servers` in `/etc/resolvconf.conf` comes first, or programs ask a DNS server on the same machine that
+gets its own servers from `resolvconf`, Weft replaces `/etc/resolv.conf` instead.
+
+**NetworkManager:** its `dnsmasq` restarts when Weft adds or removes the zones, which takes a moment.
+If Weft is killed, only the zones' names don't resolve until its file is gone (the systemd unit,
+the next start, or `weft restore-dns`). Weft doesn't give NetworkManager DNS servers for its own
+interface: NetworkManager would then manage it, and remove Weft's routes. Without the `dnsmasq`, NetworkManager
+has no way to ask Weft for the zones only, and Weft replaces `/etc/resolv.conf`.
 
 **`systemd-resolved`:** the settings belong to the interface, so they're gone with it, also if Weft
 crashes. Weft reads the networks' servers from `/run/systemd/resolve/resolv.conf`, and asks them

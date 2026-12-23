@@ -67,10 +67,12 @@ jobs:
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: .github/scripts/annotate-failure.sh unshare -Urn scripts/e2e/websocket.sh target/release/weft
       # DNS zones, in the ways Linux has: /etc/resolv.conf alone,
-      # NetworkManager and systemd-resolved, with the systemd unit
+      # NetworkManager (with and without dnsmasq), systemd-resolved,
+      # openresolv and Debian's resolvconf, with the systemd unit
       - run: .github/scripts/annotate-failure.sh unshare -Urnm scripts/e2e/resolvconf.sh target/release/weft
       - run: .github/scripts/annotate-failure.sh sudo scripts/e2e/networkmanager.sh target/release/weft
       - run: .github/scripts/annotate-failure.sh sudo scripts/e2e/resolved.sh target/release/weft
+      - run: .github/scripts/annotate-failure.sh sudo scripts/e2e/resolvconf-tools.sh target/release/weft
       - run: .github/scripts/install-tools.sh nfpm
       - run: .github/scripts/package-linux.sh 0.0.0-ci target/release/weft amd64
       - run: |
