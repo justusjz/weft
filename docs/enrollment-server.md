@@ -109,7 +109,7 @@ Each option can also be an environment variable, e.g. `WEFT_SERVER_SECRET_FILE` 
 | `--secret-file` | (required) | A file with the secret that encrypts the CA key and the other secrets in the database (its first line); the same for every replica |
 | `--listen` | `[::]:8080` | TCP address and port for HTTP(S) |
 | `--tls-certificate`, `--tls-key` | none | The TLS certificate chain and key (PEM), e.g. from Let's Encrypt; TLS 1.3 only. Without them, plain HTTP: only behind a reverse proxy that does TLS |
-| `--forwarded` | off | Take the client's address from `X-Forwarded-For` (only behind a reverse proxy that sets it): for the audit log and the per-address limits. Then `--listen` must be reachable only by the proxy (e.g. `127.0.0.1:8080` with the proxy on the same machine, or a port that isn't published, as in the compose file): anyone who reaches it directly can claim any address. |
+| `--forwarded` | off | Take the client's address from `X-Forwarded-For` (only behind a reverse proxy that sets it): for the audit log and the per-address limits (an IPv6 /64 counts as one address; at most 32 requests of one at a time, then 429). Then `--listen` must be reachable only by the proxy (e.g. `127.0.0.1:8080` with the proxy on the same machine, or a port that isn't published, as in the compose file): anyone who reaches it directly can claim any address. |
 | `--admin` | `/run/weft/server.sock`, on macOS `/var/run/weft/server.sock`, on Windows `\\.\pipe\weft-server` | The admin socket (named pipe), for `weft-server code`, `invite`, `devices`, `remove` and `audit` (which take `--admin` too) |
 | `--url` | none | The server's URL, as devices and browsers reach it (e.g. `https://weft.example.com`): in invites and sign-in links. The setup in the web interface doesn't ask for it then, and it takes the place of the URL a network was set up with (devices enrolled before keep using the old one, so it must keep working for them). Without it, the setup asks |
 | `--lighthouse` and `--lighthouse-...` | off | This replica's own lighthouse, see below |
@@ -301,7 +301,7 @@ the provider with TLS 1.3 only, trusting the system's roots.
 |-----|---------|---------|
 | `issuer` | (required) | The provider's issuer URL, exactly as in its discovery document. Users are known by the provider's subject (`sub`), which is only unique per issuer: the database remembers the issuer, and the server doesn't start with another one. The web interface changes it only while no user's device is enrolled |
 | `client_id` | (required) | The server's client ID at the provider |
-| `client_secret_file` | (required) | A file with the client secret (first line); `import` puts the secret into the database, encrypted |
+| `client_secret_file` | (required) | A file with the client secret (first line); `import` puts the secret into the database, encrypted. In the web interface, enter it again when changing the issuer |
 | `scopes` | `["openid", "email", "profile", "offline_access"]` | The scopes asked for; `offline_access` gives the refresh token for the checks below |
 | `groups_claim` | `"groups"` | The userinfo claim with the user's groups |
 | `allowed_groups` | none | Who may sign in: members of one of these groups (anyone, if none) |
