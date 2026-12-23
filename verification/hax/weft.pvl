@@ -10,7 +10,7 @@
 
 (* ------------------------------------------------------------- Literals *)
 
-const nat_27, nat_32, nat_49, nat_60, nat_97, nat_100, nat_101, nat_102,
+const nat_27, nat_32, nat_49, nat_51, nat_60, nat_97, nat_100, nat_101, nat_102,
   nat_104, nat_105, nat_107, nat_110, nat_111, nat_112, nat_114, nat_115,
   nat_116, nat_118, nat_119: bitstring.
 
@@ -90,12 +90,21 @@ letfun weft__controlplane__kem__Impl_3__decapsulate(sk: bitstring, ct: bitstring
 letfun weft__controlplane__kem__Impl__hash(suite: bitstring, parts: bitstring) =
   crypto__hash(parts).
 
-(* the data keys: one-way in the shared secret, the PSK (an Option) and th *)
+(* What the signatures and the key schedule cover. The roles use one suite,
+   a v3 suite (10 to 13), whose transcript is the messages themselves;
+   symbolically, the hash of suites 1 to 9 is injective, so their
+   transcript H(a, b) would give the same results. *)
+letfun weft__controlplane__kem__Impl__direct_transcript(suite: bitstring) = True().
+letfun weft__controlplane__kem__Impl__transcript(suite: bitstring, a: bitstring, b: bitstring) =
+  (a, b).
+
+(* the data keys: one-way in the shared secret, the PSK (an Option) and the
+   transcript *)
 const label_i_to_r, label_r_to_i: bitstring.
 fun kdf(bitstring, bitstring, bitstring, bitstring): bitstring.
-letfun weft__controlplane__kem__Impl_4__derive(ss: bitstring, psk: bitstring, th: bitstring) =
+letfun weft__controlplane__kem__Impl_4__derive(ss: bitstring, psk: bitstring, t: bitstring) =
   weft__controlplane__kem__DataKeys__DataKeys(
-    kdf(ss, psk, th, label_i_to_r), kdf(ss, psk, th, label_r_to_i)).
+    kdf(ss, psk, t, label_i_to_r), kdf(ss, psk, t, label_r_to_i)).
 
 letfun weft__controlplane__kem__Impl__id(s: bitstring) = s.
 letfun weft__controlplane__kem__Impl__from_id(s: bitstring) = Some(s).

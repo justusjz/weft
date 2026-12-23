@@ -91,7 +91,10 @@ PSK (PSK required).
 `weft.pvl` follows the Tamarin model where it can:
 
 - One abstract signature scheme and KEM; the key schedule is a one-way
-  function of the shared secret, the PSK and `th`. Signatures are malleable:
+  function of the shared secret, the PSK and the transcript. The roles use
+  a v3 suite, whose signatures and keys cover the messages themselves
+  (`Suite::transcript`); symbolically, the hash that suites 1 to 9 use
+  instead is injective, which gives the same results. Signatures are malleable:
   a signature is the signature proper and an encoding variant that the
   attacker can change (as ECDSA's s and n - s, algorithms 2 to 4).
 - One CA, whose certificates bind one address to a public key; the attacker

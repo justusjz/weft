@@ -7,8 +7,12 @@ begin
  *   1. I -> R: offered AEADs, timestamp, tunnel ID, responder address,
  *              PSK ID, ephemeral public key, I's certificate
  *   2. R -> I: body = (AEAD, tunnel ID, ciphertext, R's certificate,
- *              whether R used the PSK), R's signature over H(msg1, body)
- *   3. I -> R: I's signature over H(msg1, msg2)
+ *              whether R used the PSK), R's signature over (msg1, body)
+ *   3. I -> R: I's signature over (msg1, msg2)
+ *
+ * This is the direct transcript of suites 10 to 13: the signatures and the
+ * key schedule cover the messages themselves. With -D=HASHED, the model is
+ * that of suites 6 to 9 instead, which cover their hash H(...).
  *
  * The rules are named after the functions in src/controlplane/handshake.rs.
  *
@@ -20,8 +24,8 @@ begin
  * Tamarin proposes goals and cases. The default (DFS) searches differently
  * and is much slower here. The derivation checks take a few seconds more
  * than Tamarin's default timeout of 5 seconds (0 would turn them off). All
- * lemmas take about a minute and a half together (`tamarin-prover --prove`
- * with the same options).
+ * lemmas take about two and a half minutes together (`tamarin-prover
+ * --prove` with the same options), a minute and a half with -D=HASHED.
  *
  * verification/mutants.py checks that the lemmas can fail: it weakens the
  * protocol in several ways and expects specific lemmas to be falsified.
@@ -35,8 +39,18 @@ begin
  *   secure is a computational argument outside this model (see
  *   verification/cryptoverif); a broken primitive is covered by revealing
  *   the keys of the sessions or peers using it.
- * - The key schedule is the XOR schedule of suites 6 to 9: one HMAC per
- *   component, keyed by its secret and tagged, XORed, then HKDF-Expand.
+ * - The key schedule is the XOR schedule of suites 10 to 13 (6 to 9 with
+ *   HASHED): one HMAC per component, keyed by its secret and tagged, XORed,
+ *   then HKDF-Expand. The direct transcript, the length-prefixed pair
+ *   (a, b), is a free function tr(a, b): injective, and computable from a
+ *   and b, but not taken apart. Taking it apart would give the attacker
+ *   nothing: it only ever occurs inside a signature or an HMAC, and its
+ *   parts are messages that went over the network. As a tuple, it keeps
+ *   the PSK secrecy lemmas from finishing (not within several minutes,
+ *   where they take under two as tr). So symbolically, the two transcripts
+ *   are the same (h is a free function too); what tells them apart is the
+ *   hash's collision resistance, which suites 10 to 13 don't need (see
+ *   verification/cryptoverif).
  *   With one abstract KEM, that's the shared secret's term and the PSK's.
  *   The XOR is a free function (xorK): Tamarin's xor builtin, which would
  *   also model terms cancelling, makes the precomputation exhaust memory
@@ -122,8 +136,9 @@ begin
  *   len(context) || context || algorithm || data (see "Algorithms" in
  *   docs/wire-format.md), not on the strings themselves.
  * - Messages are tuples, so their parts can't be confused. That rests on
- *   two properties of the implementation: transcript hashes prefix each
- *   message with its length, and CBOR decoding rejects trailing bytes.
+ *   two properties of the implementation: transcripts (and their hashes)
+ *   prefix each message with its length, and CBOR decoding rejects
+ *   trailing bytes.
  *   Without them, a man in the middle could append its own message 2 body
  *   to message 1 and impersonate the responder (see
  *   spliced_transcript_is_rejected in src/controlplane/handshake/tests.rs).
@@ -134,11 +149,12 @@ begin
  *   encoding variant that the KEM ignores, so the attacker can re-encode
  *   them without changing the shared secret (e.g. X25519 ignores bit 255
  *   of a public value, and accepts non-canonical ones). That doesn't help
- *   it: both signatures cover both encodings, and so does th, which goes
- *   into the keys. Not modeled: binding failures with keys an attacker
- *   generated (e.g. ML-KEM's with a crafted expanded key), where two
+ *   it: both signatures cover both encodings, and so does the transcript,
+ *   which goes into the keys. Not modeled: binding failures with keys an
+ *   attacker generated (e.g. ML-KEM's with a crafted expanded key), where two
  *   decapsulation keys yield the same shared secret. Honest nodes generate
- *   their own ephemeral keys, and th covers the public key either way.
+ *   their own ephemeral keys, and the transcript covers the public key
+ *   either way.
  * - Not modeled: that the initiator verifies R's signature before
  *   decapsulating (it only matters computationally, against malicious
  *   ciphertexts).
@@ -170,6 +186,7 @@ functions:
   kemPk/1, encaps/2, decaps/2,  // KEM
   hmac/2, expand/2,             // HMAC, HKDF-Expand
   xorK/2,                       // the XOR of the key schedule's terms
+  tr/2,                         // the length-prefixed pair (a, b)
   pick/1                        // the responder's AEAD choice
 
 equations:
@@ -192,23 +209,41 @@ macros:
     < <addrs, pk(signingKey)>
     , signature(certificateSigned(addrs, pk(signingKey)), caKey) >,
 
-  // what the signatures cover
+  pskId(psk) = h(<'weft psk id', psk>)
+
+/*
+ * What the signatures cover, and the transcript t that goes into the key
+ * schedule: for suites 10 to 13 the messages themselves, for suites 6 to 9
+ * (HASHED) their hash. t is what the initiator signs (message 3 adds
+ * nothing the keys need). In both, a session's th is h(<m1, m2>), the
+ * tiebreaker for tunnel selection, which identifies sessions here. (The
+ * preprocessor only works between blocks, hence several macros blocks.)
+ */
+#ifdef HASHED
+macros:
   responderSigned(m1, body) = <'weft handshake v1 responder', h(<m1, body>)>,
   initiatorSigned(m1, m2) = <'weft handshake v1 initiator', h(<m1, m2>)>,
+  transcript(m1, m2) = h(<m1, m2>),
+  labelIR(t) = <'weft v1 initiator to responder', t>,
+  labelRI(t) = <'weft v1 responder to initiator', t>
+#else
+macros:
+  responderSigned(m1, body) = <'weft handshake v3 responder', tr(m1, body)>,
+  initiatorSigned(m1, m2) = <'weft handshake v3 initiator', tr(m1, m2)>,
+  transcript(m1, m2) = tr(m1, m2),
+  labelIR(t) = 'weft v3 initiator to responder',
+  labelRI(t) = 'weft v3 responder to initiator'
+#endif
 
-  pskId(psk) = h(<'weft psk id', psk>),
-
-  // the XOR key schedule (suites 6 to 9, see "Key Schedule" in
-  // docs/wire-format.md), with th = h(<m1, m2>): what the initiator signs
-  // (message 3 adds nothing the keys need), and a revealed psk without a
-  // PSK. One HMAC per component, keyed by its secret, with the component's
-  // tag (one abstract KEM: 0x01; the PSK: 0xFF)
-  prk(psk, sharedSecret, th) =
-    xorK(hmac(sharedSecret, <'0x01', th>), hmac(psk, <'0xFF', th>)),
-  keyIR(psk, sharedSecret, th) =
-    expand(prk(psk, sharedSecret, th), <'weft v1 initiator to responder', th>),
-  keyRI(psk, sharedSecret, th) =
-    expand(prk(psk, sharedSecret, th), <'weft v1 responder to initiator', th>)
+macros:
+  // the XOR key schedule (see "Key Schedule" in docs/wire-format.md), with
+  // a revealed psk without a PSK. One HMAC per component, keyed by its
+  // secret, with the component's tag (one abstract KEM: 0x01; the PSK:
+  // 0xFF)
+  prk(psk, sharedSecret, t) =
+    xorK(hmac(sharedSecret, <'0x01', t>), hmac(psk, <'0xFF', t>)),
+  keyIR(psk, sharedSecret, t) = expand(prk(psk, sharedSecret, t), labelIR(t)),
+  keyRI(psk, sharedSecret, t) = expand(prk(psk, sharedSecret, t), labelRI(t))
 
 /* ---------------------------------------------------------------- Setup */
 
@@ -348,6 +383,7 @@ rule I_HandleMessage2:
       sharedSecret = decaps(~ephemeralKey, ct)
       m3 = signature(initiatorSigned(m1, m2), ~signingKey)
       th = h(<m1, m2>)
+      t = transcript(m1, m2)
   in
   [ St_I_AwaitMessage2(addrsA, caA, $B, $offer, ~signingKey, ~ephemeralKey, own, policy, m1)
   , !Trusts(~signingKey, ~caB)
@@ -357,29 +393,30 @@ rule I_HandleMessage2:
     , Eq(verify(sigB, responderSigned(m1, body), pkB), true)
     , IAccept(addrsA, pk(~signingKey), caA, $B, addrsB, pkB, pk(~caB), $offer, aead,
               kemPk(~ephemeralKey), ct, th,
-              keyIR(psk, sharedSecret, th), keyRI(psk, sharedSecret, th))
+              keyIR(psk, sharedSecret, t), keyRI(psk, sharedSecret, t))
     , ITranscript(kemPk(~ephemeralKey), ct, h(<m1, body>), th)
     , IPsk(kemPk(~ephemeralKey), ct, th, own, policy, used)
     , PskAccept(own, psk, used, policy)
     , PskUse(psk, used)
     ]->
-  [ Out(m3), !Session(th, psk, sharedSecret) ]
+  [ Out(m3), !Session(th, t, psk, sharedSecret) ]
 
 // A must have signed the transcript.
 rule R_HandleMessage3:
   let ct = encaps(~sharedSecret, ek)
       m3 = <sigA, variantA>
       th = h(<m1, m2>)
+      t = transcript(m1, m2)
   in
   [ St_R_AwaitMessage3(addrsB, pkB, caB, addrsA, pkA, caA, offer, aead, ek,
                        ~sharedSecret, psk, policy, used, m1, m2)
   , In(m3) ]
   --[ Eq(verify(sigA, initiatorSigned(m1, m2), pkA), true)
     , RAccept(addrsB, pkB, caB, addrsA, pkA, caA, offer, aead, ek, ct, th,
-              keyIR(psk, ~sharedSecret, th), keyRI(psk, ~sharedSecret, th))
+              keyIR(psk, ~sharedSecret, t), keyRI(psk, ~sharedSecret, t))
     , RPsk(th, psk, policy, used)
     ]->
-  [ !Session(th, psk, ~sharedSecret) ]
+  [ !Session(th, t, psk, ~sharedSecret) ]
 
 /* ------------------------------------------------------------- Attacker */
 
@@ -410,9 +447,9 @@ rule Reveal_SharedSecret:
 
 // A session's keys, identified by the transcript hash.
 rule Reveal_Session:
-  [ !Session(th, psk, sharedSecret) ]
+  [ !Session(th, t, psk, sharedSecret) ]
   --[ RevealSession(th) ]->
-  [ Out(<keyIR(psk, sharedSecret, th), keyRI(psk, sharedSecret, th)>) ]
+  [ Out(<keyIR(psk, sharedSecret, t), keyRI(psk, sharedSecret, t)>) ]
 
 // A PSK, e.g. through an insider.
 rule Reveal_PSK:

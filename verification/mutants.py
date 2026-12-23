@@ -6,6 +6,9 @@ over too little). The real model must verify all lemmas, and each mutant must
 falsify at least the lemmas that depend on what it removed. A lemma that
 survives a mutant it should catch is too weak, e.g. vacuously true.
 
+The mutants apply to the model's default, the direct transcript of suites
+10 to 13; symbolically, the hashed one of suites 6 to 9 is the same.
+
 Usage: verification/mutants.py [MUTANT...]
 """
 
@@ -87,15 +90,16 @@ MUTANTS = {
     ),
     "R_signs_body_only": (
         [(
-            "responderSigned(m1, body) = <'weft handshake v1 responder', h(<m1, body>)>",
-            "responderSigned(m1, body) = <'weft handshake v1 responder', h(body)>",
+            "responderSigned(m1, body) = <'weft handshake v3 responder', tr(m1, body)>",
+            "responderSigned(m1, body) = <'weft handshake v3 responder', body>",
         )],
         {"agreement_initiator", "agreement_initiator_transcript", "aead_downgrade"},
     ),
+    # secrecy_psk_responder takes about ten minutes here (5000 steps).
     "I_signs_m1_only": (
         [(
-            "initiatorSigned(m1, m2) = <'weft handshake v1 initiator', h(<m1, m2>)>",
-            "initiatorSigned(m1, m2) = <'weft handshake v1 initiator', h(m1)>",
+            "initiatorSigned(m1, m2) = <'weft handshake v3 initiator', tr(m1, m2)>",
+            "initiatorSigned(m1, m2) = <'weft handshake v3 initiator', m1>",
         )],
         {"agreement_responder"},
     ),
@@ -104,20 +108,18 @@ MUTANTS = {
         [("      m2 = <body, <sigB, variantB>>", "      m2 = <body, <sigB, 'canonical'>>")],
         {"malleable_transcript"},
     ),
-    # Keys without the transcript: sessions with different transcripts can
-    # then share keys, so revealing one session's keys (identified by th)
-    # reveals the other's. secrecy_psk_*: an attacker who can act as
+    # Keys without the transcript (in the HMACs; the v3 labels have none):
+    # sessions with different transcripts can then share keys, so revealing
+    # one session's keys (identified by th) reveals the other's. secrecy_psk_*: an attacker who can act as
     # responder (here: an insider) encapsulates the same secret to two
     # initiator sessions, which then derive the same keys even with the PSK.
     # secrecy_initiator: the attacker
     # re-encodes message 2, and signs message 3 for the responder's th with
     # the initiator's leaked key; the two partners then have different th,
     # but the same keys.
-    "keys_without_th": (
+    "keys_without_transcript": (
         [
-            ("<'weft v1 initiator to responder', th>", "'weft v1 initiator to responder'"),
-            ("<'weft v1 responder to initiator', th>", "'weft v1 responder to initiator'"),
-            ("xorK(hmac(sharedSecret, <'0x01', th>), hmac(psk, <'0xFF', th>))",
+            ("xorK(hmac(sharedSecret, <'0x01', t>), hmac(psk, <'0xFF', t>))",
              "xorK(hmac(sharedSecret, '0x01'), hmac(psk, '0xFF'))"),
         ],
         {"secrecy_initiator", "secrecy_psk_initiator", "secrecy_psk_responder"},
@@ -125,10 +127,10 @@ MUTANTS = {
     # Symbolically harmless: the two signed structures differ anyway.
     "same_context_both": (
         [
-            ("<'weft handshake v1 responder', h(<m1, body>)>",
-             "<'weft handshake v1', h(<m1, body>)>"),
-            ("<'weft handshake v1 initiator', h(<m1, m2>)>",
-             "<'weft handshake v1', h(<m1, m2>)>"),
+            ("<'weft handshake v3 responder', tr(m1, body)>",
+             "<'weft handshake v3', tr(m1, body)>"),
+            ("<'weft handshake v3 initiator', tr(m1, m2)>",
+             "<'weft handshake v3', tr(m1, m2)>"),
         ],
         set(),
     ),
@@ -140,7 +142,7 @@ def prove(path, lemma):
         out = subprocess.run(
             ["tamarin-prover", "--stop-on-trace=SEQDFS", "--derivcheck-timeout=60",
              f"--prove={lemma}", str(path)],
-            capture_output=True, text=True, timeout=300,
+            capture_output=True, text=True, timeout=1200,
         ).stdout
     except subprocess.TimeoutExpired:
         return "timeout"

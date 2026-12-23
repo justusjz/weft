@@ -35,7 +35,7 @@ MUTANTS = {
         """        if !peer
             .tbs()
             .public_key
-            .verify(RESPONDER_CONTEXT, &signed, &outer.signature)
+            .verify(responder_context(self.suite), &signed, &outer.signature)
         {
             return Err(HandshakeError::BadSignature);
         }
@@ -44,12 +44,11 @@ MUTANTS = {
         {"core": "false false true true false true false false false false"},
     ),
     "responder_no_signature_check": (
-        """        if !self
-            .peer
-            .tbs()
-            .public_key
-            .verify(INITIATOR_CONTEXT, &transcript_hash, &m3.signature)
-        {
+        """        if !self.peer.tbs().public_key.verify(
+            initiator_context(self.suite),
+            &transcript,
+            &m3.signature,
+        ) {
             return Err(HandshakeError::BadSignature);
         }
 """,
