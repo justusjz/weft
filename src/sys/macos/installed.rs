@@ -28,19 +28,21 @@ fn launchctl(args: &[&str]) -> io::Result<()> {
 }
 
 /// Root runs `program` from now on: nobody else may be able to replace it.
+/// Not in /Applications either: the group admin may write there, so every
+/// program an administrator runs could, without their password.
 fn check_program(program: &Path) -> io::Result<()> {
     for path in program.ancestors() {
         let meta = fs::metadata(path)?;
         // others may only add to a directory with the sticky bit
         let others = meta.mode() & 0o002 != 0 && meta.mode() & 0o1000 == 0;
-        // the group admin (80) may write to /Applications
-        let group = meta.mode() & 0o020 != 0 && !matches!(meta.gid(), 0 | 80);
+        let group = meta.mode() & 0o020 != 0 && meta.gid() != 0;
         if meta.uid() != 0 || others || group {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
                     "{} can be changed by users other than root, who would then control the \
-                     service: put weft where only root can write, e.g. /usr/local/libexec",
+                     service: put weft where only root can write, e.g. /Library/Application \
+                     Support/Weft",
                     path.display()
                 ),
             ));

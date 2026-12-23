@@ -1,7 +1,8 @@
 #!/bin/bash
 # Build the macOS installer, assets/weft-desktop-<version>-macos.pkg: the app
-# in /Applications (with weft in it), owned by root, and its service. Not
-# signed: macOS only opens it after its quarantine attribute is removed
+# in /Applications, and weft, which the service runs as root, where only root
+# can write (unlike /Applications, which the group admin can). Not signed:
+# macOS only opens it after its quarantine attribute is removed
 # (xattr -d com.apple.quarantine <file>).
 #
 #   package.sh <version> <weft> <weft-desktop>
@@ -10,8 +11,11 @@ version=$1 weft=$(realpath "$2") desktop=$(realpath "$3")
 cd "$(dirname "$0")/../.."
 work=$(mktemp -d)
 app="$work/root/Applications/Weft.app/Contents"
-mkdir -p "$app/MacOS" "$app/Resources" "$work/scripts" assets
-install -m755 "$weft" "$app/MacOS/weft"
+installed="/Library/Application Support/Weft"
+umask 022
+mkdir -p "$app/MacOS" "$app/Resources" "$work/root$installed" "$work/scripts" assets
+install -m755 "$weft" "$work/root$installed/weft"
+ln -s "$installed/weft" "$app/MacOS/weft"
 install -m755 "$desktop" "$app/MacOS/weft-desktop"
 cp LICENSE desktop/assets/fonts/LICENSE.txt "$app/Resources/"
 # the numbers alone, as Apple wants them
@@ -46,7 +50,7 @@ done
 iconutil -c icns -o "$app/Resources/weft.icns" "$work/weft.iconset"
 cat > "$work/scripts/postinstall" <<'SCRIPT'
 #!/bin/sh
-exec /Applications/Weft.app/Contents/MacOS/weft service install
+exec "/Library/Application Support/Weft/weft" service install
 SCRIPT
 chmod 755 "$work/scripts/postinstall"
 # always there, not wherever another copy of the app is

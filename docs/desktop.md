@@ -32,7 +32,7 @@ the desktop's settings, or for one user with a file of that name in `~/.config/a
 `Hidden=true`.
 
 **macOS:** `desktop/macos/package.sh` builds an installer, which puts the app into `/Applications` and
-starts the service. **Windows:** `desktop/windows/install.ps1` puts `weft.exe` and `weft-desktop.exe`
+`weft` into `/Library/Application Support/Weft`, and starts the service. **Windows:** `desktop/windows/install.ps1` puts `weft.exe` and `weft-desktop.exe`
 from its own directory into `C:\Program Files\Weft` and installs the service. Neither is signed. The
 service must be in a place only administrators can write to, and refuses to be installed elsewhere.
 

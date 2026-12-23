@@ -42,8 +42,17 @@ fn check(output: &Output) -> io::Result<()> {
     }))
 }
 
-/// Weft's command line program: beside this one.
+/// Where the macOS installer puts weft (see `macos/package.sh`): it's run as
+/// root, and other programs may be able to replace what's in /Applications.
+#[cfg(target_os = "macos")]
+const INSTALLED: &str = "/Library/Application Support/Weft/weft";
+
+/// Weft's command line program: beside this one, or where it's installed.
 fn weft() -> io::Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    if std::path::Path::new(INSTALLED).exists() {
+        return Ok(INSTALLED.into());
+    }
     let weft = std::env::current_exe()?.with_file_name(match cfg!(windows) {
         true => "weft.exe",
         false => "weft",

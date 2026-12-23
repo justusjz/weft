@@ -63,6 +63,24 @@ struct PendingJoin {
     enrolling: Option<Enrolling>,
 }
 
+/// Reads all have to be done by `until`: a client that sends a byte every few
+/// seconds doesn't keep its place, which others may need.
+struct Until<'a> {
+    stream: &'a mut Stream,
+    until: Instant,
+}
+
+impl Read for Until<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "request too slow"));
+        }
+        self.stream.set_timeout(left)?;
+        self.stream.read(buf)
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -147,9 +165,12 @@ impl Server {
     /// `id`: what the request was counted as; ends with it.
     fn answer(&self, mut stream: Stream, user: Option<User>, id: &str) -> io::Result<()> {
         let mut line = zeroize::Zeroizing::new(Vec::new());
-        let received = stream.set_timeout(TIMEOUT).and_then(|()| {
-            BufReader::new((&mut stream).take(MAX_REQUEST)).read_until(b'\n', &mut line)
-        });
+        let until = Until {
+            stream: &mut stream,
+            until: Instant::now() + TIMEOUT,
+        };
+        let received = BufReader::new(until.take(MAX_REQUEST)).read_until(b'\n', &mut line);
+        let received = received.and_then(|_| stream.set_timeout(TIMEOUT));
         let user = received.and_then(|_| user.map_or_else(|| stream.user(), Ok));
         let user = match user {
             Ok(user) if user.id != id => {
