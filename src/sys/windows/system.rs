@@ -4,6 +4,8 @@ use std::{fs::OpenOptions, net::SocketAddr, path::PathBuf};
 
 pub const DNS_SETTINGS: &str = "the network adapters' DNS settings";
 
+pub use super::wintun::own_as_administrators;
+
 /// The network adapters' DNS servers.
 pub fn dns_servers() -> Vec<SocketAddr> {
     super::dns::servers()

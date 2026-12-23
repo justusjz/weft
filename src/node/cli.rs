@@ -538,6 +538,9 @@ fn protect_memory() -> io::Result<()> {
 }
 
 pub fn main() -> io::Result<()> {
+    // fails unless elevated: then nothing Weft trusts is created
+    #[cfg(windows)]
+    let _ = sys::system::own_as_administrators();
     match Cli::parse().command {
         Command::Ca {
             name,
