@@ -559,7 +559,7 @@ impl Harness {
                     .table
                     .with_overlay(&peer, |t| t.id());
                 if let Some(id) = id {
-                    self.sim.nodes[i].control.handle_close(peer, id);
+                    self.sim.nodes[i].control.handle_close(peer, id, now);
                     self.sim.collect(i);
                 }
             }
