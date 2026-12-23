@@ -2,6 +2,7 @@
 //! FreeBSD; waiting, the terminal, signals and the system's files with
 //! Linux too (`unix`).
 
+pub mod dns;
 pub mod memory;
 pub mod tun;
 

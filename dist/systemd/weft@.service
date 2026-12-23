@@ -35,6 +35,8 @@ ConditionPathExists=|/etc/weft/%i/config.toml
 Type=exec
 ExecStart=/usr/bin/weft run --network %i
 ExecReload=/usr/bin/weft reload --network %i
+# if it was killed: /etc/resolv.conf as it was before (see ReadWritePaths=)
+ExecStopPost=-/usr/bin/weft restore-dns
 Restart=on-failure
 RestartSec=5s
 # SIGTERM only to the parent, which stops the node (closing its tunnels
@@ -61,6 +63,11 @@ StateDirectoryMode=0700
 DevicePolicy=closed
 DeviceAllow=/dev/net/tun rw
 ProtectSystem=strict
+# only for DNS zones without systemd-resolved: there, Weft puts its resolver
+# into /etc/resolv.conf, which takes the whole directory (the file is
+# replaced, by others too). With systemd-resolved, this line can go
+# (systemctl edit weft@: ReadWritePaths= with nothing, then those needed)
+ReadWritePaths=/etc
 ProtectHome=yes
 PrivateTmp=yes
 ProtectProc=invisible

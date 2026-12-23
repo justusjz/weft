@@ -2,6 +2,7 @@
 //! TUN devices are mostly macOS's; waiting, the terminal, signals and the
 //! system's files are shared with both (`unix`).
 
+pub mod dns;
 pub mod memory;
 pub mod tun;
 
