@@ -111,7 +111,15 @@ zones() { # network, zones
 $lan "$BIN" run --config l.toml 2>l.log & PIDS="$PIDS $!"
 start() { "$BIN" run --config "$1.toml" 2>>"$1.log" & }
 ours() { grep -q "^# weft: " $CONF; }
-stop() { kill "$1"; wait "$1" || fail "didn't stop cleanly"; }
+# only the parent: the node then ends by itself (maybe as a zombie, if this
+# container's init doesn't care)
+kill_home() {
+  NODE=$(pgrep -P $HOME_PID)
+  kill -KILL $HOME_PID; wait $HOME_PID 2>/dev/null || true
+  until_true "the node outlives its parent" ended
+}
+ended() { [ ! -e "/proc/$NODE" ] || grep -q "^State:.Z" "/proc/$NODE/status"; }
+stop() { kill "$1" || fail "stopped by itself"; wait "$1" || fail "didn't stop cleanly"; }
 
 printf 'nameserver 10.9.0.1\nsearch lan\noptions trust-ad timeout:2\n' > $CONF
 cp $CONF before
@@ -173,9 +181,7 @@ start home; HOME_PID=$!
 expect home.internal 10.42.0.2 "to be killed"
 "$BIN" restore-dns | grep -q "nothing to restore" || fail "a running node's settings"
 ours || fail "a running node's settings are gone"
-kill -KILL $HOME_PID; wait $HOME_PID 2>/dev/null || true
-gone() { ! "$BIN" status --config home.toml; }
-until_true "the node outlives its parent" gone
+kill_home
 ours || fail "who restored it?"
 "$BIN" restore-dns | grep -q "^restored" || fail "restore-dns"
 cmp before $CONF || fail "not as before"
@@ -183,8 +189,7 @@ expect www.example.com 192.0.2.1 "without Weft"
 # the next start does it as well, also if it has no zones itself
 start home; HOME_PID=$!
 expect home.internal 10.42.0.2 "to be killed again"
-kill -KILL $HOME_PID; wait $HOME_PID 2>/dev/null || true
-until_true "the node outlives its parent" gone
+kill_home
 zones home ""
 start home; HOME_PID=$!
 until_true "not restored at the start" cmp before $CONF

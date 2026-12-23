@@ -251,6 +251,14 @@ pub fn add_host_route(interface: &str, address: IpAddr) -> io::Result<()> {
     if let Some(other) = host_route_of(&String::from_utf8_lossy(&output.stdout), address)
         && other != interface
     {
+        // of a node that was killed: FreeBSD's device stays, and the route
+        // may, too
+        #[cfg(target_os = "freebsd")]
+        if unused(other) {
+            log::info!(interface = other; "removing the resolver's route of a node that was killed");
+            delete_host_route(other, address)?;
+            return add_host_route(interface, address);
+        }
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("{other} has a route to {address}"),
@@ -263,6 +271,24 @@ pub fn add_host_route(interface: &str, address: IpAddr) -> io::Result<()> {
             yields: false,
         },
     )
+}
+
+/// Whether `interface` is a TUN device no program has open.
+#[cfg(target_os = "freebsd")]
+fn unused(interface: &str) -> bool {
+    let output = Command::new(IFCONFIG)
+        .arg(interface)
+        .env("LC_ALL", "C")
+        .output();
+    output.is_ok_and(|o| {
+        let text = String::from_utf8_lossy(&o.stdout);
+        // `groups: tun`, whatever its name
+        let tun = text
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("groups:"))
+            .any(|groups| groups.split_whitespace().any(|g| g == "tun"));
+        o.status.success() && tun && !text.contains("Opened by PID")
+    })
 }
 
 /// The interface with a route to just `address`, in what `route get` says.
