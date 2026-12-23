@@ -40,7 +40,11 @@ with the secrets of all other components given to the adversary:
 | `DH`  | nnPRF-ODH for HMAC keyed by `g^xy` | `default` (classical) |
 | `PSK` | HMAC is a PRF | `pq` (post-quantum sound) |
 
-the following are proved:
+nnPRF-ODH is the variant without oracles: `HMAC(g^xy, ·)` is a PRF given
+`g^x` and `g^y`. DDH together with HMAC being a PRF under a random group
+element as its key implies it, without a random oracle.
+
+The following are proved:
 
 - **Key secrecy** of the initiator's and of the responder's key, as
   real-or-random over all fresh sessions at once, including forward secrecy
