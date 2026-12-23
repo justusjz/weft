@@ -1,0 +1,10 @@
+# in /etc/xdg/autostart: the icon in the panel, and notifications
+[Desktop Entry]
+Type=Application
+Name=Weft
+Comment=Connect this computer to Weft networks
+Exec=weft-desktop --tray
+Icon=dev.nefario.weft
+Terminal=false
+NoDisplay=true
+X-GNOME-UsesNotifications=true

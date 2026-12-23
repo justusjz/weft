@@ -1,0 +1,53 @@
+# The service behind the desktop app (`weft service run`): it joins networks
+# and connects them, as weft@<name>.service, for the users who may (see
+# "The Desktop App" in docs/desktop.md). Not needed without the app: then
+# nothing should run that isn't.
+[Unit]
+Description=Weft's service for the desktop app
+Documentation=https://github.com/justusjz/weft
+After=dbus.service polkit.service
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/weft service run
+Restart=on-failure
+RestartSec=5s
+
+# Root, but with none of its capabilities except to read and write the
+# networks' directories, whoever they belong to, and to look at the app's
+# process, which polkit wants identified. It asks systemd to start the
+# networks, and polkit who may.
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_CHOWN CAP_SYS_PTRACE
+NoNewPrivileges=yes
+UMask=0077
+RuntimeDirectory=weft-service
+RuntimeDirectoryMode=0755
+StateDirectory=weft
+StateDirectoryMode=0700
+
+DevicePolicy=closed
+PrivateDevices=yes
+ProtectSystem=strict
+# networks an administrator made there: their firewall rules
+ReadWritePaths=-/etc/weft
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# enrollment servers, D-Bus and the app
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
