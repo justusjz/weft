@@ -443,8 +443,17 @@ impl PeerRules {
 
     /// Whether everything may go out from our own addresses (there are no
     /// outbound rules for them).
+    #[cfg(test)]
     pub fn open_outbound(&self) -> bool {
         self.open_outbound.is_some()
+    }
+
+    /// Whether everything may go out from `local`: it's one of our own
+    /// addresses, and there are no outbound rules for them.
+    fn opens_outbound(&self, local: IpAddr) -> bool {
+        self.open_outbound
+            .as_ref()
+            .is_some_and(|own| own.contains(local))
     }
 
     /// Whether an outgoing packet with this flow, from our address
@@ -454,11 +463,7 @@ impl PeerRules {
     }
 
     fn outbound_hit(&self, flow: &Flow, local: IpAddr) -> Option<Hit> {
-        if self
-            .open_outbound
-            .as_ref()
-            .is_some_and(|own| own.contains(local))
-        {
+        if self.opens_outbound(local) {
             return Some(Hit::rule(IMPLICIT));
         }
         self.outbound.hit(flow, local)
@@ -646,6 +651,23 @@ pub fn addresses(packet: &[u8]) -> (IpAddr, IpAddr) {
         let src: [u8; 16] = packet[8..24].try_into().unwrap();
         let dst: [u8; 16] = packet[24..40].try_into().unwrap();
         (Ipv6Addr::from(src).into(), Ipv6Addr::from(dst).into())
+    }
+}
+
+/// The source address of an IP packet that may be malformed (unlike
+/// `addresses`, which is for parsed ones): `None` if it's too short to have
+/// one, or of another IP version.
+fn source(packet: &[u8]) -> Option<IpAddr> {
+    match packet.first()? >> 4 {
+        4 => {
+            let src: [u8; 4] = packet.get(12..16)?.try_into().ok()?;
+            Some(Ipv4Addr::from(src).into())
+        }
+        6 => {
+            let src: [u8; 16] = packet.get(8..24)?.try_into().ok()?;
+            Some(Ipv6Addr::from(src).into())
+        }
+        _ => None,
     }
 }
 
@@ -1480,8 +1502,13 @@ pub fn outbound_hit(
         Some(f) => conntrack
             .outgoing_hit(ends(), f, rules, tick)
             .ok_or_else(|| Verdict::denied(rules.reject_outbound, flow.as_ref())),
-        // only without outbound rules: the kernel's packet, our problem
-        None if rules.open_outbound() => Ok(Hit::rule(IMPLICIT)),
+        // only without outbound rules, and from our own addresses: the
+        // kernel's packet, our problem. Not from a served network, which
+        // is closed but for what the rules allow, and no rule can match
+        // what we can't read
+        None if source(packet).is_some_and(|src| rules.opens_outbound(src)) => {
+            Ok(Hit::rule(IMPLICIT))
+        }
         None => Err(Verdict::denied(rules.reject_outbound, None)),
     }
 }
@@ -2184,6 +2211,39 @@ mod tests {
         assert!(!r.open_outbound());
         assert!(!r.allows_outbound(&tcp(40000, 22), US.into()));
         assert!(closing.served().is_empty());
+    }
+
+    #[test]
+    fn unparseable_packets_only_go_out_from_our_own_addresses() {
+        let lan: Prefix = "fd99::/64".parse().unwrap();
+        let rules = Rules {
+            outbound: vec![Rule {
+                protocol: Protocol::Any,
+                port: None,
+                peers: Peers::All,
+                local: Some(vec![lan]),
+            }],
+            ..Rules::default()
+        };
+        let own = PrefixSet::new([Prefix::host(US)]);
+        let r = rules.for_addresses(&[PEER.into()], &[], &own);
+        assert!(r.open_outbound());
+        let ct = Conntrack::new(100, 100);
+        // a TCP header cut short, from `src`
+        let truncated = |src: Ipv6Addr| {
+            let mut p = packet(6, &[0, 1]);
+            p[8..24].copy_from_slice(&src.octets());
+            p
+        };
+        let check = |p: &[u8]| check_outbound(p, PEER, &sides(), &r, &ct, 0);
+        // the kernel's own: out it goes
+        assert_eq!(check(&truncated(US)), Verdict::Allow);
+        // from the network behind us, no rule can match what can't be read
+        assert_eq!(check(&truncated("fd99::5".parse().unwrap())), Verdict::Drop);
+        // nor without a source at all
+        assert_eq!(check(&[0x60, 0, 0, 0]), Verdict::Drop);
+        assert_eq!(check(&[0x45; 14]), Verdict::Drop);
+        assert_eq!(check(&[]), Verdict::Drop);
     }
 
     #[test]
