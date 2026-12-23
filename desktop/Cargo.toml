@@ -14,7 +14,7 @@ publish = false
 # drawn with OpenGL, with an accessibility tree for screen readers
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 interprocess = "2.4.11"
-jiff = "0.2"
+jiff = "1.1"
 # file dialogs, on Linux through the desktop portal
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal", "wayland"] }
 serde = { version = "1.0.230", features = ["derive"] }
