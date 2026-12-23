@@ -414,7 +414,7 @@ doesn't answer them. The lighthouse's firewall lets each route's groups in to it
 Where routes overlap, the most specific one decides, as in a routing table: with `0.0.0.0/0` for
 "staff" and `192.168.1.0/24` for "admins", staff devices don't reach `192.168.1.0/24`. The proxy
 never connects to the machine itself (its loopback addresses and its own, so not to the server
-behind Caddy either), to link-local addresses (cloud metadata services), nor to the overlay's
+behind Caddy either), to cloud metadata services (link-local addresses, and a few others), nor to the overlay's
 (which a default route covers): those stay out of reach. Routes need Linux.
 
 The web interface's Routes page edits them (the audit log records each change): the server

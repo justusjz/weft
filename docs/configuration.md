@@ -710,7 +710,9 @@ and goes to the application with its own query ID and spelling of the name. Once
 was asked: with `fallback` (the default), the query goes upstream like any other, so names the
 servers don't know still resolve (for at most 10 seconds per answer, "no such name" included,
 since the zone's servers may know the name soon); without it, the application gets the last server's reply, or
-SERVFAIL if none replied. Answers aren't checked beyond that, and DNSSEC records pass through.
+SERVFAIL if none replied. Servers outside the overlay get queries over UDP with the name in random
+upper and lower case, as in Weft's own lookups (see `dns_servers`): a reply that spells it otherwise
+may be forged, so the server is asked again over TCP. Answers aren't checked beyond that, and DNSSEC records pass through.
 
 The servers should be recursive resolvers (such as a company's internal DNS servers), not
 authoritative-only servers: Weft passes their answers on as they are, and applications don't
@@ -1066,7 +1068,8 @@ Nothing else (other protocols, IP fragments, ICMP errors from the hosts) is carr
 connects only to the served networks (as they are after the last reload). Even if a served network covers them (e.g.
 `0.0.0.0/0`), the proxy never connects to the machine itself (loopback addresses and its own
 addresses, so not to services behind its reverse proxy either), nor to link-local addresses
-(cloud metadata services, at `169.254.169.254`). Packets to overlay addresses other than the
+(cloud metadata services, at `169.254.169.254`), nor to other cloud metadata services' addresses
+(`fd00:ec2::254`, `fd20:ce::254`, `168.63.129.16`, `100.100.100.200`). Packets to overlay addresses other than the
 gateway's own are dropped, rather than reaching those nodes from the gateway.
 
 ### Full Tunnel

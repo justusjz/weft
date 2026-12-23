@@ -456,7 +456,11 @@ fn tcp_rules(
     rules
         .get_mut(&libc::SYS_getsockopt)
         .expect("inserted")
-        .push(sockopt(libc::SOL_SOCKET, libc::SO_ERROR));
+        .extend([
+            sockopt(libc::SOL_SOCKET, libc::SO_ERROR),
+            // whether an address is the machine's own (`gateway::own`)
+            sockopt(libc::IPPROTO_IP, libc::IP_MTU),
+        ]);
     rules.insert(
         libc::SYS_setsockopt,
         vec![

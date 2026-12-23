@@ -28,7 +28,7 @@ mod udp;
 use std::{
     collections::VecDeque,
     io,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::fd::OwnedFd,
     time::{Duration, Instant},
 };
@@ -41,7 +41,7 @@ use crate::{
     util::{prefix::PrefixSet, stop::Stop},
 };
 
-use crate::node::resolver::stack::allow_fragments;
+use crate::node::resolver::{IPV4, IPV6, stack::allow_fragments};
 use packet::Parsed;
 
 /// The kinds of sockets the proxy opens.
@@ -124,9 +124,13 @@ fn unchecked(kind: Kind, addr: SocketAddr) -> io::Result<OwnedFd> {
 /// route covers them all): the machine itself, i.e. loopback and its own
 /// addresses (or a device would reach the services behind the machine's
 /// reverse proxy, or its firewall), unspecified ones (the machine too),
-/// link-local ones (cloud metadata services, at 169.254.169.254), and IPv4
-/// addresses within IPv6 ones (a dual-stack socket reaches them).
+/// link-local ones (cloud metadata services, at 169.254.169.254), those of
+/// other cloud metadata services, Weft's own resolver, and IPv4 addresses
+/// within IPv6 ones (a dual-stack socket reaches them).
 fn beyond_reach(ip: IpAddr) -> bool {
+    if METADATA.contains(&ip) || [IpAddr::V4(IPV4), IpAddr::V6(IPV6)].contains(&ip) {
+        return true;
+    }
     let special = match ip {
         IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified() || v4.is_link_local(),
         IpAddr::V6(v6) => {
@@ -139,9 +143,22 @@ fn beyond_reach(ip: IpAddr) -> bool {
     special || own(ip)
 }
 
-/// Whether `ip` is one of the machine's own addresses: the system sends to
-/// those from themselves (a local route), so a UDP socket "connected" to
-/// it (which sends nothing) gets it as its own address.
+/// Cloud metadata services, which hand out credentials to whoever is on the
+/// machine, at addresses that aren't link-local: AWS and Google Cloud over
+/// IPv6, Azure's host, and Alibaba Cloud.
+const METADATA: [IpAddr; 4] = [
+    IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)),
+    IpAddr::V6(Ipv6Addr::new(0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254)),
+    IpAddr::V4(Ipv4Addr::new(168, 63, 129, 16)),
+    IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
+];
+
+/// Whether `ip` is one of the machine's own addresses: a UDP socket
+/// "connected" to it (which sends nothing) tells how the system would send
+/// there. That's from the address itself, or, to further IPv4 addresses in
+/// a network, from the interface's first one: then through the loopback
+/// interface, whose MTU no other link has (64 KiB, unless someone lowered
+/// it).
 fn own(ip: IpAddr) -> bool {
     use socket2::{Domain, Protocol, Socket, Type};
     let addr = SocketAddr::new(ip, 9);
@@ -152,9 +169,20 @@ fn own(ip: IpAddr) -> bool {
     };
     // unreachable: not ours (and the real connection fails the same way)
     probe.connect(&addr.into()).is_ok()
-        && probe
+        && (probe
             .local_addr()
             .is_ok_and(|a| a.as_socket().is_some_and(|a| a.ip() == ip))
+            || ip.is_ipv4() && path_mtu(&probe).is_none_or(|mtu| mtu >= LOOPBACK_MTU))
+}
+
+/// The loopback interface's MTU as the system tells it: at most the largest
+/// IPv4 packet (65535 bytes).
+const LOOPBACK_MTU: libc::c_int = 65535;
+
+/// The MTU towards the address an IPv4 socket is connected to.
+fn path_mtu(socket: &socket2::Socket) -> Option<libc::c_int> {
+    use nix::sys::socket::{getsockopt, sockopt::IpMtu};
+    getsockopt(socket, IpMtu).ok()
 }
 
 /// How long the thread sleeps at most while it has flows: it looks at
@@ -336,6 +364,9 @@ pub(super) mod tests {
             "::ffff:10.0.0.1",
             "169.254.169.254",
             "fe80::1",
+            "fd00:ec2::254",
+            "100.100.100.200",
+            "100.100.100.53",
         ] {
             let addr = SocketAddr::new(ip.parse().unwrap(), 80);
             let e = open(Kind::Tcp, addr, &everything).unwrap_err();
@@ -347,6 +378,20 @@ pub(super) mod tests {
             let mine = probe.local_addr().unwrap().ip();
             assert!(beyond_reach(mine), "{mine}");
             assert!(!beyond_reach("192.0.2.1".parse().unwrap()));
+        }
+    }
+
+    /// Further addresses in the same network, which the system sends to
+    /// from the first one. Needs a network namespace of its own: run by
+    /// hand, as root (`unshare -n`, with `ip link set lo up`), after
+    /// `ip tuntap add d0 mode tun`, `ip link set d0 up` and
+    /// `ip addr add` of 198.51.100.1/24 and 198.51.100.2/24.
+    #[test]
+    #[ignore = "needs a network namespace with these addresses"]
+    fn never_reaches_the_machines_other_addresses() {
+        for (ip, own) in [(1, true), (2, true), (3, false)] {
+            let ip = IpAddr::from([198, 51, 100, ip]);
+            assert_eq!(beyond_reach(ip), own, "{ip}");
         }
     }
 

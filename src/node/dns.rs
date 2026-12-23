@@ -36,11 +36,15 @@ use crate::sys::wait::{Readiness, wait};
 use crate::util::stop::Stop;
 
 /// Longest host name (in its text form, without a trailing dot).
-const MAX_NAME_LEN: usize = 253;
+pub(super) const MAX_NAME_LEN: usize = 253;
 /// The UDP payload size we announce with EDNS0 (the usual safe value).
 const UDP_SIZE: u16 = 1232;
 /// How long one try waits for an answer.
 pub const TRY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Compression pointers followed at most in a name (servers write one, at
+/// its end): a message full of names that are long chains of them would keep
+/// us busy.
+const MAX_POINTERS: usize = 16;
 /// CNAMEs followed at most.
 const MAX_CNAMES: usize = 8;
 /// Replies in a row with the question's case changed after which a server
@@ -213,8 +217,8 @@ pub fn parse_response(
 
 /// The name at `pos`, in lowercase text form without a trailing dot, and
 /// the position after it. Compression pointers may only point backwards
-/// (so there are no loops), and labels may only contain printable ASCII
-/// other than dots.
+/// (so there are no loops), a name takes `MAX_POINTERS` of them at most, and
+/// labels may only contain printable ASCII other than dots.
 fn read_name(msg: &[u8], pos: usize) -> Option<(Vec<u8>, usize)> {
     read_name_as(msg, pos, true)
 }
@@ -224,6 +228,7 @@ pub(crate) fn read_name_as(msg: &[u8], pos: usize, lower: bool) -> Option<(Vec<u
     let mut name = Vec::new();
     let mut at = pos;
     let mut end = None;
+    let mut pointers = 0;
     loop {
         let len = *msg.get(at)?;
         match len >> 6 {
@@ -253,7 +258,8 @@ pub(crate) fn read_name_as(msg: &[u8], pos: usize, lower: bool) -> Option<(Vec<u
             }
             3 => {
                 let target = usize::from(u16::from_be_bytes([len, *msg.get(at + 1)?]) & 0x3fff);
-                if target >= at {
+                pointers += 1;
+                if target >= at || pointers > MAX_POINTERS {
                     return None;
                 }
                 end.get_or_insert(at + 2);
@@ -341,7 +347,7 @@ struct Lookup {
 
 /// Whether a server changes the question's case (see `CASE_STRIKES`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct ServerCase {
+pub(super) struct ServerCase {
     /// Replies in a row that changed it.
     strikes: u8,
     /// Until when it gets lowercase names.
@@ -349,13 +355,13 @@ struct ServerCase {
 }
 
 impl ServerCase {
-    fn lowercase(&self, now: Instant) -> bool {
+    pub(super) fn lowercase(&self, now: Instant) -> bool {
         self.lowercase_until.is_some_and(|until| now < until)
     }
 
     /// A reply changed the case: whether the server gets lowercase names
     /// from now on.
-    fn strike(&mut self, now: Instant) -> bool {
+    pub(super) fn strike(&mut self, now: Instant) -> bool {
         if self.lowercase(now) {
             return false;
         }
@@ -1016,6 +1022,19 @@ pub mod tests {
             parse_response(&bad, 7, "lh.example.org", TYPE_A),
             Err(ReplyError::Ignored)
         );
+    }
+
+    #[test]
+    fn names_with_chains_of_pointers() {
+        // each points to the one before, the first to the root
+        let mut msg = vec![0];
+        for i in 0..=MAX_POINTERS {
+            let target = (2 * i).saturating_sub(1) as u16;
+            msg.extend_from_slice(&(0xc000 | target).to_be_bytes());
+        }
+        let at = |i: usize| 2 * i - 1;
+        assert!(read_name(&msg, at(MAX_POINTERS)).is_some());
+        assert!(read_name(&msg, at(MAX_POINTERS + 1)).is_none());
     }
 
     #[test]
