@@ -42,7 +42,15 @@ def system_dns():
     if WINDOWS:
         return "\n".join(output("reg", "query", key, "/s") for key in (LOCAL, POLICY))
     if MACOS:
-        return output("scutil", "--dns")
+        # without those for mDNS, and what Weft asked for
+        resolvers = output("scutil", "--dns").split("\n\n")
+        shown = subprocess.run(
+            ["scutil"],
+            input="list State:/Network/Service/dev.nefario.weft.*\n",
+            capture_output=True,
+            text=True,
+        ).stdout
+        return "\n\n".join(r for r in resolvers if "mdns" not in r) + shown
     with open(RESOLV_CONF) as f:
         return f.read()
 
