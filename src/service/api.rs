@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::controlplane::status::{
     NoticeStatus, OfferedDestination, OfferedRoute, OfferedZone, PeerState, PeerStatus, RouteState,
-    Status,
+    Status, Traffic,
 };
 use crate::sys::service::{DEFAULT, connect};
 
