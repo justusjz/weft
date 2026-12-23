@@ -21,7 +21,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-use super::resolv_conf::{ResolvConf, header, owner};
+use super::resolv_conf::{Owner, ResolvConf, header, owner};
 use crate::node::dns::parse_resolv_conf;
 
 /// How openresolv starts each file it writes.
@@ -31,6 +31,9 @@ const DEBIAN_FILE: &str = "/run/resolvconf/resolv.conf";
 const DEBIAN_RECORDS: &str = "/run/resolvconf/interface";
 /// Lists the records in the order in which it uses them.
 const DEBIAN_LIST: &str = "/lib/resolvconf/list-records";
+/// How our records are called.
+const OPENRESOLV_RECORD: &str = "weft";
+const DEBIAN_RECORD: &str = "lo.weft.";
 /// What an administrator adds to the records.
 const DEBIAN_EXTRA: [&str; 2] = [
     "/etc/resolvconf/resolv.conf.d/base",
@@ -81,11 +84,34 @@ impl Resolvconf {
         }
     }
 
-    /// Our record's name. Debian's orders them by name, `lo` first.
-    fn record(self) -> &'static str {
+    /// Our record's name. Debian's orders them by name, `lo` first, and
+    /// leaves comments out of the texts: so the name says whose it is.
+    fn record(self, interface: &str, process: u32) -> String {
         match self {
-            Openresolv => "weft",
-            Debian => "lo.weft",
+            Openresolv => OPENRESOLV_RECORD.into(),
+            Debian => format!("{DEBIAN_RECORD}{process}.{interface}"),
+        }
+    }
+
+    /// Whether the record is one of ours.
+    fn is_ours(self, name: &str) -> bool {
+        match self {
+            Openresolv => name == OPENRESOLV_RECORD,
+            Debian => name.starts_with(DEBIAN_RECORD),
+        }
+    }
+
+    /// Whose the record is, if it's one of ours.
+    fn owner(self, name: &str, text: &str) -> Option<Owner> {
+        match self {
+            Openresolv => self.is_ours(name).then(|| owner(text))?,
+            Debian => {
+                let (process, interface) = name.strip_prefix(DEBIAN_RECORD)?.split_once('.')?;
+                Some(Owner {
+                    interface: interface.into(),
+                    process: process.parse().ok()?,
+                })
+            }
         }
     }
 
@@ -117,7 +143,7 @@ impl Resolvconf {
     fn others(self, records: &[(String, String)]) -> String {
         let mut text = String::new();
         for (name, record) in records {
-            if name != self.record() {
+            if !self.is_ours(name) {
                 text += record;
                 text.push('\n');
             }
@@ -143,14 +169,13 @@ impl Resolvconf {
     /// have set other servers, or someone else wrote the file.
     pub fn set(self, conf: &ResolvConf, interface: &str, servers: &[IpAddr]) -> io::Result<bool> {
         let records = self.records();
-        let current = records.iter().find(|(name, _)| name == self.record());
-        let ours = self.contents(
-            interface,
-            std::process::id(),
-            servers,
-            &self.others(&records),
-        );
-        if current.is_some_and(|(_, text)| text.trim() == ours.trim()) && asks(conf, servers) {
+        let process = std::process::id();
+        let record = self.record(interface, process);
+        let ours = self.contents(interface, process, servers, &self.others(&records));
+        let mut current = records.iter().filter(|(name, _)| self.is_ours(name));
+        if current.any(|(name, text)| *name == record && text.trim() == ours.trim())
+            && asks(conf, servers)
+        {
             return Ok(false);
         }
         let mut command = Command::new("resolvconf");
@@ -158,11 +183,11 @@ impl Resolvconf {
             command.arg("-x");
         }
         // it also fails if some program it tells about the change does
-        let result = run(command.args(["-a", self.record()]), &ours);
+        let result = run(command.args(["-a", &record]), &ours);
         if asks(conf, servers) {
             return Ok(true);
         }
-        let _ = self.delete();
+        let _ = self.delete(&record);
         Err(io::Error::other(match result {
             Err(e) => format!("resolvconf: {e}"),
             Ok(()) => "resolvconf puts other DNS servers first".into(),
@@ -170,7 +195,10 @@ impl Resolvconf {
     }
 
     fn contents(self, interface: &str, process: u32, servers: &[IpAddr], others: &str) -> String {
-        let mut text = header(interface, process);
+        let mut text = match self {
+            Openresolv => header(interface, process),
+            Debian => String::new(),
+        };
         for server in servers {
             text += &format!("nameserver {server}\n");
         }
@@ -184,14 +212,14 @@ impl Resolvconf {
         text
     }
 
-    fn delete(self) -> io::Result<()> {
+    fn delete(self, record: &str) -> io::Result<()> {
         let mut command = Command::new("resolvconf");
         if self == Openresolv {
             // already gone is fine, as it is for Debian's
             command.arg("-f");
         }
-        let result = run(command.args(["-d", self.record()]), "");
-        if self.records().iter().any(|(name, _)| name == self.record()) {
+        let result = run(command.args(["-d", record]), "");
+        if self.records().iter().any(|(name, _)| name == record) {
             return Err(result
                 .err()
                 .unwrap_or_else(|| io::Error::other("resolvconf keeps Weft's DNS servers")));
@@ -210,20 +238,18 @@ impl Resolvconf {
         Self::delete_if(|owner| owner.is_gone())
     }
 
-    fn delete_if(which: impl Fn(&super::resolv_conf::Owner) -> bool) -> io::Result<bool> {
+    fn delete_if(which: impl Fn(&Owner) -> bool) -> io::Result<bool> {
         let Some(installed) = Self::installed() else {
             return Ok(false);
         };
-        let records = installed.records();
-        let ours = records.iter().find(|(name, _)| name == installed.record());
-        if !ours
-            .and_then(|(_, text)| owner(text))
-            .is_some_and(|o| which(&o))
-        {
-            return Ok(false);
+        let mut deleted = false;
+        for (name, text) in installed.records() {
+            if installed.owner(&name, &text).is_some_and(|o| which(&o)) {
+                installed.delete(&name)?;
+                deleted = true;
+            }
         }
-        installed.delete()?;
-        Ok(true)
+        Ok(deleted)
     }
 }
 
@@ -300,5 +326,17 @@ mod tests {
         assert_eq!(names, ["eth0", "weft", "ppp0"]);
         assert_eq!(owner(&sections[1].1).unwrap().interface, "weft0");
         assert_eq!(search(output), ["lan", "corp", "corp.example"]);
+    }
+
+    #[test]
+    fn whose_a_record_is() {
+        for tool in [Openresolv, Debian] {
+            let name = tool.record("weft.0", 77);
+            let text = tool.contents("weft.0", 77, &[], "");
+            assert!(tool.is_ours(&name));
+            let owner = tool.owner(&name, &text).unwrap();
+            assert_eq!((owner.interface.as_str(), owner.process), ("weft.0", 77));
+            assert_eq!(tool.owner("eth0.dhclient", "nameserver 192.0.2.1\n"), None);
+        }
     }
 }

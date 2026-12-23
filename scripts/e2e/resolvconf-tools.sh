@@ -61,12 +61,13 @@ expect() {
 # as a DHCP client does
 lease() { printf 'nameserver %s\nsearch lan\n' "$1" | resolvconf -a lan0.dhcp; }
 # with resolvconf, not in its place
+OURS="^# weft: weft-home \|^# resolv.conf from lo\.weft\.[0-9]*\.weft-home$"
 registered() {
-  resolvconf -l | grep -q "^# weft: weft-home " || fail "resolvconf doesn't have it"
+  resolvconf -l | grep -q "$OURS" || fail "resolvconf doesn't have it"
   [ ! -e $CONF.before-weft ] || fail "the file was replaced"
 }
 nothing_left() {
-  ! resolvconf -l | grep -q "^# weft: " || fail "resolvconf still has it"
+  ! resolvconf -l | grep -q "$OURS" || fail "resolvconf still has it"
   ! grep -q "^# weft: \|100.100.100.53" $CONF || fail "still in the file"
   [ ! -e $CONF.before-weft ] || fail "the backup is left"
 }

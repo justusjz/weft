@@ -44,7 +44,7 @@ pub struct ResolvConf {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Owner {
     pub interface: String,
-    process: i32,
+    pub process: i32,
 }
 
 /// Whose `text` is, if it's one of ours.
