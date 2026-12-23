@@ -236,7 +236,14 @@ enum Command {
         /// /etc/weft/<name>/config.toml (not both)
         #[arg(long)]
         network: Option<String>,
+        /// Stop at the end of standard input: for the service, which
+        /// starts it
+        #[arg(long, hide = true)]
+        stop_with_stdin: bool,
     },
+    /// The service behind the desktop app, and who may use it
+    #[command(subcommand)]
+    Service(crate::service::cli::ServiceCommand),
     /// Restore the system's DNS settings if a node that was killed left its
     /// own behind; those of a running node stay. A node does this when it
     /// starts, too
@@ -747,13 +754,18 @@ pub fn main() -> io::Result<()> {
             );
             Ok(())
         }
-        Command::Run { config, network } => {
+        Command::Service(command) => crate::service::cli::run(command),
+        Command::Run {
+            config,
+            network,
+            stop_with_stdin,
+        } => {
             let config = match (config, network) {
                 (Some(path), _) => path,
                 (None, Some(name)) => crate::node::networks::config(&name)?,
                 (None, None) => unreachable!("clap requires one"),
             };
-            crate::node::daemon::run(&config)
+            crate::node::daemon::run(&config, stop_with_stdin)
         }
         Command::Node => crate::node::privsep::node::run(),
         Command::RestoreDns => {

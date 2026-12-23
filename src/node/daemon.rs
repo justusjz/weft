@@ -205,9 +205,13 @@ pub(super) fn open_firewall(
 }
 
 /// Run a node with the given configuration file, until told to stop.
-/// Errors are logged, and end the process.
-pub fn run(config_path: &Path) -> io::Result<()> {
+/// Errors are logged, and end the process. `stop_with_stdin`: the end of
+/// standard input stops it like a signal.
+pub fn run(config_path: &Path, stop_with_stdin: bool) -> io::Result<()> {
     logging::init();
+    if stop_with_stdin {
+        sys::signals::stop_with_stdin()?;
+    }
     if let Err(e) = run_node(config_path) {
         log::error!("{e}");
         std::process::exit(1);
@@ -302,6 +306,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     let (stop_agent, commands) = crossbeam_channel::bounded(4);
     // `weft reauth`, through the local API to the enrollment thread
     let reauth = agent.as_ref().map(|_| stop_agent.clone());
+    let sign_in = agent.as_ref().map(Agent::sign_in).unwrap_or_default();
     thread::scope(|scope| {
         let reload_now = &reload_now;
         let removal = &removed;
@@ -331,7 +336,12 @@ fn run_node(config_path: &Path) -> io::Result<()> {
                                 Ok(()) => Response::ok(),
                                 Err(e) => Response::error(e.to_string()),
                             },
-                            Request::Status => Response::status_of(node.status()),
+                            Request::Status => {
+                                Response::status_of(node.status().map(|mut status| {
+                                    sign_in.fill(&mut status);
+                                    status
+                                }))
+                            }
                             Request::Hostmap => Response::hostmap_of(node.hostmap()),
                             Request::Relay => Response::relay_of(node.relay()),
                             Request::Conntrack { peer } => {

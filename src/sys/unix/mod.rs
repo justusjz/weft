@@ -22,6 +22,8 @@ pub mod process;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub mod resolv_conf;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod service;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod signals;
 pub mod stream;
 pub mod system;

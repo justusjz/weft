@@ -104,6 +104,16 @@ impl Handle {
     }
 }
 
+/// (Before `Signals::new()`, this ends the process.)
+pub fn stop_self() {
+    match SHARED.get() {
+        Some(shared) => {
+            let _ = shared.events.try_send(Some(Signal::Stop("end of input")));
+        }
+        None => std::process::exit(0),
+    }
+}
+
 /// The node's console handler: the parent handles console events, and
 /// stops the node. Ctrl-C and Ctrl-Break are ignored; for closing, logging
 /// off and shutting down, after which Windows ends every process on the

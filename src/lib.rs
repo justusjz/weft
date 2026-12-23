@@ -35,6 +35,8 @@ mod controlplane;
 mod dataplane;
 mod enroll;
 mod node;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod service;
 mod sys;
 mod util;
 
@@ -58,6 +60,10 @@ pub use node::{
 pub use util::prefix::Prefix;
 // For the Android and iOS apps: enrolling, with the state kept by the app.
 pub use enroll::embedded as enrollment;
+
+/// For the desktop app: what it asks the service (see `service`), and how.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub use service::api as desktop;
 
 /// Run the command line interface.
 #[cfg(any(

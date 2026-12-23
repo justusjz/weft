@@ -105,7 +105,7 @@ fn timed_out() -> io::Error {
 ///
 /// `start` may only begin an operation on `pipe` whose buffers stay valid
 /// until this returns (borrowed by the caller, not owned by `start`).
-unsafe fn overlapped(
+pub(super) unsafe fn overlapped(
     pipe: &OwnedHandle,
     done: &Event,
     stop: Option<&StopEvent>,
@@ -162,7 +162,7 @@ fn left(deadline: Instant) -> io::Result<Duration> {
     Ok(left)
 }
 
-fn read(
+pub(super) fn read(
     pipe: &OwnedHandle,
     done: &Event,
     stop: Option<&StopEvent>,
@@ -181,7 +181,7 @@ fn read(
     }
 }
 
-fn write(
+pub(super) fn write(
     pipe: &OwnedHandle,
     done: &Event,
     stop: Option<&StopEvent>,
