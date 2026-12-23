@@ -415,7 +415,7 @@ fn deliver(
     let first = payload[0];
     match first >> 4 {
         4 | 6 => deliver_ip(tunnel, payload, ce, output, gro, ctx),
-        2 => relay(tunnel, relayed, first, payload, ce, output, gro, ctx),
+        2 => relay(tunnel, relayed, payload, ce, output, gro, ctx),
         3 => pass_on_fragment(tunnel, payload, ce, output, gro, ctx),
         1 if first == 0x10 => {
             if !tunnel.control_budget(ctx.tick) {
@@ -815,13 +815,13 @@ fn report_too_big(tunnel: &DataTunnel, target: Ipv6Addr, size: usize, ctx: &mut 
 fn relay(
     tunnel: &DataTunnel,
     relayed: bool,
-    kind: u8,
     payload: &mut [u8],
     ce: bool,
     output: &mut Output,
     gro: &mut Coalescer,
     ctx: &mut RxContext,
 ) {
+    let kind = payload[0];
     let Some((peer, inner)) = parse_payload(payload) else {
         ctx.stats.malformed += 1;
         return;
