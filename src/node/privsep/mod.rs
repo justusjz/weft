@@ -34,6 +34,7 @@ use zeroize::Zeroizing;
 use super::{SystemInfo, config::Config, files, invalid};
 use crate::sys::{
     channel::{Channel, OwnedHandle, Passed},
+    interfaces::Interface,
     underlay::Underlay,
 };
 use crate::util::cbor::{Fields, Value};
@@ -77,6 +78,9 @@ pub enum ToNode {
     /// The node's own sockets have to use these interfaces from now on (see
     /// `node::full_tunnel`).
     Underlay(Underlay),
+    /// The system's network interfaces: at the start, and when they changed
+    /// (see `interfaces::Discovery`).
+    Interfaces(Vec<Interface>),
 }
 
 /// From the node to the parent.
@@ -250,6 +254,29 @@ fn addresses_from(value: &Value) -> Option<Vec<SocketAddr>> {
     addresses.map(|a| a.as_text()?.parse().ok()).collect()
 }
 
+fn interface(interface: &Interface) -> Value<'_> {
+    let addrs = interface.addrs.iter().map(|a| a.to_string().into());
+    Value::map([
+        ("name", interface.name.as_str().into()),
+        ("description", interface.description.as_str().into()),
+        ("tunnel", interface.tunnel.into()),
+        ("addrs", Value::Array(addrs.collect())),
+    ])
+}
+
+fn interface_from(value: &Value) -> Option<Interface> {
+    let f = strict(value, &["name", "description", "tunnel", "addrs"])?;
+    let addrs = f.get("addrs")?.as_array()?.iter();
+    Some(Interface {
+        name: f.get("name")?.as_text()?.to_owned(),
+        description: f.get("description")?.as_text()?.to_owned(),
+        tunnel: f.get("tunnel")?.as_bool()?,
+        addrs: addrs
+            .map(|a| a.as_text()?.parse().ok())
+            .collect::<Option<_>>()?,
+    })
+}
+
 fn result_from(fields: Fields) -> Option<Result<(), String>> {
     match fields.get("error") {
         None => Some(Ok(())),
@@ -287,6 +314,10 @@ impl Message for ToNode {
                     "underlay",
                     index("v4", v4).into_iter().chain(index("v6", v6)),
                 )
+            }
+            ToNode::Interfaces(list) => {
+                let list = list.iter().map(interface).collect();
+                message("interfaces", [("interfaces", Value::Array(list))])
             }
         })
     }
@@ -340,6 +371,11 @@ impl Message for ToNode {
                     v4: index("v4")?,
                     v6: index("v6")?,
                 })
+            }
+            "interfaces" => {
+                let f = strict(value, &["type", "interfaces"])?;
+                let list = f.get("interfaces")?.as_array()?.iter();
+                ToNode::Interfaces(list.map(interface_from).collect::<Option<_>>()?)
             }
             _ => return None,
         })
@@ -691,6 +727,12 @@ mod tests {
             ToNode::Reloaded(Err("bad".into())),
             ToNode::Reload(Box::new(loaded())),
             ToNode::UsualServers(vec!["192.0.2.53:53".parse().unwrap()]),
+            ToNode::Interfaces(vec![Interface {
+                name: "eth0".into(),
+                description: "a network card".into(),
+                tunnel: false,
+                addrs: vec!["192.168.1.2/24".parse().unwrap()],
+            }]),
         ] {
             let bytes = encode(&message).unwrap();
             let again = encode(&decode::<ToNode>(&bytes).unwrap()).unwrap();

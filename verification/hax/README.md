@@ -11,8 +11,8 @@ so the proofs follow the code, not a description of it.
 ## How it works
 
 - `extract.sh` runs hax on the handshake core: `Initiator::start`,
-  `Initiator::handle_message_2`, `respond_with` (what `respond` does) and
-  `Responder::handle_message_3`, with the types they use. Every Rust function
+  `Initiator::check_message_2` and `accept`, `respond_with` (what `respond`
+  does), and `Responder::check_message_3` and `accept`, with the types they use. Every Rust function
   becomes a ProVerif function, every value a `bitstring`. The output goes to
   `target/hax/proverif`.
 - `weft.pvl` models by hand what the extraction leaves out (it replaces the

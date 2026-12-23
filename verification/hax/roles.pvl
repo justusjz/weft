@@ -1,7 +1,7 @@
 (* The roles for the handshake core extracted from
    src/controlplane/handshake.rs, shared by core.pv and psk.pv: processes
-   that call the extracted functions (Initiator::start and
-   handle_message_2, respond_with, Responder::handle_message_3) and exchange
+   that call the extracted functions (Initiator::start, check_message_2 and
+   accept, respond_with, Responder::check_message_3 and accept) and exchange
    their messages over the public channel c. See README.md.
 
    Honest nodes have a signing key, a certificate from the one CA for their
@@ -58,8 +58,9 @@ let Initiator(addr: bitstring, sk: bitstring, send_psk: bitstring, require: bits
     weft__controlplane__handshake__Impl_1__start(identity, suite, peer, tunnel_id, ts) in
   out(c, m1);
   in(c, m2: bitstring);
+  let checked = weft__controlplane__handshake__Impl_1__check_message_2(st, identity, m2, now) in
   let rust_primitives__hax__Tuple2__Tuple2(m3, est) =
-    weft__controlplane__handshake__Impl_1__handle_message_2(st, identity, m2, now) in
+    weft__controlplane__handshake__Impl_1__accept(st, checked) in
   let body = weft__controlplane__handshake__Message2__Message2__body(m2) in
   let aead = weft__controlplane__handshake__Established__Established__aead(est) in
   let offered = weft__controlplane__handshake__Initiator__Initiator__offered(st) in
@@ -93,7 +94,8 @@ let Responder(addr: bitstring, sk: bitstring, accept_psk: bitstring, require: bi
   event RPsk(addr, peer_addr, m1, body, weft__controlplane__handshake__Body2__Body2__psk(body));
   out(c, m2);
   in(c, m3: bitstring);
-  let est = weft__controlplane__handshake__Impl_2__handle_message_3(st, m3) in
+  let checked = weft__controlplane__handshake__Impl_2__check_message_3(st, m3) in
+  let est = weft__controlplane__handshake__Impl_2__accept(st) in
   let used = weft__controlplane__handshake__Established__Established__psk(est) in
   ( (if require = True() && used <> True() then event PskNotUsed(addr))
   | event RAccept(addr, peer_addr,

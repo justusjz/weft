@@ -466,7 +466,9 @@ pub fn handshake(data: &[u8]) {
         NOW,
     );
     if mode & 1 == 0 {
-        let _ = initiator.handle_message_2(&ids.initiator, message, NOW);
+        if let Ok(checked) = initiator.check_message_2(&ids.initiator, message, NOW) {
+            let _ = initiator.accept(checked);
+        }
     } else {
         // the responder's state is consumed by message 3, so it's made
         // anew every time (from the same message 1)
@@ -474,7 +476,9 @@ pub fn handshake(data: &[u8]) {
         let message_1 = MESSAGE_1.get_or_init(|| message_1);
         let (responder, _) =
             respond_to(&ids.responder, message_1, NOW, |_| true, || Some(1)).unwrap();
-        let _ = responder.handle_message_3(message);
+        if responder.check_message_3(message).is_ok() {
+            responder.accept();
+        }
     }
 }
 
@@ -1250,10 +1254,11 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
     );
     let (responder2, message_2b) =
         respond_to(&ids.responder, &message_1b, NOW, |_| true, || Some(1)).unwrap();
-    let (message_3, _) = initiator2
-        .handle_message_2(&ids.initiator, &message_2b, NOW)
+    let checked = initiator2
+        .check_message_2(&ids.initiator, &message_2b, NOW)
         .unwrap();
-    assert!(responder2.handle_message_3(&message_3).is_ok());
+    let (message_3, _) = initiator2.accept(checked).unwrap();
+    assert!(responder2.check_message_3(&message_3).is_ok());
     let tagged = |tag: u8, m: &[u8]| [&[tag][..], m].concat();
     use crate::node::files as f;
     let ca = TrustAnchor {

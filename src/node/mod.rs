@@ -35,6 +35,7 @@ pub mod full_tunnel;
 pub mod gateway;
 pub mod inbound;
 pub mod instance;
+pub mod interfaces;
 pub mod logging;
 #[cfg(any(
     target_os = "linux",

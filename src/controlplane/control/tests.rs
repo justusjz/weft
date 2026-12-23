@@ -7,6 +7,8 @@
 
 #![cfg_attr(not(test), allow(dead_code))]
 
+#[cfg(test)]
+mod lan;
 #[cfg(fuzzing)]
 pub(crate) mod sim_fuzz;
 
@@ -166,6 +168,21 @@ struct Sim {
     kept: Vec<(usize, StreamId)>,
     /// How many connections each node opened (or tried to).
     connects: HashMap<usize, usize>,
+    /// Nodes in the same local network: they reach each other at their own
+    /// addresses, and at their public ones only with `hairpin`. Nobody else
+    /// reaches the address of a node behind a NAT.
+    lan: Vec<usize>,
+    hairpin: bool,
+    /// Another host in that network.
+    stranger: Option<Stranger>,
+}
+
+/// A host that isn't the peer: what it gets, and how it answers a handshake
+/// packet.
+struct Stranger {
+    addr: SocketAddr,
+    got: Vec<Wire>,
+    answer: fn(&Packet) -> Vec<Vec<u8>>,
 }
 
 #[derive(Clone)]
@@ -548,6 +565,9 @@ impl Sim {
             streams: Vec::new(),
             kept: Vec::new(),
             connects: HashMap::new(),
+            lan: Vec::new(),
+            hairpin: true,
+            stranger: None,
         }
     }
 
@@ -622,6 +642,21 @@ impl Sim {
         {
             return;
         }
+        if let Some(stranger) = &mut self.stranger
+            && stranger.addr == to_addr
+            && self.lan.contains(&from)
+        {
+            if let Wire::Handshake(packet) = &wire {
+                let at = self.now + Duration::from_micros(500);
+                for answer in (stranger.answer)(&Packet::parse(packet).unwrap()) {
+                    let src = Endpoint::new(to_addr, Some(self.nodes[from].addr.ip()));
+                    self.in_flight
+                        .push((at, from, src, Wire::Handshake(answer)));
+                }
+            }
+            stranger.got.push(wire);
+            return;
+        }
         // packets to unknown addresses are lost; a NAT forwards everything
         // (full cone)
         if let Some(to) = self.nodes.iter().position(|n| {
@@ -636,6 +671,18 @@ impl Sim {
             // the local address the packet arrives at (behind a NAT: the
             // node's own)
             let node = &self.nodes[to];
+            let neighbors = self.lan.contains(&from) && self.lan.contains(&to);
+            let public = node.public == Some(to_addr);
+            if (public && neighbors && !self.hairpin)
+                || (!public && node.public.is_some() && !neighbors)
+            {
+                return;
+            }
+            let inside = neighbors && !public;
+            let src = match inside {
+                true => self.nodes[from].addr,
+                false => src,
+            };
             let local = if node.public == Some(to_addr) {
                 node.addr.ip()
             } else {
@@ -645,6 +692,10 @@ impl Sim {
             let delay = match wire {
                 Wire::Handshake(_) => self.latency + self.handshake_delay,
                 Wire::Data(_) => self.latency,
+            };
+            let delay = match inside {
+                true => Duration::from_millis(1),
+                false => delay,
             };
             self.in_flight.push((self.now + delay, to, src, wire));
         }
@@ -3519,7 +3570,7 @@ fn relayed_handshakes_must_come_from_the_named_sender() {
             .control
             .sessions
             .values()
-            .any(|s| matches!(s.role, Role::Responding { responder: Some(_) }));
+            .any(|s| matches!(s.role, Role::Responding) && s.tunnel_id.is_some());
         assert_eq!(responded, answered, "relay named {name}");
     }
 }
@@ -3971,7 +4022,7 @@ fn relayed_lighthouse_net(f: impl Fn(usize, &mut NodeSpec)) -> Sim {
             lighthouses: vec!["fd00::1".parse().unwrap()],
             ..Lighthouses::default()
         },
-        ..spec("fd00::5", "10.0.0.5:4242", "fd00::1", "10.0.0.1:4242")
+        ..spec("fd00::5", "203.0.113.5:4242", "fd00::1", "10.0.0.1:4242")
     };
     f(3, &mut relay);
     specs.push(relay);

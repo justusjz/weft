@@ -198,8 +198,12 @@ const REPORTS_UNTIL_EXPIRY: u32 = 3;
 
 mod gateways;
 pub mod hostnames;
+mod local;
 mod segments;
 use gateways::Gateways;
+pub use local::LocalAddresses;
+pub use local::is_private;
+use local::{Failed, Path};
 use segments::SegmentState;
 
 /// Relay configuration.
@@ -280,6 +284,11 @@ pub enum Command {
     /// empty).
     NetworkChanged {
         dns_servers: Vec<SocketAddr>,
+    },
+    /// Our addresses in local networks (see `Control::set_local`).
+    Local {
+        local: LocalAddresses,
+        moved: bool,
     },
     /// Close all tunnels (telling the peers), then stop.
     Shutdown,
@@ -550,6 +559,20 @@ fn trust_check(
     Ok(())
 }
 
+/// How to log that a handshake failed: at a private address, there's often
+/// someone else.
+fn failure_level(isolated: bool) -> log::Level {
+    match isolated {
+        true => log::Level::Debug,
+        false => log::Level::Warn,
+    }
+}
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data);
+    hash.as_ref().try_into().expect("32 bytes")
+}
+
 fn random_id() -> [u8; 8] {
     loop {
         let mut id = [0u8; 8];
@@ -560,21 +583,24 @@ fn random_id() -> [u8; 8] {
     }
 }
 
-// one per handshake in flight: boxing the initiator would save little
-#[allow(clippy::large_enum_variant)]
 enum Role {
     Initiating {
-        initiator: Option<Initiator>,
         peer: Ipv6Addr,
         /// All candidate endpoints, for retrying without one that turned
         /// out to be wrong.
         candidates: Vec<Endpoint>,
+        /// Its only candidate is a private address, which may be a
+        /// stranger's here (see `start_handshake`).
+        isolated: bool,
     },
-    Responding {
-        responder: Option<Responder>,
-    },
+    Responding,
 }
 
+/// A handshake's transport, with an ID of its own. An initiator may send the
+/// same message 1 through several of them (see `Control::start_handshake`):
+/// those share its state (`Control::initiators`), as they do at the
+/// responder (`Control::responders`), and the first one to complete ends the
+/// others.
 struct Session {
     /// Also keeps the handshake's endpoints: an initiator sends message 1
     /// to all candidate endpoints of the peer at once, directly and through
@@ -583,8 +609,11 @@ struct Session {
     /// on, until the first proof of an address after message 2.
     transport: HandshakeTransport,
     role: Role,
-    /// Our tunnel ID, until the tunnel is installed.
+    /// Our tunnel ID, until the tunnel is installed: the same for all
+    /// sessions of a handshake, which it identifies.
     tunnel_id: Option<TunnelId>,
+    /// Responder: the hash of message 1, once it was answered.
+    message_1: Option<[u8; 32]>,
     finished_at: Option<Instant>,
     /// Which of our certificates the handshake uses (see
     /// `Control::certificate_generation`): the initiator's from the start,
@@ -648,8 +677,9 @@ impl TunnelInfo {
 #[derive(Default)]
 struct Peer {
     tunnels: Vec<TunnelInfo>,
-    /// The handshakes we're running as initiator (one at a time, over all
-    /// paths, except while a rekey and a reconnect overlap).
+    /// The sessions we're running as initiator (of one handshake at a time,
+    /// over all paths, except while a rekey and a reconnect overlap, or
+    /// some of its sessions started over without a wrong candidate).
     initiating: Vec<HandshakeId>,
     /// How the peer was last known to be reachable (from the configuration
     /// or a lighthouse), for rekeys, probing and falling back to a relay.
@@ -746,8 +776,9 @@ fn path_key(endpoint: Endpoint) -> Endpoint {
     }
 }
 
-/// Looking for a direct path while the tunnel to a peer is relayed (see
-/// "Path Migration" in docs/wire-format.md).
+/// Looking for a direct path while the tunnel to a peer is relayed, or for
+/// one within a local network while it's direct (see "Path Migration" in
+/// docs/wire-format.md).
 struct Probing {
     /// The peer's direct addresses to probe.
     addrs: Vec<SocketAddr>,
@@ -757,6 +788,9 @@ struct Probing {
     /// When the next round starts, and the interval to the one after.
     next_round: Instant,
     interval: Duration,
+    /// The tunnel is direct, and only the peer's local addresses would be
+    /// better: this many more rounds.
+    local_rounds: Option<u32>,
 }
 
 /// Where the control thread's packets go. In production, that's the UDP
@@ -850,6 +884,8 @@ pub struct Control<'n, 'a> {
     /// addresses.
     stream_attempts: usize,
     lighthouse: Lighthouses,
+    local: LocalAddresses,
+    failed_paths: Failed,
     relay: Relays,
     rules: Rules,
     timers: Timers,
@@ -861,6 +897,11 @@ pub struct Control<'n, 'a> {
     budget: ReassemblyBudget,
     max_ciphertext_len: usize,
     sessions: HashMap<HandshakeId, Session>,
+    /// The state of our handshakes until they complete, by `Session::
+    /// tunnel_id`: as initiator between messages 1 and 2, as responder
+    /// between 2 and 3.
+    initiators: HashMap<TunnelId, Initiator>,
+    responders: HashMap<TunnelId, Responder>,
     peers: HashMap<Ipv6Addr, Peer>,
     allocator: IdAllocator,
     tokens: TokenJar,
@@ -978,6 +1019,8 @@ impl<'n, 'a> Control<'n, 'a> {
             kept_streams: HashSet::new(),
             stream_attempts: 0,
             lighthouse,
+            local: LocalAddresses::default(),
+            failed_paths: Failed::default(),
             relay,
             rules,
             certificate_generation: 0,
@@ -1000,6 +1043,8 @@ impl<'n, 'a> Control<'n, 'a> {
             budget: ReassemblyBudget::new(REASSEMBLY_BUDGET),
             max_ciphertext_len,
             sessions: HashMap::new(),
+            initiators: HashMap::new(),
+            responders: HashMap::new(),
             peers: HashMap::new(),
             allocator: IdAllocator::new(),
             tokens: TokenJar::new(now),
@@ -1145,6 +1190,9 @@ impl<'n, 'a> Control<'n, 'a> {
                         let now = Instant::now();
                         self.names.set_servers(dns_servers, now);
                         self.network_changed(now);
+                    }
+                    Ok(Command::Local { local, moved }) => {
+                        self.set_local(local, moved, Instant::now());
                     }
                     Ok(Command::Shutdown) => {
                         self.shutdown(Instant::now());
@@ -1549,16 +1597,12 @@ impl<'n, 'a> Control<'n, 'a> {
         }
         let session = self.sessions.get_mut(&id).unwrap();
         if let Body::Reject { reason } = packet.body {
-            if matches!(
-                session.role,
-                Role::Initiating {
-                    initiator: Some(_),
-                    ..
-                }
-            ) && packet.header.token == NO_TOKEN
+            if let Role::Initiating { isolated, .. } = session.role
+                && session.tunnel_id.is_some()
+                && packet.header.token == NO_TOKEN
             {
                 crate::limited!(
-                    log::Level::Warn,
+                    failure_level(isolated),
                     addr:% = src,
                     reason = reject_reason_text(reason);
                     "handshake rejected"
@@ -1570,8 +1614,7 @@ impl<'n, 'a> Control<'n, 'a> {
                         candidates.retain(|c| !c.same_path(&src));
                     }
                 } else {
-                    self.handshake_counters
-                        .fail(format!("rejected: {}", reject_reason_text(reason)));
+                    self.count_failure(&id, format!("rejected: {}", reject_reason_text(reason)));
                     self.fail(&id, Some(src), now);
                 }
             }
@@ -1599,9 +1642,10 @@ impl<'n, 'a> Control<'n, 'a> {
             return false;
         };
         let session = self.sessions.get_mut(&id).unwrap();
-        let Role::Responding { responder } = &session.role else {
+        if !matches!(session.role, Role::Responding) {
             return false;
-        };
+        }
+        let responder = session.tunnel_id.and_then(|t| self.responders.get(&t));
         // once message 2 is made, the initiator is known: a relay must name
         // it as the sender, as on the first path
         if let Some(responder) = responder
@@ -1658,7 +1702,7 @@ impl<'n, 'a> Control<'n, 'a> {
         let (mut responding, mut via_relay, mut from_sender, mut from_source) = (0, 0, 0, 0);
         let (mut through_streams, mut from_stream) = (0, 0);
         for session in self.sessions.values() {
-            if !matches!(session.role, Role::Responding { .. }) || session.finished_at.is_some() {
+            if !matches!(session.role, Role::Responding) || session.finished_at.is_some() {
                 continue;
             }
             responding += 1;
@@ -1739,8 +1783,9 @@ impl<'n, 'a> Control<'n, 'a> {
             id,
             Session {
                 transport,
-                role: Role::Responding { responder: None },
+                role: Role::Responding,
                 tunnel_id: None,
+                message_1: None,
                 finished_at: None,
                 // set with message 1
                 generation: self.certificate_generation,
@@ -1764,8 +1809,7 @@ impl<'n, 'a> Control<'n, 'a> {
     }
 
     fn handle_message(&mut self, id: &HandshakeId, message: u8, data: &[u8], now: Instant) {
-        let unix = self.unix(now);
-        let Some(session) = self.sessions.get_mut(id) else {
+        let Some(session) = self.sessions.get(id) else {
             return;
         };
         // the path the handshake is locked to (initiator: the first that
@@ -1778,23 +1822,64 @@ impl<'n, 'a> Control<'n, 'a> {
         else {
             return;
         };
-        match (&mut session.role, message) {
-            (Role::Responding { responder }, 1) => {
-                let endpoints: Vec<Endpoint> = session.transport.endpoints().collect();
-                let allocator = &mut self.allocator;
-                let (claims, identity) = (&self.claims, &self.identity);
-                let mut allocated = None;
+        match (&session.role, message) {
+            (Role::Responding, 1) => self.handle_message_1(id, endpoint, data, now),
+            (&Role::Initiating { peer, isolated, .. }, 2) => {
+                self.handle_message_2(id, peer, isolated, endpoint, data, now)
+            }
+            (Role::Responding, 3) => self.handle_message_3(id, endpoint, data, now),
+            _ => {}
+        }
+    }
+
+    fn handle_message_1(
+        &mut self,
+        id: &HandshakeId,
+        endpoint: Endpoint,
+        data: &[u8],
+        now: Instant,
+    ) {
+        let unix = self.unix(now);
+        let hash = sha256(data);
+        let twin = self
+            .sessions
+            .iter()
+            .find(|&(other, s)| other != id && s.message_1 == Some(hash))
+            .map(|(_, s)| (s.tunnel_id, s.generation));
+        let session = self.sessions.get_mut(id).expect("checked");
+        let endpoints: Vec<Endpoint> = session.transport.endpoints().collect();
+        let allocator = &mut self.allocator;
+        let (claims, identity) = (&self.claims, &self.identity);
+        let mut allocated = None;
+        // through a relay, the initiator must be the sender the relay
+        // names: answers go back to that name. Paths that don't fit are
+        // dropped below.
+        let fits = |address| endpoints.iter().any(|e| relay_allows(e, address));
+        let (result, generation) = match twin {
+            // the same handshake, through another of the initiator's
+            // transports: the same answer
+            Some((Some(tunnel_id), generation)) => {
+                let state = &self.responders[&tunnel_id];
+                let address = state.peer().tbs().address();
+                let answer = (tunnel_id, address, state.message_2().to_vec());
+                let result = match fits(address) {
+                    true => Ok(answer),
+                    false => Err(HandshakeError::PeerNotAllowed),
+                };
+                (result, generation)
+            }
+            // and that one completed already
+            Some((None, _)) => {
+                self.sessions.remove(id);
+                return;
+            }
+            None => {
                 let result = respond(
-                    &self.identity,
+                    identity,
                     data,
                     unix,
-                    // through a relay, the initiator must be the sender the
-                    // relay names: answers go back to that name. Paths that
-                    // don't fit are dropped below.
                     |cert| {
-                        let address = cert.tbs().address();
-                        endpoints.iter().any(|e| relay_allows(e, address))
-                            && trust_check(claims, identity, cert).is_ok()
+                        fits(cert.tbs().address()) && trust_check(claims, identity, cert).is_ok()
                     },
                     || {
                         let id = allocator.allocate()?;
@@ -1802,145 +1887,259 @@ impl<'n, 'a> Control<'n, 'a> {
                         Some(id.raw())
                     },
                 );
-                // what the responder keeps until message 3: its copy of
-                // message 1, and message 2 twice (its own and the
-                // transport's). Without room, no message 2: dropped like a
-                // message 1 beyond the limits (the initiator tries again)
-                let charge = match &result {
-                    Ok((_, message_2)) => {
-                        let charge = self.budget.try_charge(data.len() + 2 * message_2.len());
-                        if charge.is_none() {
-                            if let Some(tunnel_id) = allocated {
-                                self.allocator.release(tunnel_id);
-                            }
-                            self.handshake_counters.refuse("responder memory full");
-                            self.sessions.remove(id);
-                            return;
-                        }
-                        charge
-                    }
-                    Err(_) => None,
-                };
-                match result {
-                    Ok((state, message_2)) => {
-                        session.charge = charge;
-                        let address = state.peer().tbs().address();
-                        let wrong: Vec<Endpoint> = endpoints
-                            .into_iter()
-                            .filter(|e| !relay_allows(e, address))
-                            .collect();
-                        for e in &wrong {
-                            session.transport.remove_endpoint(e);
-                        }
-                        *responder = Some(state);
-                        session.tunnel_id = allocated;
-                        session.generation = self.certificate_generation;
-                        if let Some(tunnel_id) = allocated {
-                            let budget = Some(self.budget.clone());
-                            self.shared.table.reserve_early(tunnel_id, budget);
-                        }
-                        session.transport.send(message_2, now);
-                        for e in wrong {
-                            self.send_reject(*id, REJECT_CERTIFICATE, e, now);
-                        }
-                        self.flush(id, now);
-                    }
-                    Err(e) => {
-                        // anyone can send message 1
-                        crate::limited!(
-                            log::Level::Debug,
-                            addr:% = endpoint,
-                            error:? = e;
-                            "handshake from an unknown peer failed"
-                        );
-                        self.handshake_counters.refuse(format!("{e:?}"));
-                        if let Some(reason) = e.reject_reason() {
-                            for endpoint in endpoints {
-                                self.send_reject(*id, reason, endpoint, now);
-                            }
-                        }
-                        self.sessions.remove(id);
-                    }
-                }
+                let result = result.map(|(state, message_2)| {
+                    let tunnel_id = allocated.expect("allocated with success");
+                    let address = state.peer().tbs().address();
+                    self.responders.insert(tunnel_id, state);
+                    (tunnel_id, address, message_2)
+                });
+                (result, self.certificate_generation)
             }
-            (
-                Role::Initiating {
-                    initiator, peer, ..
-                },
-                2,
-            ) => {
-                let Some(state) = initiator.take() else {
-                    return;
-                };
-                let peer = *peer;
-                let result = state.handle_message_2(&self.identity, data, unix).and_then(
-                    |(message_3, established)| {
-                        trust_check(&self.claims, &self.identity, &established.peer)?;
-                        Ok((message_3, established))
-                    },
+        };
+        let (tunnel_id, address, message_2) = match result {
+            Ok(answer) => answer,
+            Err(e) => {
+                // anyone can send message 1
+                crate::limited!(
+                    log::Level::Debug,
+                    addr:% = endpoint,
+                    error:? = e;
+                    "handshake from an unknown peer failed"
                 );
-                match result {
-                    Ok((message_3, established)) => {
-                        session.transport.send(message_3, now);
-                        let tunnel_id = session.tunnel_id.take().unwrap();
-                        self.flush(id, now);
-                        self.install(established, tunnel_id, endpoint, *id, true, now);
-                    }
-                    Err(e) => {
-                        crate::limited!(
-                            log::Level::Warn,
-                            peer:% = peer.to_canonical(),
-                            addr:% = endpoint,
-                            error:? = e;
-                            "handshake failed"
-                        );
-                        self.handshake_counters.fail(format!("{e:?}"));
-                        self.fail(id, Some(endpoint), now);
+                self.handshake_counters.refuse(format!("{e:?}"));
+                if let Some(reason) = e.reject_reason() {
+                    for endpoint in endpoints {
+                        self.send_reject(*id, reason, endpoint, now);
                     }
                 }
+                self.sessions.remove(id);
+                return;
             }
-            (Role::Responding { responder }, 3) => {
-                let Some(state) = responder.take() else {
-                    return;
-                };
+        };
+        // what the responder keeps until message 3: its copy of message 1,
+        // and message 2 twice (its own and the transport's). Without room,
+        // no message 2: dropped like a message 1 beyond the limits (the
+        // initiator tries again)
+        let Some(charge) = self.budget.try_charge(data.len() + 2 * message_2.len()) else {
+            self.handshake_counters.refuse("responder memory full");
+            self.sessions.remove(id);
+            self.session_ended(tunnel_id);
+            return;
+        };
+        session.charge = Some(charge);
+        let wrong: Vec<Endpoint> = endpoints
+            .into_iter()
+            .filter(|e| !relay_allows(e, address))
+            .collect();
+        for e in &wrong {
+            session.transport.remove_endpoint(e);
+        }
+        session.message_1 = Some(hash);
+        session.tunnel_id = Some(tunnel_id);
+        session.generation = generation;
+        if twin.is_none() {
+            let budget = Some(self.budget.clone());
+            self.shared.table.reserve_early(tunnel_id, budget);
+        }
+        session.transport.send(message_2, now);
+        for e in wrong {
+            self.send_reject(*id, REJECT_CERTIFICATE, e, now);
+        }
+        self.flush(id, now);
+    }
+
+    fn handle_message_2(
+        &mut self,
+        id: &HandshakeId,
+        peer: Ipv6Addr,
+        isolated: bool,
+        endpoint: Endpoint,
+        data: &[u8],
+        now: Instant,
+    ) {
+        let unix = self.unix(now);
+        let Some(tunnel_id) = self.sessions.get(id).and_then(|s| s.tunnel_id) else {
+            return;
+        };
+        let Some(state) = self.initiators.get(&tunnel_id) else {
+            return;
+        };
+        // a message 2 that fails only ends its own session: it may be a
+        // stranger's
+        let checked = state
+            .check_message_2(&self.identity, data, unix)
+            .and_then(|checked| {
+                trust_check(&self.claims, &self.identity, &checked.peer)?;
+                Ok(checked)
+            });
+        // from here on, it's the peer's, and the handshake ends with it:
+        // the ephemeral key is only used once
+        let result = checked.and_then(|checked| {
+            let others = self.end_others(tunnel_id, id);
+            let state = self.initiators.remove(&tunnel_id).expect("checked");
+            let result = state.accept(checked);
+            if result.is_err()
+                && let Some(session) = self.sessions.get_mut(id)
+                && let Role::Initiating { candidates, .. } = &mut session.role
+            {
+                // for the next attempt
+                candidates.extend(others);
+            }
+            result
+        });
+        match result {
+            Ok((message_3, established)) => {
+                let session = self.sessions.get_mut(id).expect("checked");
+                session.transport.send(message_3, now);
+                session.tunnel_id = None;
+                self.flush(id, now);
+                self.install(established, tunnel_id, endpoint, *id, true, now);
+            }
+            Err(e) => {
+                crate::limited!(
+                    failure_level(isolated),
+                    peer:% = peer.to_canonical(),
+                    addr:% = endpoint,
+                    error:? = e;
+                    "handshake failed"
+                );
+                self.count_failure(id, format!("{e:?}"));
+                self.fail(id, Some(endpoint), now);
+            }
+        }
+    }
+
+    fn handle_message_3(
+        &mut self,
+        id: &HandshakeId,
+        endpoint: Endpoint,
+        data: &[u8],
+        now: Instant,
+    ) {
+        let unix = self.unix(now);
+        let Some(tunnel_id) = self.sessions.get(id).and_then(|s| s.tunnel_id) else {
+            return;
+        };
+        let Some(state) = self.responders.get(&tunnel_id) else {
+            return;
+        };
+        // the configuration may have changed since message 1 (see
+        // `reload`), e.g. the peer's certificate may be blocked now
+        let result = state.check_message_3(data).and_then(|()| {
+            state
+                .peer()
+                .verify(&self.identity.anchors, unix)
+                .map_err(HandshakeError::Certificate)?;
+            trust_check(&self.claims, &self.identity, state.peer())
+        });
+        match result {
+            Ok(()) => {
+                self.end_others(tunnel_id, id);
+                let state = self.responders.remove(&tunnel_id).expect("checked");
+                let session = self.sessions.get_mut(id).expect("checked");
                 // its copies go with the state (message 3 acknowledges
                 // message 2, which the transport needn't send again)
                 session.charge = None;
-                // the configuration may have changed since message 1 (see
-                // `reload`), e.g. the peer's certificate may be blocked now
-                let result = state.handle_message_3(data).and_then(|established| {
-                    established
-                        .peer
-                        .verify(&self.identity.anchors, unix)
-                        .map_err(HandshakeError::Certificate)?;
-                    trust_check(&self.claims, &self.identity, &established.peer)?;
-                    Ok(established)
-                });
-                match result {
-                    Ok(established) => {
-                        let tunnel_id = session.tunnel_id.take().unwrap();
-                        session.finished_at = Some(now);
-                        self.flush(id, now);
-                        self.install(established, tunnel_id, endpoint, *id, false, now);
-                        self.deliver_early(tunnel_id, now);
-                    }
-                    Err(e) => {
-                        crate::limited!(
-                            log::Level::Debug,
-                            addr:% = endpoint,
-                            error:? = e;
-                            "handshake from an unknown peer failed"
-                        );
-                        self.handshake_counters.refuse(format!("{e:?}"));
-                        if let Some(tunnel_id) = session.tunnel_id.take() {
-                            drop(self.shared.table.take_early(tunnel_id));
-                            self.allocator.release(tunnel_id);
-                        }
-                        self.sessions.remove(id);
-                    }
+                session.tunnel_id = None;
+                session.finished_at = Some(now);
+                self.flush(id, now);
+                self.install(state.accept(), tunnel_id, endpoint, *id, false, now);
+                self.deliver_early(tunnel_id, now);
+            }
+            Err(e) => {
+                crate::limited!(
+                    log::Level::Debug,
+                    addr:% = endpoint,
+                    error:? = e;
+                    "handshake from an unknown peer failed"
+                );
+                self.handshake_counters.refuse(format!("{e:?}"));
+                self.sessions.remove(id);
+                self.session_ended(tunnel_id);
+            }
+        }
+    }
+
+    /// One of the handshake `tunnel_id`'s sessions was removed: with the
+    /// last one, its state goes, and the tunnel ID is free again.
+    fn session_ended(&mut self, tunnel_id: TunnelId) {
+        if self
+            .sessions
+            .values()
+            .any(|s| s.tunnel_id == Some(tunnel_id))
+        {
+            return;
+        }
+        self.initiators.remove(&tunnel_id);
+        self.responders.remove(&tunnel_id);
+        // a responder that never got message 3: nothing will arrive for
+        // this ID anymore
+        drop(self.shared.table.take_early(tunnel_id));
+        self.allocator.release(tunnel_id);
+    }
+
+    /// The handshake `tunnel_id` completed with session `winner`: remove
+    /// its others. Returns an initiator's candidates from them.
+    fn end_others(&mut self, tunnel_id: TunnelId, winner: &HandshakeId) -> Vec<Endpoint> {
+        let others: Vec<HandshakeId> = self
+            .sessions
+            .iter()
+            .filter(|&(id, s)| s.tunnel_id == Some(tunnel_id) && id != winner)
+            .map(|(&id, _)| id)
+            .collect();
+        let mut endpoints = Vec::new();
+        for id in others {
+            if let Some(session) = self.sessions.remove(&id)
+                && let Role::Initiating {
+                    peer, candidates, ..
+                } = session.role
+            {
+                endpoints.extend(candidates);
+                if let Some(p) = self.peers.get_mut(&peer) {
+                    p.initiating.retain(|h| *h != id);
                 }
             }
-            _ => {}
+        }
+        endpoints
+    }
+
+    /// There's a tunnel to `peer` now: end our sessions with private
+    /// addresses that are left from other handshakes with it. Probes look
+    /// for a local path from now on.
+    fn end_isolated(&mut self, peer: Ipv6Addr) {
+        let left: Vec<(HandshakeId, Ipv6Addr, TunnelId)> = self
+            .sessions
+            .iter()
+            .filter_map(|(&id, s)| match s.role {
+                Role::Initiating {
+                    peer: p,
+                    isolated: true,
+                    ..
+                } if self.resolve(p) == peer => Some((id, p, s.tunnel_id?)),
+                _ => None,
+            })
+            .collect();
+        for (id, name, tunnel_id) in left {
+            self.sessions.remove(&id);
+            if let Some(p) = self.peers.get_mut(&name) {
+                p.initiating.retain(|h| *h != id);
+            }
+            self.session_ended(tunnel_id);
+        }
+    }
+
+    /// Count our handshake's failure, unless it only failed at a private
+    /// address and goes on elsewhere.
+    fn count_failure(&mut self, id: &HandshakeId, reason: impl Into<String>) {
+        let goes_on = self.sessions.get(id).is_some_and(|session| {
+            matches!(session.role, Role::Initiating { isolated: true, .. })
+                && self
+                    .sessions
+                    .iter()
+                    .any(|(other, s)| other != id && s.tunnel_id == session.tunnel_id)
+        });
+        if !goes_on {
+            self.handshake_counters.fail(reason);
         }
     }
 
@@ -1996,10 +2195,7 @@ impl<'n, 'a> Control<'n, 'a> {
             return;
         };
         if let Some(tunnel_id) = session.tunnel_id {
-            // a responder that never got message 3: nothing will arrive
-            // for this ID anymore
-            drop(self.shared.table.take_early(tunnel_id));
-            self.allocator.release(tunnel_id);
+            self.session_ended(tunnel_id);
         }
         if let Role::Initiating {
             peer, candidates, ..
@@ -2111,8 +2307,11 @@ impl<'n, 'a> Control<'n, 'a> {
         }
         let mut addrs = self.host_addrs(peer);
         let mut relays = Vec::new();
+        let mut same_place = false;
         if self.lighthouse.am_lighthouse {
-            for addr in self.locate(peer) {
+            let known = self.locate(peer);
+            same_place = self.same_place_as_us(&known);
+            for addr in known {
                 if !addrs.contains(&addr) {
                     addrs.push(addr);
                 }
@@ -2122,7 +2321,7 @@ impl<'n, 'a> Control<'n, 'a> {
             }
         }
         if !addrs.is_empty() || !relays.is_empty() {
-            self.connect(peer, addrs, relays, now);
+            self.connect(peer, addrs, relays, same_place, now);
         } else if self.uses_lighthouses() && !self.is_lighthouse(peer) {
             if let Some(lookup) = self.lookups.get_mut(&peer) {
                 lookup.relayed &= relayed;
@@ -2214,14 +2413,31 @@ impl<'n, 'a> Control<'n, 'a> {
 
     /// Start a handshake with `peer`, sent to all of its direct addresses
     /// and through all of its relays at once: whichever path answers first
-    /// carries the tunnel (see "Connecting" in docs/wire-format.md).
+    /// carries the tunnel (see "Connecting" in docs/wire-format.md). To
+    /// private addresses only if they're from `[hosts]`, or the peer is
+    /// likely in the `same_place` as we are (see `local`).
     fn connect(
         &mut self,
         peer: Ipv6Addr,
-        addrs: Vec<SocketAddr>,
+        mut addrs: Vec<SocketAddr>,
         relays: Vec<Ipv6Addr>,
+        same_place: bool,
         now: Instant,
     ) {
+        let configured = self.host_addrs(peer);
+        addrs.retain(|a| configured.contains(a) || self.reachable(*a));
+        // a path that keeps failing gets another chance if nothing else
+        // worked
+        let failed = self.peers.get(&peer).is_some_and(|p| p.retry_at.is_some());
+        let candidates: Vec<SocketAddr> = addrs
+            .iter()
+            .copied()
+            .filter(|&a| {
+                !is_private(a.ip())
+                    || configured.contains(&a)
+                    || (same_place && (failed || !self.failed_paths.avoid(peer, a, now)))
+            })
+            .collect();
         let us = self.shared.our_overlay;
         let relays: Vec<Ipv6Addr> = relays
             .into_iter()
@@ -2229,9 +2445,9 @@ impl<'n, 'a> Control<'n, 'a> {
             .filter(|&r| r != us && r != peer)
             .collect();
         let p = self.peers.entry(peer).or_default();
-        p.addrs = addrs.clone();
+        p.addrs = addrs;
         p.relays = relays.clone();
-        let endpoints: Vec<Endpoint> = addrs
+        let endpoints: Vec<Endpoint> = candidates
             .into_iter()
             .map(Endpoint::from)
             .chain(relays.iter().map(|&relay| Endpoint::Relay { relay, peer }))
@@ -2290,6 +2506,8 @@ impl<'n, 'a> Control<'n, 'a> {
 
     /// Rekey the tunnel at `current`, with a single handshake to the
     /// current endpoint, the peer's known direct addresses and its relays.
+    /// Not to its other private addresses: which of them are the peer's
+    /// here, Probes find out (see `local`).
     fn rekey(&mut self, peer: Ipv6Addr, current: Endpoint, now: Instant) {
         let (known, relays) = self
             .peers
@@ -2300,7 +2518,7 @@ impl<'n, 'a> Control<'n, 'a> {
             .chain(
                 self.host_addrs(peer)
                     .into_iter()
-                    .chain(known)
+                    .chain(known.into_iter().filter(|a| !is_private(a.ip())))
                     .map(Endpoint::from),
             )
             .chain(
@@ -2314,6 +2532,12 @@ impl<'n, 'a> Control<'n, 'a> {
 
     /// Start a handshake with `peer` over `endpoints` (duplicates are
     /// dropped, and those beyond the limit).
+    ///
+    /// Private addresses that aren't from `[hosts]` may be a stranger's in
+    /// our network, who sees the handshake's ID and can spoil its transport
+    /// with a forged packet. So each of them gets a transport of its own:
+    /// all send the same message 1, and the first one that brings a valid
+    /// message 2 carries the tunnel. The other candidates share one.
     fn start_handshake(&mut self, peer: Ipv6Addr, endpoints: Vec<Endpoint>, now: Instant) {
         let mut unique: Vec<Endpoint> = Vec::new();
         for endpoint in endpoints {
@@ -2338,47 +2562,71 @@ impl<'n, 'a> Control<'n, 'a> {
             tunnel_id.raw(),
             self.unix(now),
         );
-        let id = random_id();
-        let max_fragment = self.handshake_fragment(peer, &unique);
-        let preferred = self.preferred(peer, &unique);
+        self.initiators.insert(tunnel_id, initiator);
         self.handshake_counters.started += 1;
-        self.sessions.insert(
-            id,
-            Session {
-                role: Role::Initiating {
-                    initiator: Some(initiator),
-                    peer,
-                    // the address each answer arrives at isn't known yet
-                    candidates: unique
-                        .iter()
-                        .map(|e| match *e {
-                            Endpoint::Udp(udp) => Endpoint::from(udp.remote),
-                            relay => relay,
-                        })
-                        .collect(),
+        let configured = self.host_addrs(peer);
+        // a transport for a WebSocket path to join later must exist; only
+        // lighthouses and relays have a URL, never found by private
+        // addresses alone
+        let isolate = self.websocket_url(peer).is_none();
+        let (isolated, shared): (Vec<Endpoint>, Vec<Endpoint>) =
+            unique.into_iter().partition(|e| match e {
+                Endpoint::Udp(udp) => {
+                    isolate && is_private(udp.remote.ip()) && !configured.contains(&udp.remote)
+                }
+                Endpoint::Relay { .. } | Endpoint::Stream(_) => false,
+            });
+        let alone = isolated.into_iter().map(|e| (vec![e], true));
+        let mut ids = Vec::new();
+        for (endpoints, isolated) in alone.chain(std::iter::once((shared, false))) {
+            if endpoints.is_empty() {
+                continue;
+            }
+            let id = random_id();
+            ids.push(id);
+            let max_fragment = self.handshake_fragment(peer, &endpoints);
+            let preferred = self.preferred(peer, &endpoints);
+            self.sessions.insert(
+                id,
+                Session {
+                    role: Role::Initiating {
+                        peer,
+                        // the address each answer arrives at isn't known yet
+                        candidates: endpoints
+                            .iter()
+                            .map(|e| match *e {
+                                Endpoint::Udp(udp) => Endpoint::from(udp.remote),
+                                relay => relay,
+                            })
+                            .collect(),
+                        isolated,
+                    },
+                    transport: HandshakeTransport::initiator_with(
+                        id,
+                        message_1.clone(),
+                        endpoints,
+                        &preferred,
+                        max_fragment,
+                        self.transport_config.clone(),
+                        now,
+                    ),
+                    tunnel_id: Some(tunnel_id),
+                    message_1: None,
+                    finished_at: None,
+                    generation: self.certificate_generation,
+                    websocket_added: false,
+                    charge: None,
                 },
-                transport: HandshakeTransport::initiator_with(
-                    id,
-                    message_1,
-                    unique,
-                    &preferred,
-                    max_fragment,
-                    self.transport_config.clone(),
-                    now,
-                ),
-                tunnel_id: Some(tunnel_id),
-                finished_at: None,
-                generation: self.certificate_generation,
-                websocket_added: false,
-                charge: None,
-            },
-        );
+            );
+        }
         let p = self.peers.entry(peer).or_default();
-        p.initiating.push(id);
+        p.initiating.extend(&ids);
         p.connecting_since.get_or_insert(now);
         self.update_accepted_relays();
-        self.flush(&id, now);
-        self.add_websocket(&id, now);
+        for id in ids {
+            self.flush(&id, now);
+            self.add_websocket(&id, now);
+        }
     }
 
     /// The candidates among `endpoints` that get all of a large message 1
@@ -2452,32 +2700,44 @@ impl<'n, 'a> Control<'n, 'a> {
     /// An initiator's message 1 went unanswered for a while: if a path is
     /// IPv4, its fragments may be too large for it. Start over with smaller
     /// ones (a new handshake, since a message's fragments can't change
-    /// size), unless they are as small as they get.
+    /// size), unless they are as small as they get: with the candidates of
+    /// all of the handshake's sessions, except any that are answered, which
+    /// go on.
     fn shrink_handshake(&mut self, id: &HandshakeId, now: Instant) -> bool {
         let Some(session) = self.sessions.get(id) else {
             return false;
         };
-        let Role::Initiating {
-            peer, candidates, ..
-        } = &session.role
+        let (Role::Initiating { peer, .. }, Some(tunnel_id)) = (&session.role, session.tunnel_id)
         else {
             return false;
         };
-        if session.transport.unanswered_timeouts() < UNANSWERED_BEFORE_SHRINKING
-            || !self.has_ipv4_path(candidates)
-        {
+        let peer = *peer;
+        if session.transport.unanswered_timeouts() < UNANSWERED_BEFORE_SHRINKING {
             return false;
         }
         let Some(smaller) = smaller_fragment(session.transport.fragment_payload()) else {
             return false;
         };
-        let (peer, candidates) = (*peer, candidates.clone());
-        let session = self.sessions.remove(id).unwrap();
-        if let Some(tunnel_id) = session.tunnel_id {
-            self.allocator.release(tunnel_id);
+        let mut unanswered = Vec::new();
+        let mut candidates = Vec::new();
+        for (&id, s) in &self.sessions {
+            if s.tunnel_id == Some(tunnel_id)
+                && s.transport.unanswered_timeouts() > 0
+                && let Role::Initiating { candidates: c, .. } = &s.role
+            {
+                unanswered.push(id);
+                candidates.extend(c.iter().copied());
+            }
         }
+        if !self.has_ipv4_path(&candidates) {
+            return false;
+        }
+        for id in &unanswered {
+            self.sessions.remove(id);
+        }
+        self.session_ended(tunnel_id);
         let p = self.peers.entry(peer).or_default();
-        p.initiating.retain(|h| h != id);
+        p.initiating.retain(|h| !unanswered.contains(h));
         p.handshake_fragment = Some(smaller);
         log::debug!(
             peer:% = peer.to_canonical(),
@@ -2510,7 +2770,9 @@ impl<'n, 'a> Control<'n, 'a> {
         }
         let session = self.sessions.get(id)?;
         let Role::Initiating {
-            peer, candidates, ..
+            peer,
+            candidates,
+            isolated: false,
         } = &session.role
         else {
             return None;
@@ -2649,7 +2911,7 @@ impl<'n, 'a> Control<'n, 'a> {
                     candidates.retain(|c| *c != endpoint);
                     false
                 }
-                Role::Responding { .. } => true,
+                Role::Responding => true,
             };
             // a responder without paths stays until it gives up, as if the
             // initiator had gone quiet: closing the connection (and opening
@@ -2710,6 +2972,7 @@ impl<'n, 'a> Control<'n, 'a> {
         let peer = tbs.address();
         let addresses: Vec<IpAddr> = tbs.ips().collect();
         self.learn_aliases(tbs);
+        self.end_isolated(peer);
         debug_assert_eq!(established.local_tunnel_id, tunnel_id.raw());
         let rekey = self
             .peers
@@ -2802,6 +3065,9 @@ impl<'n, 'a> Control<'n, 'a> {
         self.update_accepted_relays();
         // through a relay: look for a direct path right away
         self.start_probing(peer, now, now);
+        if initiator {
+            self.look_for_local_path(peer, now);
+        }
         self.update_pmtu(peer, now);
         // packets may wait under any of the peer's addresses
         for addr in addresses {
@@ -3069,14 +3335,13 @@ impl<'n, 'a> Control<'n, 'a> {
     /// through is relayed or uses a WebSocket connection, with the first
     /// round at `first_round`.
     fn start_probing(&mut self, peer: Ipv6Addr, first_round: Instant, now: Instant) {
-        let indirect = self
-            .shared
-            .table
-            .with_overlay(&peer, |t| is_indirect(&t.endpoint()));
+        if self.path_to(peer) != Some(Path::Indirect) {
+            return;
+        }
         let Some(p) = self.peers.get_mut(&peer) else {
             return;
         };
-        if indirect != Some(true) || p.probing.is_some() {
+        if p.probing.as_ref().is_some_and(|b| b.local_rounds.is_none()) {
             return;
         }
         log::debug!(peer:% = peer.to_canonical(); "tunnel isn't over UDP directly, looking for a direct path");
@@ -3086,21 +3351,53 @@ impl<'n, 'a> Control<'n, 'a> {
             next_probe: now,
             next_round: first_round,
             interval: self.timers.probe_round,
+            local_rounds: None,
         });
         self.probe_timeouts(now);
+    }
+
+    /// Whether local addresses of `peer`, to which the tunnel is direct, are
+    /// worth a round of Probes now: starts one without asking lighthouses.
+    fn probe_local(&mut self, peer: Ipv6Addr, now: Instant) -> bool {
+        let end = now + self.timers.probe_interval * (self.timers.probes + 1);
+        let interval = self.timers.probe_round;
+        let Some(p) = self.peers.get_mut(&peer) else {
+            return false;
+        };
+        p.probing.get_or_insert(Probing {
+            addrs: Vec::new(),
+            left: 0,
+            next_probe: now,
+            next_round: end,
+            interval,
+            local_rounds: Some(0),
+        });
+        true
     }
 
     /// Probe `addrs` of `peer` (in addition to those already known), for
     /// a round of Probes starting now.
     fn probe_addrs(&mut self, peer: Ipv6Addr, addrs: Vec<SocketAddr>, now: Instant) {
         let (probes, round) = (self.timers.probes, self.timers.probe_round);
+        let configured = self.host_addrs(peer);
+        let addrs: Vec<SocketAddr> = addrs
+            .into_iter()
+            .filter(|&a| {
+                configured.contains(&a)
+                    || (self.reachable(a) && !self.failed_paths.avoid(peer, a, now))
+            })
+            .collect();
         let Some(probing) = self.peers.get_mut(&peer).and_then(|p| p.probing.as_mut()) else {
             return;
         };
         let had_addrs = !probing.addrs.is_empty();
         let mut changed = false;
         for addr in addrs {
-            if is_usable(&addr) && !probing.addrs.contains(&addr) && probing.addrs.len() < MAX_ADDRS
+            let better = probing.local_rounds.is_none() || is_private(addr.ip());
+            if better
+                && is_usable(&addr)
+                && !probing.addrs.contains(&addr)
+                && probing.addrs.len() < MAX_ADDRS
             {
                 probing.addrs.push(addr);
                 changed = true;
@@ -3117,7 +3414,8 @@ impl<'n, 'a> Control<'n, 'a> {
     }
 
     /// Start probing rounds that are due, and send the Probes that are due.
-    /// Probing ends once the tunnel is over UDP directly.
+    /// Probing ends once the tunnel is over UDP directly, or soon after, if
+    /// the peer has local addresses that may work, too.
     fn probe_timeouts(&mut self, now: Instant) {
         let peers: Vec<Ipv6Addr> = self
             .peers
@@ -3126,22 +3424,49 @@ impl<'n, 'a> Control<'n, 'a> {
             .map(|(&peer, _)| peer)
             .collect();
         for peer in peers {
-            let indirect = self
-                .shared
-                .table
-                .with_overlay(&peer, |t| is_indirect(&t.endpoint()));
+            let path = self.path_to(peer);
+            let interval = self.timers.probe_interval;
             let p = self.peers.get_mut(&peer).unwrap();
-            if indirect != Some(true) {
-                p.probing = None;
-                if indirect == Some(false) {
-                    log::debug!(peer:% = peer.to_canonical(); "tunnel moved to a direct path");
-                }
-                continue;
-            }
             let probing = p.probing.as_mut().unwrap();
+            match (path, probing.local_rounds) {
+                (Some(Path::Indirect), None) | (Some(Path::Direct), Some(_)) => {}
+                (Some(Path::Direct), None) => {
+                    log::debug!(peer:% = peer.to_canonical(); "tunnel moved to a direct path");
+                    // whichever answered first: a local address may still
+                    probing.addrs.retain(|a| is_private(a.ip()));
+                    if probing.addrs.is_empty() || probing.left == 0 {
+                        p.probing = None;
+                        continue;
+                    }
+                    probing.local_rounds = Some(0);
+                    probing.next_round = now + interval * (probing.left + 1);
+                }
+                (_, local) => {
+                    if path == Some(Path::Local) {
+                        log::debug!(peer:% = peer.to_canonical(); "tunnel moved to a local path");
+                    }
+                    p.probing = None;
+                    // no longer direct: look for any direct path
+                    if local.is_some() && path == Some(Path::Indirect) {
+                        self.start_probing(peer, now, now);
+                    }
+                    continue;
+                }
+            }
             if now >= probing.next_round {
+                if probing.local_rounds == Some(0) {
+                    p.probing = None;
+                    continue;
+                }
                 probing.next_round = now + probing.interval;
                 probing.interval = (probing.interval * 2).min(self.timers.probe_round_max);
+                if let Some(rounds) = &mut probing.local_rounds {
+                    *rounds -= 1;
+                    if *rounds == 0 {
+                        // until this last round is over
+                        probing.next_round = now + interval * (self.timers.probes + 1);
+                    }
+                }
                 // the addresses we know, and fresh ones from the
                 // lighthouses, which also tell the peer to probe us
                 let known = p.addrs.clone();
@@ -3584,7 +3909,10 @@ impl<'n, 'a> Control<'n, 'a> {
         self.addresses_changed(changed, now);
         let ids: Vec<HandshakeId> = self.sessions.keys().copied().collect();
         for id in ids {
-            let session = self.sessions.get_mut(&id).unwrap();
+            // it may have gone with another one
+            let Some(session) = self.sessions.get_mut(&id) else {
+                continue;
+            };
             session.transport.handle_timeout(now);
             if self.shrink_handshake(&id, now) {
                 continue;
@@ -3594,25 +3922,25 @@ impl<'n, 'a> Control<'n, 'a> {
             let failed = session.transport.has_failed();
             let finished = match session.role {
                 Role::Initiating { .. } => session.transport.is_done(),
-                Role::Responding { .. } => session
+                Role::Responding => session
                     .finished_at
                     .is_some_and(|t| now >= t + self.timers.linger),
             };
             self.flush(&id, now);
             if failed {
                 let session = &self.sessions[&id];
+                // a candidate that acknowledged message 1 and went quiet:
+                // go on with the others (see `HandshakeTransport::stalled`)
+                let stalled = session.transport.stalled();
                 match session.role {
                     Role::Initiating { .. } if session.tunnel_id.is_some() => {
-                        self.handshake_counters.fail("no answer");
+                        self.count_failure(&id, "no answer");
                     }
                     // the tunnel is up, only the acknowledgement of message 3
                     // is missing (see `fail`)
                     Role::Initiating { .. } => {}
-                    Role::Responding { .. } => self.handshake_counters.refuse("no message 3"),
+                    Role::Responding => self.handshake_counters.refuse("no message 3"),
                 }
-                // a candidate that acknowledged message 1 and went quiet:
-                // go on with the others (see `HandshakeTransport::stalled`)
-                let stalled = session.transport.stalled();
                 if let Some(endpoint) = stalled {
                     log::debug!(addr:% = endpoint; "handshake: no answer after the acknowledgement");
                 }
@@ -3795,26 +4123,28 @@ impl<'n, 'a> Control<'n, 'a> {
                 relays,
                 connect,
             } if self.is_lighthouse(from) => {
-                // with a tunnel, only a relayed one: the requester looks for
-                // a direct path, and authenticated Probes open our NAT as
-                // well as PUNCH packets (see "Hole Punching")
-                match self
-                    .shared
-                    .table
-                    .with_overlay(&overlay, |t| is_indirect(&t.endpoint()))
-                {
+                // with a tunnel: the requester looks for a direct path, or a
+                // local one if it's direct already, and authenticated Probes
+                // open our NAT (or firewall) as well as PUNCH packets (see
+                // "Hole Punching")
+                match self.path_to(overlay) {
                     // a requester that asks to be connected to can't take
                     // UDP: its relays only (lighthouses up to 0.2.2 still
                     // send addresses)
                     None if connect => self.reverse_connect(overlay, relays, now),
                     None => self.punch(addrs, now),
-                    Some(true) => {
+                    Some(Path::Indirect) => {
                         // our own rounds come later: the requester's Query
                         // just did what a round would
                         self.start_probing(overlay, now + self.timers.probe_round, now);
                         self.probe_addrs(overlay, addrs, now);
                     }
-                    Some(false) => {}
+                    Some(Path::Direct) => {
+                        if self.probe_local(overlay, now) {
+                            self.probe_addrs(overlay, addrs, now);
+                        }
+                    }
+                    Some(Path::Local) => {}
                 }
             }
             _ => {}
@@ -3873,6 +4203,8 @@ impl<'n, 'a> Control<'n, 'a> {
     ///   address on the peer's side (it follows authenticated packets)
     ///   now, not only when we next send data;
     /// - path MTU discovery starts over, the paths being new;
+    /// - better paths are looked for afresh, e.g. to peers in the network
+    ///   we joined;
     /// - the lighthouses hear of our new address.
     pub fn network_changed(&mut self, now: Instant) {
         let tick = self.tick(now);
@@ -3880,6 +4212,7 @@ impl<'n, 'a> Control<'n, 'a> {
         for peer in self.peers.keys().copied().collect::<Vec<_>>() {
             let p = self.peers.get_mut(&peer).unwrap();
             p.pmtu.paths.clear();
+            p.probing = None;
             for info in &p.tunnels {
                 let t = &info.tunnel;
                 if let Endpoint::Udp(udp) = t.endpoint()
@@ -3902,6 +4235,16 @@ impl<'n, 'a> Control<'n, 'a> {
             self.io.stream_command(StreamCommand::Close { id });
         }
         self.next_report = now;
+        // where the lighthouses saw us was the old network
+        self.report_acks.clear();
+        self.failed_paths.clear();
+        // before we ask for the peers: they hear from the lighthouses where
+        // we are, and open their firewalls for us there
+        self.lighthouse_timeouts(now);
+        for peer in self.peers.keys().copied().collect::<Vec<_>>() {
+            self.start_probing(peer, now, now);
+            self.look_for_local_path(peer, now);
+        }
         self.gateways.network_changed();
         log::debug!(tunnels; "network changed: told the peers");
     }
@@ -4116,8 +4459,7 @@ impl<'n, 'a> Control<'n, 'a> {
             relay: self.relay.am_relay,
             listen: None,
             advertised: self
-                .lighthouse
-                .advertise
+                .reported_addrs()
                 .iter()
                 .map(ToString::to_string)
                 .collect(),
@@ -4381,7 +4723,8 @@ impl<'n, 'a> Control<'n, 'a> {
             self.flush_pending(overlay, now);
             return;
         }
-        self.connect(overlay, addrs, relays, now);
+        let same_place = self.same_place_as(lighthouse, &addrs);
+        self.connect(overlay, addrs, relays, same_place, now);
     }
 
     /// Whether we ask peers to connect to us rather than connecting to
@@ -4436,7 +4779,7 @@ impl<'n, 'a> Control<'n, 'a> {
         }
         self.reverse_connects.insert(requester, now);
         log::debug!(peer:% = requester.to_canonical(); "connecting to a peer that asked for it");
-        self.connect(requester, Vec::new(), relays, now);
+        self.connect(requester, Vec::new(), relays, false, now);
     }
 
     /// Lighthouse: whether `requester`'s Query may cause a Punch for
@@ -4605,7 +4948,7 @@ impl<'n, 'a> Control<'n, 'a> {
             return;
         };
         let report = Message::Report {
-            addrs: self.lighthouse.advertise.clone(),
+            addrs: self.reported_addrs(),
             relays: self.our_relays(),
             // the lighthouse forgets us after a few missed Reports
             interval: u32::try_from(interval.as_secs()).unwrap_or(u32::MAX),
@@ -4736,6 +5079,7 @@ impl<'n, 'a> Control<'n, 'a> {
                         // nothing received since we started waiting
                         Some(since) if t.last_rx() < since => {
                             if tick >= since + dead {
+                                self.path_failed(peer, t.endpoint(), now);
                                 // a direct path may just have broken: try a
                                 // relay first, for as long again
                                 if self.fall_back(peer, &t, now) {

@@ -18,4 +18,4 @@ pub mod underlay;
 
 #[cfg(target_os = "linux")]
 pub use super::unix::{api, channel, process, service, signals, terminal};
-pub use super::unix::{eventfd as event, system, wait};
+pub use super::unix::{eventfd as event, interfaces, system, wait};

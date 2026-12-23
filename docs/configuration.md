@@ -499,10 +499,47 @@ way, its files with it, or stay in `/etc/weft`.
 | `report_interval` | `10` | Seconds between Reports to the lighthouses (at most 600), which also keep this node's NAT open towards them; the lighthouses forget the node after three intervals without one. `0`: no Reports, the node only asks the lighthouses where its peers are (e.g. a phone that only connects out, to save battery); then others can't find it through them, and it can't have `relays` or `advertise` |
 | `advertise` | none | Underlay addresses to report to the lighthouses in addition to the one they see, e.g. a port forwarding. At most 8, and only addresses that can be sent to (not unspecified, multicast, broadcast or port 0) |
 
+| `[local_discovery]` | on | Find this node's addresses in local networks and report them to the lighthouses, too: `enabled`, `exclude`, `include`; see "Local Networks" |
+
 Peers with an entry in `[hosts]` are contacted there directly. All other peers are looked up at
 the lighthouses, which know every node's address as seen from the outside (behind a NAT: the
-NAT's address), plus advertised addresses. Lighthouses also make nodes behind NATs punch holes
+NAT's address), plus advertised and local addresses. Lighthouses also make nodes behind NATs punch holes
 for each other, so most NATs are no obstacle.
+
+### Local Networks
+
+Nodes in the same local network connect to each other there, without the detour through the
+router, relays or the internet: each finds the addresses of its network interfaces, and reports
+them to the lighthouses. It looks for changes every 2 seconds. When a node joins another
+network, its tunnels follow, and tunnels between nodes that are now in the same one move there.
+
+Left out are interfaces whose networks no other computer is in, or that lead somewhere else:
+loopback, containers and virtual machines (Docker, Podman, Kubernetes, LXC, libvirt, VirtualBox,
+VMware, Hyper-V's internal networks), tunnels and VPNs (Weft's own, WireGuard, OpenVPN, ZeroTier),
+and mobile data; also link-local addresses, and addresses that `listen` doesn't cover. To change
+that:
+
+```toml
+[local_discovery]
+enabled = true                         # false: report no local addresses
+exclude = ["eth1", "192.168.50.0/24"]  # leave these out as well
+include = ["docker0"]                  # and these in, though they look virtual
+```
+
+Entries of `exclude` and `include` are interface names, in which `*` stands for any characters, or
+networks. On Windows, the names are those of the adapters ("Ethernet 2") or their descriptions
+("Intel(R) Ethernet ..."). `exclude` wins over `include`. A reload applies all three.
+
+At most 8 addresses are reported, `advertise` first, then private ones. `weft status` shows them.
+With `enabled = false`, the node still uses what its peers report; and with `report_interval =
+0`, it reports nothing at all. Lighthouses, and thereby all nodes of the network that look this one
+up, learn its local addresses.
+
+Private addresses repeat: a peer's `192.168.1.5` may be someone else's computer where you are. So
+a node only connects to a peer's private addresses if both are likely behind the same router (they
+share a public address, or the lighthouse is in their network). Otherwise it connects as usual,
+and then tries the private addresses with packets that nobody but the peer can read or answer.
+This also goes for private addresses in `advertise`. Those in `[hosts]` are always contacted.
 
 ### Host Names
 
@@ -1215,7 +1252,7 @@ Otherwise:
   away on the next packet to them, without waiting, since they may be trusted now.
 - A new certificate or key of this node is used for new handshakes, and all tunnels are rekeyed
   right away, so that peers see it (e.g. new groups).
-- Changed hosts, lighthouses, report intervals, relays and advertised addresses take effect for
+- Changed hosts, lighthouses, report intervals, relays, advertised addresses and `[local_discovery]` take effect for
   new connections; the node reports to the (new) lighthouses right away.
   New host names are looked up right away (if there were host names at startup, see "Host
   Names").
@@ -1283,7 +1320,8 @@ fd00::2  b          up     10.9.0.2:4242  2h 1m  1.42 GB   25.8 GB
 fd00::9  - (relay)  down   -              -      -         -
 ```
 
-The node's lines include the address its UDP sockets listen on, the `advertise` addresses, and,
+The node's lines include the address its UDP sockets listen on, the addresses it advertises (`advertise`, and those in local
+networks), and,
 if it sends Reports to lighthouses, how many lighthouses acknowledged one within the last two
 intervals, and the address they saw it come from (its NAT's public address). If they saw the
 same address with different ports, the line says so: such a NAT changes the port for each

@@ -172,7 +172,8 @@ whenever an acknowledgement shows progress. A handshake is abandoned after 30 s.
 
 A peer may have several candidate endpoints, most of which may not work: its direct addresses
 (from the configuration or a lighthouse), and its relays (see Relays). An initiator runs a single
-handshake per peer at a time, over all of them: it sends message 1 to every candidate at once,
+handshake per peer at a time, over all of them (private addresses that a lighthouse told are
+handled with more care, see Private Addresses): it sends message 1 to every candidate at once,
 direct and relayed, with the same handshake ID, and from the first answer on, sends only to the
 endpoint it came from (see below). So connecting to a peer costs one key generation, one
 decapsulation, one signature and one verification on the initiator's side, however many paths
@@ -239,6 +240,52 @@ endpoint turns out to be wrong later (a rejection after all, or a message 2 that
 verification), the initiator starts a new handshake with the remaining candidates. Neither changes
 any parameters of the handshake, so it is no downgrade.
 
+### Private Addresses
+
+Nodes report their addresses in local networks to the lighthouses, so that peers in the same
+network connect there directly. But the same private address means another host in every network:
+a peer's `192.168.1.5` is likely a stranger's here, who is closer than the peer and answers first.
+So the initiator treats direct candidates with a private address differently, unless they come from
+its own configuration. Private are 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10,
+fc00::/7, and link-local and loopback addresses.
+
+**Who gets a handshake.** Message 1 has the initiator's certificate, which is nothing for
+strangers. So it only goes to a peer's private addresses if the two nodes are likely in the same
+place: if they share a public IPv4 address (that of their NAT) or a public IPv6 /64, or if the
+lighthouse sees both of them at private addresses, i.e. is in their network itself. The initiator
+knows its own public address from the lighthouse's ReportAck, and the peer's from the Answer. The
+check can be wrong both ways (many customers share a provider's NAT, and a site may have several
+public addresses): when it says yes, a stranger learns at most a certificate, and when it says no,
+the tunnel starts on another path and moves to the local one with Probes (see Path Migration),
+which strangers can neither read nor answer.
+
+**One transport each.** Every such address gets a handshake of its own at the transport level: its
+own handshake ID, reassembly and tokens. All other candidates share one, as described above. The
+message 1 in all of them is the same, with the same ephemeral key and tunnel ID, so it still costs
+the initiator one key generation. Whoever is at a private address can then only spoil its own
+transport: it doesn't learn the others' handshake IDs, and its answer doesn't keep the initiator
+from finishing on another one. The first message 2 that passes all checks (see Processing) wins,
+and the initiator drops the other transports; a message 2 that fails them, or a rejection, only
+ends the transport it came in. The initiator only starts over once none are left, or none has
+brought a valid message 2 in time.
+
+**At the responder,** the same message 1 may arrive in several handshakes. It recognizes the
+copies (e.g. by a hash) and answers all of them with the same message 2, made once, while the
+first is incomplete. The first valid message 3 completes the handshake, whichever transport it
+arrives in, and ends the others. A responder that treats them as separate handshakes (as Weft did
+up to 0.3.2) still works: each gets its own message 2, the initiator completes one of them, and
+the others time out.
+
+**Avoiding bad ones.** A host at a private address could pass on the handshake or the Probes and
+then drop the data, over and over. When tunnels to a peer die at the same private address
+twice within a while (recommended: 10 minutes), a node avoids that address for this peer for some
+time (recommended: a minute, doubling up to an hour, and forgotten when the node changes
+networks).
+
+A node ignores addresses from a lighthouse that are its own, that are in the overlay, or that are
+private and routed into a tunnel (an external route it uses) without being in a network it is
+connected to itself: a tunnel must not run through itself.
+
 ### Tokens
 
 A token proves that the initiator receives packets at an endpoint: the responder sends it there,
@@ -280,8 +327,8 @@ new token.
 ### Injection
 
 Everyone who receives message 1 learns the handshake ID: every candidate endpoint (including
-hosts at stale addresses, or at a private address that means another host in the initiator's
-network), and everyone on those paths. Any of them can send fragments with that ID, and since the
+hosts at stale addresses), and everyone on those paths. (Not the hosts at private addresses, which
+may be anyone: they get transports of their own, see Private Addresses.) Any of them can send fragments with that ID, and since the
 first copy of each fragment is the one that counts, a fragment with different contents corrupts the
 message: the handshake fails when its signature doesn't verify, and the initiator starts a new one
 with a new ID. Reassembling per endpoint wouldn't prevent this, since such hosts can usually spoof
@@ -826,13 +873,16 @@ The initiator, on message 2:
 4. Derives the keys, signs message 3, and creates the tunnel.
 
 The responder, on message 3, verifies the initiator's signature, then derives the keys and
-creates the tunnel. Any failed check aborts the handshake.
+creates the tunnel. A failed check ends the transport-level handshake the message arrived in. If
+the same message 1 went out in others (see Private Addresses), those go on: checking a message
+changes nothing about them.
 
 **One decapsulation per key.** The initiator generates a new ephemeral key pair for every
-handshake, never uses it for another one, and deletes it when the handshake ends. It processes
-at most one message 2 per handshake: the first complete message 2 either completes the handshake
-or aborts it, and either way the ephemeral secret is gone. A later message 2 for the same
-handshake, even a valid one, is ignored; a retry is a new handshake with a new key pair. So each
+handshake, never uses it for another one, and deletes it when the handshake ends. It decapsulates
+for at most one message 2 per handshake: the first one that passes steps 1 to 3, which don't touch
+the ephemeral secret. Whether the decapsulation then succeeds or not, the secret is gone, and a
+later message 2 for the same message 1, even a valid one, is ignored; a retry is a new handshake
+with a new key pair. A message 2 that fails steps 1 to 3 is as if it had never arrived. So each
 ephemeral key is decapsulated at most once, and only for a ciphertext the responder signed
 (step 3).
 
@@ -1280,8 +1330,8 @@ Lighthouses tell nodes where to reach other nodes. A node that wants to be found
 to each lighthouse and sends it a Report as soon as the tunnel is up, then periodically
 (recommended: every 10 s; this also keeps the tunnel in use, so it is rekeyed, and the node's NAT
 open towards the lighthouse). The Report lists the node's relays (see Relays), underlay addresses
-the node can be reached at in addition to the one the lighthouse sees, e.g. port forwardings
-(often none), and the seconds until the node's next Report (`interval`). The lighthouse
+the node can be reached at in addition to the one the lighthouse sees (port forwardings, and its
+addresses in local networks), and the seconds until the node's next Report (`interval`). The lighthouse
 attributes the Report to the peer of the tunnel it arrived on, so that nodes can only report for
 themselves, and forgets it after three intervals without a new one; it takes the interval as at
 least 1 s and at most 600 s. A node that only reaches out to others (e.g. a phone) needn't report at all: it can
@@ -1289,8 +1339,9 @@ still send Queries, but isn't found by others.
 
 The lighthouse answers every Report with a ReportAck through the same tunnel, with the address the
 Report came from as it sees it in `addr` (the tunnel's endpoint: the address the node's NAT shows),
-or without `addr` if the tunnel is relayed or uses a WebSocket path (see WebSocket Paths). Nodes only use it to show the lighthouse's reachability
-and their own public address (`weft status`); nothing depends on it. There's one ReportAck (at most 24 bytes before
+or without `addr` if the tunnel is relayed or uses a WebSocket path (see WebSocket Paths). Nodes use it to show the lighthouse's reachability
+and their own public address (`weft status`), and to tell whether a peer is likely in the same
+place (see Private Addresses). There's one ReportAck (at most 24 bytes before
 padding) per Report, only through the tunnel the Report came on. Nodes only accept ReportAcks from their
 lighthouses.
 
@@ -1334,7 +1385,7 @@ Weft accepts this, within limits:
   answers go to the punching node, so they can't be used to probe networks.
 - Addresses nobody can send to (unspecified, multicast, IPv4 broadcast, port 0) are dropped
   when decoding. Loopback and private addresses are kept on purpose: nodes on the same host or
-  LAN reach each other through them.
+  LAN reach each other through them (see Private Addresses).
 
 ### Hole Punching
 
@@ -1346,8 +1397,8 @@ its NAT for the requester's handshake, which the requester retransmits in the me
 requester's own NAT is already open, since it sent message 1 to the node first.
 
 If the node already has a tunnel to the requester, it doesn't send PUNCH packets. If that tunnel is
-relayed, the requester is looking for a direct path (see Path Migration), and the node sends Probes
-to the addresses instead: they open its NAT just the same, and since they are authenticated, they
+relayed, or direct but not local, the requester is looking for a better path (see Path Migration),
+and the node sends Probes to the addresses (the private ones, if the tunnel is direct) instead: they open its NAT just the same, and since they are authenticated, they
 can also move the tunnel to the direct path. PUNCH packets are only for when there is no tunnel
 yet, and thus no keys to authenticate anything with. Nodes only accept Punch messages from lighthouses, and limit how many
 addresses they punch at once.
@@ -1515,8 +1566,9 @@ Relayed Datagrams).
 
 ### Connecting
 
-A node connects to a peer with a single handshake, sent to all of the peer's direct addresses and
-through all of its relays at once (see Endpoints). Rekeys do the same, with the tunnel's current
+A node connects to a peer with a single handshake, sent to all of the peer's direct addresses
+(private ones only if it is likely in the same place, see Private Addresses) and through all of
+its relays at once (see Endpoints). Rekeys do the same, with the tunnel's current
 endpoint, the peer's known direct addresses and its relays as candidates. Whichever path answers
 first carries the new tunnel; there are never separate tunnels for separate paths.
 
@@ -1559,6 +1611,15 @@ The answer proves that the path works in both directions before either peer uses
 only gets through one way changes nothing. That is why a Probe isn't just a keepalive sent
 directly: any other packet moves the receiver's endpoint, and could move it to a path that only
 works in one direction.
+
+**To a local path.** A direct tunnel may still go out to the internet and back, e.g. since the
+handshake went to the public addresses only (see Private Addresses), or since both nodes joined
+the same network later. So a node also sends Probes to the peer's private addresses when it
+established a tunnel as the initiator, when it changes networks, and on a Punch for the peer, if
+the tunnel's endpoint is direct but neither private nor in a network the node is connected to. It
+does so like for a direct path, starting with a Query, but only for a few rounds (recommended: 2).
+Rekeys don't send message 1 to other private addresses than the tunnel's current endpoint and
+configured ones: Probes find them.
 
 **Back to a relay.** When a direct tunnel would be considered dead (see Lifecycle: data sent, but
 nothing received for 15 seconds), a node that knows relays of the peer and has a tunnel to one of

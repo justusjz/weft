@@ -367,6 +367,18 @@ pub struct Initiator {
     key: Arc<SigningKey>,
 }
 
+/// A message 2 that passed all checks (see `Initiator::check_message_2`).
+pub struct CheckedMessage2 {
+    message_2: Vec<u8>,
+    /// The responder's certificate (verified).
+    pub peer: Certificate,
+    aead: AeadAlgorithm,
+    remote_tunnel_id: u32,
+    ciphertext: Vec<u8>,
+    /// Whether the responder used our PSK.
+    psk: bool,
+}
+
 impl Initiator {
     /// Start a handshake with the peer at overlay address `peer`. Returns
     /// the state and message 1.
@@ -418,16 +430,16 @@ impl Initiator {
         )
     }
 
-    /// Process message 2 at time `now` (Unix seconds), checking the
-    /// responder's certificate against `identity`'s current trust anchors.
-    /// Returns message 3 and the tunnel; the initiator may send data once
-    /// message 3 is out.
-    pub fn handle_message_2(
-        self,
+    /// Check message 2 at time `now` (Unix seconds), and the responder's
+    /// certificate against `identity`'s current trust anchors: everything
+    /// but the ciphertext. Doesn't touch the ephemeral key, so a message 2
+    /// that fails changes nothing, and another one may still pass.
+    pub fn check_message_2(
+        &self,
         identity: &Identity,
         message_2: &[u8],
         now: u64,
-    ) -> Result<(Vec<u8>, Established), HandshakeError> {
+    ) -> Result<CheckedMessage2, HandshakeError> {
         // the transcript covers the bytes, the signature only the body:
         // another encoding of the same map would pass the signature check,
         // and fail message 3 at the responder
@@ -442,12 +454,11 @@ impl Initiator {
             Some(aead) if self.offered.contains(&body.aead) => aead,
             _ => return Err(HandshakeError::NoCommonAead),
         };
-        let psk = match (body.psk, &self.psk) {
+        match (body.psk, &self.psk) {
             (true, None) => return Err(HandshakeError::UnexpectedPsk),
-            (true, Some(psk)) => Some(psk.key()),
             (false, _) if self.require_psk => return Err(HandshakeError::PskNotUsed),
-            (false, _) => None,
-        };
+            _ => {}
+        }
         // verify before decapsulating: we never touch a ciphertext the
         // responder didn't sign
         let signed = self.suite.hash(&[&self.message_1, &outer.body]);
@@ -458,14 +469,36 @@ impl Initiator {
         {
             return Err(HandshakeError::BadSignature);
         }
+        Ok(CheckedMessage2 {
+            message_2: message_2.to_vec(),
+            peer,
+            aead,
+            remote_tunnel_id: body.tunnel_id,
+            ciphertext: body.ciphertext,
+            psk: body.psk,
+        })
+    }
+
+    /// Complete the handshake with a message 2 that passed
+    /// `check_message_2` of this handshake. Returns message 3 and the
+    /// tunnel; the initiator may send data once message 3 is out. Consumes
+    /// the state, so each ephemeral key decapsulates at most once.
+    pub fn accept(
+        self,
+        checked: CheckedMessage2,
+    ) -> Result<(Vec<u8>, Established), HandshakeError> {
         let secrets = self
             .secret
-            .decapsulate(&body.ciphertext)
+            .decapsulate(&checked.ciphertext)
             .map_err(HandshakeError::Kem)?;
+        let psk = match (checked.psk, &self.psk) {
+            (true, Some(psk)) => Some(psk.key()),
+            _ => None,
+        };
         // what we sign is also the transcript hash for the keys: message 3
         // adds nothing the keys need (see docs/wire-format.md, "Key
         // Schedule")
-        let transcript_hash = self.suite.hash(&[&self.message_1, message_2]);
+        let transcript_hash = self.suite.hash(&[&self.message_1, &checked.message_2]);
         let message_3 = encode(&Message3 {
             signature: self.key.sign(INITIATOR_CONTEXT, &transcript_hash),
         });
@@ -473,11 +506,11 @@ impl Initiator {
         Ok((
             message_3,
             Established {
-                peer,
+                peer: checked.peer,
                 local_tunnel_id: self.local_tunnel_id,
-                remote_tunnel_id: body.tunnel_id,
+                remote_tunnel_id: checked.remote_tunnel_id,
                 suite: self.suite,
-                aead,
+                aead: checked.aead,
                 send_key: keys.initiator_to_responder,
                 recv_key: keys.responder_to_initiator,
                 timestamp: self.timestamp,
@@ -641,9 +674,15 @@ impl Responder {
         &self.peer
     }
 
-    /// Process message 3. Returns the tunnel; the responder may send data
-    /// from now on.
-    pub fn handle_message_3(self, message_3: &[u8]) -> Result<Established, HandshakeError> {
+    /// Our message 2, for sending it on another path the same message 1
+    /// arrived on.
+    pub fn message_2(&self) -> &[u8] {
+        &self.message_2
+    }
+
+    /// Check message 3. One that fails changes nothing: another one may
+    /// still pass.
+    pub fn check_message_3(&self, message_3: &[u8]) -> Result<(), HandshakeError> {
         let m3: Message3 = decode_deterministic(message_3)?;
         let transcript_hash = self.suite.hash(&[&self.message_1, &self.message_2]);
         if !self
@@ -654,13 +693,20 @@ impl Responder {
         {
             return Err(HandshakeError::BadSignature);
         }
+        Ok(())
+    }
+
+    /// The tunnel, once a message 3 passed `check_message_3`; the
+    /// responder may send data from now on.
+    pub fn accept(self) -> Established {
+        let transcript_hash = self.suite.hash(&[&self.message_1, &self.message_2]);
         #[allow(clippy::manual_map)] // see the module docs
         let psk = match &self.psk {
             Some(psk) => Some(psk.key()),
             None => None,
         };
         let keys = self.secrets.derive(psk, &transcript_hash);
-        Ok(Established {
+        Established {
             peer: self.peer,
             local_tunnel_id: self.local_tunnel_id,
             remote_tunnel_id: self.remote_tunnel_id,
@@ -671,7 +717,7 @@ impl Responder {
             timestamp: self.timestamp,
             transcript_hash,
             psk: self.psk.is_some(),
-        })
+        }
     }
 }
 

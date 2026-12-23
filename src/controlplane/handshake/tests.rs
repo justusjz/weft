@@ -14,6 +14,26 @@ use crate::{
 const NOW: u64 = 1_800_000_000;
 const SUITE: Suite = Suite::MlKem768X25519;
 
+// both steps at once, as with the only message that arrives
+impl Initiator {
+    fn handle_message_2(
+        self,
+        identity: &Identity,
+        message_2: &[u8],
+        now: u64,
+    ) -> Result<(Vec<u8>, Established), HandshakeError> {
+        let checked = self.check_message_2(identity, message_2, now)?;
+        self.accept(checked)
+    }
+}
+
+impl Responder {
+    fn handle_message_3(self, message_3: &[u8]) -> Result<Established, HandshakeError> {
+        self.check_message_3(message_3)?;
+        Ok(self.accept())
+    }
+}
+
 fn ip(s: &str) -> Ipv6Addr {
     s.parse().unwrap()
 }

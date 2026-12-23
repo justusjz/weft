@@ -92,6 +92,8 @@ jobs:
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: .github/scripts/annotate-failure.sh unshare -Urn scripts/e2e/websocket.sh target/release/weft
       - run: .github/scripts/annotate-failure.sh unshare -Urn scripts/e2e/full-tunnel.sh target/release/weft
+      # nodes that find each other in a local network
+      - run: .github/scripts/annotate-failure.sh unshare -Urn scripts/e2e/lan.sh target/release/weft
       # DNS zones, in the ways Linux has: /etc/resolv.conf alone,
       # NetworkManager (with and without dnsmasq), systemd-resolved,
       # openresolv and Debian's resolvconf, with the systemd unit

@@ -4,4 +4,4 @@
 pub mod tun;
 pub mod underlay;
 
-pub use super::unix::{bsd_udp as udp, pipe_event as event, system, wait};
+pub use super::unix::{bsd_udp as udp, interfaces, pipe_event as event, system, wait};

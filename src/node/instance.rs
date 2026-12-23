@@ -47,6 +47,10 @@ use crate::{
         stop::Stop,
     },
 };
+use crate::{
+    node::interfaces::{LocalDiscovery, Selected},
+    sys::interfaces::Interface as SystemInterface,
+};
 
 // How much a node may have in flight. iOS ends a packet tunnel extension
 // that takes more than about 50 MiB, and there a pool's unused buffers may
@@ -457,6 +461,11 @@ impl Prepared {
             has_dns: self.dns.is_some(),
             listen: SocketAddr::new(self.config.listen.ip(), self.port),
             commands: commands_tx.clone(),
+            local: Mutex::new(Local {
+                interfaces: None,
+                settings: self.config.local_discovery.clone(),
+                selected: Selected::default(),
+            }),
             events: events_tx.clone(),
             thread: Mutex::new(None),
         };
@@ -464,6 +473,10 @@ impl Prepared {
             .name("node".into())
             .spawn(move || self.run(commands_tx, commands_rx, events_tx, events_rx))?;
         *node.thread.lock().unwrap() = Some(thread);
+        // on computers, whoever started us watches them (see
+        // `interfaces::Discovery`)
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        node.list_interfaces();
         Ok(node)
     }
 
@@ -1009,6 +1022,15 @@ enum Event {
 /// How long `Node::status` waits for the control thread.
 const STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// What we know of the system's interfaces.
+struct Local {
+    /// `None` until we're told.
+    interfaces: Option<Vec<SystemInterface>>,
+    settings: LocalDiscovery,
+    /// What the control thread has of them.
+    selected: Selected,
+}
+
 pub struct Node {
     /// What it was started with, to compare reloads with.
     config: Arc<Config>,
@@ -1022,6 +1044,7 @@ pub struct Node {
     /// to the system), for `status`.
     listen: SocketAddr,
     commands: Sender<Command>,
+    local: Mutex<Local>,
     events: Sender<Event>,
     thread: Mutex<Option<JoinHandle<io::Result<()>>>>,
     upstream: Option<resolver::Upstream>,
@@ -1040,6 +1063,45 @@ impl Node {
     pub fn usual_servers(&self, servers: Vec<SocketAddr>) {
         if self.config.dns_servers.is_empty() {
             let _ = self.new_servers.try_send(resolver::usual_servers(&servers));
+        }
+    }
+
+    /// The system's network interfaces, for our addresses in local
+    /// networks: at the start, and whenever they change.
+    pub fn interfaces(&self, interfaces: Vec<SystemInterface>) {
+        let mut local = self.local.lock().unwrap_or_else(|e| e.into_inner());
+        let first = local.interfaces.is_none();
+        local.interfaces = Some(interfaces);
+        // the apps know better when the network changed, and say so
+        let apps = cfg!(any(target_os = "android", target_os = "ios"));
+        self.select_local(&mut local, !first && !apps);
+    }
+
+    /// Tell the control thread our addresses in local networks, if they are
+    /// others now. If that's not because of the configuration
+    /// (`may_move`), the network may have changed, too.
+    fn select_local(&self, local: &mut Local, may_move: bool) {
+        let Some(interfaces) = &local.interfaces else {
+            return;
+        };
+        let selected = Selected::new(interfaces, &local.settings, self.listen, &self.addresses);
+        if selected == local.selected {
+            return;
+        }
+        let command = Command::Local {
+            local: selected.local.clone(),
+            moved: may_move && selected.moved(&local.selected),
+        };
+        local.selected = selected;
+        // if it has stopped, `wait` says why
+        let _ = self.commands.send(command);
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn list_interfaces(&self) {
+        match crate::sys::interfaces::list() {
+            Ok(interfaces) => self.interfaces(interfaces),
+            Err(e) => log::warn!(error:% = e; "can't list the network interfaces"),
         }
     }
 
@@ -1154,6 +1216,11 @@ impl Node {
         self.commands
             .send(Command::Reload(Box::new(reload)))
             .map_err(|_| io::Error::other("the node has stopped"))?;
+        {
+            let mut local = self.local.lock().unwrap_or_else(|e| e.into_inner());
+            local.settings = config.local_discovery.clone();
+            self.select_local(&mut local, false);
+        }
         if let Some((tx, zones)) = zones
             && tx.try_send(zones).is_err()
         {
@@ -1177,6 +1244,8 @@ impl Node {
     /// `dns_servers` for host names from now on (unless empty). Fails if
     /// the node has stopped.
     pub fn network_changed(&self, dns_servers: Vec<SocketAddr>) -> io::Result<()> {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        self.list_interfaces();
         self.commands
             .send(Command::NetworkChanged { dns_servers })
             .map_err(|_| io::Error::other("the node has stopped"))

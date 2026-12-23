@@ -17,6 +17,7 @@ pub mod cmsg;
 pub mod etc_dns;
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 pub mod eventfd;
+pub mod interfaces;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod pipe_event;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]

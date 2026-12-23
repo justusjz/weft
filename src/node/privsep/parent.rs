@@ -16,6 +16,7 @@ use std::{
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 
 use super::{Link, Loaded, MAX_TO_PARENT, Start, ToNode, ToParent, TunInfo};
+use crate::node::interfaces::Discovery;
 use crate::{
     dataplane::{udp::bind_sockets, websocket},
     enroll::{message::SignedBundle, state},
@@ -207,11 +208,14 @@ pub fn run(config_path: &Path) -> io::Result<()> {
     let (reloads_tx, reloads) = bounded::<Asked>(4);
     let (replies_tx, replies) = bounded::<Result<(), String>>(1);
     let (gone_tx, gone) = bounded::<()>(0);
+    let discovery = Discovery::new(&config);
+    let (stop_watching, watching) = bounded::<()>(0);
     let killer = child.killer();
     let result = thread::scope(|scope| {
         let link = &link;
         let stopping = &stopping;
         let running = &config;
+        let discovery = &discovery;
         let (killer, gone) = (&killer, &gone);
         let spawned = thread::Builder::new()
             .name("signals".into())
@@ -261,6 +265,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
                                     &device,
                                     &mut full_tunnel,
                                     &mut system_dns,
+                                    discovery,
                                 ),
                                 Err(RecvTimeoutError::Timeout) => Ok(()),
                                 Err(RecvTimeoutError::Disconnected) => return,
@@ -283,6 +288,15 @@ pub fn run(config_path: &Path) -> io::Result<()> {
                         }
                     })
             });
+        let spawned = spawned.and_then(|_| {
+            thread::Builder::new()
+                .name("interfaces".into())
+                .spawn_scoped(scope, move || {
+                    discovery.watch(&watching, |list| {
+                        let _ = link.send(&ToNode::Interfaces(list), &[]);
+                    });
+                })
+        });
         let enrollment = config.enrollment.as_deref();
         let result = spawned.and_then(|_| {
             serve(
@@ -298,6 +312,7 @@ pub fn run(config_path: &Path) -> io::Result<()> {
         link.close();
         signals_handle.close();
         drop(gone_tx);
+        drop(stop_watching);
         drop(reloads_tx);
         drop(replies_tx);
         result
@@ -575,6 +590,7 @@ fn reload(
     device: &DeviceSettings,
     full_tunnel: &mut FullTunnel,
     system_dns: &mut SystemDns,
+    discovery: &Discovery,
 ) -> Result<(), String> {
     let (loaded, config) = Loaded::read(config_path, |_| Ok(())).map_err(|e| e.to_string())?;
     warn_if_readable(config_path, &config);
@@ -585,6 +601,7 @@ fn reload(
     replies
         .recv_timeout(RELOAD_TIMEOUT)
         .map_err(|_| "the node didn't apply the configuration".to_string())??;
+    discovery.set(&config);
     device
         .apply(DeviceSettings::of(&config))
         .map_err(|e| e.to_string())?;

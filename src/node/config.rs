@@ -10,6 +10,7 @@ use std::{
 use serde::{Deserialize, Deserializer, de::Error};
 use zeroize::Zeroizing;
 
+use crate::node::interfaces::LocalDiscovery;
 use crate::{
     controlplane::{
         cert::{Blocklist, MAX_SEGMENT_NAME, valid_segments},
@@ -102,6 +103,9 @@ pub struct Config {
     /// one they see (e.g. port forwardings).
     #[serde(default)]
     pub advertise: Vec<SocketAddr>,
+    /// Finding our addresses in local networks, to report them, too.
+    #[serde(default)]
+    pub local_discovery: LocalDiscovery,
     /// Networks behind other nodes, which we route through them.
     #[serde(default)]
     pub routes: Vec<Route>,

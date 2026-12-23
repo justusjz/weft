@@ -9,6 +9,6 @@ pub mod tun;
 pub mod underlay;
 
 pub use super::unix::{
-    api, bsd_udp as udp, channel, eventfd as event, process, service, signals, system, terminal,
-    wait,
+    api, bsd_udp as udp, channel, eventfd as event, interfaces, process, service, signals, system,
+    terminal, wait,
 };

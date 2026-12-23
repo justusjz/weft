@@ -364,6 +364,7 @@ fn serve(
             }
             ToNode::UsualServers(servers) => node.usual_servers(servers),
             ToNode::Underlay(underlay) => sys::underlay::set(underlay),
+            ToNode::Interfaces(interfaces) => node.interfaces(interfaces),
             ToNode::Stop => {
                 node.stop();
                 return;

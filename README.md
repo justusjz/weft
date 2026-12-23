@@ -48,7 +48,7 @@ has the details; [docs/enrollment-server.md](docs/enrollment-server.md) describe
   curves
 - Fast multithreaded data plane: even a single TCP connection is spread across cores, with
   GSO/GRO on both sides (about 20 Gbit/s for one connection on a single machine)
-- Lighthouses for finding peers, and hole punching through NATs; static peers by IP address or
+- Lighthouses for finding peers, also directly in local networks, and hole punching through NATs; static peers by IP address or
   host name
 - Relays for nodes behind NATs that hole punching can't get through, with automatic fallback
   and return to direct connections
@@ -223,7 +223,7 @@ cargo build --release
 unshare -Urn scripts/e2e/nodes.sh target/release/weft 4 5   # two nodes, 4 threads, 5 s of TCP
 ```
 
-`lighthouse.sh`, `nat.sh` (hole punching through real NATs), `relay.sh` (symmetric NATs),
+`lighthouse.sh`, `nat.sh` (hole punching through real NATs), `lan.sh` (nodes in one local network), `relay.sh` (symmetric NATs),
 `pmtu.sh` (path MTU discovery), `routes.sh` (external routes), `segments.sh` (multicast and
 broadcast in segments), `hostnames.sh` (a lighthouse's DNS server),
 `machine.sh` (firewall rules and routes from the enrollment server), `reload.sh`, `restart.sh` (clean shutdown) and `names.sh` (host names in
@@ -243,8 +243,8 @@ scripts/freebsd-vm.sh ssh 'cd weft && cargo test && cargo build --release && scr
 
 Where Weft is going, roughly; nothing here has a date, and the order may change:
 
-- **More direct connections:** devices in the same local network find each other there, laptops
-  move between networks without a pause, and routers open ports by themselves where they can.
+- **More direct connections:** laptops move between networks without a pause, and routers open
+  ports by themselves where they can.
 - **DNS in several networks at once:** so far, only one of a machine's networks can have zones.
 - **Gateways:** machines on other systems than Linux, noticing when the network behind a gateway
   is out of reach, and faster forwarding.

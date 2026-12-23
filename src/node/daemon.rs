@@ -30,6 +30,7 @@ use super::{
     invalid, logging,
     system_dns::SystemDns,
 };
+use crate::node::interfaces::Discovery;
 use crate::{
     enroll::{
         agent::{self, Agent, FileStore},
@@ -280,6 +281,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     if let Err(e) = full_tunnel.apply(FullTunnel::wanted(prepared.config()), &tell) {
         log::error!("{e}");
     }
+    let discovery = Discovery::new(prepared.config());
     let node = prepared.start()?;
     let signals_handle = signals.handle();
     let api_handle = api.handle();
@@ -291,6 +293,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
         let reloaded = reload(config_path).and_then(|config| {
             let (level, wanted) = (config.log_level, DeviceSettings::of(&config));
             let (zones, defaults) = (system_dns.wanted(&config), FullTunnel::wanted(&config));
+            discovery.set(&config);
             node.reload(config)?;
             device.apply(wanted)?;
             // the zones, too, if there can't be a default route
@@ -315,6 +318,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     };
     let removed = AtomicBool::new(false);
     let (stop_dns, dns_stopped) = crossbeam_channel::bounded::<()>(0);
+    let (stop_watching, watching) = crossbeam_channel::bounded::<()>(0);
     let (stop_agent, commands) = crossbeam_channel::bounded(4);
     // `weft reauth`, through the local API to the enrollment thread
     let reauth = agent.as_ref().map(|_| stop_agent.clone());
@@ -383,6 +387,14 @@ fn run_node(config_path: &Path) -> io::Result<()> {
                     }
                 })
         });
+        let discovery = &discovery;
+        let spawned = spawned.and_then(|_| {
+            thread::Builder::new()
+                .name("interfaces".into())
+                .spawn_scoped(scope, move || {
+                    discovery.watch(&watching, |list| node.interfaces(list));
+                })
+        });
         let spawned = spawned.and_then(|_| match agent {
             Some(agent) => thread::Builder::new()
                 .name("enroll".into())
@@ -414,6 +426,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
         signals_handle.close();
         api_handle.close();
         drop(stop_dns);
+        drop(stop_watching);
         let _ = stop_agent.send(agent::Command::Stop);
         result?;
         if removal.load(Ordering::Relaxed) {
