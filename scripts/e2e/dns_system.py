@@ -64,6 +64,7 @@ def fail(what):
             print(f.read())
     for node in nodes.values():
         node.kill()
+    print(f"FAIL: {what}")
     sys.exit(1)
 
 

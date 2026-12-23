@@ -22,8 +22,8 @@ use windows_sys::Win32::{
     NetworkManagement::{
         IpHelper::{
             GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
-            GAA_FLAG_SKIP_UNICAST, GetAdaptersAddresses, IF_TYPE_SOFTWARE_LOOPBACK,
-            IP_ADAPTER_ADDRESSES_LH,
+            GAA_FLAG_SKIP_UNICAST, GetAdaptersAddresses, GetIfEntry2, IF_TYPE_SOFTWARE_LOOPBACK,
+            IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2,
         },
         Ndis::IfOperStatusUp,
     },
@@ -337,7 +337,21 @@ pub fn clear(name: &str) -> io::Result<()> {
 
 /// An adapter goes away with the process that created it.
 pub fn recover() -> io::Result<bool> {
-    remove(|adapter| luid(adapter).is_err())
+    remove(|adapter| !is_up(adapter))
+}
+
+/// Whether the adapter is there, with a program that uses it: Windows
+/// goes on knowing the names of those that are gone.
+fn is_up(adapter: &str) -> bool {
+    let Ok(luid) = luid(adapter) else {
+        return false;
+    };
+    let mut row = MIB_IF_ROW2 {
+        InterfaceLuid: luid,
+        ..Default::default()
+    };
+    // SAFETY: a live row, with the LUID it's looked up by
+    unsafe { GetIfEntry2(&mut row) == 0 && row.OperStatus == IfOperStatusUp }
 }
 
 /// Remove our rules for those adapters `of` picks; whether there were any.
