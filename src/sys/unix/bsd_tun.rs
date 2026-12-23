@@ -239,16 +239,9 @@ pub fn delete_route(interface: &str, route: Route) -> io::Result<()> {
 /// for every node, so then another one runs here.
 #[cfg(not(target_os = "ios"))]
 pub fn add_host_route(interface: &str, address: IpAddr) -> io::Result<()> {
-    let family = match address {
-        IpAddr::V4(_) => "-inet",
-        IpAddr::V6(_) => "-inet6",
-    };
     // `route add` says so differently on each system, if at all
-    let output = Command::new(ROUTE)
-        .args(["-n", "get", family, "-host", &address.to_string()])
-        .env("LC_ALL", "C")
-        .output()?;
-    if let Some(other) = host_route_of(&String::from_utf8_lossy(&output.stdout), address)
+    let output = get_route(address)?;
+    if let Some(other) = host_route_of(&output, address)
         && other != interface
     {
         // of a node that was killed: FreeBSD's device stays, and the route
@@ -271,6 +264,20 @@ pub fn add_host_route(interface: &str, address: IpAddr) -> io::Result<()> {
             yields: false,
         },
     )
+}
+
+/// What the system says about its route to `address`.
+#[cfg(not(target_os = "ios"))]
+fn get_route(address: IpAddr) -> io::Result<String> {
+    let family = match address {
+        IpAddr::V4(_) => "-inet",
+        IpAddr::V6(_) => "-inet6",
+    };
+    let output = Command::new(ROUTE)
+        .args(["-n", "get", family, "-host", &address.to_string()])
+        .env("LC_ALL", "C")
+        .output()?;
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Whether `interface` is a TUN device no program has open.
@@ -314,9 +321,13 @@ fn host_route_of(output: &str, address: IpAddr) -> Option<&str> {
     field("interface:")
 }
 
-/// Undo `add_host_route`; already gone is fine.
+/// Undo `add_host_route`; already gone is fine, and so is another
+/// interface's, which stays (macOS' `route delete` takes any interface's).
 #[cfg(not(target_os = "ios"))]
 pub fn delete_host_route(interface: &str, address: IpAddr) -> io::Result<()> {
+    if host_route_of(&get_route(address)?, address).is_some_and(|i| i != interface) {
+        return Ok(());
+    }
     delete_route(
         interface,
         Route {
