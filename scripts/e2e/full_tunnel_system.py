@@ -154,8 +154,11 @@ def captured():
     else:
         capture.terminate()
         capture.wait()
-    with open("packets.txt", errors="replace") as f:
-        return f.read()
+    with open("packets.txt", "rb") as f:
+        packets = f.read()
+    # pktmon writes UTF-16
+    wide = packets.startswith(b"\xff\xfe")
+    return packets.decode("utf-16" if wide else "utf-8", errors="replace")
 
 
 def check_node(sandbox):
