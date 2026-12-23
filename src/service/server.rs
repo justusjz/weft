@@ -33,6 +33,9 @@ use crate::{
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// Most requests of one user at the same time: others still get through.
 const PER_USER: usize = 16;
+/// The same for clients whom we don't know until we've read their request
+/// (Windows): only as long as they take to send it.
+const UNKNOWN: usize = 64;
 /// Enrollments that wait for a code or approval: how many, and for how long.
 const MAX_JOINS: usize = 16;
 const JOIN_LIFETIME: Duration = Duration::from_secs(24 * 3600);
@@ -89,34 +92,41 @@ impl Server {
                     continue;
                 }
             };
-            {
-                let mut busy = lock(&self.busy);
-                let requests = busy.entry(user.id.clone()).or_default();
-                if *requests >= PER_USER {
-                    crate::limited!(
-                        log::Level::Warn,
-                        user = user.id.as_str();
-                        "too many requests of a user at the same time"
-                    );
-                    continue;
-                }
-                *requests += 1;
+            let id = user.as_ref().map_or_else(String::new, |u| u.id.clone());
+            if !self.begin(&id) {
+                continue;
             }
-            let id = user.id.clone();
             let server = self.clone();
-            let spawned = thread::Builder::new()
-                .name("request".into())
-                .spawn(move || {
-                    if let Err(e) = server.answer(stream, &user) {
+            let spawned = thread::Builder::new().name("request".into()).spawn({
+                let id = id.clone();
+                move || {
+                    if let Err(e) = server.answer(stream, user, &id) {
                         log::debug!(error:% = e; "no answer");
                     }
-                    server.done(&user.id);
-                });
+                }
+            });
             if let Err(e) = spawned {
                 log::error!(error:% = e; "can't start a thread");
                 self.done(&id);
             }
         }
+    }
+
+    /// Count a request of the user's (empty: not known yet), if there may be
+    /// one more.
+    fn begin(&self, user: &str) -> bool {
+        let most = if user.is_empty() { UNKNOWN } else { PER_USER };
+        let mut busy = lock(&self.busy);
+        let requests = busy.entry(user.to_owned()).or_default();
+        if *requests >= most {
+            drop(busy);
+            crate::limited!(
+                log::Level::Warn, user = user; "too many requests of a user at the same time"
+            );
+            return false;
+        }
+        *requests += 1;
+        true
     }
 
     fn done(&self, user: &str) {
@@ -134,17 +144,41 @@ impl Server {
         self.runner.stop();
     }
 
-    fn answer(&self, mut stream: Stream, user: &User) -> io::Result<()> {
-        stream.set_timeout(TIMEOUT)?;
+    /// `id`: what the request was counted as; ends with it.
+    fn answer(&self, mut stream: Stream, user: Option<User>, id: &str) -> io::Result<()> {
         let mut line = zeroize::Zeroizing::new(Vec::new());
-        BufReader::new((&mut stream).take(MAX_REQUEST)).read_until(b'\n', &mut line)?;
+        let received = stream.set_timeout(TIMEOUT).and_then(|()| {
+            BufReader::new((&mut stream).take(MAX_REQUEST)).read_until(b'\n', &mut line)
+        });
+        let user = received.and_then(|_| user.map_or_else(|| stream.user(), Ok));
+        let user = match user {
+            Ok(user) if user.id != id => {
+                // known only now
+                self.done(id);
+                if !self.begin(&user.id) {
+                    return Ok(());
+                }
+                user
+            }
+            Ok(user) => user,
+            Err(e) => {
+                self.done(id);
+                return Err(e);
+            }
+        };
+        let result = self.respond(stream, &user, &mut line);
+        self.done(&user.id);
+        result
+    }
+
+    fn respond(&self, mut stream: Stream, user: &User, line: &mut Vec<u8>) -> io::Result<()> {
         if line.pop() != Some(b'\n') {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "an incomplete request",
             ));
         }
-        let response = match serde_json::from_slice::<Request>(&line) {
+        let response = match serde_json::from_slice::<Request>(line) {
             Ok(request) => self.handle(user, request),
             Err(e) => Response::error(format!("invalid request: {e}")),
         };

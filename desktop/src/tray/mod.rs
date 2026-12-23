@@ -49,7 +49,8 @@ pub enum Click {
         network: String,
         on: bool,
     },
-    /// Look again: something else changed.
+    /// It's being opened: look again.
+    #[cfg_attr(any(windows, target_os = "macos"), expect(dead_code))]
     Update,
 }
 

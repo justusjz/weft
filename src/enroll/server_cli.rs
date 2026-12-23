@@ -309,7 +309,7 @@ pub fn main() -> io::Result<()> {
             }
             Ok(())
         }
-        ServerCommand::Lighthouse { config } => crate::node::daemon::run(&config),
+        ServerCommand::Lighthouse { config } => crate::node::daemon::run(&config, false),
         ServerCommand::Node => crate::node::privsep::node::run(),
     }
 }
