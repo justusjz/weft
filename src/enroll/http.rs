@@ -1,24 +1,44 @@
-//! A small HTTP/1.1 server for the reference server: one request per
+//! The reference server's HTTP/1.1, with hyper: one request per
 //! connection (then it closes), over TLS from given certificate files or
 //! plain (behind a reverse proxy, or for tests). Each connection gets a
-//! thread that reads and parses the request, and answers it with the
-//! handler: usually by sending it to the thread that owns the server's
+//! thread that has hyper read and parse the request, and answers it with
+//! the handler: usually by sending it to the thread that owns the server's
 //! state (`forward`), which sends the response back; signing in with OIDC
 //! talks to the provider from the connection's thread first.
+//!
+//! hyper is all there is to it: no async runtime. A connection's thread
+//! polls hyper itself, and its reads and writes block (see `Blocking` and
+//! `block_on`), so that timeouts are the socket's.
 
 use std::{
     collections::HashMap,
+    convert::Infallible,
+    future::{Future, poll_fn},
     io::{self, Read, Write},
     net::{IpAddr, TcpListener, TcpStream},
-    sync::Arc,
+    pin::{Pin, pin},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll, Wake, Waker},
     thread,
     time::{Duration, Instant},
 };
 
 use crossbeam_channel::{Sender, bounded};
+use hyper::{
+    HeaderMap, StatusCode,
+    body::{Body, Bytes, Frame, Incoming, SizeHint},
+    header::{self, HeaderValue},
+    rt::ReadBufCursor,
+    server::conn::http1,
+    service::service_fn,
+};
 
-/// Largest request head, and body.
+/// Largest request head, its most headers, and the largest body.
 const MAX_HEAD: usize = 16 * 1024;
+const MAX_HEADERS: usize = 32;
 const MAX_BODY: usize = 64 * 1024;
 /// How long a connection may wait for each read or write.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -174,43 +194,42 @@ fn connection(
     let peer = stream.peer_addr()?.ip();
     let stream = Deadline {
         stream,
-        until: Some(Instant::now() + REQUEST_DEADLINE),
+        until: Instant::now() + REQUEST_DEADLINE,
     };
     match tls {
         Some(config) => {
             let connection = rustls::ServerConnection::new(config).map_err(io::Error::other)?;
             let mut stream = rustls::StreamOwned::new(connection, stream);
-            exchange(&mut stream, peer, forwarded, handler, |s| {
-                s.sock.until = None
-            })?;
-            stream.conn.send_close_notify();
-            stream.flush()
+            let result = exchange(&mut stream, peer, forwarded, handler);
+            // also after an error: hyper has answered what isn't HTTP
+            if !stream.conn.is_handshaking() {
+                stream.conn.send_close_notify();
+                stream.flush()?;
+            }
+            result
         }
         None => {
             let mut stream = stream;
-            exchange(&mut stream, peer, forwarded, handler, |s| s.until = None)
+            exchange(&mut stream, peer, forwarded, handler)
         }
     }
 }
 
-/// A connection whose reads, until `until`, also have to be done by then
-/// (see `REQUEST_DEADLINE`); each read waits at most `TIMEOUT`.
+/// A connection whose reads have to be done by `until` (see
+/// `REQUEST_DEADLINE`; there are none after the request); each read waits
+/// at most `TIMEOUT`.
 struct Deadline {
     stream: TcpStream,
-    until: Option<Instant>,
+    until: Instant,
 }
 
 impl Read for Deadline {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut wait = TIMEOUT;
-        if let Some(until) = self.until {
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "request too slow"));
-            }
-            wait = wait.min(left);
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "request too slow"));
         }
-        self.stream.set_read_timeout(Some(wait))?;
+        self.stream.set_read_timeout(Some(TIMEOUT.min(left)))?;
         self.stream.read(buf)
     }
 }
@@ -225,180 +244,281 @@ impl Write for Deadline {
     }
 }
 
-/// Read the request, then (once it's all there, `relax`: the handler may
-/// take a while) answer it.
-fn exchange<S: Read + Write>(
+/// Read one request, and answer it. What isn't HTTP, or is too large,
+/// hyper refuses by itself (400, 414 or 431).
+pub(crate) fn exchange<S: Read + Write>(
     stream: &mut S,
     peer: IpAddr,
     forwarded: bool,
     handler: &(dyn Fn(Request) -> Response + Send + Sync),
-    relax: impl FnOnce(&mut S),
 ) -> io::Result<()> {
-    let response = match read_request(stream, peer, forwarded) {
-        Ok(request) => {
-            relax(stream);
-            handler(request)
+    // whether the request is over: all there, or refused
+    let over = AtomicBool::new(false);
+    let over = &over;
+    let service = service_fn(|request: hyper::Request<Incoming>| {
+        // here, not in the future: hyper reads some of the body before it
+        // polls that
+        let length = body_length(request.body());
+        over.store(length.is_err(), Ordering::Relaxed);
+        async move {
+            let request = match length {
+                Ok(length) => receive(request, length, peer, forwarded).await,
+                Err(status) => Err(status),
+            };
+            over.store(true, Ordering::Relaxed);
+            let response = match request {
+                // it may take a while: nothing else happens in this thread
+                Ok(request) => handler(request),
+                Err(status) => Response::text(status.as_u16(), "bad request"),
+            };
+            Ok::<_, Infallible>(encode(response))
         }
-        Err(Malformed(status)) => Response::text(status, "bad request"),
-    };
-    write_response(stream, &response)
+    });
+    let connection = http1::Builder::new()
+        .keep_alive(false)
+        // don't read on to notice a client that goes away meanwhile: the
+        // read would block
+        .half_close(true)
+        // `Deadline` has the timeouts
+        .header_read_timeout(None)
+        .max_buf_size(MAX_HEAD)
+        .max_headers(MAX_HEADERS)
+        .title_case_headers(true)
+        .serve_connection(
+            Blocking {
+                stream,
+                yielded: false,
+                over,
+            },
+            service,
+        );
+    block_on(connection)?.map_err(io::Error::other)
 }
 
-pub(crate) struct Malformed(pub(crate) u16);
-
-impl From<io::Error> for Malformed {
-    fn from(_: io::Error) -> Malformed {
-        Malformed(400)
+/// Run `future` in this thread. All it can wait for is itself (hyper's
+/// connection and the service pass the body on to each other, and `Blocking`
+/// wakes it), as reads and writes block: when it's pending and hasn't been woken, it never will
+/// be, which is an error rather than a thread that hangs.
+fn block_on<F: Future>(future: F) -> io::Result<F::Output> {
+    struct Woken(AtomicBool);
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let woken = Arc::new(Woken(AtomicBool::new(false)));
+    let waker = Waker::from(woken.clone());
+    let mut future = pin!(future);
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut Context::from_waker(&waker)) {
+            return Ok(output);
+        }
+        if !woken.0.swap(false, Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Deadlock,
+                "HTTP connection stalled",
+            ));
+        }
     }
 }
 
-pub(crate) fn read_request(
-    stream: &mut impl Read,
+/// A blocking stream for hyper. Each read is pending once before it blocks:
+/// hyper writes what it has until then, a `100 Continue` that the client may
+/// be waiting for. Once the request is `over`, reads give the end of the
+/// stream: hyper would otherwise wait for more of a body that was refused.
+struct Blocking<'a, S> {
+    stream: &'a mut S,
+    /// Whether the read was pending already.
+    yielded: bool,
+    over: &'a AtomicBool,
+}
+
+impl<S: Read> hyper::rt::Read for Blocking<'_, S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        mut buf: ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.over.load(Ordering::Relaxed) {
+            return Poll::Ready(Ok(()));
+        }
+        this.yielded = !this.yielded;
+        if this.yielded {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        // a copy, as only unsafe code can read into hyper's buffer
+        let mut chunk = [0; 4096];
+        let most = chunk.len().min(buf.remaining());
+        let n = this.stream.read(&mut chunk[..most])?;
+        buf.put_slice(&chunk[..n]);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: Write> hyper::rt::Write for Blocking<'_, S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(self.get_mut().stream.write(buf))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(self.get_mut().stream.flush())
+    }
+
+    /// `connection` closes it.
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_flush(cx)
+    }
+}
+
+/// How long a request's body is, or the status to refuse it with: only
+/// bodies with a Content-Length, or none, and no chunked ones.
+fn body_length(body: &Incoming) -> Result<usize, StatusCode> {
+    let length = body
+        .size_hint()
+        .exact()
+        .ok_or(StatusCode::LENGTH_REQUIRED)?;
+    usize::try_from(length)
+        .ok()
+        .filter(|&length| length <= MAX_BODY)
+        .ok_or(StatusCode::PAYLOAD_TOO_LARGE)
+}
+
+/// The handler's view of a request, with all of its body (of `length`
+/// bytes); or the status to refuse it with.
+async fn receive(
+    request: hyper::Request<Incoming>,
+    length: usize,
     peer: IpAddr,
     forwarded: bool,
-) -> Result<Request, Malformed> {
-    let mut buffer = Vec::with_capacity(4096);
-    let mut chunk = [0; 4096];
-    loop {
-        let n = stream.read(&mut chunk)?;
-        if n == 0 {
-            return Err(Malformed(400));
-        }
-        buffer.extend_from_slice(&chunk[..n]);
-        let mut headers = [httparse::EMPTY_HEADER; 32];
-        let mut parsed = httparse::Request::new(&mut headers);
-        match parsed.parse(&buffer) {
-            Ok(httparse::Status::Partial) if buffer.len() < MAX_HEAD => continue,
-            Ok(httparse::Status::Partial) => return Err(Malformed(431)),
-            Err(_) => return Err(Malformed(400)),
-            Ok(httparse::Status::Complete(head)) => {
-                let header = |name: &str| {
-                    parsed
-                        .headers
-                        .iter()
-                        .find(|h| h.name.eq_ignore_ascii_case(name))
-                        .and_then(|h| std::str::from_utf8(h.value).ok())
-                        .map(str::trim)
-                };
-                if header("transfer-encoding").is_some() {
-                    return Err(Malformed(411));
-                }
-                let length = content_length(parsed.headers)?;
-                if length > MAX_BODY {
-                    return Err(Malformed(413));
-                }
-                // the proxy's entry is the last one: of the last line, since
-                // lines of one header count as one comma-separated list,
-                // and a client may send its own lines first
-                let ip = if forwarded {
-                    parsed
-                        .headers
-                        .iter()
-                        .rfind(|h| h.name.eq_ignore_ascii_case("x-forwarded-for"))
-                        .and_then(|h| std::str::from_utf8(h.value).ok())
-                        .and_then(|list| list.rsplit(',').next())
-                        .and_then(|ip| ip.trim().parse().ok())
-                        .unwrap_or(peer)
-                } else {
-                    peer
-                };
-                let request = Request {
-                    method: parsed.method.unwrap_or_default().to_owned(),
-                    target: parsed.path.unwrap_or_default().to_owned(),
-                    body: Vec::new(),
-                    ip,
-                    cookie: header("cookie").map(str::to_owned),
-                    origin: header("origin").map(str::to_owned),
-                    host: header("host").map(str::to_owned),
-                    csrf: header("x-csrf-token").map(str::to_owned),
-                };
-                let mut body = buffer[head..].to_vec();
-                if body.len() > length {
-                    return Err(Malformed(400));
-                }
-                let start = body.len();
-                body.resize(length, 0);
-                stream.read_exact(&mut body[start..])?;
-                return Ok(Request { body, ..request });
-            }
+) -> Result<Request, StatusCode> {
+    let (head, mut incoming) = request.into_parts();
+    let mut body = Vec::with_capacity(length);
+    while let Some(frame) = poll_fn(|cx| Pin::new(&mut incoming).poll_frame(cx)).await {
+        // the connection ended early, or was too slow
+        let frame = frame.map_err(|_| StatusCode::BAD_REQUEST)?;
+        if let Some(data) = frame.data_ref() {
+            body.extend_from_slice(data);
         }
     }
-}
-
-/// The body's length from `Content-Length`: digits only (Rust's parser
-/// takes a sign too), and in one header, once (RFC 9112 6.3 says to refuse
-/// several, even if they agree); none: no body.
-fn content_length(headers: &[httparse::Header]) -> Result<usize, Malformed> {
-    let mut lengths = headers
-        .iter()
-        .filter(|h| h.name.eq_ignore_ascii_case("content-length"));
-    match (lengths.next(), lengths.next()) {
-        (None, _) => Ok(0),
-        (Some(header), None) => std::str::from_utf8(header.value)
+    let text = |value: &HeaderValue| {
+        std::str::from_utf8(value.as_bytes())
             .ok()
-            .map(str::trim)
-            .filter(|text| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
-            .and_then(|text| text.parse().ok())
-            .ok_or(Malformed(400)),
-        _ => Err(Malformed(400)),
+            .map(|text| text.trim().to_owned())
+    };
+    let header = |name: &str| head.headers.get(name).and_then(text);
+    // the proxy's entry is the last one: of the last line, since lines of
+    // one header count as one comma-separated list, and a client may send
+    // its own lines first
+    let ip = head
+        .headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .next_back()
+        .filter(|_| forwarded)
+        .and_then(text)
+        .and_then(|list| list.rsplit(',').next()?.trim().parse().ok())
+        .unwrap_or(peer);
+    Ok(Request {
+        method: head.method.as_str().to_owned(),
+        target: head.uri.to_string(),
+        body,
+        ip,
+        cookie: header("cookie"),
+        origin: header("origin"),
+        host: header("host"),
+        csrf: header("x-csrf-token"),
+    })
+}
+
+/// A response's body, in one piece.
+struct Whole(Option<Bytes>);
+
+impl Body for Whole {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        Poll::Ready(self.0.take().map(|data| Ok(Frame::data(data))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.is_none()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.0.as_ref().map_or(0, |data| data.len() as u64))
     }
 }
 
-fn reason(status: u16) -> &'static str {
-    match status {
-        200 => "OK",
-        303 => "See Other",
-        400 => "Bad Request",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        411 => "Length Required",
-        413 => "Content Too Large",
-        431 => "Request Header Fields Too Large",
-        503 => "Service Unavailable",
-        _ => "Error",
-    }
+/// hyper's form of a response, with the headers every one has. hyper adds
+/// `Content-Length`, `Connection: close` and `Date`.
+fn encode(response: Response) -> hyper::Response<Whole> {
+    let status = response.status;
+    let (status, headers, body) = match headers(&response) {
+        Ok(headers) => (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            headers,
+            response.body,
+        ),
+        Err(_) => {
+            log::warn!(status; "HTTP response with control characters in a header, not sent");
+            let error = Response::text(500, "internal error");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                headers(&error).expect("no control characters"),
+                error.body,
+            )
+        }
+    };
+    let mut encoded = hyper::Response::new(Whole((!body.is_empty()).then(|| body.into())));
+    *encoded.status_mut() = status;
+    *encoded.headers_mut() = headers;
+    encoded
 }
 
-/// Whether `value` may go into a header: no control characters (a CR or
+/// A response's headers. `HeaderValue` takes no control characters (a CR or
 /// LF would end it, and start headers, or the body, of the value's
 /// choosing; a redirect's URL comes from the OIDC provider's discovery
 /// document, say).
-fn header_safe(value: &str) -> bool {
-    !value.bytes().any(|b| b < 0x20 || b == 0x7f)
-}
-
-fn write_response(stream: &mut impl Write, response: &Response) -> io::Result<()> {
-    if !(header_safe(response.content_type)
-        && response.location.as_deref().is_none_or(header_safe)
-        && response.cookies.iter().all(|c| header_safe(c)))
-    {
-        log::warn!(status = response.status; "HTTP response with control characters in a header, not sent");
-        return write_response(stream, &Response::text(500, "internal error"));
+fn headers(response: &Response) -> Result<HeaderMap, header::InvalidHeaderValue> {
+    let mut headers = HeaderMap::new();
+    for (name, value) in [
+        (header::CONTENT_TYPE, response.content_type),
+        (header::CACHE_CONTROL, response.cache.unwrap_or("no-store")),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::X_FRAME_OPTIONS, "DENY"),
+        (header::REFERRER_POLICY, "no-referrer"),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; style-src 'self' 'unsafe-inline'; \
+             script-src 'self'; connect-src 'self'; img-src 'self' data:; form-action 'none'; \
+             frame-ancestors 'none'; base-uri 'none'",
+        ),
+    ] {
+        headers.insert(name, HeaderValue::from_str(value)?);
     }
-    let mut head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\
-         Cache-Control: {}\r\nX-Content-Type-Options: nosniff\r\n\
-         X-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n\
-         Content-Security-Policy: default-src 'none'; style-src 'self' 'unsafe-inline'; \
-         script-src 'self'; connect-src 'self'; img-src 'self' data:; form-action 'none'; \
-         frame-ancestors 'none'; base-uri 'none'\r\n",
-        response.status,
-        reason(response.status),
-        response.content_type,
-        response.body.len(),
-        response.cache.unwrap_or("no-store"),
-    );
     if let Some(location) = &response.location {
-        head.push_str(&format!("Location: {location}\r\n"));
+        headers.insert(
+            header::LOCATION,
+            HeaderValue::from_bytes(location.as_bytes())?,
+        );
     }
     for cookie in &response.cookies {
-        head.push_str(&format!("Set-Cookie: {cookie}\r\n"));
+        headers.append(
+            header::SET_COOKIE,
+            HeaderValue::from_bytes(cookie.as_bytes())?,
+        );
     }
-    head.push_str("\r\n");
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(&response.body)?;
-    stream.flush()
+    Ok(headers)
 }
 
 /// TLS from a certificate chain and key in PEM files.
@@ -428,50 +548,131 @@ pub fn tls_config(certificate: &str, key: &str) -> io::Result<Arc<rustls::Server
 mod tests {
     use super::*;
 
-    /// Dec 14 review #5: a client that sends a byte at a time, never
-    /// waiting long enough for a read's timeout, still has to be done by
-    /// the deadline.
-    #[test]
-    fn a_slow_request_runs_into_the_deadline() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let client = thread::spawn(move || {
-            let mut stream = TcpStream::connect(addr).unwrap();
-            for _ in 0..40 {
-                if stream.write_all(b"G").is_err() {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(25));
-            }
-        });
-        let (stream, _) = listener.accept().unwrap();
-        let start = Instant::now();
-        let mut stream = Deadline {
-            stream,
-            until: Some(start + Duration::from_millis(200)),
-        };
-        let result = read_request(&mut stream, "192.0.2.1".parse().unwrap(), false);
-        assert!(matches!(result, Err(Malformed(400))));
-        let took = start.elapsed();
-        assert!(
-            took >= Duration::from_millis(200) && took < Duration::from_millis(600),
-            "{took:?}"
-        );
-        drop(stream);
-        client.join().unwrap();
+    /// A client's bytes, and what the server answered.
+    struct Memory<'a> {
+        input: &'a [u8],
+        output: Vec<u8>,
+        /// Whether reading past the input fails the test, rather than give
+        /// the end of the stream: a client that waits, which would block.
+        open: bool,
     }
 
-    fn parse(bytes: &[u8]) -> Result<Request, u16> {
-        read_request(&mut &bytes[..], "192.0.2.1".parse().unwrap(), true).map_err(|m| m.0)
+    impl Read for Memory<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            assert!(!(self.open && self.input.is_empty()), "would block");
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for Memory<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.output.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What `exchange` gives the handler for `input`, and what it writes
+    /// when the handler answers with `response`.
+    fn run(input: &[u8], open: bool, response: fn() -> Response) -> (Vec<Request>, String) {
+        let (seen, requests) = crossbeam_channel::unbounded();
+        let mut stream = Memory {
+            input,
+            output: Vec::new(),
+            open,
+        };
+        let result = exchange(
+            &mut stream,
+            "192.0.2.1".parse().unwrap(),
+            true,
+            &move |request| {
+                seen.send(request).unwrap();
+                response()
+            },
+        );
+        if let Err(e) = result {
+            assert_ne!(e.kind(), io::ErrorKind::Deadlock);
+        }
+        (
+            requests.try_iter().collect(),
+            String::from_utf8(stream.output).unwrap(),
+        )
+    }
+
+    /// The request the handler gets, or the status it's refused with.
+    fn parse(input: &[u8]) -> Result<Request, u16> {
+        let (mut requests, output) = run(input, true, || Response::text(200, "ok"));
+        let status = output.split(' ').nth(1).unwrap().parse().unwrap();
+        assert!(output.contains("\r\nConnection: close\r\n"), "{output}");
+        assert_eq!(output.matches("HTTP/1.1 ").count(), 1, "{output}");
+        match requests.pop() {
+            Some(request) => {
+                assert_eq!((status, requests.len()), (200, 0));
+                Ok(request)
+            }
+            None => Err(status),
+        }
+    }
+
+    /// Dec 14 review #5: a client that sends a byte at a time, never
+    /// waiting long enough for a read's timeout, still has to be done by
+    /// the deadline: with the head, and with the body.
+    #[test]
+    fn a_slow_request_runs_into_the_deadline() {
+        for start in ["", "POST / HTTP/1.1\r\nContent-Length: 1000\r\n\r\n"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client = thread::spawn(move || {
+                let mut stream = TcpStream::connect(addr).unwrap();
+                stream.write_all(start.as_bytes()).unwrap();
+                for _ in 0..40 {
+                    if stream.write_all(b"G").is_err() {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+            });
+            let (stream, _) = listener.accept().unwrap();
+            let start = Instant::now();
+            let mut stream = Deadline {
+                stream,
+                until: start + Duration::from_millis(200),
+            };
+            let _ = exchange(&mut stream, "192.0.2.1".parse().unwrap(), false, &|_| {
+                panic!("not a whole request")
+            });
+            let took = start.elapsed();
+            assert!(
+                took >= Duration::from_millis(200) && took < Duration::from_millis(600),
+                "{took:?}"
+            );
+            drop(stream);
+            client.join().unwrap();
+        }
     }
 
     #[test]
     fn requests() {
-        let request =
-            parse(b"POST /v1/enroll HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc").unwrap();
+        let request = parse(
+            b"POST /v1/enroll?a=%20b HTTP/1.1\r\nHost: a\r\nCookie: c=d\r\nOrigin: https://a\r\n\
+              x-csrf-token: t\r\nContent-Length: 3\r\n\r\nabc",
+        )
+        .unwrap();
         assert_eq!(request.method, "POST");
-        assert_eq!(request.target, "/v1/enroll");
+        assert_eq!(request.target, "/v1/enroll?a=%20b");
         assert_eq!(request.body, b"abc");
+        assert_eq!(request.host.as_deref(), Some("a"));
+        assert_eq!(request.cookie.as_deref(), Some("c=d"));
+        assert_eq!(request.origin.as_deref(), Some("https://a"));
+        assert_eq!(request.csrf.as_deref(), Some("t"));
+        assert_eq!(request.ip, "192.0.2.1".parse::<IpAddr>().unwrap());
+        // the largest body, in many reads
+        let mut large =
+            format!("POST / HTTP/1.1\r\nContent-Length: {MAX_BODY}\r\n\r\n").into_bytes();
+        large.resize(large.len() + MAX_BODY, b'x');
+        assert_eq!(parse(&large).unwrap().body, vec![b'x'; MAX_BODY]);
         let forwarded =
             parse(b"GET / HTTP/1.1\r\nX-Forwarded-For: 198.51.100.1, 203.0.113.5\r\n\r\n").unwrap();
         assert_eq!(forwarded.ip, "203.0.113.5".parse::<IpAddr>().unwrap());
@@ -481,58 +682,166 @@ mod tests {
         )
         .unwrap();
         assert_eq!(forwarded.ip, "203.0.113.5".parse::<IpAddr>().unwrap());
-        assert_eq!(
-            parse(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n").err(),
-            Some(411)
+        // one request per connection: a second one stays unanswered
+        let first = parse(b"GET /1 HTTP/1.1\r\n\r\nGET /2 HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(first.target, "/1");
+    }
+
+    /// Refused right away, without waiting for (the rest of) a body.
+    #[test]
+    fn refused_requests() {
+        let long = |start: &str, n: usize| format!("{start}{}", "a".repeat(n)).into_bytes();
+        let many = format!(
+            "GET / HTTP/1.1\r\n{}\r\n",
+            "A: b\r\n".repeat(MAX_HEADERS + 1)
         );
-        assert_eq!(
-            parse(b"POST / HTTP/1.1\r\nContent-Length: 999999\r\n\r\n").err(),
-            Some(413)
-        );
-        assert_eq!(
-            parse(b"POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nab").err(),
-            Some(400)
-        );
-        assert_eq!(parse(b"garbage\r\n\r\n").err(), Some(400));
-        // Content-Length: digits only, once
-        for head in [
-            &b"POST / HTTP/1.1\r\nContent-Length: +3\r\n\r\nabc"[..],
-            b"POST / HTTP/1.1\r\nContent-Length: -0\r\n\r\n",
-            b"POST / HTTP/1.1\r\nContent-Length: \r\n\r\n",
-            b"POST / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\nabc",
-            b"POST / HTTP/1.1\r\nContent-Length: 3\r\ncontent-length: 0\r\n\r\nabc",
+        for (input, status) in [
+            (
+                &b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+                411,
+            ),
+            (
+                b"POST / HTTP/1.1\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\nabc",
+                411,
+            ),
+            (b"POST / HTTP/1.1\r\nContent-Length: 65537\r\n\r\n", 413),
+            (
+                b"POST / HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 65537\r\n\r\n",
+                413,
+            ),
+            (b"garbage\r\n\r\n", 400),
+            // Content-Length: digits only, and not two different ones
+            (b"POST / HTTP/1.1\r\nContent-Length: +3\r\n\r\nabc", 400),
+            (b"POST / HTTP/1.1\r\nContent-Length: -0\r\n\r\n", 400),
+            (b"POST / HTTP/1.1\r\nContent-Length: \r\n\r\n", 400),
+            (b"POST / HTTP/1.1\r\nContent-Length: 3, 3\r\n\r\nabc", 400),
+            (
+                b"POST / HTTP/1.1\r\nContent-Length: 3\r\ncontent-length: 0\r\n\r\nabc",
+                400,
+            ),
+            (many.as_bytes(), 431),
+            (&long("GET / HTTP/1.1\r\nA: ", MAX_HEAD), 431),
+            (&long("GET /", MAX_HEAD), 431),
         ] {
             assert_eq!(
-                parse(head).err(),
-                Some(400),
+                parse(input).err(),
+                Some(status),
                 "{}",
-                String::from_utf8_lossy(head)
+                String::from_utf8_lossy(&input[..input.len().min(100)])
             );
         }
+        // clients that go away: before the end of the body, or of the head
+        let ok = || Response::text(200, "ok");
+        let (requests, output) = run(b"POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nab", false, ok);
+        assert!(requests.is_empty() && output.starts_with("HTTP/1.1 400 "));
+        for input in [&b""[..], b"GET / HT"] {
+            let (requests, output) = run(input, false, ok);
+            assert!(requests.is_empty() && output.is_empty(), "{output}");
+        }
+    }
+
+    /// Over TLS, a refused request's answer ends with a close_notify too:
+    /// without it, reading to the end is an error.
+    #[test]
+    fn tls_closes_cleanly() {
+        use crate::dataplane::websocket::client;
+        let config = tls_config(
+            include_str!("../testdata/websocket/cert.pem"),
+            include_str!("../testdata/websocket/key.pem"),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler: Handler = Arc::new(|_| Response::text(200, "ok"));
+        thread::spawn(move || serve(listener, Some(config), false, handler));
+        for (request, status) in [("GET / HTTP/1.1\r\n\r\n", 200), ("garbage\r\n\r\n", 400)] {
+            let name = "relay.example.com".try_into().unwrap();
+            let connection = rustls::ClientConnection::new(client::tls_config(), name).unwrap();
+            let socket = TcpStream::connect(addr).unwrap();
+            let mut stream = rustls::StreamOwned::new(connection, socket);
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).unwrap();
+            assert!(
+                answer.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{answer}"
+            );
+        }
+    }
+
+    /// A client that waits for the go-ahead before it sends its body gets
+    /// it.
+    #[test]
+    fn expect_continue() {
+        const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let handler: Handler = Arc::new(|request| Response::new(200, "text/plain", request.body));
+        thread::spawn(move || serve(listener, None, false, handler));
+        stream.set_read_timeout(Some(TIMEOUT / 2)).unwrap();
+        stream
+            .write_all(b"POST / HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n")
+            .unwrap();
+        let mut go_ahead = [0; CONTINUE.len()];
+        stream.read_exact(&mut go_ahead).unwrap();
+        assert_eq!(go_ahead, CONTINUE);
+        stream.write_all(b"abc").unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n") && answer.ends_with("\r\n\r\nabc"));
+    }
+
+    #[test]
+    fn responses() {
+        const GET: &[u8] = b"GET / HTTP/1.1\r\n\r\n";
+        let (_, output) = run(GET, true, || Response {
+            cookies: vec!["a=b; Secure".into(), "c=d".into()],
+            ..Response::text(200, "hello")
+        });
+        for line in [
+            "Content-Type: text/plain; charset=utf-8",
+            "Content-Length: 5",
+            "Cache-Control: no-store",
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY",
+            "Referrer-Policy: no-referrer",
+            "Set-Cookie: a=b; Secure",
+            "Set-Cookie: c=d",
+        ] {
+            assert!(output.contains(&format!("\r\n{line}\r\n")), "{output}");
+        }
+        assert!(output.contains("\r\nContent-Security-Policy: default-src 'none'; "));
+        assert!(output.ends_with("\r\n\r\nhello"), "{output}");
+        // larger than hyper's buffer
+        let (_, output) = run(GET, true, || Response::text(200, &"x".repeat(1 << 20)));
+        let (_, body) = output.split_once("\r\n\r\n").unwrap();
+        assert_eq!(body.len(), 1 << 20);
     }
 
     /// A header value with a CR or LF isn't sent: a 500 instead.
     #[test]
     fn header_values_with_control_characters() {
-        let written = |response: Response| {
-            let mut out = Vec::new();
-            write_response(&mut out, &response).unwrap();
-            String::from_utf8(out).unwrap()
-        };
-        let ok = written(Response::redirect("https://idp.example/auth?a=b".into()));
+        let written = |response: fn() -> Response| run(b"GET / HTTP/1.1\r\n\r\n", true, response).1;
+        let ok = written(|| Response::redirect("https://idp.example/auth?a=b".into()));
         assert!(ok.starts_with("HTTP/1.1 303 "));
         assert!(ok.contains("\r\nLocation: https://idp.example/auth?a=b\r\n"));
-        for evil in [
-            "https://idp.example/\r\nSet-Cookie: x=y",
-            "https://idp.example/\n",
-            "a\0b",
-        ] {
-            let out = written(Response::redirect(evil.into()));
-            assert!(out.starts_with("HTTP/1.1 500 "), "{out}");
-            assert!(!out.contains("Location") && !out.contains("x=y"), "{out}");
-            let mut cookie = Response::text(200, "ok");
-            cookie.cookies.push(evil.into());
-            assert!(written(cookie).starts_with("HTTP/1.1 500 "));
+        assert!(ok.contains("\r\nContent-Length: 0\r\n"));
+        let evil: [fn() -> Response; 4] = [
+            || Response::redirect("https://idp.example/\r\nSet-Cookie: x=y".into()),
+            || Response::redirect("https://idp.example/\n".into()),
+            || Response::redirect("a\0b".into()),
+            || Response {
+                cookies: vec!["a\r\nSet-Cookie: x=y".into()],
+                ..Response::text(200, "ok")
+            },
+        ];
+        for evil in evil {
+            let output = written(evil);
+            assert!(output.starts_with("HTTP/1.1 500 "), "{output}");
+            assert!(
+                !output.contains("Location") && !output.contains("x=y"),
+                "{output}"
+            );
         }
     }
 

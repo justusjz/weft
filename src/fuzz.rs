@@ -71,65 +71,90 @@ pub fn flow(data: &[u8]) {
     std::hint::black_box(Flow::parse(data));
 }
 
-/// The enrollment server's HTTP request parser, reading `data` as a
-/// connection would, in chunks of a size the first byte picks. A request
-/// it takes has exactly one Content-Length (digits only) or none, and its
-/// body is that long, right after the head; what it read past the body
-/// stays unread.
+/// The enrollment server's HTTP (hyper, and what drives it), reading `data`
+/// as a connection would, in chunks of a size the first byte picks. The
+/// handler gets at most one request, whose body is as long as its
+/// Content-Length (digits only; none: empty), right after the head; it
+/// never gets a chunked one. The connection always ends, with one response
+/// at most.
 #[cfg(feature = "server")]
 pub fn http(data: &[u8]) {
-    use crate::enroll::http::{Malformed, read_request};
+    use crate::enroll::http::{Response, exchange};
+    use std::{io, sync::Mutex};
     let Some((&first, data)) = data.split_first() else {
         return;
     };
-    /// A reader that gives at most `chunk` bytes at once.
+    /// A connection that gives at most `chunk` bytes at once.
     struct Chunks<'a> {
         data: &'a [u8],
         chunk: usize,
+        output: Vec<u8>,
     }
-    impl std::io::Read for Chunks<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+    impl io::Read for Chunks<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             let n = buf.len().min(self.chunk).min(self.data.len());
             buf[..n].copy_from_slice(&self.data[..n]);
             self.data = &self.data[n..];
             Ok(n)
         }
     }
-    let mut reader = Chunks {
+    impl io::Write for Chunks<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.chunk);
+            self.output.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut stream = Chunks {
         data,
         chunk: usize::from(first) * 64 + 1,
+        output: Vec::new(),
     };
     let peer = "192.0.2.1".parse().unwrap();
-    let request = match read_request(&mut reader, peer, first & 1 == 1) {
-        Ok(request) => request,
-        Err(Malformed(status)) => {
-            assert!(matches!(status, 400 | 411 | 413 | 431), "{status}");
-            return;
-        }
+    let requests = Mutex::new(Vec::new());
+    let result = exchange(&mut stream, peer, first & 1 == 1, &|request| {
+        requests.lock().unwrap().push(request);
+        Response::text(200, "ok")
+    });
+    if let Err(e) = result {
+        assert_ne!(e.kind(), io::ErrorKind::Deadlock);
+    }
+    let output = std::str::from_utf8(&stream.output).unwrap();
+    let output = output
+        .strip_prefix("HTTP/1.1 100 Continue\r\n\r\n")
+        .unwrap_or(output);
+    assert!(output.matches("HTTP/1.").count() <= 1, "{output}");
+    let status = output.split(' ').nth(1);
+    let mut requests = requests.into_inner().unwrap();
+    let Some(request) = requests.pop() else {
+        assert!(
+            matches!(status, None | Some("400" | "411" | "413" | "414" | "431")),
+            "{output}"
+        );
+        return;
     };
-    let consumed = &data[..data.len() - reader.data.len()];
-    assert!(consumed.ends_with(&request.body));
-    let head = &consumed[..consumed.len() - request.body.len()];
+    assert!(requests.is_empty());
+    assert_eq!(status, Some("200"));
     let mut headers = [httparse::EMPTY_HEADER; 32];
     let mut parsed = httparse::Request::new(&mut headers);
-    assert_eq!(
-        parsed.parse(head).ok(),
-        Some(httparse::Status::Complete(head.len()))
-    );
-    let lengths: Vec<_> = parsed
-        .headers
-        .iter()
-        .filter(|h| h.name.eq_ignore_ascii_case("content-length"))
-        .map(|h| std::str::from_utf8(h.value).unwrap().trim())
-        .collect();
-    match lengths[..] {
-        [] => assert!(request.body.is_empty()),
-        [length] => {
-            assert!(length.bytes().all(|b| b.is_ascii_digit()), "{length:?}");
-            assert_eq!(length.parse::<usize>().unwrap(), request.body.len());
+    let Ok(httparse::Status::Complete(head)) = parsed.parse(data) else {
+        panic!("a request without a whole head");
+    };
+    let mut length = 0;
+    for header in parsed.headers.iter() {
+        assert!(!header.name.eq_ignore_ascii_case("transfer-encoding"));
+        if header.name.eq_ignore_ascii_case("content-length") {
+            let text = std::str::from_utf8(header.value).unwrap().trim();
+            assert!(text.bytes().all(|b| b.is_ascii_digit()), "{text:?}");
+            length = text.parse().unwrap();
+            // several, if they agree
+            assert_eq!(length, request.body.len());
         }
-        _ => panic!("several Content-Lengths: {lengths:?}"),
     }
+    assert_eq!(request.body, data[head..head + length]);
 }
 
 /// A request with a body, a byte at a time, and one through a proxy.
