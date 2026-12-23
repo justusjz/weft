@@ -71,8 +71,10 @@ const DLL: &[u8] = include_bytes!("../../../vendor/wintun/bin/arm64/wintun.dll")
 const DLL_SHA256: &str = "f7ba89005544be9d85231a9e0d5f23b2d15b3311667e2dad0debd344918a3f80";
 
 /// SYSTEM and Administrators: full access, inherited by what's inside; no
-/// access list inherited from `%ProgramData%` (protected).
-const DIRECTORY_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+/// access list inherited from `%ProgramData%` (protected). Owned by
+/// Administrators, as we check: by default, it would be the user in some
+/// setups (e.g. without UAC).
+const DIRECTORY_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 /// The same for a file.
 const FILE_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
 
