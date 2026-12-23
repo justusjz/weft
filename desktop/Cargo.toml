@@ -32,7 +32,7 @@ tray-icon = { version = "0.28.0", default-features = false }
 winit = "0.30"
 
 [target.'cfg(windows)'.dependencies]
-windows-registry = "0.6"
+windows-registry = "0.101"
 
 [dev-dependencies]
 # the window without a screen, driven through its accessibility tree
