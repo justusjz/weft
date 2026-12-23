@@ -351,6 +351,8 @@ fn settings(config: &Config) -> Settings {
                     })
                     .collect(),
                 dir: enrolled.dir.display().to_string(),
+                // the enrollment thread knows (see `agent::SignIn`)
+                sign_in: false,
                 machine: config.machine,
                 routes: config.offered_routes.clone(),
                 segments: config.offered_segments.clone(),

@@ -86,11 +86,11 @@ fn parse_algorithm(name: &str) -> Result<u16, String> {
     })
 }
 
-fn platform() -> &'static str {
+pub fn platform() -> &'static str {
     std::env::consts::OS
 }
 
-fn hostname() -> String {
+pub fn hostname() -> String {
     let name = if cfg!(target_os = "linux") {
         std::fs::read_to_string("/proc/sys/kernel/hostname").ok()
     } else {
@@ -145,18 +145,23 @@ fn check_network(name: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// The network's name on this device, after enrolling: suggested from
-/// its own (the first one free), and asked for unless `yes`.
-fn choose_network(label: &str, yes: bool) -> io::Result<String> {
+/// The first free name for a network called `label`.
+pub fn free_name(label: &str) -> Option<String> {
     let base = networks::suggest(label);
-    let suggestion = std::iter::once(base.clone())
+    std::iter::once(base.clone())
         .chain((2..100).map(|n| {
             let suffix = format!("-{n}");
             let mut name = base.clone();
             name.truncate(networks::MAX_NAME - suffix.len());
             format!("{}{suffix}", name.trim_end_matches('-'))
         }))
-        .find(|name| check_network(name).is_ok());
+        .find(|name| check_network(name).is_ok())
+}
+
+/// The network's name on this device, after enrolling: suggested from
+/// its own (the first one free), and asked for unless `yes`.
+fn choose_network(label: &str, yes: bool) -> io::Result<String> {
+    let suggestion = free_name(label);
     if yes || !io::stdin().is_terminal() {
         return suggestion.ok_or_else(|| {
             io::Error::other("no free name for the network: name one with --network")

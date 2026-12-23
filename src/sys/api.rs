@@ -39,7 +39,7 @@ const MAX_RESPONSE: u64 = 16 << 20;
 
 /// The client's side of a request: send `line` and a newline, and read the
 /// response's line (without the newline).
-pub(super) fn exchange(mut stream: impl Read + Write, line: &[u8]) -> io::Result<Vec<u8>> {
+pub(crate) fn exchange(mut stream: impl Read + Write, line: &[u8]) -> io::Result<Vec<u8>> {
     stream.write_all(&[line, b"\n"].concat())?;
     let mut response = Vec::new();
     BufReader::new(stream.take(MAX_RESPONSE)).read_until(b'\n', &mut response)?;

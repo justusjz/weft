@@ -40,8 +40,12 @@ pub mod firewall;
 // for the command line, which Android and iOS don't have
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod memory;
+#[cfg(any(windows, target_os = "macos"))]
+pub use imp::installed;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod process;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod service;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod signals;
 pub mod stream;
