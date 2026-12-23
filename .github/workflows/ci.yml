@@ -73,6 +73,10 @@ jobs:
       - run: .github/scripts/annotate-failure.sh sudo scripts/e2e/networkmanager.sh target/release/weft
       - run: .github/scripts/annotate-failure.sh sudo scripts/e2e/resolved.sh target/release/weft
       - run: .github/scripts/annotate-failure.sh sudo scripts/e2e/resolvconf-tools.sh target/release/weft
+      # the desktop app's service, with systemd and polkit: users who may and
+      # who may not, with a real network
+      - run: cargo build --release --locked --features server --bin weft-server
+      - run: .github/scripts/annotate-failure.sh sudo scripts/e2e/service.sh target/release/weft
       - run: .github/scripts/install-tools.sh nfpm
       - run: .github/scripts/package-linux.sh 0.0.0-ci target/release/weft amd64
       - run: |
@@ -200,10 +204,151 @@ jobs:
       - run: .github/scripts/annotate-failure.sh scripts/freebsd-vm.sh ssh 'cd weft && cargo test --locked bsd_tun -- --ignored'
       - run: .github/scripts/annotate-failure.sh scripts/freebsd-vm.sh ssh 'cd weft && cargo build --locked --release && scripts/e2e/freebsd.sh target/release/weft'
       - run: .github/scripts/annotate-failure.sh scripts/freebsd-vm.sh ssh 'cd weft && python3 -I scripts/e2e/dns_system.py target/release/weft'
+      - run: .github/scripts/annotate-failure.sh scripts/freebsd-vm.sh ssh 'cd weft && python3 -I scripts/e2e/service_system.py target/release/weft'
       - if: matrix.version == '14.5'
         run: .github/scripts/install-tools.sh syft
       - if: matrix.version == '14.5'
         run: .github/scripts/annotate-failure.sh .github/scripts/package-freebsd.sh ci
+
+  # The desktop app (its own crate, with its own lock file), and the service
+  # behind it: the window is driven through its accessibility tree, and the
+  # service asked with real networks (on Linux in the test job). The
+  # packages are kept with the run, to try them. On the oldest Ubuntu there
+  # is, since they need its C library or a newer one.
+  desktop-linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            desktop
+      - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-x11-0 xvfb xdotool dbus-x11 libglib2.0-bin libegl1 libgl1-mesa-dri
+      - run: ../.github/scripts/annotate-failure.sh cargo fmt --check
+        working-directory: desktop
+      - run: ../.github/scripts/annotate-failure.sh cargo clippy --locked --all-targets -- -D warnings
+        working-directory: desktop
+      - run: ../.github/scripts/annotate-failure.sh cargo test --locked
+        working-directory: desktop
+      - run: .github/scripts/annotate-failure.sh cargo build --release --locked
+      - run: ../.github/scripts/annotate-failure.sh cargo build --release --locked
+        working-directory: desktop
+      - run: .github/scripts/annotate-failure.sh xvfb-run -a dbus-run-session -- scripts/e2e/desktop.sh desktop/target/release/weft-desktop
+      - run: .github/scripts/install-tools.sh nfpm
+      - run: .github/scripts/package-linux.sh 0.0.0-ci target/release/weft amd64
+      - run: .github/scripts/package-desktop.sh 0.0.0-ci desktop/target/release/weft-desktop amd64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-linux
+          path: assets/
+          if-no-files-found: error
+          retention-days: 14
+
+  # They install, on Debian and Fedora (in containers, which the older
+  # Ubuntu's podman can't do).
+  desktop-packages:
+    needs: desktop-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-linux
+          path: assets
+      - run: .github/scripts/annotate-failure.sh sudo scripts/e2e/desktop-package.sh assets
+
+  desktop-macos:
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            desktop
+      - run: ../.github/scripts/annotate-failure.sh cargo clippy --locked --all-targets -- -D warnings
+        working-directory: desktop
+      - run: ../.github/scripts/annotate-failure.sh cargo test --locked
+        working-directory: desktop
+      - run: .github/scripts/annotate-failure.sh cargo build --release --locked
+      - run: ../.github/scripts/annotate-failure.sh cargo build --release --locked
+        working-directory: desktop
+      - run: .github/scripts/annotate-failure.sh sudo python3 -I scripts/e2e/service_system.py target/release/weft
+      - run: .github/scripts/annotate-failure.sh desktop/macos/package.sh 0.0.0-ci target/release/weft desktop/target/release/weft-desktop
+      # it installs, and its service answers
+      - run: |
+          set -eu
+          sudo installer -pkg assets/*.pkg -target /
+          for _ in $(seq 20); do [ -S /var/run/weft-service/service.sock ] && break; sleep 0.5; done
+          python3 -I scripts/e2e/service_request.py '{"command": "networks"}' 'r["networks"]["version"]'
+          /Applications/Weft.app/Contents/MacOS/weft-desktop --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-macos
+          path: assets/
+          if-no-files-found: error
+          retention-days: 14
+
+  desktop-windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            desktop
+      - run: ../.github/scripts/annotate-failure.sh cargo clippy --locked --all-targets -- -D warnings
+        working-directory: desktop
+      - run: ../.github/scripts/annotate-failure.sh cargo test --locked
+        working-directory: desktop
+      - run: .github/scripts/annotate-failure.sh cargo build --release --locked
+      - run: ../.github/scripts/annotate-failure.sh cargo build --release --locked
+        working-directory: desktop
+      - run: .github/scripts/annotate-failure.sh python -I scripts/e2e/service_system.py target/release/weft.exe
+      - run: |
+          set -eu
+          mkdir -p assets
+          cp target/release/weft.exe desktop/target/release/weft-desktop.exe desktop/windows/install.ps1 LICENSE assets/
+          .github/scripts/annotate-failure.sh powershell -NoProfile -ExecutionPolicy Bypass -File assets/install.ps1
+          python -I scripts/e2e/service_request.py '{"command": "networks"}' 'r["networks"]["version"]'
+          powershell -NoProfile -ExecutionPolicy Bypass -File assets/install.ps1 -Uninstall
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-windows
+          path: assets/
+          if-no-files-found: error
+          retention-days: 14
 
   # The vendored C code (which parses peers' public keys and ciphertexts)
   # and the handshake under AddressSanitizer and UndefinedBehaviorSanitizer
@@ -259,3 +404,5 @@ jobs:
       - run: cargo deny --log-level warn --manifest-path android/native/Cargo.toml --config deny.toml check
       # the iOS app's bridge, too
       - run: cargo deny --log-level warn --manifest-path ios/native/Cargo.toml --config deny.toml check
+      # the desktop app
+      - run: cargo deny --log-level warn --manifest-path desktop/Cargo.toml --config desktop/deny.toml check

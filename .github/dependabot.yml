@@ -73,6 +73,18 @@ updates:
         patterns: ["*"]
         update-types: [minor, patch]
 
+  # the desktop app: the same
+  - package-ecosystem: cargo
+    directory: /desktop
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      cargo-desktop:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
   # the app: plugins and libraries (gradle/libs.versions.toml) and the
   # wrapper
   - package-ecosystem: gradle

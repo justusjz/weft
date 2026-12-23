@@ -1,0 +1,101 @@
+# The desktop app's .deb and .rpm, built with nFPM by
+# .github/scripts/package-desktop.sh: the app, and what lets it do its work:
+# the service's unit, and polkit's actions. Weft itself is in weft-vpn (see
+# dist/linux/nfpm.yaml), which computers without a desktop don't need more
+# than.
+name: weft-vpn-desktop
+arch: ${WEFT_ARCH}
+platform: linux
+version: ${WEFT_VERSION}
+version_schema: semver
+release: 1
+section: net
+priority: optional
+maintainer: Justus Zorn <84742176+justusjz@users.noreply.github.com>
+description: |-
+  Desktop app for the Weft overlay network
+  A window and an icon in the panel to join networks, connect and
+  disconnect them.
+homepage: https://github.com/justusjz/weft
+license: Apache-2.0
+
+contents:
+  - src: ${WEFT_BINARY}
+    dst: /usr/bin/weft-desktop
+    expand: true
+    file_info:
+      mode: 0755
+  - src: dist/systemd/weft-service.service
+    dst: /usr/lib/systemd/system/weft-service.service
+    file_info:
+      mode: 0644
+  - src: dist/linux/dev.nefario.weft.policy
+    dst: /usr/share/polkit-1/actions/dev.nefario.weft.policy
+    file_info:
+      mode: 0644
+  - src: desktop/linux/dev.nefario.weft.desktop
+    dst: /usr/share/applications/dev.nefario.weft.desktop
+    file_info:
+      mode: 0644
+  - src: desktop/linux/dev.nefario.weft.tray.desktop
+    dst: /etc/xdg/autostart/dev.nefario.weft.tray.desktop
+    type: config
+    file_info:
+      mode: 0644
+  - src: desktop/linux/dev.nefario.weft.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/dev.nefario.weft.svg
+    file_info:
+      mode: 0644
+  - src: docs/desktop.md
+    dst: /usr/share/doc/weft-vpn-desktop/desktop.md
+    file_info:
+      mode: 0644
+  - src: LICENSE
+    dst: /usr/share/doc/weft-vpn-desktop/copyright
+    packager: deb
+    file_info:
+      mode: 0644
+  - src: LICENSE
+    dst: /usr/share/licenses/weft-vpn-desktop/LICENSE
+    type: license
+    packager: rpm
+    file_info:
+      mode: 0644
+  # the typeface in the app
+  - src: desktop/assets/fonts/LICENSE.txt
+    dst: /usr/share/doc/weft-vpn-desktop/Inter-LICENSE.txt
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: desktop/linux/installed.sh
+  preremove: desktop/linux/removing.sh
+  postremove: dist/linux/daemon-reload.sh
+
+# The window's libraries are opened when it starts (X11's or Wayland's), so
+# they aren't in the binary's list
+overrides:
+  deb:
+    depends:
+      - weft-vpn (>= ${WEFT_VERSION_DEB})
+      - libc6
+      - libegl1
+      - libgl1
+      - libxkbcommon0
+      - libxkbcommon-x11-0
+    recommends:
+      - polkitd | policykit-1
+      - xdg-desktop-portal
+  rpm:
+    depends:
+      - weft-vpn >= ${WEFT_VERSION_DEB}
+      - libglvnd-egl
+      - libglvnd-glx
+      - libxkbcommon
+      - libxkbcommon-x11
+    recommends:
+      - polkit
+      - xdg-desktop-portal
+
+rpm:
+  buildhost: weft-release
