@@ -2,12 +2,31 @@
 # only built for releases (see release.yml). Actions are pinned to commits
 # (with their version as a comment), so that a moved tag can't change what
 # runs here.
+#
+# macOS runners are scarce: their jobs wait for lint, and build each thing
+# once. Caches are only saved on main, and other branches read those: a full
+# set takes most of the 10 GB GitHub keeps for a repository, so if every
+# branch saved its own, they would all be evicted before they are used.
+#
+# Pull requests only run for forks: a branch here has its push's run.
 name: CI
 
 on:
   push:
     branches: ["**"]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+
+# A newer push to a branch stops the runs of older ones. Not on main, where
+# each run is in a group of its own: a group would also drop waiting runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -20,6 +39,7 @@ jobs:
   # linted and tested on Linux only, the platform of its image; with it,
   # build.rs builds its web interface with npm (the runner's Node.js).
   lint:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -30,6 +50,8 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all --check
       # the Android app's keep rules cover every class JNI creates
       - run: .github/scripts/check-jni-keep.sh
@@ -46,6 +68,7 @@ jobs:
           WEFT_WEB: none
 
   test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -55,6 +78,8 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # with the server: its tests, and all the others
       - run: cargo test --release --locked --features server
       # the .deb and .rpm the release attaches (see release.yml), so that they
@@ -94,6 +119,7 @@ jobs:
   # right, and it has a different set of system calls for the seccomp
   # filter; so also two real nodes, sandboxed, with handshakes and traffic.
   test-arm64:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     steps:
@@ -104,6 +130,8 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --release --locked --features server
       - run: cargo build --release --locked
       # Ubuntu's AppArmor forbids unprivileged user namespaces by default;
@@ -127,6 +155,7 @@ jobs:
   # and aws-lc-rs uses its prebuilt assembly objects instead of NASM. Tests
   # that need TUN devices or the data plane's UDP sockets don't run here yet.
   test-windows:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: windows-latest
     env:
       AWS_LC_SYS_PREBUILT_NASM: "1"
@@ -138,6 +167,8 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --release --locked
       # DNS zones, through the system: two real nodes, with Wintun
       - run: cargo build --release --locked
@@ -156,6 +187,8 @@ jobs:
   # too busy to get one at all. Failures are also reported as annotations
   # (see the script), since job logs need a token to read.
   test-macos-intel:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    needs: lint
     runs-on: macos-15-intel
     # a hanging test must not keep a runner for hours
     timeout-minutes: 40
@@ -167,22 +200,31 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: .github/scripts/annotate-failure.sh cargo test --locked
       # a real utun device, as root (the runners have passwordless sudo)
       - run: .github/scripts/annotate-failure.sh sudo -E env "PATH=$PATH" cargo test --locked bsd_tun -- --ignored
       # the node's sandbox as root: no longer root afterwards
       - run: .github/scripts/annotate-failure.sh sudo -E env "PATH=$PATH" cargo test --locked macos_root -- --ignored
-      # a real node with the sandbox: two processes, the node as nobody
-      - run: cargo build --locked --release
-      - run: .github/scripts/annotate-failure.sh sudo scripts/e2e/macos.sh target/release/weft
-      # DNS zones, through the system
-      - run: .github/scripts/annotate-failure.sh sudo python3 -I scripts/e2e/dns_system.py target/release/weft
-      # a default route through the network; cuts the runner off for a moment
-      - run: .github/scripts/annotate-failure.sh sudo python3 -I scripts/e2e/full_tunnel_system.py target/release/weft
       # what the release attaches (see release.yml), so that it keeps
-      # working: the universal binary, including Apple silicon
+      # working: the universal binary, including Apple silicon. Its Intel
+      # half is what the steps below test, and the desktop app's package has.
       - run: .github/scripts/install-tools.sh
       - run: .github/scripts/annotate-failure.sh .github/scripts/package-macos.sh ci
+      # a real node with the sandbox: two processes, the node as nobody
+      - run: .github/scripts/annotate-failure.sh sudo scripts/e2e/macos.sh target/x86_64-apple-darwin/release/weft
+      # DNS zones, through the system
+      - run: .github/scripts/annotate-failure.sh sudo python3 -I scripts/e2e/dns_system.py target/x86_64-apple-darwin/release/weft
+      # a default route through the network; cuts the runner off for a moment
+      - run: .github/scripts/annotate-failure.sh sudo python3 -I scripts/e2e/full_tunnel_system.py target/x86_64-apple-darwin/release/weft
+      # for desktop-macos
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: weft-macos-intel
+          path: target/x86_64-apple-darwin/release/weft
+          if-no-files-found: error
+          retention-days: 1
 
   # FreeBSD, in a VM on Linux: the official image in QEMU with KVM (see
   # scripts/freebsd-vm.sh), Rust from FreeBSD's packages. The tests, a real
@@ -191,6 +233,7 @@ jobs:
   # binary, also what the release attaches. Failures are also reported as
   # annotations (see the script), since job logs need a token to read.
   test-freebsd:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -223,6 +266,7 @@ jobs:
   # packages are kept with the run, to try them. On the oldest Ubuntu there
   # is, since they need its C library or a newer one.
   desktop-linux:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-22.04
     timeout-minutes: 40
     steps:
@@ -235,6 +279,7 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             .
             desktop
@@ -262,6 +307,7 @@ jobs:
   # They install, on Debian and Fedora (in containers, which the older
   # Ubuntu's podman can't do).
   desktop-packages:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     needs: desktop-linux
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -275,7 +321,10 @@ jobs:
           path: assets
       - run: .github/scripts/annotate-failure.sh sudo scripts/e2e/desktop-package.sh assets
 
+  # with the weft binary test-macos-intel built and tested
   desktop-macos:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    needs: test-macos-intel
     runs-on: macos-15-intel
     timeout-minutes: 60
     steps:
@@ -288,16 +337,20 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: |
-            .
-            desktop
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: desktop
       - run: ../.github/scripts/annotate-failure.sh cargo clippy --locked --all-targets -- -D warnings
         working-directory: desktop
       - run: ../.github/scripts/annotate-failure.sh cargo test --locked
         working-directory: desktop
-      - run: .github/scripts/annotate-failure.sh cargo build --release --locked
       - run: ../.github/scripts/annotate-failure.sh cargo build --release --locked
         working-directory: desktop
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: weft-macos-intel
+          path: target/release
+      # artifacts don't keep the permissions
+      - run: chmod 755 target/release/weft
       - run: .github/scripts/annotate-failure.sh sudo python3 -I scripts/e2e/service_system.py target/release/weft
       - run: .github/scripts/annotate-failure.sh desktop/macos/package.sh 0.0.0-ci target/release/weft desktop/target/release/weft-desktop
       # it installs, and its service answers
@@ -315,6 +368,7 @@ jobs:
           retention-days: 14
 
   desktop-windows:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: windows-latest
     timeout-minutes: 60
     env:
@@ -332,6 +386,7 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             .
             desktop
@@ -361,6 +416,7 @@ jobs:
   # and the handshake under AddressSanitizer and UndefinedBehaviorSanitizer
   # (see the script), on a pinned nightly for -Zsanitizer.
   sanitizers:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     env:
       WEFT_NIGHTLY: nightly-2026-12-04
@@ -372,11 +428,14 @@ jobs:
         with:
           toolchain: nightly-2026-12-04
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: scripts/sanitize.sh
 
   # The modules with unsafe Rust code of their own under Miri (see the
   # script), on a pinned nightly.
   miri:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     env:
       WEFT_NIGHTLY: nightly-2026-12-04
@@ -389,6 +448,8 @@ jobs:
           toolchain: nightly-2026-12-04
           components: miri, rust-src
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: scripts/miri.sh
 
   # Dependencies: RustSec advisories, licenses, sources (see deny.toml).
@@ -396,6 +457,7 @@ jobs:
   # rather than through its action, which downloads a binary without
   # verifying it; rust-cache keeps the installed binary.
   deny:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -405,6 +467,8 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo install --locked cargo-deny@0.22.2
       - run: cargo deny --log-level warn check
       # the Android app's JNI bridge, with its own lock file

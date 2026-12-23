@@ -1,7 +1,7 @@
 # The iOS app, built and tested as far as that goes without a device or a
 # developer account: unsigned, and in the Simulator, which has no packet
 # tunnels. Nothing is published. Only for changes that affect it, since it
-# takes long.
+# takes long. Pull requests, runs and caches as in ci.yml.
 name: iOS
 
 on:
@@ -18,6 +18,7 @@ on:
       - src/node/instance.rs
       - src/node/resolver/**
       - src/sys/**
+      - "!**/*.md"
   pull_request:
     paths:
       - .github/workflows/ios.yml
@@ -30,6 +31,13 @@ on:
       - src/node/instance.rs
       - src/node/resolver/**
       - src/sys/**
+      - "!**/*.md"
+
+# A newer push to a branch stops the runs of older ones. Not on main, where
+# each run is in a group of its own: a group would also drop waiting runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -38,6 +46,7 @@ jobs:
   # the Swift code with stubs for Apple's frameworks, but with real nodes
   # and a real enrollment server; and the bridge
   linux:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -51,6 +60,7 @@ jobs:
           targets: aarch64-apple-ios
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             .
             ios/native
@@ -64,8 +74,12 @@ jobs:
       - run: ios/native/test.sh
       - run: ios/typecheck/swift.sh
 
-  # on Intel, like the macOS tests (see ci.yml)
+  # on Intel, like the macOS tests (see ci.yml), and only once the job above
+  # has passed: macOS runners are scarce. Without a cache, which hardly made
+  # it faster and took space from the others.
   xcode:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    needs: linux
     runs-on: macos-15-intel
     timeout-minutes: 60
     steps:
@@ -76,9 +90,6 @@ jobs:
         with:
           toolchain: stable
           targets: aarch64-apple-ios, x86_64-apple-ios
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: ios/native
       - name: XcodeGen
         run: |
           curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" \

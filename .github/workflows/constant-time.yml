@@ -29,11 +29,18 @@ on:
       - ".github/workflows/constant-time.yml"
   workflow_dispatch:
 
+# A newer push to a branch stops the runs of older ones. Not on main, where
+# each run is in a group of its own: a group would also drop waiting runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
   memcheck:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
