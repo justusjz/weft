@@ -200,7 +200,14 @@ time.sleep(1)
 start("home")
 
 expect("home.internal", "10.42.0.2", "from the lighthouse")
-expect("home.internal", "fd00::2", "from the lighthouse", family=6)
+if MACOS and "Request AAAA records" not in system_dns():
+    # a Mac without an IPv6 connection (as CI's) doesn't ask for them: ours
+    # would answer
+    answer = output("dig", "+short", "@fd98:fb49:5e44::53", "home.internal", "AAAA").strip()
+    if answer != "fd00::2":
+        fail(f"home.internal's IPv6 address: {answer}")
+else:
+    expect("home.internal", "fd00::2", "from the lighthouse", family=6)
 expect("lighthouse.internal", "10.42.0.1", "from the lighthouse")
 expect("www.example.com", True, "the lighthouse doesn't know it: from the system's servers")
 if "fallbacks" not in output(weft, "status", "dns", "--config", "home.toml"):

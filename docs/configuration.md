@@ -606,7 +606,9 @@ zone that only exists in the network has no signatures that lead to the DNS root
 affected.
 
 **macOS:** the settings are gone when Weft is, also if it crashes. Programs that don't use the
-system's resolver, such as `dig` and `nslookup`, don't see the zones.
+system's resolver, such as `dig` and `nslookup`, don't see the zones. On a Mac without an IPv6 connection to the
+Internet, macOS doesn't ask for names' IPv6 addresses, those of zones neither: there, devices need IPv4
+addresses in the network to be found by name.
 
 **Windows:** if Weft is killed, its rules stay until its next start, `weft restore-dns`, or a restart of
 Windows; until then, the zones' names don't resolve, others do. Where a group policy has rules of its own, Windows only
