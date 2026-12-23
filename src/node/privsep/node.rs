@@ -161,6 +161,7 @@ fn run_node() -> io::Result<()> {
     let (stop_agent, commands) = bounded(4);
     // `weft reauth`, through the local API to the enrollment thread
     let reauth = agent.as_ref().map(|_| stop_agent.clone());
+    let sign_in = agent.as_ref().map(Agent::sign_in).unwrap_or_default();
     thread::scope(|scope| {
         let link = &link;
         let node = &node;
@@ -180,7 +181,10 @@ fn run_node() -> io::Result<()> {
                             Err(_) => Response::error("no answer from the parent"),
                         }
                     }
-                    Request::Status => Response::status_of(node.status()),
+                    Request::Status => Response::status_of(node.status().map(|mut status| {
+                        sign_in.fill(&mut status);
+                        status
+                    })),
                     Request::Hostmap => Response::hostmap_of(node.hostmap()),
                     Request::Relay => Response::relay_of(node.relay()),
                     Request::Conntrack { peer } => Response::conntrack_of(node.conntrack(peer)),

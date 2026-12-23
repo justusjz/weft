@@ -39,6 +39,11 @@ impl Handle {
     }
 }
 
+/// (Before `Signals::new()`, this ends the process, which is as well.)
+pub fn stop_self() {
+    let _ = nix::sys::signal::kill(nix::unistd::Pid::this(), nix::sys::signal::SIGTERM);
+}
+
 /// In the node (see `node::privsep`): leave signals to the parent. Nothing
 /// to do: the node is in a process group of its own, so the terminal's
 /// signals don't reach it.

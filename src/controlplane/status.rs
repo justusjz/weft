@@ -107,6 +107,10 @@ pub struct EnrollmentStatus {
     /// reject` write.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub dir: String,
+    /// The server wants the user to sign in again: until then, the device
+    /// gets no new certificate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sign_in: bool,
     /// The device is a machine: the server manages its firewall, routes and DNS
     /// zones.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
