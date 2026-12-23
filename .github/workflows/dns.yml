@@ -1,0 +1,21 @@
+# Temporary: only the DNS tests, on a branch of their own.
+name: DNS
+on:
+  push:
+    branches: ["claude/dns-ci-bsd"]
+permissions:
+  contents: read
+jobs:
+  freebsd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy: {fail-fast: false, matrix: {version: ["14.5", "15.1"]}}
+    env:
+      FREEBSD_VM_VERSION: ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - run: .github/scripts/setup-qemu.sh
+      - run: scripts/freebsd-vm.sh start && scripts/freebsd-vm.sh setup && scripts/freebsd-vm.sh sync
+      - run: .github/scripts/annotate-failure.sh scripts/freebsd-vm.sh ssh 'cd weft && cargo build --locked --release'
+      - run: LIMIT=400 .github/scripts/annotate-failure.sh scripts/freebsd-vm.sh ssh 'cd weft && python3 -I scripts/e2e/dns_system.py target/release/weft'
