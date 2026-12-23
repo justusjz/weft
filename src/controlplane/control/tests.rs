@@ -204,7 +204,7 @@ struct NodeSpec {
     /// The certificate's addresses; empty: just `overlay`/64. Otherwise,
     /// `overlay` must be the address that identifies the node.
     addresses: Vec<&'static str>,
-    /// Routes: (prefix, gateway).
+    /// Routes: (prefix, gateways, separated by spaces).
     routes: Vec<(&'static str, &'static str)>,
     /// Segments in the certificate, and what the configuration forwards in
     /// them (which may be nothing).
@@ -400,11 +400,10 @@ fn make_settings(spec: &NodeSpec) -> Settings {
 }
 
 fn spec_routes(spec: &NodeSpec) -> crate::dataplane::addressing::Routes {
-    crate::dataplane::addressing::Routes::new(
-        spec.routes
-            .iter()
-            .map(|(p, via)| (p.parse().unwrap(), to_mapped(via.parse().unwrap()))),
-    )
+    crate::dataplane::addressing::Routes::new(spec.routes.iter().map(|(p, via)| {
+        let via = via.split(' ').map(|v| to_mapped(v.parse().unwrap()));
+        (p.parse().unwrap(), via.collect())
+    }))
 }
 
 fn make_node(cas: &[SigningKey], spec: NodeSpec, start: Instant) -> Node {
@@ -2535,6 +2534,168 @@ fn a_node_reaches_a_network_behind_a_gateway() {
     assert_eq!(sim.payloads(0), [b"answer".to_vec()]);
 }
 
+/// A (fd00::1, 10.42.0.1) routes 192.168.1.0/24 through B, or else C, which
+/// both serve it.
+fn two_gateways() -> Sim {
+    let hosts = |i: usize| {
+        let all = [
+            ("fd00::1", vec!["192.0.2.1:1"]),
+            ("fd00::2", vec!["192.0.2.2:1"]),
+            ("fd00::3", vec!["192.0.2.3:1"]),
+        ];
+        (all.into_iter().enumerate())
+            .filter(|(j, _)| *j != i)
+            .map(|(_, h)| h)
+            .collect::<Vec<_>>()
+    };
+    let node = |i: usize, overlay, addr| NodeSpec {
+        hosts: hosts(i),
+        ..spec(overlay, addr, "fd00::9", "192.0.2.9:1")
+    };
+    let mut a = node(0, "fd00::1", "192.0.2.1:1");
+    a.addresses = vec!["fd00::1/64", "10.42.0.1/24"];
+    a.routes = vec![("192.168.1.0/24", "fd00::2 fd00::3")];
+    let mut specs = vec![a];
+    for (i, overlay, addr) in [(1, "fd00::2", "192.0.2.2:1"), (2, "fd00::3", "192.0.2.3:1")] {
+        let mut gateway = node(i, overlay, addr);
+        gateway.rules = Rules {
+            inbound: vec![Rule {
+                protocol: Protocol::Any,
+                port: None,
+                peers: Peers::All,
+                local: Some(vec!["192.168.1.0/24".parse().unwrap()]),
+            }],
+            ..Rules::default()
+        };
+        specs.push(gateway);
+    }
+    Sim::new(specs)
+}
+
+/// A sends to the network for `seconds`, ten packets each, which the
+/// gateways that get them answer if `replies`. Returns how many of them B
+/// and C got.
+fn use_route(sim: &mut Sim, seconds: u64, replies: bool) -> [usize; 2] {
+    let before = [1, 2].map(|i| sim.payloads(i).len());
+    for _ in 0..seconds * 10 {
+        let got = [1, 2].map(|i| sim.payloads(i).len());
+        sim.send_v4(0, v4("192.168.1.20"), b"x");
+        sim.advance(Duration::from_millis(100));
+        for i in [1, 2] {
+            if replies && sim.payloads(i).len() > got[i - 1] {
+                sim.send_packet(i, ipv4(v4("192.168.1.20"), v4("10.42.0.1"), b"y"));
+            }
+        }
+    }
+    [1, 2].map(|i| sim.payloads(i).len() - before[i - 1])
+}
+
+fn gateway_states(sim: &Sim) -> [(bool, crate::controlplane::status::GatewayState); 2] {
+    let status = sim.nodes[0].control.status(sim.now);
+    let gateways = &status.routes[0].gateways;
+    [0, 1].map(|i| (gateways[i].active, gateways[i].state))
+}
+
+#[test]
+fn a_route_leaves_a_gateway_that_crashed_and_returns() {
+    use crate::controlplane::status::GatewayState::*;
+    for replies in [true, false] {
+        let mut sim = two_gateways();
+        assert_eq!(use_route(&mut sim, 30, replies), [300, 0]);
+        assert_eq!(gateway_states(&sim), [(true, Up), (false, Idle)]);
+        // B crashes: nobody tells A
+        sim.off.push(1);
+        let [_, c] = use_route(&mut sim, 10, replies);
+        assert!(c > 20, "{c}");
+        assert_eq!(gateway_states(&sim), [(false, Failed), (true, Up)]);
+        // A stays with C as long as B is gone
+        assert_eq!(use_route(&mut sim, 200, replies), [0, 2000]);
+        // B is back: A finds out, waits whether it stays, and returns,
+        // without losing anything
+        sim.off.clear();
+        sim.restart(1);
+        assert_eq!(use_route(&mut sim, 50, replies), [0, 500]);
+        assert_eq!(gateway_states(&sim), [(false, Recovering), (true, Up)]);
+        let [b, c] = use_route(&mut sim, 60, replies);
+        assert!(b > 100 && b + c == 600, "{b} {c}");
+        assert_eq!(use_route(&mut sim, 100, replies), [1000, 0]);
+        assert_eq!(gateway_states(&sim)[0], (true, Up));
+    }
+}
+
+#[test]
+fn a_route_leaves_a_gateway_that_shuts_down_at_once() {
+    let mut sim = two_gateways();
+    assert_eq!(use_route(&mut sim, 5, true), [50, 0]);
+    let now = sim.now;
+    sim.nodes[1].control.shutdown(now);
+    sim.advance(Duration::ZERO);
+    sim.off.push(1);
+    let [_, c] = use_route(&mut sim, 2, true);
+    assert!(c >= 18, "{c}");
+}
+
+#[test]
+fn a_route_starts_with_the_gateway_that_works() {
+    let mut sim = two_gateways();
+    sim.off.push(1);
+    let [_, c] = use_route(&mut sim, 8, true);
+    assert!(c > 20, "{c}");
+}
+
+/// Both gateways seem gone while A's own network is: it stays with the
+/// one it had, whose connections go on.
+#[test]
+fn routes_stay_while_our_own_network_is_down() {
+    for outage in [8, 14, 20, 40, 90] {
+        let mut sim = two_gateways();
+        assert_eq!(use_route(&mut sim, 5, true), [50, 0]);
+        sim.drop = Some(Box::new(|_, _, _| true));
+        assert_eq!(use_route(&mut sim, outage, true), [0, 0]);
+        assert!(gateway_states(&sim)[0].0);
+        sim.drop = None;
+        let [b, c] = use_route(&mut sim, 70, true);
+        assert!(b > 600 && c == 0, "{outage}: {b} {c}");
+    }
+}
+
+/// Nobody uses the route: the gateways aren't connected to, nor asked.
+#[test]
+fn unused_routes_are_left_alone() {
+    let mut sim = two_gateways();
+    sim.advance(Duration::from_secs(100));
+    assert_eq!((sim.tunnels(0, 1), sim.tunnels(0, 2)), (0, 0));
+    // a tunnel that expires unused is no failure
+    use_route(&mut sim, 1, true);
+    sim.advance(Duration::from_secs(2000));
+    assert_eq!((sim.tunnels(0, 1), sim.tunnels(0, 2)), (0, 0));
+    assert_eq!(use_route(&mut sim, 5, true), [50, 0]);
+}
+
+#[test]
+fn gateways_follow_a_reload() {
+    let mut sim = two_gateways();
+    assert_eq!(use_route(&mut sim, 2, true), [20, 0]);
+    // another order: the preferred one is another now
+    sim.reload(0, false, |s| {
+        s.routes = vec![("192.168.1.0/24", "fd00::3 fd00::2")]
+    });
+    assert_eq!(use_route(&mut sim, 2, true), [0, 20]);
+    // answers may still come through the other one
+    sim.send_packet(1, ipv4(v4("192.168.1.20"), v4("10.42.0.1"), b"late"));
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.payloads(0).last().unwrap(), b"late");
+    // a gateway that failed isn't gone back to by a reload
+    sim.off.push(2);
+    use_route(&mut sim, 10, true);
+    sim.reload(0, false, |_| {});
+    assert_eq!(use_route(&mut sim, 5, true), [50, 0]);
+    // no longer listed: nothing goes to it, or comes from it
+    sim.reload(0, false, |s| s.routes = vec![("192.168.1.0/24", "fd00::3")]);
+    assert_eq!(use_route(&mut sim, 2, true), [0, 0]);
+    assert!(sim.nodes[0].control.status(sim.now).routes.is_empty());
+}
+
 // --- firewall ------------------------------------------------------------
 
 fn tcp_rule(port: u16, peers: Peers) -> Rule {
@@ -2770,10 +2931,10 @@ fn a_close_only_removes_its_own_tunnel() {
     let mut sim = rekeyed_pair();
     let a = sim.nodes[0].overlay;
     let old = sim.nodes[1].control.peers[&a].tunnels[0].tunnel.id();
-    sim.nodes[1].control.handle_close(a, old);
+    sim.nodes[1].control.handle_close(a, old, sim.now);
     assert_eq!(sim.tunnels(1, 0), 1);
     // again (e.g. delayed): nothing else is removed
-    sim.nodes[1].control.handle_close(a, old);
+    sim.nodes[1].control.handle_close(a, old, sim.now);
     assert_eq!(sim.tunnels(1, 0), 1);
     sim.send(1, 0, b"still there");
     sim.advance(Duration::from_millis(100));

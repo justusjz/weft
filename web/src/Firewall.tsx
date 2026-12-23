@@ -67,9 +67,9 @@ export default function Firewall(props: {
   const [error, setError] = createSignal("");
   const [busy, setBusy] = createSignal(false);
   const [routes] = createResource(() =>
-    get<{ routes: { prefix: string; groups: string[]; gateway: string | null }[] }>("routes"),
+    get<{ routes: { prefix: string; groups: string[]; gateways: string[] }[] }>("routes"),
   );
-  const served = () => (routes()?.routes ?? []).filter((r) => r.gateway === props.machine.id);
+  const served = () => (routes()?.routes ?? []).filter((r) => r.gateways.includes(props.machine.id));
 
   const change = (at: number, part: Partial<Draft>) => {
     setDrafts(drafts().map((d, i) => (i === at ? { ...d, ...part } : d)));

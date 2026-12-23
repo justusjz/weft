@@ -141,7 +141,7 @@ upgrades so, with no change on the devices.
 | `lighthouses`, `relays` | none | The network's lighthouses and relays besides the replicas' own, for the devices' configuration |
 | `[hosts]` | none | Underlay addresses of the lighthouses and relays, as in a node's `[hosts]` |
 | `[[blocked]]` | none | Blocked certificates and keys, as in a node's `[[blocked]]`; the keys of removed devices are added by the server |
-| `[[routes]]` | none | Networks behind the server's own lighthouse or a machine, for the devices: `prefix` (e.g. `"192.168.100.0/24"`), `groups` (the groups whose devices get it; none: every device) and `gateway` (the machine's device ID; none: the lighthouse), at most 32, see "Routes" below |
+| `[[routes]]` | none | Networks behind the server's own lighthouse or a machine, for the devices: `prefix` (e.g. `"192.168.100.0/24"`), `groups` (the groups whose devices get it; none: every device) and `gateway` (the machine's device ID, or a list of up to 8, the preferred ones first; none: the lighthouse), at most 32, see "Routes" below |
 | `[[segments]]` | none | Segments devices can be put into: `name` and `forward`, the multicast and broadcast destinations it carries, as in a node's `[segments.<name>]`; at most 16 per segment, see "Segments" below |
 | `[[dns.forward]]` | none | Split DNS for the devices: zones with servers of their own, as in a node's `[[dns.forward]]` (`zones`, `servers`, `fallback`), with its limits; devices turn their resolver on for those their users accept (see "Split DNS" in [enrollment.md](enrollment.md)) |
 | `zone` in `[dns]` | `"internal"` | The DNS zone of the devices' names, see "Names" below; `""` turns names off |
@@ -390,8 +390,14 @@ the web interface's Routes page, or `gateway` with the machine's device ID. The 
 firewall rules for it by itself, reaches the network through its own gateway proxy, and must run
 Linux. What follows about the lighthouse's proxy and firewall goes for it too.
 
+With several machines, e.g. `gateway = ["<ID>", "<ID>"]`, or "Or else through" on the Routes page,
+the devices use the first one, and the others only while it doesn't respond (see "Several
+Gateways" in [configuration.md](configuration.md)). Each machine gets the firewall rules. Devices
+with an older version of Weft always use the first one.
+
 Devices get the routes their groups allow in their bundles, through the lighthouse's overlay
-address (with several replicas, the first one's). A device other than a machine only uses a route
+address. With several replicas, that's all of their lighthouses, one taking over for the other in
+the same way: each replica's machine has to reach the networks, then. A device other than a machine only uses a route
 once its user accepted it: `weft enroll` asks, `weft accept` and `weft reject` decide later (see "Routes" in
 [enrollment.md](enrollment.md)). A route may not lie within the network's own addresses, but may cover them (devices still
 reach those directly). A default

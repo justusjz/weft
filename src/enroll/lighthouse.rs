@@ -697,7 +697,7 @@ mod tests {
         ServedRoute {
             prefix: prefix.parse().unwrap(),
             groups: groups.iter().map(|g| g.to_string()).collect(),
-            gateway: None,
+            gateways: Vec::new(),
         }
     }
 
@@ -741,7 +741,7 @@ mod tests {
         // through a machine: not the lighthouse's, but not reached through
         // a broader route of its own either
         let mut elsewhere = route("10.0.0.0/24", &["a"]);
-        elsewhere.gateway = Some([1; 16]);
+        elsewhere.gateways = vec![[1; 16]];
         let rules = node_rules(&[route("10.0.0.0/23", &[]), elsewhere]);
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].local_cidrs, ["10.0.1.0/24"]);

@@ -246,8 +246,8 @@ Where Weft is going, roughly; nothing here has a date, and the order may change:
 - **More direct connections:** devices in the same local network find each other there, laptops
   move between networks without a pause, and routers open ports by themselves where they can.
 - **DNS in several networks at once:** so far, only one of a machine's networks can have zones.
-- **Gateways:** several for the same network that take over for each other, machines on other
-  systems than Linux, and faster forwarding.
+- **Gateways:** machines on other systems than Linux, noticing when the network behind a gateway
+  is out of reach, and faster forwarding.
 - **Full tunnel on the desktop:** all of a computer's traffic through the network, as the phone
   apps can already.
 - **Central management:** firewall rules shared by several machines, more of the enrollment

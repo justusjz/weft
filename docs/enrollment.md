@@ -273,6 +273,8 @@ Route {
     prefix: bstr(17),           // the network: an address (IPv4 as IPv4-mapped) and its
                                 // prefix length (+96 for IPv4), no host bits set
     via: bstr(16),              // the gateway's overlay address
+    ? backups: [bstr(16)],      // gateways to use while that one doesn't respond, in this
+                                // order; absent if there are none
 }
 Segment {
     name: text,                 // one the certificate lists
@@ -316,7 +318,8 @@ configuration's `[[dns.forward]]`, in its form and with its limits: at most 16 f
 in all and 4 servers each; zones lowercase, without a trailing dot, internationalized ones as
 A-labels, none twice; no server twice in a forward, and none at the resolver's addresses. A
 `dns` that breaks any of this makes the bundle malformed. Nodes up to 0.2.4 ignore `dns`. At
-most 32 `routes`, each a network (no host bits set); nodes up to 0.3.x ignore them (see
+most 32 `routes`, each a network (no host bits set), with at most 8 gateways, none twice; nodes
+up to 0.3.x ignore them, and those that don't know `backups` only use `via` (see
 Routes). At most 4 `segments` with 16 destinations each, no name and no destination of a segment
 twice; names have 1 to 64 bytes: letters, digits, `-`, `_`, `.` and spaces, no `-` at the start and
 no space at either end; IPv6 destinations are multicast addresses, and ports aren't 0. Nodes up to 0.3.x
@@ -392,7 +395,8 @@ below), with the same commands and dialogs:
 A bundle's `routes` are networks that don't run Weft, behind gateways in the overlay, as a
 node's `[[routes]]` (see "External Routes" in [configuration.md](configuration.md)): the
 reference server hands out the networks its own lighthouse serves, to the devices whose groups
-they're for, through that lighthouse, or those a machine serves, through the machine. As with the
+they're for, through that lighthouse, or those a machine serves, through the machine; with
+several, the others are the `backups`. As with the
 certificate's networks, what a device routes is its own decision: it asks its user first, and
 uses only the routes the user accepted. Machines take them without asking (see Machines).
 
@@ -404,7 +408,7 @@ uses only the routes the user accepted. Machines take them without asking (see M
   (with the reason).
 - `weft accept [PREFIX...]` and `weft reject [PREFIX...]` decide (all undecided routes without a
   prefix; `weft accept` takes public ones only when named), through the node's local API: the decisions go into `accepted.toml` in the
-  enrollment's state directory, by prefix (a decision stays when the gateway changes), and the
+  enrollment's state directory, by prefix (a decision stays when the gateways change), and the
   node reloads.
 - A node's own `[[routes]]` win over a bundle's route to the same network. Default routes
   (`0.0.0.0/0`, `::/0`) are only taken on Android and iOS so far.

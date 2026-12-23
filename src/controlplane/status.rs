@@ -35,12 +35,43 @@ pub struct Status {
     /// With an enrollment: its server and the bundle's notices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrollment: Option<EnrollmentStatus>,
+    /// The routes with several gateways, and which one they go through.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<RouteStatus>,
     /// With `[dns] resolver`: its zones and counters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns: Option<DnsStatus>,
     /// Every peer we have or want a tunnel with, and our lighthouses and
     /// relays, ordered by address.
     pub peers: Vec<PeerStatus>,
+}
+
+/// A route with several gateways, the preferred ones first.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteStatus {
+    pub prefix: String,
+    pub gateways: Vec<GatewayStatus>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayStatus {
+    pub address: String,
+    /// The route goes through it.
+    pub active: bool,
+    pub state: GatewayState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GatewayState {
+    /// There's a tunnel to it.
+    Up,
+    /// No tunnel to it, as nothing needed one.
+    Idle,
+    Failed,
+    /// Failed, but answers again: used once it did for a while, or if no
+    /// other one works.
+    Recovering,
 }
 
 /// Weft's DNS resolver (see `node::resolver`), from its thread.
@@ -144,6 +175,9 @@ pub struct OfferedRoute {
     pub prefix: String,
     /// The gateway (IPv4 addresses as such).
     pub via: String,
+    /// The gateways to use if that one doesn't work, in this order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backups: Vec<String>,
     pub state: RouteState,
     /// Public addresses: what the device sends to them goes through the
     /// network instead of the Internet.
@@ -152,6 +186,14 @@ pub struct OfferedRoute {
     /// Why it's left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+impl OfferedRoute {
+    /// The gateways, as text.
+    pub fn through(&self) -> String {
+        let gateways = std::iter::once(&self.via).chain(&self.backups);
+        gateways.cloned().collect::<Vec<_>>().join(", then ")
+    }
 }
 
 /// A split-DNS zone the network offers in the bundle.

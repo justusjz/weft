@@ -1,17 +1,18 @@
-import { For, Show, createResource, createSignal } from "solid-js";
+import { For, Index, Show, createResource, createSignal } from "solid-js";
 import { get, post } from "./api";
 
 interface Route {
   prefix: string;
   groups: string[];
-  // the machine that serves it; null: the server's lighthouse
-  gateway: string | null;
+  // the machines that serve it, the preferred ones first; none: the
+  // server's lighthouse
+  gateways: string[];
   default: boolean;
   public: boolean;
 }
 
 // a route, as the API takes it
-type Setting = Pick<Route, "prefix" | "groups" | "gateway">;
+type Setting = Pick<Route, "prefix" | "groups" | "gateways">;
 
 interface Machine {
   id: string;
@@ -46,7 +47,25 @@ export default function RoutesPage() {
       .filter((d) => d.machine && !d.removed && d.platform === "linux")
       .sort((a, b) => a.name.localeCompare(b.name));
   const gateway = (id: string) => devices()?.devices.find((d) => d.id === id);
-  const [through, setThrough] = createSignal("");
+  const removed = (id: string) => gateway(id)?.removed ?? true;
+  // the new route's gateways; none: the server's lighthouse
+  const [through, setThrough] = createSignal<string[]>([]);
+  // choose the one at `i`: another one no longer chosen as well, and with
+  // none, those after it move up
+  const choose = (i: number, id: string) => {
+    if (i === 0 && id === "") return setThrough([]);
+    const others = through().map((t, j) => (j === i ? id : t === id ? "" : t));
+    if (i === others.length) others.push(id);
+    setThrough(others.filter((t) => t !== ""));
+  };
+  // the fields for further ones: one more than there are, as long as there
+  // are machines left (a route has at most 8)
+  const backups = () => {
+    const chosen = through();
+    if (chosen.length === 0) return [];
+    const more = chosen.length < Math.min(gateways().length, 8);
+    return more ? [...chosen.slice(1), ""] : chosen.slice(1);
+  };
   const [prefix, setPrefix] = createSignal("");
   const [groups, setGroups] = createSignal("");
   const [error, setError] = createSignal("");
@@ -69,13 +88,13 @@ export default function RoutesPage() {
   const setting = (r: Route): Setting => ({
     prefix: r.prefix,
     groups: r.groups,
-    gateway: r.gateway,
+    gateways: r.gateways,
   });
   const routes = () => data()?.routes ?? [];
 
   const add = async (event: SubmitEvent) => {
     event.preventDefault();
-    const route = { prefix: prefix(), groups: list(groups()), gateway: through() || null };
+    const route = { prefix: prefix(), groups: list(groups()), gateways: through() };
     if (await save([...routes().map(setting), route])) {
       setPrefix("");
       setGroups("");
@@ -140,20 +159,26 @@ export default function RoutesPage() {
                         </Show>
                       </td>
                       <td>
-                        <Show
-                          when={route.gateway}
+                        <For
+                          each={route.gateways}
                           fallback={<span class="muted">the server's lighthouse</span>}
                         >
-                          {(id) => (
-                            <>
-                              {gateway(id())?.name ?? <span class="mono">{id()}</span>}
-                              <Show when={devices() && (gateway(id())?.removed ?? true)}>
-                                <div>
-                                  <small class="error">Removed: nobody gets this route.</small>
-                                </div>
+                          {(id, i) => (
+                            <div>
+                              <Show when={i() > 0}>
+                                <span class="muted">or else </span>
                               </Show>
-                            </>
+                              {gateway(id)?.name ?? <span class="mono">{id}</span>}
+                              <Show when={devices() && removed(id)}>
+                                <small class="error"> (removed)</small>
+                              </Show>
+                            </div>
                           )}
+                        </For>
+                        <Show
+                          when={devices() && route.gateways.length > 0 && route.gateways.every(removed)}
+                        >
+                          <small class="error">Nobody gets this route.</small>
                         </Show>
                       </td>
                       <td>
@@ -194,8 +219,8 @@ export default function RoutesPage() {
           <span>Through</span>
           <select
             id="through"
-            value={through()}
-            onChange={(e) => setThrough(e.currentTarget.value)}
+            value={through()[0] ?? ""}
+            onChange={(e) => choose(0, e.currentTarget.value)}
           >
             <option value="">the server's lighthouse</option>
             <For each={gateways()}>{(d) => <option value={d.id}>{d.name}</option>}</For>
@@ -204,6 +229,29 @@ export default function RoutesPage() {
             Who is connected to that network: this server, or one of the machines on Linux.
           </small>
         </label>
+        <Index each={backups()}>
+          {(id, i) => (
+            <label>
+              <span>Or else through</span>
+              <select value={id()} onChange={(e) => choose(i + 1, e.currentTarget.value)}>
+                <option value="">nobody</option>
+                <For each={gateways().filter((d) => d.id === id() || !through().includes(d.id))}>
+                  {(d) => (
+                    <option value={d.id} selected={d.id === id()}>
+                      {d.name}
+                    </option>
+                  )}
+                </For>
+              </select>
+              <Show when={i === 0}>
+                <small>
+                  Devices use it while the one before doesn't respond. Connections through a
+                  gateway break when that changes.
+                </small>
+              </Show>
+            </label>
+          )}
+        </Index>
         <label>
           <span>Groups</span>
           <input

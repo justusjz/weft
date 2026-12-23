@@ -131,22 +131,59 @@ pub struct RouteSetting {
     /// Who gets it: devices in one of them (all, if empty).
     #[serde(default)]
     pub groups: Vec<String>,
-    /// The machine that serves it, by its device ID; without one, the
-    /// replicas' own lighthouses do.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gateway: Option<String>,
+    /// The machines that serve it, by their device IDs, the preferred ones
+    /// first; without any, the replicas' own lighthouses do. A single one
+    /// may be there by itself, as it's written (settings from before there
+    /// were several have that).
+    #[serde(
+        default,
+        rename = "gateway",
+        alias = "gateways",
+        with = "one_or_more",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub gateways: Vec<String>,
+}
+
+/// A list of strings, or a string by itself for a list with one.
+mod one_or_more {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Deserialize)]
+    #[serde(untagged, expecting = "expected a string, or a list of them")]
+    enum OneOrMore {
+        One(String),
+        More(Vec<String>),
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+        // the web interface may send null
+        Ok(match Option::<OneOrMore>::deserialize(d)? {
+            None => Vec::new(),
+            Some(OneOrMore::One(text)) => vec![text],
+            Some(OneOrMore::More(list)) => list,
+        })
+    }
+
+    pub fn serialize<S: Serializer>(list: &[String], s: S) -> Result<S::Ok, S::Error> {
+        match list {
+            [one] => one.serialize(s),
+            list => list.serialize(s),
+        }
+    }
 }
 
 impl RouteSetting {
-    /// The `gateway`'s ID; Err: what's given isn't one.
-    pub fn gateway(&self) -> Result<Option<DeviceId>, String> {
-        let Some(text) = &self.gateway else {
-            return Ok(None);
-        };
-        parse_hex_bytes(text)
-            .and_then(|id| DeviceId::try_from(id.as_slice()).ok())
-            .map(Some)
-            .ok_or_else(|| format!("{text:?} is no device ID"))
+    /// The `gateways`' IDs; Err: one that's given isn't an ID.
+    pub fn gateways(&self) -> Result<Vec<DeviceId>, String> {
+        self.gateways
+            .iter()
+            .map(|text| {
+                parse_hex_bytes(text)
+                    .and_then(|id| DeviceId::try_from(id.as_slice()).ok())
+                    .ok_or_else(|| format!("{text:?} is no device ID"))
+            })
+            .collect()
     }
 }
 
@@ -281,8 +318,8 @@ impl NetworkSettings {
                 Ok(ServedRoute {
                     prefix,
                     groups: r.groups.clone(),
-                    gateway: r
-                        .gateway()
+                    gateways: r
+                        .gateways()
                         .map_err(|e| invalid(format!("routes: {}: {e}", r.prefix)))?,
                 })
             })
@@ -665,6 +702,30 @@ pub fn local_options(file: &ConfigFile) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One gateway is written as before there were several, and lists work.
+    #[test]
+    fn routes_have_one_or_more_gateways() {
+        let gateways = |json: &str| {
+            let route: RouteSetting = serde_json::from_str(json).unwrap();
+            let written = serde_json::to_string(&route).unwrap();
+            assert_eq!(
+                serde_json::from_str::<RouteSetting>(&written).unwrap(),
+                route
+            );
+            (route.gateways, written)
+        };
+        let (none, written) = gateways(r#"{"prefix":"10.1.0.0/16","gateway":null}"#);
+        assert!(none.is_empty() && !written.contains("gateway"));
+        let (one, written) = gateways(r#"{"prefix":"10.1.0.0/16","gateway":"ab"}"#);
+        assert_eq!(one, ["ab"]);
+        assert!(written.ends_with(r#""gateway":"ab"}"#), "{written}");
+        let (two, _) = gateways(r#"{"prefix":"10.1.0.0/16","gateways":["ab","cd"]}"#);
+        assert_eq!(two, ["ab", "cd"]);
+        let toml: RouteSetting =
+            toml::from_str("prefix = \"10.1.0.0/16\"\ngateway = [\"ab\", \"cd\"]").unwrap();
+        assert_eq!(toml.gateways, two);
+    }
 
     #[test]
     fn the_zone_is_internal_unless_set() {

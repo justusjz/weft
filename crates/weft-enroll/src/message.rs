@@ -50,6 +50,8 @@ pub const MAX_ADDRESSES: usize = 8;
 pub const MAX_HOSTS: usize = 64;
 /// Routes in a bundle at most.
 pub const MAX_ROUTES: usize = 32;
+/// Gateways of a route at most, the first one included.
+pub const MAX_GATEWAYS: usize = 8;
 /// The longest zone name in `dns` (checked further by `zones::validate`).
 const MAX_ZONE_LEN: usize = 253;
 pub const MAX_ENDPOINTS: usize = 8;
@@ -764,12 +766,37 @@ pub fn decode_rules(bytes: &[u8]) -> Option<Vec<Rule>> {
 
 /// A network behind a gateway (a node that serves it), as a node's
 /// `[[routes]]` entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Route {
     /// No host bits set.
     pub prefix: Prefix,
     /// The gateway's overlay address (its certificate's first).
     pub via: Ipv6Addr,
+    /// The gateways to use while that one doesn't work, in this order.
+    pub backups: Vec<Ipv6Addr>,
+}
+
+impl Route {
+    /// All its gateways, the preferred ones first.
+    pub fn gateways(&self) -> impl Iterator<Item = Ipv6Addr> {
+        std::iter::once(self.via).chain(self.backups.iter().copied())
+    }
+
+    /// The gateways, as text.
+    pub fn through(&self) -> String {
+        let list: Vec<String> = self
+            .gateways()
+            .map(|g| g.to_canonical().to_string())
+            .collect();
+        list.join(", then ")
+    }
+
+    /// Whether there are too many gateways, or one twice.
+    fn has_bad_gateways(&self) -> bool {
+        let gateways: Vec<Ipv6Addr> = self.gateways().collect();
+        gateways.len() > MAX_GATEWAYS
+            || (1..gateways.len()).any(|i| gateways[..i].contains(&gateways[i]))
+    }
 }
 
 impl Network {
@@ -1131,10 +1158,17 @@ fn encode_bundle(bundle: &Bundle, issuer: &Fingerprint) -> Vec<u8> {
             }
             if !n.routes.is_empty() {
                 let routes = n.routes.iter().map(|r| {
-                    Value::map([
+                    let mut fields = vec![
                         ("prefix", r.prefix.to_wire().to_vec().into()),
                         ("via", r.via.octets().to_vec().into()),
-                    ])
+                    ];
+                    // apart from `via`: devices from before there were
+                    // several use that one, and ignore these
+                    if !r.backups.is_empty() {
+                        let backups = r.backups.iter().map(|b| b.octets().to_vec().into());
+                        fields.push(("backups", Value::Array(backups.collect())));
+                    }
+                    Value::map(fields)
                 });
                 fields.push(("routes", Value::Array(routes.collect())));
             }
@@ -1305,10 +1339,12 @@ fn decode_network(f: &Fields) -> Option<Network> {
         let prefix = Prefix::from_wire(r.get("prefix")?.as_bytes()?)?;
         // a network, not a host in it
         (prefix.network() == prefix).then_some(())?;
-        Some(Route {
+        let route = Route {
             prefix,
             via: address(r.get("via")?)?,
-        })
+            backups: list(&r, "backups", MAX_GATEWAYS - 1, address)?,
+        };
+        (!route.has_bad_gateways()).then_some(route)
     })?;
     let segments = list(f, "segments", MAX_SEGMENTS, |v| {
         let s = v.fields()?;
@@ -1950,16 +1986,27 @@ mod tests {
             Route {
                 prefix: "192.168.1.0/24".parse().unwrap(),
                 via: "fd00::1".parse().unwrap(),
+                backups: Vec::new(),
             },
             Route {
                 prefix: "2001:db8:1::/48".parse().unwrap(),
                 via: "fd00::1".parse().unwrap(),
+                backups: vec!["fd00::2".parse().unwrap(), "fd00::3".parse().unwrap()],
             },
         ];
         b.network.as_mut().unwrap().routes = routes.clone();
         let issued = SignedBundle::issue(b.clone(), &ca_key).unwrap();
         let decoded = SignedBundle::decode(issued.as_bytes()).unwrap();
         assert_eq!(decoded.bundle().network.as_ref().unwrap().routes, routes);
+        // no gateway twice, nor too many
+        for backups in [vec![1], vec![2, 2], (2..10).collect()] {
+            let mut b = b.clone();
+            b.network.as_mut().unwrap().routes[0].backups = backups
+                .into_iter()
+                .map(|n: u16| Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, n))
+                .collect();
+            assert!(SignedBundle::issue(b, &ca_key).is_err());
+        }
         // a host in a network isn't a route: such a bundle is malformed,
         // and isn't issued
         b.network.as_mut().unwrap().routes[0].prefix =
