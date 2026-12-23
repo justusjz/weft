@@ -1,0 +1,58 @@
+# As deny.toml in the main project, for the desktop app: its GUI brings a
+# few more permissive licenses.
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-freebsd",
+]
+all-features = true
+
+[advisories]
+# RustSec advisories fail the check: vulnerabilities, and (stricter than
+# cargo-deny's defaults, which only look at direct dependencies, or only
+# warn) unsound and unmaintained crates anywhere in the graph, and yanked
+# versions. An exception needs an entry here, with a reason.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Permissive licenses only; a dependency under any other fails the check.
+allow = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "0BSD",
+    "Unicode-3.0",
+    "BSL-1.0",
+    "Unlicense",
+    "Zlib",
+    # Mozilla's list of certificate authorities, as data
+    "CDLA-Permissive-2.0",
+    # the fonts in egui, for symbols
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+]
+confidence-threshold = 0.8
+
+[bans]
+# duplicate versions only cost build time and binary size
+multiple-versions = "warn"
+# a wildcard version would take whatever the registry offers
+wildcards = "deny"
+
+[sources]
+# crates.io only: no other registries, no git dependencies
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

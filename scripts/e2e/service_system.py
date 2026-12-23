@@ -51,6 +51,9 @@ def fail(what):
         print(e)
     if WINDOWS:
         print(run("sc.exe", "queryex", "WeftService", ok=False))
+    if service:
+        # and its networks with it; else whoever reads our output waits
+        service.terminate()
     print(f"FAIL: {what}")
     sys.exit(1)
 
