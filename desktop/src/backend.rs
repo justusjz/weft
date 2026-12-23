@@ -35,6 +35,7 @@ impl Demo {
         let route = |prefix: &str, via: &str, state| OfferedRoute {
             prefix: prefix.into(),
             via: via.into(),
+            backups: Vec::new(),
             state,
             public: false,
             reason: None,
