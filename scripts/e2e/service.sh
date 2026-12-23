@@ -17,8 +17,8 @@ if [ "$1" != --inside ]; then
   IMAGE=weft-service-test
   podman build -q -t $IMAGE - >/dev/null 2>&1 <<'IMAGE'
 FROM docker.io/library/fedora:43
-RUN dnf -y -q install --setopt=install_weak_deps=False systemd iproute python3 openssl \
-  dbus-broker polkit && dnf clean all
+RUN dnf -y -q install --setopt=install_weak_deps=False systemd util-linux iproute python3 \
+  openssl dbus-broker polkit && dnf clean all
 RUN useradd -m alice && useradd -m bob
 CMD ["/sbin/init"]
 IMAGE
