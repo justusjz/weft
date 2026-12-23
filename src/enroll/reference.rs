@@ -55,7 +55,10 @@ pub const DEFAULT_ADMIN: &str = if cfg!(windows) {
 const DATABASE_FILE: &str = "server.db";
 /// Sign-ins in progress at the OIDC provider: at most this many, each for
 /// at most this long (seconds).
-const MAX_SIGN_INS: usize = 1024;
+const MAX_SIGN_INS: usize = 8192;
+/// Sign-ins in progress for one client's enrollments at most (see
+/// `client_network`), so that it can't take all of them either.
+const MAX_SIGN_INS_PER_CLIENT: usize = 64;
 /// Sign-ins in progress for one enrollment at most (each visit of its
 /// page starts one): one pending enrollment can't take all of them.
 const MAX_SIGN_INS_PER_ENROLLMENT: usize = 8;
@@ -483,6 +486,9 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
                     server.note(now, text)?;
                     server.require_reauth(&user, now)?;
                 }
+                if matches!(outcome, users::Outcome::Allowed { .. }) {
+                    server.apply_groups(&user, now)?;
+                }
             }
             recv(stops) -> name => {
                 log::info!(signal = name.unwrap_or("?"); "the enrollment server is stopping");
@@ -854,17 +860,19 @@ fn handle_sign_in(server: &mut Server<Users>, job: SignInJob, now: u64) -> Box<d
             verifier,
             reply,
         } => {
-            let begun = if !matches!(server.pending_info(&enrollment, now), Ok(Some(_))) {
-                Ok(Begun::Unknown)
-            } else {
-                server.transaction(|_, tx| {
-                    let (all, for_it) = tx.count_sign_ins(before, &enrollment)?;
-                    if all >= MAX_SIGN_INS || for_it >= MAX_SIGN_INS_PER_ENROLLMENT {
+            let begun = match server.pending_info(&enrollment, now) {
+                Ok(Some(info)) => server.transaction(|_, tx| {
+                    let (all, for_it, from) = tx.count_sign_ins(before, &enrollment, info.ip)?;
+                    if all >= MAX_SIGN_INS
+                        || for_it >= MAX_SIGN_INS_PER_ENROLLMENT
+                        || from >= MAX_SIGN_INS_PER_CLIENT
+                    {
                         return Ok(Begun::Busy);
                     }
                     tx.put_sign_in(&state, &enrollment, &verifier, now)?;
                     Ok(Begun::Started)
-                })
+                }),
+                _ => Ok(Begun::Unknown),
             };
             let begun = begun.unwrap_or_else(|e| {
                 log::error!(error:% = e; "enrollment server: a sign-in failed");
@@ -900,6 +908,7 @@ fn handle_sign_in(server: &mut Server<Users>, job: SignInJob, now: u64) -> Box<d
                     server.transaction(|users, tx| {
                         users.signed_in(tx, &user, refresh.clone(), now)
                     })?;
+                    server.apply_groups(&user.id, now)?;
                     Ok((code, info))
                 });
             Box::new(move || {

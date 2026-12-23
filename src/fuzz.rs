@@ -79,7 +79,7 @@ pub fn flow(data: &[u8]) {
 /// at most.
 #[cfg(feature = "server")]
 pub fn http(data: &[u8]) {
-    use crate::enroll::http::{Response, exchange};
+    use crate::enroll::http::{Clients, Response, exchange};
     use std::{io, sync::Mutex};
     let Some((&first, data)) = data.split_first() else {
         return;
@@ -115,7 +115,9 @@ pub fn http(data: &[u8]) {
     };
     let peer = "192.0.2.1".parse().unwrap();
     let requests = Mutex::new(Vec::new());
-    let result = exchange(&mut stream, peer, first & 1 == 1, &|request| {
+    let clients = Clients::default();
+    let forwarded = (first & 1 == 1).then_some(&clients);
+    let result = exchange(&mut stream, peer, forwarded, &|request| {
         requests.lock().unwrap().push(request);
         Response::text(200, "ok")
     });

@@ -29,7 +29,7 @@ use crate::{
     enroll::{
         message::{Notice, SignedBundle, decode_rules, encode_rules},
         seal::Sealer,
-        server::{DeviceId, Grant, User},
+        server::{DeviceId, Grant, User, client_network},
     },
     util::{cbor::Value, prefix::Prefix},
 };
@@ -219,9 +219,41 @@ pub struct Store {
 impl Store {
     /// The database at `path` (created if it's not there), migrated to the
     /// current schema.
+    ///
+    /// A new one is for us alone (users' addresses, sealed secrets and
+    /// sessions are in there), wherever it is; SQLite gives its other files
+    /// the same permissions.
     pub fn open(path: &Path) -> Result<Store> {
-        let conn = Connection::open(path)
-            .map_err(|e| StoreError::new(format!("{}: {e}", path.display())))?;
+        let failed =
+            |e: &dyn std::fmt::Display| StoreError::new(format!("{}: {e}", path.display()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(path)
+                .map_err(|e| failed(&e))?;
+            let mode = file
+                .metadata()
+                .map_err(|e| failed(&e))?
+                .permissions()
+                .mode();
+            // in a directory of ours, the usual case, nobody gets to it
+            let reachable = path
+                .parent()
+                .and_then(|dir| std::fs::metadata(dir).ok())
+                .is_none_or(|dir| dir.permissions().mode() & 0o001 != 0);
+            if mode & 0o007 != 0 && reachable {
+                log::warn!(
+                    path:% = path.display();
+                    "others may read the database (users' addresses, the audit log): chmod o-rwx"
+                );
+            }
+        }
+        let conn = Connection::open(path).map_err(|e| failed(&e))?;
         // WAL: readers don't wait for writers; FULL: a commit is on disk
         // before an answer goes out (see `Server`)
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -987,22 +1019,21 @@ impl Transaction for Tx<'_> {
         )? > 0)
     }
 
-    /// Pending enrollments of new devices: all, and from `ip`.
+    /// Pending enrollments of new devices: all, and from `ip`'s client.
     fn count_new_pending(&self, ip: Option<IpAddr>) -> Result<(usize, usize)> {
         let all: i64 = self.0.query_row(
             "SELECT count(*) FROM pending WHERE device IS NULL",
             [],
             |row| row.get(0),
         )?;
-        let from: i64 = match ip {
+        let from = match ip {
             None => 0,
-            Some(ip) => self.0.query_row(
-                "SELECT count(*) FROM pending WHERE device IS NULL AND ip = ?1",
-                [ip.to_string()],
-                |row| row.get(0),
+            Some(ip) => self.count_client(
+                "SELECT ip FROM pending WHERE device IS NULL AND ip IS NOT NULL",
+                ip,
             )?,
         };
-        Ok((all as usize, from as usize))
+        Ok((all as usize, from))
     }
 
     /// Forget pending enrollments started before `started`, and nonces
@@ -1159,9 +1190,15 @@ impl Tx<'_> {
 
     // sign-ins at the OIDC provider in progress
 
-    /// Drop those started before `before`; then how many there are, and
-    /// how many for `enrollment`.
-    pub fn count_sign_ins(&self, before: u64, enrollment: &[u8]) -> Result<(usize, usize)> {
+    /// Drop those started before `before`; then how many there are, how
+    /// many for `enrollment`, and how many for enrollments from `ip`'s
+    /// client (0 if None).
+    pub fn count_sign_ins(
+        &self,
+        before: u64,
+        enrollment: &[u8],
+        ip: Option<IpAddr>,
+    ) -> Result<(usize, usize, usize)> {
         self.0.execute(
             "DELETE FROM oidc_sign_ins WHERE started < ?1",
             [int(before)],
@@ -1174,7 +1211,29 @@ impl Tx<'_> {
             [enrollment],
             |row| row.get(0),
         )?;
-        Ok((all as usize, for_it as usize))
+        let from = match ip {
+            None => 0,
+            Some(ip) => self.count_client(
+                "SELECT pending.ip FROM oidc_sign_ins
+                 JOIN pending ON pending.id = oidc_sign_ins.enrollment
+                 WHERE pending.ip IS NOT NULL",
+                ip,
+            )?,
+        };
+        Ok((all as usize, for_it as usize, from))
+    }
+
+    /// How many of the addresses `query` gives are `ip`'s client's.
+    fn count_client(&self, query: &str, ip: IpAddr) -> Result<usize> {
+        let client = client_network(ip);
+        let mut statement = self.0.prepare(query)?;
+        let mut rows = statement.query([])?;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            let ip = row.get::<_, String>(0)?.parse::<IpAddr>().ok();
+            count += usize::from(ip.map(client_network) == Some(client));
+        }
+        Ok(count)
     }
 
     pub fn put_sign_in(
@@ -1365,6 +1424,15 @@ impl Tx<'_> {
             > 0)
     }
 
+    /// Forget the ceremonies started before `before`.
+    pub fn clean_passkey_ceremonies(&self, before: u64) -> Result<()> {
+        self.0.execute(
+            "DELETE FROM passkey_ceremonies WHERE started < ?1",
+            [int(before)],
+        )?;
+        Ok(())
+    }
+
     pub fn put_passkey_ceremony(
         &self,
         id: &[u8],
@@ -1455,6 +1523,55 @@ mod tests {
             Store::open(&path).unwrap()
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_database_is_ours_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("weft-store-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("server.db")).unwrap();
+        for file in std::fs::read_dir(&dir).unwrap() {
+            let file = file.unwrap();
+            let mode = file.metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{:?}", file.file_name());
+        }
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sign_ins_count_by_client() {
+        use crate::weft_enroll::{sign::SigningKey, storage::Kind};
+        let pending = |ip| Pending {
+            kind: Kind::New {
+                name: "n".into(),
+                platform: "linux".into(),
+            },
+            key: SigningKey::generate().public_key().clone(),
+            started: 100,
+            ip,
+            sign_in: None,
+            tries: 0,
+        };
+        let mut store = Store::memory();
+        let tx = store.begin().unwrap();
+        let ip = |text: &str| Some(text.parse::<IpAddr>().unwrap());
+        for (id, from) in [
+            (b"a", ip("2001:db8::1")),
+            (b"b", ip("2001:db8::2")),
+            (b"c", ip("192.0.2.1")),
+            (b"d", None),
+        ] {
+            tx.put_pending(id, &pending(from)).unwrap();
+            tx.put_sign_in(&format!("{id:?}"), id, "v", 100).unwrap();
+        }
+        let count = |ip| tx.count_sign_ins(50, b"a", ip).unwrap();
+        assert_eq!(count(ip("2001:db8::ffff")), (4, 1, 2));
+        assert_eq!(count(ip("::ffff:192.0.2.1")), (4, 1, 1));
+        assert_eq!(count(None), (4, 1, 0));
     }
 
     #[test]

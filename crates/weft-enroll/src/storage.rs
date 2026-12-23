@@ -26,7 +26,7 @@ use super::{
     cert::Certificate,
     message::{Notice, Rule, SignedBundle},
     prefix::Prefix,
-    server::{DeviceId, Grant, User},
+    server::{DeviceId, Grant, User, client_network},
     sign::{Fingerprint, PublicKey},
 };
 
@@ -338,7 +338,7 @@ pub trait Transaction {
     /// Whether `key` has a pending enrollment.
     fn has_pending(&self, key: &PublicKey) -> Result<bool>;
     /// How many pending enrollments are for new devices (`Kind::New`):
-    /// all, and those from `ip` (0 if None).
+    /// all, and those from `ip`'s client (see `client_network`; 0 if None).
     fn count_new_pending(&self, ip: Option<IpAddr>) -> Result<(usize, usize)>;
 
     // nonces, by key and nonce
@@ -664,7 +664,12 @@ impl Transaction for MemoryTx<'_> {
             };
             let from = match ip {
                 None => 0,
-                Some(ip) => new().filter(|p| p.ip == Some(ip)).count(),
+                Some(ip) => {
+                    let client = client_network(ip);
+                    new()
+                        .filter(|p| p.ip.map(client_network) == Some(client))
+                        .count()
+                }
             };
             (new().count(), from)
         })
@@ -959,6 +964,17 @@ pub fn conformance<S: Storage>(mut open: impl FnMut() -> S) {
     );
     assert_eq!(tx.count_new_pending(Some(ip)).unwrap(), (2, 1));
     assert_eq!(tx.count_new_pending(None).unwrap(), (2, 0));
+    // an IPv6 client has a whole /64
+    let v6 = |text: &str| Some(text.parse::<IpAddr>().unwrap());
+    tx.put_pending(b"p4", &new(&key1, 105, v6("2001:db8:0:1::1")))
+        .unwrap();
+    for (ip, count) in [
+        ("2001:db8:0:1:ffff::2", 1),
+        ("2001:db8:0:2::1", 0),
+        ("::ffff:192.0.2.77", 0),
+    ] {
+        assert_eq!(tx.count_new_pending(v6(ip)).unwrap(), (3, count), "{ip}");
+    }
     assert!(tx.has_pending(&key2).unwrap());
     tx.delete_pending_of(&key1).unwrap();
     assert!(!tx.has_pending(&key1).unwrap());

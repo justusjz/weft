@@ -24,6 +24,7 @@ use serde_json::Value;
 use ureq::Agent;
 use zeroize::Zeroizing;
 
+use crate::weft_enroll::text::escaped;
 use crate::{
     enroll::{
         message::{percent_decode, percent_encode, valid_https},
@@ -370,17 +371,24 @@ impl Provider {
                 );
             }
         }
+        // it's in the audit log, notices and pages: one line, as shown
+        let shown = |text: &String| -> Option<String> {
+            let text: String = text.chars().filter(|&c| !escaped(c)).take(128).collect();
+            Some(text.trim().to_owned()).filter(|t| !t.is_empty())
+        };
         Ok(User {
             id: info.sub.clone(),
             // what devices are named after: an address the user may type
             // in themselves at some providers only when nothing better
             display: info
                 .email
-                .clone()
+                .as_ref()
                 .filter(|_| info.email_verified)
-                .or_else(|| info.name.clone())
-                .or_else(|| info.email.clone())
-                .unwrap_or_else(|| info.sub.clone()),
+                .and_then(shown)
+                .or_else(|| info.name.as_ref().and_then(shown))
+                .or_else(|| info.email.as_ref().and_then(shown))
+                .or_else(|| shown(&info.sub))
+                .unwrap_or_else(|| "?".into()),
             groups: info
                 .groups
                 .iter()

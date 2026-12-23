@@ -901,12 +901,19 @@ fn set_sign_in(
         };
         let mut oidc = oidc.clone();
         if let Some(config) = &mut oidc {
-            // the stored secret, unless there's a new one
+            // the stored secret, unless there's a new one; not for another
+            // issuer, which would get to see it
             if config.client_secret.is_none() {
-                config.client_secret = network.oidc.as_ref().and_then(|o| o.client_secret.clone());
+                config.client_secret = network
+                    .oidc
+                    .as_ref()
+                    .filter(|o| o.issuer == config.issuer)
+                    .and_then(|o| o.client_secret.clone());
             }
             if config.client_secret.is_none() {
-                return Ok(Err("the client secret is missing".to_owned()));
+                return Ok(Err(
+                    "the client secret is missing (another issuer needs it again)".to_owned(),
+                ));
             }
             // users are the provider's: another one's could have the same IDs
             if let Some(stored) = tx.meta("oidc_issuer")?
@@ -1958,18 +1965,32 @@ mod tests {
         assert!(on["oidc"].get("client_secret").is_none());
         assert!(on["invite"].as_str().unwrap().starts_with("weft://enroll?"));
         assert!(!on["invite"].as_str().unwrap().contains("code="));
-        // the secret kept when none is sent; another issuer, without users
+        // the secret kept when none is sent, but not for another issuer
+        let secret = |store: &mut Store| {
+            let tx = store.begin().unwrap();
+            let (network, _, _) = settings::load(&tx).unwrap().unwrap();
+            network.oidc.unwrap().client_secret
+        };
+        for (issuer, status) in [
+            ("https://idp.example.com/", 200),
+            ("https://other.example.com", 409),
+        ] {
+            let answer = post(&mut store, "sign-in", config(issuer, ""));
+            assert_eq!(answer.status, status, "{issuer}");
+            assert_eq!(secret(&mut store).as_deref(), Some("s3cret"));
+        }
+        // another issuer, without users
         let ok = post(
             &mut store,
             "sign-in",
-            config("https://other.example.com", ""),
+            config("https://other.example.com", "other"),
         );
         assert_eq!(ok.status, 200, "{}", String::from_utf8_lossy(&ok.body));
         {
             let tx = store.begin().unwrap();
             let (network, _, _) = settings::load(&tx).unwrap().unwrap();
             let oidc = network.oidc.unwrap();
-            assert_eq!(oidc.client_secret.as_deref(), Some("s3cret"));
+            assert_eq!(oidc.client_secret.as_deref(), Some("other"));
             assert_eq!(
                 tx.meta("oidc_issuer").unwrap().unwrap(),
                 b"https://other.example.com"

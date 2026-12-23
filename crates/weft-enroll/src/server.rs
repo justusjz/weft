@@ -45,7 +45,8 @@ const NONCE_LIFETIME: u64 = 2 * MAX_CLOCK_SKEW;
 /// How long a pending enrollment lasts.
 const PENDING_LIFETIME: u64 = 30 * 60;
 /// Pending enrollments of new devices at most (Enroll needs no account,
-/// only a fresh key), and from one address: beyond, the answer is `busy`.
+/// only a fresh key), and from one client (see `client_network`): beyond,
+/// the answer is `busy`.
 const MAX_PENDING: usize = 4096;
 const MAX_PENDING_PER_IP: usize = 64;
 /// Nonces remembered per key at most (within `NONCE_LIFETIME`): beyond,
@@ -341,6 +342,16 @@ pub struct Grant {
     pub machine: bool,
     /// Unix seconds.
     pub expires: u64,
+}
+
+/// What counts as one client in limits for each: an IPv4 address, or the
+/// /64 network of an IPv6 one, whose addresses are all at the disposal of
+/// whoever has one of them.
+pub fn client_network(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => Ipv6Addr::from_bits(v6.to_bits() & (u128::MAX << 64)).into(),
+        v4 => v4,
+    }
 }
 
 /// Where a request came from.
@@ -786,6 +797,14 @@ where
     /// their devices, now, not only on those that ask while it does.
     pub fn require_reauth(&mut self, user: &str, now: u64) -> Result<()> {
         self.op(|op| op.require_reauth(user, now))
+    }
+
+    /// The directory asked about `user` again, or they signed in: each of
+    /// their devices gets the groups they have now, also those that don't
+    /// ask (a device that keeps away from the server would otherwise keep
+    /// its certificate with the old ones until it expires).
+    pub fn apply_groups(&mut self, user: &str, now: u64) -> Result<()> {
+        self.op(|op| op.apply_groups(user, now))
     }
 
     /// The first of `addresses` that's taken (see `taken`), if any.
@@ -1595,10 +1614,10 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
                     return Ok(Answer::error(ErrorCode::Expired));
                 }
                 device.reauth = false;
-                device.groups = user.groups;
                 device.dirty = true;
                 let name = device.name.clone();
                 self.tx.put_device(&id, &device)?;
+                self.update_groups(id, &mut device, user.groups, ctx.now)?;
                 self.log(
                     ctx.now,
                     format!("{} signed in again for {name}", user.display),
@@ -1742,16 +1761,7 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         };
         match self.directory.check(self.tx, &user)? {
             Check::Allowed { groups } if !device.reauth => {
-                if device.groups != groups {
-                    let text = format!(
-                        "{}'s groups changed at the provider: {} instead of {}",
-                        device.name,
-                        list(&groups),
-                        list(&device.groups)
-                    );
-                    self.change_groups(id, device, groups, ctx.now)?;
-                    self.log(ctx.now, text)?;
-                }
+                self.update_groups(id, device, groups, ctx.now)?;
                 Ok(None)
             }
             Check::Allowed { .. } => Ok(Some(Answer::Reauth {
@@ -1764,6 +1774,39 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
                 }))
             }
         }
+    }
+
+    /// The device's user has `groups` now: a new certificate, and an end to
+    /// the current one, if the device has others.
+    fn update_groups(
+        &mut self,
+        id: DeviceId,
+        device: &mut Device,
+        groups: Vec<String>,
+        now: u64,
+    ) -> Result<()> {
+        if device.groups == groups {
+            return Ok(());
+        }
+        let text = format!(
+            "{}'s groups changed at the provider: {} instead of {}",
+            device.name,
+            list(&groups),
+            list(&device.groups)
+        );
+        self.change_groups(id, device, groups, now)?;
+        self.log(now, text)
+    }
+
+    /// See `Server::apply_groups`.
+    fn apply_groups(&mut self, user: &str, now: u64) -> Result<()> {
+        let Check::Allowed { groups } = self.directory.check(self.tx, user)? else {
+            return Ok(());
+        };
+        for (id, mut device) in self.tx.user_devices(user)? {
+            self.update_groups(id, &mut device, groups.clone(), now)?;
+        }
+        Ok(())
     }
 
     fn require_reauth(&mut self, user: &str, now: u64) -> Result<()> {
@@ -4761,6 +4804,68 @@ mod tests {
             send(&mut server, &key, Some(&new_key), renew, 205),
             Answer::Ok { .. }
         ));
+    }
+
+    /// A device whose user lost groups gets a certificate without them, and
+    /// its old one ends: when its user signs in again, and when the
+    /// directory says so while the device keeps away.
+    #[test]
+    fn lost_groups_end_certificates() {
+        // signing in again
+        let (mut server, _) = server();
+        server.settings.poll_interval = 60;
+        let key = SigningKey::generate();
+        enroll(&mut server, &key, "alice");
+        let Answer::Pending { enrollment, .. } = send(&mut server, &key, None, Body::Reauth, 200)
+        else {
+            panic!()
+        };
+        let fewer = User {
+            groups: vec![],
+            ..user("alice")
+        };
+        let code = server.signed_in(&enrollment, fewer, 201).unwrap();
+        let collect = Body::Collect {
+            enrollment,
+            code: Some(code),
+        };
+        assert!(matches!(
+            send(&mut server, &key, None, collect, 202),
+            Answer::Ok { .. }
+        ));
+        let blocked = |server: &mut TestServer, now| -> Vec<crate::sign::Fingerprint> {
+            let list = server.blocklist(now).unwrap();
+            let keys = list.iter().map(|b| match b.what {
+                Blocked::Key(key) | Blocked::Certificate(key) => key,
+            });
+            keys.collect()
+        };
+        let old = key.public_key().fingerprint();
+        let interval = 60;
+        assert!(!blocked(&mut server, 202).contains(&old));
+        assert!(blocked(&mut server, 203 + interval).contains(&old));
+
+        // the directory
+        let (mut server, _) = self::server();
+        server.settings.poll_interval = 60;
+        let key = SigningKey::generate();
+        enroll(&mut server, &key, "alice");
+        let old = key.public_key().fingerprint();
+        server.apply_groups("alice", 200).unwrap();
+        assert!(!blocked(&mut server, 201 + interval).contains(&old));
+        // it has other groups than the directory says
+        server.with_tx(|tx| {
+            let (id, mut device) = tx.user_devices("alice")?.remove(0);
+            device.groups = vec!["admins".into()];
+            tx.put_device(&id, &device)
+        });
+        server.apply_groups("bob", 300).unwrap();
+        assert!(!blocked(&mut server, 301 + interval).contains(&old));
+        server.apply_groups("alice", 300).unwrap();
+        assert!(blocked(&mut server, 301 + interval).contains(&old));
+        // once: asking again doesn't put it off
+        server.apply_groups("alice", 300 + interval).unwrap();
+        assert!(blocked(&mut server, 301 + interval).contains(&old));
     }
 
     /// Signing in again is per device: signing in for anything else

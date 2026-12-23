@@ -85,6 +85,8 @@ fn put_ceremony(
     let id = ceremony_id();
     db.tx(|tx| {
         let started = now.saturating_sub(CEREMONY_LIFETIME);
+        // anyone can start one: only those of the last minutes are kept
+        tx.clean_passkey_ceremonies(started)?;
         if tx.count_passkey_ceremonies(started, name.is_some())? >= MAX_CEREMONIES {
             return Ok(Err(api_error(
                 429,
