@@ -557,6 +557,7 @@ pub fn process_tun_message_to(
         let sides = Sides {
             ours: addressing,
             theirs: &tunnel.sources(),
+            peer: tunnel.addresses(),
         };
         let verdict = if multicast {
             // never answered with a rejection: it went to every member
@@ -882,8 +883,17 @@ fn send_via(
         );
         sent += len;
         if let (Some((r, peer)), Some(rc)) = (relay, relay_counter) {
-            seal_for_relay(r, FORWARD, peer, slot, len, rc + i as u64);
-            relayed += hop.datagram_len(len);
+            // (the last one may be smaller than its slot)
+            let datagram_len = hop.datagram_len(len);
+            seal_for_relay(
+                r,
+                FORWARD,
+                peer,
+                &mut slot[..datagram_len],
+                len,
+                rc + i as u64,
+            );
+            relayed += datagram_len;
         }
     }
     tunnel.count_sent(sent);
@@ -1633,6 +1643,51 @@ mod tests {
             })
         });
         (relay_end, relay_dst)
+    }
+
+    /// The relay tunnel's path limit can change while a packet is being
+    /// wrapped (it roams, say): its lengths stay the same.
+    #[test]
+    fn a_relays_path_limit_changes_meanwhile() {
+        let s = setup();
+        let (relay_end, relay_dst) = relay_peer(&s);
+        for (before, after) in [(1412, None), (1420, Some(1300)), (1300, Some(1412))] {
+            let relay = |limit| {
+                s.table
+                    .with_overlay(&RELAY, |t| t.set_path_limit(&relay_dst.into(), limit))
+                    .unwrap();
+            };
+            relay(Some(before));
+            let endpoint = Endpoint::Relay {
+                relay: RELAY,
+                peer: PEER,
+            };
+            // around where the padding stops at the limit
+            for inner_len in 1200..=before - crate::dataplane::relay::RELAY_HEADER_LEN {
+                relay(Some(before));
+                let mut datagram = with_hop(&s.table, endpoint, |hop| {
+                    let Hop::Relay {
+                        relay: tunnel,
+                        peer,
+                        ..
+                    } = hop
+                    else {
+                        panic!()
+                    };
+                    let mut slot = vec![0xee; hop.datagram_len(inner_len)];
+                    relay(after);
+                    assert_eq!(hop.datagram_len(inner_len), slot.len());
+                    let counter = tunnel.reserve_counters(1).unwrap();
+                    seal_for_relay(tunnel, FORWARD, peer, &mut slot, inner_len, counter);
+                    slot
+                })
+                .unwrap();
+                let payload = relay_end.open(&mut datagram).unwrap();
+                // (also checks that the padding is zeros)
+                let (_, inner) = crate::dataplane::relay::parse_payload(payload).unwrap();
+                assert_eq!(inner.len(), inner_len);
+            }
+        }
     }
 
     #[test]

@@ -359,12 +359,6 @@ impl DataTunnel {
         self.max_payload
     }
 
-    /// The padded length of a payload of `len` bytes sent directly through
-    /// this tunnel (e.g. relayed datagrams wrapped for a relay).
-    pub fn padded_len(&self, len: usize) -> usize {
-        padded_len(len, self.payload_cap())
-    }
-
     /// Set the largest payload for the path to `endpoint` (`None`: unknown),
     /// if the tunnel's endpoint is still on that path.
     pub fn set_path_limit(&self, endpoint: &Endpoint, limit: Option<usize>) {
@@ -1030,7 +1024,7 @@ mod tests {
         a.set_path_limit(&here, Some(9000));
         assert_eq!(a.payload_cap(), 1400 - TAG_LEN);
         a.set_path_limit(&here, Some(1200));
-        assert_eq!(a.padded_len(1190), 1200);
+        assert_eq!(padded_len(1190, a.payload_cap()), 1200);
         // the same path from another local address keeps it, another
         // path doesn't
         let Endpoint::Udp(udp) = here else {

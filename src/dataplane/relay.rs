@@ -21,7 +21,7 @@ use crate::dataplane::{
     firewall::TICKS_PER_SECOND,
     pipeline::Output,
     table::TunnelTable,
-    tunnel::{DataTunnel, HEADER_LEN, is_zero},
+    tunnel::{DataTunnel, HEADER_LEN, is_zero, padded_len},
     tx::{MAX_GSO_BYTES, SEND_HEADER_LEN, disable_gso, write_send_header},
 };
 
@@ -56,10 +56,13 @@ pub fn parse_payload(payload: &mut [u8]) -> Option<(Ipv6Addr, &mut [u8])> {
 }
 
 /// The length of the datagram that carries an inner datagram of
-/// `inner_len` bytes through `relay`: with the relay header and the outer
-/// padding.
-pub fn wrapped_len(relay: &DataTunnel, inner_len: usize) -> usize {
-    HEADER_LEN + relay.padded_len(RELAY_HEADER_LEN + inner_len) + TAG_LEN
+/// `inner_len` bytes through a relay: with the relay header and the outer
+/// padding, up to `relay_cap`. That's the relay tunnel's `payload_cap`, read
+/// once for everything about a packet: it can change at any time (the tunnel
+/// roams, or path MTU discovery finds something), and lengths from before and
+/// after don't fit together.
+fn wrapped_len(relay_cap: usize, inner_len: usize) -> usize {
+    HEADER_LEN + padded_len(RELAY_HEADER_LEN + inner_len, relay_cap) + TAG_LEN
 }
 
 /// Relay connections expire after this long without a datagram.
@@ -234,6 +237,9 @@ pub enum Hop<'a> {
     /// Wrapped into the tunnel to a relay, at `dst`, for `peer`.
     Relay {
         relay: &'a DataTunnel,
+        /// The relay tunnel's `payload_cap`, when the hop was resolved (see
+        /// `wrapped_len`).
+        relay_cap: usize,
         dst: Direct,
         peer: Ipv6Addr,
     },
@@ -254,9 +260,9 @@ impl Hop<'_> {
     pub fn payload_cap(&self, tunnel: &DataTunnel) -> usize {
         match self {
             Hop::Direct(_) => tunnel.payload_cap(),
-            Hop::Relay { relay, .. } => tunnel
-                .payload_cap()
-                .min(relay.payload_cap().saturating_sub(OVERHEAD)),
+            Hop::Relay { relay_cap, .. } => {
+                tunnel.payload_cap().min(relay_cap.saturating_sub(OVERHEAD))
+            }
         }
     }
 
@@ -265,7 +271,7 @@ impl Hop<'_> {
     pub fn datagram_len(&self, inner_len: usize) -> usize {
         match self {
             Hop::Direct(_) => inner_len,
-            Hop::Relay { relay, .. } => wrapped_len(relay, inner_len),
+            Hop::Relay { relay_cap, .. } => wrapped_len(*relay_cap, inner_len),
         }
     }
 
@@ -289,6 +295,7 @@ pub fn with_hop<R>(table: &TunnelTable, endpoint: Endpoint, f: impl FnOnce(Hop) 
                 let dst = tunnel.endpoint().direct()?;
                 Some(f(Hop::Relay {
                     relay: tunnel,
+                    relay_cap: tunnel.payload_cap(),
                     dst,
                     peer,
                 }))
@@ -297,26 +304,26 @@ pub fn with_hop<R>(table: &TunnelTable, endpoint: Endpoint, f: impl FnOnce(Hop) 
     }
 }
 
-/// Wrap an inner datagram of `inner_len` bytes, already at `slot[PREFIX..]`,
+/// Wrap an inner datagram of `inner_len` bytes, already at `datagram[PREFIX..]`,
 /// for the relay: fill in the relay header and the padding, and seal it
 /// with `counter` (one of the relay tunnel's, reserved by the caller).
-/// `slot` must hold `wrapped_len(relay, inner_len)` bytes.
+/// `datagram` is all that's sent: `Hop::datagram_len(inner_len)` bytes.
 pub fn seal_for_relay(
     relay: &DataTunnel,
     kind: u8,
     peer: Ipv6Addr,
-    slot: &mut [u8],
+    datagram: &mut [u8],
     inner_len: usize,
     counter: u64,
 ) {
     let len = u16::try_from(inner_len).expect("datagrams are smaller than 64 KiB");
-    slot[HEADER_LEN] = kind;
-    slot[HEADER_LEN + 1..HEADER_LEN + LENGTH_AT].copy_from_slice(&peer.octets());
-    slot[HEADER_LEN + LENGTH_AT..PREFIX].copy_from_slice(&len.to_le_bytes());
-    let datagram_len = wrapped_len(relay, inner_len);
-    slot[PREFIX + inner_len..datagram_len - TAG_LEN].fill(0);
+    datagram[HEADER_LEN] = kind;
+    datagram[HEADER_LEN + 1..HEADER_LEN + LENGTH_AT].copy_from_slice(&peer.octets());
+    datagram[HEADER_LEN + LENGTH_AT..PREFIX].copy_from_slice(&len.to_le_bytes());
+    let tag_at = datagram.len() - TAG_LEN;
+    datagram[PREFIX + inner_len..tag_at].fill(0);
     // the tunnel to a relay is always direct (no chains)
-    relay.seal(counter, &mut slot[..datagram_len], false);
+    relay.seal(counter, datagram, false);
 }
 
 /// Copy `inner` into a new send group in `output`, wrapped into the tunnel
@@ -331,7 +338,7 @@ pub fn push_wrapped(
     inner: &[u8],
     tick: u64,
 ) -> bool {
-    let len = wrapped_len(relay, inner.len());
+    let len = wrapped_len(relay.payload_cap(), inner.len());
     if len > MAX_GSO_BYTES {
         return false;
     }

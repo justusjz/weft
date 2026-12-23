@@ -381,7 +381,7 @@ pub(crate) fn handle_datagram(
         if newest && tunnel.endpoint() != src {
             tunnel.set_endpoint(src);
         }
-        deliver(tunnel, payload, ce, output, gro, ctx);
+        deliver(tunnel, src.is_relayed(), payload, ce, output, gro, ctx);
         Ok(())
     });
     match result {
@@ -397,9 +397,11 @@ pub(crate) fn handle_datagram(
     }
 }
 
-/// Handle an authenticated, decrypted payload.
+/// Handle an authenticated, decrypted payload. `relayed`: its datagram
+/// arrived through a relay.
 fn deliver(
     tunnel: &DataTunnel,
+    relayed: bool,
     payload: &mut [u8],
     ce: bool,
     output: &mut Output,
@@ -413,7 +415,7 @@ fn deliver(
     let first = payload[0];
     match first >> 4 {
         4 | 6 => deliver_ip(tunnel, payload, ce, output, gro, ctx),
-        2 => relay(tunnel, first, payload, ce, output, gro, ctx),
+        2 => relay(tunnel, relayed, first, payload, ce, output, gro, ctx),
         3 => pass_on_fragment(tunnel, payload, ce, output, gro, ctx),
         1 if first == 0x10 => {
             if !tunnel.control_budget(ctx.tick) {
@@ -603,6 +605,7 @@ fn deliver_checked(
     let sides = Sides {
         ours: ctx.addressing,
         theirs: &peer.sources,
+        peer: tunnel.addresses(),
     };
     let rules = &peer.rules;
     let verdict = match multicast {
@@ -811,6 +814,7 @@ fn report_too_big(tunnel: &DataTunnel, target: Ipv6Addr, size: usize, ctx: &mut 
 /// node, unwrap a datagram our relay delivered.
 fn relay(
     tunnel: &DataTunnel,
+    relayed: bool,
     kind: u8,
     payload: &mut [u8],
     ce: bool,
@@ -822,8 +826,11 @@ fn relay(
         ctx.stats.malformed += 1;
         return;
     };
-    // no chains: nothing relayed travels through a relayed tunnel
-    if tunnel.endpoint().is_relayed() {
+    // no chains: nothing relayed travels through a relayed tunnel. What
+    // counts is how this datagram arrived: the endpoint only follows the
+    // newest packet, so a relay could otherwise nest late datagrams of its
+    // own tunnel in each other, and have us recurse for each
+    if relayed || tunnel.endpoint().is_relayed() {
         ctx.stats.relay_dropped += 1;
         return;
     }
@@ -2010,6 +2017,31 @@ mod tests {
         let d = [seal(&s, &forward(&[1; 400]))];
         run(&mut s, endpoint(), &d, None);
         assert_eq!(s.stats.relayed, 1);
+    }
+
+    /// A relay can't nest late datagrams of its own tunnel in each other,
+    /// which would have us recurse for each.
+    #[test]
+    fn relayed_datagrams_dont_nest() {
+        let mut s = setup();
+        s.relay.ours.store(vec![PEER].into());
+        // the innermost has the lowest counter, so none of them is the
+        // newest, which would move the endpoint to the relay
+        let mut datagram = Vec::new();
+        for counter in 0..3 {
+            let payload = match counter {
+                0 => ipv6_packet(PEER, b"hi"),
+                _ => relay_payload(DELIVER, PEER, &datagram),
+            };
+            datagram = vec![0u8; HEADER_LEN];
+            datagram.extend_from_slice(&payload);
+            datagram.extend_from_slice(&[0u8; TAG_LEN]);
+            assert_eq!(s.peer.reserve_counters(1), Some(counter));
+            s.peer.seal(counter, &mut datagram, counter < 2);
+        }
+        run(&mut s, endpoint(), &[datagram], None);
+        assert!(captured(&s).is_empty());
+        assert_eq!(s.stats.relay_dropped, 1);
     }
 
     #[test]

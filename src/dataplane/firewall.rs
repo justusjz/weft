@@ -605,9 +605,18 @@ fn quoted_v4(packet: &[u8], icmp: &[u8]) -> Flow {
 pub struct Sides<'a> {
     pub ours: &'a Addressing,
     pub theirs: &'a PrefixSet,
+    /// The peer's own addresses.
+    pub peer: &'a [IpAddr],
 }
 
 impl Sides<'_> {
+    /// Whether `addr` is on the peer's side. Overlay addresses only if
+    /// they're its own: networks routed through it may cover other peers'
+    /// (e.g. a default route), which it doesn't speak for.
+    fn is_theirs(&self, addr: IpAddr) -> bool {
+        self.theirs.contains(addr) && (!self.ours.in_overlay(addr) || self.peer.contains(&addr))
+    }
+
     /// Fill in `reverse` of an ICMP error with what we know about the
     /// networks on either side: whether the quoted packet went from our
     /// side to the peer's (`inbound`: the error came from the peer) or the
@@ -618,9 +627,9 @@ impl Sides<'_> {
         };
         let reverse = quoted.is_some_and(|(src, dst)| {
             if inbound {
-                self.ours.is_local(src) && self.theirs.contains(dst)
+                self.ours.is_local(src) && self.is_theirs(dst)
             } else {
-                self.theirs.contains(src) && self.ours.is_local(dst)
+                self.is_theirs(src) && self.ours.is_local(dst)
             }
         });
         Flow::IcmpError { reverse, quoted }
@@ -1519,6 +1528,7 @@ mod tests {
                 Prefix::host(PEER),
                 host("10.42.0.2"),
             ]))),
+            peer: &[],
         }
     }
 
@@ -1765,6 +1775,7 @@ mod tests {
                 Prefix::host(IpAddr::from(V4_PEER)),
                 "192.168.1.0/24".parse().unwrap(),
             ]))),
+            peer: &[],
         };
         let error = |src, dst, quoted_src, quoted_dst| {
             let quoted = packet_v4(17, quoted_src, quoted_dst, 0, &ports(4000, 53));
@@ -1817,6 +1828,32 @@ mod tests {
             outbound(&error(ours, host, [10, 9, 9, 9], ours)),
             Verdict::Allow
         );
+    }
+
+    /// A gateway whose route covers the overlay (a default route) can't
+    /// send errors about our packets to other peers.
+    #[test]
+    fn icmp_errors_about_other_peers() {
+        let own: Prefix = "10.42.0.1/24".parse().unwrap();
+        let ours =
+            Addressing::own(PrefixSet::new([Prefix::host(own.addr())])).with_networks(&[own]);
+        let sides = Sides {
+            ours: &ours,
+            theirs: &PrefixSet::new(["0.0.0.0/0".parse().unwrap()]),
+            peer: &[IpAddr::from(V4_PEER)],
+        };
+        let ct = Conntrack::new(100, 100);
+        let rules = PeerRules::default();
+        let about = |dst| {
+            let quoted = packet_v4(17, V4_US, dst, 0, &ports(4000, 53));
+            let mut icmp = vec![3, 4, 0, 0, 0, 0, 5, 0];
+            icmp.extend_from_slice(&quoted);
+            let error = packet_v4(1, V4_PEER, V4_US, 0, &icmp);
+            check_inbound(&error, PEER, &sides, &rules, &ct, 0)
+        };
+        assert_eq!(about(V4_PEER), Verdict::Allow);
+        assert_eq!(about([192, 0, 2, 1]), Verdict::Allow);
+        assert_eq!(about([10, 42, 0, 3]), Verdict::Drop);
     }
 
     #[test]
