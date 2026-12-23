@@ -25,9 +25,19 @@ letfun weft__controlplane__handshake__address(bytes: bitstring) = Some(bytes).
 
 (* The deterministic encoding is injective, and the messages are already
    distinct constructors: encoding is the identity, and decoding a value of
-   the wrong shape fails where the code reads its fields. *)
+   the wrong shape fails where the code reads its fields. Decoding also
+   fails for a Body2 whose psk is neither True() nor False(): in the code,
+   a decoded bool is one of the two (`as_bool()?` rejects anything else),
+   but here every value is a bitstring, and the extracted match on psk
+   would let any other value through all of its arms, past the check that
+   a node that requires the PSK got it. *)
 letfun weft__controlplane__handshake__wire__encode(m: bitstring) = m.
-letfun weft__controlplane__handshake__wire__decode_deterministic(b: bitstring) = b.
+letfun weft__controlplane__handshake__wire__decode_deterministic(b: bitstring) =
+  let weft__controlplane__handshake__Body2__Body2(aead, tunnel_id, ct, cert, psk_used) = b in
+    (if psk_used = True() then b
+     else if psk_used = False() then b
+     else construct_fail())
+  else b.
 letfun weft__controlplane__handshake__message_version(m: bitstring) = nat_1.
 
 (* ----------------------------------------------------------- Signatures *)

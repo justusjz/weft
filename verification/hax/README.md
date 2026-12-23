@@ -100,7 +100,11 @@ PSK (PSK required).
 - One CA, whose certificates bind one address to a public key; the attacker
   gets certificates for its own address only.
 - CBOR is an injective encoding: encoding is the identity on the messages,
-  which are distinct constructors.
+  which are distinct constructors. Decoding rejects a message 2 body whose
+  `psk` isn't `True()` or `False()`, as the code's decoding does: every
+  value being a `bitstring`, an attacker's other value would otherwise
+  match none of the arms of the code's `match` on it, and skip the check
+  of a required PSK.
 - Every suite and AEAD is accepted, and the responder's AEAD is a function
   of the offer (as in Tamarin).
 - One network PSK, which a node sends, accepts or requires according to
