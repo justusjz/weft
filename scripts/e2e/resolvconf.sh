@@ -174,7 +174,8 @@ expect home.internal 10.42.0.2 "to be killed"
 "$BIN" restore-dns | grep -q "nothing to restore" || fail "a running node's settings"
 ours || fail "a running node's settings are gone"
 kill -KILL $HOME_PID; wait $HOME_PID 2>/dev/null || true
-until_true "the node outlives its parent" sh -c '! ip link show | grep -q weft'
+gone() { ! "$BIN" status --config home.toml; }
+until_true "the node outlives its parent" gone
 ours || fail "who restored it?"
 "$BIN" restore-dns | grep -q "^restored" || fail "restore-dns"
 cmp before $CONF || fail "not as before"
@@ -183,6 +184,7 @@ expect www.example.com 192.0.2.1 "without Weft"
 start home; HOME_PID=$!
 expect home.internal 10.42.0.2 "to be killed again"
 kill -KILL $HOME_PID; wait $HOME_PID 2>/dev/null || true
+until_true "the node outlives its parent" gone
 zones home ""
 start home; HOME_PID=$!
 until_true "not restored at the start" cmp before $CONF
