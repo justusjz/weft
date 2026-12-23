@@ -20,10 +20,7 @@ use crossbeam_channel::{Receiver, Sender, after, bounded, never, select};
 use crate::{
     controlplane::hosts::DnsReply,
     dataplane::{resolver::Injector, tun::TunDevice},
-    util::{
-        connector::{Connected, Connector},
-        prefix::Prefix,
-    },
+    util::prefix::Prefix,
 };
 
 mod compose;
@@ -210,10 +207,6 @@ pub struct Own {
     pub servers: Option<Vec<SocketAddr>>,
     /// Others, once the network changed.
     pub new_servers: Receiver<Vec<SocketAddr>>,
-    /// Who opens the TCP connections, and where the answers arrive if
-    /// that's not us.
-    pub connector: Connector,
-    pub connected: Receiver<Connected>,
 }
 
 /// A new upstream: the resolver's side, and the other.
@@ -398,7 +391,7 @@ pub fn run(
     let mut stack = Stack::new(addresses, mtu, u64::from_ne_bytes(seed));
     let mut resolver = Resolver::new(upstream, &zones.forwards, zones.overlay_servers);
     resolver.usual = own.servers.take();
-    let mut tcp = tcp::Pool::new(own.connector);
+    let mut tcp = tcp::Pool::new();
     let overlay_replies = overlay.as_ref().map_or_else(never, |o| o.replies.clone());
     loop {
         let now = Instant::now();
@@ -506,17 +499,6 @@ pub fn run(
                             break;
                         }
                     }
-                }
-            }
-            recv(own.connected) -> connected => {
-                match connected {
-                    Ok(connected) => {
-                        if let Some(failed) = tcp.connected(connected) {
-                            resolver.tcp_reply(&mut stack, failed, Instant::now());
-                        }
-                    }
-                    // nobody will answer anymore
-                    Err(_) => own.connected = never(),
                 }
             }
             recv(own.new_servers) -> servers => {

@@ -68,81 +68,9 @@ pub enum ToNode {
     Stored(Result<(), String>),
     /// Stop (send Close to the peers), and exit.
     Stop,
-    /// The answer to `ToParent::Connect`: on success, the socket comes
-    /// with it, still connecting.
-    Connected {
-        requester: Requester,
-        id: u64,
-        result: Result<(), String>,
-    },
-    /// The answer to `ToParent::Open`: on success, the socket comes with
-    /// it.
-    Opened { id: u64, result: Result<(), String> },
     /// The DNS servers of the system's networks are others now (see
     /// `system_dns`).
     UsualServers(Vec<SocketAddr>),
-}
-
-/// The sockets the gateway proxy asks for (see `ToParent::Open`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SocketKind {
-    /// Connecting (non-blocking).
-    Tcp,
-    /// Connected.
-    Udp,
-    /// An ICMP datagram socket, connected: for pings.
-    Ping,
-}
-
-impl SocketKind {
-    fn name(self) -> &'static str {
-        match self {
-            SocketKind::Tcp => "tcp",
-            SocketKind::Udp => "udp",
-            SocketKind::Ping => "ping",
-        }
-    }
-
-    fn from_value(value: &Value) -> Option<SocketKind> {
-        match value.as_text()? {
-            "tcp" => Some(SocketKind::Tcp),
-            "udp" => Some(SocketKind::Udp),
-            "ping" => Some(SocketKind::Ping),
-            _ => None,
-        }
-    }
-}
-
-/// Who in the node asked for a TCP connection (see `ToParent::Connect`),
-/// so that the answer finds its way back.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Requester {
-    /// The WebSocket thread: a connection to a relay or lighthouse (or the
-    /// proxy in front of them).
-    WebSocket,
-    /// The enrollment thread: a connection to the enrollment server.
-    Enrollment,
-    /// The DNS resolver: a connection to a DNS server.
-    Resolver,
-}
-
-impl Requester {
-    fn name(self) -> &'static str {
-        match self {
-            Requester::WebSocket => "websocket",
-            Requester::Enrollment => "enrollment",
-            Requester::Resolver => "resolver",
-        }
-    }
-
-    fn from_value(value: &Value) -> Option<Requester> {
-        match value.as_text()? {
-            "websocket" => Some(Requester::WebSocket),
-            "enrollment" => Some(Requester::Enrollment),
-            "resolver" => Some(Requester::Resolver),
-            _ => None,
-        }
-    }
 }
 
 /// From the node to the parent.
@@ -162,22 +90,6 @@ pub enum ToParent {
     /// store it, answer with `Stored`, and reload (or stop the node if it
     /// says the device was removed).
     StoreBundle(Vec<u8>),
-    /// Open a TCP connection to `addr`, and answer with `Connected`. The
-    /// node can't connect itself (see `sandbox`); the parent only connects
-    /// to the ports the node may use.
-    Connect {
-        requester: Requester,
-        id: u64,
-        addr: SocketAddr,
-    },
-    /// The gateway proxy's socket `id` (see `node::gateway`) to `addr`, in
-    /// a network the node serves; answer with `Opened`. The parent only
-    /// opens sockets to the networks served with `gateway_proxy`.
-    Open {
-        id: u64,
-        kind: SocketKind,
-        addr: SocketAddr,
-    },
 }
 
 /// What `ToNode::Start` says besides `Loaded`.
@@ -268,29 +180,15 @@ impl Loaded {
     }
 }
 
-/// The TCP ports the node may connect to (see `ToParent::Connect`): its
-/// WebSocket URLs' (or their proxy's), and an enrolled node's enrollment
-/// server's (or the proxy's), and with its resolver, DNS servers'.
-pub fn tcp_ports(config: &Config) -> Vec<u16> {
-    use crate::node::config::HostAddr;
-    let mut ports = config.websocket_ports();
-    if let Some(enrolled) = &config.enrolled {
-        let port = match &config.proxy {
-            Some(HostAddr::Ip(addr)) => Some(addr.port()),
-            Some(HostAddr::Name((_, port))) => Some(*port),
-            Some(HostAddr::WebSocket(url)) => Some(url.port),
-            None => crate::enroll::message::server_host_port(&enrolled.bundle.bundle().server)
-                .map(|(_, port)| port),
-        };
-        ports.extend(port);
-    }
-    if config.runs_resolver() {
-        ports.push(53);
-        ports.extend(config.dns_servers.iter().map(SocketAddr::port));
-    }
-    ports.sort_unstable();
-    ports.dedup();
-    ports
+/// Whether the node opens TCP connections, for which the sandbox lets it
+/// open sockets: to its WebSocket URLs, an enrolled node to its enrollment
+/// server, the resolver to DNS servers, and the gateway proxy (which opens
+/// others too) to the networks it serves.
+pub fn connects(config: &Config) -> bool {
+    config.opens_websockets()
+        || config.enrolled.is_some()
+        || config.runs_resolver()
+        || config.uses_gateway_proxy()
 }
 
 /// A text that may hold a key, wiped when dropped. Decoded right from the
@@ -364,22 +262,6 @@ impl Message for ToNode {
             ToNode::Protect { lock_memory } => {
                 message("protect", [("lock_memory", (*lock_memory).into())])
             }
-            ToNode::Connected {
-                requester,
-                id,
-                result,
-            } => message(
-                "connected",
-                [("requester", requester.name().into()), ("id", (*id).into())]
-                    .into_iter()
-                    .chain(error_field(result)),
-            ),
-            ToNode::Opened { id, result } => message(
-                "opened",
-                [("id", (*id).into())]
-                    .into_iter()
-                    .chain(error_field(result)),
-            ),
             ToNode::UsualServers(servers) => {
                 message("usual_servers", [("servers", addresses(servers))])
             }
@@ -421,21 +303,6 @@ impl Message for ToNode {
                     lock_memory: f.get("lock_memory")?.as_bool()?,
                 }
             }
-            "connected" => {
-                let f = strict(value, &["type", "requester", "id", "error"])?;
-                ToNode::Connected {
-                    requester: Requester::from_value(f.get("requester")?)?,
-                    id: f.get("id")?.as_uint()?,
-                    result: result_from(f)?,
-                }
-            }
-            "opened" => {
-                let f = strict(value, &["type", "id", "error"])?;
-                ToNode::Opened {
-                    id: f.get("id")?.as_uint()?,
-                    result: result_from(f)?,
-                }
-            }
             "usual_servers" => {
                 let f = strict(value, &["type", "servers"])?;
                 ToNode::UsualServers(addresses_from(f.get("servers")?)?)
@@ -455,26 +322,6 @@ impl Message for ToParent {
             ToParent::StoreBundle(bundle) => {
                 message("store_bundle", [("bundle", Value::Bytes(bundle.into()))])
             }
-            ToParent::Connect {
-                requester,
-                id,
-                addr,
-            } => message(
-                "connect",
-                [
-                    ("requester", requester.name().into()),
-                    ("id", (*id).into()),
-                    ("addr", addr.to_string().into()),
-                ],
-            ),
-            ToParent::Open { id, kind, addr } => message(
-                "open",
-                [
-                    ("id", (*id).into()),
-                    ("kind", kind.name().into()),
-                    ("addr", addr.to_string().into()),
-                ],
-            ),
         })
     }
 
@@ -497,22 +344,6 @@ impl Message for ToParent {
             "store_bundle" => {
                 let f = strict(value, &["type", "bundle"])?;
                 ToParent::StoreBundle(f.get("bundle")?.as_bytes()?.to_vec())
-            }
-            "connect" => {
-                let f = strict(value, &["type", "requester", "id", "addr"])?;
-                ToParent::Connect {
-                    requester: Requester::from_value(f.get("requester")?)?,
-                    id: f.get("id")?.as_uint()?,
-                    addr: f.get("addr")?.as_text()?.parse().ok()?,
-                }
-            }
-            "open" => {
-                let f = strict(value, &["type", "id", "kind", "addr"])?;
-                ToParent::Open {
-                    id: f.get("id")?.as_uint()?,
-                    kind: SocketKind::from_value(f.get("kind")?)?,
-                    addr: f.get("addr")?.as_text()?.parse().ok()?,
-                }
             }
             _ => return None,
         })
@@ -783,36 +614,6 @@ mod tests {
             ToParent::ReloadRequest,
             ToParent::Reloaded(Ok(())),
             ToParent::Reloaded(Err("bad".into())),
-            ToParent::Connect {
-                requester: Requester::WebSocket,
-                id: 7,
-                addr: "[2001:db8::1]:443".parse().unwrap(),
-            },
-            ToParent::Connect {
-                requester: Requester::Enrollment,
-                id: u64::MAX,
-                addr: "192.0.2.1:8443".parse().unwrap(),
-            },
-            ToParent::Connect {
-                requester: Requester::Resolver,
-                id: 8,
-                addr: "192.0.2.53:53".parse().unwrap(),
-            },
-            ToParent::Open {
-                id: 9,
-                kind: SocketKind::Tcp,
-                addr: "192.168.1.7:22".parse().unwrap(),
-            },
-            ToParent::Open {
-                id: 10,
-                kind: SocketKind::Ping,
-                addr: "[2001:db8::7]:0".parse().unwrap(),
-            },
-            ToParent::Open {
-                id: 11,
-                kind: SocketKind::Udp,
-                addr: "192.168.1.7:53".parse().unwrap(),
-            },
         ] {
             let bytes = encode(&message).unwrap();
             assert_eq!(decode::<ToParent>(&bytes).unwrap(), message);
@@ -826,24 +627,6 @@ mod tests {
             ToNode::Reloaded(Ok(())),
             ToNode::Reloaded(Err("bad".into())),
             ToNode::Reload(Box::new(loaded())),
-            ToNode::Connected {
-                requester: Requester::WebSocket,
-                id: 7,
-                result: Ok(()),
-            },
-            ToNode::Connected {
-                requester: Requester::Enrollment,
-                id: 8,
-                result: Err("refused".into()),
-            },
-            ToNode::Opened {
-                id: 9,
-                result: Ok(()),
-            },
-            ToNode::Opened {
-                id: 10,
-                result: Err("not served".into()),
-            },
             ToNode::UsualServers(vec!["192.0.2.53:53".parse().unwrap()]),
         ] {
             let bytes = encode(&message).unwrap();

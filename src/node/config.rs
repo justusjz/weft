@@ -1602,37 +1602,20 @@ impl Config {
     /// Whether the node uses WebSocket connections: it accepts them, or
     /// may open them to URLs in `[hosts]`.
     pub fn uses_websocket(&self) -> bool {
-        self.websocket_listen.is_some() || !self.websocket_ports().is_empty()
+        self.websocket_listen.is_some() || self.opens_websockets()
     }
 
-    /// The TCP ports the node may connect to for WebSocket connections
-    /// (for the sandbox): the proxy's, or else the URLs'. None if the node
-    /// never opens any.
+    /// Whether the node may open WebSocket connections (through the `proxy`,
+    /// if there's one).
+    pub fn opens_websockets(&self) -> bool {
+        let is_url = |e: &HostAddr| matches!(e, HostAddr::WebSocket(_));
+        self.websocket != WebSocketMode::Never && self.hosts.values().flatten().any(is_url)
+    }
+
     /// The `proxy` setting as a URL, for the enrollment client (see
     /// `enroll::https::Proxy`).
     pub fn enrollment_proxy(&self) -> crate::enroll::https::Proxy {
         crate::enroll::https::Proxy::Configured(self.proxy.as_ref().map(|p| format!("http://{p}")))
-    }
-
-    pub fn websocket_ports(&self) -> Vec<u16> {
-        let urls = self.hosts.values().flatten().filter_map(|e| match e {
-            HostAddr::WebSocket(url) => Some(url.port),
-            _ => None,
-        });
-        let mut ports: Vec<u16> = urls.collect();
-        if self.websocket == WebSocketMode::Never || ports.is_empty() {
-            return Vec::new();
-        }
-        if let Some(proxy) = &self.proxy {
-            ports = vec![match proxy {
-                HostAddr::Ip(addr) => addr.port(),
-                HostAddr::Name((_, port)) => *port,
-                HostAddr::WebSocket(url) => url.port,
-            }];
-        }
-        ports.sort_unstable();
-        ports.dedup();
-        ports
     }
 
     /// Whether `[hosts]` (or the proxy) has host names, which need the DNS
@@ -2019,19 +2002,19 @@ ca = ["ca.crt"]
         assert!(c.has_host_names());
         let url = &c.hosts().websockets[&"fd00::1".parse::<Ipv6Addr>().unwrap()];
         assert_eq!(url.to_string(), "wss://lh.example.org/weft");
-        assert_eq!(c.websocket_ports(), [443]);
+        assert!(c.opens_websockets());
         assert!(c.uses_websocket());
         // nothing to connect to, or never
         assert!(!parse("", "").unwrap().uses_websocket());
         let c = parse("websocket = \"never\"", ", \"wss://lh.example.org/weft\"").unwrap();
-        assert!(c.websocket_ports().is_empty() && !c.uses_websocket());
+        assert!(!c.opens_websockets() && !c.uses_websocket());
         // through the proxy only
         let c = parse(
             "proxy = \"http://proxy.example.org:3128/\"",
             ", \"ws://lh.example.org:8080/\"",
         )
         .unwrap();
-        assert_eq!(c.websocket_ports(), [3128]);
+        assert!(c.opens_websockets());
         // an address needs no DNS
         assert!(
             !parse("", ", \"wss://203.0.113.10/weft\"")

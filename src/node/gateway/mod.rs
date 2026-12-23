@@ -18,10 +18,8 @@
 //! like packets from TUN (`Injector`): the firewall's connection tracking
 //! lets them back.
 //!
-//! The node can't open sockets itself in its sandbox: the parent opens them
-//! (see `privsep`), only to the served networks, and sends them back; the
-//! answers come in on `Answers`. Without the sandbox, `direct` opens them
-//! right away.
+//! Sockets only go to the served networks, and never to the machine itself
+//! or its link (see `open`).
 
 mod packet;
 mod tcp;
@@ -30,25 +28,32 @@ mod udp;
 use std::{
     collections::VecDeque,
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket},
+    net::{IpAddr, SocketAddr},
     os::fd::OwnedFd,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
-use crossbeam_channel::{Receiver, Sender, TrySendError};
+use crossbeam_channel::Receiver;
 
 use crate::{
-    dataplane::{resolver::Injector, stream::Doorbell},
+    dataplane::{addressing::Addressing, resolver::Injector, stream::Doorbell},
     sys::stream::{PollEntry, entry, wait},
-    util::stop::Stop,
+    util::{prefix::PrefixSet, stop::Stop},
 };
 
 use crate::node::resolver::stack::allow_fragments;
 use packet::Parsed;
 
-/// The kinds of sockets the proxy asks for.
-pub use crate::node::privsep::SocketKind as Kind;
+/// The kinds of sockets the proxy opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// Connecting (non-blocking).
+    Tcp,
+    /// Connected.
+    Udp,
+    /// An ICMP datagram socket, connected: for pings.
+    Ping,
+}
 
 /// The smallest MTU IPv6 allows.
 const IPV6_MIN_MTU: u16 = 1280;
@@ -56,55 +61,27 @@ const IPV6_MIN_MTU: u16 = 1280;
 /// The most sockets the proxy holds at once.
 pub const MAX_SOCKETS: usize = tcp::MAX_CONNECTIONS + udp::MAX_FLOWS;
 
-/// How the proxy asks for socket `id` of a kind, connected (or for TCP,
-/// connecting) to an address: the answer comes back through `Answers`.
-pub type Open = Arc<dyn Fn(u64, Kind, SocketAddr) -> io::Result<()> + Send + Sync>;
-
-/// Answers on their way to the proxy at most: more are dropped (and with
-/// them, their sockets).
-const ANSWERS: usize = 1024;
-
-/// Where the answers to the proxy's requests go, and its doorbell to wake
-/// it for them.
-#[derive(Clone)]
-pub struct Answers {
-    tx: Sender<(u64, io::Result<OwnedFd>)>,
-    doorbell: Arc<Doorbell>,
-}
-
-impl Answers {
-    /// The answers' channel, waking the thread behind `doorbell`.
-    pub fn new(doorbell: Arc<Doorbell>) -> (Answers, Receiver<(u64, io::Result<OwnedFd>)>) {
-        let (tx, rx) = crossbeam_channel::bounded(ANSWERS);
-        (Answers { tx, doorbell }, rx)
-    }
-
-    pub fn send(&self, id: u64, socket: io::Result<OwnedFd>) {
-        match self.tx.try_send((id, socket)) {
-            Ok(()) => self.doorbell.ring(),
-            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {}
-        }
-    }
-}
-
-/// Opening sockets ourselves, without the sandbox.
-pub fn direct(answers: Answers) -> Open {
-    Arc::new(move |id, kind, addr| {
-        answers.send(id, open(kind, addr));
-        Ok(())
-    })
-}
+/// How the proxies get their sockets: `open`, for the networks served now.
+type Open<'a> = &'a dyn Fn(Kind, SocketAddr) -> io::Result<OwnedFd>;
 
 /// A non-blocking socket of `kind`, connected (TCP: connecting) to `addr`.
 /// TCP connections get keepalives, so that dead ones end.
-/// Refuses the machine itself and link-local addresses, whatever networks
-/// are served (see `beyond_reach`).
-pub fn open(kind: Kind, addr: SocketAddr) -> io::Result<OwnedFd> {
-    if beyond_reach(addr.ip()) {
-        return Err(io::Error::new(
+/// Refuses what isn't a single host in a `served` network (the firewall
+/// let in only packets to those, but a reload may have changed them), and
+/// the machine itself and link-local addresses, whatever networks are
+/// served (see `beyond_reach`).
+fn open(kind: Kind, addr: SocketAddr, served: &PrefixSet) -> io::Result<OwnedFd> {
+    let refused = |why| {
+        Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("{} is out of the proxy's reach", addr.ip()),
-        ));
+            format!("{} {why}", addr.ip()),
+        ))
+    };
+    if !served.contains_unicast(addr.ip()) {
+        return refused("isn't served");
+    }
+    if beyond_reach(addr.ip()) {
+        return refused("is out of the proxy's reach");
     }
     unchecked(kind, addr)
 }
@@ -119,21 +96,17 @@ fn unchecked(kind: Kind, addr: SocketAddr) -> io::Result<OwnedFd> {
         Kind::Ping if addr.is_ipv4() => (Type::DGRAM, Protocol::ICMPV4),
         Kind::Ping => (Type::DGRAM, Protocol::ICMPV6),
     };
-    let socket = Socket::new(domain, kind, Some(protocol)).map_err(|e| {
-        // the reason in the message: it may reach the node as text only
-        // (from the parent, see privsep)
-        match protocol {
-            Protocol::ICMPV4 | Protocol::ICMPV6 if e.kind() == io::ErrorKind::PermissionDenied => {
-                io::Error::new(
-                    e.kind(),
-                    format!(
-                        "{e}: pings aren't allowed for this group: allow them in \
+    let socket = Socket::new(domain, kind, Some(protocol)).map_err(|e| match protocol {
+        Protocol::ICMPV4 | Protocol::ICMPV6 if e.kind() == io::ErrorKind::PermissionDenied => {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "{e}: pings aren't allowed for this group: allow them in \
                          net.ipv4.ping_group_range (e.g. \"0 2147483647\")"
-                    ),
-                )
-            }
-            _ => e,
+                ),
+            )
         }
+        _ => e,
     })?;
     socket.set_nonblocking(true)?;
     if kind == Type::STREAM {
@@ -170,40 +143,18 @@ fn beyond_reach(ip: IpAddr) -> bool {
 /// those from themselves (a local route), so a UDP socket "connected" to
 /// it (which sends nothing) gets it as its own address.
 fn own(ip: IpAddr) -> bool {
-    let any: SocketAddr = match ip {
-        IpAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
-        IpAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
-    };
-    let Ok(probe) = UdpSocket::bind(any) else {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let addr = SocketAddr::new(ip, 9);
+    // not bound first: the sandbox doesn't allow `bind`
+    let Ok(probe) = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP)) else {
         // can't tell: better not
         return true;
     };
     // unreachable: not ours (and the real connection fails the same way)
-    probe.connect((ip, 9)).is_ok() && probe.local_addr().is_ok_and(|a| a.ip() == ip)
-}
-
-/// A socket we asked for, and then have.
-enum Upstream<S> {
-    Asked(u64),
-    Open(S),
-}
-
-impl<S> Upstream<S> {
-    fn socket(&self) -> Option<&S> {
-        match self {
-            Upstream::Open(socket) => Some(socket),
-            Upstream::Asked(_) => None,
-        }
-    }
-}
-
-/// The sockets of answers, by their kind.
-fn tcp_stream(fd: OwnedFd) -> TcpStream {
-    TcpStream::from(fd)
-}
-
-fn datagram_socket(fd: OwnedFd) -> UdpSocket {
-    UdpSocket::from(fd)
+    probe.connect(&addr.into()).is_ok()
+        && probe
+            .local_addr()
+            .is_ok_and(|a| a.as_socket().is_some_and(|a| a.ip() == ip))
 }
 
 /// How long the thread sleeps at most while it has flows: it looks at
@@ -212,32 +163,18 @@ const TICK: Duration = Duration::from_secs(1);
 /// Packets per batch into the send path at most (one work item).
 const BATCH: usize = 32;
 
-/// Ids for the requests, never reused, so that a late answer can't find
-/// another flow.
-#[derive(Default)]
-struct Ids(u64);
-
-impl Ids {
-    fn next(&mut self) -> u64 {
-        self.0 += 1;
-        self.0
-    }
-}
-
 /// Run the proxy until `stop`: packets come in on `packets` (the receive
-/// path rings `doorbell`), answers to `open` on `answers`, and what goes
-/// back to the peers into `injector`, for a device with `mtu`.
-#[allow(clippy::too_many_arguments)]
+/// path rings `doorbell`), and what goes back to the peers into `injector`,
+/// for a device with `mtu`. Sockets go to the networks `addressing` serves.
 pub fn run(
     packets: Receiver<Vec<u8>>,
     doorbell: &Doorbell,
-    open: Open,
-    answers: Receiver<(u64, io::Result<OwnedFd>)>,
+    addressing: &Addressing,
     mut injector: Injector,
     mtu: u16,
     stop: &Stop,
 ) {
-    let mut ids = Ids::default();
+    let open = |kind, addr| open(kind, addr, &addressing.served());
     let mut seed = [0; 8];
     // only for TCP's initial sequence numbers
     let _ = aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut seed);
@@ -263,41 +200,12 @@ pub fn run(
                     if syn.is_some() {
                         packet::clamp_mss(&mut packet, IPV6_MIN_MTU);
                     }
-                    if let Some((id, to)) = tcp.input(packet, syn, &mut ids, now)
-                        && let Err(e) = open(id, Kind::Tcp, to)
-                    {
-                        unavailable(&e);
-                        tcp.failed(id);
-                    }
+                    tcp.input(packet, syn, &open, now);
                 }
-                Some(Parsed::Udp(datagram)) => {
-                    let asked = udp.input(&datagram, &mut ids, now);
-                    if let Some((id, to)) = asked
-                        && let Err(e) = open(id, Kind::Udp, to)
-                    {
-                        unavailable(&e);
-                        udp.failed(id);
-                    }
-                }
-                Some(Parsed::Echo(echo)) => {
-                    let asked = udp.echo(&echo, &mut ids, now);
-                    if let Some((id, to)) = asked
-                        && let Err(e) = open(id, Kind::Ping, to)
-                    {
-                        unavailable(&e);
-                        udp.failed(id);
-                    }
-                }
+                Some(Parsed::Udp(datagram)) => udp.input(&datagram, &open, now),
+                Some(Parsed::Echo(echo)) => udp.echo(&echo, &open, now),
                 None => {}
             }
-        }
-        for (id, socket) in answers.try_iter() {
-            // whichever has it
-            let socket = match tcp.opened(id, socket) {
-                Some(socket) => socket,
-                None => continue,
-            };
-            udp.opened(id, socket, now);
         }
 
         tcp.poll(now, &mut output);
@@ -316,7 +224,7 @@ pub fn run(
         if stop.is_stopped() {
             return;
         }
-        if !packets.is_empty() || !answers.is_empty() {
+        if !packets.is_empty() {
             doorbell.awake();
             continue;
         }
@@ -354,17 +262,8 @@ pub fn run(
     }
 }
 
-/// Log (once in a while) that sockets can't be asked for at all.
-fn unavailable(e: &io::Error) {
-    crate::limited!(
-        log::Level::Warn,
-        error:% = e;
-        "the gateway proxy can't ask for sockets"
-    );
-}
-
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::node::resolver::stack::Packets;
     use smoltcp::{
@@ -373,7 +272,7 @@ mod tests {
         wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address},
     };
     use std::io::{Read, Write};
-    use std::net::IpAddr;
+    use std::net::UdpSocket;
 
     const PEER: Ipv4Address = Ipv4Address::new(10, 42, 0, 2);
 
@@ -400,8 +299,34 @@ mod tests {
         udp.ready(&ready[tcp_len..], Instant::now(), output);
     }
 
+    /// In the sandbox (see its tests): the proxy's sockets, to a TCP server
+    /// at `tcp`, to `udp`, and one with all checks.
+    pub fn open_in_the_sandbox(tcp: SocketAddr, udp: &UdpSocket) {
+        let stream = std::net::TcpStream::from(unchecked(Kind::Tcp, tcp).unwrap());
+        let mut entries = [entry(&stream, false, true)];
+        wait(&mut entries, Duration::from_secs(5)).unwrap();
+        assert!(matches!(stream.take_error(), Ok(None)));
+        let to = udp.local_addr().unwrap();
+        let socket = UdpSocket::from(unchecked(Kind::Udp, to).unwrap());
+        socket.send(b"hello").unwrap();
+        let mut buf = [0; 16];
+        let (n, from) = udp.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"hello");
+        assert_eq!(socket.local_addr().unwrap(), from);
+        // the system may not allow pings, or have no route or no IPv6: only
+        // the sandbox would kill us
+        let everything = PrefixSet::new(["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()]);
+        for ip in ["192.0.2.1", "2001:db8::1"] {
+            for kind in [Kind::Tcp, Kind::Udp, Kind::Ping] {
+                let _ = open(kind, SocketAddr::new(ip.parse().unwrap(), 9), &everything);
+            }
+        }
+    }
+
     #[test]
     fn never_reaches_the_machine_itself() {
+        // whatever is served
+        let everything = PrefixSet::new(["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()]);
         for ip in [
             "127.0.0.1",
             "127.1.2.3",
@@ -413,7 +338,7 @@ mod tests {
             "fe80::1",
         ] {
             let addr = SocketAddr::new(ip.parse().unwrap(), 80);
-            let e = open(Kind::Tcp, addr).unwrap_err();
+            let e = open(Kind::Tcp, addr, &everything).unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{ip}");
         }
         // its own addresses, whichever it has: the one it'd send from
@@ -422,6 +347,34 @@ mod tests {
             let mine = probe.local_addr().unwrap().ip();
             assert!(beyond_reach(mine), "{mine}");
             assert!(!beyond_reach("192.0.2.1".parse().unwrap()));
+        }
+    }
+
+    #[test]
+    fn reaches_single_hosts_in_served_networks_only() {
+        let served = PrefixSet::new(["192.0.2.0/24".parse().unwrap()]);
+        // a UDP socket connects without asking the network: only a system
+        // without any route there refuses it
+        let result = open(Kind::Udp, "192.0.2.1:9".parse().unwrap(), &served);
+        assert!(
+            !matches!(&result, Err(e) if e.kind() == io::ErrorKind::PermissionDenied),
+            "{result:?}"
+        );
+        let everything = PrefixSet::new(["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()]);
+        for (ip, served) in [
+            ("10.0.0.1", &served),
+            ("2001:db8::1", &served),
+            ("192.0.2.255", &served),
+            ("224.0.0.1", &everything),
+            ("255.255.255.255", &everything),
+            ("ff02::1", &everything),
+            ("192.0.2.1", &PrefixSet::default()),
+        ] {
+            let addr = SocketAddr::new(ip.parse().unwrap(), 53);
+            for kind in [Kind::Tcp, Kind::Udp, Kind::Ping] {
+                let e = open(kind, addr, served).unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{ip}");
+            }
         }
     }
 
@@ -456,7 +409,6 @@ mod tests {
         socket.connect(iface.context(), to, 40000).unwrap();
         let handle = sockets.add(socket);
 
-        let mut ids = Ids::default();
         let mut proxy = tcp::Proxy::new(1400, 1);
         let mut udp = udp::Proxy::new(1400);
         let mut output = VecDeque::new();
@@ -488,10 +440,7 @@ mod tests {
                 let Some(packet::Parsed::Tcp(syn)) = packet::parse(&packet) else {
                     panic!("not TCP");
                 };
-                if let Some((id, to)) = proxy.input(packet, syn, &mut ids, Instant::now()) {
-                    assert_eq!(to, SocketAddr::from(([127, 0, 0, 1], port)));
-                    assert!(proxy.opened(id, unchecked(Kind::Tcp, to)).is_none());
-                }
+                proxy.input(packet, syn, &unchecked, Instant::now());
             }
             wait_and_ready(&mut proxy, &mut udp, &mut output);
             proxy.poll(Instant::now(), &mut output);
@@ -506,7 +455,7 @@ mod tests {
                 let Some(packet::Parsed::Tcp(syn)) = packet::parse(&packet) else {
                     panic!("not TCP");
                 };
-                proxy.input(packet, syn, &mut ids, Instant::now());
+                proxy.input(packet, syn, &unchecked, Instant::now());
             }
             proxy.poll(Instant::now(), &mut output);
             device.input.extend(output.drain(..));
@@ -529,15 +478,13 @@ mod tests {
         let from: SocketAddr = "10.42.0.2:40000".parse().unwrap();
         let to: SocketAddr = SocketAddr::from(([127, 0, 0, 1], port));
         let syn = tcp_segment(from, to, 0x02);
-        let mut ids = Ids::default();
         let mut proxy = tcp::Proxy::new(1400, 1);
         let mut udp = udp::Proxy::new(1400);
         let mut output = VecDeque::new();
         let Some(packet::Parsed::Tcp(parsed)) = packet::parse(&syn) else {
             panic!("not TCP");
         };
-        let (id, _) = proxy.input(syn, parsed, &mut ids, Instant::now()).unwrap();
-        assert!(proxy.opened(id, unchecked(Kind::Tcp, to)).is_none());
+        proxy.input(syn, parsed, &unchecked, Instant::now());
         let mut reset = false;
         for _ in 0..200 {
             wait_and_ready(&mut proxy, &mut udp, &mut output);
@@ -553,6 +500,29 @@ mod tests {
         }
         assert!(reset);
         assert_eq!(proxy.connections(), 0);
+    }
+
+    #[test]
+    fn tcp_without_a_socket_resets_the_peer() {
+        let from: SocketAddr = "10.42.0.2:40000".parse().unwrap();
+        let to: SocketAddr = "192.0.2.1:80".parse().unwrap();
+        let syn = tcp_segment(from, to, 0x02);
+        let Some(packet::Parsed::Tcp(parsed)) = packet::parse(&syn) else {
+            panic!("not TCP");
+        };
+        let mut proxy = tcp::Proxy::new(1400, 1);
+        let none = PrefixSet::default();
+        proxy.input(syn, parsed, &|k, a| open(k, a, &none), Instant::now());
+        assert_eq!(proxy.connections(), 0);
+        let mut output = VecDeque::new();
+        proxy.poll(Instant::now(), &mut output);
+        let packet = output.pop_front().unwrap();
+        let ip = smoltcp::wire::Ipv4Packet::new_checked(&packet).unwrap();
+        assert!(
+            smoltcp::wire::TcpPacket::new_checked(ip.payload())
+                .unwrap()
+                .rst()
+        );
     }
 
     /// A TCP segment with `flags` and no data.
@@ -582,7 +552,6 @@ mod tests {
         let server = UdpSocket::bind("127.0.0.1:0").unwrap();
         let to = server.local_addr().unwrap();
         let from: SocketAddr = "10.42.0.2:5000".parse().unwrap();
-        let mut ids = Ids::default();
         let mut tcp = tcp::Proxy::new(1400, 1);
         let mut proxy = udp::Proxy::new(1400);
         let mut output = VecDeque::new();
@@ -591,11 +560,13 @@ mod tests {
             to,
             payload: b"query",
         };
-        let (id, addr) = proxy.input(&datagram, &mut ids, Instant::now()).unwrap();
-        assert_eq!(addr, to);
-        // a second one waits for the socket too
-        assert!(proxy.input(&datagram, &mut ids, Instant::now()).is_none());
-        proxy.opened(id, unchecked(Kind::Udp, to), Instant::now());
+        // the second one uses the first one's socket
+        proxy.input(&datagram, &unchecked, Instant::now());
+        proxy.input(
+            &datagram,
+            &|_, _| panic!("a second socket for a flow"),
+            Instant::now(),
+        );
         let mut buf = [0; 64];
         for _ in 0..2 {
             let (n, back) = server.recv_from(&mut buf).unwrap();
@@ -622,28 +593,33 @@ mod tests {
 
     #[test]
     fn udp_flows_have_limits() {
-        let mut ids = Ids::default();
         let mut proxy = udp::Proxy::new(1400);
         let to: SocketAddr = "192.168.1.7:53".parse().unwrap();
-        let mut asked = 0;
+        let opened = std::cell::Cell::new(0);
+        let open = |_, _| {
+            opened.set(opened.get() + 1);
+            unchecked(Kind::Udp, "127.0.0.1:9".parse().unwrap())
+        };
         for port in 0..udp::PER_PEER as u16 + 10 {
             let datagram = packet::Datagram {
                 from: SocketAddr::from(([10, 42, 0, 2], 1000 + port)),
                 to,
                 payload: b"",
             };
-            asked += usize::from(proxy.input(&datagram, &mut ids, Instant::now()).is_some());
+            proxy.input(&datagram, &open, Instant::now());
         }
-        assert_eq!(asked, udp::PER_PEER);
+        assert_eq!(opened.get(), udp::PER_PEER);
         // another peer still may
         let datagram = packet::Datagram {
             from: "10.42.0.3:1000".parse().unwrap(),
             to,
             payload: b"",
         };
-        assert!(proxy.input(&datagram, &mut ids, Instant::now()).is_some());
+        proxy.input(&datagram, &open, Instant::now());
+        assert_eq!(opened.get(), udp::PER_PEER + 1);
         // idle flows end
         proxy.poll(Instant::now() + Duration::from_secs(61));
-        assert!(proxy.input(&datagram, &mut ids, Instant::now()).is_some());
+        proxy.input(&datagram, &open, Instant::now());
+        assert_eq!(opened.get(), udp::PER_PEER + 2);
     }
 }

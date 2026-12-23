@@ -384,12 +384,9 @@ fn run_node(config_path: &Path) -> io::Result<()> {
                             }
                         },
                     };
-                    if let Err(e) = agent::run(
-                        agent,
-                        Https::with_proxy(&roots, None, &proxy),
-                        store,
-                        &commands,
-                    ) {
+                    if let Err(e) =
+                        agent::run(agent, Https::with_proxy(&roots, &proxy), store, &commands)
+                    {
                         log::error!(error:% = e; "enrollment failed");
                     }
                 })
@@ -420,7 +417,7 @@ fn wait_for_certificate(config: &Config) -> io::Result<bool> {
     log::warn!("{}", crate::node::WAITING);
     let enrolled = config.enrolled.as_ref().expect("enrolled, to wait");
     let agent = Agent::new(enrolled)?;
-    let https = Https::with_proxy(&https::system_roots()?, None, &config.enrollment_proxy());
+    let https = Https::with_proxy(&https::system_roots()?, &config.enrollment_proxy());
     let mut signals = Signals::new()?;
     let api = sys::api::Listener::bind(&config.local_api)?;
     let (signals_handle, api_handle) = (signals.handle(), api.handle());

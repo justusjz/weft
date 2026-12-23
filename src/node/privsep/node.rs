@@ -5,11 +5,11 @@
 //! the parent for reloads, and applies the configurations the parent
 //! sends, until the parent tells it to stop (or goes away).
 
-use std::{io, sync::Arc, thread, time::Duration};
+use std::{io, thread, time::Duration};
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 
-use super::{Link, Loaded, MAX_TO_NODE, Requester, Secret, Start, ToNode, ToParent};
+use super::{Link, Loaded, MAX_TO_NODE, Secret, Start, ToNode, ToParent};
 use crate::{
     controlplane::sign::SigningKey,
     enroll::{
@@ -29,7 +29,6 @@ use crate::{
         self,
         channel::{self, Channel, OwnedHandle},
     },
-    util::connector::Connected,
 };
 
 /// How long the local API waits for the parent's answer to a reload
@@ -47,8 +46,7 @@ pub fn run() -> io::Result<()> {
 }
 
 fn run_node() -> io::Result<()> {
-    // shared with the threads that ask the parent for connections
-    let link = Arc::new(Link::new(Channel::from_stdio()?));
+    let link = Link::new(Channel::from_stdio()?);
     sys::signals::leave_to_parent()?;
     // started as /proc/self/exe: called "exe" otherwise
     #[cfg(target_os = "linux")]
@@ -108,24 +106,13 @@ fn run_node() -> io::Result<()> {
     // root certificates, read before the sandbox, and looks up its name
     // itself
     let agent = config.enrolled.as_ref().map(Agent::new).transpose()?;
-    let (https, enrollment_answers) = match agent {
-        Some(_) => {
-            let (https, answers) = enrollment_client(
-                &link,
-                crate::node::enrollment_lookup(&config, &loaded.system),
-                &config.enrollment_proxy(),
-            )?;
-            (Some(https), answers)
-        }
-        None => (None, None),
-    };
+    let https = agent
+        .is_some()
+        .then(|| enrollment_client(&config, &loaded))
+        .transpose()?;
     let (sandbox, lock_memory) = (config.sandbox, config.lock_memory);
-    // TCP: connections the parent opens for us, or accepted ones
-    // and the gateway proxy's connections, also opened by the parent
-    let tcp =
-        !super::tcp_ports(&config).is_empty() || websocket.is_some() || config.uses_gateway_proxy();
-    #[allow(unused_mut)]
-    let mut prepared = Prepared::with_sockets(
+    let tcp = super::connects(&config) || websocket.is_some();
+    let prepared = Prepared::with_sockets(
         config,
         &loaded.system,
         Tun::Given {
@@ -138,18 +125,6 @@ fn run_node() -> io::Result<()> {
         websocket,
     )?;
     drop(loaded);
-    #[cfg(unix)]
-    prepared.set_connector(crate::util::connector::Connector::Broker(ask_parent(
-        &link,
-        Requester::WebSocket,
-    )));
-    #[cfg(unix)]
-    prepared.set_resolver_connector(crate::util::connector::Connector::Broker(ask_parent(
-        &link,
-        Requester::Resolver,
-    )));
-    #[cfg(target_os = "linux")]
-    prepared.set_gateway_open(ask_parent_open(&link));
     // before any thread starts, so that they all inherit it
     enter_sandbox(sandbox, lock_memory, tcp)?;
     let node = prepared.start()?;
@@ -196,15 +171,7 @@ fn run_node() -> io::Result<()> {
             .and_then(|_| {
                 thread::Builder::new()
                     .name("parent".into())
-                    .spawn_scoped(scope, move || {
-                        serve(
-                            link,
-                            node,
-                            &answers_tx,
-                            &stored_tx,
-                            enrollment_answers.as_ref(),
-                        )
-                    })
+                    .spawn_scoped(scope, move || serve(link, node, &answers_tx, &stored_tx))
             })
             .and_then(|_| match agent.zip(https) {
                 Some((agent, https)) => thread::Builder::new()
@@ -227,67 +194,18 @@ fn run_node() -> io::Result<()> {
     })
 }
 
-/// How the node asks the parent for TCP connections, for `requester`
-/// (see `ToParent::Connect`).
-#[cfg(unix)]
-fn ask_parent(link: &Arc<Link>, requester: Requester) -> crate::util::connector::Ask {
-    let link = link.clone();
-    Arc::new(move |id, addr| {
-        let message = ToParent::Connect {
-            requester,
-            id,
-            addr,
-        };
-        link.send(&message, &[])
-    })
+/// The enrollment thread's HTTPS client, made before the sandbox: the
+/// system's root certificates are files.
+fn enrollment_client(config: &crate::node::config::Config, loaded: &Loaded) -> io::Result<Https> {
+    Ok(Https::sandboxed(
+        &https::system_roots()?,
+        crate::node::enrollment_lookup(config, &loaded.system),
+        &config.enrollment_proxy(),
+    ))
 }
 
-/// How the gateway proxy asks the parent for its sockets (see
-/// `ToParent::Open`).
-#[cfg(target_os = "linux")]
-fn ask_parent_open(link: &Arc<Link>) -> crate::node::gateway::Open {
-    let link = link.clone();
-    Arc::new(move |id, kind, addr| link.send(&ToParent::Open { id, kind, addr }, &[]))
-}
-
-/// The enrollment thread's HTTPS client, through `proxy`: on Unix with
-/// connections from the parent, whose answers go to the sender this
-/// returns.
-fn enrollment_client(
-    link: &Arc<Link>,
-    lookup: Option<crate::node::dns::Blocking>,
-    proxy: &crate::enroll::https::Proxy,
-) -> io::Result<(Https, Option<Sender<Connected>>)> {
-    let roots = https::system_roots()?;
-    #[cfg(unix)]
-    {
-        let (tcp, answers) =
-            crate::util::connector::Blocking::new(ask_parent(link, Requester::Enrollment));
-        Ok((
-            Https::brokered(&roots, lookup, Arc::new(tcp), proxy),
-            Some(answers),
-        ))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = link;
-        Ok((Https::with_proxy(&roots, lookup, proxy), None))
-    }
-}
-
-/// An answer to `ToParent::Connect`, with the socket that came with it.
-fn connected(id: u64, result: Result<(), String>, fds: Vec<OwnedHandle>) -> Connected {
-    let socket = match (result, <[OwnedHandle; 1]>::try_from(fds)) {
-        #[cfg(unix)]
-        (Ok(()), Ok([fd])) => Ok(channel::tcp_stream(fd)),
-        (Ok(()), _) => Err(io::Error::other("no socket from the parent")),
-        (Err(e), _) => Err(io::Error::other(e)),
-    };
-    (id, socket)
-}
-
-/// Enter the sandbox; with `tcp`, using TCP connections (opened by the
-/// parent, or accepted), see `sandbox::enter`.
+/// Enter the sandbox; with `tcp`, using TCP connections (see
+/// `sandbox::enter`).
 fn enter_sandbox(sandbox: Sandbox, lock_memory: bool, tcp: bool) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     crate::node::sandbox::enter(lock_memory, sandbox == Sandbox::Log, tcp)?;
@@ -304,7 +222,7 @@ fn enter_sandbox(sandbox: Sandbox, lock_memory: bool, tcp: bool) -> io::Result<(
 /// An enrolled node whose certificate expired (see `ToNode::Wait`): only
 /// the enrollment thread and the local API, in the sandbox, until the
 /// parent says stop (once it stored a valid certificate).
-fn wait(link: &Arc<Link>, loaded: Loaded, fds: Vec<OwnedHandle>) -> io::Result<()> {
+fn wait(link: &Link, loaded: Loaded, fds: Vec<OwnedHandle>) -> io::Result<()> {
     let [api]: [OwnedHandle; 1] = fds.try_into().map_err(|fds: Vec<_>| {
         invalid(format!("{} handles from the parent, for one", fds.len()))
     })?;
@@ -316,13 +234,8 @@ fn wait(link: &Arc<Link>, loaded: Loaded, fds: Vec<OwnedHandle>) -> io::Result<(
         .as_ref()
         .ok_or_else(|| invalid("told to wait, but not enrolled"))?;
     let agent = Agent::new(enrolled)?;
-    let (https, answers) = enrollment_client(
-        link,
-        crate::node::enrollment_lookup(&config, &loaded.system),
-        &config.enrollment_proxy(),
-    )?;
-    let tcp = agent.server().is_some();
-    enter_sandbox(config.sandbox, config.lock_memory, tcp)?;
+    let https = enrollment_client(&config, &loaded)?;
+    enter_sandbox(config.sandbox, config.lock_memory, true)?;
     drop((config, loaded));
 
     let api_handle = api.handle();
@@ -351,7 +264,7 @@ fn wait(link: &Arc<Link>, loaded: Loaded, fds: Vec<OwnedHandle>) -> io::Result<(
                         }
                     })
             });
-        let result = spawned.and_then(|_| serve_waiting(link, &stored_tx, answers.as_ref()));
+        let result = spawned.and_then(|_| serve_waiting(link, &stored_tx));
         let _ = stop_agent.send(agent::Command::Stop);
         api_handle.close();
         link.close();
@@ -360,28 +273,12 @@ fn wait(link: &Arc<Link>, loaded: Loaded, fds: Vec<OwnedHandle>) -> io::Result<(
 }
 
 /// The parent's messages while waiting, until it says stop (or goes away).
-fn serve_waiting(
-    link: &Link,
-    stored: &Sender<Result<(), String>>,
-    enrollment: Option<&Sender<Connected>>,
-) -> io::Result<()> {
+fn serve_waiting(link: &Link, stored: &Sender<Result<(), String>>) -> io::Result<()> {
     loop {
         match link.recv::<ToNode>(MAX_TO_NODE)? {
             None | Some((ToNode::Stop, _)) => return Ok(()),
             Some((ToNode::Stored(result), _)) => {
                 let _ = stored.try_send(result);
-            }
-            Some((
-                ToNode::Connected {
-                    requester: Requester::Enrollment,
-                    id,
-                    result,
-                },
-                fds,
-            )) => {
-                if let Some(enrollment) = enrollment {
-                    let _ = enrollment.try_send(connected(id, result, fds));
-                }
             }
             Some(_) => return Err(invalid("a message the parent can't send while waiting")),
         }
@@ -424,10 +321,9 @@ fn serve(
     node: &Node,
     answers: &Sender<Result<(), String>>,
     stored: &Sender<Result<(), String>>,
-    enrollment: Option<&Sender<Connected>>,
 ) {
     loop {
-        let (message, fds) = match link.recv::<ToNode>(MAX_TO_NODE) {
+        let (message, _) = match link.recv::<ToNode>(MAX_TO_NODE) {
             Ok(Some(received)) => received,
             Ok(None) => {
                 // after our own close, or the parent is gone: either way, stop
@@ -465,35 +361,6 @@ fn serve(
             }
             ToNode::Stored(result) => {
                 let _ = stored.try_send(result);
-            }
-            ToNode::Connected {
-                requester,
-                id,
-                result,
-            } => {
-                let (id, socket) = connected(id, result, fds);
-                match requester {
-                    Requester::WebSocket => node.connected(id, socket),
-                    Requester::Resolver => node.resolver_connected(id, socket),
-                    Requester::Enrollment => {
-                        if let Some(enrollment) = enrollment {
-                            let _ = enrollment.try_send((id, socket));
-                        }
-                    }
-                }
-            }
-            ToNode::Opened { id, result } => {
-                #[cfg(target_os = "linux")]
-                {
-                    let socket = match (result, <[OwnedHandle; 1]>::try_from(fds)) {
-                        (Ok(()), Ok([fd])) => Ok(fd),
-                        (Ok(()), _) => Err(io::Error::other("no socket from the parent")),
-                        (Err(e), _) => Err(io::Error::other(e)),
-                    };
-                    node.gateway_opened(id, socket);
-                }
-                #[cfg(not(target_os = "linux"))]
-                let _ = (id, result);
             }
             ToNode::UsualServers(servers) => node.usual_servers(servers),
             ToNode::Stop => {

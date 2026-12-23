@@ -103,15 +103,15 @@ binds the sockets and the local API's socket, and starts the node: the same exec
 It drops all capabilities (except `CAP_IPC_LOCK`, while memory is locked) and sandboxes itself:
 with Landlock (Linux 5.13 or later), it can't open any file, and with seccomp, it can only make
 the system calls it needs while running; any other kills it. Weft refuses to start if the node
-can't enter the sandbox. The node can't open TCP connections either, on any kernel (seccomp
-forbids it): the parent opens them for it (see below).
+can't enter the sandbox. The sandbox takes away what root can do and other programs can't. It
+doesn't limit whom the node talks to: like any program, it can open connections over IPv4 and IPv6
+(only if the configuration needs them: for WebSocket URLs, enrollment, the DNS resolver or the
+gateway proxy), also to services on the machine itself, but not to Unix sockets, where services
+such as Docker's take root for an administrator. It can't bind new sockets to ports.
 
 The only things the node can ask of the parent are a reload (for `weft reload`; `weft status` is
-answered by the node alone), for an enrolled node, to store a new key or bundle from the
-enrollment server (which the parent checks itself, see "Enrollment"), and TCP connections: the
-parent connects only to the ports the node uses (its WebSocket URLs' and the enrollment
-server's, or the `proxy`'s instead, as they were at startup), and hands over the socket while it's still
-connecting. For a reload, the parent reads the configuration and its files again itself, and
+answered by the node alone), and for an enrolled node, to store a new key or bundle from the
+enrollment server (which the parent checks itself, see "Enrollment"). For a reload, the parent reads the configuration and its files again itself, and
 hands them over. The parent handles the
 stop signals and `SIGHUP`, stops the node, and exits when the node does: with an error if the
 node stopped on its own (e.g. killed by seccomp, which the parent logs as `signal: 31 (SIGSYS)`).
@@ -407,9 +407,7 @@ has a valid certificate, it starts as usual.
 
 The node talks to the server over HTTPS (TLS 1.3, preferring the post-quantum key exchange
 X25519MLKEM768), checked against the system's root certificates (`SSL_CERT_FILE` points to others).
-With the sandbox, the parent opens the connection to the server for the node (to the server's
-port, and no other), and the node looks up the server's name itself, like the names
-in `[hosts]` (from the hosts file, then `dns_servers`). The parent checks every bundle against the
+With the sandbox, the node looks up the server's name itself, like the names in `[hosts]` (from the hosts file, then `dns_servers`). The parent checks every bundle against the
 stored one before storing it, so that a compromised node can't change the configuration.
 
 #### The Network's Routes and Names
@@ -987,9 +985,8 @@ What it carries:
   elsewhere the default (`1 0`) allows none: set `net.ipv4.ping_group_range = 0 2147483647` in
   `/etc/sysctl.d/`. Weft logs a warning if pings can't be sent.
 
-Nothing else (other protocols, IP fragments, ICMP errors from the hosts) is carried. The node,
-in its sandbox, can't open sockets itself: the privileged parent opens them for it, only to the
-served networks (as they are after the last reload). Even if a served network covers them (e.g.
+Nothing else (other protocols, IP fragments, ICMP errors from the hosts) is carried. The proxy
+connects only to the served networks (as they are after the last reload). Even if a served network covers them (e.g.
 `0.0.0.0/0`), the proxy never connects to the machine itself (loopback addresses and its own
 addresses, so not to services behind its reverse proxy either), nor to link-local addresses
 (cloud metadata services, at `169.254.169.254`). Packets to overlay addresses other than the

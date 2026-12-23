@@ -3,7 +3,6 @@
 //! time, blocking, while the resolver's thread goes on.
 
 use std::{
-    collections::HashMap,
     io::{self, ErrorKind, Read, Write},
     net::{SocketAddr, TcpStream},
     thread,
@@ -11,8 +10,6 @@ use std::{
 };
 
 use crossbeam_channel::{Receiver, Sender, bounded};
-
-use crate::util::connector::{Connected, Connector, wait_connected};
 
 /// At most this many threads, so this many queries to servers over TCP at
 /// once; more wait for one (as long as they're still worth asking).
@@ -43,16 +40,9 @@ pub struct Done {
 
 /// The threads, started as they're needed (up to `WORKERS`); they end
 /// once the pool is gone and they're done with their query.
-///
-/// They connect themselves, or whoever the `Connector` asks does (the
-/// parent, for the sandboxed node): then a query waits here for its socket.
 pub struct Pool {
-    connector: Connector,
-    /// The queries waiting for their sockets, by the request's ID.
-    connecting: HashMap<u64, Job>,
-    next_id: u64,
-    jobs: Sender<(Job, Option<TcpStream>)>,
-    jobs_rx: Receiver<(Job, Option<TcpStream>)>,
+    jobs: Sender<Job>,
+    jobs_rx: Receiver<Job>,
     done_tx: Sender<Done>,
     /// The replies.
     pub done: Receiver<Done>,
@@ -60,13 +50,10 @@ pub struct Pool {
 }
 
 impl Pool {
-    pub fn new(connector: Connector) -> Pool {
+    pub fn new() -> Pool {
         let (jobs, jobs_rx) = bounded(WORKERS);
         let (done_tx, done) = bounded(WORKERS);
         Pool {
-            connector,
-            connecting: HashMap::new(),
-            next_id: 0,
             jobs,
             jobs_rx,
             done_tx,
@@ -77,37 +64,6 @@ impl Pool {
 
     /// Ask the server of `job`; `false` if that can't go (too many wait).
     pub fn send(&mut self, job: Job) -> bool {
-        let Connector::Broker(ask) = &self.connector else {
-            return self.start(job, None);
-        };
-        let now = Instant::now();
-        self.connecting.retain(|_, job| job.until > now);
-        self.next_id += 1;
-        let asked = ask(self.next_id, job.server).is_ok();
-        if asked {
-            self.connecting.insert(self.next_id, job);
-        }
-        asked
-    }
-
-    /// The answer to a request for a socket: its query goes on, or the
-    /// result says that it failed.
-    pub fn connected(&mut self, (id, socket): Connected) -> Option<Done> {
-        // or given up already
-        let job = self.connecting.remove(&id)?;
-        let failed = Done {
-            key: job.key,
-            id: job.id,
-            server: job.server,
-            reply: None,
-        };
-        let started = socket.is_ok_and(|socket| self.start(job, Some(socket)));
-        (!started).then_some(failed)
-    }
-
-    /// Hand `job` to a thread, with its socket if there is one already
-    /// (still connecting).
-    fn start(&mut self, job: Job, socket: Option<TcpStream>) -> bool {
         if self.workers < WORKERS {
             let (jobs, done) = (self.jobs_rx.clone(), self.done_tx.clone());
             let spawned = thread::Builder::new()
@@ -117,19 +73,15 @@ impl Pool {
                 self.workers += 1;
             }
         }
-        self.workers > 0 && self.jobs.try_send((job, socket)).is_ok()
+        self.workers > 0 && self.jobs.try_send(job).is_ok()
     }
 }
 
-fn work(jobs: &Receiver<(Job, Option<TcpStream>)>, done: &Sender<Done>) {
-    while let Ok((job, socket)) = jobs.recv() {
-        let stream = match socket {
-            Some(socket) => wait_connected(&socket, job.until)
-                .and_then(|()| socket.set_nonblocking(false))
-                .map(|()| socket),
-            None => connect(job.server, job.until),
-        };
-        let reply = stream.and_then(|s| ask(s, &job.msg, job.until)).ok();
+fn work(jobs: &Receiver<Job>, done: &Sender<Done>) {
+    while let Ok(job) = jobs.recv() {
+        let reply = connect(job.server, job.until)
+            .and_then(|s| ask(s, &job.msg, job.until))
+            .ok();
         let done_job = Done {
             key: job.key,
             id: job.id,
@@ -238,7 +190,7 @@ mod tests {
 
     #[test]
     fn pool_hands_back_replies() {
-        let mut pool = Pool::new(Connector::Direct);
+        let mut pool = Pool::new();
         let address = server(|q| q.to_vec());
         let job = Job {
             key: 7,
@@ -251,35 +203,5 @@ mod tests {
         let done = pool.done.recv_timeout(TRY).unwrap();
         assert_eq!((done.key, done.id), (7, 9));
         assert_eq!(done.reply.as_deref(), Some(&b"hello"[..]));
-    }
-
-    /// With sockets from someone else, as in the sandbox.
-    #[test]
-    fn pool_takes_given_sockets() {
-        let (asked_tx, asked) = bounded(4);
-        let ask = move |id, addr| asked_tx.send((id, addr)).map_err(io::Error::other);
-        let mut pool = Pool::new(Connector::Broker(std::sync::Arc::new(ask)));
-        let address = server(|q| q.to_vec());
-        let job = |key| Job {
-            key,
-            id: 9,
-            server: address,
-            msg: b"hello".to_vec(),
-            until: Instant::now() + TRY,
-        };
-        assert!(pool.send(job(1)) && pool.send(job(2)));
-        let (first, to) = asked.recv().unwrap();
-        assert_eq!(to, address);
-        let (second, _) = asked.recv().unwrap();
-        // out of order, and one fails
-        let socket = TcpStream::connect(address).unwrap();
-        socket.set_nonblocking(true).unwrap();
-        assert_eq!(pool.connected((second, Ok(socket))), None);
-        let failed = pool.connected((first, Err(ErrorKind::ConnectionRefused.into())));
-        assert_eq!(failed.map(|d| (d.key, d.reply)), Some((1, None)));
-        let done = pool.done.recv_timeout(TRY).unwrap();
-        assert_eq!((done.key, done.reply.as_deref()), (2, Some(&b"hello"[..])));
-        // one nobody waits for
-        assert_eq!(pool.connected((99, Err(ErrorKind::TimedOut.into()))), None);
     }
 }
