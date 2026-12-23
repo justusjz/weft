@@ -391,7 +391,10 @@ mod tests {
                 "fd00:5::1/64".parse().unwrap(),
                 "10.98.0.1/24".parse().unwrap(),
             ],
-            &["10.97.0.0/24".parse().unwrap()],
+            &[Route {
+                prefix: "10.97.0.0/24".parse().unwrap(),
+                yields: false,
+            }],
             1400,
             1,
         )
