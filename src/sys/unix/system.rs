@@ -2,14 +2,21 @@
 
 use std::{fs::OpenOptions, net::SocketAddr, os::unix::fs::OpenOptionsExt, path::PathBuf};
 
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 use crate::node::dns::parse_resolv_conf;
 
 pub const DNS_SETTINGS: &str = "/etc/resolv.conf";
 
-/// The name servers in /etc/resolv.conf.
+/// The name servers in /etc/resolv.conf; without Weft's own resolver there
+/// (see `resolv_conf`), those from before.
 pub fn dns_servers() -> Vec<SocketAddr> {
-    let text = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-    parse_resolv_conf(&text, |name| nix::net::if_::if_nametoindex(name).ok())
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    return super::resolv_conf::ResolvConf::system().servers();
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    {
+        let text = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+        parse_resolv_conf(&text, |name| nix::net::if_::if_nametoindex(name).ok())
+    }
 }
 
 pub fn hosts_file() -> PathBuf {

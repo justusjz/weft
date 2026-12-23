@@ -234,6 +234,72 @@ pub fn delete_route(interface: &str, route: Route) -> io::Result<()> {
     }
 }
 
+/// Route `address`, our resolver's, to the interface. Unlike with
+/// `add_route`, `AlreadyExists` if another interface has it: it's the same
+/// for every node, so then another one runs here.
+#[cfg(not(target_os = "ios"))]
+pub fn add_host_route(interface: &str, address: IpAddr) -> io::Result<()> {
+    let family = match address {
+        IpAddr::V4(_) => "-inet",
+        IpAddr::V6(_) => "-inet6",
+    };
+    // `route add` says so differently on each system, if at all
+    let output = Command::new(ROUTE)
+        .args(["-n", "get", family, "-host", &address.to_string()])
+        .env("LC_ALL", "C")
+        .output()?;
+    if let Some(other) = host_route_of(&String::from_utf8_lossy(&output.stdout), address)
+        && other != interface
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{other} has a route to {address}"),
+        ));
+    }
+    add_route(
+        interface,
+        Route {
+            prefix: Prefix::host(address),
+            yields: false,
+        },
+    )
+}
+
+/// The interface with a route to just `address`, in what `route get` says.
+#[cfg(not(target_os = "ios"))]
+fn host_route_of(output: &str, address: IpAddr) -> Option<&str> {
+    let field = |name: &str| {
+        output
+            .lines()
+            .find_map(|l| l.trim().strip_prefix(name))
+            .map(str::trim)
+    };
+    // a wider route has its network there, and a mask
+    if field("destination:")?.parse() != Ok(address)
+        || field("mask:").is_some_and(|m| {
+            !matches!(
+                m,
+                "255.255.255.255" | "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
+            )
+        })
+    {
+        return None;
+    }
+    field("interface:")
+}
+
+/// Undo `add_host_route`; already gone is fine.
+#[cfg(not(target_os = "ios"))]
+pub fn delete_host_route(interface: &str, address: IpAddr) -> io::Result<()> {
+    delete_route(
+        interface,
+        Route {
+            prefix: Prefix::host(address),
+            yields: false,
+        },
+    )
+}
+
 /// Rename the interface `from` to `to`.
 #[cfg(target_os = "freebsd")]
 pub(in crate::sys) fn rename_interface(from: &str, to: &str) -> io::Result<()> {
@@ -307,6 +373,23 @@ mod tests {
         #[cfg(target_os = "freebsd")]
         assert_eq!(header(6), [0, 0, 0, 28]);
         assert_eq!(header(4), [0, 0, 0, 2]);
+    }
+
+    #[test]
+    fn finds_a_host_route() {
+        let resolver: IpAddr = "100.100.100.53".parse().unwrap();
+        let host = "   route to: 100.100.100.53\ndestination: 100.100.100.53\n        fib: 0\n  \
+                    interface: tun0\n      flags: <UP,HOST,DONE,STATIC>\n";
+        assert_eq!(host_route_of(host, resolver), Some("tun0"));
+        for other in [
+            "",
+            "   route to: 100.100.100.53\ndestination: default\n       mask: default\n    \
+             gateway: 192.0.2.1\n  interface: en0\n",
+            "   route to: 100.100.100.53\ndestination: 100.100.100.0\n       mask: 255.255.255.0\n  \
+             interface: en0\n",
+        ] {
+            assert_eq!(host_route_of(other, resolver), None, "{other}");
+        }
     }
 
     use crate::dataplane::segment::{checksum, pseudo_header_sum, set_ipv4_header_checksum};

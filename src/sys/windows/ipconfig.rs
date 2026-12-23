@@ -16,9 +16,10 @@ use windows_sys::Win32::{
     NetworkManagement::{
         IpHelper::{
             CreateIpForwardEntry2, CreateUnicastIpAddressEntry, DeleteIpForwardEntry2,
-            GetIpInterfaceEntry, InitializeIpForwardEntry, InitializeIpInterfaceEntry,
-            InitializeUnicastIpAddressEntry, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW,
-            MIB_UNICASTIPADDRESS_ROW, SetIpInterfaceEntry,
+            FreeMibTable, GetIpForwardTable2, GetIpInterfaceEntry, InitializeIpForwardEntry,
+            InitializeIpInterfaceEntry, InitializeUnicastIpAddressEntry, MIB_IPFORWARD_ROW2,
+            MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW,
+            SetIpInterfaceEntry,
         },
         Ndis::NET_LUID_LH,
     },
@@ -102,6 +103,39 @@ pub fn add_route(luid: NET_LUID_LH, route: Route) -> io::Result<()> {
         ERROR_OBJECT_ALREADY_EXISTS => Ok(()),
         result => check(result),
     }
+}
+
+/// Whether another adapter has a route to just `address`.
+pub fn has_other_host_route(luid: NET_LUID_LH, address: IpAddr) -> io::Result<bool> {
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    // SAFETY: a live value for the table, freed below
+    check(unsafe { GetIpForwardTable2(family(address), &mut table) })?;
+    // SAFETY: the table Windows allocated, with its number of rows
+    let rows = unsafe {
+        std::slice::from_raw_parts(
+            (&raw const (*table).Table).cast(),
+            (*table).NumEntries as usize,
+        )
+    };
+    let found = rows.iter().any(|row: &MIB_IPFORWARD_ROW2| {
+        // SAFETY: rows of the family asked for; a LUID is plain data
+        unsafe {
+            let to = &row.DestinationPrefix;
+            let same = match address {
+                IpAddr::V4(ip) => {
+                    to.PrefixLength == 32
+                        && to.Prefix.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes() == ip.octets()
+                }
+                IpAddr::V6(ip) => {
+                    to.PrefixLength == 128 && to.Prefix.Ipv6.sin6_addr.u.Byte == ip.octets()
+                }
+            };
+            same && row.InterfaceLuid.Value != luid.Value
+        }
+    });
+    // SAFETY: the table from above, freed once
+    unsafe { FreeMibTable(table.cast()) };
+    Ok(found)
 }
 
 /// Remove `route` from the adapter. Already gone is fine.

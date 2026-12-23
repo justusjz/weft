@@ -17,6 +17,8 @@ use std::{
     thread,
 };
 
+use crossbeam_channel::RecvTimeoutError;
+
 use super::privsep;
 use super::{
     SystemInfo,
@@ -220,6 +222,8 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     let mut config = Config::load(config_path).map_err(invalid)?;
     #[cfg(not(target_os = "linux"))]
     check_supported(&config)?;
+    // before anything looks a name up
+    super::system_dns::recover();
     if config.sandbox.enabled() {
         return privsep::parent::run(config_path);
     }
@@ -266,8 +270,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     let node = prepared.start()?;
     let signals_handle = signals.handle();
     let api_handle = api.handle();
-    // one at a time, whether by signal or the local API. Without the
-    // sandbox, only a reload notices other DNS servers of the system
+    // one at a time, whether by signal or the local API
     let reloading = Mutex::new(system_dns);
     let reload_now = || {
         let mut system_dns = reloading.lock().unwrap_or_else(|e| e.into_inner());
@@ -295,6 +298,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
         }
     };
     let removed = AtomicBool::new(false);
+    let (stop_dns, dns_stopped) = crossbeam_channel::bounded::<()>(0);
     let (stop_agent, commands) = crossbeam_channel::bounded(4);
     // `weft reauth`, through the local API to the enrollment thread
     let reauth = agent.as_ref().map(|_| stop_agent.clone());
@@ -339,6 +343,21 @@ fn run_node(config_path: &Path) -> io::Result<()> {
                         })
                     })
             });
+        // other DNS servers of the system, or someone who changed its settings
+        let reloading = &reloading;
+        let spawned = spawned.and_then(|_| {
+            thread::Builder::new()
+                .name("system-dns".into())
+                .spawn_scoped(scope, move || {
+                    let check = super::system_dns::CHECK;
+                    while let Err(RecvTimeoutError::Timeout) = dns_stopped.recv_timeout(check) {
+                        let mut system_dns = reloading.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(servers) = system_dns.new_servers() {
+                            node.usual_servers(servers);
+                        }
+                    }
+                })
+        });
         let spawned = spawned.and_then(|_| match agent {
             Some(agent) => thread::Builder::new()
                 .name("enroll".into())
@@ -372,6 +391,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
         let result = spawned.and_then(|_| node.wait());
         signals_handle.close();
         api_handle.close();
+        drop(stop_dns);
         let _ = stop_agent.send(agent::Command::Stop);
         result?;
         if removal.load(Ordering::Relaxed) {
