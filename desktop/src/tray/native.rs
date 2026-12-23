@@ -1,6 +1,9 @@
 //! macOS' menu bar and Windows' notification area.
 
-use std::{process::Command, sync::mpsc::Sender};
+use std::{
+    process::Command,
+    sync::{Arc, mpsc::Sender},
+};
 
 use notify_rust::Notification;
 use tray_icon::{
@@ -133,9 +136,9 @@ pub fn run(
     }
     let events = events.build().map_err(|e| e.to_string())?;
     let proxy = events.create_proxy();
-    MenuEvent::set_event_handler(Some(move |event| {
+    MenuEvent::set_event_handler(Some(Arc::new(move |event| {
         let _ = proxy.send_event(Event::Menu(event));
-    }));
+    })));
     let open = clicks.clone();
     TrayIconEvent::set_event_handler(Some(move |event| {
         if let TrayIconEvent::Click {

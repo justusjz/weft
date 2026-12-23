@@ -10,6 +10,7 @@ use std::{
 use weft::desktop::{
     self, Enrollment, Join, Network, Networks, NoticeStatus, OfferedDestination, OfferedRoute,
     OfferedZone, PeerState, PeerStatus, Request, Response, RouteState, Rule, State, Status,
+    Traffic,
 };
 
 pub trait Backend: Send + Sync {
@@ -181,10 +182,11 @@ impl Demo {
             ..Status::default()
         };
         for (i, peer) in status.peers.iter_mut().enumerate() {
-            let mut traffic = weft::desktop::Traffic::default();
-            traffic.received_bytes = 7_340_000 * (i as u64 + 1);
-            traffic.sent_bytes = 912_000 * (i as u64 + 2);
-            peer.traffic = Some(traffic);
+            peer.traffic = Some(Traffic {
+                received_bytes: 7_340_000 * (i as u64 + 1),
+                sent_bytes: 912_000 * (i as u64 + 2),
+                ..Traffic::default()
+            });
         }
         status
     }

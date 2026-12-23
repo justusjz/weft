@@ -75,16 +75,11 @@ impl Listener {
         Ok(Listener(listener))
     }
 
-    pub fn accept(&self) -> io::Result<(Stream, User)> {
+    pub fn accept(&self) -> io::Result<(Stream, Option<User>)> {
         let (stream, _) = self.0.accept()?;
-        let uid = peer_uid(&stream)?;
-        let user = User {
-            id: uid.to_string(),
-            admin: uid == 0 || uid == geteuid().as_raw(),
-            present: present(uid),
-            pid: peer_pid(&stream),
-        };
-        Ok((Stream(stream), user))
+        let stream = Stream(stream);
+        let user = stream.user()?;
+        Ok((stream, Some(user)))
     }
 }
 
@@ -125,6 +120,16 @@ pub fn connect(name: &str) -> io::Result<Stream> {
 }
 
 impl Stream {
+    pub fn user(&self) -> io::Result<User> {
+        let uid = peer_uid(&self.0)?;
+        Ok(User {
+            id: uid.to_string(),
+            admin: uid == 0 || uid == geteuid().as_raw(),
+            present: present(uid),
+            pid: peer_pid(&self.0),
+        })
+    }
+
     /// How long a read or write may take.
     pub fn set_timeout(&self, timeout: Duration) -> io::Result<()> {
         self.0.set_read_timeout(Some(timeout))?;

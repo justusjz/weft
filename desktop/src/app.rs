@@ -48,7 +48,7 @@ pub enum Purpose {
 }
 
 enum Event {
-    Answer(Purpose, io::Result<Response>),
+    Answer(Purpose, io::Result<Box<Response>>),
     /// Another start of the app: come to the front, maybe with an invite.
     Raise(Option<String>),
     /// A program that ran as an administrator has ended.
@@ -140,7 +140,7 @@ impl App {
             .name("request".into())
             .spawn(move || {
                 let answer = backend.request(&request);
-                inbox.send(Event::Answer(purpose, answer));
+                inbox.send(Event::Answer(purpose, answer.map(Box::new)));
             });
         if let Err(e) = started {
             self.say(e.to_string(), true);
@@ -169,7 +169,7 @@ impl App {
     fn events(&mut self, ctx: &Context) {
         while let Ok(event) = self.events.try_recv() {
             match event {
-                Event::Answer(purpose, answer) => self.answered(purpose, answer),
+                Event::Answer(purpose, answer) => self.answered(purpose, answer.map(|r| *r)),
                 Event::Raise(invite) => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);

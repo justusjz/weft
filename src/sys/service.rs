@@ -6,8 +6,10 @@
 //! Each backend offers:
 //! - `DEFAULT`: the socket's path, or the pipe's name
 //! - `Listener::bind(name)`; fails if another service listens there already
-//! - `listener.accept()`: waits for the next client, returns the connection
-//!   and its `User`
+//! - `listener.accept()`: waits for the next client, returns the connection,
+//!   and its `User` if the system already says (Windows only does after a
+//!   read)
+//! - `stream.user()`: the client's `User`, after its request was read
 //! - `connect(name)`: the app's side; fails if the service isn't run by
 //!   root (on Windows: SYSTEM or Administrators), since anyone could
 //!   listen there while it isn't running

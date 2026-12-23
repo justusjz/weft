@@ -124,7 +124,7 @@ impl Listener {
         })
     }
 
-    pub fn accept(&self) -> io::Result<(Stream, User)> {
+    pub fn accept(&self) -> io::Result<(Stream, Option<User>)> {
         let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let done = Event::new(true)?;
         let raw = next.as_raw_handle() as HANDLE;
@@ -153,13 +153,12 @@ impl Listener {
             timeout: Mutex::new(Duration::from_secs(5)),
             ours: true,
         };
-        drop(next);
-        let user = client(&stream)?;
-        Ok((stream, user))
+        // a client can only be impersonated once we've read what it sent
+        Ok((stream, None))
     }
 }
 
-/// Who the client is: this thread takes on its identity for a moment.
+/// Who the client is, after a read: this thread takes on its identity for a moment.
 fn client(stream: &Stream) -> io::Result<User> {
     // SAFETY: our connected pipe
     if unsafe { ImpersonateNamedPipeClient(stream.pipe.as_raw_handle() as HANDLE) } == FALSE {
@@ -291,6 +290,10 @@ pub fn connect(name: &str) -> io::Result<Stream> {
 }
 
 impl Stream {
+    pub fn user(&self) -> io::Result<User> {
+        client(self)
+    }
+
     /// How long a read or write may take.
     pub fn set_timeout(&self, timeout: Duration) -> io::Result<()> {
         *self.timeout.lock().unwrap_or_else(|e| e.into_inner()) = timeout;
