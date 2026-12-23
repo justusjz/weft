@@ -1,0 +1,19 @@
+# Temporary: only the desktop app's tests, on a branch of their own.
+name: Desktop
+on:
+  push:
+    branches: ["claude/desktop-ci-mac"]
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with: {toolchain: stable}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --locked --release
+      - run: LIMIT=400 .github/scripts/annotate-failure.sh sudo python3 -I scripts/e2e/service_system.py target/release/weft
