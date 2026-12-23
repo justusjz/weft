@@ -946,8 +946,8 @@ fn set_sign_in(
     Ok(json(200, &serde_json::json!({})))
 }
 
-/// The network's routes (`[[routes]]`), each with the machine that serves
-/// it (null: the server's lighthouses), and whether it's a default route or
+/// The network's routes (`[[routes]]`), each with the machines that serve
+/// it (none: the server's lighthouses), and whether it's a default route or
 /// public: devices point that out.
 fn routes(db: &mut impl Db) -> Result<Response> {
     let Some((network, _, _)) = db.tx(|tx| settings::load(tx).map_err(StoreError::new))? else {
@@ -961,7 +961,7 @@ fn routes(db: &mut impl Db) -> Result<Response> {
             serde_json::json!({
                 "prefix": r.prefix,
                 "groups": r.groups,
-                "gateway": r.gateway,
+                "gateways": r.gateways,
                 "default": prefix.is_some_and(|p| p.len() == 0),
                 "public": prefix.is_some_and(|p| !crate::enroll::message::is_private(p)),
             })
@@ -1004,7 +1004,7 @@ fn set_routes(
         routes.push(settings::RouteSetting {
             prefix: prefix.to_owned(),
             groups,
-            gateway: route.gateway,
+            gateways: route.gateways,
         });
     }
     let names = match gateways(db, &routes)? {
@@ -1017,10 +1017,10 @@ fn set_routes(
     let list: Vec<String> = routes
         .iter()
         .zip(&names)
-        .map(|(r, gateway)| {
-            let through = match gateway {
-                Some(name) => format!(" through {name}"),
-                None => String::new(),
+        .map(|(r, gateways)| {
+            let through = match gateways.is_empty() {
+                true => String::new(),
+                false => format!(" through {}", gateways.join(", then ")),
             };
             match r.groups.is_empty() {
                 true => format!("{}{through}", r.prefix),
@@ -1036,16 +1036,16 @@ fn set_routes(
     Ok(json(200, &serde_json::json!({})))
 }
 
-/// The names of the machines the `routes` go through, one per route (None:
+/// The names of the machines the `routes` go through, for each route (none:
 /// the server's lighthouses). A new one has to be a machine that can serve
 /// a network; Err if it can't. Those that routes went through before are
 /// left alone: removing a device doesn't stand in the way of other changes.
 fn gateways(
     db: &mut impl Db,
     routes: &[settings::RouteSetting],
-) -> Result<std::result::Result<Vec<Option<String>>, String>> {
-    if routes.iter().all(|r| r.gateway.is_none()) {
-        return Ok(Ok(vec![None; routes.len()]));
+) -> Result<std::result::Result<Vec<Vec<String>>, String>> {
+    if routes.iter().all(|r| r.gateways.is_empty()) {
+        return Ok(Ok(vec![Vec::new(); routes.len()]));
     }
     db.tx(|tx| {
         let before: Vec<DeviceId> = settings::load(tx)
@@ -1053,35 +1053,35 @@ fn gateways(
             .map(|(network, _, _)| network.routes)
             .unwrap_or_default()
             .iter()
-            .filter_map(|r| r.gateway().ok()?)
+            .flat_map(|r| r.gateways().unwrap_or_default())
             .collect();
         let mut names = Vec::with_capacity(routes.len());
         for route in routes {
-            let id = match route.gateway() {
-                Ok(Some(id)) => id,
-                Ok(None) => {
-                    names.push(None);
-                    continue;
-                }
+            let ids = match route.gateways() {
+                Ok(ids) => ids,
                 Err(e) => return Ok(Err(format!("{}: {e}", route.prefix))),
             };
-            let device = tx.device(&id)?;
-            let name = device.as_ref().map_or_else(|| hex(&id), |d| d.name.clone());
-            if !before.contains(&id) {
-                let wrong = match &device {
-                    None => Some("there's no such device"),
-                    Some(d) if d.removed => Some("it's removed"),
-                    Some(d) if !d.machine => Some("only machines can serve networks"),
-                    // the proxy that needs nothing set up on the machine
-                    // is there on Linux only (see `node::gateway`)
-                    Some(d) if d.platform != "linux" => Some("only machines on Linux can"),
-                    Some(_) => None,
-                };
-                if let Some(wrong) = wrong {
-                    return Ok(Err(format!("{}: through {name}: {wrong}", route.prefix)));
+            let mut through = Vec::with_capacity(ids.len());
+            for id in ids {
+                let device = tx.device(&id)?;
+                let name = device.as_ref().map_or_else(|| hex(&id), |d| d.name.clone());
+                if !before.contains(&id) {
+                    let wrong = match &device {
+                        None => Some("there's no such device"),
+                        Some(d) if d.removed => Some("it's removed"),
+                        Some(d) if !d.machine => Some("only machines can serve networks"),
+                        // the proxy that needs nothing set up on the machine
+                        // is there on Linux only (see `node::gateway`)
+                        Some(d) if d.platform != "linux" => Some("only machines on Linux can"),
+                        Some(_) => None,
+                    };
+                    if let Some(wrong) = wrong {
+                        return Ok(Err(format!("{}: through {name}: {wrong}", route.prefix)));
+                    }
                 }
+                through.push(name);
             }
-            names.push(Some(name));
+            names.push(through);
         }
         Ok(Ok(names))
     })
@@ -1774,9 +1774,9 @@ mod tests {
         assert_eq!(
             get(&mut store)["routes"],
             serde_json::json!([
-                { "prefix": "192.168.1.0/24", "groups": ["admins", "staff"], "gateway": null, "default": false, "public": false },
-                { "prefix": "0.0.0.0/0", "groups": [], "gateway": null, "default": true, "public": true },
-                { "prefix": "203.0.113.0/24", "groups": [], "gateway": null, "default": false, "public": true },
+                { "prefix": "192.168.1.0/24", "groups": ["admins", "staff"], "gateways": [], "default": false, "public": false },
+                { "prefix": "0.0.0.0/0", "groups": [], "gateways": [], "default": true, "public": true },
+                { "prefix": "203.0.113.0/24", "groups": [], "gateways": [], "default": false, "public": true },
             ])
         );
         let tx = store.begin().unwrap();
@@ -2304,12 +2304,12 @@ mod tests {
             [settings::RouteSetting {
                 prefix: "192.168.1.0/24".into(),
                 groups: vec![],
-                gateway: Some(id),
+                gateways: vec![id],
             }]
         };
         assert_eq!(
             gateways(&mut server, &through(&nas["id"])).unwrap(),
-            Ok(vec![Some("nas".to_owned())])
+            Ok(vec![vec!["nas".to_owned()]])
         );
         for other in [laptop["id"].clone(), "00".repeat(16).into(), "x".into()] {
             assert!(gateways(&mut server, &through(&other)).unwrap().is_err());

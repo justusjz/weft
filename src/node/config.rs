@@ -565,14 +565,15 @@ pub struct ServeSettings {
 }
 
 /// A network behind another node: packets for `prefix` go to `via` (any of
-/// the node's addresses), which forwards them.
+/// the node's addresses), which forwards them. With several, to the first
+/// one that works.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Route {
     #[serde(deserialize_with = "prefix")]
     pub prefix: Prefix,
-    #[serde(deserialize_with = "address")]
-    pub via: Ipv6Addr,
+    #[serde(deserialize_with = "one_or_more")]
+    pub via: Vec<Ipv6Addr>,
     /// A route of the network's that nobody here decided on (a machine's):
     /// another of this system's routes to the same prefix wins, e.g. to a
     /// LAN it's connected to.
@@ -605,8 +606,19 @@ fn prefix<'de, D: Deserializer<'de>>(d: D) -> Result<Prefix, D::Error> {
     String::deserialize(d)?.parse().map_err(D::Error::custom)
 }
 
-fn address<'de, D: Deserializer<'de>>(d: D) -> Result<Ipv6Addr, D::Error> {
-    Ok(to_mapped(IpAddr::deserialize(d)?))
+/// Like `addresses`, or a single one by itself.
+fn one_or_more<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Ipv6Addr>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged, expecting = "expected an IP address, or a list of them")]
+    enum OneOrMore {
+        One(IpAddr),
+        More(Vec<IpAddr>),
+    }
+    let addresses = match OneOrMore::deserialize(d)? {
+        OneOrMore::One(address) => vec![address],
+        OneOrMore::More(addresses) => addresses,
+    };
+    Ok(addresses.into_iter().map(to_mapped).collect())
 }
 
 /// Peers' addresses, IPv4 or IPv6, in the 16-byte form used inside Weft.
@@ -890,7 +902,22 @@ impl Config {
         }
         for (i, route) in self.routes.iter().enumerate() {
             if self.routes[..i].iter().any(|r| r.prefix == route.prefix) {
-                return Err(format!("routes has {} twice", route.prefix));
+                return Err(format!(
+                    "routes has {} twice (for several gateways, list them all in via)",
+                    route.prefix
+                ));
+            }
+            if route.via.is_empty() {
+                return Err(format!("routes: {} has no gateway (via)", route.prefix));
+            }
+            if let Some(via) = (1..route.via.len())
+                .find(|&i| route.via[..i].contains(&route.via[i]))
+                .map(|i| route.via[i].to_canonical())
+            {
+                return Err(format!(
+                    "routes: {} has the gateway {via} twice",
+                    route.prefix
+                ));
             }
         }
         // the kernel only takes routes to networks
@@ -1273,7 +1300,7 @@ impl Config {
             let mut take = |yields| {
                 self.routes.push(Route {
                     prefix: route.prefix,
-                    via: route.via,
+                    via: route.gateways().collect(),
                     yields,
                 });
                 RouteState::Accepted
@@ -1288,6 +1315,11 @@ impl Config {
             self.offered_routes.push(OfferedRoute {
                 prefix: route.prefix.to_string(),
                 via: route.via.to_canonical().to_string(),
+                backups: route
+                    .backups
+                    .iter()
+                    .map(|b| b.to_canonical().to_string())
+                    .collect(),
                 state,
                 public: !crate::enroll::message::is_private(route.prefix),
                 reason: left_out.map(str::to_string),
@@ -1535,7 +1567,9 @@ impl Config {
 
     /// The networks behind other nodes, for the data plane.
     pub fn routes(&self) -> crate::dataplane::addressing::Routes {
-        crate::dataplane::addressing::Routes::new(self.routes.iter().map(|r| (r.prefix, r.via)))
+        crate::dataplane::addressing::Routes::new(
+            self.routes.iter().map(|r| (r.prefix, r.via.clone())),
+        )
     }
 
     /// The configured segments and what they forward, for the control
@@ -2092,6 +2126,34 @@ ca = ["ca.crt"]
     }
 
     #[test]
+    fn routes_have_one_or_more_gateways() {
+        let parse = |via: &str| {
+            Config::parse(&format!(
+                "listen = \"0.0.0.0:4242\"\ncertificate = \"a.crt\"\nkey = \"a.key\"\n\
+                 ca = [\"ca.crt\"]\n[[routes]]\nprefix = \"10.1.0.0/16\"\n{via}\n"
+            ))
+        };
+        let via = |text: &str| -> Vec<String> {
+            let config = parse(text).unwrap();
+            let routes = config.routes[0].via.iter();
+            routes.map(|v| v.to_canonical().to_string()).collect()
+        };
+        assert_eq!(via("via = \"fd00::5\""), ["fd00::5"]);
+        assert_eq!(
+            via("via = [\"fd00::5\", \"10.42.0.6\"]"),
+            ["fd00::5", "10.42.0.6"]
+        );
+        for bad in [
+            "",
+            "via = []",
+            "via = \"x\"",
+            "via = [\"fd00::5\", \"fd00::5\"]",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn bundle_routes() {
         use crate::{
             controlplane::status::RouteState,
@@ -2106,6 +2168,7 @@ ca = ["ca.crt"]
         let route = |prefix: &str| Route {
             prefix: prefix.parse().unwrap(),
             via,
+            backups: vec!["fd00::2".parse().unwrap()],
         };
         let bundle = [
             route("10.77.0.0/16"),
@@ -2125,6 +2188,8 @@ ca = ["ca.crt"]
         config.add_bundle_routes(&bundle, &decisions, &[]);
         let used: Vec<String> = config.routes.iter().map(|r| r.prefix.to_string()).collect();
         assert_eq!(used, ["10.1.0.0/16", "10.77.0.0/16", "8.8.8.0/24"]);
+        assert_eq!(config.routes[1].via, [via, "fd00::2".parse().unwrap()]);
+        assert_eq!(config.offered_routes[0].through(), "fd00::1, then fd00::2");
         let states: Vec<(RouteState, bool)> = config
             .offered_routes
             .iter()
@@ -2281,6 +2346,7 @@ ca = ["ca.crt"]
         let route = |prefix: &str| Route {
             prefix: prefix.parse().unwrap(),
             via,
+            backups: Vec::new(),
         };
         let routes = [
             route("10.77.0.0/16"),

@@ -114,6 +114,12 @@ pub struct Timers {
     pub probe_round_max: Duration,
     /// How often timed out connections are removed from conntrack.
     pub conntrack_expiry: Duration,
+    /// Routes with several gateways (see `gateways`): a gateway failed if
+    /// it didn't answer for this long, works again once it answered for
+    /// this long, and is tried this often while another one works.
+    pub gateway_dead: Duration,
+    pub gateway_stable: Duration,
+    pub gateway_retry: Duration,
 }
 
 impl Default for Timers {
@@ -137,6 +143,9 @@ impl Default for Timers {
             probe_round: Duration::from_secs(30),
             probe_round_max: Duration::from_secs(8 * 60),
             conntrack_expiry: Duration::from_secs(10),
+            gateway_dead: Duration::from_secs(5),
+            gateway_stable: Duration::from_secs(60),
+            gateway_retry: Duration::from_secs(30),
         }
     }
 }
@@ -187,8 +196,10 @@ pub const MAX_REPORT_INTERVAL: Duration = Duration::from_secs(600);
 /// A lighthouse keeps a Report for this many of the sender's intervals.
 const REPORTS_UNTIL_EXPIRY: u32 = 3;
 
+mod gateways;
 pub mod hostnames;
 mod segments;
+use gateways::Gateways;
 use segments::SegmentState;
 
 /// Relay configuration.
@@ -919,6 +930,8 @@ pub struct Control<'n, 'a> {
     websocket_stats: Option<Arc<SharedWebSocketStats>>,
     /// Our segments, and as a lighthouse, everyone's.
     segments: SegmentState,
+    /// The gateways of routes with several.
+    gateways: Gateways,
     /// With `[dns.serve]`: its zone, and where the names go.
     dns_zone: Option<String>,
     hostnames: Option<hostnames::Published>,
@@ -1011,6 +1024,7 @@ impl<'n, 'a> Control<'n, 'a> {
             tun_sinks: Vec::new(),
             websocket_stats: None,
             segments: SegmentState::default(),
+            gateways: Gateways::default(),
             dns_zone,
             hostnames: None,
             enrollment: None,
@@ -1018,6 +1032,7 @@ impl<'n, 'a> Control<'n, 'a> {
         control.set_enrollment(enrollment);
         control.update_accepted_relays();
         control.configure_segments(segments);
+        control.configure_gateways();
         control
     }
 
@@ -1295,9 +1310,8 @@ impl<'n, 'a> Control<'n, 'a> {
             .set_others(websocket_names(&hosts.websockets, &websocket), now);
         self.websockets = hosts.websockets;
         self.websocket = websocket;
-        if **self.shared.addressing.routes() != routes {
-            self.shared.addressing.set_routes(routes);
-        }
+        self.shared.addressing.set_routes(routes);
+        self.configure_gateways();
         let served = rules.served();
         if **self.shared.addressing.served() != served {
             log::info!(networks:% = served; "serving other networks now");
@@ -1428,6 +1442,8 @@ impl<'n, 'a> Control<'n, 'a> {
             .chain(self.sessions.keys().filter_map(|id| self.websocket_due(id)))
             .chain((!self.relay.relays.is_empty()).then_some(self.next_registration))
             .chain(self.names.next_deadline())
+            // in the past: right away
+            .chain(self.gateways.due.then_some(self.started))
             .fold(self.next_scan.min(self.next_expiry), Instant::min)
     }
 
@@ -1446,7 +1462,10 @@ impl<'n, 'a> Control<'n, 'a> {
             ControlEvent::Handshake { src, packet } => {
                 self.handle_handshake_packet(src, &packet, now)
             }
-            ControlEvent::NeedTunnel { overlay } => self.need_tunnel(overlay, now),
+            ControlEvent::NeedTunnel { overlay } => {
+                self.gateways.wanted(overlay, now);
+                self.need_tunnel(overlay, now)
+            }
             ControlEvent::StreamClosed { id } => self.stream_closed(id, now),
             ControlEvent::Message { tunnel, message } => {
                 self.handle_message_event(TunnelId::from_raw(tunnel), &message, now)
@@ -2134,6 +2153,7 @@ impl<'n, 'a> Control<'n, 'a> {
     /// would otherwise fill the log with every packet sent to it.
     fn unreachable(&mut self, peer: Ipv6Addr, reason: &'static str) {
         drop(self.shared.pending.take(&peer));
+        self.gateway_gone(peer);
         if self.unreachable.len() >= MAX_UNREACHABLE {
             // only bounds memory: local programs can send to any address
             self.unreachable.clear();
@@ -2771,6 +2791,7 @@ impl<'n, 'a> Control<'n, 'a> {
             "tunnel established"
         );
         self.unreachable.remove(&peer);
+        self.gateway_changed(peer);
         // e.g. a reverse connect waiting for the peer: here it is
         self.lookups.remove(&peer);
         self.update_route(peer);
@@ -3621,6 +3642,9 @@ impl<'n, 'a> Control<'n, 'a> {
             self.shared.relay.expire(self.tick(now));
             self.next_expiry = now + self.timers.conntrack_expiry;
         }
+        if self.gateways.due || now >= self.next_scan {
+            self.check_gateways(now);
+        }
         if now >= self.next_scan {
             self.scan(now);
             self.update_hostnames();
@@ -3757,8 +3781,11 @@ impl<'n, 'a> Control<'n, 'a> {
                     );
                 }
             }
-            Message::Close => self.handle_close(from, tunnel),
-            Message::ProbeAck { seq } => self.probe_acked(from, seq, now),
+            Message::Close => self.handle_close(from, tunnel, now),
+            Message::ProbeAck { seq } => {
+                self.probe_acked(from, seq, now);
+                self.gateway_changed(from);
+            }
             Message::RelayTooBig { overlay, size } => {
                 self.relay_too_big(from, overlay, size.into(), now);
             }
@@ -3797,7 +3824,7 @@ impl<'n, 'a> Control<'n, 'a> {
     /// `from` removed `tunnel`: remove it too. Without any tunnel left to
     /// it, a lighthouse forgets its report and a relay its registration
     /// (a restarted node reports and registers again).
-    fn handle_close(&mut self, from: Ipv6Addr, tunnel: TunnelId) {
+    fn handle_close(&mut self, from: Ipv6Addr, tunnel: TunnelId, now: Instant) {
         let Some(index) = self
             .peers
             .get(&from)
@@ -3805,7 +3832,14 @@ impl<'n, 'a> Control<'n, 'a> {
         else {
             return;
         };
+        let t = &self.peers[&from].tunnels[index].tunnel;
+        // one that carried nothing may just have expired there
+        let used = t.last_tx_data().max(t.last_rx_data()) + ticks(self.timers.rekey_margin)
+            >= self.tick(now);
         self.remove_tunnel(from, index, "closed by the peer");
+        if used && self.peers.get(&from).is_none_or(|p| p.tunnels.is_empty()) {
+            self.gateway_gone(from);
+        }
         if self.peers.get(&from).is_none_or(|p| p.tunnels.is_empty()) {
             self.records.remove(&from);
             if self.registrations.remove(&from).is_some() {
@@ -3868,6 +3902,7 @@ impl<'n, 'a> Control<'n, 'a> {
             self.io.stream_command(StreamCommand::Close { id });
         }
         self.next_report = now;
+        self.gateways.network_changed();
         log::debug!(tunnels; "network changed: told the peers");
     }
 
@@ -4180,6 +4215,7 @@ impl<'n, 'a> Control<'n, 'a> {
                 error: e.clone(),
             }),
             enrollment: self.enrollment.clone(),
+            routes: self.gateway_status(),
             // the resolver's thread adds it (see `Node::status`)
             dns: None,
             peers,

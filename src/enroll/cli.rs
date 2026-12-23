@@ -581,7 +581,7 @@ fn first_routes(
         } else {
             ""
         };
-        safe_println!("  {} via {}{note}", route.prefix, route.via.to_canonical());
+        safe_println!("  {} via {}{note}", route.prefix, route.through());
     }
     if yes {
         // --yes confirms the enrollment, not traffic to public addresses
@@ -707,7 +707,8 @@ impl Offer<'_> {
                 format!("rejected {zone}: its names aren't looked up through the network")
             }
             (Offer::Route(prefix, r), true, _) => {
-                let via = for_terminal(&r.via);
+                let via = r.through();
+                let via = for_terminal(&via);
                 match r.public {
                     true => format!(
                         "accepted {prefix}: traffic to these public addresses goes through the \
@@ -890,7 +891,7 @@ pub fn describe_bundle(text: &str) -> io::Result<String> {
                 let routes: Vec<String> = n
                     .routes
                     .iter()
-                    .map(|r| format!("{} via {}", r.prefix, r.via.to_canonical()))
+                    .map(|r| format!("{} via {}", r.prefix, r.through()))
                     .collect();
                 out.push_str(&format!("  routes:     {}\n", routes.join(", ")));
             }
@@ -942,6 +943,7 @@ mod tests {
         let route = |prefix: &str, state, public| OfferedRoute {
             prefix: prefix.into(),
             via: "fd00::1".into(),
+            backups: Vec::new(),
             state,
             public,
             reason: None,

@@ -4,7 +4,8 @@ use std::{fmt::Write, net::SocketAddr};
 
 use crate::{
     controlplane::status::{
-        ConntrackStatus, Hostmap, PeerState, PeerStatus, RelayStatus, RuleCounts, Status, Traffic,
+        ConntrackStatus, GatewayState, Hostmap, PeerState, PeerStatus, RelayStatus, RouteStatus,
+        RuleCounts, Status, Traffic,
     },
     node::files::format_time,
 };
@@ -28,7 +29,29 @@ fn route_line(route: &crate::controlplane::status::OfferedRoute) -> String {
             printable(route.reason.as_deref().unwrap_or("?"))
         ),
     };
-    format!("{prefix} via {}{public}: {state}", printable(&route.via))
+    format!(
+        "{prefix} via {}{public}: {state}",
+        printable(&route.through())
+    )
+}
+
+/// A route with several gateways, for the overview.
+fn gateways_line(route: &RouteStatus) -> String {
+    let gateways: Vec<String> = route
+        .gateways
+        .iter()
+        .map(|g| {
+            let state = match (g.active, g.state) {
+                (true, GatewayState::Failed) => "used, not responding",
+                (true, _) => "used",
+                (false, GatewayState::Failed) => "not responding",
+                (false, GatewayState::Recovering) => "responding again",
+                (false, GatewayState::Up | GatewayState::Idle) => "standby",
+            };
+            format!("{} ({state})", printable(&g.address))
+        })
+        .collect();
+    format!("{} via {}", printable(&route.prefix), gateways.join(", "))
 }
 
 /// What one of the bundle's segments carries, for the overview.
@@ -214,6 +237,10 @@ pub fn overview(status: &Status, now: u64, earlier: Option<&Earlier>) -> String 
             let label = if i == 0 { "dns zones:" } else { "" };
             let _ = writeln!(out, "{label:<13}{}", zone_line(zone));
         }
+    }
+    for (i, route) in status.routes.iter().enumerate() {
+        let label = if i == 0 { "gateways:" } else { "" };
+        let _ = writeln!(out, "{label:<13}{}", gateways_line(route));
     }
     let t = &status.traffic;
     let total = earlier.and_then(|e| e.rates(Some(e.status.traffic), *t));
@@ -898,13 +925,15 @@ mod tests {
     use super::*;
     use crate::{
         controlplane::status::{
-            Counters, FirewallStatus, HandshakeCounters, NodeInfo, RuleStatus, Traffic,
+            Counters, FirewallStatus, GatewayStatus, HandshakeCounters, NodeInfo, RuleStatus,
+            Traffic,
         },
         dataplane::{rx::RxStats, tx::TxStats},
     };
 
     fn status() -> Status {
         Status {
+            routes: Vec::new(),
             dns: None,
             version: "1.0.0".into(),
             uptime: 7_380,
@@ -1051,6 +1080,11 @@ fd00::9  - (relay)  down   -                 -       -         -
             EnrollmentStatus, NoticeStatus, OfferedDestination, OfferedRoute, OfferedZone,
             RouteState,
         };
+        let gateway = |address: &str, active, state| GatewayStatus {
+            address: address.into(),
+            active,
+            state,
+        };
         let status = Status {
             enrollment: Some(EnrollmentStatus {
                 server: "https://enroll.example.com".into(),
@@ -1073,6 +1107,7 @@ fd00::9  - (relay)  down   -                 -       -         -
                     OfferedRoute {
                         prefix: "10.77.0.0/16".into(),
                         via: "fd00::1".into(),
+                        backups: Vec::new(),
                         state: RouteState::Undecided,
                         public: false,
                         reason: None,
@@ -1080,6 +1115,7 @@ fd00::9  - (relay)  down   -                 -       -         -
                     OfferedRoute {
                         prefix: "8.8.8.0/24".into(),
                         via: "fd00::1".into(),
+                        backups: vec!["fd00::2".into()],
                         state: RouteState::Accepted,
                         public: true,
                         reason: None,
@@ -1114,6 +1150,13 @@ fd00::9  - (relay)  down   -                 -       -         -
                 ],
                 ..Default::default()
             }),
+            routes: vec![RouteStatus {
+                prefix: "8.8.8.0/24".into(),
+                gateways: vec![
+                    gateway("fd00::1", false, GatewayState::Failed),
+                    gateway("fd00::2", true, GatewayState::Up),
+                ],
+            }],
             peers: vec![],
             ..status()
         };
@@ -1127,11 +1170,12 @@ enrollment:  https://enroll.example.com
 notices:     1970-01-02 00:00:00 UTC  New device phone joined [2J
              1970-01-03 00:00:00 UTC  Bye
 routes:      10.77.0.0/16 via fd00::1: not used until accepted: weft accept 10.77.0.0/16 (or weft reject)
-             8.8.8.0/24 via fd00::1, public addresses: used
+             8.8.8.0/24 via fd00::1, then fd00::2, public addresses: used
 segments:    friends, 224.0.0.167:53317: used
              tv 2, 224.0.0.167:53317: not used until accepted: weft accept 'tv 2=224.0.0.167:53317' (or weft reject)
 dns zones:   internal via fd00::1, fd00::2: not used until accepted: weft accept internal (or weft reject)
              example.org via 10.0.0.53, public names: left out: the configuration has it itself
+gateways:    8.8.8.0/24 via fd00::1 (not responding), fd00::2 (used)
 "
         ), "{text}");
     }

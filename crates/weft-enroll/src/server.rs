@@ -24,8 +24,8 @@ use super::{
     log_limit::limited,
     message::{
         Answer, Blocked, BlockedEntry, Body, Bundle, ErrorCode, Invite, MAX_ADDRESSES, MAX_BLOCKED,
-        MAX_BUNDLE, MAX_CAS, MAX_CLOCK_SKEW, MAX_ENDPOINTS, MAX_HOSTS, MAX_ROUTES, MAX_RULES,
-        Machine, Network, Notice, Proto, Request, Route, Rule, SignedBundle, hex,
+        MAX_BUNDLE, MAX_CAS, MAX_CLOCK_SKEW, MAX_ENDPOINTS, MAX_GATEWAYS, MAX_HOSTS, MAX_ROUTES,
+        MAX_RULES, Machine, Network, Notice, Proto, Request, Route, Rule, SignedBundle, hex,
         new_handback_code,
     },
     prefix::{Prefix, to_mapped},
@@ -127,11 +127,11 @@ pub struct ServedRoute {
     /// No host bits set.
     pub prefix: Prefix,
     pub groups: Vec<String>,
-    /// The machine that serves it (see `Grant::machine`); None: the
-    /// managed nodes (the replicas' own lighthouses), devices route it
-    /// through the first one. Nobody gets the route while there's no such
-    /// device.
-    pub gateway: Option<DeviceId>,
+    /// The machines that serve it (see `Grant::machine`); none: the
+    /// managed nodes (the replicas' own lighthouses). Devices route it
+    /// through the first one that works. Nobody gets the route while
+    /// there's no such device.
+    pub gateways: Vec<DeviceId>,
 }
 
 impl ServedRoute {
@@ -210,6 +210,17 @@ impl Settings {
                     route.prefix,
                     route.prefix.network()
                 ));
+            }
+            if route.gateways.len() > MAX_GATEWAYS {
+                return Err(format!(
+                    "routes: {} has {} gateways, at most {MAX_GATEWAYS}",
+                    route.prefix,
+                    route.gateways.len()
+                ));
+            }
+            let mut before = HashSet::new();
+            if !route.gateways.iter().all(|g| before.insert(g)) {
+                return Err(format!("routes: {} has a gateway twice", route.prefix));
             }
             // overlay addresses belong to certificates, never to a gateway;
             // a route may cover them (e.g. a default route): devices send
@@ -2347,12 +2358,13 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         // not its own revoked keys: it renews, and has the new one
         let inputs = self.tx.bundle_inputs(now)?;
         let blocked = self.blocklist_for(&inputs, now, Some(id));
-        // through the first managed node, which serves them
-        let lighthouse = inputs
+        // through the managed nodes, which all serve them
+        let own: Vec<Ipv6Addr> = inputs
             .managed
-            .first()
-            .map(|(_, node)| to_mapped(node.addresses[0].addr()));
-        let routes = self.routes_for(id, &device, lighthouse)?;
+            .iter()
+            .map(|(_, node)| to_mapped(node.addresses[0].addr()))
+            .collect();
+        let routes = self.routes_for(id, &device, &own)?;
         let dns_forward = self.dns_forward(&device.addresses, &inputs.managed);
         let (lighthouses, relays, hosts) = self.lighthouses(inputs.managed);
         let serial = device.bundle.as_ref().map_or(1, |b| b.bundle().serial + 1);
@@ -2436,20 +2448,20 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
     }
 
     /// The routes `device` (with ID `id`) gets: those its groups allow,
-    /// through their gateways (`lighthouse`: the managed nodes'), each
+    /// through their gateways (`lighthouses`: the managed nodes), each
     /// network once. Not to networks it serves itself.
     fn routes_for(
         &self,
         id: DeviceId,
         device: &Device,
-        lighthouse: Option<Ipv6Addr>,
+        lighthouses: &[Ipv6Addr],
     ) -> Result<Vec<Route>> {
         let groups = &device.certificate.tbs().groups;
         let served = |prefix: Prefix| {
             self.settings
                 .routes
                 .iter()
-                .any(|r| r.prefix == prefix && r.gateway == Some(id))
+                .any(|r| r.prefix == prefix && r.gateways.contains(&id))
         };
         let mut gateways: HashMap<DeviceId, Option<Ipv6Addr>> = HashMap::new();
         let mut routes: Vec<Route> = Vec::new();
@@ -2460,9 +2472,9 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
             {
                 continue;
             }
-            let via = match route.gateway {
-                None => lighthouse,
-                Some(gateway) => match gateways.get(&gateway) {
+            let mut through = Vec::with_capacity(route.gateways.len());
+            for &gateway in &route.gateways {
+                let via = match gateways.get(&gateway) {
                     Some(via) => *via,
                     None => {
                         let via = self
@@ -2473,12 +2485,18 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
                         gateways.insert(gateway, via);
                         via
                     }
-                },
-            };
-            if let Some(via) = via {
+                };
+                through.extend(via);
+            }
+            if route.gateways.is_empty() {
+                through.extend(lighthouses.iter().take(MAX_GATEWAYS));
+            }
+            let mut through = through.into_iter();
+            if let Some(via) = through.next() {
                 routes.push(Route {
                     prefix: route.prefix,
                     via,
+                    backups: through.collect(),
                 });
             }
         }
@@ -2596,7 +2614,10 @@ struct DeviceKind {
 pub fn gateway_rules(routes: &[ServedRoute], gateway: Option<DeviceId>) -> Vec<Rule> {
     routes
         .iter()
-        .filter(|route| route.gateway == gateway)
+        .filter(|route| match gateway {
+            Some(id) => route.gateways.contains(&id),
+            None => route.gateways.is_empty(),
+        })
         .map(|route| {
             let within: Vec<Prefix> = routes
                 .iter()
@@ -3593,8 +3614,7 @@ mod tests {
         );
     }
 
-    /// Routes go through the first managed node, to devices in their
-    /// groups; without a managed node, there are none.
+    /// Routes go through the managed nodes, to devices in their groups; without a managed node, there are none.
     #[test]
     fn routes_by_groups() {
         let (mut server, anchor) = server();
@@ -3602,7 +3622,7 @@ mod tests {
         let route = |prefix: &str, groups: &[&str]| ServedRoute {
             prefix: prefix.parse().unwrap(),
             groups: groups.iter().map(|g| g.to_string()).collect(),
-            gateway: None,
+            gateways: Vec::new(),
         };
         with_routes.routes = vec![
             route("192.168.1.0/24", &[]),
@@ -3809,22 +3829,24 @@ mod tests {
     fn machines_serve_routes() {
         let (mut server, anchor) = server();
         let (key, laptop) = (SigningKey::generate(), SigningKey::generate());
+        let second_key = SigningKey::generate();
         let (id, first) = enroll_machine(&mut server, &key, "nas", 100);
+        let (backup, second) = enroll_machine(&mut server, &second_key, "nas2", 100);
         enroll_with_code(&mut server, &laptop, "laptop", 100);
         let mut with_routes = settings(&anchor);
-        let route = |prefix: &str, groups: &[&str], gateway| ServedRoute {
+        let route = |prefix: &str, groups: &[&str], gateways: &[DeviceId]| ServedRoute {
             prefix: prefix.parse().unwrap(),
             groups: groups.iter().map(|g| g.to_string()).collect(),
-            gateway,
+            gateways: gateways.to_vec(),
         };
         with_routes.routes = vec![
-            route("192.168.0.0/16", &["staff"], Some(id)),
-            route("192.168.0.0/16", &[], Some(id)),
+            route("192.168.0.0/16", &["staff"], &[id, backup]),
+            route("192.168.0.0/16", &[], &[id]),
             // through nobody: there's no managed node, no such device
-            route("192.168.1.0/24", &[], None),
-            route("192.168.2.0/24", &[], Some([9; 16])),
+            route("192.168.1.0/24", &[], &[]),
+            route("192.168.2.0/24", &[], &[[9; 16]]),
         ];
-        server.set_settings(with_routes).unwrap().unwrap();
+        server.set_settings(with_routes.clone()).unwrap().unwrap();
         let own = current_bundle(&mut server, &key, 200).network.unwrap();
         assert_eq!(own.routes, []);
         let inbound = own.machine.unwrap().inbound;
@@ -3839,16 +3861,32 @@ mod tests {
         assert!(!serves("192.168.1.1") && !serves("192.168.2.1"));
         let routes =
             |server: &mut TestServer, t| current_bundle(server, &laptop, t).network.unwrap().routes;
-        let via = to_mapped(first.network.unwrap().certificate.tbs().addresses[0].addr());
-        assert_eq!(
-            routes(&mut server, 200),
+        let address =
+            |b: Bundle| to_mapped(b.network.unwrap().certificate.tbs().addresses[0].addr());
+        let (via, other) = (address(first), address(second));
+        let through = |via, backups| {
             [Route {
                 prefix: "192.168.0.0/16".parse().unwrap(),
-                via
+                via,
+                backups,
             }]
-        );
+        };
+        assert_eq!(routes(&mut server, 200), through(via, vec![other]));
+        // the second one serves it too, and isn't sent to the first
+        let own = current_bundle(&mut server, &second_key, 200)
+            .network
+            .unwrap();
+        assert_eq!(own.routes, []);
+        assert_eq!(own.machine.unwrap().inbound.len(), 1);
         server.remove(id, 300).unwrap();
-        assert_eq!(routes(&mut server, 310), []);
+        assert_eq!(routes(&mut server, 310), through(other, vec![]));
+        server.remove(backup, 320).unwrap();
+        assert_eq!(routes(&mut server, 330), []);
+        // none twice, nor too many
+        for bad in [vec![id, id], (0..9).map(|i| [i; 16]).collect()] {
+            with_routes.routes = vec![route("192.168.2.0/24", &[], &bad)];
+            assert!(server.set_settings(with_routes.clone()).unwrap().is_err());
+        }
     }
 
     #[test]

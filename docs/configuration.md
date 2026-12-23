@@ -811,7 +811,7 @@ via = "fd00::5"      # any of the gateway's addresses
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `[[routes]]` | none | Networks behind other nodes: `prefix` (with no host bits set) and `via`, any address of the gateway. Weft adds a route for each to the TUN device, and changes them on reload (on Android, changes need a restart) |
+| `[[routes]]` | none | Networks behind other nodes: `prefix` (with no host bits set) and `via`, any address of the gateway, or a list of up to 8 gateways, the preferred ones first (see "Several Gateways" below). Weft adds a route for each to the TUN device, and changes them on reload (on Android, changes need a restart) |
 
 A gateway serves the networks its firewall rules name in `local_cidrs` (see Firewall): peers may
 send to them through it, and it sends from them into tunnels, as far as the rules allow. Nothing
@@ -825,7 +825,7 @@ knows the networks as `local_cidrs` names them: if one covers several subnets, i
 their broadcast addresses, so name the subnets themselves.
 
 Trust in the gateway is configured only here, not in certificates: a node accepts packets from a
-routed network only through the tunnel to the gateway it routes that network through, and a
+routed network only through the tunnels to the gateways it lists for that network, and a
 gateway accepts packets to a network only if it serves it.
 
 A packet goes to a peer whose own address it is for first, and only otherwise to a route's
@@ -845,6 +845,43 @@ Weft only carries the packets between the tunnel and the gateway's TUN device; t
 operating system forwards them to the network, and that needs some setup, described next. On
 Linux, Weft's own proxy can reach the network instead, without any of that (see Gateway Proxy
 below).
+
+#### Several Gateways
+
+When a network has several gateways, a route can list them all, the preferred one first:
+
+```toml
+[[routes]]
+prefix = "192.168.100.0/24"
+via = ["fd00::5", "fd00::6"]
+```
+
+All of the network's traffic goes through the first one, as long as it works; the others are only
+backups, not used to share the load:
+
+- If the gateway stops responding while the route is in use, the node connects to the others, and
+  goes on with the first of them that answers: after about 6 seconds if the gateway crashed or
+  lost its network, at once if it was shut down.
+- It keeps trying the preferred ones, every 30 seconds, and returns to one once it responded for a
+  minute.
+- If no other one responds either, the route stays where it is: then it's probably the node's own
+  network that's down, and connections can go on once it's back.
+
+Every node decides this for itself, and the gateways don't know of each other. Each of them needs
+its own setup and firewall rules for the network, and it's up to you that they lead to the same
+one. Weft notices when a gateway is gone, not when a gateway that's there can't reach the network
+behind it.
+
+Connections that are open break when the gateway changes, if it masquerades or uses the gateway
+proxy: the network's hosts see another address then. Programs have to connect again. In
+networks whose hosts answer to the overlay addresses, the answers have to find the way through the
+new gateway, too.
+
+`weft status` shows the gateways of these routes and which one is used:
+
+```text
+gateways:    192.168.100.0/24 via fd00::5 (not responding), fd00::6 (used)
+```
 
 #### Setting Up a Gateway
 

@@ -613,6 +613,7 @@ mod tests {
                     routes: vec![crate::enroll::message::Route {
                         prefix: "192.168.1.0/24".parse().unwrap(),
                         via: "fd00::1".parse().unwrap(),
+                        backups: Vec::new(),
                     }],
                     segments: Vec::new(),
                     poll_interval: 3600,

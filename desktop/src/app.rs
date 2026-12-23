@@ -813,7 +813,7 @@ struct Offer<'a> {
 fn list_offers(enrollment: &Enrollment) -> Vec<Offer<'_>> {
     let routes = enrollment.routes.iter().map(|r| Offer {
         title: r.prefix.clone(),
-        text: format!("Addresses, reached through {}", r.via),
+        text: format!("Addresses, reached through {}", r.through()),
         state: r.state,
         warning: match (r.prefix.ends_with("/0"), r.public) {
             (true, _) => Some(

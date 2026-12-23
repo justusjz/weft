@@ -15,15 +15,34 @@ use crate::{
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Routes {
     /// Longest prefixes first, so that the first match is the best one.
-    routes: Vec<(Prefix, Ipv6Addr)>,
+    routes: Vec<Route>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Route {
+    prefix: Prefix,
+    /// At least one, the preferred ones first.
+    gateways: Vec<Ipv6Addr>,
+    /// Which one packets go through: the control thread's choice (see
+    /// `controlplane::control::gateways`).
+    active: usize,
 }
 
 impl Routes {
-    /// Routes from (prefix, gateway) pairs; the gateway is any of its
-    /// addresses, in the 16-byte form.
-    pub fn new(routes: impl IntoIterator<Item = (Prefix, Ipv6Addr)>) -> Routes {
-        let mut routes: Vec<(Prefix, Ipv6Addr)> = routes.into_iter().collect();
-        routes.sort_by_key(|(prefix, _)| std::cmp::Reverse(prefix.len()));
+    /// Routes from prefixes with their gateways, the preferred ones first;
+    /// a gateway is any of its addresses, in the 16-byte form. They go
+    /// through the first ones.
+    pub fn new(routes: impl IntoIterator<Item = (Prefix, Vec<Ipv6Addr>)>) -> Routes {
+        let mut routes: Vec<Route> = routes
+            .into_iter()
+            .filter(|(_, gateways)| !gateways.is_empty())
+            .map(|(prefix, gateways)| Route {
+                prefix,
+                gateways,
+                active: 0,
+            })
+            .collect();
+        routes.sort_by_key(|r| std::cmp::Reverse(r.prefix.len()));
         Routes { routes }
     }
 
@@ -32,18 +51,37 @@ impl Routes {
     pub fn via(&self, dst: IpAddr) -> Option<Ipv6Addr> {
         self.routes
             .iter()
-            .find(|(prefix, _)| prefix.contains(dst))
-            .map(|&(_, via)| via)
+            .find(|r| r.prefix.contains(dst))
+            .map(|r| r.gateways[r.active])
     }
 
     /// The networks routed through a gateway for which `is_gateway` holds
-    /// (e.g. one of the gateway's addresses): what it may send from.
+    /// (e.g. one of the gateway's addresses): what it may send from. Also
+    /// those that go through another one now: answers to what went through
+    /// this one may still be on their way.
     pub fn through(&self, is_gateway: impl Fn(Ipv6Addr) -> bool) -> Vec<Prefix> {
         self.routes
             .iter()
-            .filter(|&&(_, via)| is_gateway(via))
-            .map(|&(prefix, _)| prefix)
+            .filter(|r| r.gateways.iter().any(|&via| is_gateway(via)))
+            .map(|r| r.prefix)
             .collect()
+    }
+
+    /// The routes with several gateways: the prefix, the gateways, and
+    /// which one it goes through.
+    pub fn with_choice(&self) -> impl Iterator<Item = (Prefix, &[Ipv6Addr], usize)> {
+        self.routes
+            .iter()
+            .filter(|r| r.gateways.len() > 1)
+            .map(|r| (r.prefix, r.gateways.as_slice(), r.active))
+    }
+
+    /// Choose the gateway of each route with several: `choice` gets what
+    /// `with_choice` has, and returns the new one.
+    pub fn choose(&mut self, mut choice: impl FnMut(Prefix, &[Ipv6Addr], usize) -> usize) {
+        for r in self.routes.iter_mut().filter(|r| r.gateways.len() > 1) {
+            r.active = choice(r.prefix, &r.gateways, r.active).min(r.gateways.len() - 1);
+        }
     }
 }
 
@@ -56,7 +94,7 @@ pub struct Addressing {
     /// `local_cidrs`. Changes when the rules are reloaded.
     served: ArcSwap<PrefixSet>,
     /// The networks behind other nodes. Changes when the routes are
-    /// reloaded.
+    /// reloaded, and when one goes through another gateway.
     routes: ArcSwap<Routes>,
     /// The broadcast addresses of our own IPv4 networks (e.g. 10.0.0.255
     /// for 10.0.0.3/24), which no peer has.
@@ -206,14 +244,14 @@ mod tests {
             "fd00::1/64".parse().unwrap(),
         ]);
         let routes = Routes::new([
-            ("10.0.0.0/8".parse().unwrap(), "fd00::5".parse().unwrap()),
-            ("::/0".parse().unwrap(), "fd00::6".parse().unwrap()),
+            ("10.0.0.0/8".parse().unwrap(), vec![gw("fd00::5")]),
+            ("::/0".parse().unwrap(), vec![gw("fd00::6")]),
         ]);
-        let gw = |ip: &str| a.gateway(&routes, ip.parse().unwrap());
-        assert_eq!(gw("10.9.0.1"), Some("fd00::5".parse().unwrap()));
-        assert_eq!(gw("2001:db8::1"), Some("fd00::6".parse().unwrap()));
-        assert_eq!(gw("10.42.0.7"), None);
-        assert_eq!(gw("fd00::7"), None);
+        let through = |ip: &str| a.gateway(&routes, ip.parse().unwrap());
+        assert_eq!(through("10.9.0.1"), Some(gw("fd00::5")));
+        assert_eq!(through("2001:db8::1"), Some(gw("fd00::6")));
+        assert_eq!(through("10.42.0.7"), None);
+        assert_eq!(through("fd00::7"), None);
     }
 
     fn ip(s: &str) -> IpAddr {
@@ -257,10 +295,10 @@ mod tests {
     #[test]
     fn longest_prefix_wins() {
         let routes = Routes::new([
-            ("10.0.0.0/8".parse().unwrap(), gw("fd00::5")),
-            ("10.1.0.0/16".parse().unwrap(), gw("fd00::6")),
-            ("0.0.0.0/0".parse().unwrap(), gw("fd00::7")),
-            ("2001:db8::/32".parse().unwrap(), gw("fd00::8")),
+            ("10.0.0.0/8".parse().unwrap(), vec![gw("fd00::5")]),
+            ("10.1.0.0/16".parse().unwrap(), vec![gw("fd00::6")]),
+            ("0.0.0.0/0".parse().unwrap(), vec![gw("fd00::7")]),
+            ("2001:db8::/32".parse().unwrap(), vec![gw("fd00::8")]),
         ]);
         assert_eq!(routes.via(ip("10.1.2.3")), Some(gw("fd00::6")));
         assert_eq!(routes.via(ip("10.2.2.3")), Some(gw("fd00::5")));
