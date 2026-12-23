@@ -140,6 +140,23 @@ enum Weft {
         try result(weft_decide(routes, names.joined(separator: "\n"), accept))
     }
 
+    /// A profile's own inbound firewall rules.
+    static func inboundRules(profile: String) throws -> [InboundRule] {
+        try result(weft_inbound_rules(profile))
+    }
+
+    /// The profile with another inbound rule: `proto` is tcp, udp, icmp or
+    /// any; no `port` ("53317" or "8000-8999"): every port; `groups`
+    /// separated by commas, nil: everyone.
+    static func addInboundRule(profile: String, proto: String, port: String?, groups: String?) throws -> String {
+        try result(weft_add_inbound_rule(profile, proto, port, groups))
+    }
+
+    /// The profile without the rule at `index` in `inboundRules`.
+    static func removeInboundRule(profile: String, index: Int) throws -> String {
+        try result(weft_remove_inbound_rule(profile, index))
+    }
+
     /// Runs an enrolled profile's enrollment thread while its tunnel is
     /// down.
     static func startEnrollment(profile: String, state: String) throws -> Int64 {
@@ -320,7 +337,9 @@ struct Summary: Decodable {
 
 /// What an enrolled profile's network offers: a route to `name`, a prefix,
 /// through the node at `via`; or, with `zone`, DNS servers of its own,
-/// `via`, for the names in the zone `name`.
+/// `via`, for the names in the zone `name`; or, with `segment`, what that
+/// segment carries: multicast or broadcast to `via`, between the segment's
+/// devices (`name` is then "segment=destination").
 struct Offer: Equatable, Identifiable {
     enum State: String, Decodable {
         case accepted, rejected
@@ -338,6 +357,7 @@ struct Offer: Equatable, Identifiable {
     /// or names.
     let `public`: Bool
     let reason: String?
+    var segment: String?
 
     var id: String { name }
     /// A default route: all of the device's traffic.
@@ -361,8 +381,15 @@ private struct Offers: Decodable {
         let reason: String?
     }
 
+    struct Carried: Decodable {
+        let segment, destination: String
+        let state: Offer.State
+        let reason: String?
+    }
+
     let routes: [Route]
     let zones: [Zone]
+    let segments: [Carried]
 
     var all: [Offer] {
         routes.map {
@@ -371,7 +398,25 @@ private struct Offers: Decodable {
             Offer(
                 name: $0.zone, zone: true, via: $0.servers.joined(separator: ", "), state: $0.state,
                 public: $0.public, reason: $0.reason)
+        } + segments.map {
+            Offer(
+                name: "\($0.segment)=\($0.destination)", zone: false, via: $0.destination, state: $0.state,
+                public: false, reason: $0.reason, segment: $0.segment)
         }
+    }
+}
+
+/// An inbound firewall rule of a profile: `proto` to `port` (nil: every
+/// one) from the `groups` or addresses in `cidrs` (both nil: from everyone),
+/// to this device, or the networks `localCidrs` behind it.
+struct InboundRule: Decodable, Equatable {
+    let proto: String
+    let port: String?
+    let groups, cidrs, localCidrs: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case proto, port, groups, cidrs
+        case localCidrs = "local_cidrs"
     }
 }
 

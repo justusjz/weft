@@ -196,7 +196,7 @@ private struct JoinSteps: View {
                     Text("If that isn't what you expected, delete the profile before connecting.")
                 }
                 if !offers.isEmpty {
-                    Section("The network also offers these routes and names. Use them?") {
+                    Section("The network also offers this. Use it?") {
                         ForEach(offers) { OfferText(offer: $0) }
                     }
                 }

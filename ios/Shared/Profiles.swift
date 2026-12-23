@@ -199,8 +199,8 @@ final class Profiles: @unchecked Sendable {
         exists(id, "routes") ? try open(id, "routes") : nil
     }
 
-    /// The routes and DNS zones an enrolled profile's network offers, and
-    /// what became of them; empty for one that isn't enrolled, or can't be
+    /// The routes, DNS zones and segments an enrolled profile's network offers,
+    /// and what became of them; empty for one that isn't enrolled, or can't be
     /// read.
     func offers(_ id: String) -> [Offer] {
         do {
@@ -219,6 +219,21 @@ final class Profiles: @unchecked Sendable {
     /// Accepts (or rejects) `names` (see `Offer.name`) from now on.
     func decide(_ id: String, _ names: [String], accept: Bool) throws {
         try seal(id, "routes", Weft.decide(routes(id), names: names, accept: accept))
+    }
+
+    /// The profile's own inbound firewall rules.
+    func rules(_ id: String) throws -> [InboundRule] {
+        try Weft.inboundRules(profile: read(id))
+    }
+
+    /// Adds an inbound rule (see `Weft.addInboundRule`).
+    func addRule(_ id: String, proto: String, port: String?, groups: String?) throws {
+        try seal(id, "bin", Weft.addInboundRule(profile: read(id), proto: proto, port: port, groups: groups))
+    }
+
+    /// Removes the rule at `index` in `rules`.
+    func removeRule(_ id: String, at index: Int) throws {
+        try seal(id, "bin", Weft.removeInboundRule(profile: read(id), index: index))
     }
 
     /// What the profile's tunnel needs, as it is now.

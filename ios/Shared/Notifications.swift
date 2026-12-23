@@ -28,9 +28,9 @@ enum Notifications {
     /// to decide.
     static func offers(_ profile: String) {
         show(
-            "routes", title: "New routes or names in \(profile)",
+            "routes", title: "New offers in \(profile)",
             text: """
-                The network offers new routes or names. Open Weft to accept or reject them; until then, they \
+                The network offers new routes, names or segments. Open Weft to accept or reject them; until then, they \
                 aren't used.
                 """)
     }

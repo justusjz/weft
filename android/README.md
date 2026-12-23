@@ -59,10 +59,11 @@ the phone or elsewhere) and type in the code the page shows. Any app can
 claim `weft://` links: send invites with codes only to the person they're
 for.
 
-An enrolled profile has no firewall rules (everything outbound, inbound
-only replies and pings), unless it joined as a machine, which the app asks
-about if the invite is for one: then the server adds inbound rules, and
-its routes and DNS zones are used without asking (see "Machines" in docs/enrollment.md).
+An enrolled profile starts without firewall rules (everything outbound, inbound
+only replies and pings); "Firewall" in a profile's menu adds and removes inbound ones, e.g. TCP
+53317 to receive files with LocalSend (`src/node/inbound.rs`). If it joined as a machine, which the
+app asks about if the invite is for one, the server adds inbound rules, and
+its routes, DNS zones and segments are used without asking (see "Machines" in docs/enrollment.md).
 Its certificate, CAs, lighthouses and relays come from the server. The app keeps the enrollment's state encrypted like profiles, and
 the VPN service owns its enrollment thread: while connected, it polls the
 server, renews the certificate (with a new key) and reloads; the server's

@@ -116,6 +116,10 @@ extension Button where L == Text {
     public init<S: StringProtocol>(_ title: S, role: ButtonRole?, action: @escaping @MainActor () -> Void) {}
 }
 public struct Toggle<L: View>: Leaf { public init(isOn: Binding<Bool>, @ViewBuilder label: () -> L) {} }
+extension Toggle where L == Text { public init<S: StringProtocol>(_ title: S, isOn: Binding<Bool>) {} }
+public struct Picker<V: Hashable, C: View>: Leaf {
+    public init<S: StringProtocol>(_ title: S, selection: Binding<V>, @ViewBuilder content: () -> C) {}
+}
 public struct Menu<L: View, C: View>: Leaf {
     public init(@ViewBuilder content: () -> C, @ViewBuilder label: () -> L) {}
 }

@@ -1,14 +1,14 @@
 import SwiftUI
 
-/// What the network offers: a route or a DNS zone, through which nodes, and
+/// What the network offers: a route, a DNS zone or a segment's multicast, and
 /// what's special about it.
 struct OfferText: View {
     let offer: Offer
 
     var body: some View {
         VStack(alignment: .leading) {
-            Text(offer.name).monospaced()
-            Text(offer.zone ? "names ending in this, looked up at \(offer.via)" : "through \(offer.via)")
+            Text(offer.segment == nil ? offer.name : offer.via).monospaced()
+            Text(explanation)
                 .font(.footnote).foregroundStyle(.secondary)
             if offer.isDefault {
                 warning("""
@@ -24,13 +24,23 @@ struct OfferText: View {
         }
     }
 
+    private var explanation: String {
+        if let segment = offer.segment {
+            return """
+                multicast in the segment \(segment): apps here and on its other devices can find each other. \
+                Also lets it through the firewall, from those devices.
+                """
+        }
+        return offer.zone ? "names ending in this, looked up at \(offer.via)" : "through \(offer.via)"
+    }
+
     private func warning(_ text: String) -> some View {
         Text(text).font(.footnote).foregroundStyle(.red)
     }
 }
 
-/// The routes and DNS zones an enrolled profile's network offers, to accept
-/// or reject each. A tunnel that runs with the profile connects again for
+/// The routes, DNS zones and segments an enrolled profile's network offers,
+/// to accept or reject each. A tunnel that runs with the profile connects again for
 /// new decisions: the routes and the resolver are the tunnel's.
 struct OffersView: View {
     @Environment(Model.self) private var model
@@ -48,7 +58,7 @@ struct OffersView: View {
         NavigationStack {
             List {
                 Section {
-                    if offers.isEmpty { Text("This network offers no routes or names.") }
+                    if offers.isEmpty { Text("This network offers no routes, names or segments.") }
                     ForEach(offers) { row($0) }
                     if undecided.count > 1 {
                         Button("Use all new") { decide(undecided, true) }
@@ -56,7 +66,8 @@ struct OffersView: View {
                 } header: {
                     Text("""
                         Networks to reach through Weft, e.g. a home network, and names the network has DNS \
-                        servers of its own for, e.g. of its devices. Weft only uses those you accept.
+                        servers of its own for, e.g. of its devices; and segments, in which apps like LocalSend \
+                        find each other. Weft only uses those you accept.
                         """)
                         .textCase(nil)
                 } footer: {
@@ -65,7 +76,7 @@ struct OffersView: View {
                 Button("Check for updates") { Task { await model.refresh(profile) } }
                 if let error { Text(error).foregroundStyle(.red) }
             }
-            .navigationTitle("Routes and names")
+            .navigationTitle("Routes, names and segments")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Close") { dismiss() } }
@@ -116,6 +127,119 @@ struct OffersView: View {
         case .undecided: "Not used until you accept it"
         case .leftOut: "Left out: \(offer.reason ?? "")"
         }
+    }
+}
+
+/// A profile's own inbound firewall rules: to add simple ones, and remove
+/// any. A tunnel that runs with the profile connects again for changes.
+struct FirewallView: View {
+    @Environment(Model.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let profile: Profile
+    @State private var rules: [InboundRule] = []
+    @State private var machine = false
+    @State private var changed = false
+    @State private var error: String?
+    @State private var proto = "tcp"
+    @State private var port = ""
+    @State private var everyone = true
+    @State private var groups = ""
+
+    private var ports: Bool { proto == "tcp" || proto == "udp" }
+
+    /// Every port only if the user chose any protocol.
+    private var complete: Bool {
+        !(ports && port.isEmpty) && (everyone || !groups.isEmpty)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    if rules.isEmpty { Text("No rules of your own.") }
+                    ForEach(Array(rules.enumerated()), id: \.offset) { index, rule in row(index, rule) }
+                } header: {
+                    Text("""
+                        What other devices in the network may reach on this one. Answers to what this device \
+                        started always get through. To receive files with LocalSend, allow TCP 53317.
+                        """)
+                        .textCase(nil)
+                } footer: {
+                    if machine { Text("The enrollment server's rules for this device apply too.") }
+                }
+                Section {
+                    Picker("Protocol", selection: $proto) {
+                        ForEach(["tcp", "udp", "icmp", "any"], id: \.self) { Text(name($0)) }
+                    }
+                    if ports { TextField("Port, or range (8000-8999)", text: $port) }
+                    Toggle("Everyone in the network", isOn: $everyone)
+                    if !everyone { TextField("Groups, separated by commas", text: $groups) }
+                    Button("Add") { add() }.disabled(!complete)
+                    if let error { Text(error).foregroundStyle(.red) }
+                } header: {
+                    Text("New rule")
+                } footer: {
+                    if changed && model.runs(profile) { Text("Weft connects again to use the new rules.") }
+                }
+            }
+            .navigationTitle("Firewall")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Close") { dismiss() } }
+            }
+        }
+        .task {
+            let state = try? model.profiles?.state(profile.id)
+            machine = state.flatMap { try? Weft.summary(state: $0) }?.machine ?? false
+            do { try load() } catch { self.error = error.localizedDescription }
+        }
+        .onDisappear {
+            if changed && model.runs(profile) { Task { await model.reconnect() } }
+        }
+    }
+
+    private func load() throws {
+        rules = try model.profiles?.rules(profile.id) ?? []
+    }
+
+    private func add() {
+        change {
+            try $0.addRule(profile.id, proto: proto, port: ports ? port : nil, groups: everyone ? nil : groups)
+            port = ""
+            groups = ""
+        }
+    }
+
+    private func change(_ edit: (Profiles) throws -> Void) {
+        guard let profiles = model.profiles else { return }
+        do {
+            try edit(profiles)
+            changed = true
+            error = nil
+            try load()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func row(_ index: Int, _ rule: InboundRule) -> some View {
+        HStack {
+            VStack(alignment: .leading) {
+                Text([name(rule.proto), rule.port].compactMap { $0 }.joined(separator: " ")).monospaced()
+                Text(who(rule)).font(.footnote).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Remove") { change { try $0.removeRule(profile.id, at: index) } }.buttonStyle(.bordered)
+        }
+    }
+
+    private func name(_ proto: String) -> String {
+        proto == "any" ? "Any" : proto.uppercased()
+    }
+
+    private func who(_ rule: InboundRule) -> String {
+        let from = (rule.groups ?? rule.cidrs)?.joined(separator: ", ") ?? "everyone in the network"
+        return "from \(from)" + (rule.localCidrs.map { ", to \($0.joined(separator: ", "))" } ?? "")
     }
 }
 

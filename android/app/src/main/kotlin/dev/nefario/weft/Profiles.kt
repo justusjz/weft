@@ -34,7 +34,7 @@ data class Notice(val id: Long, val time: Long, val text: String)
  * and the enrollment's state (`$id.state`, holding the key), which only
  * the VPN service changes (its enrollment threads). Its notices, whether
  * the user has to sign in again, and the user's decisions on its network's
- * routes and DNS zones, and whether it's a machine (`$id.routes`), are kept beside them.
+ * routes, DNS zones and segments, and whether it's a machine (`$id.routes`), are kept beside them.
  */
 class Profiles(private val context: Context) {
     private val dir = File(context.filesDir, "profiles").apply { mkdirs() }
@@ -87,18 +87,30 @@ class Profiles(private val context: Context) {
     fun state(id: String): String? =
         File(dir, "$id.state").takeIf { it.exists() }?.let { String(decrypt(it.readBytes())) }
 
-    /** Replaces the state atomically (a new file, renamed over the old one). */
-    fun writeState(id: String, state: String) {
-        val temporary = File(dir, "$id.state.tmp")
+    fun writeState(id: String, state: String) = replace(id, "state", state)
+
+    /** Replaces the file atomically (a new file, renamed over the old one). */
+    private fun replace(id: String, suffix: String, text: String) {
+        val temporary = File(dir, "$id.$suffix.tmp")
         temporary.outputStream().use {
-            it.write(encrypt(state.toByteArray()))
+            it.write(encrypt(text.toByteArray()))
             it.fd.sync()
         }
-        if (!temporary.renameTo(File(dir, "$id.state"))) {
-            throw java.io.IOException("can't replace the enrollment's state")
+        if (!temporary.renameTo(File(dir, "$id.$suffix"))) {
+            throw java.io.IOException("can't replace the profile's $suffix file")
         }
         changed()
     }
+
+    /** The profile's own inbound firewall rules. */
+    fun rules(id: String): List<InboundRule> = InboundRule.parse(Weft.inboundRules(read(id)))
+
+    /** Adds an inbound rule (see [Weft.addInboundRule]); throws if it isn't one. */
+    fun addRule(id: String, proto: String, port: String?, groups: String?) =
+        replace(id, "bin", Weft.addInboundRule(read(id), proto, port, groups))
+
+    /** Removes the rule at [index] in [rules]. */
+    fun removeRule(id: String, index: Int) = replace(id, "bin", Weft.removeInboundRule(read(id), index))
 
     /** Tells the app (in the other process, too) that a profile's files changed. */
     private fun changed() {
@@ -118,8 +130,8 @@ class Profiles(private val context: Context) {
     }
 
     /**
-     * The routes and DNS zones an enrolled profile's network offers, and
-     * what became of them; empty for one that isn't enrolled (or can't be
+     * The routes, DNS zones and segments an enrolled profile's network
+     * offers, and what became of them; empty for one that isn't enrolled (or can't be
      * read).
      */
     fun offers(id: String): List<Offer> = runCatching {
@@ -169,7 +181,7 @@ class Profiles(private val context: Context) {
     }
 
     fun delete(id: String) {
-        for (suffix in listOf("bin", "state", "state.tmp", "name", "reauth", "notices", "routes")) {
+        for (suffix in listOf("bin", "bin.tmp", "state", "state.tmp", "name", "reauth", "notices", "routes")) {
             File(dir, "$id.$suffix").delete()
         }
         if (selected() == id) selectedFile.delete()

@@ -22,6 +22,10 @@
 //! - `offers(profile, state, routes): String`: the routes and DNS zones the
 //!   network offers, and what became of them (JSON, as in `weft status`);
 //!   `decide(routes, names, accept): String` the new decisions.
+//! - `inboundRules(profile): String`: a profile's own inbound firewall rules
+//!   (JSON); `addInboundRule(profile, proto, port, groups): String` and
+//!   `removeInboundRule(profile, index): String` the profile with one more,
+//!   or without one.
 //! - The enrollment thread of a running node (its handle), or of a profile
 //!   alone (`startEnrollment(profile, state)`, while the VPN is off): the
 //!   app takes its events with `event(handle): Event?` (blocking, on a
@@ -59,6 +63,7 @@ use jni::{
 use weft::{
     Config, Node, Prepared, SystemInfo, Tun,
     enrollment::{self, CollectError, Enrolling, Enrollment, Event, Progress, State, Stored},
+    inbound,
 };
 
 /// Running nodes, by handle.
@@ -813,6 +818,60 @@ pub extern "system" fn Java_dev_nefario_weft_Weft_machineDecisions<'caller>(
 ) -> JString<'caller> {
     throwing(&mut unowned, |env| {
         new_string(env, Some(&enrollment::machine_decisions()))
+    })
+}
+
+/// `inboundRules(profile: String): String`: the profile's own inbound
+/// firewall rules, as JSON: `proto`, and if given `port`, `groups`, `cidrs`
+/// and `local_cidrs`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_nefario_weft_Weft_inboundRules<'caller>(
+    mut unowned: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    profile: JString<'caller>,
+) -> JString<'caller> {
+    throwing(&mut unowned, |env| {
+        let rules = inbound::list(&string(env, &profile)?).map_err(Failure::Profile)?;
+        let json = serde_json::to_string(&rules).map_err(|e| Failure::Io(io::Error::other(e)))?;
+        new_string(env, Some(&json))
+    })
+}
+
+/// `addInboundRule(profile: String, proto: String, port: String?, groups:
+/// String?): String`: the profile with another rule. No `port`: every port;
+/// `groups`, separated by commas, null: everyone.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_nefario_weft_Weft_addInboundRule<'caller>(
+    mut unowned: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    profile: JString<'caller>,
+    proto: JString<'caller>,
+    port: JString<'caller>,
+    groups: JString<'caller>,
+) -> JString<'caller> {
+    throwing(&mut unowned, |env| {
+        let (profile, proto) = (string(env, &profile)?, string(env, &proto)?);
+        let (port, groups) = (optional(env, &port)?, optional(env, &groups)?);
+        let text = inbound::add(&profile, &proto, port.as_deref(), groups.as_deref())
+            .map_err(Failure::Profile)?;
+        new_string(env, Some(&text))
+    })
+}
+
+/// `removeInboundRule(profile: String, index: Int): String`: the profile
+/// without the rule at `index` in `inboundRules`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_nefario_weft_Weft_removeInboundRule<'caller>(
+    mut unowned: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    profile: JString<'caller>,
+    index: jint,
+) -> JString<'caller> {
+    throwing(&mut unowned, |env| {
+        // a negative one is no rule's either
+        let index = usize::try_from(index).unwrap_or(usize::MAX);
+        let text = inbound::remove(&string(env, &profile)?, index).map_err(Failure::Profile)?;
+        new_string(env, Some(&text))
     })
 }
 

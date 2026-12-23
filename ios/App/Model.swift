@@ -23,6 +23,7 @@ enum Sheet: Identifiable {
     case join(Invite)
     case details(Profile)
     case offers(Profile)
+    case firewall(Profile)
     case signIn(Profile)
 
     var id: String {
@@ -30,6 +31,7 @@ enum Sheet: Identifiable {
         case .join(let invite): "join \(invite.id)"
         case .details(let profile): "details \(profile.id)"
         case .offers(let profile): "offers \(profile.id)"
+        case .firewall(let profile): "firewall \(profile.id)"
         case .signIn(let profile): "sign in \(profile.id)"
         }
     }

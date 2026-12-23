@@ -412,7 +412,7 @@ uses only the routes the user accepted. Machines take them without asking (see M
 - `weft refresh` (or "Check for updates" in the apps) gets a route the admin just added
   without waiting for the next poll.
 - The apps ask about the routes when joining a network, mark a profile with routes not
-  decided on ("New routes or names: review"), and decide in their "Routes and names" dialog (in the profile's menu), which
+  decided on, and decide in their "Routes, names and segments" dialog (in the profile's menu), which
   connects again to use the new decisions (the routes are the VPN's). New routes in a later
   bundle come with a notification. The decisions stay with the profile, encrypted like it.
 
@@ -444,7 +444,8 @@ asking, except those rejected on them.
 What a device takes part in also passes its firewall, without an `[[inbound]]` rule: exactly the
 accepted destinations (on every port, if one names none), and only from the segment's members.
 Everything else an application needs still takes a rule, e.g. TCP 53317 for LocalSend: its
-transfers, and the other devices' answers to its announcements.
+transfers, and the other devices' answers to its announcements. In the apps, "Firewall" in the
+profile's menu adds simple rules (a protocol, a port or a range, from everyone or some groups).
 
 ### Machines
 

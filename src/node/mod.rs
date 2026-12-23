@@ -31,6 +31,7 @@ pub mod files;
 // Weft's own proxy for served networks (`gateway_proxy`)
 #[cfg(target_os = "linux")]
 pub mod gateway;
+pub mod inbound;
 pub mod instance;
 pub mod logging;
 #[cfg(any(

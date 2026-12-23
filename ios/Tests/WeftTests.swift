@@ -174,6 +174,20 @@ final class WeftTests: XCTestCase {
         XCTAssertThrowsError(try Weft.decide("nonsense", names: ["fd01::/64"], accept: true))
     }
 
+    func testInboundRules() throws {
+        let empty = try Weft.defaultProfile()
+        XCTAssertEqual(try Weft.inboundRules(profile: empty), [])
+        let one = try Weft.addInboundRule(profile: empty, proto: "tcp", port: "53317", groups: nil)
+        let two = try Weft.addInboundRule(profile: one, proto: "any", port: nil, groups: "friends, family")
+        XCTAssertEqual(try Weft.inboundRules(profile: two), [
+            InboundRule(proto: "tcp", port: "53317", groups: nil, cidrs: nil, localCidrs: nil),
+            InboundRule(proto: "any", port: nil, groups: ["friends", "family"], cidrs: nil, localCidrs: nil),
+        ])
+        XCTAssertEqual(try Weft.removeInboundRule(profile: two, index: 1), one)
+        XCTAssertThrowsError(try Weft.removeInboundRule(profile: empty, index: 0))
+        XCTAssertThrowsError(try Weft.addInboundRule(profile: empty, proto: "tcp", port: "80", groups: ""))
+    }
+
     /// The app and its extension talk to each other in JSON.
     func testMessages() throws {
         let request = try JSONEncoder().encode(Request.reauthCode(profile: "id", code: "ABC"))

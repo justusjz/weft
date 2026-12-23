@@ -124,6 +124,18 @@ char *weft_offers(const char *profile, const char *_Nullable state, const char *
 // <segment>=<destination>, one per line) accepted, or rejected.
 char *weft_decide(const char *_Nullable routes, const char *names, bool accept);
 
+// A profile's own inbound firewall rules: [{"proto", "port", "groups",
+// "cidrs", "local_cidrs"}], all but "proto" only if given.
+char *weft_inbound_rules(const char *profile);
+
+// The profile with another inbound rule: "proto" is tcp, udp, icmp or any;
+// no `port`: every port; `groups`, separated by commas, null: everyone.
+char *weft_add_inbound_rule(const char *profile, const char *proto, const char *_Nullable port,
+                            const char *_Nullable groups);
+
+// The profile without the rule at `index` in `weft_inbound_rules`.
+char *weft_remove_inbound_rule(const char *profile, size_t index);
+
 // The decisions (`routes`) of a profile that enrolled as a machine: only with
 // these does it take the server's firewall rules, and routes and
 // zones without asking.

@@ -153,6 +153,21 @@ public class Test {
         } catch (IllegalArgumentException e) {
             // expected
         }
+        String open = Weft.addInboundRule(Weft.defaultProfile(), "tcp", "53317", null);
+        open = Weft.addInboundRule(open, "udp", null, "friends, family");
+        check(Weft.inboundRules(open).equals("[{\"proto\":\"tcp\",\"port\":\"53317\"},"
+            + "{\"proto\":\"udp\",\"groups\":[\"friends\",\"family\"]}]"), "rules " + Weft.inboundRules(open));
+        check(Weft.inspect(open, state, null).name.equals("tablet"), "with rules");
+        String closed = Weft.removeInboundRule(Weft.removeInboundRule(open, 0), 0);
+        check(Weft.inboundRules(closed).equals("[]"), "rules removed");
+        for (int index : new int[] {0, -1}) {
+            try {
+                Weft.removeInboundRule(closed, index);
+                check(false, "no such rule: refused");
+            } catch (IllegalArgumentException e) {
+                // expected
+            }
+        }
         Weft.stopEnrollment(handle);
         check(Weft.event(handle) == null, "stopped");
     }

@@ -208,6 +208,27 @@ fn enrolls() {
             result(offered),
             Ok(serde_json::json!({"routes": [], "zones": [], "segments": []}))
         );
+        let rule = weft_add_inbound_rule(
+            profile.as_ptr(),
+            c"tcp".as_ptr(),
+            c"53317".as_ptr(),
+            ptr::null(),
+        );
+        let open = c(result(rule).unwrap().as_str().unwrap());
+        assert_eq!(
+            result(weft_inbound_rules(open.as_ptr())),
+            Ok(serde_json::json!([{"proto": "tcp", "port": "53317"}]))
+        );
+        assert!(result(weft_inspect(open.as_ptr(), state.as_ptr(), ptr::null())).is_ok());
+        let closed = c(result(weft_remove_inbound_rule(open.as_ptr(), 0))
+            .unwrap()
+            .as_str()
+            .unwrap());
+        assert_eq!(
+            result(weft_inbound_rules(closed.as_ptr())),
+            Ok(serde_json::json!([]))
+        );
+        assert!(result(weft_remove_inbound_rule(closed.as_ptr(), 0)).is_err());
         let decided = weft_decide(ptr::null(), c"192.168.1.0/24\ninternal\n".as_ptr(), true);
         let decided = c(result(decided).unwrap().as_str().unwrap());
         let interface = weft_inspect(profile.as_ptr(), state.as_ptr(), decided.as_ptr());

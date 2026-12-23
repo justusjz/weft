@@ -50,6 +50,7 @@ pub mod fuzz;
 pub use node::{
     SystemInfo,
     config::Config,
+    inbound,
     instance::{Interface, Node, Prepared, Tun, inspect, zones},
     logging::message as log_message,
     resolver::{Ask, Question, Record, Upstream},

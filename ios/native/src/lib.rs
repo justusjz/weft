@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 use weft::{
     Ask, Config, Node, Prepared, Record, SystemInfo, Tun,
     enrollment::{self, CollectError, Enrolling, Enrollment, Event, Progress, State, Stored},
+    inbound,
 };
 
 use packets::{Packets, Received};
@@ -642,6 +643,44 @@ pub unsafe extern "C" fn weft_decide(
 #[unsafe(no_mangle)]
 pub extern "C" fn weft_machine_decisions() -> *mut c_char {
     answer(Ok(enrollment::machine_decisions().into()))
+}
+
+/// # Safety
+/// The string is null or a C string that lives for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn weft_inbound_rules(profile: *const c_char) -> *mut c_char {
+    // SAFETY: a C string, as the caller promises
+    let profile = unsafe { string(profile) };
+    answer(inbound::list(&profile).and_then(|rules| serde_json::to_value(rules).map_err(text)))
+}
+
+/// # Safety
+/// The strings are null or C strings that live for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn weft_add_inbound_rule(
+    profile: *const c_char,
+    proto: *const c_char,
+    port: *const c_char,
+    groups: *const c_char,
+) -> *mut c_char {
+    // SAFETY: C strings, as the caller promises
+    let (profile, proto) = unsafe { (string(profile), string(proto)) };
+    // SAFETY: as above
+    let (port, groups) = unsafe { (optional(port), optional(groups)) };
+    let added = inbound::add(&profile, &proto, port.as_deref(), groups.as_deref());
+    answer(added.map(Value::from))
+}
+
+/// # Safety
+/// The string is null or a C string that lives for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn weft_remove_inbound_rule(
+    profile: *const c_char,
+    index: usize,
+) -> *mut c_char {
+    // SAFETY: a C string, as the caller promises
+    let profile = unsafe { string(profile) };
+    answer(inbound::remove(&profile, index).map(Value::from))
 }
 
 fn add_thread(handle: Handle, enrollment: Enrollment) {

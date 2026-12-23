@@ -40,6 +40,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -121,6 +122,7 @@ private fun App(profiles: Profiles, invite: String?, inviteShown: () -> Unit) {
     var signingIn by remember { mutableStateOf<Profile?>(null) }
     /** Deciding on what a profile's network offers. */
     var deciding by remember { mutableStateOf<Profile?>(null) }
+    var firewall by remember { mutableStateOf<Profile?>(null) }
     /** Bumped when a profile's files may have changed (notices, signing in). */
     var changes by remember { mutableStateOf(0) }
     /** Why Weft ended a process of the app, not yet shown. */
@@ -291,6 +293,7 @@ private fun App(profiles: Profiles, invite: String?, inviteShown: () -> Unit) {
                             profile,
                             onDetails = { details = profile },
                             onOffers = { deciding = profile },
+                            onFirewall = { firewall = profile },
                             onRefresh = { WeftVpnService.refresh(context, profile.id) },
                             onRename = { renaming = profile },
                             onDelete = { deleting = profile },
@@ -320,6 +323,10 @@ private fun App(profiles: Profiles, invite: String?, inviteShown: () -> Unit) {
             deciding = null
             changes++
         }
+    }
+    firewall?.let { profile ->
+        FirewallDialog(profiles, profile, running = selected == profile.id &&
+            (state is State.Running || state is State.Connecting)) { firewall = null }
     }
     signingIn?.let { profile ->
         ReauthDialog(profile, onClose = { done ->
@@ -385,12 +392,13 @@ private fun App(profiles: Profiles, invite: String?, inviteShown: () -> Unit) {
     }
 }
 
-/** A profile's actions: its details (enrolled ones), renaming it, deleting it. */
+/** A profile's actions: its details (enrolled ones), its firewall, renaming it, deleting it. */
 @Composable
 private fun ProfileMenu(
     profile: Profile,
     onDetails: () -> Unit,
     onOffers: () -> Unit,
+    onFirewall: () -> Unit,
     onRefresh: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
@@ -404,6 +412,7 @@ private fun ProfileMenu(
                 DropdownMenuItem(text = { Text(stringResource(R.string.offers)) }, onClick = { open = false; onOffers() })
                 DropdownMenuItem(text = { Text(stringResource(R.string.refresh)) }, onClick = { open = false; onRefresh() })
             }
+            DropdownMenuItem(text = { Text(stringResource(R.string.firewall)) }, onClick = { open = false; onFirewall() })
             DropdownMenuItem(text = { Text(stringResource(R.string.rename)) }, onClick = { open = false; onRename() })
             DropdownMenuItem(text = { Text(stringResource(R.string.delete)) }, onClick = { open = false; onDelete() })
         }
@@ -658,13 +667,17 @@ private fun copy(context: Context, text: String) {
     context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newRawUri("", Uri.parse(text)))
 }
 
-/** What the network offers: a route or a DNS zone, through which nodes, and what's special about it. */
+/** What the network offers: a route, a DNS zone or a segment's multicast, and what's special about it. */
 @Composable
 private fun OfferText(offer: Offer) {
     Column {
-        Text(offer.name, fontFamily = FontFamily.Monospace)
+        Text(if (offer.segment != null) offer.via else offer.name, fontFamily = FontFamily.Monospace)
         Text(
-            stringResource(if (offer.zone) R.string.offers_zone_via else R.string.offers_route_via, offer.via),
+            when {
+                offer.segment != null -> stringResource(R.string.offers_segment, offer.segment)
+                offer.zone -> stringResource(R.string.offers_zone_via, offer.via)
+                else -> stringResource(R.string.offers_route_via, offer.via)
+            },
             style = MaterialTheme.typography.bodySmall,
         )
         val warning = when {
@@ -684,8 +697,8 @@ private fun OfferText(offer: Offer) {
 }
 
 /**
- * The routes and DNS zones an enrolled profile's network offers, to accept
- * or reject each. [running]: the VPN runs with this profile, and connects
+ * The routes, DNS zones and segments an enrolled profile's network offers,
+ * to accept or reject each. [running]: the VPN runs with this profile, and connects
  * again for new decisions (the routes and the resolver are the VPN's).
  */
 @Composable
@@ -765,6 +778,132 @@ private fun OffersDialog(profiles: Profiles, profile: Profile, changes: Int, run
         },
     )
 }
+
+/** Who a rule is for, and to where, unless it's this device. */
+@Composable
+private fun describe(rule: InboundRule): String {
+    val who = (rule.groups ?: rule.cidrs)?.joinToString(", ")?.let { stringResource(R.string.firewall_from, it) }
+        ?: stringResource(R.string.firewall_from_everyone)
+    return rule.localCidrs?.let { "$who, " + stringResource(R.string.firewall_to, it.joinToString(", ")) } ?: who
+}
+
+/**
+ * A profile's own inbound firewall rules: to add simple ones, and remove
+ * any. [running]: the VPN runs with this profile, and connects again for
+ * changes.
+ */
+@Composable
+private fun FirewallDialog(profiles: Profiles, profile: Profile, running: Boolean, onClose: () -> Unit) {
+    val context = LocalContext.current
+    var changed by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var rules by remember { mutableStateOf<List<InboundRule>>(emptyList()) }
+    var proto by remember { mutableStateOf("tcp") }
+    var port by remember { mutableStateOf("") }
+    var everyone by remember { mutableStateOf(true) }
+    var groups by remember { mutableStateOf("") }
+    val machine = remember(profile) {
+        profiles.state(profile.id)?.let { runCatching { Weft.summary(it).machine }.getOrNull() } ?: false
+    }
+    fun load(): Boolean = try {
+        rules = profiles.rules(profile.id)
+        true
+    } catch (e: Exception) {
+        error = e.message ?: e.toString()
+        false
+    }
+    LaunchedEffect(profile.id) { load() }
+    // whether it worked
+    fun change(edit: () -> Unit): Boolean = try {
+        edit()
+        changed = true
+        error = null
+        load()
+    } catch (e: Exception) {
+        error = e.message ?: e.toString()
+        false
+    }
+    val ports = proto == "tcp" || proto == "udp"
+    val close = {
+        if (changed && running) WeftVpnService.connect(context, profile.id)
+        onClose()
+    }
+    AlertDialog(
+        onDismissRequest = close,
+        title = { Text(stringResource(R.string.firewall)) },
+        text = {
+            IgnoreObscuredTouches()
+            Column(
+                Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(stringResource(R.string.firewall_intro), style = MaterialTheme.typography.bodySmall)
+                if (machine) Text(stringResource(R.string.firewall_machine), style = MaterialTheme.typography.bodySmall)
+                if (rules.isEmpty()) Text(stringResource(R.string.firewall_none))
+                rules.forEachIndexed { index, rule ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                listOfNotNull(protoName(rule.proto), rule.port).joinToString(" "),
+                                fontFamily = FontFamily.Monospace,
+                            )
+                            Text(describe(rule), style = MaterialTheme.typography.bodySmall)
+                        }
+                        TextButton(onClick = { change { profiles.removeRule(profile.id, index) } }) {
+                            Text(stringResource(R.string.firewall_remove))
+                        }
+                    }
+                }
+                if (changed && running) {
+                    Text(stringResource(R.string.firewall_reconnect), style = MaterialTheme.typography.bodySmall)
+                }
+                Text(stringResource(R.string.firewall_new), style = MaterialTheme.typography.titleSmall)
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    for (p in listOf("tcp", "udp", "icmp", "any")) {
+                        FilterChip(selected = proto == p, onClick = { proto = p }, label = { Text(protoName(p)) })
+                    }
+                }
+                if (ports) {
+                    OutlinedTextField(
+                        port, { port = it },
+                        label = { Text(stringResource(R.string.firewall_port)) },
+                        singleLine = true,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    FilterChip(everyone, { everyone = true }, { Text(stringResource(R.string.firewall_everyone)) })
+                    FilterChip(!everyone, { everyone = false }, { Text(stringResource(R.string.firewall_groups)) })
+                }
+                if (!everyone) {
+                    OutlinedTextField(
+                        groups, { groups = it },
+                        label = { Text(stringResource(R.string.firewall_groups_hint)) },
+                        singleLine = true,
+                    )
+                }
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                OutlinedButton(
+                    // every port only if the user chose any protocol
+                    enabled = (!ports || port.isNotBlank()) && (everyone || groups.isNotBlank()),
+                    onClick = {
+                        val added = change {
+                            profiles.addRule(profile.id, proto, if (ports) port else null, if (everyone) null else groups)
+                        }
+                        if (added) {
+                            port = ""
+                            groups = ""
+                        }
+                    },
+                ) { Text(stringResource(R.string.firewall_add)) }
+            }
+        },
+        confirmButton = { TextButton(onClick = close) { Text(stringResource(R.string.close)) } },
+    )
+}
+
+@Composable
+private fun protoName(proto: String): String =
+    if (proto == "any") stringResource(R.string.firewall_any) else proto.uppercase()
 
 /** An enrolled profile: its certificate, and the network's notices. */
 @Composable

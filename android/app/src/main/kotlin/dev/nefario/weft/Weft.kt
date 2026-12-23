@@ -83,8 +83,8 @@ object Weft {
     external fun defaultProfile(): String
 
     /**
-     * The routes and DNS zones an enrolled profile's network offers, and
-     * what became of them with the decisions [routes] (JSON, see
+     * The routes, DNS zones and segments an enrolled profile's network
+     * offers, and what became of them with the decisions [routes] (JSON, see
      * [Offer.parse]).
      */
     external fun offers(profile: String, state: String, routes: String?): String
@@ -96,6 +96,20 @@ object Weft {
      * don't parse.
      */
     external fun decide(routes: String?, names: Array<String>, accept: Boolean): String
+
+    /** A profile's own inbound firewall rules (JSON, see [InboundRule.parse]). */
+    external fun inboundRules(profile: String): String
+
+    /**
+     * The profile with another inbound rule: [proto] is tcp, udp, icmp or
+     * any; no [port] ("53317" or "8000-8999"): every port; [groups]
+     * separated by commas, null: everyone. Throws IllegalArgumentException
+     * if that isn't a rule.
+     */
+    external fun addInboundRule(profile: String, proto: String, port: String?, groups: String?): String
+
+    /** The profile without the rule at [index] in [inboundRules]. */
+    external fun removeInboundRule(profile: String, index: Int): String
 
     /**
      * Runs an enrolled profile's enrollment thread while its VPN is off.
@@ -183,7 +197,9 @@ data class DnsStatus(val zones: List<Zone>, val counters: Map<String, Long>) {
 /**
  * What an enrolled profile's network offers: a route to [name], a prefix,
  * through the node at [via]; or, with [zone], DNS servers of its own, [via],
- * for the names in the zone [name]. [state]: accepted (used), rejected,
+ * for the names in the zone [name]; or, with [segment], what that segment
+ * carries: multicast or broadcast to [via], between the segment's devices
+ * ([name] is then "segment=destination"). [state]: accepted (used), rejected,
  * undecided (not used until the user decides) or left_out (for [reason]).
  * [public]: it takes the place of something on the Internet, public
  * addresses or names.
@@ -195,6 +211,7 @@ data class Offer(
     val state: String,
     val public: Boolean,
     val reason: String?,
+    val segment: String? = null,
 ) {
     /** A default route: all of the device's traffic. */
     val default: Boolean get() = name.endsWith("/0")
@@ -205,26 +222,64 @@ data class Offer(
         const val UNDECIDED = "undecided"
         const val LEFT_OUT = "left_out"
 
-        /** From [Weft.offers]'s JSON, the routes first; empty if it doesn't parse. */
+        /** From [Weft.offers]'s JSON, routes, zones, segments; empty if it doesn't parse. */
         fun parse(json: String): List<Offer> = runCatching {
             val all = JSONObject(json)
-            fun offers(key: String, name: String, via: (JSONObject) -> String): List<Offer> {
+            fun offers(key: String, name: (JSONObject) -> String, via: (JSONObject) -> String): List<Offer> {
                 val a = all.getJSONArray(key)
                 return (0 until a.length()).map {
                     val o = a.getJSONObject(it)
                     Offer(
-                        o.getString(name),
+                        name(o),
                         key == "zones",
                         via(o),
                         o.getString("state"),
                         o.optBoolean("public"),
                         if (o.has("reason")) o.getString("reason") else null,
+                        if (key == "segments") o.getString("segment") else null,
                     )
                 }
             }
-            offers("routes", "prefix") { it.getString("via") } +
-                offers("zones", "zone") { it.getJSONArray("servers").join(", ").replace("\"", "") }
+            offers("routes", { it.getString("prefix") }) { it.getString("via") } +
+                offers("zones", { it.getString("zone") }) {
+                    it.getJSONArray("servers").join(", ").replace("\"", "")
+                } +
+                offers("segments", { it.getString("segment") + "=" + it.getString("destination") }) {
+                    it.getString("destination")
+                }
         }.getOrDefault(emptyList())
+    }
+}
+
+/**
+ * An inbound firewall rule of a profile: [proto] to [port] (null: every
+ * one) from the [groups] or addresses in [cidrs] (both null: from
+ * everyone), to this device, or the networks [localCidrs] behind it.
+ */
+data class InboundRule(
+    val proto: String,
+    val port: String?,
+    val groups: List<String>?,
+    val cidrs: List<String>?,
+    val localCidrs: List<String>?,
+) {
+    companion object {
+        /** From [Weft.inboundRules]'s JSON. */
+        fun parse(json: String): List<InboundRule> {
+            fun strings(o: JSONObject, key: String): List<String>? =
+                o.optJSONArray(key)?.let { a -> (0 until a.length()).map { a.getString(it) } }
+            val rules = JSONArray(json)
+            return (0 until rules.length()).map {
+                val o = rules.getJSONObject(it)
+                InboundRule(
+                    o.getString("proto"),
+                    if (o.has("port")) o.getString("port") else null,
+                    strings(o, "groups"),
+                    strings(o, "cidrs"),
+                    strings(o, "local_cidrs"),
+                )
+            }
+        }
     }
 }
 
