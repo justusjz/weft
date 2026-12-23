@@ -7,7 +7,7 @@ name: constant time
 
 on:
   push:
-    branches: ["**"]
+    branches: [main]
     paths:
       - "vendor/ntruprime/**"
       - "vendor/frodokem/**"
@@ -29,7 +29,7 @@ on:
       - ".github/workflows/constant-time.yml"
   workflow_dispatch:
 
-# A newer push to a branch stops the runs of older ones. Not on main, where
+# A newer push to a pull request stops the runs of older ones. Not on main, where
 # each run is in a group of its own: a group would also drop waiting runs.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}

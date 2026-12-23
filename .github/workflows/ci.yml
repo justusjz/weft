@@ -8,12 +8,12 @@
 # set takes most of the 10 GB GitHub keeps for a repository, so if every
 # branch saved its own, they would all be evicted before they are used.
 #
-# Pull requests only run for forks: a branch here has its push's run.
+# Only pushes to main run, and pull requests from forks: not other branches here.
 name: CI
 
 on:
   push:
-    branches: ["**"]
+    branches: [main]
     paths-ignore:
       - "docs/**"
       - "**/*.md"
@@ -22,7 +22,7 @@ on:
       - "docs/**"
       - "**/*.md"
 
-# A newer push to a branch stops the runs of older ones. Not on main, where
+# A newer push to a pull request stops the runs of older ones. Not on main, where
 # each run is in a group of its own: a group would also drop waiting runs.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}

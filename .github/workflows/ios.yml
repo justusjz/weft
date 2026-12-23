@@ -6,7 +6,7 @@ name: iOS
 
 on:
   push:
-    branches: ["**"]
+    branches: [main]
     paths:
       - .github/workflows/ios.yml
       - .github/scripts/annotate-failure.sh
@@ -33,7 +33,7 @@ on:
       - src/sys/**
       - "!**/*.md"
 
-# A newer push to a branch stops the runs of older ones. Not on main, where
+# A newer push to a pull request stops the runs of older ones. Not on main, where
 # each run is in a group of its own: a group would also drop waiting runs.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
