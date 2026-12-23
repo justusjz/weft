@@ -1,0 +1,60 @@
+# The desktop app: a window and an icon in the panel, for Linux, macOS,
+# Windows and FreeBSD. It has no rights of its own: it asks Weft's service
+# (src/service), which decides what the user may do. A crate of its own,
+# outside the main project, like the phone apps', so that the GUI's many
+# dependencies never end up in Weft.
+[package]
+name = "weft-desktop"
+version = "0.3.2"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+# drawn with OpenGL, with an accessibility tree for screen readers
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+interprocess = "2.4.11"
+jiff = "0.2"
+# file dialogs, on Linux through the desktop portal
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal", "wayland"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+weft = { path = "..", version = "0.3.2" }
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+# the icon in the panel (StatusNotifierItem) and notifications, over D-Bus
+ksni = { version = "0.3.9", default-features = false, features = ["blocking", "async-io"] }
+notify-rust = "4.19.1"
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+notify-rust = "4.19.1"
+tray-icon = { version = "0.28.0", default-features = false }
+winit = "0.30"
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"
+
+[dev-dependencies]
+# the window without a screen, driven through its accessibility tree
+egui_kittest = { version = "0.38.1", features = ["eframe", "snapshot", "wgpu"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+# not part of a workspace with the main project
+[workspace]
+
+[profile.dev]
+panic = "abort"
+[profile.release]
+panic = "abort"
+strip = "debuginfo"
+
+# see Weft's Cargo.toml
+[profile.dev.package.slh-dsa]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3
+
+[lints.rust]
+unsafe_code = "deny"
