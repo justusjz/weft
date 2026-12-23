@@ -1043,7 +1043,7 @@ the strict one (`net.ipv4.conf.*.rp_filter = 1`, the default on RHEL), the kerne
 packets, and Weft leaves the route out and says so; `sysctl -w net.ipv4.conf.all.rp_filter=2`
 changes that. On macOS and Windows, two routes to half the addresses each (`0.0.0.0/1` and
 `128.0.0.0/1`) come before the system's own default route, and Weft's sockets are bound to the
-interface with that one. So peers that are only reachable through another interface, e.g. in a
+interface with that one (on macOS, which gets a default route just for such sockets). So peers that are only reachable through another interface, e.g. in a
 second local network, are only reached through a relay meanwhile, and `dns_servers` on this
 computer itself (`127.0.0.1`) can't be asked.
 

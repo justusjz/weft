@@ -26,6 +26,9 @@ pub fn delete(_: &str, _: Family) -> io::Result<()> {
     Ok(())
 }
 
+/// `underlay` sets nothing up.
+pub fn release() {}
+
 pub fn underlay(_: &str) -> io::Result<Underlay> {
     Ok(Underlay::default())
 }

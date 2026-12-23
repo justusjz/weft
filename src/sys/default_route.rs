@@ -14,11 +14,12 @@
 //!   network's interface (macOS, Windows), found with `underlay(name)`:
 //!   the interface with the system's own default route, for each family.
 //!   On Linux, the sockets have a mark instead, once and for all.
+//! - `release()`: undo what `underlay` set up for these sockets, if anything
 //!
 //! The system's own default route stays, and works again on its own once
 //! Weft is gone, however it went.
 
-pub use super::imp::default_route::{BINDS, add, check, delete, keep, underlay};
+pub use super::imp::default_route::{BINDS, add, check, delete, keep, release, underlay};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family {

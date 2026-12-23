@@ -59,6 +59,7 @@ impl FullTunnel {
         if self.current.is_empty() {
             // nobody looks for another network anymore (see `check`)
             self.use_underlay(Underlay::default(), tell)?;
+            default_route::release();
         }
         changed
     }
@@ -150,7 +151,8 @@ impl FullTunnel {
     }
 }
 
-/// The rules outlive the TUN device on Linux; the rest goes with it.
+/// Some of it outlives the TUN device: the rules on Linux, the interface's
+/// route on macOS.
 impl Drop for FullTunnel {
     fn drop(&mut self) {
         for family in self.current.drain(..) {
@@ -158,6 +160,7 @@ impl Drop for FullTunnel {
                 log::warn!(error:% = e; "can't remove the default route through the network");
             }
         }
+        default_route::release();
     }
 }
 

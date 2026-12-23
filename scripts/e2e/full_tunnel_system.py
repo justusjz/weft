@@ -84,6 +84,14 @@ def local_address():
         return s.getsockname()[0]
 
 
+def default_routes():
+    """The system's, which Weft must leave as they were."""
+    if WINDOWS:
+        return ""
+    lines = output("netstat", "-rn").splitlines()
+    return "\n".join(" ".join(w[:4]) for w in map(str.split, lines) if w[:1] == ["default"])
+
+
 def configure(name, default_route, host_name="weft.invalid", sandbox=True):
     number = {"home": 1, "second": 3}[name]
     api = rf"\\.\pipe\weft-{name}" if WINDOWS else f"{work}/{name}.sock"
@@ -200,6 +208,7 @@ for number, name in ((1, "home"), (3, "second")):
 if not internet():
     fail("this test needs the Internet")
 address = local_address()
+before = default_routes()
 
 check_node(sandbox=True)
 print("- a second network", flush=True)
@@ -218,6 +227,8 @@ reload("home")
 wait_for("the route is back", lambda: not internet())
 stop("home")
 wait_for("the Internet is back after Weft stopped", internet)
+if default_routes() != before:
+    fail(f"other default routes than before:\n{before}")
 
 check_node(sandbox=False)
 nodes["home"].kill()

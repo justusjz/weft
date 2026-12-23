@@ -134,6 +134,9 @@ fn index(name: &str) -> io::Result<u32> {
     Ok(nix::net::if_::if_nametoindex(name)?)
 }
 
+/// `underlay` sets nothing up.
+pub fn release() {}
+
 /// Sockets have a mark instead (see `BINDS`).
 pub fn underlay(_: &str) -> io::Result<Underlay> {
     Ok(Underlay::default())

@@ -28,7 +28,7 @@ use crate::{
 };
 
 const IFCONFIG: &str = "/sbin/ifconfig";
-const ROUTE: &str = "/sbin/route";
+pub(in crate::sys) const ROUTE: &str = "/sbin/route";
 
 /// The one queue of a device.
 pub struct Device {
@@ -171,7 +171,7 @@ impl AsFd for Device {
 }
 
 /// Run `program` with `args`; its error output becomes the error.
-fn run(program: &str, args: &[&str]) -> io::Result<()> {
+pub(in crate::sys) fn run(program: &str, args: &[&str]) -> io::Result<()> {
     let output = Command::new(program).args(args).output()?;
     if output.status.success() {
         return Ok(());

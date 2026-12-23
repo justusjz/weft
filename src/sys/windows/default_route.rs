@@ -51,6 +51,9 @@ pub fn delete(name: &str, family: Family) -> io::Result<()> {
     Ok(())
 }
 
+/// `underlay` sets nothing up.
+pub fn release() {}
+
 pub fn underlay(name: &str) -> io::Result<Underlay> {
     let luid = luid(name)?;
     Ok(Underlay {
