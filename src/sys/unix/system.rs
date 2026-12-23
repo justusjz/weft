@@ -8,10 +8,10 @@ use crate::node::dns::parse_resolv_conf;
 pub const DNS_SETTINGS: &str = "/etc/resolv.conf";
 
 /// The name servers in /etc/resolv.conf; without Weft's own resolver there
-/// (see `resolv_conf`), those from before.
+/// (see `etc_dns`), those from before.
 pub fn dns_servers() -> Vec<SocketAddr> {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    return super::resolv_conf::ResolvConf::system().servers();
+    return super::etc_dns::servers();
     #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     {
         let text = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();

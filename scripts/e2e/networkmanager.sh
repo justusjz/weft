@@ -3,7 +3,7 @@
 # systemd-resolved, with the systemd unit: in a container that runs systemd,
 # without a network and with its own D-Bus, as resolved.sh. NetworkManager
 # writes /etc/resolv.conf itself first; then it runs a dnsmasq that programs
-# ask (dns=dnsmasq).
+# ask (dns=dnsmasq), and which only asks Weft for the zones' names.
 #
 # Needs podman (no root), and once a network, to build the image:
 #
@@ -51,7 +51,9 @@ expect() {
   done
   fail "$1: got \"$got\", want \"$2\" ($3)"
 }
-ours() { grep -q "^# weft: " $CONF; }
+FILE=$CONF
+ours() { grep -qs "^# weft: " $FILE; }
+queries() { weft status dns --network home | sed -n 's/^ *queries  *\([0-9]*\).*/\1/p'; }
 
 wait_for "systemd doesn't start" systemctl is-active dbus-broker.service
 umount $CONF 2>/dev/null || true
@@ -130,5 +132,16 @@ round ""
 echo "- NetworkManager with dnsmasq"
 printf '[main]\ndns=dnsmasq\n' > /etc/NetworkManager/conf.d/dnsmasq.conf
 systemctl restart NetworkManager
+FILE=/etc/NetworkManager/dnsmasq.d/weft.conf
+# in the way NetworkManager puts it there
+[ -d /etc/NetworkManager/dnsmasq.d ] || fail "no directory for dnsmasq's settings"
 round 127.0.0.1
+[ ! -e $FILE ] || fail "our file is left"
+systemctl start weft@home
+expect home.internal 10.42.0.2 "with dnsmasq"
+grep -q "^nameserver 127" $CONF || fail "resolv.conf was changed"
+before=$(queries)
+expect www.example.com 192.0.2.11 "not a zone's"
+[ -n "$before" ] && [ "$(queries)" = "$before" ] || fail "Weft was asked for a name outside its zones"
+systemctl stop weft@home
 echo PASS

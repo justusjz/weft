@@ -13,6 +13,8 @@ pub mod bsd_udp;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod channel;
 pub mod cmsg;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub mod etc_dns;
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 pub mod eventfd;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -21,6 +23,8 @@ pub mod pipe_event;
 pub mod process;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub mod resolv_conf;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub mod resolvconf;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod signals;
 pub mod stream;

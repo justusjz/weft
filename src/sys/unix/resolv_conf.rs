@@ -1,5 +1,6 @@
 //! The system's DNS where only `/etc/resolv.conf` says whom programs ask:
-//! Linux without systemd-resolved, and FreeBSD. It can't send some names
+//! Linux without systemd-resolved, and FreeBSD, unless `resolvconf` writes
+//! it (see there). It can't send some names
 //! elsewhere, so while there are zones, Weft's resolver takes all queries:
 //! it asks the servers that were in the file before for what isn't a
 //! zone's.
@@ -7,7 +8,7 @@
 //! The file as it was is kept next to it (`BACKUP`): a symbolic link, if
 //! that's what it was, so that what its owner (e.g. Debian's `resolvconf`)
 //! writes there still counts. Others write the file itself, whenever the
-//! network changes (NetworkManager, DHCP clients, FreeBSD's `resolvconf`):
+//! network changes (NetworkManager, DHCP clients):
 //! `keep` notices, takes theirs as the new original, and puts ours back.
 //!
 //! Ours says which process and interface it belongs to. One that was left
@@ -41,13 +42,13 @@ pub struct ResolvConf {
 
 /// Who wrote ours.
 #[derive(Debug, PartialEq, Eq)]
-struct Owner {
-    interface: String,
+pub struct Owner {
+    pub interface: String,
     process: i32,
 }
 
 /// Whose `text` is, if it's one of ours.
-fn owner(text: &str) -> Option<Owner> {
+pub fn owner(text: &str) -> Option<Owner> {
     let line = text.lines().find_map(|l| l.strip_prefix(OWNER))?;
     let (interface, process) = line.split_once(' ')?;
     Some(Owner {
@@ -57,20 +58,27 @@ fn owner(text: &str) -> Option<Owner> {
 }
 
 impl Owner {
-    fn is_gone(&self) -> bool {
+    pub fn is_gone(&self) -> bool {
         nix::net::if_::if_nametoindex(self.interface.as_str()).is_err()
             || kill(Pid::from_raw(self.process), None) == Err(Errno::ESRCH)
     }
+}
+
+/// What starts all we write for others to read, there and elsewhere.
+pub fn header(interface: &str, process: u32) -> String {
+    format!(
+        "# While Weft's network has DNS zones. Should Weft be gone and this still here:\n\
+         # weft restore-dns\n{OWNER}{interface} {process}\n"
+    )
 }
 
 /// Ours: `servers` are the resolver's addresses; from the original, only
 /// how names are completed and servers asked.
 fn contents(interface: &str, process: u32, servers: &[IpAddr], original: &str) -> String {
     let mut text = format!(
-        "# Weft answers DNS queries on this system, while its network has DNS zones. What was\n\
-         # here before is in {BACKUP}, and comes back when Weft stops. Should Weft be gone\n\
-         # and this still here: weft restore-dns\n\
-         {OWNER}{interface} {process}\n"
+        "# Weft answers DNS queries on this system. What was here before is in\n\
+         # {BACKUP}, and comes back when Weft stops.\n{}",
+        header(interface, process)
     );
     for server in servers {
         text += &format!("nameserver {server}\n");
@@ -107,7 +115,7 @@ impl ResolvConf {
         self.dir.join(BACKUP)
     }
 
-    fn read(&self) -> String {
+    pub fn read(&self) -> String {
         fs::read_to_string(self.path()).unwrap_or_default()
     }
 
@@ -123,6 +131,17 @@ impl ResolvConf {
             Some(_) => fs::read_to_string(self.backup()).unwrap_or_default(),
             None => text,
         }
+    }
+
+    /// Where it leads without us, if it's a link.
+    pub fn original_target(&self) -> Option<PathBuf> {
+        let link = if self.is_ours() {
+            self.backup()
+        } else {
+            self.path()
+        };
+        fs::read_link(&link).ok()?;
+        fs::canonicalize(link).ok()
     }
 
     /// The servers without us.

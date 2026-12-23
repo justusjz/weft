@@ -1,24 +1,30 @@
-//! The system's DNS on Linux, in one of two ways, by what programs ask per
+//! The system's DNS on Linux, in one of several ways, by what programs ask per
 //! `/etc/resolv.conf`:
 //! - systemd-resolved, which takes DNS servers per network interface, with
 //!   the zones each is for, and asks nobody else for the names in them. We
 //!   set it up with its own tool, `resolvectl`. It forgets an interface's
 //!   settings together with the interface, so nothing stays behind when
 //!   we're gone, however we went.
-//! - anything else: our resolver goes into `/etc/resolv.conf`, and takes
-//!   all queries (see `resolv_conf`).
+//! - NetworkManager's dnsmasq, which takes servers for single names, too
+//!   (see `network_manager`).
+//! - anything else: our resolver goes into `/etc/resolv.conf`, with
+//!   `resolvconf` if that writes it, and takes all queries (see `etc_dns`).
 
 use std::{
     fs, io,
     net::{IpAddr, SocketAddr},
     path::Path,
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
-use super::netlink;
+use super::{netlink, network_manager};
 use crate::{
     node::dns::parse_resolv_conf,
-    sys::{tun::Route, unix::resolv_conf::ResolvConf},
+    sys::{
+        tun::Route,
+        unix::{etc_dns, resolv_conf::ResolvConf},
+    },
     util::prefix::Prefix,
 };
 
@@ -31,7 +37,7 @@ const SERVERS: &str = "/run/systemd/resolve/resolv.conf";
 /// programs ask (`dns=dnsmasq`).
 const NETWORK_MANAGER_SERVERS: &str = "/run/NetworkManager/no-stub-resolv.conf";
 
-/// `/etc/resolv.conf` stays as we wrote it.
+/// All but systemd-resolved keep what we set.
 pub const STAYS: bool = true;
 
 /// Whether programs ask systemd-resolved, and only it.
@@ -41,19 +47,39 @@ fn uses_stub(resolv_conf: &str) -> bool {
     !servers.is_empty() && servers.iter().all(|s| s.ip() == stub)
 }
 
-/// Whether to set up systemd-resolved, rather than `/etc/resolv.conf`.
-fn resolved() -> bool {
-    uses_stub(&ResolvConf::system().original())
+/// Whom programs ask without us.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Way {
+    Resolved,
+    NetworkManager,
+    /// The servers in `/etc/resolv.conf`.
+    Etc,
+}
+
+/// NetworkManager's dnsmasq couldn't be set up: don't try again.
+static NOT_NETWORK_MANAGER: AtomicBool = AtomicBool::new(false);
+
+fn way() -> Way {
+    let resolv_conf = ResolvConf::system().original();
+    if uses_stub(&resolv_conf) {
+        Way::Resolved
+    } else if !NOT_NETWORK_MANAGER.load(Ordering::Relaxed)
+        && network_manager::is_asked(&resolv_conf)
+    {
+        Way::NetworkManager
+    } else {
+        Way::Etc
+    }
 }
 
 /// Whether we can set up the system's DNS, or why not.
 pub fn check() -> Result<(), String> {
-    if resolved() {
-        return check_resolved();
+    match way() {
+        Way::Resolved => return check_resolved(),
+        Way::NetworkManager => return Ok(()),
+        Way::Etc => etc_dns::check()?,
     }
-    let conf = ResolvConf::system();
-    conf.check()?;
-    if asks_itself(&conf.original(), |path| {
+    if asks_itself(&ResolvConf::system().original(), |path| {
         fs::read_to_string(path).unwrap_or_default()
     }) {
         return Err(
@@ -111,15 +137,14 @@ fn asks_itself(resolv_conf: &str, read: impl Fn(&str) -> String) -> bool {
 /// through systemd-resolved, which would ask us again. Also has those of
 /// our own interface.
 pub fn servers() -> Vec<SocketAddr> {
-    let conf = ResolvConf::system();
     let read = |path| {
         let text = fs::read_to_string(path).unwrap_or_default();
         parse_resolv_conf(&text, |name| nix::net::if_::if_nametoindex(name).ok())
     };
-    if resolved() {
+    if way() == Way::Resolved {
         return read(SERVERS);
     }
-    let servers = conf.servers();
+    let servers = etc_dns::servers();
     if !servers.is_empty() && servers.iter().all(|s| s.ip().is_loopback()) {
         let behind = read(NETWORK_MANAGER_SERVERS);
         if !behind.is_empty() {
@@ -130,38 +155,63 @@ pub fn servers() -> Vec<SocketAddr> {
 }
 
 /// Have the system ask `servers`, through the interface `name` (one we
-/// created), for the names in `zones`: only for those with
-/// systemd-resolved, else for all.
+/// created), for the names in `zones`: with `/etc/resolv.conf` for all.
 pub fn set(name: &str, servers: &[IpAddr], zones: &[String]) -> io::Result<()> {
-    let conf = ResolvConf::system();
-    if !resolved() {
-        return conf.set(name, servers).map(|_| ());
+    if way() != Way::Resolved {
+        return keep(name, servers, zones).map(|_| ());
     }
     // in case it was there before
-    conf.clear(name)?;
+    clear_others(name)?;
     for command in commands(name, servers, zones) {
         resolvectl(&command)?;
     }
     Ok(())
 }
 
-/// Put ours back if someone else wrote `/etc/resolv.conf` (a DHCP client,
-/// NetworkManager), or what we kept of theirs changed.
+/// Set it again where someone else changed it (a DHCP client or
+/// NetworkManager wrote `/etc/resolv.conf`), or what we took over from
+/// theirs changed. Whether anything had to change.
 pub fn keep(name: &str, servers: &[IpAddr], zones: &[String]) -> io::Result<bool> {
     let conf = ResolvConf::system();
-    if !resolved() {
-        return conf.set(name, servers);
+    match way() {
+        // systemd-resolved remembers what we set; unless it's new here
+        Way::Resolved => {
+            if conf.is_ours() {
+                set(name, servers, zones)?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        Way::NetworkManager => match network_manager::set(name, servers, zones) {
+            Ok(changed) => {
+                if conf.is_ours() {
+                    etc_dns::clear(name)?;
+                }
+                Ok(changed)
+            }
+            Err(e) => {
+                log::info!(reason:% = e; "replacing /etc/resolv.conf instead of setting up NetworkManager's dnsmasq");
+                NOT_NETWORK_MANAGER.store(true, Ordering::Relaxed);
+                etc_dns::set(name, servers)
+            }
+        },
+        Way::Etc => {
+            network_manager::clear(name)?;
+            etc_dns::set(name, servers)
+        }
     }
-    // systemd-resolved remembers what we set; unless it's new here
-    if conf.is_ours() {
-        set(name, servers, zones)?;
-        return Ok(true);
-    }
-    Ok(false)
+}
+
+/// All but systemd-resolved's settings.
+fn clear_others(name: &str) -> io::Result<()> {
+    let cleared = network_manager::clear(name);
+    etc_dns::clear(name)?;
+    cleared
 }
 
 pub fn recover() -> io::Result<bool> {
-    ResolvConf::system().recover()
+    let recovered = network_manager::recover();
+    Ok(etc_dns::recover()? | recovered?)
 }
 
 /// The servers come last: with the rest in place, no other names go there
@@ -187,9 +237,9 @@ fn commands(name: &str, servers: &[IpAddr], zones: &[String]) -> Vec<Vec<String>
 
 /// Undo `set`.
 pub fn clear(name: &str) -> io::Result<()> {
-    let stub = resolved();
-    ResolvConf::system().clear(name)?;
-    if !stub {
+    let way = way();
+    clear_others(name)?;
+    if way != Way::Resolved {
         return Ok(());
     }
     resolvectl(&["revert".into(), name.into()])

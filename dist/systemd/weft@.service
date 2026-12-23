@@ -65,9 +65,10 @@ DeviceAllow=/dev/net/tun rw
 ProtectSystem=strict
 # only for DNS zones without systemd-resolved: there, Weft puts its resolver
 # into /etc/resolv.conf, which takes the whole directory (the file is
-# replaced, by others too). With systemd-resolved, this line can go
+# replaced, by others too), or has resolvconf do it, or sets up
+# NetworkManager's dnsmasq. With systemd-resolved, this line can go
 # (systemctl edit weft@: ReadWritePaths= with nothing, then those needed)
-ReadWritePaths=/etc
+ReadWritePaths=/etc -/run/resolvconf -/run/dnsmasq
 ProtectHome=yes
 PrivateTmp=yes
 ProtectProc=invisible

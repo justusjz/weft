@@ -6,6 +6,8 @@ pub mod dns;
 pub mod memory;
 #[cfg(target_os = "linux")]
 mod netlink;
+#[cfg(target_os = "linux")]
+mod network_manager;
 pub mod tun;
 #[cfg(target_os = "linux")]
 mod tun_ioctl;
