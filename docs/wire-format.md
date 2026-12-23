@@ -435,7 +435,9 @@ message 3, the responder once it verified it.
 All algorithms are identified by 16-bit numbers, in three separate registries.
 
 KEM suites define the key exchange: an ordered list of component KEMs, the hash function
-used for transcripts and key derivation, and the key schedule (see Key Schedule). The ephemeral public key is the concatenation of the
+used for transcripts and key derivation, and the key schedule (see Key Schedule), which also
+decides what the handshake's signatures cover: a hash of the messages, or the messages
+themselves. The ephemeral public key is the concatenation of the
 components' public keys, the ciphertext the concatenation of their ciphertexts, both in the
 suite's order; all components have fixed lengths.
 
@@ -450,12 +452,20 @@ suite's order; all components have fixed lengths.
 | 7  | ML-KEM-1024, P-384                  | SHA-384 | XOR          |
 | 8  | eFrodoKEM-976-SHAKE, HQC-192, P-384 | SHA-384 | XOR          |
 | 9  | sntrup1277, HQC-192, P-384          | SHA-384 | XOR          |
+| 10 | eFrodoKEM-976-SHAKE, P-384          | SHA-384 | XOR, direct  |
+| 11 | ML-KEM-1024, P-384                  | SHA-384 | XOR, direct  |
+| 12 | eFrodoKEM-976-SHAKE, HQC-192, P-384 | SHA-384 | XOR, direct  |
+| 13 | sntrup1277, HQC-192, P-384          | SHA-384 | XOR, direct  |
 
 Suites 6 to 9 (named like suites 2 to 5 with `-v2` appended, e.g. `mlkem1024-p384-v2`) are
 suites 2 to 5 with the XOR key schedule, whose security rests on weaker assumptions (see Key
-Schedule). They will replace suites 2 to 5: first as an option, then as the default in a
-breaking release, once nodes that support them are deployed. Suite 1 has no XOR version, since
-it relies on X25519.
+Schedule). Suites 10 to 13 (named with `-v3` instead, e.g. `mlkem1024-p384-v3`) are suites 6 to
+9 with a direct transcript: both signatures and the key schedule's HMACs cover the messages
+themselves rather than their hash, so that the handshake relies on no property of the hash
+function but HMAC's (see Key Schedule). They will replace suites 1 to 9: first as an option,
+then as the default in a breaking release, once nodes that support them are deployed (see
+[breaking-changes.md](breaking-changes.md)). Suite 1 has no XOR version, since it relies on
+X25519.
 
 Suite 3 is the default (suite 1 was until version 0.2.0). Defaults (of suites and of signature
 algorithms) only change in a breaking release, after users had the chance to roll out versions
@@ -825,7 +835,18 @@ bytes little-endian (so that the same bytes can't be split into parts in two way
 - The responder signs `H(msg1, body)` with the context `"weft handshake v1 responder"`.
 - The initiator signs `H(msg1, msg2)` with the context `"weft handshake v1 initiator"`.
 
-(Both as described in Algorithms, i.e. with the context's length and the algorithm ID.)
+Suites 10 to 13 (direct transcript) sign the input of that hash itself instead, with
+`(a, b, ...) = len(a) || a || len(b) || b || ...`, so that `H(a, b) = H((a, b))`:
+
+- The responder signs `(msg1, body)` with the context `"weft handshake v3 responder"`.
+- The initiator signs `(msg1, msg2)` with the context `"weft handshake v3 initiator"`.
+
+(All as described in Algorithms, i.e. with the context's length and the algorithm ID.) The
+contexts differ between the two kinds of suites, so that no signature counts for both. Which kind
+applies is decided by the suite in message 1, which both signatures cover. With a direct
+transcript, the signatures rely only on the signature algorithm being EUF-CMA for messages of
+any length, not on the collision resistance of `H`; every algorithm hashes the message itself
+(ML-DSA and SLH-DSA internally, ECDSA with SHA-384, Ed25519 with SHA-512).
 
 #### Extensions
 
@@ -911,22 +932,34 @@ and a one-byte tag (the component's position, from 1, or `0xFF` for the pre-shar
 prk = HMAC-H(ss_1, 0x01 || th) XOR ... XOR HMAC-H(ss_n, n || th) [XOR HMAC-H(psk, 0xFF || th)]
 ```
 
-Both then derive the keys from `prk` with HKDF-Expand (with `H`):
+Suites 1 to 9 then derive the keys from `prk` with HKDF-Expand (with `H`):
 
 ```
 key_I→R = HKDF-Expand(prk, "weft v1 initiator to responder" || th, 32)
 key_R→I = HKDF-Expand(prk, "weft v1 responder to initiator" || th, 32)
 ```
 
+Suites 10 to 13 use the XOR key schedule with the direct transcript `t = (msg1, msg2)` (the
+length-prefixed messages, as for the signatures above) in place of `th`, and their own labels,
+without the transcript in Expand:
+
+```
+prk = HMAC-H(ss_1, 0x01 || t) XOR ... XOR HMAC-H(ss_n, n || t) [XOR HMAC-H(psk, 0xFF || t)]
+key_I→R = HKDF-Expand(prk, "weft v3 initiator to responder", 32)
+key_R→I = HKDF-Expand(prk, "weft v3 responder to initiator", 32)
+```
+
+`prk` is already bound to the whole transcript, so the labels alone keep the two keys apart.
+
 The keys are 32 bytes long, the key size of both AEADs specified here; an AEAD with a different
 key size would use its own. In the XOR key schedule, `prk` has the length of the hash (48 bytes
 for SHA-384), and is used for nothing but these two expansions.
 
-The transcript goes into Expand, and in the XOR key schedule also into every HMAC. Since the
-transcript contains all public keys and ciphertexts, the keys are bound to them. If `psk` in
-message 2 is true, the pre-shared key is appended to the salt, or its term XORed into `prk` (see
-Pre-Shared Keys); otherwise that term is left out. After deriving the keys, the shared secrets
-and `prk` are deleted.
+The transcript goes into every HMAC of the XOR key schedule, and in suites 1 to 9 also into
+Expand. Since the transcript contains all public keys and ciphertexts, the keys are bound to
+them. If `psk` in message 2 is true, the pre-shared key is appended to the salt, or its term
+XORed into `prk` (see Pre-Shared Keys); otherwise that term is left out. After deriving the
+keys, the shared secrets and `prk` are deleted.
 
 The XOR key schedule keeps the keys secret if any one component, or the pre-shared key, is
 secure, assuming only that HMAC is a PRF when keyed by a uniformly random key (the shared secrets
@@ -935,21 +968,23 @@ Diffie-Hellman result. Each term is pseudorandom by itself if its key is, and XO
 the attacker knows keeps it so; the distinct tags keep the inputs of the terms apart even if two
 components produced the same secret. CryptoVerif proves this for the whole handshake, with
 forward secrecy and any number of nodes, using no random oracle (see `verification/cryptoverif`).
-The concatenated key schedule needs stronger assumptions for the same claim: with all but one
-component broken, the attacker knows part of HMAC's message, so it needs HMAC to be a split-key
-PRF, or a random oracle.
+With a direct transcript (suites 10 to 13), that is all: the proofs there have no hash function
+in them. With `th` (suites 6 to 9), they also assume that `H` is collision resistant, both for
+the signatures and for the HMACs' input. The concatenated key schedule needs stronger
+assumptions for the same claim: with all but one component broken, the attacker knows part of
+HMAC's message, so it needs HMAC to be a split-key PRF, or a random oracle.
 
-The transcript hash is what the initiator signs in message 3; message 3 itself isn't part of it.
-It only adds the initiator's signature, which authenticates the initiator (the responder only
-accepts after verifying it) but contributes nothing the keys need to be bound to. Leaving it out
-also keeps the keys independent of the exact bytes of that signature, which some algorithms (ECDSA)
-let an attacker change without invalidating it.
+The transcript (`th`, or `t` for suites 10 to 13) is what the initiator signs in message 3;
+message 3 itself isn't part of it. It only adds the initiator's signature, which authenticates
+the initiator (the responder only accepts after verifying it) but contributes nothing the keys
+need to be bound to. Leaving it out also keeps the keys independent of the exact bytes of that
+signature, which some algorithms (ECDSA) let an attacker change without invalidating it.
 
 Generally, signatures may be malleable: a different encoding of a valid signature can be valid
 too. So nothing in Weft may identify a certificate or message by a hash over bytes that include a
-signature; certificates are identified by their public key or their TBS. The transcript hash is the
+signature; certificates are identified by their public key or their TBS. The transcript is the
 one exception: it covers message 2, including the responder's signature. An attacker who changes
-that signature's encoding makes the initiator's transcript hash differ from the responder's, so
+that signature's encoding makes the initiator's transcript differ from the responder's, so
 the responder rejects message 3, as if message 3 had been dropped. It can't make the two sides
 complete a handshake with different keys. Both sides still agree on everything the responder
 signed (the Tamarin model checks both, see `malleable_transcript` and
@@ -968,8 +1003,9 @@ offline.
 In the concatenated key schedule (suites 1 to 5), the PSK goes into the HMAC key of HKDF-Extract
 (the salt), the shared secrets into its message. The keys stay secret if either the PSK or the
 KEMs hold, assuming HMAC is a dual PRF (as TLS 1.3 does for its key schedule). In the XOR key
-schedule (suites 6 to 9), the PSK's term `HMAC-H(psk, 0xFF || th)` is XORed into `prk`, and the
-keys stay secret if the PSK holds, assuming only that HMAC is a PRF (see Key Schedule).
+schedule (suites 6 to 13), the PSK's term `HMAC-H(psk, 0xFF || th)` (`|| t` for suites 10 to
+13) is XORed into `prk`, and the keys stay secret if the PSK holds, assuming only that HMAC is a
+PRF (see Key Schedule).
 
 The PSK ID is the first 8 bytes of SHA-256(`"weft psk id"` || psk). It only identifies the PSK,
 so it is not bound to the suite's hash. An initiator that has a PSK always sends its ID;
@@ -1001,10 +1037,11 @@ protection.
 
 Two peers can have several tunnels at the same time: during a rekey, or when both started a
 handshake at once. All of them can receive data, but each peer sends through the tunnel with the
-highest `(timestamp, th)`, where the timestamp is the one from message 1 and `th` is the
-transcript hash from the key schedule. Timestamps compare as numbers; transcript hashes compare
-byte by byte, lexicographically (if one is a prefix of the other, which only happens between
-suites with different hash lengths, the shorter one is lower).
+highest `(timestamp, th)`, where the timestamp is the one from message 1 and
+`th = H(msg1, msg2)` is the transcript hash, with the suite's hash (for suites 10 to 13 too,
+although neither their signatures nor their keys use it). Timestamps compare as numbers;
+transcript hashes compare byte by byte, lexicographically (if one is a prefix of the other, which
+only happens between suites with different hash lengths, the shorter one is lower).
 
 The ranking uses nothing but these two values, because both peers must choose the same tunnel:
 otherwise each would keep its own tunnel in use, and both would be rekeyed forever, doubling the
@@ -1013,6 +1050,11 @@ attacker can't influence the choice. The handshake ID is deliberately not used: 
 transport, and isn't authenticated. Neither is the path a tunnel currently takes: each peer sees
 only its own view of it, and the path changes while the tunnel lives (see Path Migration). Since a
 tunnel moves to the best path by itself, no tunnel needs to be preferred for its path.
+
+`th` is only a tiebreaker, of no cryptographic relevance: both peers compute it from the same
+authenticated messages, which is all the order needs. It doesn't need to be collision resistant
+either: two tunnels whose transcript hashes collide would only be ordered arbitrarily, but the
+same way by both peers, since they have the same transcripts.
 
 The initiator chooses the timestamp, so a peer can make its own tunnels win against its other
 tunnels with the same node, which gains it nothing. Still, responders reject timestamps more than

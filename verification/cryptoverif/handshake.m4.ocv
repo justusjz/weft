@@ -1,16 +1,29 @@
 changequote(<<<,>>>)dnl
 (* Weft handshake (docs/wire-format.md, "Handshake") with the XOR key
-   schedule of the proposed new suites:
+   schedule of suites 10 to 13, which sign and MAC the messages themselves:
 
      1. I -> R: m1 = (params, g^x, pk_kem, cert_I)
      2. R -> I: m2 = (body, sig_R),  body = (rparams, g^y, ct_kem, cert_R),
-                sig_R = sign_R(responder || H(m1, body))
-     3. I -> R: sig_I = sign_I(initiator || th)
+                sig_R = sign_R(responder || (m1, body))
+     3. I -> R: sig_I = sign_I(initiator || (m1, m2))
 
-     th = H(m1, m2)
-     K  = HMAC(k_kem, 1 || th) xor HMAC(g^xy, 2 || th) xor HMAC(psk, 0xFF || th)
-     data keys = HKDF-Expand(K, label || th)   (not modelled: one more use of
-                                               the HMAC PRF, keyed by K)
+     K  = HMAC(k_kem, 1 || (m1, m2)) xor HMAC(g^xy, 2 || (m1, m2))
+          xor HMAC(psk, 0xFF || (m1, m2))
+     data keys = HKDF-Expand(K, label)   (not modelled: one more use of the
+                                         HMAC PRF, keyed by K)
+
+   (a, b) is the length-prefixed pair len(a) || a || len(b) || b, which is
+   injective: data constructors here.
+
+   With <<<HASHED>>> (m4) defined, the model is that of suites 6 to 9
+   instead, which sign and MAC hashes of the messages:
+
+     sig_R = sign_R(responder || H(m1, body)),  sig_I = sign_I(initiator || th)
+     th = H(m1, m2),  K = HMAC(k_kem, 1 || th) xor ...,
+     data keys = HKDF-Expand(K, label || th)
+
+   with H a keyed collision-resistant hash family (the key is public), the
+   same for both signatures and th.
 
    The initiator verifies sig_R before decapsulating; the responder derives
    its key only after verifying sig_I.
@@ -26,9 +39,7 @@ changequote(<<<,>>>)dnl
    a PSK the PSK term is absent, which is the same as a PSK the adversary
    knows (it can compute that term itself).
 
-   H is a keyed collision-resistant hash family (the key is public), the
-   same for both signatures and th. The
-   three HMACs are separate function symbols here, as their keys have
+   The three HMACs are separate function symbols here, as their keys have
    different types. CryptoVerif assumes nothing about how they relate; the
    proofs only use the assumption on the secure component's function, for
    its own random key. So they also hold when all three are the same
@@ -97,6 +108,8 @@ fun msg1(bitstring, G, kpkey, spkey): bitstring [data].
 fun body(bitstring, G, kct, spkey): bitstring [data].
 fun msg2(bitstring, signature): bitstring [data].
 
+type hin [bounded].
+ifdef(<<<HASHED>>>,<<<
 (* H(a, b), the length-prefixed hash of docs/wire-format.md: a keyed
    collision-resistant family (the key is public). The responder signs
    H(msg1, body), the initiator H(msg1, msg2) = th, the transcript hash
@@ -105,6 +118,7 @@ type hashkey [large,fixed].
 type transcript [large,fixed].
 proba Phash.
 expand CollisionResistant_hash_2(hashkey, bitstring, bitstring, transcript, tr, tr_oracle, Phash).
+define(<<<TR>>>,<<<tr(hk, $1, $2)>>>)
 
 (* what the two signatures cover, with distinct contexts *)
 fun respSigned(transcript): bitstring [data].
@@ -113,10 +127,25 @@ equation forall t1: transcript, t2: transcript;
   respSigned(t1) <> initSigned(t2).
 
 (* HMAC inputs: tag || th *)
-type hin [bounded].
 fun inDH(transcript): hin [data].
 fun inK(transcript): hin [data].
 fun inP(transcript): hin [data].
+>>>,<<<
+(* the messages themselves, as the length-prefixed pair (a, b) *)
+define(<<<TR>>>,<<<$1, $2>>>)
+
+(* what the two signatures cover, with distinct contexts:
+   context || (m1, body) and context || (m1, m2) *)
+fun respSigned(bitstring, bitstring): bitstring [data].
+fun initSigned(bitstring, bitstring): bitstring [data].
+equation forall a1: bitstring, b1: bitstring, a2: bitstring, b2: bitstring;
+  respSigned(a1, b1) <> initSigned(a2, b2).
+
+(* HMAC inputs: tag || (m1, m2) *)
+fun inDH(bitstring, bitstring): hin [data].
+fun inK(bitstring, bitstring): hin [data].
+fun inP(bitstring, bitstring): hin [data].
+>>>)
 
 type key [large,fixed].
 expand Xor(key, xor, zero).
@@ -157,8 +186,10 @@ define(<<<RLEAKDH>>>,<<<ifelse(GOOD,DH,,<<<, y>>>)>>>)
 define(<<<RLEAKKEM>>>,<<<ifelse(GOOD,KEM,,<<<, kk'>>>)>>>)
 define(<<<PLEAK>>>,<<<ifelse(GOOD,PSK,,<<<, psk>>>)>>>)
 
-define(<<<KI>>>,<<<xor(xor(hmacDH(exp(gy, x), inDH(th)), hmacK(kk, inK(th))), hmacP(psk, inP(th)))>>>)
-define(<<<KR>>>,<<<xor(xor(hmacDH(exp(gx', y), inDH(th')), hmacK(kk', inK(th'))), hmacP(psk, inP(th')))>>>)
+(* the HMACs' transcript: the mutant MUT_HMAC_M1 leaves message 2 out *)
+define(<<<TK>>>,<<<ifdef(<<<MUT_HMAC_M1>>>,<<<TR($1, $1)>>>,<<<TR($1, $2)>>>)>>>)
+define(<<<KI>>>,<<<xor(xor(hmacDH(exp(gy, x), inDH(TK(m1, m2))), hmacK(kk, inK(TK(m1, m2)))), hmacP(psk, inP(TK(m1, m2))))>>>)
+define(<<<KR>>>,<<<xor(xor(hmacDH(exp(gx', y), inDH(TK(m1', m2'))), hmacK(kk', inK(TK(m1', m2')))), hmacP(psk, inP(TK(m1', m2'))))>>>)
 
 (* Mutants for run.sh, each of which must make a proof fail (so that a proof
    can't pass because a branch is unreachable or a check is vacuous):
@@ -170,6 +201,10 @@ define(<<<KR>>>,<<<xor(xor(hmacDH(exp(gx', y), inDH(th')), hmacK(kk', inK(th')))
      MUT_MATCH_M1:    a session counts as matched by message 1 alone
      MUT_NO_RSIG:     the initiator doesn't verify the responder's signature
      MUT_NO_ISIG:     the responder doesn't verify the initiator's signature
+     MUT_HMAC_M1:     the HMACs cover message 1 only, not message 2: two
+                      responder sessions for the same message 1 get the
+                      same key, one revealed, one tested (run with the PSK
+                      proofs, found automatically)
    The freshness, matching and signature mutants run with HIDE_EXCLUDED,
    where the excluded responder sessions are neither tested nor revealed:
    there the Diffie-Hellman proofs need no guesses, so their scripts don't
@@ -179,8 +214,8 @@ define(<<<KR>>>,<<<xor(xor(hmacDH(exp(gx', y), inDH(th')), hmacK(kk', inK(th')))
                       responder's copy was revealed
      MUT_PARTNER_R:   the responder's key is revealed although an initiator
                       has accepted the same transcript (and is tested) *)
-define(<<<RSIG_OK>>>,<<<ifdef(<<<MUT_NO_RSIG>>>,<<<true>>>,<<<check(respSigned(tr(hk, m1, bd)), certR, sR)>>>)>>>)
-define(<<<ISIG_OK>>>,<<<ifdef(<<<MUT_NO_ISIG>>>,<<<true>>>,<<<check(initSigned(tr(hk, m1', m2')), certI, s3')>>>)>>>)
+define(<<<RSIG_OK>>>,<<<ifdef(<<<MUT_NO_RSIG>>>,<<<true>>>,<<<check(respSigned(TR(m1, bd)), certR, sR)>>>)>>>)
+define(<<<ISIG_OK>>>,<<<ifdef(<<<MUT_NO_ISIG>>>,<<<true>>>,<<<check(initSigned(TR(m1', m2')), certI, s3')>>>)>>>)
 define(<<<MATCH_BODY>>>,<<<ifdef(<<<MUT_MATCH_M1>>>,<<<>>>,<<<&& b'[jm, jmh] = bd>>>)>>>)
 define(<<<MATCHR_BODY>>>,<<<ifdef(<<<MUT_MATCH_M1>>>,<<<>>>,<<<&& bd[jn, jnh] = b'>>>)>>>)
 
@@ -207,21 +242,20 @@ query m1: bitstring, m2: bitstring, k: key;
 
 define(<<<I_DERIVE>>>,<<<
           let kinjbot(kk: kss) = decap(ct, kskgen(ks)) in
-          th <- tr(hk, m1, m2);
           kI: key <- KI;
-          s3: signature <- sign(initSigned(th), sk);
+          s3: signature <- sign(initSigned(TR(m1, m2)), sk);
           event IAcceptK(m1, m2, kI);>>>)
 define(<<<R_DERIVE>>>,<<<
-          th' <- tr(hk, m1', m2');
           kR: key <- KR;>>>)
 
 PROOF
 
 process
   Ostart() :=
-    hk <-R hashkey;
+ifdef(<<<HASHED>>>,<<<
+    hk <-R hashkey;>>>)
     psk <-R pskey;
-    return(hk PLEAK);
+    return(ifdef(<<<HASHED>>>,<<<hk PLEAK>>>,<<<ifelse(GOOD,PSK,,<<<psk>>>)>>>));
   foreach ih <= NH do
   Ogen() :=
     s <-R skeyseed; pk: spkey <- spkgen(s); sk: sskey <- sskgen(s);
@@ -282,9 +316,8 @@ ifdef(<<<MUT_PARTNER_I>>>,,<<<ifdef(<<<HIDE_EXCLUDED>>>,,<<<
         (
           (* a dishonest peer: the adversary gets the key *)
           let kinjbot(kk: kss) = decap(ct, kskgen(ks)) in
-          th <- tr(hk, m1, m2);
           kI: key <- KI;
-          s3: signature <- sign(initSigned(th), sk);
+          s3: signature <- sign(initSigned(TR(m1, m2)), sk);
           return(s3);
           OIkey() := return(kI)
         ))
@@ -298,7 +331,7 @@ ifdef(<<<MUT_PARTNER_I>>>,,<<<ifdef(<<<HIDE_EXCLUDED>>>,,<<<
         eo: keo <- encap(kpk');
         let kpair(kk': kss, ct': kct) = eo in
         b': bitstring <- body(rparams', gy', ct', pk);
-        sR' <- sign(respSigned(tr(hk, m1', b')), sk);
+        sR' <- sign(respSigned(TR(m1', b')), sk);
         m2': bitstring <- msg2(b', sR');
         event RRunning(m1', b');
         return(m2' RLEAKDH RLEAKKEM);
@@ -355,7 +388,6 @@ ifdef(<<<MUT_R_NONFRESH>>>,<<<
           )
         )
         else
-          th' <- tr(hk, m1', m2');
           kR: key <- KR;
           return();
           ORkey() := return(kR))

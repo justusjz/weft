@@ -159,6 +159,21 @@ fn xor_key_schedule() {
     }
 }
 
+#[test]
+fn direct_transcript() {
+    for suite in [
+        Suite::EFrodo976P384V3,
+        Suite::MlKem1024P384V3,
+        Suite::EFrodo976Hqc192P384V3,
+        Suite::Sntrup1277Hqc192P384V3,
+    ] {
+        handshake_with(suite, sign::MLDSA65_P384);
+    }
+    // the hash-based signatures sign the whole messages as well
+    handshake_with(Suite::EFrodo976P384V3, sign::SLHDSA128F_P384);
+    handshake_with(Suite::MlKem1024P384V3, sign::MLDSA44_ED25519);
+}
+
 /// A full handshake between two nodes whose CA and keys use `algorithm`.
 fn handshake_with(suite: Suite, algorithm: u16) {
     let ca = SigningKey::generate_for(algorithm).unwrap();
@@ -670,6 +685,7 @@ fn timestamps_far_in_the_future_are_rejected() {
 #[test]
 fn transcript_hash_is_what_the_initiator_signs() {
     let p = pair();
+    assert!(!SUITE.direct_transcript());
     let (initiator, m1) = Initiator::start(&p.a, SUITE, ip("fd00::2"), 1, NOW);
     let (responder, m2) = respond(&p.b, &m1, NOW, allow_all, || Some(2)).unwrap();
     let (m3, a) = initiator.handle_message_2(&p.a, &m2, NOW).unwrap();
@@ -680,6 +696,117 @@ fn transcript_hash_is_what_the_initiator_signs() {
     let m3: Message3 = decode_deterministic(&m3).unwrap();
     let key = p.a.key.public_key();
     assert!(key.verify(INITIATOR_CONTEXT, &th, &m3.signature));
+}
+
+/// A pair of nodes that use `suite`.
+fn pair_with(suite: Suite) -> Pair {
+    let mut p = pair();
+    for identity in [&mut p.a, &mut p.b] {
+        identity.suite = suite;
+        identity.accepted_suites = vec![suite];
+    }
+    p
+}
+
+/// The v3 suites sign the messages themselves, not their hash, under their
+/// own contexts; the keys come from the same messages. The tiebreaker for
+/// tunnel selection is still the hash.
+#[test]
+fn v3_suites_sign_the_messages() {
+    let suite = Suite::MlKem1024P384V3;
+    assert!(suite.direct_transcript());
+    let p = pair_with(suite);
+    let (initiator, m1) = Initiator::start(&p.a, suite, ip("fd00::2"), 1, NOW);
+    let (responder, m2) = respond(&p.b, &m1, NOW, allow_all, || Some(2)).unwrap();
+    let (m3, a) = initiator.handle_message_2(&p.a, &m2, NOW).unwrap();
+    let b = responder.handle_message_3(&m3).unwrap();
+    let framed = |x: &[u8], y: &[u8]| {
+        [
+            &(x.len() as u64).to_le_bytes()[..],
+            x,
+            &(y.len() as u64).to_le_bytes(),
+            y,
+        ]
+        .concat()
+    };
+    assert_eq!(suite.transcript(&m1, &m2), framed(&m1, &m2));
+    assert_eq!(a.transcript_hash, suite.hash(&[&m1, &m2]));
+    assert_eq!(b.transcript_hash, a.transcript_hash);
+    let m2: Message2 = decode_deterministic(&m2).unwrap();
+    let m3: Message3 = decode_deterministic(&m3).unwrap();
+    let (ka, kb) = (p.a.key.public_key(), p.b.key.public_key());
+    let whole = framed(&m1, &encode(&m2));
+    let signed_body = framed(&m1, &m2.body);
+    assert!(kb.verify(RESPONDER_CONTEXT_V3, &signed_body, &m2.signature));
+    assert!(ka.verify(INITIATOR_CONTEXT_V3, &whole, &m3.signature));
+    // not under the other suites' contexts, nor over the hashes
+    assert!(!kb.verify(RESPONDER_CONTEXT, &signed_body, &m2.signature));
+    assert!(!ka.verify(INITIATOR_CONTEXT, &whole, &m3.signature));
+    let th = suite.hash(&[&m1, &encode(&m2)]);
+    assert!(!ka.verify(INITIATOR_CONTEXT_V3, &th, &m3.signature));
+}
+
+/// A signature made for a v2 suite's transcript doesn't pass for a v3
+/// suite, even with the same messages: the responder of a v3 handshake
+/// rejects a message 3 signed as for suite 7.
+#[test]
+fn v2_signatures_dont_count_for_v3() {
+    let suite = Suite::MlKem1024P384V3;
+    let p = pair_with(suite);
+    let (_, m1) = Initiator::start(&p.a, suite, ip("fd00::2"), 1, NOW);
+    let (responder, m2) = respond(&p.b, &m1, NOW, allow_all, || Some(2)).unwrap();
+    for (context, data) in [
+        (
+            INITIATOR_CONTEXT,
+            Suite::MlKem1024P384V2.transcript(&m1, &m2),
+        ),
+        (INITIATOR_CONTEXT, suite.transcript(&m1, &m2)),
+        (RESPONDER_CONTEXT_V3, suite.transcript(&m1, &m2)),
+    ] {
+        let m3 = encode(&Message3 {
+            signature: p.a.key.sign(context, &data),
+        });
+        assert_eq!(
+            responder.check_message_3(&m3).err(),
+            Some(HandshakeError::BadSignature)
+        );
+    }
+    let m3 = encode(&Message3 {
+        signature: p
+            .a
+            .key
+            .sign(INITIATOR_CONTEXT_V3, &suite.transcript(&m1, &m2)),
+    });
+    assert!(responder.check_message_3(&m3).is_ok());
+}
+
+/// The suite in message 1 decides how the responder signs: an initiator of
+/// a v3 handshake doesn't accept a message 2 signed as for a v2 suite.
+#[test]
+fn initiator_checks_the_v3_signature() {
+    let suite = Suite::MlKem1024P384V3;
+    let p = pair_with(suite);
+    let (initiator, m1) = Initiator::start(&p.a, suite, ip("fd00::2"), 1, NOW);
+    let (_, m2) = respond(&p.b, &m1, NOW, allow_all, || Some(2)).unwrap();
+    let body = decode_deterministic::<Message2>(&m2).unwrap().body;
+    for (context, data) in [
+        (
+            RESPONDER_CONTEXT,
+            Suite::MlKem1024P384V2.transcript(&m1, &body),
+        ),
+        (RESPONDER_CONTEXT, suite.transcript(&m1, &body)),
+        (INITIATOR_CONTEXT_V3, suite.transcript(&m1, &body)),
+    ] {
+        let resigned = encode(&Message2 {
+            body: body.clone(),
+            signature: p.b.key.sign(context, &data),
+        });
+        assert_eq!(
+            initiator.check_message_2(&p.a, &resigned, NOW).err(),
+            Some(HandshakeError::BadSignature)
+        );
+    }
+    assert!(initiator.check_message_2(&p.a, &m2, NOW).is_ok());
 }
 
 fn psks(send: Option<u8>, accepted: &[u8], require: bool) -> PskConfig {
@@ -765,6 +892,19 @@ fn psk_negotiation() {
 #[test]
 fn psk_with_xor_key_schedule() {
     let suite = Suite::MlKem1024P384V2;
+    assert_eq!(
+        psk_handshake_with(suite, psks(Some(1), &[], true), psks(Some(1), &[], true)),
+        Ok(true)
+    );
+    assert_eq!(
+        psk_handshake_with(suite, psks(Some(1), &[], false), psks(None, &[], false)),
+        Ok(false)
+    );
+}
+
+#[test]
+fn psk_with_direct_transcript() {
+    let suite = Suite::MlKem1024P384V3;
     assert_eq!(
         psk_handshake_with(suite, psks(Some(1), &[], true), psks(Some(1), &[], true)),
         Ok(true)

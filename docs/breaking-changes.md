@@ -43,16 +43,19 @@ An entry leaves this list when a release makes the change; the release notes say
 
 ## Defaults
 
-- **Handshake version 2 with the XOR key schedule becomes the default (planned for 0.4.0, not
-  0.3.0).** Version 2 of the handshake is in the works: both sides sign the messages themselves
-  instead of a hash of them, and the keys come from HMACs over the messages, so the handshake
-  relies on no property of a hash function (today, both signatures rest on the collision
-  resistance of the suite's hash). It only accepts suites 6 to 9 (suites 2 to 5 with the XOR key
-  schedule, see "Key Schedule" in [the wire format](wire-format.md)). Once versions that support
-  it have been out long enough for a rolling upgrade, a breaking release makes version 2 with
-  suite 7 (`mlkem1024-p384-v2`) the default. Until then, the default stays suite 3 with
-  version 1, so that the default changes once rather than twice (first to suite 7, then to
-  version 2). A later breaking release removes version 1 and suites 1 to 5.
+- **The v3 suites become the default (planned for 0.4.0, not 0.3.0).** Suites 10 to 13 (named
+  with `-v3`, e.g. `mlkem1024-p384-v3`) are suites 2 to 5 with the XOR key schedule, where both
+  sides sign the messages themselves instead of a hash of them, and the keys come from HMACs over
+  the messages, so the handshake relies on no property of a hash function but HMAC's (with the
+  other suites, both signatures rest on the collision resistance of the suite's hash; see "Key
+  Schedule" in [the wire format](wire-format.md)). Once versions that support them have been out
+  long enough for a rolling upgrade, a breaking release makes a v3 suite the default, probably
+  suite 11 (`mlkem1024-p384-v3`, suite 3's components). Until then, the default stays suite 3.
+  A later breaking release removes suites 1 to 9, and makes the names of suites 2 to 9 aliases of
+  the v3 suite with the same components (e.g. `mlkem1024-p384` and `mlkem1024-p384-v2` of suite
+  11), so that configurations keep working. These replace the earlier plan of a handshake
+  version 2 that only accepts suites 6 to 9: the suite in message 1 already decides the key
+  schedule, so it decides what the signatures cover as well, and no new version is needed.
 
 ## Files
 

@@ -30,6 +30,29 @@ use crate::{
 const VERSION: u64 = 1;
 const RESPONDER_CONTEXT: &[u8] = b"weft handshake v1 responder";
 const INITIATOR_CONTEXT: &[u8] = b"weft handshake v1 initiator";
+/// The contexts of the v3 suites, which sign the messages themselves
+/// rather than their hash (see `Suite::transcript`): distinct from the
+/// others, so that no signature counts for both.
+const RESPONDER_CONTEXT_V3: &[u8] = b"weft handshake v3 responder";
+const INITIATOR_CONTEXT_V3: &[u8] = b"weft handshake v3 initiator";
+
+/// The responder's signature context for `suite`.
+fn responder_context(suite: Suite) -> &'static [u8] {
+    if suite.direct_transcript() {
+        RESPONDER_CONTEXT_V3
+    } else {
+        RESPONDER_CONTEXT
+    }
+}
+
+/// The initiator's signature context for `suite`.
+fn initiator_context(suite: Suite) -> &'static [u8] {
+    if suite.direct_transcript() {
+        INITIATOR_CONTEXT_V3
+    } else {
+        INITIATOR_CONTEXT
+    }
+}
 
 // Wire representations; all binary fields are CBOR byte strings.
 //
@@ -330,7 +353,9 @@ pub struct Established {
     /// The timestamp from message 1, for tunnel selection.
     pub timestamp: u64,
     /// `H(msg1, msg2)`, the tiebreaker for tunnel selection:
-    /// both peers compute the same value, and it is authenticated.
+    /// both peers compute the same value, and it is authenticated. Only an
+    /// order, of no cryptographic relevance: for the v3 suites, neither
+    /// the signatures nor the keys depend on it.
     pub transcript_hash: Vec<u8>,
     /// Whether the keys depend on a PSK.
     pub psk: bool,
@@ -461,11 +486,11 @@ impl Initiator {
         }
         // verify before decapsulating: we never touch a ciphertext the
         // responder didn't sign
-        let signed = self.suite.hash(&[&self.message_1, &outer.body]);
+        let signed = self.suite.transcript(&self.message_1, &outer.body);
         if !peer
             .tbs()
             .public_key
-            .verify(RESPONDER_CONTEXT, &signed, &outer.signature)
+            .verify(responder_context(self.suite), &signed, &outer.signature)
         {
             return Err(HandshakeError::BadSignature);
         }
@@ -495,14 +520,14 @@ impl Initiator {
             (true, Some(psk)) => Some(psk.key()),
             _ => None,
         };
-        // what we sign is also the transcript hash for the keys: message 3
-        // adds nothing the keys need (see docs/wire-format.md, "Key
-        // Schedule")
-        let transcript_hash = self.suite.hash(&[&self.message_1, &checked.message_2]);
+        // what we sign is also the transcript for the keys: message 3 adds
+        // nothing the keys need (see docs/wire-format.md, "Key Schedule")
+        let transcript = self.suite.transcript(&self.message_1, &checked.message_2);
         let message_3 = encode(&Message3 {
-            signature: self.key.sign(INITIATOR_CONTEXT, &transcript_hash),
+            signature: self.key.sign(initiator_context(self.suite), &transcript),
         });
-        let keys = secrets.derive(psk, &transcript_hash);
+        let keys = secrets.derive(psk, &transcript);
+        let transcript_hash = self.suite.hash(&[&self.message_1, &checked.message_2]);
         Ok((
             message_3,
             Established {
@@ -648,8 +673,8 @@ fn respond_with(
         certificate: identity.certificate.as_bytes().to_vec(),
         psk: psk.is_some(),
     });
-    let signed = suite.hash(&[message_1, &body]);
-    let signature = identity.key.sign(RESPONDER_CONTEXT, &signed);
+    let signed = suite.transcript(message_1, &body);
+    let signature = identity.key.sign(responder_context(suite), &signed);
     let message_2 = encode(&Message2 { body, signature });
     Ok((
         Responder {
@@ -684,13 +709,12 @@ impl Responder {
     /// still pass.
     pub fn check_message_3(&self, message_3: &[u8]) -> Result<(), HandshakeError> {
         let m3: Message3 = decode_deterministic(message_3)?;
-        let transcript_hash = self.suite.hash(&[&self.message_1, &self.message_2]);
-        if !self
-            .peer
-            .tbs()
-            .public_key
-            .verify(INITIATOR_CONTEXT, &transcript_hash, &m3.signature)
-        {
+        let transcript = self.suite.transcript(&self.message_1, &self.message_2);
+        if !self.peer.tbs().public_key.verify(
+            initiator_context(self.suite),
+            &transcript,
+            &m3.signature,
+        ) {
             return Err(HandshakeError::BadSignature);
         }
         Ok(())
@@ -699,13 +723,14 @@ impl Responder {
     /// The tunnel, once a message 3 passed `check_message_3`; the
     /// responder may send data from now on.
     pub fn accept(self) -> Established {
+        let transcript = self.suite.transcript(&self.message_1, &self.message_2);
         let transcript_hash = self.suite.hash(&[&self.message_1, &self.message_2]);
         #[allow(clippy::manual_map)] // see the module docs
         let psk = match &self.psk {
             Some(psk) => Some(psk.key()),
             None => None,
         };
-        let keys = self.secrets.derive(psk, &transcript_hash);
+        let keys = self.secrets.derive(psk, &transcript);
         Established {
             peer: self.peer,
             local_tunnel_id: self.local_tunnel_id,

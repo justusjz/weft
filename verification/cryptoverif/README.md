@@ -6,17 +6,26 @@ the Tamarin model in `../weft.spthy`: Tamarin checks the protocol logic in
 more detail (CA, certificates, PSK modes), while these models check the
 computational assumptions behind key secrecy.
 
-These models describe the XOR key schedule of suites 6 to 9 (see "Key
-Schedule" in `docs/wire-format.md`). Suites 1 to 5, which use
+These models describe the XOR key schedule of suites 10 to 13, and with the
+m4 macro `HASHED` defined, that of suites 6 to 9 (see "Key Schedule" in
+`docs/wire-format.md`). Suites 1 to 5, which use
 `HKDF-Extract("weft v1" [|| psk], ss_1 || ... || ss_n)`, are not covered.
 
 ## The key schedule
 
+Suites 10 to 13 sign and MAC the messages themselves, as the length-prefixed
+pair `(a, b) = len(a) || a || len(b) || b`:
+
 ```
-th = H(m1, m2)
-K  = HMAC_H(ss_1, 1 || th) xor ... xor HMAC_H(ss_n, n || th) [xor HMAC_H(psk, 0xFF || th)]
-data keys = HKDF-Expand_H(K, label || th)
+t  = (m1, m2)
+K  = HMAC_H(ss_1, 1 || t) xor ... xor HMAC_H(ss_n, n || t) [xor HMAC_H(psk, 0xFF || t)]
+data keys = HKDF-Expand_H(K, label)
 ```
+
+The responder signs `(m1, body)`, the initiator `t`. Suites 6 to 9
+(`HASHED`) use the hash `th = H(m1, m2)` in place of `t`, also in the
+signatures (the responder signs `H(m1, body)`), and Expand over
+`label || th`.
 
 The three HMACs are separate function symbols in the models, since their
 keys have different types (KEM shared secret, Diffie-Hellman result, PSK).
@@ -55,12 +64,15 @@ The following are proved:
   accepts with an uncorrupted peer, that peer accepted exactly once with the
   same messages and the same key.
 
-The signatures are assumed EUF-CMA (malleable signatures are allowed), and
-the hash `H` collision resistant (a keyed family with a public key; the
-implementation's unkeyed hash can't be collision resistant in the formal
-sense, so proofs model it this way). As in the implementation, the
-signatures cover hashes: the responder signs `H(m1, body)`, the initiator
-`th`, the same value that goes into the keys. The usual statistical
+The signatures are assumed EUF-CMA (malleable signatures are allowed). For
+suites 10 to 13 that is all: the model has no hash function, the signatures
+and HMACs take the messages as an injective pair (data constructors). For
+suites 6 to 9 (`HASHED`), the hash `H` is also assumed collision resistant
+(a keyed family with a public key; the implementation's unkeyed hash can't
+be collision resistant in the formal sense, so proofs model it this way). As
+in the implementation, their signatures cover hashes: the responder signs
+`H(m1, body)`, the initiator `th`, the same value that goes into the keys.
+The same proof scripts prove both. The usual statistical
 collision bounds hold for fresh exponents, KEM keys and ciphertexts. No proof uses a random oracle; the `pq` library contains no
 random oracle, ideal cipher or Diffie-Hellman assumptions (Blanchet and
 Jacomme, CSF 2024).
@@ -182,7 +194,9 @@ Build CryptoVerif 2.13 (it needs OCaml), then:
 CRYPTOVERIF_DIR=/path/to/cryptoverif2.13 ./run.sh
 ```
 
-This runs all proofs and checks that some variants of the model can't be
+This runs all handshake proofs and mutants for both transcripts (suites 10 to
+13 first, then suites 6 to 9, with `hashed_` in front of the names), and all
+proofs and checks that some variants of the model can't be
 proved:
 
 - with the secrets of every component given to the adversary (`GOOD=NONE`),
@@ -191,7 +205,9 @@ proved:
   isn't fresh, count a session as matched by message 1 alone, drop one of
   the signature checks, or drop either half of the partner rule. Each must
   make the affected query fail, so that no proof passes because a branch is
-  unreachable or a check is vacuous. The definitions they test are the same
+  unreachable or a check is vacuous. One more mutant leaves message 2
+  out of the HMACs' input (`MUT_HMAC_M1`): then two responder sessions
+  for the same message 1 share a key, and secrecy must fail. The definitions they test are the same
   for every `GOOD`. The partner mutants run with the PSK proofs, which are
   found automatically. The others run with Diffie-Hellman proofs, on a
   variant (`HIDE_EXCLUDED`) where the responder sessions of "Partners" are
