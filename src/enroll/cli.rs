@@ -19,7 +19,7 @@ use crate::{
     enroll::{
         client::{Client, Enrollment, Error},
         https::{Https, system_roots},
-        message::{ErrorCode, Invite, normalize_handback_code, same_origin},
+        message::{self, ErrorCode, Invite, normalize_handback_code, same_origin},
         state,
     },
     node::{
@@ -662,12 +662,14 @@ impl Offer<'_> {
         }
     }
 
-    /// A route to public addresses, or a zone with public names.
+    /// A route to public addresses, or a zone with public names. Not what
+    /// the node says about them: whoever took it over could have us accept
+    /// them unasked.
     fn is_public(&self) -> bool {
         match self {
-            Offer::Route(_, r) => r.public,
+            Offer::Route(prefix, _) => !message::is_private(*prefix),
             Offer::Carried(..) => false,
-            Offer::Zone(_, z) => z.public,
+            Offer::Zone(zone, _) => !zones::is_private(&zone.to_string()),
         }
     }
 
@@ -695,7 +697,7 @@ impl Offer<'_> {
             (Offer::Zone(zone, z), true, RouteState::LeftOut) => left_out(zone, &z.reason),
             (Offer::Zone(zone, z), true, _) => {
                 let servers = for_terminal(&z.servers.join(", ")).into_owned();
-                let public = match z.public {
+                let public = match self.is_public() {
                     true => ", which may exist on the Internet",
                     false => "",
                 };
@@ -710,7 +712,7 @@ impl Offer<'_> {
             (Offer::Route(prefix, r), true, _) => {
                 let via = r.through();
                 let via = for_terminal(&via);
-                match r.public {
+                match self.is_public() {
                     true => format!(
                         "accepted {prefix}: traffic to these public addresses goes through the \
                          network (via {via}), not the Internet"
@@ -736,9 +738,17 @@ impl Offer<'_> {
 /// `weft accept` (`accept`) and `weft reject`: decide on the routes the
 /// running node's network offers, its DNS zones and what its segments carry, those
 /// `named` (all undecided ones without any), through its local API: it
-/// says which there are and where its enrollment keeps the decisions (see
-/// `state::Decisions`), and reloads once they're stored.
-pub fn decide(api: &str, named: &[String], accept: bool) -> io::Result<()> {
+/// says which there are, and reloads once they're stored. `dir`: where its
+/// enrollment keeps the decisions (see `state::Decisions`), from its
+/// configuration. The node says so too, but this runs as root, and the node
+/// is what the sandbox is there to contain: it mustn't choose where we
+/// write.
+pub fn decide(
+    api: &str,
+    dir: impl FnOnce(&str) -> io::Result<PathBuf>,
+    named: &[String],
+    accept: bool,
+) -> io::Result<()> {
     use crate::node::api::{self, Request};
     let response = api::request(api, &Request::Status)?;
     let status = match (response.status, response.error) {
@@ -776,7 +786,7 @@ pub fn decide(api: &str, named: &[String], accept: bool) -> io::Result<()> {
     if chosen.is_empty() {
         return Ok(());
     }
-    let dir = PathBuf::from(&enrollment.dir);
+    let dir = dir(&enrollment.dir)?;
     let mut decisions = state::Decisions::load(&dir)?;
     for offer in &chosen {
         match offer {

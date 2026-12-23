@@ -113,17 +113,33 @@ impl Node {
     /// holds one (where `weft enroll --state` put it before networks had
     /// directories of their own).
     fn enrollment_server(&self) -> io::Result<Option<(PathBuf, String)>> {
-        use crate::enroll::{cli::DEFAULT_STATE, state};
-        let dir = match &self.config {
-            Some(path) => match Config::load(path).map_err(io::Error::other)?.enrollment {
-                Some(dir) => dir,
-                None => return Ok(None),
-            },
-            None if state::exists(Path::new(DEFAULT_STATE)) => DEFAULT_STATE.into(),
-            None => return Ok(None),
+        let Some(dir) = self.enrollment()? else {
+            return Ok(None);
         };
-        let server = state::server(&dir)?;
+        let server = crate::enroll::state::server(&dir)?;
         Ok(Some((dir, server)))
+    }
+
+    /// The enrollment's directory, as for `enrollment_server`.
+    fn enrollment(&self) -> io::Result<Option<PathBuf>> {
+        use crate::enroll::{cli::DEFAULT_STATE, state};
+        Ok(match &self.config {
+            Some(path) => Config::load(path).map_err(io::Error::other)?.enrollment,
+            None => state::exists(Path::new(DEFAULT_STATE)).then(|| DEFAULT_STATE.into()),
+        })
+    }
+
+    /// Decide on what the network offers (see `enroll::cli::decide`).
+    fn decide(&self, offers: &[String], accept: bool) -> io::Result<()> {
+        let dir = |named: &str| match self.enrollment()? {
+            // the default one might be another node's
+            Some(dir) if self.config.is_some() || dir == Path::new(named) => Ok(dir),
+            _ => Err(io::Error::other(
+                "can't tell where the node's enrollment is: name its configuration with \
+                 --config, or its network with --network",
+            )),
+        };
+        crate::enroll::cli::decide(&self.api, dir, offers, accept)
     }
 }
 
@@ -784,12 +800,8 @@ pub fn main() -> io::Result<()> {
             crate::enroll::cli::reauth(&node.api, server)
         }
         Command::Refresh { node } => crate::enroll::cli::refresh(&node.node()?.api),
-        Command::Accept { offers, node } => {
-            crate::enroll::cli::decide(&node.node()?.api, &offers, true)
-        }
-        Command::Reject { offers, node } => {
-            crate::enroll::cli::decide(&node.node()?.api, &offers, false)
-        }
+        Command::Accept { offers, node } => node.node()?.decide(&offers, true),
+        Command::Reject { offers, node } => node.node()?.decide(&offers, false),
         Command::Reload { node } => {
             let response = api::request(&node.node()?.api, &Request::Reload)?;
             if !response.ok {

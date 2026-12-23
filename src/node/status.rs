@@ -8,22 +8,23 @@ use crate::{
         RuleCounts, Status, Traffic,
     },
     node::files::format_time,
+    util::prefix::Prefix,
+    weft_enroll::zones,
 };
 
 /// One of the bundle's routes, for the overview.
 fn route_line(route: &crate::controlplane::status::OfferedRoute) -> String {
     use crate::controlplane::status::RouteState;
     let prefix = printable(&route.prefix);
+    let argument = route.prefix.parse::<Prefix>().ok().map(|p| p.to_string());
     let public = match route.public {
         true => ", public addresses",
         false => "",
     };
     let state = match route.state {
         RouteState::Accepted => "used".to_string(),
-        RouteState::Rejected => format!("rejected (weft accept {prefix} to use it)"),
-        RouteState::Undecided => {
-            format!("not used until accepted: weft accept {prefix} (or weft reject)")
-        }
+        RouteState::Rejected => format!("rejected{}", to_use(argument)),
+        RouteState::Undecided => format!("not used until accepted{}", to_accept(argument)),
         RouteState::LeftOut => format!(
             "left out: {}",
             printable(route.reason.as_deref().unwrap_or("?"))
@@ -59,16 +60,16 @@ fn segment_line(s: &crate::controlplane::status::OfferedDestination) -> String {
     use crate::controlplane::status::RouteState;
     let (name, destination) = (printable(&s.segment), printable(&s.destination));
     // names have no quotes (see `segments::check_name`), but spaces
-    let argument = match name.contains(' ') {
-        true => format!("'{name}={destination}'"),
-        false => format!("{name}={destination}"),
-    };
+    let argument = format!("{}={}", s.segment, s.destination);
+    let carried = argument.parse::<crate::enroll::state::Carried>().ok();
+    let argument = carried.map(|c| match name.contains(' ') {
+        true => format!("'{c}'"),
+        false => c.to_string(),
+    });
     let state = match s.state {
         RouteState::Accepted => "used".to_string(),
-        RouteState::Rejected => format!("rejected (weft accept {argument} to use it)"),
-        RouteState::Undecided => {
-            format!("not used until accepted: weft accept {argument} (or weft reject)")
-        }
+        RouteState::Rejected => format!("rejected{}", to_use(argument)),
+        RouteState::Undecided => format!("not used until accepted{}", to_accept(argument)),
         RouteState::LeftOut => format!(
             "left out: {}",
             printable(s.reason.as_deref().unwrap_or("?"))
@@ -81,16 +82,15 @@ fn segment_line(s: &crate::controlplane::status::OfferedDestination) -> String {
 fn zone_line(z: &crate::controlplane::status::OfferedZone) -> String {
     use crate::controlplane::status::RouteState;
     let zone = printable(&z.zone);
+    let argument = zones::is_valid(&z.zone).then(|| z.zone.clone());
     let public = match z.public {
         true => ", public names",
         false => "",
     };
     let state = match z.state {
         RouteState::Accepted => "used".to_string(),
-        RouteState::Rejected => format!("rejected (weft accept {zone} to use it)"),
-        RouteState::Undecided => {
-            format!("not used until accepted: weft accept {zone} (or weft reject)")
-        }
+        RouteState::Rejected => format!("rejected{}", to_use(argument)),
+        RouteState::Undecided => format!("not used until accepted{}", to_accept(argument)),
         RouteState::LeftOut => format!(
             "left out: {}",
             printable(z.reason.as_deref().unwrap_or("?"))
@@ -100,6 +100,20 @@ fn zone_line(z: &crate::controlplane::status::OfferedZone) -> String {
         "{zone} via {}{public}: {state}",
         printable(&z.servers.join(", "))
     )
+}
+
+/// The command that accepts `argument`, for something undecided. Users copy
+/// it into a root shell, and it comes from the node: None if it isn't what
+/// it should be.
+fn to_accept(argument: Option<String>) -> String {
+    argument.map_or_else(String::new, |a| {
+        format!(": weft accept {a} (or weft reject)")
+    })
+}
+
+/// The same, for something rejected.
+fn to_use(argument: Option<String>) -> String {
+    argument.map_or_else(String::new, |a| format!(" (weft accept {a} to use it)"))
 }
 
 /// Text from elsewhere (the enrollment server), without control
@@ -1518,5 +1532,47 @@ fd00::2  fd00::3  0s
         assert_eq!(duration(61), "1m 1s");
         assert_eq!(duration(3 * 3600 + 120), "3h 2m");
         assert_eq!(duration(2 * 86_400 + 3600 * 5 + 7), "2d 5h");
+    }
+
+    /// Commands to copy only name what's valid: the text comes from the
+    /// node, and ends up in a root shell.
+    #[test]
+    fn commands_only_with_valid_names() {
+        use crate::controlplane::status::{
+            OfferedDestination, OfferedRoute, OfferedZone, RouteState,
+        };
+        let line = |zone: &str| {
+            zone_line(&OfferedZone {
+                zone: zone.into(),
+                servers: vec!["fd00::1".into()],
+                state: RouteState::Undecided,
+                public: false,
+                reason: None,
+            })
+        };
+        assert!(line("corp.example").contains(": weft accept corp.example (or"));
+        assert!(!line("$(id)").contains("weft accept"));
+        let line = |prefix: &str| {
+            route_line(&OfferedRoute {
+                prefix: prefix.into(),
+                via: "fd00::1".into(),
+                backups: Vec::new(),
+                state: RouteState::Rejected,
+                public: false,
+                reason: None,
+            })
+        };
+        assert!(line("10.0.0.0/8").contains("(weft accept 10.0.0.0/8 to use it)"));
+        assert!(!line("10.0.0.0/8;id").contains("weft accept"));
+        let line = |segment: &str| {
+            segment_line(&OfferedDestination {
+                segment: segment.into(),
+                destination: "224.0.0.167:53317".into(),
+                state: RouteState::Undecided,
+                reason: None,
+            })
+        };
+        assert!(line("my friends").contains(": weft accept 'my friends=224.0.0.167:53317' (or"));
+        assert!(!line("a';id;'").contains("weft accept"));
     }
 }
