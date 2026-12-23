@@ -8,7 +8,7 @@ use std::{
 
 use serde::{Deserialize, Deserializer, de::Error};
 
-use crate::prefix::Prefix;
+use super::prefix::Prefix;
 
 /// The node's DNS resolver's IPv6 address: in a unique local prefix of its own
 /// (random global ID 98fb495e44, RFC 4193), so that it collides with no
@@ -99,7 +99,7 @@ pub fn is_private(zone: &str) -> bool {
     PRIVATE_TLDS.contains(&tld)
         || zone == "home.arpa"
         || zone.ends_with(".home.arpa")
-        || reverse_prefix(zone).is_some_and(crate::message::is_private)
+        || reverse_prefix(zone).is_some_and(super::message::is_private)
 }
 
 /// The addresses whose names are in the reverse zone `zone`
