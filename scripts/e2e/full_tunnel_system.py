@@ -84,7 +84,7 @@ def local_address():
         return s.getsockname()[0]
 
 
-def configure(name, default_route, host_name=None, sandbox=True):
+def configure(name, default_route, host_name="weft.invalid", sandbox=True):
     number = {"home": 1, "second": 3}[name]
     api = rf"\\.\pipe\weft-{name}" if WINDOWS else f"{work}/{name}.sock"
     text = f"""
@@ -102,8 +102,8 @@ lighthouses = ["10.42.0.2"]
     if WINDOWS:
         text += f'tun_name = "weft-{name}"\n'
     text += f'[hosts]\n"10.42.0.2" = ["{PEER}:{PORT}"]\n'
-    if host_name:
-        text += f'"10.42.0.9" = ["{host_name}:{PORT}"]\n'
+    # always a name: Weft's DNS client only starts with it
+    text += f'"10.42.0.9" = ["{host_name}:{PORT}"]\n'
     if default_route:
         for prefix in ("0.0.0.0/0", "::/0"):
             text += f'[[routes]]\nprefix = "{prefix}"\nvia = "10.42.0.2"\n'
