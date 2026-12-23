@@ -230,7 +230,7 @@ fn run_node(config_path: &Path) -> io::Result<()> {
     let mut signals = Signals::new()?;
     // everything from the file system the node needs, now
     privsep::parent::secure_enrollment(&config)?;
-    config.no_resolver = super::resolver::check().err();
+    config.set_system_dns(super::resolver::check().err());
     config.finish_renewal();
     config.warn_exposed_secrets();
     config.read_files(files::read_secret)?;
@@ -457,7 +457,7 @@ fn wait_for_certificate(config: &Config) -> io::Result<bool> {
 fn reload(path: &Path) -> io::Result<Config> {
     let mut config = Config::load(path).map_err(invalid)?;
     warn_if_readable(path, &config);
-    config.no_resolver = super::resolver::check().err();
+    config.set_system_dns(super::resolver::check().err());
     config.finish_renewal();
     config.warn_exposed_secrets();
     config.read_files(files::read_secret)?;

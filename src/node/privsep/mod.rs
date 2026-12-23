@@ -229,7 +229,7 @@ impl Loaded {
         let text = files::read_secret(path)?;
         let mut config = Config::parse(&text).map_err(context)?;
         before_files(&config)?;
-        config.no_resolver = super::resolver::check().err();
+        config.set_system_dns(super::resolver::check().err());
         config.finish_renewal();
         config.warn_exposed_secrets();
         let mut read = Vec::new();
@@ -251,7 +251,7 @@ impl Loaded {
     /// The node's side: the configuration, with the files' texts from here.
     pub fn config(&self) -> io::Result<Config> {
         let mut config = Config::parse(&self.config.0).map_err(invalid)?;
-        config.no_resolver.clone_from(&self.no_resolver);
+        config.set_system_dns(self.no_resolver.clone());
         config.read_files(|path| {
             self.files
                 .iter()

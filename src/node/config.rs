@@ -57,6 +57,10 @@ pub struct Config {
     /// before `read_files`. The sandboxed node couldn't find out itself.
     #[serde(skip)]
     pub no_resolver: Option<String>,
+    /// Whether we set up the system's DNS ourselves (see
+    /// `set_system_dns`), not an app that hands us its TUN device.
+    #[serde(skip)]
+    sets_system_dns: bool,
     /// The enrollment is a machine's (see `enroll::state::Decisions`): the
     /// bundle's firewall rules are among `inbound`.
     #[serde(skip)]
@@ -1416,14 +1420,25 @@ impl Config {
     }
 
     /// Whether the node runs its resolver: with `[dns] resolver`, which
-    /// accepted zones turn on, and on desktops for an enrolled node anyway,
-    /// so that it's there when its user accepts a zone. The apps start the
-    /// node anew then.
+    /// accepted zones turn on, and where we set up the system's DNS for an
+    /// enrolled node anyway, so that it's there when its user accepts a
+    /// zone. The apps start the node anew then.
     pub fn runs_resolver(&self) -> bool {
-        let standby = cfg!(not(any(target_os = "android", target_os = "ios")))
-            && self.enrollment.is_some()
-            && self.no_resolver.is_none();
+        let standby =
+            self.sets_system_dns && self.enrollment.is_some() && self.no_resolver.is_none();
         self.dns.resolver || standby
+    }
+
+    /// Whether we set up the system's DNS ourselves.
+    pub fn sets_system_dns(&self) -> bool {
+        self.sets_system_dns
+    }
+
+    /// We set up the system's DNS ourselves, unless we can't
+    /// (`no_resolver`, from `resolver::check`). Before `read_files`.
+    pub fn set_system_dns(&mut self, no_resolver: Option<String>) {
+        self.sets_system_dns = true;
+        self.no_resolver = no_resolver;
     }
 
     /// Add the bundle's split-DNS zones (`forwards`) the user accepted to

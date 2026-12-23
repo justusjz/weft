@@ -375,7 +375,8 @@ impl Prepared {
                 .map_err(invalid)?,
         };
         // in the apps, the app asks the system
-        let usual_servers = cfg!(not(any(target_os = "android", target_os = "ios")))
+        let usual_servers = config
+            .sets_system_dns()
             .then(|| resolver::usual_servers(&dns_servers(&config, &system.usual_servers)));
         let sources = match resolver.is_empty() {
             true => Vec::new(),
