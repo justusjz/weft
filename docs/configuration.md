@@ -155,8 +155,8 @@ that, as on Linux, only Weft's `[[inbound]]` rules decide what peers reach. With
 `windows_firewall_bypass = false`, Defender filters the overlay as a second layer, by the network
 category Weft sets on the adapter (`windows_network_category`, Private by default; Private still
 blocks what no Defender rule for private networks allows, Public almost everything). `/etc/hosts` is
-`%SystemRoot%\System32\drivers\etc\hosts` there, the system's DNS servers aren't read yet (set
-`dns_servers`), and there is no SIGHUP: `weft reload` reloads (see "Reloading"), and Ctrl-C,
+`%SystemRoot%\System32\drivers\etc\hosts` there, the system's DNS servers
+are those of its network adapters, and there is no SIGHUP: `weft reload` reloads (see "Reloading"), and Ctrl-C,
 Ctrl-Break or closing the console stops Weft.
 Windows has no `SO_REUSEPORT` and Wintun has one queue, so `udp_sockets` and `tun_queues` must be
 1. It reports no ICMP Packet Too Big
@@ -432,9 +432,8 @@ network's; default routes from the network aren't taken yet (except on Android a
 
 DNS zones work the same way: the network may have DNS servers of its own for names like those in
 `internal` (see "Split DNS" in [enrollment.md](enrollment.md)), and a device only sends them its
-queries once its user accepted the zone, with `weft accept internal`. So far, zones are only used
-where Weft's resolver runs: on Android and iOS, and on Linux with `systemd-resolved` (see "DNS
-Resolver"). Only one network per machine can use zones.
+queries once its user accepted the zone, with `weft accept internal`. How the system
+then looks them up is under "DNS Resolver". Only one network per machine can use zones.
 
 #### Machines
 
@@ -448,7 +447,7 @@ enrollment server manages (see "Machines" in [enrollment-server.md](enrollment-s
 - the network's routes are used without `weft accept`; `weft reject` still turns one off. Networks
   the machine is connected to itself stay direct, and routes containing the address of the
   enrollment server, a lighthouse or a relay are left out unless accepted;
-- its DNS zones are used without `weft accept`, too, where Weft's resolver runs;
+- its DNS zones are used without `weft accept`, too;
 - `gateway_proxy` is on by default (Linux), so that the server can have it serve networks. Set
   `gateway_proxy = false` to do the forwarding on the system instead (see "External Routes");
 - it asks the server for changes about every minute instead of every hour.
@@ -467,7 +466,7 @@ take `--network` too. Without it (or
 `--config`, `--local-api`), they talk to the one node running, and with several running, ask
 which.
 
-Only one of a machine's networks can have DNS zones for now, see "On Linux" under "DNS Resolver".
+Only one of a machine's networks can have DNS zones for now, see "On Computers" under "DNS Resolver".
 
 To move an enrolled network from `/etc/weft` and the old state directory into a directory of its
 own (not needed: both keep working), e.g. `home`:
@@ -490,7 +489,7 @@ way, its files with it, or stay in `/etc/weft`.
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `dns_servers` | the `nameserver`s in `/etc/resolv.conf` | DNS servers for host names in `[hosts]`: IP addresses, with port 53 unless given (`"192.0.2.53"`, `"[2001:db8::53]:5353"`). Changes need a restart |
-| `resolver` in `[dns]` | `false` | Run Weft's DNS resolver, for the whole system (Android) or the zones (iOS, and Linux with `systemd-resolved`); see "DNS Resolver". An enrolled node's accepted zones turn it on. Changes need a restart, except turning it off, and on again, on Linux |
+| `resolver` in `[dns]` | `false` | Run Weft's DNS resolver, for the whole system (Android) or the zones; see "DNS Resolver". An enrolled node's accepted zones turn it on. Changes need a restart, except turning it off, and on again, on computers |
 | `zone` in `[dns.serve]` | none | Lighthouses only: answer peers' DNS queries for the nodes' hostnames, which end in this zone (e.g. `"internal"`); see "Names for Nodes". A reload changes the zone; adding or removing `[dns.serve]` needs a restart |
 | `[[dns.forward]]` | none | Zones with servers of their own: `zones`, `servers` (IP addresses), `fallback` (default `true`); see "Split DNS". A reload applies changes to the running resolver: queries waiting for a zone's server start over under the new zones |
 | `[hosts]` | none | Fixed underlay addresses of peers, by any of their addresses (see below): IP addresses or host names, each with a port: `"fd00::2" = ["198.51.100.7:4242", "[2001:db8::7]:4242", "weft.example.org:4242"]`. All addresses of a peer are tried at once |
@@ -508,7 +507,7 @@ for each other, so most NATs are no obstacle.
 
 Host names in `[hosts]` are resolved by Weft itself, to all their IPv6 and IPv4 addresses, at
 most 8 per name: first from `/etc/hosts`, then by asking the DNS servers (`dns_servers`, or the
-`nameserver` lines of `/etc/resolv.conf`). Weft looks each name up again every 5 minutes, and
+`nameserver` lines of `/etc/resolv.conf`, on Windows those of the network adapters). Weft looks each name up again every 5 minutes, and
 sooner when a handshake to the peer fails (at most every 30 seconds); a failed lookup keeps the
 addresses from the last one that worked, and is retried with backoff. A name that doesn't resolve
 at startup doesn't keep Weft from starting: it logs the failure and keeps trying.
@@ -537,8 +536,7 @@ tamper with the traffic could anyway.
 ### DNS Resolver
 
 With `resolver = true` in `[dns]`, Weft runs a DNS resolver for the system: on Android for all
-names, on iOS and Linux only for those in zones with servers of their own (see "Split DNS"). It
-doesn't run on Windows, macOS and FreeBSD yet:
+names, elsewhere only for those in zones with servers of their own (see "Split DNS"):
 
 ```toml
 [dns]
@@ -554,7 +552,7 @@ a route (other than a default route) that covers one of the addresses is an erro
 
 Outside the zones, the resolver forwards every query to the resolvers of the network the device
 is on (on Android through `DnsResolver.rawQuery`, which also uses that network's Private DNS), and its
-answer goes back as it came (iOS and Linux differ, see below). Queries come over UDP or TCP; over UDP, an answer too large for
+answer goes back as it came (others differ, see below). Queries come over UDP or TCP; over UDP, an answer too large for
 the application (512 bytes, or what it offers with EDNS, up to 1232) comes back truncated,
 without records, for it to ask again over TCP. The resolver takes up to 64 TCP connections at
 once, with up to 16 queries each waiting for answers, and closes a connection after 10 seconds
@@ -570,26 +568,53 @@ network's interface; Weft composes the answer from the records it gives, so that
 comes without the zone's SOA record, and for some names that don't exist it says "no records"
 instead.
 
-#### On Linux
+#### On Computers
 
-On Linux, Weft doesn't become the system's DNS server: it gives `systemd-resolved` the zones and
-the resolver's addresses, for its own network interface (with `resolvectl`). `systemd-resolved`
-then sends the queries for the zones' names to Weft and all others where it did before, so Weft
-sees nothing else, and other names keep working if Weft doesn't. Without zones, nothing is set up.
-The settings belong to the interface: when Weft stops, or crashes, they're gone with it.
+On Linux, macOS, Windows and FreeBSD, Weft sets the system's DNS up itself while there are zones, and
+undoes it when they're gone or Weft stops. Without zones, nothing is set up. Where the system can
+ask different servers for different names, Weft only gets the queries for the zones' names, and all
+others go where they went before, whether Weft runs or not:
 
-This needs a system whose programs ask `systemd-resolved`: the only `nameserver` in
-`/etc/resolv.conf` is `127.0.0.53`, as on Ubuntu and Fedora. Elsewhere, `weft status` lists the
-network's zones as left out, with the reason, and a configuration with `resolver = true` is
-refused. Containers usually don't have it either.
+| System | How | Queries Weft gets |
+|--------|-----|-------------------|
+| Linux with `systemd-resolved`: the only `nameserver` in `/etc/resolv.conf` is `127.0.0.53`, as on Ubuntu and Fedora | the zones and the resolver's addresses for Weft's own network interface, with `resolvectl` | the zones' |
+| other Linux systems, FreeBSD | the resolver's addresses in `/etc/resolv.conf` | all |
+| macOS | a resolver for the zones in the system's configuration (`scutil --dns` shows it) | the zones' |
+| Windows | rules in the Name Resolution Policy Table (`Get-DnsClientNrptPolicy` shows them) | the zones' |
 
-What a zone's servers don't know (`fallback`), Weft asks the DNS servers of the system's networks,
-which it reads from `/run/systemd/resolve/resolv.conf` (or `dns_servers`, if set): not
-`systemd-resolved`, which would ask Weft again. While there are zones, it looks every 5 seconds
-whether these servers changed, e.g. because a laptop moved to another network (with
-`sandbox = false`, only on a reload). It asks them with plain DNS, also where `systemd-resolved`
-uses DNS over TLS. DNSSEC is off for the interface, since a zone that only exists in the network
-has no signatures that lead to the DNS root; other names aren't affected.
+What a zone's servers don't know (`fallback`), and with `/etc/resolv.conf` everything outside the
+zones, Weft asks the DNS servers of the system's networks (or `dns_servers`, if set), with plain
+DNS. While there are zones, it looks every 5 seconds whether they changed, e.g. because a laptop moved
+to another network, and whether something else changed the system's settings, and then sets them up
+again.
+
+**`/etc/resolv.conf`:** Weft keeps the file as it was in `/etc/resolv.conf.before-weft` (a symbolic
+link stays one), and takes the `search` and `options` lines over. NetworkManager, DHCP clients and
+`resolvconf` may go on writing it: Weft takes the servers they write, and puts its own back.
+If Weft is killed, the file stays, and no name resolves until it's restored: by the systemd unit at once, by the next start
+of Weft, or by `weft restore-dns`. The privileged parent writes it, so `/etc` must be writable for
+it, as the systemd unit allows (a unit with `ProtectSystem=strict` of one's own needs
+`ReadWritePaths=/etc`). A `dnsmasq` on the same machine that programs ask and that takes its servers
+from `/etc/resolv.conf`, its default, would ask Weft, which asks it: Weft then doesn't use zones, and says so; set
+`no-resolv` or `resolv-file` in `dnsmasq.conf` (NetworkManager's `dns=dnsmasq` is fine). In a
+container, the file is the container's: only programs in it can look the zones' names up.
+
+**`systemd-resolved`:** the settings belong to the interface, so they're gone with it, also if Weft
+crashes. Weft reads the networks' servers from `/run/systemd/resolve/resolv.conf`, and asks them
+without DNS over TLS, also where `systemd-resolved` uses it. DNSSEC is off for the interface, since a
+zone that only exists in the network has no signatures that lead to the DNS root; other names aren't
+affected.
+
+**macOS:** the settings are gone when Weft is, also if it crashes. Programs that don't use the
+system's resolver, such as `dig` and `nslookup`, don't see the zones.
+
+**Windows:** if Weft is killed, its rules stay until its next start, `weft restore-dns`, or a restart of
+Windows; until then, the zones' names don't resolve, others do. Where a group policy has rules of its own, Windows only
+looks at those, so Weft adds its rules there. `nslookup` doesn't use the rules, `Resolve-DnsName` does. The sandboxed
+node can't ask DNS servers on the same machine (`127.0.0.1`): Windows doesn't let it.
+
+Where Weft can't set the system up, `weft status` lists the network's zones as left out, with the
+reason, and a configuration with `resolver = true` is refused.
 
 **Only one network per machine can have zones for now.** The resolver's addresses are the same
 in every Weft network, so when a machine runs several networks, only the one that starts first
@@ -647,12 +672,12 @@ this, Weft reserves ports on that address (one for UDP, 64 for TCP, which limits
 TCP to 64 at once, each port free again 10 seconds after its connection), so that no
 application gets them, and takes the replies to them out of the tunnels. Replies split into
 IPv4 fragments aren't taken: their servers seem silent. Other servers are asked from Weft's
-own sockets, which use the underlying network (the app is excluded from its own VPN; on Linux, the
+own sockets, which use the underlying network (the app is excluded from its own VPN; on computers, the
 system's routes decide).
 
 A reload applies changes to the zones and their servers to the running resolver: the queries
 waiting for a zone's server start over under the new zones, and late replies to them from the
-old servers are dropped. Turning the resolver on or off needs a restart (on Linux, see above).
+old servers are dropped. Turning the resolver on or off needs a restart (on computers, see above).
 
 ### Names for Nodes
 
@@ -683,8 +708,7 @@ asked then goes on to its usual DNS servers, so other names in the zone still re
 that has no address of the type asked for, the answer is empty.
 
 To use the names, a node forwards the zone to the lighthouse, or to several, which then fill in for
-each other (where Weft's resolver runs, see "DNS Resolver"; elsewhere, the system's resolver can be
-set up to do the same):
+each other (see "DNS Resolver"):
 
 ```toml
 [dns]
