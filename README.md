@@ -71,7 +71,8 @@ has the details; [docs/enrollment-server.md](docs/enrollment-server.md) describe
 - A single static binary, also as a Docker image built from scratch
 
 Weft runs on Linux, and experimentally on Windows, macOS and FreeBSD (see
-[docs/configuration.md](docs/configuration.md)). There's also an Android app (see
+[docs/configuration.md](docs/configuration.md)). There's a desktop app for Linux,
+macOS, Windows and FreeBSD ([docs/desktop.md](docs/desktop.md)), an Android app (see
 [android/README.md](android/README.md)), and the code of an iOS app, which nobody has run on a
 device yet and which isn't published (see [ios/README.md](ios/README.md)).
 
