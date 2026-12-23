@@ -94,7 +94,9 @@ revealed session may later accept a message 2 from the adversary and use its
 exponent with the adversary's `g^y`, and nnPRF-ODH can't answer that for an
 exponent that is also part of a hidden key. So the scripts guess the tested
 session (and its partner) and apply nnPRF-ODH to their exponents only, which
-loses a factor of the number of sessions in the bound.
+loses a factor of the number of sessions in the bound. The KEM secrecy
+scripts guess the tested session too, to apply IND-CPA to its key pair
+alone, with the same loss; the PSK proofs need no guess.
 
 **Not claimed.** Those revealed responder sessions (initiator's key
 corrupted, message 1 an honest initiator's, not matched) aren't claimed to be
@@ -157,6 +159,15 @@ can still require adjusting the scripts.
   in the implementation guard against them (two equal secrets would
   otherwise give equal terms that cancel); the models' components have
   independent secrets, so they don't need the tags.
+- The PSK's negotiation (`psk_id` in message 1, `psk` in message 2, see
+  "Pre-Shared Keys" in `docs/wire-format.md`): the models' PSK term is
+  always there. So the `GOOD=PSK` results, which need no signature
+  assumption, are those of nodes with `require_psk`. A node without it
+  completes a handshake whose message 2 says `psk` false, and that bit is
+  only protected by the responder's signature (see "Downgrades" there).
+- The order of the components and their tags: the implementation's KEMs
+  come first (tags 1, 2, ...) and the elliptic curve last, where the models
+  write the Diffie-Hellman term first. Nothing in the proofs depends on it.
 - Leakage of ephemeral state, cookies, the data phase and Close.
 
 ## Running

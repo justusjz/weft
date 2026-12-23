@@ -8,7 +8,7 @@ changequote(<<<,>>>)dnl
      3. I -> R: sig_I = sign_I(initiator || th)
 
      th = H(m1, m2)
-     K  = HMAC(g^xy, 1 || th) xor HMAC(k_kem, 2 || th) xor HMAC(psk, 0xFF || th)
+     K  = HMAC(k_kem, 1 || th) xor HMAC(g^xy, 2 || th) xor HMAC(psk, 0xFF || th)
      data keys = HKDF-Expand(K, label || th)   (not modelled: one more use of
                                                the HMAC PRF, keyed by K)
 
