@@ -55,6 +55,15 @@ impl FullTunnel {
         if wanted == self.current {
             return Ok(());
         }
+        let changed = self.change(wanted, tell);
+        if self.current.is_empty() {
+            // nobody looks for another network anymore (see `check`)
+            self.use_underlay(Underlay::default(), tell)?;
+        }
+        changed
+    }
+
+    fn change(&mut self, wanted: Vec<Family>, tell: Tell) -> io::Result<()> {
         // Weft's own packets first: they must never go into the tunnel
         if !wanted.is_empty() {
             self.follow(tell)?;
@@ -74,10 +83,7 @@ impl FullTunnel {
         }
         self.current = wanted;
         match self.current.is_empty() {
-            true => {
-                log::info!("the default route doesn't go through the network anymore");
-                self.use_underlay(Underlay::default(), tell)?;
-            }
+            true => log::info!("the default route doesn't go through the network anymore"),
             false => {
                 let families = self.current.iter().map(|f| match f {
                     Family::V4 => "IPv4",
