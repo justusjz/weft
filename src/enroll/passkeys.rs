@@ -309,10 +309,14 @@ pub fn register_finish(
     Ok(json(200, &serde_json::json!({})))
 }
 
-/// `passkeys/remove` (`{"id": ...}`): any admin's passkey.
+/// `passkeys/remove` (`{"id": ...}`): any admin's passkey, and with it
+/// the sessions of whose it was, but this one (with the hash `current`):
+/// who removes a lost or stolen passkey wants whoever has it out, and one
+/// who signed in with it would add another one otherwise.
 pub fn remove(
     db: &mut impl Db,
     session: &AdminSession,
+    current: &[u8],
     request: &Request,
     now: u64,
 ) -> Result<Response> {
@@ -327,19 +331,20 @@ pub fn remove(
         return Ok(api_error(400, "malformed request"));
     };
     let removed = db.tx(|tx| {
-        let found = tx.admin_passkeys()?.into_iter().find(|p| p.id == id);
-        if found.is_some() {
-            tx.delete_admin_passkey(&id)?;
-        }
-        Ok(found)
+        let Some(found) = tx.admin_passkeys()?.into_iter().find(|p| p.id == id) else {
+            return Ok(None);
+        };
+        tx.delete_admin_passkey(&id)?;
+        let ended = tx.delete_admin_sessions(Some(&found.name), Some(current))?;
+        Ok(Some((found, ended)))
     })?;
-    let Some(removed) = removed else {
+    let Some((removed, ended)) = removed else {
         return Ok(api_error(404, "no such passkey"));
     };
     db.note(
         now,
         format!(
-            "{} removed {}'s passkey {:?}",
+            "{} removed {}'s passkey {:?}, which ended {ended} of their sessions",
             session.name, removed.name, removed.label
         ),
     )?;

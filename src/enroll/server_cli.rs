@@ -188,6 +188,18 @@ enum ServerCommand {
         #[arg(long)]
         name: String,
     },
+    /// End sessions of the web interface, and the sign-in links nobody
+    /// used yet: of one name, or of everyone. Passkeys stay
+    Logout {
+        #[command(flatten)]
+        server: AdminArgs,
+        /// Whose, as given to weft-server login
+        #[arg(long, required_unless_present = "all", conflicts_with = "all")]
+        name: Option<String>,
+        /// Everyone's
+        #[arg(long)]
+        all: bool,
+    },
     /// Print the audit log's last entries
     Audit {
         #[command(flatten)]
@@ -300,6 +312,15 @@ pub fn main() -> io::Result<()> {
                 );
             }
             safe_println!("{link}");
+            Ok(())
+        }
+        ServerCommand::Logout {
+            server,
+            name,
+            all: _,
+        } => {
+            let response = reference::admin(&server.admin()?, &AdminRequest::Logout { name })?;
+            safe_println!("ended {} sessions", response.ended.unwrap_or_default());
             Ok(())
         }
         ServerCommand::Audit { server, last } => {

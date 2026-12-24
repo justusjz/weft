@@ -110,7 +110,7 @@ Each option can also be an environment variable, e.g. `WEFT_SERVER_SECRET_FILE` 
 | `--listen` | `[::]:8080` | TCP address and port for HTTP(S). It takes 256 connections at once, 32 of one address (an IPv6 /64 counts as one) and 96 of an IPv6 /48; a request has 5 seconds for its head and 20 for all of it, and when all connections are taken, the oldest one without a head makes way for a new one |
 | `--tls-certificate`, `--tls-key` | none | The TLS certificate chain and key (PEM), e.g. from Let's Encrypt; TLS 1.3 only. Without them, plain HTTP: only behind a reverse proxy that does TLS |
 | `--forwarded` | off | Take the client's address from `X-Forwarded-For` (only behind a reverse proxy that sets it): for the audit log and the per-address limits (an IPv6 /64 counts as one address; at most 32 requests of one at a time, and 96 of an IPv6 /48, then 429). Then `--listen` must be reachable only by the proxy (e.g. `127.0.0.1:8080` with the proxy on the same machine, or a port that isn't published, as in the compose file): anyone who reaches it directly can claim any address. |
-| `--admin` | `/run/weft/server.sock`, on macOS `/var/run/weft/server.sock`, on Windows `\\.\pipe\weft-server` | The admin socket (named pipe), for `weft-server code`, `invite`, `devices`, `remove` and `audit` (which take `--admin` too) |
+| `--admin` | `/run/weft/server.sock`, on macOS `/var/run/weft/server.sock`, on Windows `\\.\pipe\weft-server` | The admin socket (named pipe), for `weft-server code`, `invite`, `devices`, `remove`, `login`, `logout` and `audit` (which take `--admin` too) |
 | `--url` | none | The server's URL, as devices and browsers reach it (e.g. `https://weft.example.com`): in invites and sign-in links. The setup in the web interface doesn't ask for it then, and it takes the place of the URL a network was set up with (devices enrolled before keep using the old one, so it must keep working for them). Without it, the setup asks |
 | `--lighthouse` and `--lighthouse-...` | off | This replica's own lighthouse, see below |
 
@@ -185,7 +185,8 @@ weft-server remove phone
 list the devices, and remove one, by name or ID. A removed device learns that at its next poll,
 deletes its keys and stops; its keys go on every other device's blocklist with their next bundle.
 
-`weft-server login --name <you>` prints a link to the web interface (see "The Web Interface").
+`weft-server login --name <you>` prints a link to the web interface, and `weft-server logout`
+ends its sessions (see "The Web Interface").
 
 The admin commands talk to the running server through the admin socket (`--admin` or
 `WEFT_SERVER_ADMIN`, as for `weft-server run`). Only root can use it. `weft-server audit` prints
@@ -255,7 +256,9 @@ file, `docker compose exec weft /weft-server login --name alice`.
 A sign-in starts a session: a cookie (`HttpOnly`, `SameSite=Strict`, and with an `https` URL
 `Secure`, named `__Host-weft-admin`; before the server has a URL, with TLS or `--forwarded`),
 which ends after 2 hours
-unused, or 12 hours at most, or when signing out. The database only keeps SHA-256 hashes of the
+unused, or 12 hours at most, or when signing out. `weft-server logout --name alice` ends alice's
+sessions, wherever she's signed in, and the links for her that nobody used yet; `--all` everyone's
+(passkeys stay: remove those on the "Passkeys" page). The database only keeps SHA-256 hashes of the
 links' and sessions' secrets, so a copy of it signs no one in. Requests that change something
 carry a token of their session (`X-CSRF-Token`), and the server refuses a POST that doesn't come
 from its own origin (the `Origin` header has to match `url`, or before the setup, the `Host` the
@@ -267,7 +270,8 @@ passkey" on the signed-out page). Passkeys need the server's URL with a domain n
 refuse IP addresses), over HTTPS (or `http://localhost`): its host is the relying party.
 Signing in asks for user verification (a PIN or biometrics), and doesn't ask who: the browser
 gets every admin's credential IDs, and the passkey chosen says who it is. Every admin sees and
-can remove every passkey (a lost key, say); links keep working, so losing all passkeys locks no
+can remove every passkey (a lost key, say), which also ends the other sessions of whose it was
+(not the one that removes it); links keep working, so losing all passkeys locks no
 one out. The database keeps the passkeys' public keys, and each ceremony's state between its two
 requests, for 5 minutes (so any replica can take the second one): at most 64 at a time for
 adding passkeys, and for signing in, which anyone can start, 8 of one address (an IPv6 /64 counts

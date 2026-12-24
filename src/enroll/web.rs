@@ -10,8 +10,9 @@
 //! press. A
 //! sign-in makes a session: a cookie (HttpOnly, SameSite=Strict, Secure
 //! over HTTPS) that ends after `SESSION_IDLE` unused, or `SESSION_LIFETIME`
-//! at most. The database keeps only SHA-256 hashes of the tokens (so that
-//! a copy of it signs no one in), and the sessions' CSRF tokens, which
+//! at most, or when `weft-server logout` ends it (`sign_out`). The
+//! database keeps only SHA-256 hashes of the tokens (so that a copy of it
+//! signs no one in), and the sessions' CSRF tokens, which
 //! the app sends back with every API request that changes something
 //! (`X-CSRF-Token`); a POST also has to come from the server's own origin.
 
@@ -412,6 +413,27 @@ pub fn create_link(db: &mut impl Db, url: &str, name: &str, now: u64) -> Result<
     Ok(format!("{}/admin/login#{token}", url.trim_end_matches('/')))
 }
 
+/// End the sessions of `name` (None: everyone's), and their links that
+/// nobody used yet (`weft-server logout`): how many sessions there were.
+/// Passkeys stay: the web interface removes those.
+pub fn sign_out(db: &mut impl Db, name: Option<&str>, now: u64) -> Result<usize> {
+    let ended = db.tx(|tx| {
+        match name {
+            Some(name) => tx.delete_admin_links(name)?,
+            None => tx.delete_all_admin_links()?,
+        }
+        tx.delete_admin_sessions(name, None)
+    })?;
+    let whose = name.map_or_else(|| "everyone".to_owned(), |name| format!("{name:?}"));
+    db.note(
+        now,
+        format!(
+            "the web interface's sessions of {whose} were ended ({ended}), with their unused sign-in links"
+        ),
+    )?;
+    Ok(ended)
+}
+
 /// The cookie's name: with `__Host-` (only over HTTPS, for this host and
 /// all paths).
 fn cookie_name(secure: bool) -> &'static str {
@@ -782,7 +804,7 @@ fn api(db: &mut impl Db, site: &Site, request: &Request, path: &str, now: u64) -
         ("passkeys/register/finish", true) => {
             passkeys::register_finish(db, site, &session, request, now)?
         }
-        ("passkeys/remove", true) => passkeys::remove(db, &session, request, now)?,
+        ("passkeys/remove", true) => passkeys::remove(db, &session, &hash, request, now)?,
         ("sign-in", false) => sign_in_settings(db, site)?,
         ("sign-in", true) => set_sign_in(db, &session, request, now)?,
         ("routes", false) => routes(db)?,
@@ -2168,6 +2190,83 @@ mod tests {
         let mut begin = request("POST", "/admin/api/passkey-login/begin", "{}", None);
         begin.origin = Some("https://192.0.2.1".into());
         assert_eq!(handle(&mut store, &ip, &begin, 1006).status, 409);
+    }
+
+    /// Review of Dec 23: a session outlived the passkey it was started
+    /// with, and nothing but its own sign-out ended it.
+    #[test]
+    fn sessions_end_with_passkeys_and_logout() {
+        let mut store = Store::memory();
+        let site = Site {
+            url: Some(URL),
+            secure: true,
+            status: None,
+            sign_in: None,
+        };
+        let sign_in_as = |store: &mut Store, name: &str| {
+            let link = create_link(store, "", name, 1000).unwrap();
+            let token = link.rsplit('#').next().unwrap();
+            let body = format!(r#"{{"token": "{token}"}}"#);
+            let login = request("POST", "/admin/api/login", &body, None);
+            session_cookie(&handle(store, &site, &login, 1000))
+        };
+        let signed_in = |store: &mut Store, cookie: &str| {
+            let session = request("GET", "/admin/api/session", "", Some(cookie));
+            handle(store, &site, &session, 1001).status == 200
+        };
+        let (mine, csrf) = sign_in(&mut store, &site, 1000);
+        let other = sign_in_as(&mut store, "alice");
+        let bob = sign_in_as(&mut store, "bob");
+        let carol = sign_in_as(&mut store, "carol");
+        store
+            .tx(|tx| {
+                tx.put_admin_passkey(&crate::enroll::store::AdminPasskey {
+                    id: vec![1, 2],
+                    name: "alice".into(),
+                    label: "lost key".into(),
+                    passkey: "{}".into(),
+                    created: 1000,
+                    used: None,
+                })
+            })
+            .unwrap();
+        // alice removes her passkey: whoever else is signed in as her is out
+        let removed = handle(
+            &mut store,
+            &site,
+            &api_post("passkeys/remove", r#"{"id": "0102"}"#, &mine, &csrf),
+            1001,
+        );
+        assert_eq!(removed.status, 200);
+        assert!(signed_in(&mut store, &mine));
+        assert!(!signed_in(&mut store, &other));
+        assert!(signed_in(&mut store, &bob));
+        // weft-server logout --name bob: his sessions, and his unused link
+        let link = create_link(&mut store, "", "bob", 1001).unwrap();
+        assert_eq!(sign_out(&mut store, Some("bob"), 1002).unwrap(), 1);
+        assert!(!signed_in(&mut store, &bob));
+        let body = format!(r#"{{"token": "{}"}}"#, link.rsplit('#').next().unwrap());
+        let login = request("POST", "/admin/api/login", &body, None);
+        assert_eq!(handle(&mut store, &site, &login, 1002).status, 403);
+        assert!(signed_in(&mut store, &mine) && signed_in(&mut store, &carol));
+        // --all: everyone's
+        assert_eq!(sign_out(&mut store, None, 1003).unwrap(), 2);
+        assert!(!signed_in(&mut store, &mine) && !signed_in(&mut store, &carol));
+        let audit: Vec<String> = store
+            .tx(|tx| tx.audit_log(4))
+            .unwrap()
+            .into_iter()
+            .map(|(_, text)| text)
+            .filter(|text| !text.starts_with("a sign-in link"))
+            .collect();
+        assert_eq!(
+            audit,
+            [
+                "alice removed alice's passkey \"lost key\", which ended 1 of their sessions",
+                "the web interface's sessions of \"bob\" were ended (1), with their unused sign-in links",
+                "the web interface's sessions of everyone were ended (2), with their unused sign-in links",
+            ]
+        );
     }
 
     #[test]

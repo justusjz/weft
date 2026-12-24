@@ -190,6 +190,12 @@ pub enum AdminRequest {
     Login {
         name: String,
     },
+    /// End the web interface's sessions of `name` (None: everyone's), and
+    /// their links that nobody used yet.
+    Logout {
+        #[serde(default)]
+        name: Option<String>,
+    },
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -207,6 +213,9 @@ pub struct AdminResponse {
     /// A sign-in link for the web interface.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
+    /// How many sessions of the web interface were ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<usize>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -761,6 +770,7 @@ impl Waiting<'_> {
                         AdminRequest::Login { name } => {
                             login(store, self.url.unwrap_or_default(), &name)
                         }
+                        AdminRequest::Logout { name } => logout(store, name.as_deref()),
                         _ => AdminResponse::error(
                             "the network isn't set up yet: weft-server login --name <you> prints \
                              a link to the web interface, which sets it up",
@@ -800,6 +810,18 @@ fn login(db: &mut impl web::Db, url: &str, name: &str) -> AdminResponse {
         Ok(link) => AdminResponse {
             ok: true,
             link: Some(link),
+            ..AdminResponse::default()
+        },
+        Err(e) => AdminResponse::error(e.to_string()),
+    }
+}
+
+/// End sessions of the web interface (see `web::sign_out`).
+fn logout(db: &mut impl web::Db, name: Option<&str>) -> AdminResponse {
+    match web::sign_out(db, name, now()) {
+        Ok(ended) => AdminResponse {
+            ok: true,
+            ended: Some(ended),
             ..AdminResponse::default()
         },
         Err(e) => AdminResponse::error(e.to_string()),
@@ -1261,6 +1283,7 @@ fn administer(
             }
         }
         AdminRequest::Login { name } => login(server, url, &name),
+        AdminRequest::Logout { name } => logout(server, name.as_deref()),
         AdminRequest::Audit { last } => match server.audit_log(last) {
             Ok(audit) => AdminResponse {
                 ok: true,

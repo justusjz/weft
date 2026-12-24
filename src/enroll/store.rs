@@ -1426,6 +1426,26 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// Remove the sessions of `name` (None: everyone's), but the one with
+    /// the hash `except`: how many there were.
+    pub fn delete_admin_sessions(
+        &self,
+        name: Option<&str>,
+        except: Option<&[u8]>,
+    ) -> Result<usize> {
+        Ok(self.0.execute(
+            "DELETE FROM admin_sessions
+             WHERE (?1 IS NULL OR name = ?1) AND (?2 IS NULL OR hash != ?2)",
+            params![name, except],
+        )?)
+    }
+
+    /// Remove the links that nobody used yet, whoever they're for.
+    pub fn delete_all_admin_links(&self) -> Result<()> {
+        self.0.execute("DELETE FROM admin_links", [])?;
+        Ok(())
+    }
+
     // passkeys
 
     pub fn put_admin_passkey(&self, passkey: &AdminPasskey) -> Result<()> {
