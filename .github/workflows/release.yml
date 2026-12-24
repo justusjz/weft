@@ -96,7 +96,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
           toolchain: "1.100.1"
-      - run: cargo test --release --locked
+      # with the server, whose image is released too (as in ci.yml: its
+      # web interface is built with the runner's Node.js)
+      - run: cargo test --release --locked --features server
 
   # no release while a dependency has a known vulnerability (see ci.yml)
   deny:
