@@ -1132,7 +1132,10 @@ one in the configuration is an error.
   servers it asks itself, `dns_servers` or the system's) stay in the underlying network. If the
   computer moves to another one, they do as well, within a few seconds.
 - **The local network** stays in reach directly, since its route is more specific; so do the
-  networks of other VPNs.
+  networks of other VPNs. Any route that is more specific than the default one wins the same way,
+  whoever set it: the local network hands out routes itself (with DHCP, or IPv6 router
+  advertisements), so whoever runs it can take addresses out of the tunnel. A full tunnel isn't a
+  kill switch: nothing blocks what goes past it.
 - **Only the routed family** goes through the network: with only `0.0.0.0/0`, IPv6 goes past it.
   Give both, even if the gateway has no IPv6: it then can't be used, instead of going past.
 - **DNS:** the system's DNS servers stay the same, and queries go through the network like
@@ -1140,7 +1143,8 @@ one in the configuration is an error.
   itself for names outside the DNS zones. So don't rely on a full tunnel to hide names from the
   local network.
 - **While the gateway can't be reached,** nothing goes to the Internet: the traffic isn't sent
-  past the network. That ends when Weft stops, however it does.
+  past the network. That ends when Weft stops, however it does (a crash too): its routes go with
+  it, and everything goes to the Internet directly again.
 - **One network per machine** can have a default route. If another one has it already, Weft logs
   an error, and the network works without.
 - **Machines** (enrolled with a code, see [enrollment.md](enrollment.md)) don't use a default route
