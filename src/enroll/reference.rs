@@ -933,6 +933,18 @@ fn handle_sign_in(server: &mut Server<Users>, job: SignInJob, now: u64) -> Box<d
                         users.signed_in(tx, &user, refresh.clone(), now)
                     })?;
                     server.apply_groups(&user.id, now)?;
+                    // who it is, as the provider knows them: what they're
+                    // called (in the entries that follow, and in their
+                    // devices' names) may be their own choice there
+                    let from = info.ip.map_or_else(|| "?".to_owned(), |ip| ip.to_string());
+                    server.note(
+                        now,
+                        format!(
+                            "the provider's user {:?} signed in as {:?}, for an enrollment from \
+                             {from}",
+                            user.id, user.display
+                        ),
+                    )?;
                     Ok((code, info))
                 });
             Box::new(move || {
@@ -1486,6 +1498,66 @@ mod tests {
         assert_eq!(
             (enrollment, verifier.as_str(), code.as_str()),
             (vec![7], "v", "c+")
+        );
+    }
+
+    /// Review of Dec 23: the audit log only had what a user is called,
+    /// which can be their own choice at the provider, not who it is there.
+    #[test]
+    fn a_sign_in_is_logged_with_the_providers_subject() {
+        use crate::enroll::{
+            client::{Client, Enrollment, Transport},
+            message::Invite,
+            server::testing,
+        };
+        use std::{cell::RefCell, rc::Rc};
+        struct Direct(Rc<RefCell<Server<Users>>>);
+        impl Transport for Direct {
+            fn post(&mut self, _: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+                Ok(self.0.borrow_mut().handle(body, &testing::ctx(1000)))
+            }
+        }
+        let ca = crate::controlplane::sign::SigningKey::generate();
+        let anchor = crate::controlplane::cert::TrustAnchor {
+            public_key: ca.public_key().clone(),
+            name: None,
+            not_after: None,
+        };
+        let settings = testing::settings(&anchor);
+        let invite = Invite {
+            server: settings.url.clone(),
+            ca: Some(anchor.public_key.fingerprint()),
+            code: None,
+            machine: false,
+        };
+        let server = Server::new(settings, ca, Users::new(3600), Store::memory()).unwrap();
+        let server = Rc::new(RefCell::new(server));
+        let key = crate::controlplane::sign::SigningKey::generate();
+        let enrollment = Client::new(Direct(server.clone()))
+            .enroll(&invite, key, "laptop", "linux", 1000)
+            .unwrap();
+        let Enrollment::Pending(pending) = enrollment else {
+            panic!("enrolled without signing in");
+        };
+        let (reply, done) = bounded(1);
+        let job = SignInJob::Done {
+            enrollment: pending.enrollment,
+            user: User {
+                id: "sub-123".into(),
+                display: "alice".into(),
+                groups: vec![],
+            },
+            refresh: None,
+            reply,
+        };
+        let mut server = server.borrow_mut();
+        handle_sign_in(&mut server, job, 1001)();
+        assert!(done.recv().unwrap().is_ok());
+        let audit = server.audit_log(1).unwrap();
+        assert_eq!(
+            audit[0].1,
+            "the provider's user \"sub-123\" signed in as \"alice\", for an enrollment from \
+             192.0.2.9"
         );
     }
 }
