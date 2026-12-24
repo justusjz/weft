@@ -270,17 +270,36 @@ pub fn create(enrolled: &embedded::State, machine: bool) -> io::Result<String> {
     let label = enrolled.summary().network;
     let name = free_name(&label)?;
     let dir = networks::dir(&name);
+    let existed = dir.exists();
     let decisions = machine.then(state::Decisions::machine);
     let stored = enrolled.store(&dir, decisions.as_ref()).and_then(|()| {
         let text = networks::config_text(&name, &label, networks::free_port());
         networks::create_config(&name, &text)
     });
     if let Err(e) = stored {
-        // a new directory, with nothing but what we just wrote
-        let _ = fs::remove_dir_all(&dir);
+        take_back(&dir, existed);
         return Err(e);
     }
     Ok(name)
+}
+
+/// Remove what `create` wrote of a network that didn't come to be: its
+/// directory, if `create` made it. One that `existed` had no network (see
+/// `free_name`), but may have something else, which isn't ours to delete:
+/// from it, only the files of a network go, and what was left of writing
+/// them.
+fn take_back(dir: &std::path::Path, existed: bool) {
+    if !existed {
+        let _ = fs::remove_dir_all(dir);
+        return;
+    }
+    // the key first, should the rest fail
+    let files = [state::KEY, state::NEW_KEY, state::BUNDLE, state::DECISIONS];
+    for file in files {
+        let _ = fs::remove_file(dir.join(file));
+        let _ = fs::remove_file(dir.join(format!(".{file}.tmp")));
+    }
+    let _ = fs::remove_file(dir.join(networks::CONFIG_FILE));
 }
 
 /// A configuration made elsewhere, as a network of its own.
@@ -369,6 +388,32 @@ groups = ['admins']
         // everyone, everything
         let any = add_rule_to(&none, "any", None, None).unwrap();
         assert_eq!(Config::parse(&any).unwrap().inbound.len(), 1);
+    }
+
+    #[test]
+    fn a_failed_network_takes_only_its_own_files_along() {
+        let base = std::env::temp_dir().join(format!("weft-take-back-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let files = [state::KEY, ".key.tmp", state::BUNDLE, networks::CONFIG_FILE];
+        // a directory that was there, with something else in it
+        let dir = base.join("theirs");
+        fs::create_dir_all(&dir).unwrap();
+        for file in files.iter().chain(&["notes"]) {
+            fs::write(dir.join(file), "x").unwrap();
+        }
+        take_back(&dir, true);
+        let left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["notes"]);
+        // one we made
+        let dir = base.join("ours");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(state::KEY), "x").unwrap();
+        take_back(&dir, false);
+        assert!(!dir.exists());
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
