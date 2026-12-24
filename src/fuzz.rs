@@ -117,7 +117,8 @@ pub fn http(data: &[u8]) {
     let requests = Mutex::new(Vec::new());
     let clients = Clients::default();
     let forwarded = (first & 1 == 1).then_some(&clients);
-    let result = exchange(&mut stream, peer, forwarded, &|request| {
+    let head = std::sync::atomic::AtomicBool::new(false);
+    let result = exchange(&mut stream, peer, forwarded, &head, &|request| {
         requests.lock().unwrap().push(request);
         Response::text(200, "ok")
     });

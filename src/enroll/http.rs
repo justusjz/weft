@@ -12,11 +12,11 @@
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     convert::Infallible,
     future::{Future, poll_fn},
     io::{self, Read, Write},
-    net::{IpAddr, TcpListener, TcpStream},
+    net::{IpAddr, Ipv6Addr, Shutdown, TcpListener, TcpStream},
     pin::{Pin, pin},
     sync::{
         Arc, Mutex, MutexGuard,
@@ -48,6 +48,10 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a connection may take to send all of its request (TLS
 /// handshake included): one byte every few seconds doesn't keep it open.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(20);
+/// How long it may take to send the request's head (TLS handshake
+/// included): a few packets, so that connections that send nothing, which
+/// count for no client behind a reverse proxy, are gone soon.
+const HEAD_DEADLINE: Duration = Duration::from_secs(5);
 /// How long a client may take to receive the response: reading a few
 /// bytes every few seconds doesn't keep the connection open.
 const RESPONSE_DEADLINE: Duration = Duration::from_secs(120);
@@ -55,8 +59,12 @@ const RESPONSE_DEADLINE: Duration = Duration::from_secs(120);
 /// `client_network`); more are closed right away. Behind a reverse proxy,
 /// where every connection comes from the proxy's address, a client's
 /// connections count once its request's head is there, and get a 429.
+/// When all are taken, a new one takes the place of the oldest one whose
+/// head isn't there yet (see `serve`).
 const MAX_CONNECTIONS: usize = 256;
 const MAX_CONNECTIONS_PER_IP: usize = 32;
+/// Connections from one IPv6 /48 at once (see `Counts`).
+const MAX_CONNECTIONS_PER_SITE: usize = 96;
 
 #[derive(Debug)]
 pub struct Request {
@@ -136,12 +144,66 @@ pub fn ask(jobs: &Sender<Job>, request: Request) -> Response {
         .unwrap_or_else(|_| Response::text(500, "internal error"))
 }
 
+/// The /48 of an IPv6 client (see `client_network`): what one customer
+/// usually has, with 65536 clients in it; None for IPv4.
+fn client_site(client: IpAddr) -> Option<IpAddr> {
+    match client {
+        IpAddr::V6(v6) => Some(Ipv6Addr::from_bits(v6.to_bits() & (u128::MAX << 80)).into()),
+        IpAddr::V4(_) => None,
+    }
+}
+
+/// How many connections each client has (`MAX_CONNECTIONS_PER_IP` at
+/// most), and each IPv6 /48 (`MAX_CONNECTIONS_PER_SITE` at most): whoever
+/// has one has many /64s, and would take all connections with a few of
+/// them.
+#[derive(Default)]
+struct Counts {
+    clients: HashMap<IpAddr, usize>,
+    sites: HashMap<IpAddr, usize>,
+}
+
+impl Counts {
+    /// One more from `client` (see `client_network`), until `remove`;
+    /// false if it has too many already.
+    fn add(&mut self, client: IpAddr) -> bool {
+        let site = client_site(client);
+        let of =
+            |counts: &HashMap<IpAddr, usize>, key: IpAddr| counts.get(&key).copied().unwrap_or(0);
+        if of(&self.clients, client) >= MAX_CONNECTIONS_PER_IP
+            || site.is_some_and(|site| of(&self.sites, site) >= MAX_CONNECTIONS_PER_SITE)
+        {
+            return false;
+        }
+        *self.clients.entry(client).or_default() += 1;
+        if let Some(site) = site {
+            *self.sites.entry(site).or_default() += 1;
+        }
+        true
+    }
+
+    fn remove(&mut self, client: IpAddr) {
+        let one_less = |counts: &mut HashMap<IpAddr, usize>, key| {
+            if let Some(count) = counts.get_mut(&key) {
+                *count -= 1;
+                if *count == 0 {
+                    counts.remove(&key);
+                }
+            }
+        };
+        one_less(&mut self.clients, client);
+        if let Some(site) = client_site(client) {
+            one_less(&mut self.sites, site);
+        }
+    }
+}
+
 /// How many requests each client has in progress, behind a reverse proxy.
 #[derive(Default)]
-pub(crate) struct Clients(Mutex<HashMap<IpAddr, usize>>);
+pub(crate) struct Clients(Mutex<Counts>);
 
 impl Clients {
-    fn lock(&self) -> MutexGuard<'_, HashMap<IpAddr, usize>> {
+    fn lock(&self) -> MutexGuard<'_, Counts> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -149,13 +211,9 @@ impl Clients {
     /// many already.
     fn enter(&self, ip: IpAddr) -> Option<Slot<'_>> {
         let client = client_network(ip);
-        let mut clients = self.lock();
-        let count = clients.entry(client).or_default();
-        if *count >= MAX_CONNECTIONS_PER_IP {
-            return None;
-        }
-        *count += 1;
-        Some(Slot {
+        // (a `Slot` only for one that's counted: dropping it counts down)
+        let added = self.lock().add(client);
+        added.then(|| Slot {
             clients: self,
             client,
         })
@@ -170,14 +228,18 @@ struct Slot<'a> {
 
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
-        let mut clients = self.clients.lock();
-        if let Some(count) = clients.get_mut(&self.client) {
-            *count -= 1;
-            if *count == 0 {
-                clients.remove(&self.client);
-            }
-        }
+        self.clients.lock().remove(self.client);
     }
+}
+
+/// A connection `serve` has a thread for.
+struct Open {
+    /// Its client (see `client_network`).
+    peer: IpAddr,
+    /// To close it from outside its thread.
+    stream: TcpStream,
+    /// Whether its request's head is there.
+    head: Arc<AtomicBool>,
 }
 
 /// Accept connections forever, answering their requests with `handler`.
@@ -187,24 +249,19 @@ pub fn serve(
     forwarded: bool,
     handler: Handler,
 ) -> io::Result<()> {
-    // connections by address, counted here alone: their threads say
-    // when they're done
-    let mut active: HashMap<IpAddr, usize> = HashMap::new();
-    let mut total = 0;
+    // connections and their clients, counted here alone: their threads say
+    // when they're done. Their numbers ascend: the first is the oldest.
+    let mut open: BTreeMap<u64, Open> = BTreeMap::new();
+    let mut active = Counts::default();
+    let mut next = 0u64;
     let clients = forwarded.then(|| Arc::new(Clients::default()));
-    let (done_tx, done) = crossbeam_channel::unbounded::<IpAddr>();
+    let (done_tx, done) = crossbeam_channel::unbounded::<u64>();
     for stream in listener.incoming() {
-        let release = |active: &mut HashMap<IpAddr, usize>, total: &mut usize, ip: IpAddr| {
-            *total -= 1;
-            if let Some(n) = active.get_mut(&ip) {
-                *n -= 1;
-                if *n == 0 {
-                    active.remove(&ip);
-                }
+        for number in done.try_iter() {
+            // (one whose place was taken is gone already)
+            if let Some(connection) = open.remove(&number) {
+                active.remove(connection.peer);
             }
-        };
-        for ip in done.try_iter() {
-            release(&mut active, &mut total, ip);
         }
         let stream = match stream {
             Ok(stream) => stream,
@@ -216,22 +273,50 @@ pub fn serve(
         let Ok(peer) = stream.peer_addr().map(|a| client_network(a.ip())) else {
             continue;
         };
-        let from_peer = active.get(&peer).copied().unwrap_or(0);
-        if total >= MAX_CONNECTIONS || (!forwarded && from_peer >= MAX_CONNECTIONS_PER_IP) {
+        let Ok(handle) = stream.try_clone() else {
+            continue;
+        };
+        if !forwarded && !active.add(peer) {
             continue;
         }
-        total += 1;
-        *active.entry(peer).or_default() += 1;
+        if open.len() >= MAX_CONNECTIONS {
+            // the oldest one that hasn't sent its head makes way: those
+            // that send nothing (which cost nothing, and count for no
+            // client behind a reverse proxy) don't keep others out. One
+            // that sent it is being answered, and has its client's limit.
+            let waiting = open
+                .iter()
+                .find(|(_, connection)| !connection.head.load(Ordering::Relaxed))
+                .map(|(number, _)| *number);
+            let Some(connection) = waiting.and_then(|number| open.remove(&number)) else {
+                if !forwarded {
+                    active.remove(peer);
+                }
+                continue;
+            };
+            // its thread's read ends, and it with it
+            let _ = connection.stream.shutdown(Shutdown::Both);
+            if !forwarded {
+                active.remove(connection.peer);
+            }
+        }
+        let number = next;
+        next += 1;
+        let head = Arc::new(AtomicBool::new(false));
         let (tls, handler, done_tx) = (tls.clone(), handler.clone(), done_tx.clone());
         let clients = clients.clone();
+        let noted = head.clone();
         let spawned = thread::Builder::new().spawn(move || {
-            if let Err(e) = connection(stream, tls, clients.as_deref(), &*handler) {
+            if let Err(e) = connection(stream, tls, clients.as_deref(), noted, &*handler) {
                 log::debug!(error = e.to_string().as_str(); "HTTP connection failed");
             }
-            let _ = done_tx.send(peer);
+            let _ = done_tx.send(number);
         });
-        if spawned.is_err() {
-            release(&mut active, &mut total, peer);
+        if spawned.is_ok() {
+            let stream = handle;
+            open.insert(number, Open { peer, stream, head });
+        } else if !forwarded {
+            active.remove(peer);
         }
     }
     Ok(())
@@ -241,36 +326,45 @@ fn connection(
     stream: TcpStream,
     tls: Option<Arc<rustls::ServerConfig>>,
     forwarded: Option<&Clients>,
+    head: Arc<AtomicBool>,
     handler: &(dyn Fn(Request) -> Response + Send + Sync),
 ) -> io::Result<()> {
     let peer = stream.peer_addr()?.ip();
-    let stream = Deadline::new(stream, REQUEST_DEADLINE, RESPONSE_DEADLINE);
-    match tls {
-        Some(config) => {
-            let connection = rustls::ServerConnection::new(config).map_err(io::Error::other)?;
-            let mut stream = rustls::StreamOwned::new(connection, stream);
-            let result = exchange(&mut stream, peer, forwarded, handler);
-            // also after an error: hyper has answered what isn't HTTP
-            if !stream.conn.is_handshaking() {
-                stream.conn.send_close_notify();
-                stream.flush()?;
-            }
-            result
-        }
-        None => {
-            let mut stream = stream;
-            exchange(&mut stream, peer, forwarded, handler)
-        }
-    }
+    let noted = head.clone();
+    let head_by = Instant::now() + HEAD_DEADLINE;
+    let mut stream = Deadline::new(stream, REQUEST_DEADLINE, RESPONSE_DEADLINE).head(head_by, head);
+    let head = &*noted;
+    let result = match tls {
+        Some(config) => rustls::ServerConnection::new(config)
+            .map_err(io::Error::other)
+            .and_then(|connection| {
+                let mut stream = rustls::StreamOwned::new(connection, &mut stream);
+                let result = exchange(&mut stream, peer, forwarded, head, handler);
+                // also after an error: hyper has answered what isn't HTTP
+                if !stream.conn.is_handshaking() {
+                    stream.conn.send_close_notify();
+                    stream.flush()?;
+                }
+                result
+            }),
+        None => exchange(&mut stream, peer, forwarded, head, handler),
+    };
+    // dropping it doesn't close it anymore: `serve` has it too, until it
+    // gets to hear that this one is done
+    let _ = stream.stream.shutdown(Shutdown::Both);
+    result
 }
 
 /// A connection whose reads have to be done by `until` (see
-/// `REQUEST_DEADLINE`; there are none after the request), and its writes
-/// `writing` after the first one since the last read (see
-/// `RESPONSE_DEADLINE`); each read and write waits at most `TIMEOUT`.
+/// `REQUEST_DEADLINE`; there are none after the request), those of the
+/// request's head earlier (see `HEAD_DEADLINE`), and its writes `writing`
+/// after the first one since the last read (see `RESPONSE_DEADLINE`); each
+/// read and write waits at most `TIMEOUT`.
 struct Deadline {
     stream: TcpStream,
     until: Instant,
+    /// Until when the head has to be there, and whether it is.
+    head: Option<(Instant, Arc<AtomicBool>)>,
     writing: Duration,
     written_until: Option<Instant>,
 }
@@ -280,15 +374,27 @@ impl Deadline {
         Deadline {
             stream,
             until: Instant::now() + reading,
+            head: None,
             writing,
             written_until: None,
         }
+    }
+
+    /// With the request's head there by `until`; `there` says when it is
+    /// (see `exchange`).
+    fn head(mut self, until: Instant, there: Arc<AtomicBool>) -> Deadline {
+        self.head = Some((until, there));
+        self
     }
 }
 
 impl Read for Deadline {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let left = self.until.saturating_duration_since(Instant::now());
+        let until = match &self.head {
+            Some((until, there)) if !there.load(Ordering::Relaxed) => self.until.min(*until),
+            _ => self.until,
+        };
+        let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "request too slow"));
         }
@@ -318,10 +424,12 @@ impl Write for Deadline {
 /// Read one request, and answer it. What isn't HTTP, or is too large,
 /// hyper refuses by itself (400, 414 or 431). `forwarded`: the client's
 /// address is in `X-Forwarded-For`, and its requests are limited here.
+/// `head` is set once the request's head is there.
 pub(crate) fn exchange<S: Read + Write>(
     stream: &mut S,
     peer: IpAddr,
     forwarded: Option<&Clients>,
+    head: &AtomicBool,
     handler: &(dyn Fn(Request) -> Response + Send + Sync),
 ) -> io::Result<()> {
     // whether the request is over: all there, or refused
@@ -330,6 +438,7 @@ pub(crate) fn exchange<S: Read + Write>(
     // the client's place among its others, until the response is out
     let slot = RefCell::new(None);
     let service = service_fn(|request: hyper::Request<Incoming>| {
+        head.store(true, Ordering::Relaxed);
         // here, not in the future: hyper reads some of the body before it
         // polls that
         let client = forwarded.and_then(|_| forwarded_for(request.headers()));
@@ -666,6 +775,7 @@ mod tests {
             &mut stream,
             "192.0.2.1".parse().unwrap(),
             Some(&Clients::default()),
+            &AtomicBool::new(false),
             &move |request| {
                 seen.send(request).unwrap();
                 response()
@@ -716,9 +826,14 @@ mod tests {
             let (stream, _) = listener.accept().unwrap();
             let start = Instant::now();
             let mut stream = Deadline::new(stream, Duration::from_millis(200), TIMEOUT);
-            let _ = exchange(&mut stream, "192.0.2.1".parse().unwrap(), None, &|_| {
-                panic!("not a whole request")
-            });
+            let head = AtomicBool::new(false);
+            let _ = exchange(
+                &mut stream,
+                "192.0.2.1".parse().unwrap(),
+                None,
+                &head,
+                &|_| panic!("not a whole request"),
+            );
             let took = start.elapsed();
             assert!(
                 took >= Duration::from_millis(200) && took < Duration::from_millis(600),
@@ -748,10 +863,17 @@ mod tests {
         });
         let start = Instant::now();
         let mut stream = Deadline::new(stream, TIMEOUT, Duration::from_millis(200));
-        let result = exchange(&mut stream, "192.0.2.1".parse().unwrap(), None, &|_| {
-            // takes the reader seconds
-            Response::text(200, &"x".repeat(64 << 20))
-        });
+        let head = AtomicBool::new(false);
+        let result = exchange(
+            &mut stream,
+            "192.0.2.1".parse().unwrap(),
+            None,
+            &head,
+            &|_| {
+                // takes the reader seconds
+                Response::text(200, &"x".repeat(64 << 20))
+            },
+        );
         assert!(result.is_err(), "sent in {:?}", start.elapsed());
         drop(stop);
         reader.join().unwrap();
@@ -770,7 +892,8 @@ mod tests {
             };
             let peer = "192.0.2.1".parse().unwrap();
             let answer = |_| Response::text(200, "ok");
-            exchange(&mut stream, peer, Some(&clients), &answer).unwrap();
+            let head = AtomicBool::new(false);
+            exchange(&mut stream, peer, Some(&clients), &head, &answer).unwrap();
             let output = String::from_utf8(stream.output).unwrap();
             output.split(' ').nth(1).unwrap().to_owned()
         };
@@ -782,7 +905,77 @@ mod tests {
         assert_eq!(status("2001:db8:0:1::1"), "200");
         drop(slots);
         assert_eq!(status("2001:db8::ffff"), "200");
-        assert!(clients.lock().is_empty());
+        // nor can one who has a /48, with a few of its /64s
+        let slots: Vec<Slot> = (0..MAX_CONNECTIONS_PER_SITE)
+            .map(|i| clients.enter(format!("2001:db8:0:{i:x}::1").parse().unwrap()))
+            .collect::<Option<_>>()
+            .unwrap();
+        assert_eq!(status("2001:db8:0:ffff::1"), "429");
+        assert_eq!(status("2001:db8:1::1"), "200");
+        assert_eq!(status("192.0.2.7"), "200");
+        drop(slots);
+        assert_eq!(status("2001:db8:0:ffff::1"), "200");
+        let counts = clients.lock();
+        assert!(counts.clients.is_empty() && counts.sites.is_empty());
+    }
+
+    /// The head has less time than the whole request: a connection that
+    /// sends none is gone by then, one that sent it has the rest.
+    #[test]
+    fn the_head_has_its_own_deadline() {
+        for (start, least, most) in [
+            ("GET / HTTP/1.1\r\nA: ", 100, 300),
+            ("POST / HTTP/1.1\r\nContent-Length: 1000\r\n\r\n", 400, 800),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client.write_all(start.as_bytes()).unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            let started = Instant::now();
+            let head = Arc::new(AtomicBool::new(false));
+            let mut stream = Deadline::new(stream, Duration::from_millis(400), TIMEOUT)
+                .head(started + Duration::from_millis(100), head.clone());
+            let peer = "192.0.2.1".parse().unwrap();
+            let _ = exchange(&mut stream, peer, None, &head, &|_| {
+                panic!("not a whole request")
+            });
+            let took = started.elapsed().as_millis();
+            assert!(took >= least && took < most, "{start:?}: {took} ms");
+        }
+    }
+
+    /// When all connections are taken, a new one takes the place of the
+    /// oldest that hasn't sent its request's head.
+    #[test]
+    fn idle_connections_make_way() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler: Handler = Arc::new(|_| Response::text(200, "ok"));
+        // (as behind a proxy: all of them are from one address here)
+        thread::spawn(move || serve(listener, None, true, handler));
+        let get = || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            stream.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+            let mut answer = String::new();
+            let _ = stream.read_to_string(&mut answer);
+            answer
+        };
+        let mut idle: Vec<TcpStream> = (0..MAX_CONNECTIONS)
+            .map(|_| TcpStream::connect(addr).unwrap())
+            .collect();
+        // (the server has accepted them all once it answers a later one)
+        for _ in 0..3 {
+            assert!(get().starts_with("HTTP/1.1 200 "));
+        }
+        // the oldest ones were closed for these, and no others
+        idle[0].set_read_timeout(Some(TIMEOUT)).unwrap();
+        assert_eq!(idle[0].read(&mut [0; 1]).unwrap(), 0);
+        let last = idle.last_mut().unwrap();
+        last.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        let mut answer = String::new();
+        last.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
     }
 
     #[test]
