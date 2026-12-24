@@ -738,6 +738,9 @@ renew.
 4. If nobody signs in, the device can't renew, and its certificate eventually expires: it says it
    was signed out.
 
+`reauth` isn't signed, so an interceptor can make one up. A device that got one doesn't renew
+before the server's answers say otherwise: a bundle, or `unchanged` to a Config.
+
 Signing in again is tied to the device's key: only the device itself can do it. The server
 should check that the same user signed in as before.
 

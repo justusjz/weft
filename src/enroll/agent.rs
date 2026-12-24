@@ -649,6 +649,13 @@ impl Agent {
         match result {
             Ok(Update::Unchanged) => {
                 self.retry = None;
+                // a server that wants the user to sign in again says so
+                // to every poll: this one doesn't, or doesn't anymore.
+                // Whoever made up a "reauth" on the way would otherwise
+                // keep us from renewing until the next bundle
+                if self.reauth {
+                    self.set_reauth(false);
+                }
                 let interval = self.poll_interval();
                 self.poll_at = now.saturating_add(interval + jitter(interval));
             }
@@ -956,6 +963,49 @@ mod tests {
         // and it did
         assert_eq!(Some(state.key.public_key()), store.new_keys.last());
         assert!(state.new_key.is_none());
+    }
+
+    /// Someone who intercepts TLS answers a poll with a "reauth" the
+    /// server never sent. That doesn't keep the device from renewing for
+    /// long: the server's next answer says otherwise.
+    #[test]
+    fn a_made_up_reauth_doesnt_last() {
+        struct Intercepted {
+            direct: Direct,
+            replaced: bool,
+        }
+        impl Transport for &mut Intercepted {
+            fn post(&mut self, url: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+                let answer = self.direct.post(url, body)?;
+                if url.ends_with("/config") && !self.replaced {
+                    self.replaced = true;
+                    let url = crate::enroll::client::tests::URL.into();
+                    return Ok(crate::enroll::message::Answer::Reauth { url }.encode());
+                }
+                Ok(answer)
+            }
+        }
+        let start = 1_000_000;
+        let (shared, invite) = setup(start);
+        let enrolled = enroll(&shared, &invite, start);
+        let mut state = Agent::new_at(&enrolled, start).unwrap();
+        let mut intercepted = Intercepted {
+            direct: Direct(shared.clone()),
+            replaced: false,
+        };
+        let mut client = Client::new(&mut intercepted);
+        let mut store = Memory::default();
+        let mut reauth_seen = false;
+        // (the certificate lives a day: no renewal, and no new bundle, in
+        // the first hours)
+        for now in (start..start + 4 * 3600).step_by(60) {
+            shared.borrow_mut().1 = now;
+            assert!(state.step(&mut client, &mut &mut store, now).unwrap());
+            reauth_seen |= state.reauth;
+        }
+        assert!(reauth_seen);
+        assert!(store.bundles.is_empty());
+        assert!(!state.reauth);
     }
 
     /// Dec 18 review: someone who intercepts TLS during a renewal passes
