@@ -375,12 +375,26 @@ These limits apply to fragments that would start a new handshake. A fragment wit
 handshake in progress joins it, from a new endpoint as well (up to the limit of 17 endpoints), and
 costs no more than a note of that endpoint, since the handshake has one buffer per message.
 
+A handshake that fails at the responder after it cost something counts as incomplete until the
+time it would have given up: one whose message 1 fails once the responder has started to verify
+its certificate's signature (e.g. the signature is wrong), and one whose message 3 doesn't verify.
+The responder drops its state and further packets with its ID, but keeps its place in every limit
+above. Otherwise the limits wouldn't bound the responder's work: whoever sent it could make it
+fail, and have the next one at once. A message 1 that is refused before that (e.g. for its
+version, its timestamp or its pre-shared key, or because the responder has no memory for it, see
+above) leaves nothing: no more was spent on it than on receiving it.
+
 Dropped fragments get no answer; the initiator's retransmissions get in once there is room. An
 attacker with many addresses can still fill the total limits and delay other handshakes, but
-memory stays bounded. Work is only bounded by the rate at which handshakes give up: with 4096
-handshakes per 30 s, up to about 136 signatures per second. That is cheap with ML-DSA, but with
-SLH-DSA signing keys (several milliseconds per signature), such an attacker can keep a
-responder's handshake processing busy.
+memory stays bounded. Work for handshakes that don't complete is bounded by the rate at which
+their places come free, which is no faster for one that fails than for one that goes quiet: with
+4096 handshakes per 30 s, up to about 136 signatures (and as many encapsulations and certificates
+verified) per second, from senders with that many addresses; up to 1024 per 30 s, about 34 per
+second, before tokens are demanded, i.e. from senders that needn't receive at the addresses they
+send from; and under load 16 per 30 s for each source. That is cheap with ML-DSA, but with SLH-DSA
+signing keys (several milliseconds per signature), such an attacker can keep a responder's
+handshake processing busy. Handshakes that complete give up their places at once, so these limits
+don't bound what peers with certificates the responder trusts can ask of it.
 
 ### Relayed Handshakes
 

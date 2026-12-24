@@ -3815,6 +3815,147 @@ fn handshakes_through_streams_are_capped() {
     assert_eq!(responders(&sim), 1);
 }
 
+/// A's whole message 1 to B, a packet per fragment (see `first_fragment`).
+fn message_1_fragments(sim: &mut Sim) -> Vec<Vec<u8>> {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let capture = captured.clone();
+    sim.drop = Some(Box::new(move |from, wire, _| match (from, wire) {
+        (0, Wire::Handshake(packet)) => {
+            capture.lock().unwrap().push(packet.clone());
+            true
+        }
+        _ => false,
+    }));
+    sim.send(0, 1, b"x");
+    sim.advance(Duration::from_millis(100));
+    let mut fragments = std::collections::BTreeMap::new();
+    for packet in captured.lock().unwrap().drain(..) {
+        if let Some(Packet {
+            header: Header { message: 1, .. },
+            body: Body::Fragment { index, .. },
+        }) = Packet::parse(&packet)
+        {
+            fragments.insert(index, packet);
+        }
+    }
+    fragments.into_values().collect()
+}
+
+/// A handshake that fails at B (here through a relay, where each sender
+/// gets 4 at a time) keeps its place until it would have given up: neither
+/// a message 3 that doesn't verify nor a message 1 with a certificate that
+/// doesn't gets its sender the next signature, or the next certificate
+/// verified, any sooner than staying quiet would.
+#[test]
+fn failed_handshakes_keep_their_places() {
+    let src = Endpoint::Relay {
+        relay: "fd00::5".parse().unwrap(),
+        peer: "fd00::1".parse().unwrap(),
+    };
+    let refused = |sim: &Sim| -> u64 {
+        let counters = &sim.nodes[1].control.handshake_counters;
+        counters.refused.values().sum()
+    };
+    let places = |sim: &Sim| {
+        let sessions = &sim.nodes[1].control.sessions;
+        assert!(sessions.values().all(|s| s.spent && s.tunnel_id.is_none()));
+        sessions.len()
+    };
+
+    // message 3 doesn't verify
+    let mut sim = Sim::pair();
+    let message_1 = message_1_fragments(&mut sim);
+    let mut answered = 0;
+    for n in 1..=10u64 {
+        for fragment in &message_1 {
+            open_at_b(&mut sim, fragment, n, None, src);
+        }
+        let now = sim.now;
+        let control = &mut sim.nodes[1].control;
+        // message 2 is made (and signed)
+        answered += control.responders.len();
+        let id = n.to_le_bytes();
+        let message_3 = Packet {
+            header: Header {
+                message: 3,
+                handshake_id: id,
+                token: control.tokens.make(now, &src, &id),
+            },
+            body: Body::Fragment {
+                index: 0,
+                count: 1,
+                payload: &[0; 64],
+            },
+        };
+        let packet = message_3.to_vec();
+        control.handle_event(ControlEvent::Handshake { src, packet }, now);
+        // its state is gone, and the tunnel ID free again
+        assert!(control.responders.is_empty());
+    }
+    assert_eq!(answered, MAX_RESPONDERS_PER_RELAYED_SENDER);
+    assert_eq!(places(&sim), MAX_RESPONDERS_PER_RELAYED_SENDER);
+    assert_eq!(refused(&sim), 4);
+    // the same message 1 again gets nothing either
+    for fragment in &message_1 {
+        open_at_b(&mut sim, fragment, 1, None, src);
+    }
+    assert!(sim.nodes[1].control.responders.is_empty());
+    assert_eq!(sim.nodes[1].control.budget.used(), 0);
+    // when they would have given up, they go, counted once
+    sim.advance(Duration::from_secs(31));
+    assert_eq!((places(&sim), refused(&sim)), (0, 4));
+    for fragment in &message_1 {
+        open_at_b(&mut sim, fragment, 11, None, src);
+    }
+    assert_eq!(sim.nodes[1].control.responders.len(), 1);
+
+    // message 1's certificate doesn't verify: its last byte, the end of
+    // the CA's signature, is another. B is under load
+    let mut sim = Sim::pair_with(|s| s.timers.max_responders = 0);
+    let mut message_1 = message_1_fragments(&mut sim);
+    let certificate = sim.nodes[0]
+        .control
+        .identity
+        .certificate
+        .as_bytes()
+        .to_vec();
+    let start = crate::controlplane::packet::HEADER_LEN + 4;
+    let size = message_1[0].len() - start;
+    let whole: Vec<u8> = message_1
+        .iter()
+        .flat_map(|f| &f[start..])
+        .copied()
+        .collect();
+    let at = whole
+        .windows(certificate.len())
+        .position(|w| w == certificate)
+        .unwrap()
+        + certificate.len()
+        - 1;
+    message_1[at / size][start + at % size] ^= 1;
+    for n in 1..=10u64 {
+        for fragment in &message_1 {
+            open_at_b(&mut sim, fragment, n, None, src);
+        }
+    }
+    assert!(sim.nodes[1].control.responders.is_empty());
+    assert_eq!(places(&sim), MAX_RESPONDERS_PER_RELAYED_SENDER);
+    let counters = &sim.nodes[1].control.handshake_counters;
+    assert_eq!(
+        counters.refused,
+        [("Certificate(BadSignature)".to_string(), 4)].into()
+    );
+    // directly, with tokens that prove its address, a source gets 16
+    // under load, however its handshakes end
+    for n in 100..120u64 {
+        for fragment in &message_1 {
+            open_at_b(&mut sim, fragment, n, None, udp("10.0.0.9:4242"));
+        }
+    }
+    let direct = places(&sim) - MAX_RESPONDERS_PER_RELAYED_SENDER;
+    assert_eq!(direct, MAX_RESPONDERS_PER_SOURCE);
+}
+
 fn udp(addr: &str) -> Endpoint {
     Endpoint::new(addr.parse().unwrap(), None)
 }

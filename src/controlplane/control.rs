@@ -648,6 +648,9 @@ struct Session {
     /// Responder: its copies of messages 1 and 2, charged to the budget
     /// until the session goes (see "Responder Limits").
     charge: Option<BudgetCharge>,
+    /// Responder: the handshake failed (see `Control::spend`), and only
+    /// keeps its place until it would have given up.
+    spent: bool,
 }
 
 struct TunnelInfo {
@@ -1680,6 +1683,8 @@ impl<'n, 'a> Control<'n, 'a> {
                     return;
                 }
             }
+            // it only keeps its place
+            Some(session) if session.spent => return,
             Some(session) if !session.transport.has_endpoint(&src) => {
                 if !self.join(src, &packet, now) {
                     return;
@@ -1883,9 +1888,44 @@ impl<'n, 'a> Control<'n, 'a> {
                 generation: self.certificate_generation,
                 websocket_added: false,
                 charge: None,
+                spent: false,
             },
         );
         true
+    }
+
+    /// A responder's handshake failed before it gave up, after it cost us
+    /// something: message 1 failed once we had started to verify its
+    /// certificate's signature, or message 3 didn't verify (after our
+    /// signature). Its state goes, but the session keeps its place (and
+    /// its paths, by which the limits count it) until it would have given
+    /// up, and takes no more packets. If it went at once, whoever sent it
+    /// could have the next one right away, and the limits on incomplete
+    /// handshakes wouldn't bound the certificates we verify and the
+    /// signatures we make for anyone who asks (see "Responder Limits" in
+    /// docs/wire-format.md).
+    fn spend(&mut self, id: &HandshakeId, now: Instant) {
+        let Some(session) = self.sessions.get_mut(id) else {
+            return;
+        };
+        // a new transport, as old as this one: without the messages, and
+        // with nothing left to send
+        let mut transport = HandshakeTransport::responder(
+            *id,
+            self.transport_config.clone(),
+            self.budget.clone(),
+            session.transport.started(),
+        );
+        for endpoint in session.transport.endpoints() {
+            transport.add_endpoint(endpoint, self.tokens.make(now, &endpoint, id));
+        }
+        session.transport = transport;
+        session.spent = true;
+        session.message_1 = None;
+        session.charge = None;
+        if let Some(tunnel_id) = session.tunnel_id.take() {
+            self.session_ended(tunnel_id);
+        }
     }
 
     fn send_reject(&self, id: HandshakeId, reason: u8, endpoint: Endpoint, now: Instant) {
@@ -1952,6 +1992,10 @@ impl<'n, 'a> Control<'n, 'a> {
         let mut full = false;
         let (claims, identity) = (&self.claims, &self.identity);
         let mut allocated = None;
+        // whether we got as far as checking the certificate's signature:
+        // what is refused before that costs nothing, and leaves nothing
+        // (see `spend`)
+        let mut costly = false;
         // through a relay, the initiator must be the sender the relay
         // names: answers go back to that name. Paths that don't fit are
         // dropped below.
@@ -1974,13 +2018,22 @@ impl<'n, 'a> Control<'n, 'a> {
                 self.sessions.remove(id);
                 return;
             }
+            // without room for what we'd keep, nothing is spent on it: the
+            // initiator's retransmission gets in once there is room
+            None if !budget.fits(expected) => {
+                self.handshake_counters.refuse("responder memory full");
+                self.sessions.remove(id);
+                return;
+            }
             None => {
                 let result = respond(
                     identity,
                     data,
                     unix,
                     |cert| {
-                        fits(cert.tbs().address()) && trust_check(claims, identity, cert).is_ok()
+                        costly = fits(cert.tbs().address())
+                            && trust_check(claims, identity, cert).is_ok();
+                        costly
                     },
                     || {
                         // given back at once: nothing else takes it until
@@ -2005,9 +2058,11 @@ impl<'n, 'a> Control<'n, 'a> {
         };
         let (tunnel_id, address, message_2) = match result {
             Ok(answer) => answer,
+            // the room went in the meantime (to data that arrived early
+            // for another handshake), after the certificate was verified
             Err(_) if full => {
                 self.handshake_counters.refuse("responder memory full");
-                self.sessions.remove(id);
+                self.spend(id, now);
                 return;
             }
             Err(e) => {
@@ -2024,7 +2079,10 @@ impl<'n, 'a> Control<'n, 'a> {
                         self.send_reject(*id, reason, endpoint, now);
                     }
                 }
-                self.sessions.remove(id);
+                match costly {
+                    true => self.spend(id, now),
+                    false => drop(self.sessions.remove(id)),
+                }
                 return;
             }
         };
@@ -2034,7 +2092,12 @@ impl<'n, 'a> Control<'n, 'a> {
         // initiator tries again)
         let Some(charge) = self.budget.try_charge(data.len() + 2 * message_2.len()) else {
             self.handshake_counters.refuse("responder memory full");
-            self.sessions.remove(id);
+            // a twin cost nothing, and its retransmission may get in
+            // later; the other cost a signature
+            match twin {
+                Some(_) => drop(self.sessions.remove(id)),
+                None => self.spend(id, now),
+            }
             self.session_ended(tunnel_id);
             return;
         };
@@ -2166,8 +2229,7 @@ impl<'n, 'a> Control<'n, 'a> {
                     "handshake from an unknown peer failed"
                 );
                 self.handshake_counters.refuse(format!("{e:?}"));
-                self.sessions.remove(id);
-                self.session_ended(tunnel_id);
+                self.spend(id, now);
             }
         }
     }
@@ -2740,6 +2802,7 @@ impl<'n, 'a> Control<'n, 'a> {
                     generation: self.certificate_generation,
                     websocket_added: false,
                     charge: None,
+                    spent: false,
                 },
             );
         }
@@ -4094,6 +4157,8 @@ impl<'n, 'a> Control<'n, 'a> {
                     // the tunnel is up, only the acknowledgement of message 3
                     // is missing (see `fail`)
                     Role::Initiating { .. } => {}
+                    // counted when it failed
+                    Role::Responding if session.spent => {}
                     Role::Responding => self.handshake_counters.refuse("no message 3"),
                 }
                 if let Some(endpoint) = stalled {
