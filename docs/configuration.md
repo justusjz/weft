@@ -103,7 +103,8 @@ binds the sockets and the local API's socket, and starts the node: the same exec
 It drops all capabilities (except `CAP_IPC_LOCK`, while memory is locked, and one to mark the
 connections it opens, so that they stay out of the tunnel: `CAP_NET_RAW`, or on kernels before
 Linux 5.17, with a warning, `CAP_NET_ADMIN`) and sandboxes itself:
-with Landlock (Linux 5.13 or later), it can't open any file, and with seccomp, it can only make
+with Landlock (Linux 5.13 or later), it can't open any file (it can still see that one exists, and
+how large and whose it is), and with seccomp, it can only make
 the system calls it needs while running; any other kills it. Weft refuses to start if the node
 can't enter the sandbox. The sandbox takes away what root can do and other programs can't. It
 doesn't limit whom the node talks to: like any program, it can open connections over IPv4 and IPv6

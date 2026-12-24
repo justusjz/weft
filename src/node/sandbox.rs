@@ -8,7 +8,8 @@
 //! `mark_capability`): it also allows raw sockets, but seccomp doesn't. Root still owns many files and processes, though, which
 //! file permissions and signals don't protect against root without
 //! capabilities: Landlock forbids all file access (the parent reads the
-//! configuration and its files for the node), and seccomp limits the
+//! configuration and its files for the node; what's left is their
+//! metadata, see `ALLOWED`), and seccomp limits the
 //! system calls to those the node makes while running, killing the process
 //! on any other. What's left is about what any program without rights of its
 //! own can do, and less: it may connect to other machines (and this one)
@@ -249,7 +250,11 @@ const ALLOWED: &[libc::c_long] = &[
     libc::SYS_accept4,
     // signal-hook's self-pipe
     libc::SYS_recvfrom,
-    // reading files on reload (Landlock decides which)
+    // what the C libraries and std ask about files and descriptors (the
+    // time zone's file, a socket's kind). By path too, which nothing here
+    // decides: Landlock has no right for a file's metadata or a link's
+    // target, and seccomp can't read a path. So the node can still learn
+    // that a file exists, its size, owner and times, though nothing in it
     libc::SYS_newfstatat,
     libc::SYS_statx,
     libc::SYS_fstat,
