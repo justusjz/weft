@@ -1942,15 +1942,26 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         self.tx.put_device(&id, device)
     }
 
-    /// `request_renewal`, and its current key is blocked once it had a poll
-    /// interval to do so: its certificate has what it shouldn't anymore. A
-    /// device that can't renew by then is cut off until it does.
+    /// `request_renewal`, and its keys are blocked once it had a poll
+    /// interval to do so: their certificates have what it shouldn't
+    /// anymore. A device that can't renew by then is cut off until it does.
     fn replace_certificate(&mut self, id: DeviceId, device: &mut Device, now: u64) -> Result<()> {
         self.request_renewal(id, device)?;
+        // its earlier keys too: a certificate is renewed halfway through
+        // its time, and the one before has the same in it. A device that
+        // kept that key would go on with it once peers forget the newer
+        // certificate with its blocked key
+        let effective = now.saturating_add(self.settings.poll_interval);
+        for &(fingerprint, not_after) in &device.keys {
+            if not_after >= now {
+                self.tx
+                    .revoke_key(&fingerprint, &id, effective, not_after)?;
+            }
+        }
         self.tx.revoke_key(
             &device.key.fingerprint(),
             &id,
-            now.saturating_add(self.settings.poll_interval),
+            effective,
             device.certificate.tbs().not_after,
         )
     }
@@ -3330,6 +3341,37 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
+    }
+
+    /// A device that renewed has two certificates for a while. One that
+    /// loses a group loses it in both: its earlier key is blocked along
+    /// with its current one.
+    #[test]
+    fn group_changes_revoke_earlier_keys() {
+        let (mut server, _) = server();
+        server.settings.certificate_lifetime = 30 * 86400;
+        let (key, other) = (SigningKey::generate(), SigningKey::generate());
+        let phone = enroll_with_code(&mut server, &key, "phone", 100);
+        enroll_with_code(&mut server, &other, "laptop", 100);
+        let id: DeviceId = phone.bundle().device.as_slice().try_into().unwrap();
+        let day = 86400;
+        let renewed = SigningKey::generate();
+        let renew = Body::Renew {
+            new_key: renewed.public_key().clone(),
+        };
+        let answer = send(&mut server, &key, Some(&renewed), renew, 15 * day);
+        assert!(matches!(answer, Answer::Ok { .. }), "{answer:?}");
+
+        let changed = 16 * day;
+        assert_eq!(
+            server.set_groups(id, vec![], "root", changed).unwrap(),
+            Ok(())
+        );
+        let later = changed + 3600;
+        server.maintain(later).unwrap();
+        let bundle = current_bundle(&mut server, &other, later);
+        assert!(blocks(&bundle, &renewed));
+        assert!(blocks(&bundle, &key));
     }
 
     fn grant(name: &str) -> Grant {

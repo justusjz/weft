@@ -655,7 +655,9 @@ next bundle has `renew_after` set to the time it's issued, and the server accept
 the current certificate's `renew_after`. The new certificate has the new groups. The device's key
 from before the change goes on everyone else's blocklist one `poll_interval` after the change
 (not in the device's own bundle), whether the device renewed by then or not: its certificate
-still has the old groups. A device that couldn't renew by then can't reach its peers until it
+still has the old groups. So do the device's earlier keys whose certificates haven't expired: a
+certificate is renewed halfway through its lifetime, so the one before it is still valid, and has
+the old groups too. A device that couldn't renew by then can't reach its peers until it
 does. Such keys stay on the blocklist until their certificates expire.
 
 The same goes for a device's hostnames, except that the old key is only blocked if the device
