@@ -47,13 +47,15 @@ extern "C" fn weft_hqc_randombytes(out: *mut u8, len: usize) -> c_int {
     // SAFETY: the C code passes a buffer of `len` writable bytes
     let buf = unsafe { std::slice::from_raw_parts_mut(out, len) };
     #[cfg(test)]
-    if crate::controlplane::kat::fill_from_test_rng(buf) {
-        return 0;
+    let filled = crate::controlplane::kat::fill_from_test_rng(buf);
+    #[cfg(not(test))]
+    let filled = false;
+    if !filled && aws_lc_rs::rand::fill(buf).is_err() {
+        return -1;
     }
-    match aws_lc_rs::rand::fill(buf) {
-        Ok(()) => 0,
-        Err(_) => -1,
-    }
+    #[cfg(weft_valgrind)]
+    crate::controlplane::valgrind::secret(buf);
+    0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,6 +264,33 @@ mod tests {
                     assert_eq!(other.decapsulate(&secret, &ciphertext).unwrap(), shared);
                 }
             }
+        }
+    }
+
+    /// Run under valgrind: `scripts/constant-time.sh`. Key generation,
+    /// encapsulation and decapsulation, in each build, with secret
+    /// randomness and a secret key; only their outputs that are public
+    /// anyway are declassified before they're used. HQC's code declassifies
+    /// nothing itself, and nothing is declassified for it here: so far the
+    /// check fails (see "HQC" in `vendor/README.md`).
+    #[cfg(weft_valgrind)]
+    #[test]
+    fn constant_time() {
+        use crate::controlplane::valgrind::public;
+        for build in builds() {
+            let (secret, mut public_key) = build.generate();
+            public(&mut public_key);
+            let (mut ciphertext, mut shared) = build.encapsulate(&public_key).unwrap();
+            public(&mut ciphertext);
+            let mut decapsulated = build.decapsulate(&secret, &ciphertext).unwrap();
+            // also a ciphertext that decapsulation rejects
+            ciphertext[100] ^= 1;
+            let mut rejected = build.decapsulate(&secret, &ciphertext).unwrap();
+            public(&mut shared[..]);
+            public(&mut decapsulated[..]);
+            public(&mut rejected[..]);
+            assert_eq!(decapsulated, shared);
+            assert_ne!(rejected, shared);
         }
     }
 

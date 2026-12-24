@@ -113,9 +113,25 @@ Weft's own, replacing the rest of liboqs's shims (`weft/`):
 The portable build runs everywhere; on x86-64 an AVX2 build is added, which
 Weft uses if the CPU has AVX2, BMI1 and PCLMULQDQ (about 70 times faster).
 
+`scripts/constant-time.sh` checks HQC like sntrup1277 and eFrodoKEM (see
+"libntruprime" below), in both builds, with all its randomness secret and
+nothing declassified. It doesn't pass yet. Memcheck reports:
+
+- `vect_generate_random_support1` (`vector.c`, both builds), which samples
+  the secret key's vectors `x` and `y` by rejection: how often it loops, and
+  where it stores, depends on which candidates it rejected (too large, or
+  there already). The specification samples so in key generation only; this
+  code also derives the key again from its seed in every decapsulation.
+  Which candidates were taken doesn't show: the comparisons are masked.
+- `reed_muller_decode` (`pqc-hqc_hqc_avx256_common/reed_muller.c`, the AVX2
+  build), in decapsulation: GCC 13 with `-O3` compiles the masked selection
+  in `find_peaks` (the row with the peak, bits 4 to 6 of each decoded byte of
+  the message) into conditional jumps. The source has no branch there, and
+  the portable build's decoder passes.
+
 To update: copy the same directories from a newer liboqs, check
 `git diff` against this copy, and run the known-answer tests in
-`src/controlplane/hqc.rs`. A new HQC version that changes the wire format
+`src/controlplane/hqc.rs` and `scripts/constant-time.sh`. A new HQC version that changes the wire format
 (e.g. the final FIPS 207) needs a new KEM suite ID, never a silent change.
 
 ## libntruprime (`ntruprime/`)
@@ -166,8 +182,9 @@ secret data. Without the declassify hook it fails at once, so the check
 does see the C code's secrets. The same script checks eFrodoKEM, with its
 portable and its AVX2 code (valgrind doesn't support AVX-512), which needs
 no declassification at all; a deliberate branch on its shared secret is
-caught. CI runs the script when the code of either, or `build.rs`, changes
-(`.github/workflows/constant-time.yml`).
+caught. It checks HQC the same way, last (see "HQC" for what it finds). CI
+runs the script when the code of any of them, or `build.rs`, changes
+(`.github/workflows/constant-time.yml`), on x86-64 and on arm64.
 
 To update: unpack a newer release, rerun its `configure` (no `make` needed)
 to get the generated headers, copy the same implementations (or the ones

@@ -1,5 +1,5 @@
-# The constant-time check of the vendored sntrup1277 and eFrodoKEM code (see
-# vendor/README.md and scripts/constant-time.sh): memcheck fails on any
+# The constant-time check of the vendored sntrup1277, eFrodoKEM and HQC code
+# (see vendor/README.md and scripts/constant-time.sh): memcheck fails on any
 # branch or memory access that depends on secret data. It takes a few
 # minutes, so it only runs when that code or its build changes (an update
 # of libntruprime or liboqs), or by hand. Actions are pinned like in ci.yml.
@@ -11,8 +11,10 @@ on:
     paths:
       - "vendor/ntruprime/**"
       - "vendor/frodokem/**"
+      - "vendor/hqc/**"
       - "src/controlplane/sntrup.rs"
       - "src/controlplane/frodo.rs"
+      - "src/controlplane/hqc.rs"
       - "src/controlplane/valgrind.rs"
       - "build.rs"
       - "scripts/constant-time.sh"
@@ -21,8 +23,10 @@ on:
     paths:
       - "vendor/ntruprime/**"
       - "vendor/frodokem/**"
+      - "vendor/hqc/**"
       - "src/controlplane/sntrup.rs"
       - "src/controlplane/frodo.rs"
+      - "src/controlplane/hqc.rs"
       - "src/controlplane/valgrind.rs"
       - "build.rs"
       - "scripts/constant-time.sh"
