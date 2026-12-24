@@ -335,6 +335,13 @@ impl Drop for Incoming {
     }
 }
 
+/// Whether a packet carries the token we handed out, compared in constant
+/// time like `TokenJar::check` does: how long a comparison takes must not
+/// tell how many of a guess's bytes were right.
+fn same_token(ours: &Token, theirs: &Token) -> bool {
+    aws_lc_rs::constant_time::verify_slices_are_equal(ours, theirs).is_ok()
+}
+
 /// One endpoint of the handshake.
 struct Path {
     endpoint: Endpoint,
@@ -833,7 +840,7 @@ impl HandshakeTransport {
             Role::Responder => {
                 let path = &mut self.paths[p];
                 path.received_bytes += bytes.len() as u64;
-                if header.token == path.token {
+                if same_token(&path.token, &header.token) {
                     path.validated = true;
                     // the first proof of an address after message 2 decides
                     // where the rest of the handshake goes
@@ -934,7 +941,7 @@ impl HandshakeTransport {
             // know our token, so message 1 may come without it; everything
             // else proves the initiator's address
             Role::Responder => {
-                header.token == token
+                same_token(&token, &header.token)
                     || (header.token == NO_TOKEN
                         && header.message == 1
                         && matches!(body, Body::Fragment { .. }))
