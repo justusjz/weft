@@ -12,7 +12,7 @@ use crate::{
     controlplane::{cert::Certificate, sign::Fingerprint},
     enroll::{
         message::{Notice, SignedBundle},
-        server::{DeviceId, Grant},
+        server::{DeviceId, Grant, code_key},
         store::{Device, KeyUse, Tx, UserRecord},
         users::Users,
     },
@@ -219,7 +219,7 @@ fn import_server(tx: &Tx, bytes: &[u8]) -> io::Result<(usize, usize)> {
             ))
         })()
         .ok_or_else(malformed)?;
-        tx.put_code(&code, &grant)?;
+        tx.put_code(&code_key(&code), &grant)?;
         codes += 1;
     }
     Ok((devices, codes))

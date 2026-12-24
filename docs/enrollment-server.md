@@ -484,7 +484,8 @@ The lighthouses of several replicas share the hostname `lighthouse`.
 
 The server keeps everything in a database, `server.db` (SQLite) in the state directory unless
 `--database` says otherwise: the network's settings, the CA's certificate and its key (encrypted,
-see "Setting Up"), devices, enrollment codes and enrollments in progress, users signed in with OIDC (with their refresh
+see "Setting Up"), devices, enrollment codes (their hashes: a copy of the database enrolls
+nothing) and enrollments in progress, users signed in with OIDC (with their refresh
 tokens, encrypted) and sign-ins in progress, and the audit log of what happened (enrollments,
 sign-ins, removals, conflicts), which `weft-server audit` shows. Every request is one transaction,
 written to disk before the answer goes out. Back up the database, and the secret file

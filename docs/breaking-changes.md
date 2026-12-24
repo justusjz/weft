@@ -41,6 +41,12 @@ An entry leaves this list when a release makes the change; the release notes say
   only come from the option: the setup never asks for it, and the database stops keeping it, so
   that changing it is a matter of the server's options.
 
+- **`weft-enroll` stops looking up enrollment codes as they are.** A storage has enrollment codes
+  under their hashes (`server::code_key`), and the reference server's database was converted.
+  For other storages, which may still have codes from before under the codes themselves, the
+  server looks a code up both ways. The second lookup would go: by then such codes have long
+  expired.
+
 ## Defaults
 
 - **The v3 suites become the default (planned for 0.4.0, not 0.3.0).** Suites 10 to 13 (named

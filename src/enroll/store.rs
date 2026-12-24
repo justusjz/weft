@@ -29,7 +29,7 @@ use crate::{
     enroll::{
         message::{Notice, SignedBundle, decode_rules, encode_rules},
         seal::Sealer,
-        server::{DeviceId, Grant, User, client_network},
+        server::{DeviceId, Grant, User, client_network, code_key},
     },
     util::{cbor::Value, prefix::Prefix},
 };
@@ -204,7 +204,28 @@ const MIGRATIONS: &[&str] = &[
     "
     ALTER TABLE devices ADD COLUMN segment_list BLOB;
     ",
+    // 9: enrollment codes are stored as their hashes (see
+    // `server::code_key`); `hash_codes` does it for those there are
+    "",
 ];
+
+/// The version in which enrollment codes became their hashes.
+const HASHED_CODES: usize = 9;
+
+/// Replace the enrollment codes in the database with their hashes.
+fn hash_codes(conn: &Connection) -> Result<()> {
+    let codes: Vec<String> = conn
+        .prepare("SELECT code FROM codes")?
+        .query_map([], |row| row.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    for code in codes {
+        conn.execute(
+            "UPDATE codes SET code = ?1 WHERE code = ?2",
+            params![code_key(&code), code],
+        )?;
+    }
+    Ok(())
+}
 
 /// How long a transaction waits for another process's (another replica's
 /// on the same machine) before it fails.
@@ -297,8 +318,11 @@ impl Store {
                  run a newer weft"
             )));
         }
-        for migration in &MIGRATIONS[version as usize..] {
+        for (i, migration) in MIGRATIONS.iter().enumerate().skip(version as usize) {
             tx.execute_batch(migration)?;
+            if i + 1 == HASHED_CODES {
+                hash_codes(&tx)?;
+            }
         }
         if version < known {
             set_meta(&tx, "schema_version", &known.to_be_bytes())?;
@@ -1522,6 +1546,41 @@ mod tests {
         crate::weft_enroll::server::testing::another_server_on_the_same_storage(|| {
             Store::open(&path).unwrap()
         });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A database from before enrollment codes were hashed: its codes
+    /// are, once, and still enroll.
+    #[test]
+    fn hashes_the_codes_of_older_databases() {
+        let dir = std::env::temp_dir().join(format!("weft-store-codes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("server.db");
+        let grant = Grant {
+            name: "phone".into(),
+            groups: vec!["staff".into()],
+            user: None,
+            addresses: None,
+            machine: false,
+            expires: 1000,
+        };
+        let code = "0123456789abcdef01234567";
+        let mut store = Store::open(&path).unwrap();
+        let tx = store.begin().unwrap();
+        tx.put_code(code, &grant).unwrap();
+        let before = (HASHED_CODES as u64 - 1).to_be_bytes();
+        set_meta(&tx.0, "schema_version", &before).unwrap();
+        tx.commit().unwrap();
+        drop(store);
+
+        for _ in 0..2 {
+            let mut store = Store::open(&path).unwrap();
+            let tx = store.begin().unwrap();
+            assert!(tx.code(code).unwrap().is_none());
+            let hashed = tx.code(&code_key(code)).unwrap().unwrap();
+            assert_eq!(hashed.name, "phone");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

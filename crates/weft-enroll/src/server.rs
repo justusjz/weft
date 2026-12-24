@@ -14,7 +14,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
-use aws_lc_rs::rand;
+use aws_lc_rs::{digest, rand};
 
 use super::{
     cert::{
@@ -701,7 +701,7 @@ where
             if let Err(e) = op.check_name(&grant.name)? {
                 return Ok(Err(e));
             }
-            op.tx.put_code(&code, &grant)?;
+            op.tx.put_code(&code_key(&code), &grant)?;
             Ok(Ok(code.clone()))
         })
     }
@@ -1381,8 +1381,8 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         };
         let (name, platform) = (printable(name), printable(platform));
         if let Some(code) = code {
-            let grant = match self.tx.code(code)? {
-                Some(grant) if ctx.now <= grant.expires => grant,
+            let (stored, grant) = match self.grant(code)? {
+                Some((stored, grant)) if ctx.now <= grant.expires => (stored, grant),
                 _ => return Ok(Answer::error(ErrorCode::Code)),
             };
             // both sides have to say so: the admin, and the device's user,
@@ -1442,7 +1442,7 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
             return match id {
                 Some(id) => {
                     self.key_known = true;
-                    self.tx.delete_code(code)?;
+                    self.tx.delete_code(&stored)?;
                     let text = match &grant.user {
                         Some(user) => format!(
                             "{} enrolled with an enrollment code, for {user}",
@@ -1844,6 +1844,24 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
             return Ok(Answer::Unchanged);
         }
         self.ok_with(id, device, ctx.now)
+    }
+
+    /// The grant of the enrollment code `code`, and what it's stored under
+    /// (see `code_key`).
+    fn grant(&self, code: &str) -> Result<Option<(String, Grant)>> {
+        let key = code_key(code);
+        if let Some(grant) = self.tx.code(&key)? {
+            return Ok(Some((key, grant)));
+        }
+        // a storage may still have codes from before they were hashed,
+        // under the codes themselves. Nothing as long as a hash is looked
+        // up like that: a hash read from the database isn't a code
+        if code.len() != key.len()
+            && let Some(grant) = self.tx.code(code)?
+        {
+            return Ok(Some((code.to_owned(), grant)));
+        }
+        Ok(None)
     }
 
     fn renew(&mut self, request: &Request, new_key: &PublicKey, ctx: &Context) -> Result<Answer> {
@@ -2659,6 +2677,14 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
     }
 }
 
+/// What the storage has the enrollment code `code` under: its SHA-256, in
+/// hex. Whoever reads the database (a backup of it) doesn't learn codes
+/// that still enroll devices; a code is random and long enough for a
+/// plain hash.
+pub fn code_key(code: &str) -> String {
+    hex(digest::digest(&digest::SHA256, code.as_bytes()).as_ref())
+}
+
 /// What kind of device `Op::create_device` makes.
 #[derive(Clone, Copy, Default)]
 struct DeviceKind {
@@ -3379,6 +3405,46 @@ mod tests {
         let bundle = current_bundle(&mut server, &other, later);
         assert!(blocks(&bundle, &renewed));
         assert!(blocks(&bundle, &key));
+    }
+
+    /// The storage has an enrollment code's hash, which doesn't enroll
+    /// anything; a code stored as it is, by an earlier version, still does,
+    /// once.
+    #[test]
+    fn codes_are_stored_hashed() {
+        let (mut server, _) = server();
+        let grant = Grant {
+            expires: 1000,
+            ..grant("phone")
+        };
+        let code = server.create_code(grant.clone(), 100).unwrap().unwrap();
+        let key = code_key(&code);
+        assert_ne!(key, code);
+        assert!(server.with_tx(|tx| tx.code(&code)).is_none());
+        assert!(server.with_tx(|tx| tx.code(&key)).is_some());
+        let body = |code: &str| Body::Enroll {
+            name: "phone".into(),
+            platform: "linux".into(),
+            code: Some(code.into()),
+            machine: false,
+        };
+        let answer = send(&mut server, &SigningKey::generate(), None, body(&key), 110);
+        assert_eq!(answer, Answer::error(ErrorCode::Code));
+        let answer = send(&mut server, &SigningKey::generate(), None, body(&code), 111);
+        assert!(matches!(answer, Answer::Ok { .. }), "{answer:?}");
+        assert!(server.with_tx(|tx| tx.code(&key)).is_none());
+
+        // from before
+        let grant = Grant {
+            name: "laptop".into(),
+            ..grant
+        };
+        server.with_tx(|tx| tx.put_code("0123456789abcdef01234567", &grant));
+        let old = body("0123456789abcdef01234567");
+        let answer = send(&mut server, &SigningKey::generate(), None, old.clone(), 120);
+        assert!(matches!(answer, Answer::Ok { .. }), "{answer:?}");
+        let answer = send(&mut server, &SigningKey::generate(), None, old, 121);
+        assert_eq!(answer, Answer::error(ErrorCode::Code));
     }
 
     fn grant(name: &str) -> Grant {

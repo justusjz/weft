@@ -2188,7 +2188,9 @@ mod tests {
         let invite = body(&made)["invite"].as_str().unwrap().to_owned();
         let invite = crate::enroll::message::Invite::parse(&invite).unwrap();
         let code = invite.code.unwrap();
-        let grant = server.with_tx(|tx| tx.code(&code)).unwrap();
+        let grant = server
+            .with_tx(|tx| tx.code(&crate::enroll::server::code_key(&code)))
+            .unwrap();
         assert_eq!(grant.name, "phone");
         assert_eq!(grant.groups, ["staff"]);
         assert_eq!(grant.expires, 1001 + 86400);

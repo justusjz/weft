@@ -319,7 +319,8 @@ pub trait Transaction {
     fn key_use(&self, fingerprint: &Fingerprint) -> Result<Option<KeyUse>>;
     fn set_key_use(&self, fingerprint: &Fingerprint, key_use: KeyUse) -> Result<()>;
 
-    // enrollment codes, by code
+    // enrollment codes, by what the server has them under: their hashes
+    // (`server::code_key`), not the codes
 
     fn code(&self, code: &str) -> Result<Option<Grant>>;
     fn put_code(&self, code: &str, grant: &Grant) -> Result<()>;

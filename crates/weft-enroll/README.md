@@ -97,6 +97,11 @@ writes in one. The traits' documentation says what each method must do, and what
 must guarantee: serializable (two requests interleaving could e.g. enroll two devices with one
 key), nothing changed unless committed, and durable once `commit` returns.
 
+The server stores enrollment codes under their hashes (`server::code_key`: SHA-256, in hex), so
+that a copy of the storage doesn't enroll devices. A storage only sees those. Codes it has from
+before, under the codes themselves, still work until they expire: the server looks a code up
+both ways for now (see [planned breaking changes](../../docs/breaking-changes.md)).
+
 A transaction that conflicts with another and was rolled back (PostgreSQL's serialization
 failure, say) returns `StoreError::conflict`: the server runs it again, up to 4 times, and then
 answers `busy`, which devices retry after 2 seconds. Only for errors that certainly stored
