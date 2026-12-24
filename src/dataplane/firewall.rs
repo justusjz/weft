@@ -554,15 +554,16 @@ pub enum Flow {
 /// The shortest TCP header, without options.
 const TCP_MIN_HEADER_LEN: usize = 20;
 
-/// Whether a fragment of a TCP packet at `offset` (in 8-byte units) would
-/// fall into the TCP header, where it could change the flags (or more)
-/// that the rules and connection tracking saw in the first fragment, on
-/// systems that let later fragments overwrite earlier ones. Together with
-/// first fragments that hold the whole header, this is RFC 1858's rule
-/// against tiny and overlapping fragments; no honest sender fragments that
-/// way.
-fn overlaps_tcp_header(proto: u8, offset: u16) -> bool {
-    proto == NEXT_TCP && usize::from(offset) * 8 < TCP_MIN_HEADER_LEN
+/// Whether a fragment at `offset` (in 8-byte units) would fall into a TCP
+/// header, where it could change the flags (or more) that the rules and
+/// connection tracking saw in the first fragment, on systems that let
+/// later fragments overwrite earlier ones. Together with first fragments
+/// that hold the whole header, this is RFC 1858's rule against tiny and
+/// overlapping fragments; no honest sender fragments that way. Whatever
+/// protocol the fragment says it's of: the system may go by the first
+/// fragment's (IPv6 does), and that's the one whose header we saw.
+fn overlaps_tcp_header(offset: u16) -> bool {
+    usize::from(offset) * 8 < TCP_MIN_HEADER_LEN
 }
 
 /// The ICMPv6 error `icmp` (in `packet`): the addresses of the packet it
@@ -701,7 +702,7 @@ impl Flow {
         let more = packet[6] & 0x20 != 0;
         let proto = packet[9];
         if offset != 0 {
-            return (!overlaps_tcp_header(proto, offset)).then_some(Flow::Fragment);
+            return (!overlaps_tcp_header(offset)).then_some(Flow::Fragment);
         }
         let rest = &packet[header_len..];
         Some(match proto {
@@ -787,7 +788,7 @@ impl Flow {
                     let header = rest.get(..8)?;
                     let offset = u16::from_be_bytes([header[2], header[3]]) >> 3;
                     if offset != 0 {
-                        return (!overlaps_tcp_header(header[0], offset)).then_some(Flow::Fragment);
+                        return (!overlaps_tcp_header(offset)).then_some(Flow::Fragment);
                     }
                     more = header[3] & 1 != 0;
                     next = header[0];
@@ -1753,14 +1754,16 @@ mod tests {
         let mut later = packet_v4(6, V4_PEER, V4_US, 0, &[1, 2, 3]);
         later[7] = 3; // offset 24
         assert_eq!(Flow::parse(&later), Some(Flow::Fragment));
-        // RFC 1858: no first TCP fragment without the whole header, no later
-        // one inside it (UDP's 8-byte header can't be split that way)
+        // RFC 1858: no first TCP fragment without the whole header, and no
+        // later one inside it, whatever protocol that one says it's of
         let mut tiny = packet_v4(6, V4_PEER, V4_US, 0, &ports(1000, 22)[..8]);
         tiny[6] = 0x20;
         assert_eq!(Flow::parse(&tiny), None);
         later[7] = 1; // offset 8: TCP flags
         assert_eq!(Flow::parse(&later), None);
         later[9] = 17;
+        assert_eq!(Flow::parse(&later), None);
+        later[7] = 3;
         assert_eq!(Flow::parse(&later), Some(Flow::Fragment));
         // truncated: transport header, IPv4 header, header length below 20
         assert_eq!(v4(6, &[0, 1]), None);
@@ -2005,6 +2008,14 @@ mod tests {
         // but not inside the TCP header
         let inside = vec![6, 0, 0, 8, 0, 0, 0, 7, 1, 2, 3];
         assert_eq!(Flow::parse(&packet(44, &inside)), None);
+        // nor if it says it's of another protocol, or of an extension
+        // header: the system goes by the first fragment's
+        for next in [17, 60] {
+            let inside = vec![next, 0, 0, 8, 0, 0, 0, 7, 1, 2, 3];
+            assert_eq!(Flow::parse(&packet(44, &inside)), None);
+            let later = vec![next, 0, 0, 24, 0, 0, 0, 7, 1, 2, 3];
+            assert_eq!(Flow::parse(&packet(44, &later)), Some(Flow::Fragment));
+        }
         // an extension header pointing past the end
         assert_eq!(Flow::parse(&packet(0, &[6, 9, 0, 0, 0, 0, 0, 0])), None);
         // too many extension headers

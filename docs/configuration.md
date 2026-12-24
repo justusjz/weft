@@ -1203,9 +1203,10 @@ All rules allow traffic; there are no deny rules.
   another peer could otherwise lower the MTU toward that peer, or break its UDP connections.
   Fragments after the first have no ports to match, and are useless without the first one, which
   the rules check like any packet: the operating system only reassembles fragments from the same
-  source with the same ID, and Weft drops TCP fragments that could change the header the rules
-  saw: a first fragment without the whole TCP header, and later fragments that start inside it
-  (RFC 1858; no honest sender fragments that way). What a peer can do is send fragments that never complete:
+  source with the same ID, and Weft drops fragments that could change the TCP header the rules
+  saw: a first TCP fragment without the whole header, and later fragments that start within the
+  first 20 bytes, of whatever protocol they say they are, since the system may go by the first
+  fragment's (RFC 1858; no honest sender fragments that way). What a peer can do is send fragments that never complete:
   they take some of the operating system's reassembly memory until they time out (Linux:
   4 MiB at most, 30 s), which delays fragmented packets from other peers, as any sender of
   fragments can. Weft doesn't track fragments itself, since its workers may see the fragments of
