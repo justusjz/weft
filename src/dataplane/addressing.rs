@@ -55,16 +55,34 @@ impl Routes {
             .map(|r| r.gateways[r.active])
     }
 
-    /// The networks routed through a gateway for which `is_gateway` holds
-    /// (e.g. one of the gateway's addresses): what it may send from. Also
-    /// those that go through another one now: answers to what went through
-    /// this one may still be on their way.
-    pub fn through(&self, is_gateway: impl Fn(Ipv6Addr) -> bool) -> Vec<Prefix> {
-        self.routes
-            .iter()
-            .filter(|r| r.gateways.iter().any(|&via| is_gateway(via)))
-            .map(|r| r.prefix)
-            .collect()
+    /// What a gateway for which `is_gateway` holds (e.g. one of the
+    /// gateway's addresses) may send from: the networks routed through it,
+    /// but not what a longer prefix inside one routes through others, or
+    /// what `served` has there, which is behind us. A network of the same
+    /// length as a served one is the gateway's (e.g. a default route of a
+    /// node that serves everything it can reach). Networks that go through
+    /// another of their gateways now are the gateway's, too: answers to
+    /// what went through this one may still be on their way.
+    pub fn through(
+        &self,
+        served: &PrefixSet,
+        is_gateway: impl Fn(Ipv6Addr) -> bool,
+    ) -> Vec<Routed> {
+        let routes = self.routes.iter().map(|r| Routed {
+            prefix: r.prefix,
+            through: r.gateways.iter().any(|&via| is_gateway(via)),
+        });
+        let served = served.iter().map(|prefix| Routed {
+            prefix,
+            through: false,
+        });
+        let mut all: Vec<Routed> = routes.chain(served).collect();
+        // keeps the routes before served networks of the same length
+        all.sort_by_key(|r| std::cmp::Reverse(r.prefix.len()));
+        // the others only matter inside the gateway's
+        let gateway: Vec<Prefix> = all.iter().filter(|r| r.through).map(|r| r.prefix).collect();
+        all.retain(|r| r.through || gateway.iter().any(|g| g.covers(r.prefix)));
+        all
     }
 
     /// The routes with several gateways: the prefix, the gateways, and
@@ -82,6 +100,45 @@ impl Routes {
         for r in self.routes.iter_mut().filter(|r| r.gateways.len() > 1) {
             r.active = choice(r.prefix, &r.gateways, r.active).min(r.gateways.len() - 1);
         }
+    }
+}
+
+/// A network as far as one peer's packets are concerned: whether they may
+/// come from it (see `Routes::through`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Routed {
+    pub prefix: Prefix,
+    /// Whether we route it through the peer.
+    pub through: bool,
+}
+
+/// What a peer may send packets from: its own addresses, and the networks
+/// we route through it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sources {
+    addresses: Box<[IpAddr]>,
+    /// Longest prefixes first: the first one that contains an address
+    /// says whose it is.
+    routed: Box<[Routed]>,
+}
+
+impl Sources {
+    /// `routed` as `Routes::through` returns it.
+    pub fn new(addresses: &[IpAddr], routed: &[Routed]) -> Sources {
+        Sources {
+            addresses: addresses.into(),
+            routed: routed.into(),
+        }
+    }
+
+    pub fn contains(&self, addr: IpAddr) -> bool {
+        // the peer's own addresses, the common case
+        self.addresses.contains(&addr)
+            || self
+                .routed
+                .iter()
+                .find(|r| r.prefix.contains(addr))
+                .is_some_and(|r| r.through)
     }
 }
 
@@ -205,6 +262,12 @@ impl Addressing {
         self.routes.load()
     }
 
+    /// What a gateway may send from, with the routes and served networks
+    /// as they are now (see `Routes::through`).
+    pub fn routed(&self, is_gateway: impl Fn(Ipv6Addr) -> bool) -> Vec<Routed> {
+        self.routes.load().through(&self.served.load(), is_gateway)
+    }
+
     /// Control thread only: the routes from now on.
     pub fn set_routes(&self, routes: Routes) {
         self.routes.store(routes.into());
@@ -306,13 +369,89 @@ mod tests {
         assert_eq!(routes.via(ip("2001:db8::1")), Some(gw("fd00::8")));
         // IPv4 routes don't match IPv6, nor the other way around
         assert_eq!(routes.via(ip("2001:db9::1")), None);
+        let all = routes.through(&PrefixSet::default(), |g| {
+            g == gw("fd00::5") || g == gw("fd00::6")
+        });
         assert_eq!(
-            routes.through(|g| g == gw("fd00::5") || g == gw("fd00::6")),
+            all,
+            [routed("10.1.0.0/16", true), routed("10.0.0.0/8", true)]
+        );
+    }
+
+    fn routed(prefix: &str, through: bool) -> Routed {
+        Routed {
+            prefix: prefix.parse().unwrap(),
+            through,
+        }
+    }
+
+    /// A gateway doesn't speak for what's inside its network but routed
+    /// through others, or behind us.
+    #[test]
+    fn sources_follow_the_longest_prefix() {
+        let routes = Routes::new([
+            ("0.0.0.0/0".parse().unwrap(), vec![gw("fd00::5")]),
+            ("10.1.0.0/16".parse().unwrap(), vec![gw("fd00::6")]),
+            ("10.1.2.0/24".parse().unwrap(), vec![gw("fd00::5")]),
+            (
+                "10.3.0.0/16".parse().unwrap(),
+                vec![gw("fd00::6"), gw("fd00::5")],
+            ),
+            ("2001:db8::/32".parse().unwrap(), vec![gw("fd00::6")]),
+        ]);
+        let served = PrefixSet::new([
+            "192.168.1.0/24".parse().unwrap(),
+            "2001:db8:1::/48".parse().unwrap(),
+        ]);
+        let sources = |gateway: &str| {
+            let routed = routes.through(&served, |g| g == gw(gateway));
+            Sources::new(&[ip(gateway)], &routed)
+        };
+        let broad = sources("fd00::5");
+        for src in ["fd00::5", "192.0.2.1", "10.2.0.1", "10.1.2.3", "10.3.0.1"] {
+            assert!(broad.contains(ip(src)), "{src}");
+        }
+        for src in [
+            "10.1.0.1",
+            "10.1.3.1",
+            "192.168.1.9",
+            "2001:db8::1",
+            "fd00::6",
+        ] {
+            assert!(!broad.contains(ip(src)), "{src}");
+        }
+        let narrow = sources("fd00::6");
+        for src in ["fd00::6", "10.1.0.1", "10.3.0.1", "2001:db8::1"] {
+            assert!(narrow.contains(ip(src)), "{src}");
+        }
+        for src in ["10.1.2.3", "192.0.2.1", "192.168.1.9", "2001:db8:1::1"] {
+            assert!(!narrow.contains(ip(src)), "{src}");
+        }
+        // what doesn't matter to a gateway isn't looked at for its packets
+        assert_eq!(
+            routes.through(&served, |g| g == gw("fd00::6")),
             [
-                "10.1.0.0/16".parse().unwrap(),
-                "10.0.0.0/8".parse().unwrap()
+                routed("2001:db8:1::/48", false),
+                routed("2001:db8::/32", true),
+                routed("10.1.2.0/24", false),
+                routed("10.1.0.0/16", true),
+                routed("10.3.0.0/16", true),
             ]
         );
+    }
+
+    /// A node that serves everything and has a default route itself gets
+    /// the answers from its gateway.
+    #[test]
+    fn a_route_wins_over_a_served_network_of_the_same_length() {
+        let routes = Routes::new([("0.0.0.0/0".parse().unwrap(), vec![gw("fd00::5")])]);
+        let served = PrefixSet::new(["0.0.0.0/0".parse().unwrap()]);
+        let routed = routes.through(&served, |g| g == gw("fd00::5"));
+        assert!(Sources::new(&[], &routed).contains(ip("192.0.2.1")));
+        // and a longer one over a network served around it
+        let routes = Routes::new([("10.2.0.0/16".parse().unwrap(), vec![gw("fd00::5")])]);
+        let routed = routes.through(&served, |g| g == gw("fd00::5"));
+        assert_eq!(routed, [self::routed("10.2.0.0/16", true)]);
     }
 
     #[test]

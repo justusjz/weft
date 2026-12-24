@@ -1530,11 +1530,7 @@ impl<'n, 'a> Control<'n, 'a> {
                     &self.rule_counters,
                 ));
                 // and the networks we route through it may have changed
-                let routed = self
-                    .shared
-                    .addressing
-                    .routes()
-                    .through(|via| tbs.has_address(via));
+                let routed = self.shared.addressing.routed(|via| tbs.has_address(via));
                 info.tunnel.set_routed(&routed);
             }
         }
@@ -3183,11 +3179,7 @@ impl<'n, 'a> Control<'n, 'a> {
                 &self.rule_counters,
             ),
             addresses: addresses.clone(),
-            routed: self
-                .shared
-                .addressing
-                .routes()
-                .through(|via| tbs.has_address(via)),
+            routed: self.shared.addressing.routed(|via| tbs.has_address(via)),
             endpoint,
             algorithm: established.aead,
             send_key: established.send_key,

@@ -2634,6 +2634,43 @@ fn routed_packets_are_checked() {
     assert!(sim.payloads(0).is_empty());
 }
 
+/// A gateway for a network doesn't speak for what's inside it but routed
+/// through another gateway, or behind us.
+#[test]
+fn routed_sources_follow_the_longest_prefix() {
+    let mut sim = site_to_site();
+    // A routes all of 10.0.0.0/8 through B, but 10.3.0.0/16 through
+    // someone else, and serves 10.1.0.0/16 itself
+    let routes = vec![("10.0.0.0/8", "fd00::2"), ("10.3.0.0/16", "fd00::9")];
+    sim.reload(0, false, |s| s.routes = routes);
+    sim.send_packet(0, ipv4(v4("10.1.0.5"), v4("10.2.0.7"), b"first"));
+    sim.advance(Duration::from_secs(1));
+    let tunnel = sim.route(1, 0).unwrap().0;
+    let inject = |sim: &mut Sim, src: &str, payload: &[u8]| {
+        // sealed by B as if it had sent them, bypassing B's own checks
+        let packet = ipv4(v4(src), v4("10.1.0.5"), payload);
+        let node = &sim.nodes[1];
+        let mut output = Output::new(node.shared.output_pool).unwrap();
+        node.shared.table.with_id(tunnel, |t| {
+            seal_payload(&node.shared.table, t, &packet, &mut output, 0)
+        });
+        let records = output.records().map(<[u8]>::to_vec).collect();
+        sim.send_groups(1, records);
+        sim.advance(Duration::from_millis(100));
+    };
+    inject(&mut sim, "10.2.0.7", b"behind B");
+    inject(&mut sim, "10.3.0.1", b"behind another gateway");
+    inject(&mut sim, "10.1.0.9", b"behind A");
+    assert_eq!(sim.payloads(0), [b"behind B".to_vec()]);
+    assert_eq!(sim.nodes[0].rx.spoofed, 2);
+    // without the other route, 10.3.0.0/16 is behind B like the rest
+    sim.reload(0, false, |s| s.routes = vec![("10.0.0.0/8", "fd00::2")]);
+    inject(&mut sim, "10.3.0.1", b"behind B now");
+    inject(&mut sim, "10.1.0.9", b"still behind A");
+    assert_eq!(sim.payloads(0).len(), 2);
+    assert_eq!(sim.nodes[0].rx.spoofed, 3);
+}
+
 #[test]
 fn served_networks_follow_the_rules_on_reload() {
     let mut sim = site_to_site();

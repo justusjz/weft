@@ -6,6 +6,7 @@
 //! window, timestamps) is atomic, so workers never take a lock.
 
 use crate::dataplane::{
+    addressing::{Routed, Sources},
     endpoint::Endpoint,
     firewall::{PeerRules, TICKS_PER_SECOND},
 };
@@ -23,10 +24,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     dataplane::aead::{AeadAlgorithm, AeadKey, KEY_LEN, TAG_LEN},
-    util::{
-        prefix::{Prefix, PrefixSet},
-        replay::ReplayWindow,
-    },
+    util::replay::ReplayWindow,
 };
 
 pub const OUTER_PACKET_TYPE_DATA: u8 = 3;
@@ -163,8 +161,9 @@ pub struct DataTunnelParams {
     /// `peer_overlay`. It can be reached at, and send from, all of them.
     pub addresses: Vec<IpAddr>,
     /// The networks we route through the peer, which it may send from,
-    /// too.
-    pub routed: Vec<Prefix>,
+    /// too, and those inside them that it may not (see
+    /// `Routes::through`).
+    pub routed: Vec<Routed>,
     pub endpoint: Endpoint,
     pub algorithm: AeadAlgorithm,
     pub send_key: Zeroizing<[u8; KEY_LEN]>,
@@ -243,7 +242,7 @@ pub struct DataTunnel {
     /// The source addresses the peer may send packets from: its own, and
     /// the networks we route through it. Changes when the routes are
     /// reloaded.
-    sources: ArcSwap<PrefixSet>,
+    sources: ArcSwap<Sources>,
     /// The peer's underlay address. Changes when the peer roams.
     endpoint: ArcSwap<Endpoint>,
     /// The largest payload a packet may carry on the endpoint's path, as
@@ -287,17 +286,6 @@ fn responder_limit(limit: u64) -> u64 {
     limit - limit / 8
 }
 
-/// What a peer may send packets from: its `addresses`, and the networks
-/// `routed` through it.
-fn sources(addresses: &[IpAddr], routed: &[Prefix]) -> PrefixSet {
-    PrefixSet::new(
-        addresses
-            .iter()
-            .map(|&a| Prefix::host(a))
-            .chain(routed.iter().copied()),
-    )
-}
-
 impl DataTunnel {
     pub fn new(params: DataTunnelParams) -> DataTunnel {
         assert!(params.max_ciphertext_len <= MAX_CIPHERTEXT_LEN);
@@ -308,7 +296,7 @@ impl DataTunnel {
             id: params.id,
             remote_id: params.remote_id,
             peer_overlay: params.peer_overlay,
-            sources: ArcSwap::from_pointee(sources(&params.addresses, &params.routed)),
+            sources: ArcSwap::from_pointee(Sources::new(&params.addresses, &params.routed)),
             addresses: params.addresses.into(),
             segments: params.segments.into(),
             endpoint: ArcSwap::from_pointee(params.endpoint),
@@ -407,14 +395,15 @@ impl DataTunnel {
 
     /// What the peer may send packets from: its addresses and the networks
     /// we route through it.
-    pub fn sources(&self) -> arc_swap::Guard<std::sync::Arc<PrefixSet>> {
+    pub fn sources(&self) -> arc_swap::Guard<std::sync::Arc<Sources>> {
         self.sources.load()
     }
 
     /// Control thread only: the networks we route through the peer from
     /// now on (after a reload).
-    pub fn set_routed(&self, routed: &[Prefix]) {
-        self.sources.store(sources(&self.addresses, routed).into());
+    pub fn set_routed(&self, routed: &[Routed]) {
+        self.sources
+            .store(Sources::new(&self.addresses, routed).into());
     }
 
     pub fn endpoint(&self) -> Endpoint {

@@ -175,6 +175,10 @@ impl PrefixSet {
         self.0.is_empty()
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = Prefix> {
+        self.0.iter().copied()
+    }
+
     /// Whether `addr` is in one of the prefixes and a single host's: not
     /// multicast, nor the broadcast address of an IPv4 network (all host
     /// bits set, for /30 and shorter).

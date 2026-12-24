@@ -28,7 +28,7 @@ use std::{
 
 use arrayvec::ArrayVec;
 
-use crate::dataplane::addressing::Addressing;
+use crate::dataplane::addressing::{Addressing, Sources};
 use crate::util::prefix::{Prefix, PrefixSet};
 
 const NEXT_HOP_BY_HOP: u8 = 0;
@@ -609,7 +609,7 @@ fn quoted_v4(packet: &[u8], icmp: &[u8]) -> Flow {
 /// route through it).
 pub struct Sides<'a> {
     pub ours: &'a Addressing,
-    pub theirs: &'a PrefixSet,
+    pub theirs: &'a Sources,
     /// The peer's own addresses.
     pub peer: &'a [IpAddr],
 }
@@ -1539,9 +1539,18 @@ pub fn multicast_hit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dataplane::addressing::Routed;
 
     const PEER: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
     const US: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+
+    /// A network we route through the peer.
+    fn routed(prefix: &str) -> Routed {
+        Routed {
+            prefix: prefix.parse().unwrap(),
+            through: true,
+        }
+    }
 
     /// The two sides of the tunnel to PEER: our addresses, the peer's.
     fn sides() -> Sides<'static> {
@@ -1551,10 +1560,10 @@ mod tests {
                 Prefix::host(US),
                 host("10.42.0.1"),
             ])))),
-            theirs: Box::leak(Box::new(PrefixSet::new([
-                Prefix::host(PEER),
-                host("10.42.0.2"),
-            ]))),
+            theirs: Box::leak(Box::new(Sources::new(
+                &[PEER.into(), "10.42.0.2".parse().unwrap()],
+                &[],
+            ))),
             peer: &[],
         }
     }
@@ -1798,10 +1807,10 @@ mod tests {
                 PrefixSet::new(["10.1.0.0/16".parse().unwrap()]),
                 Default::default(),
             ))),
-            theirs: Box::leak(Box::new(PrefixSet::new([
-                Prefix::host(IpAddr::from(V4_PEER)),
-                "192.168.1.0/24".parse().unwrap(),
-            ]))),
+            theirs: Box::leak(Box::new(Sources::new(
+                &[IpAddr::from(V4_PEER)],
+                &[routed("192.168.1.0/24")],
+            ))),
             peer: &[],
         };
         let error = |src, dst, quoted_src, quoted_dst| {
@@ -1866,7 +1875,7 @@ mod tests {
             Addressing::own(PrefixSet::new([Prefix::host(own.addr())])).with_networks(&[own]);
         let sides = Sides {
             ours: &ours,
-            theirs: &PrefixSet::new(["0.0.0.0/0".parse().unwrap()]),
+            theirs: &Sources::new(&[], &[routed("0.0.0.0/0")]),
             peer: &[IpAddr::from(V4_PEER)],
         };
         let ct = Conntrack::new(100, 100);

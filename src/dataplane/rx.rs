@@ -17,7 +17,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use crate::controlplane::message::{is_probe_ack, probe_seq, relay_too_big};
 use crate::controlplane::packet::MAX_PACKET_LEN;
 
-use crate::dataplane::addressing::Addressing;
+use crate::dataplane::addressing::{Addressing, Sources};
 use crate::dataplane::firewall::PeerRules;
 use crate::dataplane::segment::set_ipv4_header_checksum;
 use crate::dataplane::{
@@ -35,7 +35,6 @@ use crate::dataplane::{
     tx::seal_payload,
     udp::{ECN_CE, ECN_NOT_ECT},
 };
-use crate::util::prefix::PrefixSet;
 
 use arrayvec::ArrayVec;
 use crossbeam_channel::Sender;
@@ -179,7 +178,7 @@ struct Peer {
     /// The tunnel's ID and address: a tunnel replaced in the meantime
     /// (same ID, new tunnel) is never taken for the old one.
     key: (TunnelId, usize),
-    sources: arc_swap::Guard<std::sync::Arc<PrefixSet>>,
+    sources: arc_swap::Guard<std::sync::Arc<Sources>>,
     rules: arc_swap::Guard<std::sync::Arc<PeerRules>>,
 }
 
@@ -736,7 +735,7 @@ fn set_ecn(packet: &mut [u8], ecn: u8) {
 fn check_ip<'a>(
     payload: &'a mut [u8],
     tunnel: &DataTunnel,
-    sources: &PrefixSet,
+    sources: &Sources,
     addressing: &Addressing,
 ) -> Result<(&'a mut [u8], Option<Multicast>), IpError> {
     let (len, src, dst): (usize, IpAddr, IpAddr) = if payload[0] >> 4 == 4 {
@@ -911,14 +910,15 @@ fn relay(
 mod tests {
     use super::*;
     use crate::dataplane::{
+        addressing::Routed,
+        firewall::PeerRules,
+        multicast::{Segment, Segments},
+    };
+    use crate::dataplane::{
         aead::{AeadAlgorithm, KEY_LEN, TAG_LEN},
         buffer::RECV_BUF_SIZE,
         pipeline::{MAX_MESSAGES, Message, Pipeline, PipelineProducer, Sink},
         tunnel::{DataTunnelParams, HEADER_LEN, OVERHEAD},
-    };
-    use crate::dataplane::{
-        firewall::PeerRules,
-        multicast::{Segment, Segments},
     };
     use crate::util::prefix::{Prefix, PrefixSet};
     use crate::util::reorder::Ticket;
@@ -1620,13 +1620,50 @@ mod tests {
         assert_eq!(s.stats.malformed, 4);
     }
 
+    fn routed(prefix: &str, through: bool) -> Routed {
+        Routed {
+            prefix: prefix.parse().unwrap(),
+            through,
+        }
+    }
+
+    /// A gateway's routed network may cover one that's routed through
+    /// another gateway, or behind us (10.1.0.0/16 in 10.0.0.0/8): it can't
+    /// send from there.
+    #[test]
+    fn routes_never_cover_other_networks_inside() {
+        let mut s = setup();
+        s.table
+            .with_id(OUR_ID, |t| {
+                t.set_routed(&[
+                    routed("10.1.2.0/24", true),
+                    routed("10.1.0.0/16", false),
+                    routed("10.0.0.0/8", true),
+                ])
+            })
+            .unwrap();
+        let from = |src: [u8; 4]| ipv4_packet(Ipv4Addr::from(src), US_V4, b"routed");
+        let ok = [from([10, 9, 9, 9]), from([10, 1, 2, 9])];
+        let d = [
+            seal(&s, &ok[0]),
+            seal(&s, &from([10, 1, 9, 9])),
+            seal(&s, &ok[1]),
+        ];
+        run(&mut s, endpoint(), &d, None);
+        assert_eq!(
+            captured(&s),
+            [with_vnet_header(&ok[0]), with_vnet_header(&ok[1])]
+        );
+        assert_eq!(s.stats.spoofed, 1);
+    }
+
     /// A gateway's routed network may cover the overlay (10.0.0.0/8 around
     /// 10.42.0.0/24): it still can't send from other nodes' addresses.
     #[test]
     fn routes_never_cover_overlay_sources() {
         let mut s = setup();
         s.table
-            .with_id(OUR_ID, |t| t.set_routed(&["10.0.0.0/8".parse().unwrap()]))
+            .with_id(OUR_ID, |t| t.set_routed(&[routed("10.0.0.0/8", true)]))
             .unwrap();
         let behind = Ipv4Addr::new(10, 9, 9, 9);
         let other_node = Ipv4Addr::new(10, 42, 0, 99);

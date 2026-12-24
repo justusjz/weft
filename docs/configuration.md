@@ -871,7 +871,12 @@ their broadcast addresses, so name the subnets themselves.
 
 Trust in the gateway is configured only here, not in certificates: a node accepts packets from a
 routed network only through the tunnels to the gateways it lists for that network, and a
-gateway accepts packets to a network only if it serves it.
+gateway accepts packets to a network only if it serves it. As for sending, the longest prefix
+decides whose an address is: with `10.0.0.0/8` through one gateway and `10.1.0.0/16` through
+another, the first can't send from `10.1.0.0/16`, and neither can send from a network inside
+its own that the node serves itself (that one is behind the node, not behind the gateway). A
+route as long as a served network wins, so a node that serves `0.0.0.0/0` and has a default
+route of its own still gets the answers through its gateway.
 
 A packet goes to a peer whose own address it is for first, and only otherwise to a route's
 gateway; of several routes, the one with the longest prefix wins. A route may cover the
