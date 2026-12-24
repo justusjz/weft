@@ -15,9 +15,10 @@
 //!   Through it, Weft checks the file's SHA-256 against the embedded DLL's
 //!   and that SYSTEM or Administrators own it (an owner may change its
 //!   access rights, or hold a writable mapping from before), and keeps it
-//!   open until the DLL is loaded, by its full path. A file that fails and
-//!   can't be replaced (e.g. held open) is left alone: the DLL goes to a
-//!   fresh name
+//!   open until the DLL is loaded, by its full path. A file that fails is
+//!   removed, never written to (its name may be a hard link to another
+//!   file), and one that can't be (e.g. held open) is left alone: the DLL
+//!   goes to a fresh name
 //! - the DLL's own dependencies are only searched for in System32
 
 #![allow(unsafe_code)]
@@ -391,7 +392,7 @@ fn not_ours(path: &Path) -> io::Error {
 /// Write the DLL (unless it's there already), and open it so that nobody
 /// can change it while the handle is open; checks its hash and owner
 /// through it. Returns the file and its path: if the one at `path` isn't
-/// ours and can't be replaced (someone planted it before the directory
+/// ours and can't be removed (someone planted it before the directory
 /// was secured, and may keep it open, or a writable mapping of it), the
 /// DLL goes to a fresh name next to it.
 fn write_and_lock(path: &Path) -> io::Result<(File, PathBuf)> {
@@ -408,12 +409,12 @@ fn write_and_lock(path: &Path) -> io::Result<(File, PathBuf)> {
     {
         return Ok((locked, path.to_owned()));
     }
-    let write = |path: &Path, create_new: bool| -> io::Result<File> {
+    // always a new file: an existing name may be a hard link someone made
+    // to a file of ours, which writing through it would overwrite
+    let write = |path: &Path| -> io::Result<File> {
         let mut file = OpenOptions::new()
             .write(true)
-            .create(!create_new)
-            .create_new(create_new)
-            .truncate(!create_new)
+            .create_new(true)
             .share_mode(0)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
@@ -422,7 +423,9 @@ fn write_and_lock(path: &Path) -> io::Result<(File, PathBuf)> {
         drop(file);
         check(open(path)?)
     };
-    match write(path, false) {
+    // the name goes, not what it may link to
+    let _ = std::fs::remove_file(path);
+    match write(path) {
         Ok(file) => Ok((file, path.to_owned())),
         Err(_) => {
             let mut random = [0u8; 8];
@@ -430,7 +433,7 @@ fn write_and_lock(path: &Path) -> io::Result<(File, PathBuf)> {
             let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
             let stem = path.file_stem().unwrap_or_default().to_string_lossy();
             let fresh = path.with_file_name(format!("{stem}-{suffix}.dll"));
-            write(&fresh, true).map(|file| (file, fresh))
+            write(&fresh).map(|file| (file, fresh))
         }
     }
 }
