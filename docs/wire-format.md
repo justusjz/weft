@@ -1775,7 +1775,10 @@ A node sends a WebSocket Ping if it sent nothing through a connection for a whil
 either way for a while (recommended: 60 s, longer than the interval of RelayRegister, which keeps
 a quiet tunnel to a relay in use). A lighthouse or relay limits how many connections it
 keeps (recommended: 4096), and closes those that complete no handshake within a while
-(recommended: 10 s, like an HTTP request that takes too long).
+(recommended: 10 s, like an HTTP request that takes too long). At the limit, a new connection
+takes the place of the oldest one that completed no handshake yet, and is only closed right away
+if there is none: otherwise, whoever opens connections and leaves them idle would keep everyone
+else out for as long as they last.
 
 ### Using WebSocket Paths
 

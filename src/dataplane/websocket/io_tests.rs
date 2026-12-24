@@ -335,6 +335,64 @@ impl Drop for Thread {
     }
 }
 
+/// At the limit, a new connection takes the place of the oldest one that
+/// no tunnel uses, so connections that never complete a handshake don't
+/// keep nodes out; it's refused only if tunnels use them all.
+#[test]
+fn full_table_evicts_unused_connections() {
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = socket.local_addr().unwrap();
+    let mut relay = Thread::start(Some(Listener {
+        socket,
+        path: "/weft".into(),
+        max_connections: 2,
+    }));
+    let connect = || {
+        let client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+    };
+    // upgraded, with a datagram, and kept as if a tunnel used it; the
+    // datagram back shows that the thread got that far
+    let used = |relay: &mut Thread, client: &mut TcpStream| {
+        let mut first = REQUEST.as_bytes().to_vec();
+        websocket::encode_binary(&mut first, b"\x01hello", Some([1, 2, 3, 4]));
+        client.write_all(&first).unwrap();
+        let (id, _) = relay.receive();
+        assert!(relay.commands.send(StreamCommand::Keep { id }));
+        relay.send(id, b"kept");
+        // after the answer to the upgrade
+        let answer = read_until(client, 129 + 6);
+        assert!(answer.ends_with(b"\x82\x04kept"), "{answer:?}");
+        id
+    };
+    let gone = |client: &mut TcpStream| {
+        let mut rest = Vec::new();
+        matches!(client.read_to_end(&mut rest), Ok(0))
+    };
+    let mut first = connect();
+    let first_id = used(&mut relay, &mut first);
+    // two that send nothing: the second takes the first one's place
+    let mut idle = connect();
+    thread::sleep(Duration::from_millis(100));
+    let mut second = connect();
+    assert!(gone(&mut idle));
+    let evicted = relay.closed();
+    assert_ne!(evicted, first_id);
+    // with tunnels on both, there is no room to make
+    let second_id = used(&mut relay, &mut second);
+    assert!(gone(&mut connect()));
+    for id in [first_id, second_id] {
+        relay.send(id, b"still");
+    }
+    for client in [&mut first, &mut second] {
+        assert_eq!(read_until(client, 7), b"\x82\x05still");
+    }
+    assert!(relay.control.try_recv().is_err());
+}
+
 /// A relay's thread behind a listener on loopback, and its address.
 fn relay() -> (Thread, std::net::SocketAddr) {
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();

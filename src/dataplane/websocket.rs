@@ -17,6 +17,9 @@ crate::util::counters::counters! {
         pub accepted: u64,
         /// Connections closed right away, at the limit.
         pub refused: u64,
+        /// Connections no tunnel used yet, closed at the limit for newer
+        /// ones.
+        pub evicted: u64,
         /// Requests answered with 404.
         pub rejected: u64,
         /// Connections we opened, and those that failed before they were

@@ -59,8 +59,9 @@ use crate::{
     },
 };
 
-/// Most accepted connections at once; further ones are closed right away.
-/// Fewer where the limit of open descriptors is lower (see
+/// Most accepted connections at once. A further one takes the place of
+/// the oldest that no tunnel uses yet, and is closed right away if there
+/// is none. Fewer where the limit of open descriptors is lower (see
 /// `max_connections`).
 pub(super) const MAX_CONNECTIONS: usize = 4096;
 /// Descriptors left for everything else: TUN queues, UDP and DNS sockets,
@@ -425,10 +426,11 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
 
     /// Accept waiting connections.
     fn accept(&mut self, now: Instant) {
-        let Some(listener) = &self.listener else {
-            return;
-        };
         loop {
+            let Some(listener) = &self.listener else {
+                return;
+            };
+            let max_connections = listener.max_connections;
             let socket = match listener.socket.accept() {
                 Ok((socket, _)) => socket,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
@@ -439,7 +441,12 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
                     return;
                 }
             };
-            if self.conns.len() >= listener.max_connections {
+            // Full: whoever opens connections without completing
+            // handshakes would otherwise keep everyone else out until they
+            // time out, at no cost. So the oldest of those goes instead:
+            // a node that does complete one only needs to be faster than
+            // the table turns over.
+            if self.conns.len() >= max_connections && !self.evict() {
                 self.stats.refused += 1;
                 continue;
             }
@@ -452,6 +459,25 @@ impl<'n, 'a> WebSocketIo<'n, 'a> {
             let conn = Conn::new(socket, false, State::Request(Vec::new()), now);
             self.conns.insert(self.ids.next(), conn);
         }
+    }
+
+    /// Close the oldest accepted connection that no tunnel uses yet (see
+    /// `StreamCommand::Keep`), to make room. Returns `false` if there is
+    /// none.
+    fn evict(&mut self) -> bool {
+        let oldest = self
+            .conns
+            .iter()
+            .filter(|(_, conn)| !conn.client && !conn.kept)
+            .min_by_key(|(_, conn)| conn.opened)
+            .map(|(&id, _)| id);
+        let Some(id) = oldest else {
+            return false;
+        };
+        self.conns.remove(&id);
+        self.stats.evicted += 1;
+        self.closed(id, false);
+        true
     }
 
     /// Open connection `id` to `target`.
