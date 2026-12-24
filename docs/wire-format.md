@@ -1639,6 +1639,18 @@ Datagrams). If it asks a lighthouse for the relay, it ignores the relays the Ans
 nodes naming each other as relays (or a lighthouse making relays up) can't lead it from relay to
 relay.
 
+Which nodes are a peer's relays is the lighthouses' word, as its addresses are: the peer's Report
+says so to the lighthouse, and nothing the peer signs or its certificate says reaches the node.
+(Only a node's own relays are its configuration's.) A lighthouse can therefore leave a peer's
+relays out, so that a peer without a direct path can't be reached, and name others, so that the
+node connects to up to 8 nodes of the lighthouse's choosing per peer; later Answers replace the
+relays a tunnel falls back to (see Path Migration), so a tunnel whose direct path broke can end
+up at a node that forwards nothing, until it's given up. It can't put a node of its choosing on the
+path that way: a node that the peer isn't registered with forwards nothing to it, and the peer
+accepts nothing through a node that isn't its own relay (see Registration). And a relay, real or
+not, sees no more than any network on the path does, and can't read or change the datagrams (see
+Relayed Datagrams).
+
 ### Path Migration
 
 A tunnel isn't tied to the path its handshake took. It moves to a direct path as soon as one
