@@ -589,7 +589,8 @@ impl Prepared {
         let serve_tap = serve.then(|| ServeTap::new(serve_tx));
         // packets to the networks we serve, from the workers to the
         // gateway proxy
-        let (gateway_tx, gateway_rx) = bounded::<Vec<u8>>(crate::dataplane::gateway::QUEUE);
+        let (gateway_tx, gateway_rx) =
+            bounded::<(std::net::Ipv6Addr, Vec<u8>)>(crate::dataplane::gateway::QUEUE);
         #[cfg(target_os = "linux")]
         let gateway_tap = gateway.as_ref().map(|doorbell| {
             crate::dataplane::gateway::GatewayTap::new(gateway_tx, doorbell.clone())

@@ -11,7 +11,7 @@
 
 use std::{
     io::{self, Read, Write},
-    net::{Shutdown, SocketAddr, TcpStream},
+    net::{Ipv6Addr, Shutdown, SocketAddr, TcpStream},
     time::{Duration, Instant},
 };
 
@@ -27,7 +27,8 @@ use super::{
 };
 use crate::node::resolver::stack::Packets;
 
-/// Connections at most, and per peer address: more get a reset.
+/// Connections at most, and per peer (whatever addresses it sends from):
+/// more get a reset.
 pub const MAX_CONNECTIONS: usize = 256;
 pub const PER_PEER: usize = 64;
 /// A connection's buffers in smoltcp, each way (the window: with scaling,
@@ -50,6 +51,8 @@ const DUMMY_V4: Ipv4Address = Ipv4Address::new(192, 0, 0, 8);
 const DUMMY_V6: Ipv6Address = Ipv6Address::new(0x100, 0, 0, 0, 0, 0, 0, 1);
 
 struct Connection {
+    /// The peer whose tunnel it came through.
+    peer: Ipv6Addr,
     from: SocketAddr,
     to: SocketAddr,
     /// The peer's SYN, until our connection is up (then smoltcp has it).
@@ -109,10 +112,17 @@ impl Proxy {
         }
     }
 
-    /// Take a TCP packet from a peer (`syn`: if it opens a connection). A
+    /// Take a TCP packet from `peer` (`syn`: if it opens a connection). A
     /// new one gets a connection of our own from `open` (within the limits:
     /// otherwise smoltcp resets it).
-    pub fn input(&mut self, packet: Vec<u8>, syn: Option<Syn>, open: Open, now: Instant) {
+    pub fn input(
+        &mut self,
+        packet: Vec<u8>,
+        syn: Option<Syn>,
+        peer: Ipv6Addr,
+        open: Open,
+        now: Instant,
+    ) {
         if let Some(syn) = syn {
             if let Some(c) = self
                 .connections
@@ -124,14 +134,15 @@ impl Proxy {
                     c.syn = Some((packet, syn));
                     return;
                 }
-            } else if self.connections.len() < MAX_CONNECTIONS
-                && self
-                    .connections
-                    .iter()
-                    .filter(|c| c.from.ip() == syn.from.ip())
-                    .count()
-                    < PER_PEER
-            {
+            } else if self.connections.len() >= MAX_CONNECTIONS {
+                // every peer's are refused now: worth knowing
+                crate::limited!(
+                    log::Level::Warn,
+                    peer:% = peer,
+                    limit = MAX_CONNECTIONS;
+                    "the gateway proxy has no room for another TCP connection"
+                );
+            } else if self.connections.iter().filter(|c| c.peer == peer).count() < PER_PEER {
                 let upstream = match open(Kind::Tcp, syn.to) {
                     Ok(fd) => TcpStream::from(fd),
                     Err(e) => {
@@ -141,6 +152,7 @@ impl Proxy {
                     }
                 };
                 self.connections.push(Connection {
+                    peer,
                     from: syn.from,
                     to: syn.to,
                     syn: Some((packet, syn)),

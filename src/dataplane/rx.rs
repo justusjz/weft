@@ -672,7 +672,7 @@ fn deliver_checked(
     // to networks we serve, through Weft's own proxy
     if let Some(tap) = ctx.gateway_tap
         && multicast.is_none()
-        && let Some(taken) = tap.take(packet, ctx.addressing)
+        && let Some(taken) = tap.take(packet, tunnel.peer_overlay(), ctx.addressing)
     {
         match taken {
             true => ctx.stats.gateway += 1,

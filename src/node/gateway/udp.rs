@@ -10,7 +10,7 @@
 
 use std::{
     io,
-    net::{IpAddr, SocketAddr, UdpSocket},
+    net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket},
     time::{Duration, Instant},
 };
 
@@ -20,9 +20,16 @@ use super::{
 };
 use crate::sys::stream::{PollEntry, entry};
 
-/// Flows at most, and per peer address: datagrams for more are dropped.
+/// Flows at most, and per peer (whatever addresses it sends from). A new
+/// one beyond that takes the place of the one idle the longest (the peer's
+/// own, at its limit), if that's been idle for `REPLACEABLE`; otherwise its
+/// datagrams are dropped.
 pub const MAX_FLOWS: usize = 512;
 pub const PER_PEER: usize = 128;
+/// How long a flow must have been idle to make room for another: long
+/// enough for an answer to come, and for a peer that sends from ever new
+/// ports not to have us open a socket for each datagram.
+pub const REPLACEABLE: Duration = Duration::from_secs(5);
 /// How long a UDP flow lives without datagrams either way, and a ping flow.
 const UDP_IDLE: Duration = Duration::from_secs(60);
 const PING_IDLE: Duration = Duration::from_secs(10);
@@ -42,16 +49,9 @@ enum Key {
     },
 }
 
-impl Key {
-    fn peer(&self) -> IpAddr {
-        match *self {
-            Key::Udp { from, .. } => from.ip(),
-            Key::Ping { from, .. } => from,
-        }
-    }
-}
-
 struct Flow {
+    /// The peer whose tunnel it came through.
+    peer: Ipv6Addr,
     key: Key,
     upstream: UdpSocket,
     last: Instant,
@@ -70,39 +70,67 @@ impl Proxy {
         }
     }
 
-    /// A datagram from a peer. If it starts a flow, that gets its socket
+    /// A datagram from `peer`. If it starts a flow, that gets its socket
     /// from `open`.
-    pub fn input(&mut self, datagram: &Datagram, open: Open, now: Instant) {
+    pub fn input(&mut self, datagram: &Datagram, peer: Ipv6Addr, open: Open, now: Instant) {
         let key = Key::Udp {
             from: datagram.from,
             to: datagram.to,
         };
-        self.send(key, datagram.payload, datagram.to, open, now);
+        self.send(peer, key, datagram.payload, datagram.to, open, now);
     }
 
-    /// An echo request from a peer, like `input`.
-    pub fn echo(&mut self, echo: &Echo, open: Open, now: Instant) {
+    /// An echo request from `peer`, like `input`.
+    pub fn echo(&mut self, echo: &Echo, peer: Ipv6Addr, open: Open, now: Instant) {
         let key = Key::Ping {
             from: echo.from,
             to: echo.to,
             ident: echo.ident,
         };
         let request = packet::echo_request(echo.to.is_ipv4(), echo.seq, echo.data);
-        self.send(key, &request, SocketAddr::new(echo.to, 0), open, now);
+        self.send(peer, key, &request, SocketAddr::new(echo.to, 0), open, now);
     }
 
-    fn send(&mut self, key: Key, msg: &[u8], to: SocketAddr, open: Open, now: Instant) {
+    fn send(
+        &mut self,
+        peer: Ipv6Addr,
+        key: Key,
+        msg: &[u8],
+        to: SocketAddr,
+        open: Open,
+        now: Instant,
+    ) {
         if let Some(flow) = self.flows.iter_mut().find(|f| f.key == key) {
             flow.last = now;
             // lost if it can't go right away, as on any congested link
             let _ = flow.upstream.send(msg);
             return;
         }
-        let peer = key.peer();
-        if self.flows.len() >= MAX_FLOWS
-            || self.flows.iter().filter(|f| f.key.peer() == peer).count() >= PER_PEER
-        {
-            return;
+        // at a limit: instead of the flow idle the longest, of the peer's
+        // own at its limit, so that it can't push out the others'
+        let own = self.flows.iter().filter(|f| f.peer == peer).count() >= PER_PEER;
+        let full = self.flows.len() >= MAX_FLOWS;
+        if own || full {
+            let oldest = (self.flows.iter().enumerate())
+                .filter(|(_, f)| !own || f.peer == peer)
+                .min_by_key(|(_, f)| f.last)
+                .filter(|(_, f)| now.saturating_duration_since(f.last) >= REPLACEABLE)
+                .map(|(i, _)| i);
+            match oldest {
+                Some(i) => drop(self.flows.swap_remove(i)),
+                None => {
+                    if !own {
+                        // every peer's are dropped now: worth knowing
+                        crate::limited!(
+                            log::Level::Warn,
+                            peer:% = peer,
+                            limit = MAX_FLOWS;
+                            "the gateway proxy has no room for another UDP flow or ping"
+                        );
+                    }
+                    return;
+                }
+            }
         }
         let kind = match key {
             Key::Udp { .. } => Kind::Udp,
@@ -113,6 +141,7 @@ impl Proxy {
                 let upstream = UdpSocket::from(fd);
                 let _ = upstream.send(msg);
                 self.flows.push(Flow {
+                    peer,
                     key,
                     upstream,
                     last: now,

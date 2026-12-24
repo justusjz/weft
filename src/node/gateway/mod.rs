@@ -191,11 +191,12 @@ const TICK: Duration = Duration::from_secs(1);
 /// Packets per batch into the send path at most (one work item).
 const BATCH: usize = 32;
 
-/// Run the proxy until `stop`: packets come in on `packets` (the receive
+/// Run the proxy until `stop`: packets come in on `packets`, each with the
+/// peer it came from (the receive
 /// path rings `doorbell`), and what goes back to the peers into `injector`,
 /// for a device with `mtu`. Sockets go to the networks `addressing` serves.
 pub fn run(
-    packets: Receiver<Vec<u8>>,
+    packets: Receiver<(Ipv6Addr, Vec<u8>)>,
     doorbell: &Doorbell,
     addressing: &Addressing,
     mut injector: Injector,
@@ -212,7 +213,7 @@ pub fn run(
     loop {
         let now = Instant::now();
         // what came in
-        for packet in packets.try_iter() {
+        for (peer, packet) in packets.try_iter() {
             match packet::parse(&packet) {
                 Some(Parsed::Tcp(syn)) => {
                     // Our TCP stack doesn't learn the path's MTU (the
@@ -228,10 +229,10 @@ pub fn run(
                     if syn.is_some() {
                         packet::clamp_mss(&mut packet, IPV6_MIN_MTU);
                     }
-                    tcp.input(packet, syn, &open, now);
+                    tcp.input(packet, syn, peer, &open, now);
                 }
-                Some(Parsed::Udp(datagram)) => udp.input(&datagram, &open, now),
-                Some(Parsed::Echo(echo)) => udp.echo(&echo, &open, now),
+                Some(Parsed::Udp(datagram)) => udp.input(&datagram, peer, &open, now),
+                Some(Parsed::Echo(echo)) => udp.echo(&echo, peer, &open, now),
                 None => {}
             }
         }
@@ -303,6 +304,9 @@ pub(super) mod tests {
     use std::net::UdpSocket;
 
     const PEER: Ipv4Address = Ipv4Address::new(10, 42, 0, 2);
+    /// The peer the packets come from, and another one.
+    const NODE: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+    const OTHER: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 3);
 
     /// Wait for the proxies' sockets a little, and tell them what's ready.
     fn wait_and_ready(tcp: &mut tcp::Proxy, udp: &mut udp::Proxy, output: &mut VecDeque<Vec<u8>>) {
@@ -485,7 +489,7 @@ pub(super) mod tests {
                 let Some(packet::Parsed::Tcp(syn)) = packet::parse(&packet) else {
                     panic!("not TCP");
                 };
-                proxy.input(packet, syn, &unchecked, Instant::now());
+                proxy.input(packet, syn, NODE, &unchecked, Instant::now());
             }
             wait_and_ready(&mut proxy, &mut udp, &mut output);
             proxy.poll(Instant::now(), &mut output);
@@ -500,7 +504,7 @@ pub(super) mod tests {
                 let Some(packet::Parsed::Tcp(syn)) = packet::parse(&packet) else {
                     panic!("not TCP");
                 };
-                proxy.input(packet, syn, &unchecked, Instant::now());
+                proxy.input(packet, syn, NODE, &unchecked, Instant::now());
             }
             proxy.poll(Instant::now(), &mut output);
             device.input.extend(output.drain(..));
@@ -529,7 +533,7 @@ pub(super) mod tests {
         let Some(packet::Parsed::Tcp(parsed)) = packet::parse(&syn) else {
             panic!("not TCP");
         };
-        proxy.input(syn, parsed, &unchecked, Instant::now());
+        proxy.input(syn, parsed, NODE, &unchecked, Instant::now());
         let mut reset = false;
         for _ in 0..200 {
             wait_and_ready(&mut proxy, &mut udp, &mut output);
@@ -557,7 +561,7 @@ pub(super) mod tests {
         };
         let mut proxy = tcp::Proxy::new(1400, 1);
         let none = PrefixSet::default();
-        proxy.input(syn, parsed, &|k, a| open(k, a, &none), Instant::now());
+        proxy.input(syn, parsed, NODE, &|k, a| open(k, a, &none), Instant::now());
         assert_eq!(proxy.connections(), 0);
         let mut output = VecDeque::new();
         proxy.poll(Instant::now(), &mut output);
@@ -606,9 +610,10 @@ pub(super) mod tests {
             payload: b"query",
         };
         // the second one uses the first one's socket
-        proxy.input(&datagram, &unchecked, Instant::now());
+        proxy.input(&datagram, NODE, &unchecked, Instant::now());
         proxy.input(
             &datagram,
+            NODE,
             &|_, _| panic!("a second socket for a flow"),
             Instant::now(),
         );
@@ -645,26 +650,58 @@ pub(super) mod tests {
             opened.set(opened.get() + 1);
             unchecked(Kind::Udp, "127.0.0.1:9".parse().unwrap())
         };
-        for port in 0..udp::PER_PEER as u16 + 10 {
-            let datagram = packet::Datagram {
-                from: SocketAddr::from(([10, 42, 0, 2], 1000 + port)),
-                to,
-                payload: b"",
-            };
-            proxy.input(&datagram, &open, Instant::now());
-        }
-        assert_eq!(opened.get(), udp::PER_PEER);
-        // another peer still may
-        let datagram = packet::Datagram {
-            from: "10.42.0.3:1000".parse().unwrap(),
+        let start = Instant::now();
+        // a peer's limit is the same whatever addresses it sends from
+        let datagram = |address: u8, port: u16| packet::Datagram {
+            from: SocketAddr::from(([10, 42, address, 2], 1000 + port)),
             to,
             payload: b"",
         };
-        proxy.input(&datagram, &open, Instant::now());
+        for port in 0..udp::PER_PEER as u16 + 10 {
+            proxy.input(&datagram(port as u8, port), NODE, &open, start);
+        }
+        assert_eq!(opened.get(), udp::PER_PEER);
+        // another peer still may
+        proxy.input(&datagram(200, 0), OTHER, &open, start);
         assert_eq!(opened.get(), udp::PER_PEER + 1);
-        // idle flows end
-        proxy.poll(Instant::now() + Duration::from_secs(61));
-        proxy.input(&datagram, &open, Instant::now());
+        // once a flow has been idle for a while, a new one takes its place:
+        // the peer's own, and the one idle the longest
+        let later = start + udp::REPLACEABLE;
+        proxy.input(&datagram(1, 1), NODE, &open, later - Duration::from_secs(1));
+        proxy.input(&datagram(0, 500), NODE, &open, later);
         assert_eq!(opened.get(), udp::PER_PEER + 2);
+        // the other peer's is still there, and so is the one just used
+        let none = |_, _| panic!("a second socket for a flow");
+        proxy.input(&datagram(200, 0), OTHER, &none, later);
+        proxy.input(&datagram(1, 1), NODE, &none, later);
+        // idle flows end
+        proxy.poll(later + Duration::from_secs(61));
+        proxy.input(&datagram(200, 0), OTHER, &open, later);
+        assert_eq!(opened.get(), udp::PER_PEER + 3);
+    }
+
+    #[test]
+    fn tcp_connections_have_limits_per_peer() {
+        // takes the connections, and leaves them alone
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = server.local_addr().unwrap();
+        let mut proxy = tcp::Proxy::new(1400, 1);
+        let open = |kind, _| unchecked(kind, to);
+        let input = |proxy: &mut tcp::Proxy, peer, address: u8, port: u16| {
+            let from = SocketAddr::from(([10, 42, address, 2], 40000 + port));
+            let syn = tcp_segment(from, to, 0x02);
+            let Some(packet::Parsed::Tcp(parsed)) = packet::parse(&syn) else {
+                panic!("not TCP");
+            };
+            proxy.input(syn, parsed, peer, &open, Instant::now());
+        };
+        // whatever addresses the peer sends from
+        for port in 0..tcp::PER_PEER as u16 + 10 {
+            input(&mut proxy, NODE, port as u8, port);
+        }
+        assert_eq!(proxy.connections(), tcp::PER_PEER);
+        // another peer still may
+        input(&mut proxy, OTHER, 200, 0);
+        assert_eq!(proxy.connections(), tcp::PER_PEER + 1);
     }
 }

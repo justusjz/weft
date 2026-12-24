@@ -1065,10 +1065,14 @@ What it carries:
 
 - **TCP**: a peer's connection is answered once the gateway's own connection to the host is up,
   and refused with a reset if that fails, as the host would refuse it. Each side's end and reset
-  is passed on. At most 256 connections at once, 64 per peer.
+  is passed on. At most 256 connections at once, 64 per peer, whatever addresses it sends
+  from; more are refused with a reset. Weft logs a warning when all 256 (or all 512 flows below)
+  are in use.
 - **UDP**: a socket per flow (a peer's address and port, and the host's), which ends after 60
   seconds without datagrams. Answers larger than the tunnel's MTU are dropped. At most 512
-  flows at once (pings included), 128 per peer.
+  flows at once (pings included), 128 per peer, whatever addresses it sends from. Beyond that, a
+  new flow takes the place of the one that's been idle the longest (the peer's own, at its
+  limit), if for at least 5 seconds; otherwise its datagrams are dropped.
 - **Pings** (ICMP echo): from ICMP datagram sockets, which the system only allows for groups
   in `net.ipv4.ping_group_range` (for IPv6 too). Docker allows all groups in its containers;
   elsewhere the default (`1 0`) allows none: set `net.ipv4.ping_group_range = 0 2147483647` in
