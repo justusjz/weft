@@ -36,3 +36,13 @@ pub fn protect(_file: &std::fs::File, _secret: bool) -> std::io::Result<()> {
 pub fn secure_state(dir: &std::path::Path, _files: &[&str]) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
 }
+
+/// Nothing: only root can write where the state is (see `secure_state`).
+pub fn check_state(_paths: &[&std::path::Path]) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// The contents of a file in a state directory.
+pub fn read_state(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    std::fs::read(path)
+}

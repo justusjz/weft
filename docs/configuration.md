@@ -146,7 +146,11 @@ with `icacls weft.exe /grant *S-1-15-2-2:RX`. Weft needs Administrator rights th
 adapter: a Wintun adapter (named after `tun_name`, `weft` by default), whose driver comes with
 `weft.exe` and is written to `%ProgramData%\Weft` when it starts. Weft keeps that directory (also
 `weft enroll`'s state directory) for SYSTEM and Administrators only, and resets its access rights
-at every start. Windows sees the adapter as the same network every time.
+at every start. What is in it must be theirs too: a network's directory or configuration, or one of
+the service's files, that belongs to anyone else (an older `weft enroll` created the directory with
+the access rights of `%ProgramData%`, where every user may add files and folders) is refused, with
+an error that names it, until an administrator removes it. Windows sees the adapter as the same
+network every time.
 
 Windows Defender Firewall would block peers' handshakes to the listen port, and filter the overlay
 besides Weft's own rules. So while Weft runs, it adds permits beneath Defender (in the Windows

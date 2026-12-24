@@ -99,7 +99,19 @@ fn candidates_in(base: &Path, legacy: Option<&Path>, name: &str) -> Vec<PathBuf>
 /// exists. Both is an error, rather than a guess.
 pub fn config(name: &str) -> io::Result<PathBuf> {
     check_name(name)?;
-    find(name, candidates(name))
+    let path = find(name, candidates(name))?;
+    check_ours(&path)?;
+    Ok(path)
+}
+
+/// On Windows, a network is one that the administrators made: an older
+/// `weft enroll` created `BASE` with the access rights of `%ProgramData%`,
+/// in which Users may create folders and files, so one of them could have
+/// put a network there (which the service would run as SYSTEM). It stays
+/// where it is, for an administrator to look at and remove.
+fn check_ours(config: &Path) -> io::Result<()> {
+    let dir = config.parent().unwrap_or(config);
+    crate::sys::system::check_state(&[Path::new(BASE), dir, config])
 }
 
 fn find(name: &str, all: Vec<PathBuf>) -> io::Result<PathBuf> {
@@ -248,7 +260,9 @@ pub fn create_config(name: &str, text: &str) -> io::Result<PathBuf> {
         ));
     }
     let dir = dir(name);
-    std::fs::create_dir_all(&dir)?;
+    // not `create_dir_all`: on Windows, `BASE` would get the access rights
+    // of `%ProgramData%`, and the configuration those until it's written
+    crate::sys::system::secure_state(&dir, &[])?;
     let path = dir.join(CONFIG_FILE);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);

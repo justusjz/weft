@@ -12,9 +12,12 @@
 //!   enrollment's state (parents too) if it doesn't exist, and make sure
 //!   that only the system's administrators can get at it and at `files` in
 //!   it (on Unix, the files' own modes do that, see `restrict`)
+//! - `check_state(paths)`, `read_state(path)`: before Weft trusts what is in
+//!   a state directory, on Windows: that it's the administrators' own, and
+//!   not what a user put there while the directory let them
 
 #[cfg(windows)]
 pub use super::imp::system::own_as_administrators;
 pub use super::imp::system::{
-    DNS_SETTINGS, dns_servers, hosts_file, protect, restrict, secure_state,
+    DNS_SETTINGS, check_state, dns_servers, hosts_file, protect, read_state, restrict, secure_state,
 };

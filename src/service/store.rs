@@ -26,7 +26,8 @@ fn path(name: &str) -> PathBuf {
 fn read<T: DeserializeOwned + Default>(name: &str) -> io::Result<T> {
     let path = path(name);
     let error = |e: String| io::Error::other(format!("{}: {e}", path.display()));
-    match fs::read(&path) {
+    // on Windows, not a file that a user put there (see `check_state`)
+    match crate::sys::system::read_state(&path) {
         Ok(text) => serde_json::from_slice(&text).map_err(|e| error(e.to_string())),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(T::default()),
         Err(e) => Err(error(e.to_string())),
@@ -37,7 +38,8 @@ fn write<T: Serialize>(name: &str, value: &T) -> io::Result<()> {
     let path = path(name);
     let temporary = path.with_extension("tmp");
     let error = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
-    crate::sys::system::secure_state(&networks::base(), &[]).map_err(error)?;
+    crate::sys::system::secure_state(&networks::base(), &[OPERATORS, CONNECTED, LABELS])
+        .map_err(error)?;
     let _ = fs::remove_file(&temporary);
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);

@@ -205,6 +205,56 @@ pub fn secure_file(path: &Path) -> io::Result<()> {
     set_dacl(&handle, FILE_SDDL)
 }
 
+/// Whether `dir` is Weft's own directory in `%ProgramData%` (the DLL's,
+/// and where the networks' directories are), however it's spelled.
+pub fn is_directory(dir: &Path) -> bool {
+    dir.as_os_str()
+        .eq_ignore_ascii_case(directory().as_os_str())
+}
+
+/// If `path` exists: check that it's a file or directory owned by SYSTEM
+/// or Administrators, and not a junction or link. What an older
+/// `weft enroll` left in `%ProgramData%` let Users create files and
+/// folders, which keep their owner when the directory's access rights are
+/// set: nothing of theirs is taken for ours.
+pub fn check_ours(path: &Path) -> io::Result<()> {
+    let handle = match OpenOptions::new()
+        .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    {
+        Ok(handle) => handle,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if handle.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || !owned_by_us(&handle)?
+    {
+        return Err(not_ours(path));
+    }
+    Ok(())
+}
+
+/// The contents of the file at `path`, which must be ours (see
+/// `check_ours`): checked on the handle that is read.
+pub fn read_ours(path: &Path) -> io::Result<Vec<u8>> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .access_mode(GENERIC_READ | READ_CONTROL)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || !owned_by_us(&file)?
+    {
+        return Err(not_ours(path));
+    }
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)?;
+    Ok(contents)
+}
+
 /// A secret file's access rights: its owner, SYSTEM and Administrators.
 const SECRET_FILE_SDDL: &str = "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)";
 
