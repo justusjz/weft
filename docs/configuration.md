@@ -589,7 +589,9 @@ prefix of its own) and `100.100.100.53`, only for the families the certificate h
 of, since applications need an address of the family to reach it. They are routed into the TUN
 device, and the system gets them as DNS servers. On Android, every application that goes through
 the VPN sends its queries there. Weft takes these packets out before routing, so an overlay network or
-a route (other than a default route) that covers one of the addresses is an error.
+a route (other than a default route) that covers one of the addresses is an error. The resolver
+only answers the node's own applications: a gateway whose served networks cover the addresses
+(e.g. `0.0.0.0/0`) drops its peers' packets to them.
 
 Outside the zones, the resolver forwards every query to the resolvers of the network the device
 is on (on Android through `DnsResolver.rawQuery`, which also uses that network's Private DNS), and its

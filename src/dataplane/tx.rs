@@ -193,8 +193,9 @@ crate::util::counters::counters! {
         pub rejected: u64,
         /// Packets to Weft's own DNS resolver, handed to it.
         pub resolver: u64,
-        /// Packets to the resolver dropped: its queue was full, or they
-        /// were superpackets or had a broken partial checksum.
+        /// Packets to the resolver dropped: its queue was full, they
+        /// were superpackets or had a broken partial checksum, or they
+        /// didn't come from one of our own addresses.
         pub resolver_dropped: u64,
     }
 }
@@ -504,11 +505,14 @@ pub fn process_tun_message_to(
         return;
     }
     // Weft's own resolver, before any routing (and the firewall, which is
-    // for the overlay)
+    // for the overlay). Only for this node's own applications: a peer's
+    // packet to it, which the system forwarded because a network we serve
+    // covers the resolver's address, would have us ask the zones' servers
+    // (and our network's) in the peer's place
     if let Some(resolver) = ctx.resolver
         && resolver.is_for(dst)
     {
-        if resolver.take(&hdr, packet) {
+        if ctx.addressing.own.contains(src) && resolver.take(&hdr, packet) {
             ctx.stats.resolver += 1;
         } else {
             ctx.stats.resolver_dropped += 1;
@@ -2325,10 +2329,16 @@ mod tests {
         ))));
         let query = ipv6(US, resolver, 17, b"query");
         let spoofed = ipv6("fd00::66".parse().unwrap(), resolver, 17, b"x");
+        // from a network we serve (here, one that covers the resolver's
+        // address): a peer's query the system forwarded, not ours
+        s.addressing
+            .set_served(PrefixSet::new(["fd98::/16".parse().unwrap()]));
+        let forwarded = ipv6("fd98::66".parse().unwrap(), resolver, 17, b"x");
         let p = ipv6(US, PEER, 59, b"y");
         run(
             &mut s,
             &[
+                (no_offload(), forwarded),
                 (no_offload(), query.clone()),
                 (no_offload(), spoofed),
                 // the queue is full
@@ -2339,7 +2349,7 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), query);
         assert!(rx.try_recv().is_err());
         assert_eq!(s.stats.resolver, 1);
-        assert_eq!(s.stats.resolver_dropped, 1);
+        assert_eq!(s.stats.resolver_dropped, 2);
         assert_eq!(s.stats.bad_source, 1);
         // everything else goes on as before
         let sent = received(&s);
