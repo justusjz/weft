@@ -55,6 +55,11 @@ jobs:
       - run: cargo fmt --all --check
       # the Android app's keep rules cover every class JNI creates
       - run: .github/scripts/check-jni-keep.sh
+      # the lock files that nothing here builds with: the Android app's
+      # bridge is only built for a release (with the NDK), the fuzz targets
+      # by hand; a lock file that is behind fails here, not there
+      - run: cargo metadata --locked --format-version 1 --manifest-path android/native/Cargo.toml > /dev/null
+      - run: cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml > /dev/null
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --all-targets --features server -- -D warnings
       - run: cargo clippy --locked --all-targets --features insecure-test-mode -- -D warnings

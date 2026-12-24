@@ -8,6 +8,8 @@
 # $ANDROID_HOME/ndk) and the Rust targets aarch64-linux-android and
 # x86_64-linux-android. With AUDITABLE=1 (the release workflow), it builds
 # with cargo-auditable, which embeds the dependency list in the library.
+# Always with the lock file as it is (--locked): this is what the release
+# signs.
 set -eu
 cd "$(dirname "$0")"
 OUT=${1:-../app/src/main/jniLibs}
@@ -27,7 +29,7 @@ for pair in aarch64:arm64-v8a x86_64:x86_64; do
   triple=$(echo "$target" | tr '-' '_')
   upper=$(echo "$triple" | tr '[:lower:]' '[:upper:]')
   env "CC_$triple=$cc" "AR_$triple=$BIN/llvm-ar" "CARGO_TARGET_${upper}_LINKER=$cc" \
-    cargo $build --release --target "$target"
+    cargo $build --release --locked --target "$target"
   mkdir -p "$OUT/$abi"
   cp "target/$target/release/libweft_android.so" "$OUT/$abi/"
 done
