@@ -2,11 +2,13 @@
 # client's, ghcr.io/<owner>/weft, and the enrollment server's,
 # ghcr.io/<owner>/weft-server; each a multi-architecture index), which the
 # release workflow pushed by digest only, their tags: :1.2.3, :1.2 and
-# :latest, or for a pre-release (v1.3.0-rc1) only its version. Each image is
-# the one the release names (weft-1.2.3-image.txt,
+# :latest, or for a pre-release (v1.3.0-rc1) only its version. A fix for an
+# older version doesn't take the tags of newer ones: :1.2 only moves to the
+# highest 1.2.x published, :latest to the highest version of all. Each image
+# is the one the release names (weft-1.2.3-image.txt,
 # weft-server-1.2.3-image.txt), and only if its build provenance says this
-# repository's release workflow built it from the release's tag. Nothing is
-# built here.
+# repository's release workflow built it from the release's tag and commit.
+# Nothing is built here.
 name: Publish
 
 on:
@@ -57,7 +59,7 @@ jobs:
         run: |
           gh attestation verify "oci://$REF" --repo "$GH_REPO" \
             --signer-workflow "$GH_REPO/.github/workflows/release.yml" \
-            --source-ref "refs/tags/$TAG"
+            --source-ref "refs/tags/$TAG" --source-digest "$GITHUB_SHA"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - env:
           REF: ${{ steps.find.outputs.ref }}
@@ -67,8 +69,20 @@ jobs:
           version="${TAG#v}"
           tags="-t $IMAGE:$version"
           if [ "$PRERELEASE" != true ]; then
-            tags="$tags -t $IMAGE:${version%.*} -t $IMAGE:latest"
+            # the versions published so far (this one too), lowest first
+            releases=$(gh release list --exclude-drafts --exclude-pre-releases --limit 1000 \
+              --json tagName --jq '.[].tagName')
+            published=$(printf '%s\n' "$releases" | sed -n 's/^v\([0-9][0-9.]*\)$/\1/p' | sort -V)
+            line="${version%.*}"
+            in_line=$(printf '%s\n' "$published" | awk -v prefix="$line." 'index($0, prefix) == 1')
+            if [ "$(printf '%s\n' "$in_line" "$version" | sort -V | tail -1)" = "$version" ]; then
+              tags="$tags -t $IMAGE:$line"
+            fi
+            if [ "$(printf '%s\n' "$published" "$version" | sort -V | tail -1)" = "$version" ]; then
+              tags="$tags -t $IMAGE:latest"
+            fi
           fi
+          echo "tags: $tags"
           # one source, an index: copied as it is, so the tags name the
           # attested digest
           docker buildx imagetools create $tags "$REF"
