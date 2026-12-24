@@ -32,6 +32,8 @@ tray-icon = { version = "0.28.0", default-features = false }
 winit = "0.30"
 
 [target.'cfg(windows)'.dependencies]
+# for interprocess, which takes a pipe's security descriptor as such a string
+widestring = "1.2.1"
 windows-registry = "0.6"
 
 [dev-dependencies]

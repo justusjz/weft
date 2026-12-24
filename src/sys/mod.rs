@@ -44,6 +44,9 @@ pub mod firewall;
 pub mod memory;
 #[cfg(any(windows, target_os = "macos"))]
 pub use imp::installed;
+// for the desktop app
+#[cfg(windows)]
+pub use imp::owner;
 pub mod interfaces;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod process;

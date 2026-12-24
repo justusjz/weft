@@ -105,7 +105,7 @@ fn run() -> Result<(), String> {
         viewport: window,
         ..eframe::NativeOptions::default()
     };
-    eframe::run_native(
+    let ran = eframe::run_native(
         "dev.nefario.weft",
         options,
         Box::new(move |cc| {
@@ -118,6 +118,7 @@ fn run() -> Result<(), String> {
             }
             Ok(Box::new(app))
         }),
-    )
-    .map_err(|e| e.to_string())
+    );
+    instance::release(Role::Window);
+    ran.map_err(|e| e.to_string())
 }

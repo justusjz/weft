@@ -15,6 +15,7 @@ pub mod installed;
 pub mod interfaces;
 mod ipconfig;
 pub mod memory;
+pub mod owner;
 pub mod process;
 mod rings;
 pub mod service;

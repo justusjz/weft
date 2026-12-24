@@ -4516,6 +4516,7 @@ dependencies = [
  "serde_json",
  "tray-icon",
  "weft",
+ "widestring",
  "windows-registry",
  "winit",
 ]

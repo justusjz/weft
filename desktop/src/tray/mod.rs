@@ -99,13 +99,15 @@ pub fn run(backend: Arc<dyn Backend>, remember: bool) -> Result<(), String> {
         Err(e) => return Err(e.to_string()),
     }
     let (clicks, clicked) = mpsc::channel();
-    imp::run(clicks, move |show| {
+    let ran = imp::run(clicks, move |show| {
         std::thread::Builder::new()
             .name("networks".into())
             .spawn(move || follow(&*backend, &clicked, show, remember))
             .map(|_| ())
             .map_err(|e| e.to_string())
-    })
+    });
+    instance::release(Role::Tray);
+    ran
 }
 
 /// Keep the menu up to date, and do what's clicked.

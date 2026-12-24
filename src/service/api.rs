@@ -10,6 +10,9 @@ pub use crate::controlplane::status::{
     NoticeStatus, OfferedDestination, OfferedRoute, OfferedZone, PeerState, PeerStatus, RouteState,
     Status, Traffic,
 };
+/// For the pipe between the app's own starts.
+#[cfg(windows)]
+pub use crate::sys::owner::owned_like_ours;
 use crate::sys::service::{DEFAULT, connect};
 
 /// How long the app waits for an answer: with polkit, the user may have to
