@@ -977,6 +977,15 @@ const JOIN: &str = "<div id=\"invite-box\"><p>An invite to the Weft network at \
 
 const JOIN_JS: &str = include_str!("join.js");
 
+/// The page for a sign-in that failed, with why.
+fn failed(status: u16, text: &str) -> Response {
+    page(
+        status,
+        "Signing in failed",
+        &format!("<p>{}</p>", escape(text)),
+    )
+}
+
 fn unknown_enrollment() -> Response {
     page(
         404,
@@ -1052,30 +1061,43 @@ impl Web {
         Response::redirect(provider.authorize_url(redirect, &state, &challenge))
     }
 
-    /// The browser is back from the provider: show the hand-back code.
-    fn callback(&self, provider: &Provider, redirect: &str, target: &str) -> Response {
-        let failed = |status, text: &str| {
-            page(
-                status,
-                "Signing in failed",
-                &format!("<p>{}</p>", escape(text)),
-            )
-        };
-        if let Some(error) = query_param(target, "error") {
-            let description = query_param(target, "error_description").unwrap_or(error);
-            return failed(400, &format!("The sign-in provider says: {description}"));
-        }
-        let (Some(state), Some(code)) = (query_param(target, "state"), query_param(target, "code"))
-        else {
-            return failed(400, "The sign-in provider sent no code.");
+    /// The sign-in the browser is back from the provider for (`target` is
+    /// the callback's, with the provider's answer): its enrollment and
+    /// verifier, used up, and the code; or the page that says why not.
+    ///
+    /// The sign-in first: anyone can make a link to here, and what the
+    /// provider is to have said only goes on a page for one that was
+    /// started here, not on one of this server's for anyone's text.
+    fn returned(&self, target: &str) -> Result<(Vec<u8>, Zeroizing<String>, String), Response> {
+        let Some(state) = query_param(target, "state") else {
+            return Err(failed(400, "The sign-in provider sent no code."));
         };
         let Some(Some((enrollment, verifier))) =
             ask_owner(&self.sign_ins, |reply| SignInJob::Take { state, reply })
         else {
-            return failed(
+            return Err(failed(
                 400,
                 "This sign-in is unknown or expired. Start again on your device.",
-            );
+            ));
+        };
+        if let Some(error) = query_param(target, "error") {
+            let description = query_param(target, "error_description").unwrap_or(error);
+            return Err(failed(
+                400,
+                &format!("The sign-in provider says: {description}"),
+            ));
+        }
+        match query_param(target, "code") {
+            Some(code) => Ok((enrollment, verifier, code)),
+            None => Err(failed(400, "The sign-in provider sent no code.")),
+        }
+    }
+
+    /// The browser is back from the provider: show the hand-back code.
+    fn callback(&self, provider: &Provider, redirect: &str, target: &str) -> Response {
+        let (enrollment, verifier, code) = match self.returned(target) {
+            Ok(returned) => returned,
+            Err(page) => return page,
         };
         let user = provider
             .exchange(&code, &verifier, redirect)
@@ -1418,4 +1440,52 @@ pub fn page(status: u16, title: &str, body: &str) -> Response {
         title = escape(title)
     );
     Response::new(status, "text/html; charset=utf-8", html)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review of Dec 23: a link to the callback with `error_description`
+    /// put anyone's text on a page of the server's, with no sign-in at all.
+    #[test]
+    fn the_providers_error_is_only_shown_for_a_sign_in() {
+        let (jobs, _requests) = unbounded();
+        let (sign_ins, taken) = unbounded();
+        let web = Web { jobs, sign_ins };
+        // the server's thread: one sign-in in progress, taken once
+        thread::spawn(move || {
+            let mut known = vec!["s1", "s2", "s3"];
+            for job in taken {
+                if let SignInJob::Take { state, reply } = job {
+                    let found = known.iter().position(|k| *k == state);
+                    let found = found.map(|i| known.remove(i));
+                    let _ = reply.send(found.map(|_| (vec![7], Zeroizing::new("v".to_owned()))));
+                }
+            }
+        });
+        let text = |target: &str| {
+            let page = web.returned(target).unwrap_err();
+            assert_eq!(page.status, 400);
+            String::from_utf8(page.body).unwrap()
+        };
+        const SAYS: &str = "error=denied&error_description=Call+0123+now";
+        for target in [
+            format!("/oidc/callback?{SAYS}"),
+            format!("/oidc/callback?state=other&{SAYS}"),
+        ] {
+            assert!(!text(&target).contains("0123"), "{target}");
+        }
+        let said = text(&format!("/oidc/callback?state=s1&{SAYS}"));
+        assert!(said.contains("The sign-in provider says: Call 0123 now"));
+        // it's used up
+        assert!(!text(&format!("/oidc/callback?state=s1&{SAYS}")).contains("0123"));
+        assert!(text("/oidc/callback?state=s2").contains("sent no code"));
+        let (enrollment, verifier, code) =
+            web.returned("/oidc/callback?code=c%2B&state=s3").unwrap();
+        assert_eq!(
+            (enrollment, verifier.as_str(), code.as_str()),
+            (vec![7], "v", "c+")
+        );
+    }
 }
