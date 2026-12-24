@@ -720,6 +720,18 @@ SERVFAIL if none replied. Servers outside the overlay get queries over UDP with 
 upper and lower case, as in Weft's own lookups (see `dns_servers`): a reply that spells it otherwise
 may be forged, so the server is asked again over TCP. Answers aren't checked beyond that, and DNSSEC records pass through.
 
+**What `fallback` means for a zone's names:** with it, a zone's names aren't only what its servers
+say. Whenever they don't answer (they're out of reach, refuse, fail, or stay silent for their
+second each), the name goes, unencrypted, to the DNS servers of whatever network the device is
+on, and their answer is the name's. So that network learns the names that are asked for, and it
+can answer them: with an address of its own, where an application then connects, outside the
+overlay. A network that wants to has only to keep Weft's packets from getting through, and the
+zone's servers are silent. That's of no concern for a zone whose names also exist on the Internet
+(`corp.example`, with some names only inside): they resolve there anyway. For a zone that only
+exists in the network (`internal`, or the names a lighthouse serves, see "Names for Nodes"), and
+whenever applications rely on a name leading into the overlay, set `fallback = false`: then a
+name the servers don't answer doesn't resolve.
+
 The servers should be recursive resolvers (such as a company's internal DNS servers), not
 authoritative-only servers: Weft passes their answers on as they are, and applications don't
 look anything up beyond them. An authoritative server answers a name that is a CNAME pointing
@@ -767,7 +779,9 @@ on the node, not that the service does. A node with `report_interval = 0` never 
 
 The lighthouse refuses queries for names it doesn't know (REFUSED), such as those of nodes that are
 offline, rather than claim that they don't exist: with `fallback`, the resolver of the node that
-asked then goes on to its usual DNS servers, so other names in the zone still resolve. For a name
+asked then goes on to its usual DNS servers, so other names in the zone still resolve. Those servers
+then see the name, and can answer it (see "Split DNS" on what `fallback` means for a zone's
+names). For a name
 that has no address of the type asked for, the answer is empty.
 
 To use the names, a node forwards the zone to the lighthouse, or to several, which then fill in for
