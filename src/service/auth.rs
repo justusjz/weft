@@ -84,7 +84,7 @@ mod polkit {
     };
 
     use super::Level;
-    use crate::sys::service::User;
+    use crate::sys::service::{Process, User};
 
     const PKCHECK: &str = "/usr/bin/pkcheck";
 
@@ -101,19 +101,22 @@ mod polkit {
     }
 
     pub fn authorized(user: &User, level: Level, ask: bool) -> io::Result<bool> {
-        let Some(pid) = user.pid else {
+        let Some(Process { id: pid, start }) = user.pid else {
             return Ok(false);
         };
+        // the process, by its start time as well, since IDs are used again:
+        // as it was when the connection was accepted, not now, after a
+        // request the client took its time with. If another process has
+        // the ID by now, polkit isn't asked about that one. (The process
+        // may also have ended, and another taken its ID, before the start
+        // time was first read: so polkit gets the user, too, whom the
+        // kernel told us when the process connected.)
+        if Process::now(pid)?.start != start {
+            return Ok(false);
+        }
         if !present() {
             return Ok(false);
         }
-        // the process, by its start time as well, since IDs are used again.
-        // It may have ended, and another taken its ID, before we read this:
-        // so polkit gets the user, too, whom the kernel told us when the
-        // process connected
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
-        let start = start_time(&stat)
-            .ok_or_else(|| io::Error::other(format!("/proc/{pid}/stat: no start time")))?;
         let key = (pid, start, user.id.clone(), level as u8);
         if let Some(answer) = cached(&key)
             && (answer || !ask)
@@ -161,20 +164,24 @@ mod polkit {
         (at.elapsed() < CACHED).then_some(*answer)
     }
 
-    /// Field 22 of `/proc/<pid>/stat`. The program's name, field 2, is in
-    /// parentheses, and may hold spaces and parentheses itself.
-    fn start_time(stat: &str) -> Option<u64> {
-        let (_, rest) = stat.rsplit_once(')')?;
-        rest.split_whitespace().nth(19)?.parse().ok()
-    }
-
+    /// A process that has the ID of the one that connected isn't asked
+    /// about (before anything else: with or without polkit here).
     #[test]
-    fn start_times() {
-        let stat = "42 (a) b) S 1 42 42 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 12345 1 2 3";
-        assert_eq!(start_time(stat), Some(12345));
-        assert_eq!(start_time("42 (x"), None);
-        let own = std::fs::read_to_string("/proc/self/stat").unwrap();
-        assert!(start_time(&own).unwrap() > 0);
+    fn another_process_with_the_id_is_nobody() {
+        let own = Process::now(std::process::id()).unwrap();
+        let earlier = Process {
+            start: own.start - 1,
+            ..own
+        };
+        let user = User {
+            id: "1000".into(),
+            admin: false,
+            present: false,
+            pid: Some(earlier),
+        };
+        for level in [Level::Use, Level::Manage, Level::Administer] {
+            assert!(!authorized(&user, level, false).unwrap());
+        }
     }
 }
 

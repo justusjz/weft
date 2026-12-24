@@ -95,14 +95,16 @@ fn present(_uid: u32) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn peer_pid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
+fn peer_pid(stream: &std::os::unix::net::UnixStream) -> Option<crate::sys::service::Process> {
     use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
     let pid = getsockopt(stream, PeerCredentials).ok()?.pid();
-    u32::try_from(pid).ok().filter(|&pid| pid != 0)
+    let pid = u32::try_from(pid).ok().filter(|&pid| pid != 0)?;
+    // gone already: nobody polkit could say anything about
+    crate::sys::service::Process::now(pid).ok()
 }
 
 #[cfg(not(target_os = "linux"))]
-fn peer_pid(_stream: &std::os::unix::net::UnixStream) -> Option<u32> {
+fn peer_pid(_stream: &std::os::unix::net::UnixStream) -> Option<crate::sys::service::Process> {
     None
 }
 
