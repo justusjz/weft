@@ -38,10 +38,18 @@ services:
       - weft-state:/var/lib/weft-server
     ports:
       - "4242:4242/udp"
-    # for the lighthouse: its TUN device, and its memory locked
+    # None of the capabilities Docker gives a container by default, and no
+    # way to gain any; then, for the lighthouse, its TUN device and its
+    # memory locked, and to read server.secret, which is only its owner's
+    # to read: that is root in the container only if root made it here.
+    cap_drop:
+      - ALL
     cap_add:
       - NET_ADMIN
       - IPC_LOCK
+      - DAC_READ_SEARCH
+    security_opt:
+      - no-new-privileges:true
     devices:
       - /dev/net/tun
 

@@ -35,8 +35,9 @@ Keep `server.secret` with the backups, but apart from the database: without it, 
 is of no use (see "State and Audit Log" in [enrollment-server.md](enrollment-server.md)).
 
 [compose.yaml](compose/compose.yaml) runs two containers: `weft` (the enrollment server with the
-lighthouse, `NET_ADMIN` and `IPC_LOCK` for the lighthouse's TUN device and its locked memory, its
-state in the volume `weft-state`) and `caddy` (its certificates in `caddy-data`). The server's
+lighthouse, with no capabilities but `NET_ADMIN` and `IPC_LOCK` for the lighthouse's TUN device and
+its locked memory, and `DAC_READ_SEARCH` to read `server.secret` whoever made it; its state in the
+volume `weft-state`) and `caddy` (its certificates in `caddy-data`). The server's
 options are environment variables in the file; [enrollment-server.md](enrollment-server.md) has
 all of them.
 
