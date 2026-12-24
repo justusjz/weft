@@ -787,6 +787,32 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The desktop service shows a network whose node may be renewing:
+    /// it leaves the keys where they are.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn showing_a_network_finishes_no_renewal() {
+        let dir = dir();
+        let ca = SigningKey::generate();
+        let key = SigningKey::generate();
+        store_enrollment(&dir, &key, &bundle(&ca, &key, 1, false), None).unwrap();
+        // the new bundle stored, but not the rename yet
+        let new_key = SigningKey::generate();
+        store_new_key(&dir, &new_key).unwrap();
+        let renewed = bundle(&ca, &new_key, 2, false);
+        write(&dir, BUNDLE, encode_bundle(&renewed).as_bytes(), false).unwrap();
+        let text = format!("listen = \"[::]:0\"\nenrollment = {:?}\n", dir.display());
+        let config = crate::node::config::Config::parse(&text).unwrap();
+        let mut shown = crate::service::api::Network::default();
+        crate::service::network::fill_from(&mut shown, config, false, None).unwrap();
+        assert!(shown.enrollment.is_some());
+        assert!(path(&dir, NEW_KEY).exists());
+        // which the node does
+        store_bundle(&dir, &renewed).unwrap();
+        assert!(!path(&dir, NEW_KEY).exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_bundle_for_another_key_is_an_error() {
         let dir = dir();

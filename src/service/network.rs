@@ -34,7 +34,18 @@ pub fn describe(name: &str, label: Option<&String>, no_resolver: Option<String>)
 fn fill(network: &mut Network, named: bool, no_resolver: Option<String>) -> io::Result<()> {
     let path = networks::config(&network.name)?;
     network.removable = path.parent() == Some(&networks::dir(&network.name));
-    let mut config = Config::load(&path).map_err(invalid)?;
+    let config = Config::load(&path).map_err(invalid)?;
+    fill_from(network, config, named, no_resolver)
+}
+
+/// `fill`, with the network's configuration. It only reads: any user asks
+/// for this, while the network's node may be running.
+pub(crate) fn fill_from(
+    network: &mut Network,
+    mut config: Config,
+    named: bool,
+    no_resolver: Option<String>,
+) -> io::Result<()> {
     if let Some(dir) = &config.enrollment {
         let bundle = fs::read_to_string(dir.join(state::BUNDLE))
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))?;
@@ -68,9 +79,10 @@ fn fill(network: &mut Network, named: bool, no_resolver: Option<String>) -> io::
     network.inbound = rules.into_iter().map(Rule::from).collect();
     config.set_system_dns(no_resolver);
     config.no_default_route = crate::sys::default_route::check().err();
-    config.finish_renewal();
     // not the keys: any user asks for this, every few seconds, and
-    // showing a network takes none
+    // showing a network takes none. Nor `Config::finish_renewal`: moving
+    // the new key is the node's to do, which fails to take a renewal's
+    // bundle if the key is gone from under it
     config.read_without_secrets(files::read_secret)?;
     match &mut network.enrollment {
         Some(enrollment) => {

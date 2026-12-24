@@ -22,7 +22,7 @@
 pub mod api;
 mod auth;
 pub mod cli;
-mod network;
+pub(crate) mod network;
 mod runner;
 mod server;
 mod store;
