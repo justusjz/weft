@@ -249,6 +249,9 @@ protection too. Use it on networks where every node has the PSK, after rolling t
 1. On every node: `psk = "network.psk"`.
 2. Once all nodes have it, if wanted: `require_psk = true`.
 
+Tunnels that were set up without the PSK are closed when `require_psk = true` is applied, and
+set up again with it on the next packet.
+
 To change the PSK (e.g. after a node with it was compromised), first make every node accept the
 new one, then send it, then drop the old one:
 
@@ -1267,6 +1270,11 @@ Otherwise:
 - A changed tunnel lifetime applies to new tunnels.
 - Changed pre-shared keys apply to new handshakes; existing tunnels keep their keys until they
   are replaced (within the tunnel lifetime).
+- Tunnels that the new `require_psk`, `accepted_suites`, `suite` or `aeads` wouldn't allow
+  anymore are closed immediately, like those to peers that aren't trusted anymore: a tunnel set
+  up without a pre-shared key when one is required now, one with a KEM suite the node neither
+  accepts nor uses itself anymore, and one with a cipher that isn't in `aeads` anymore. The next
+  packet sets up a new tunnel, if the peer can meet the new settings.
 
 These need a restart, and keep their old values until then (Weft logs a warning): `listen`,
 `tun_name`, `threads`, `udp_sockets`, `tun_queues`, `lock_memory`, `sandbox`,

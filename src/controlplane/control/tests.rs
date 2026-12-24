@@ -211,6 +211,7 @@ struct NodeSpec {
     timers: Timers,
     suite: Suite,
     accepted_suites: Vec<Suite>,
+    aeads: Vec<AeadAlgorithm>,
     /// The PSK the node sends (all bytes this value), further accepted
     /// ones, and whether it requires one.
     psk: Option<u8>,
@@ -294,6 +295,7 @@ fn spec(
         timers: Timers::default(),
         suite: Suite::MlKem768X25519,
         accepted_suites: vec![Suite::MlKem768X25519],
+        aeads: AeadAlgorithm::ALL.to_vec(),
         psk: None,
         accepted_psks: vec![],
         require_psk: false,
@@ -356,7 +358,7 @@ fn make_identity(cas: &[SigningKey], spec: &NodeSpec) -> Identity {
         .with_blocklist(spec.blocked.clone()),
         suite: spec.suite,
         accepted_suites: spec.accepted_suites.clone(),
-        aeads: AeadAlgorithm::ALL.to_vec(),
+        aeads: spec.aeads.clone(),
         psk: psk_config(spec),
     }
 }
@@ -601,7 +603,7 @@ impl Sim {
                 anchors: make_identity(&self.cas, &spec).anchors,
                 suite: spec.suite,
                 accepted_suites: spec.accepted_suites.clone(),
-                aeads: AeadAlgorithm::ALL.to_vec(),
+                aeads: spec.aeads.clone(),
                 psk: psk_config(&spec),
             }
         };
@@ -1662,6 +1664,85 @@ fn required_psk_blocks_tunnels() {
     let mut sim = psk_pair((None, &[], false), (Some(1), &[], true));
     assert!(!connects(&mut sim));
     assert_eq!(sim.tunnels(0, 1), 0);
+}
+
+/// What a reload doesn't allow anymore also ends where it's in use: a
+/// tunnel without the PSK when it's required now, and one whose KEM suite
+/// or cipher was dropped.
+#[test]
+fn reload_closes_tunnels_the_new_policy_wouldnt_set_up() {
+    let uses_psk = |sim: &Sim| {
+        let peer = sim.nodes[1].overlay;
+        sim.nodes[0].control.peers[&peer].tunnels[0].psk
+    };
+    // B has the PSK already, A gets it later (a rollout)
+    let mut sim = psk_pair((None, &[], false), (Some(1), &[], false));
+    assert!(connects(&mut sim));
+    assert!(!uses_psk(&sim));
+    // a new PSK alone is for new handshakes
+    let before = sim.route(0, 1).unwrap();
+    sim.reload(0, false, |s| s.psk = Some(1));
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.route(0, 1).unwrap(), before);
+    // requiring it ends the tunnel without it, on both sides, and the
+    // next one has it
+    sim.reload(0, false, |s| s.require_psk = true);
+    sim.advance(Duration::from_secs(1));
+    assert_eq!((sim.tunnels(0, 1), sim.tunnels(1, 0)), (0, 0));
+    for node in &mut sim.nodes {
+        node.delivered.clear();
+    }
+    assert!(connects(&mut sim));
+    assert!(uses_psk(&sim));
+    // a reload that asks for nothing more leaves it
+    let before = sim.route(0, 1).unwrap();
+    sim.reload(0, false, |_| {});
+    sim.reload(1, false, |s| s.require_psk = true);
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.route(0, 1).unwrap(), before);
+
+    // B stops accepting the suite A started the tunnel with
+    let mut sim = Sim::pair();
+    assert!(connects(&mut sim));
+    sim.reload(1, false, |s| {
+        s.suite = Suite::EFrodo976P384;
+        s.accepted_suites = vec![Suite::EFrodo976P384];
+    });
+    sim.advance(Duration::from_secs(1));
+    assert_eq!((sim.tunnels(0, 1), sim.tunnels(1, 0)), (0, 0));
+
+    // A initiated with a suite it doesn't accept from others, and changes
+    // nothing about it: its tunnel stays
+    let mut sim = Sim::pair_with(|s| s.accepted_suites = Suite::ALL.to_vec());
+    assert!(connects(&mut sim));
+    let before = sim.route(0, 1).unwrap();
+    sim.reload(0, false, |s| s.accepted_suites = vec![Suite::EFrodo976P384]);
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.route(0, 1).unwrap(), before);
+
+    // A drops the tunnel's cipher
+    let mut sim = Sim::pair();
+    assert!(connects(&mut sim));
+    let peer = sim.nodes[1].overlay;
+    let used = sim.nodes[0].control.peers[&peer].tunnels[0].aead;
+    sim.reload(0, false, |s| s.aeads.retain(|&a| a != used));
+    sim.advance(Duration::from_secs(1));
+    assert_eq!((sim.tunnels(0, 1), sim.tunnels(1, 0)), (0, 0));
+}
+
+/// A handshake under way holds to the policy it started with: if a reload
+/// asks for more in the meantime, its tunnel doesn't stay.
+#[test]
+fn handshake_across_a_reload_meets_the_new_policy() {
+    let mut sim = psk_pair((None, &[], false), (None, &[], false));
+    // message 1 is on its way, without a PSK
+    sim.send(0, 1, b"ping");
+    sim.reload(0, false, |s| {
+        s.psk = Some(1);
+        s.require_psk = true;
+    });
+    sim.advance(Duration::from_secs(1));
+    assert_eq!((sim.tunnels(0, 1), sim.tunnels(1, 0)), (0, 0));
 }
 
 #[test]

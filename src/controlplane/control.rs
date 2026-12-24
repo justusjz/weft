@@ -561,6 +561,28 @@ fn trust_check(
     Ok(())
 }
 
+/// Why the handshake that set up a tunnel wouldn't pass under `identity`
+/// (anymore): what a reload no longer allows also ends where it's in use,
+/// like a certificate that isn't trusted anymore. Otherwise `require_psk`,
+/// or dropping a KEM suite or a cipher, would leave what it's meant to
+/// rule out running for up to a tunnel lifetime, and an attacker the
+/// change is aimed at wouldn't answer a rekey. Which PSK a tunnel used
+/// isn't known here: one that was dropped goes with the tunnel's lifetime.
+fn unmet_policy(identity: &Identity, info: &TunnelInfo) -> Option<&'static str> {
+    // our own suite needn't be one we accept from others
+    let suite = identity.accepted_suites.contains(&info.suite)
+        || (info.initiator && info.suite == identity.suite);
+    if identity.psk.require && !info.psk {
+        Some("set up without a pre-shared key, which is required now")
+    } else if !suite {
+        Some("its KEM suite isn't accepted anymore")
+    } else if !identity.aeads.contains(&info.aead) {
+        Some("its cipher isn't accepted anymore")
+    } else {
+        None
+    }
+}
+
 /// How to log that a handshake failed: at a private address, there's often
 /// someone else.
 fn failure_level(isolated: bool) -> log::Level {
@@ -1487,7 +1509,8 @@ impl<'n, 'a> Control<'n, 'a> {
                     Ok(_) => trust_check(&self.claims, &self.identity, certificate)
                         .err()
                         .map(|e| format!("peer certificate no longer trusted ({e:?})")),
-                };
+                }
+                .or_else(|| unmet_policy(&self.identity, info).map(str::to_owned));
                 if let Some(why) = invalid {
                     let id = info.tunnel.id();
                     self.send_close(id, now);
@@ -3201,6 +3224,16 @@ impl<'n, 'a> Control<'n, 'a> {
                 "tunnel with our previous certificate, rekeying"
             );
             self.rekey_now(peer, now);
+        }
+        // the handshake ran across a reload that asks for more than it
+        // agreed on (each side holds to what it started with)
+        let unmet = self.peers.get(&peer).and_then(|p| {
+            let index = p.tunnels.iter().position(|t| t.tunnel.id() == tunnel_id)?;
+            Some((index, unmet_policy(&self.identity, &p.tunnels[index])?))
+        });
+        if let Some((index, why)) = unmet {
+            self.send_close(tunnel_id, now);
+            self.remove_tunnel(peer, index, why);
         }
     }
 
