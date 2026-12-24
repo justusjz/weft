@@ -55,6 +55,8 @@ jobs:
       - run: cargo fmt --all --check
       # the Android app's keep rules cover every class JNI creates
       - run: .github/scripts/check-jni-keep.sh
+      # the vendored code is what its lists say (see the script)
+      - run: .github/scripts/check-vendor.sh
       # the lock files that nothing here builds with: the Android app's
       # bridge is only built for a release (with the NDK), the fuzz targets
       # by hand; a lock file that is behind fails here, not there

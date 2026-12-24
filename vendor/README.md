@@ -6,6 +6,13 @@ symbol prefix, so that no symbol clashes with another library's. Wintun, the
 TUN driver for Windows, is the exception: a signed binary, embedded as it is
 (see its section).
 
+Each directory has a `SHA256SUMS` with the SHA-256 of every file in it,
+which CI checks (`.github/scripts/check-vendor.sh`): a change to this code
+shows as a change to that list too. After an update (see each section),
+write the lists anew with `.github/scripts/check-vendor.sh --update`. The
+lists say what is in this repository, not where it came from: that is
+below, and checked by hand when the code is updated.
+
 ## eFrodoKEM (`frodokem/`)
 
 eFrodoKEM-976-SHAKE from liboqs (github.com/open-quantum-safe/liboqs, tag
