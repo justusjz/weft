@@ -950,6 +950,10 @@ pub struct Control<'n, 'a> {
     /// can be named by any of its addresses (in `[hosts]`, as a lighthouse
     /// or relay, or by sending to it), but is kept by its overlay address.
     aliases: HashMap<Ipv6Addr, Ipv6Addr>,
+    /// The aliases that are only a lighthouse's word so far (see
+    /// `add_unconfirmed_alias`): they say where to connect, never who is
+    /// our lighthouse or relay, and go when connecting there fails.
+    unconfirmed: HashSet<Ipv6Addr>,
     /// Which certificate each address belongs to, when several claim it.
     claims: Claims,
     /// When the node started, for `status`.
@@ -1058,6 +1062,7 @@ impl<'n, 'a> Control<'n, 'a> {
             last_direct: HashMap::new(),
             not_relays: HashSet::new(),
             aliases: HashMap::new(),
+            unconfirmed: HashSet::new(),
             claims: Claims::default(),
             started: now,
             retired: Traffic::default(),
@@ -1089,17 +1094,69 @@ impl<'n, 'a> Control<'n, 'a> {
         self.aliases.get(&addr).copied().unwrap_or(addr)
     }
 
-    /// Remember that `alias` belongs to the peer `peer`.
+    /// `resolve`, but only by what certificates say: for the roles the
+    /// configuration gives peers by any of their addresses. A lighthouse
+    /// that names a node for such an address must not make that node our
+    /// lighthouse or relay, nor keep the real one from being it.
+    fn resolve_confirmed(&self, addr: Ipv6Addr) -> Ipv6Addr {
+        match self.unconfirmed.contains(&addr) {
+            true => addr,
+            false => self.resolve(addr),
+        }
+    }
+
+    /// Remember that `alias` belongs to the peer `peer`, as its certificate
+    /// says.
     fn add_alias(&mut self, alias: Ipv6Addr, peer: Ipv6Addr) {
         if alias == peer {
             return;
         }
         if self.aliases.len() >= MAX_ALIASES {
             self.aliases.clear();
+            self.unconfirmed.clear();
         }
         self.aliases.insert(alias, peer);
+        self.unconfirmed.remove(&alias);
         // a peer's overlay address is no alias of another one
         self.aliases.remove(&peer);
+        self.unconfirmed.remove(&peer);
+    }
+
+    /// Remember that `alias` belongs to the peer `peer`, as a lighthouse
+    /// says: until `peer`'s certificate confirms it (or not, see
+    /// `learn_aliases`), or connecting to `peer` fails (see `unreachable`).
+    /// Returns `false` if a certificate says otherwise already.
+    fn add_unconfirmed_alias(&mut self, alias: Ipv6Addr, peer: Ipv6Addr) -> bool {
+        let confirmed =
+            |a: &Ipv6Addr| self.aliases.contains_key(a) && !self.unconfirmed.contains(a);
+        if confirmed(&alias) || confirmed(&peer) {
+            return self.aliases.get(&alias) == Some(&peer);
+        }
+        if self.aliases.len() >= MAX_ALIASES {
+            self.aliases.clear();
+            self.unconfirmed.clear();
+        }
+        self.aliases.insert(alias, peer);
+        self.unconfirmed.insert(alias);
+        // a peer's overlay address is no alias of another one
+        if self.unconfirmed.remove(&peer) {
+            self.aliases.remove(&peer);
+        }
+        true
+    }
+
+    /// Forget what only lighthouses said belongs to `peer`: connecting to
+    /// it failed. Else a lighthouse that names a node nobody can reach for
+    /// an address would keep us from ever asking for that address again.
+    fn forget_unconfirmed_aliases(&mut self, peer: Ipv6Addr) {
+        let (aliases, unconfirmed) = (&mut self.aliases, &mut self.unconfirmed);
+        unconfirmed.retain(|alias| {
+            let keep = aliases.get(alias) != Some(&peer);
+            if !keep {
+                aliases.remove(alias);
+            }
+            keep
+        });
     }
 
     /// Learn a peer's addresses from its certificate, forgetting those it
@@ -1108,6 +1165,8 @@ impl<'n, 'a> Control<'n, 'a> {
         let peer = tbs.address();
         self.aliases
             .retain(|&alias, &mut p| p != peer || tbs.has_address(alias));
+        let aliases = &self.aliases;
+        self.unconfirmed.retain(|alias| aliases.contains_key(alias));
         for addr in tbs.ips() {
             self.add_alias(to_mapped(addr), peer);
         }
@@ -1119,17 +1178,24 @@ impl<'n, 'a> Control<'n, 'a> {
         self.lighthouse
             .lighthouses
             .iter()
-            .any(|&l| self.resolve(l) == peer)
+            .any(|&l| self.resolve_confirmed(l) == peer)
     }
 
     /// The same for our relays.
     fn is_relay(&self, peer: Ipv6Addr) -> bool {
-        self.relay.relays.iter().any(|&r| self.resolve(r) == peer)
+        self.relay
+            .relays
+            .iter()
+            .any(|&r| self.resolve_confirmed(r) == peer)
     }
 
     /// Our relays by their overlay addresses, as far as we know them.
     fn our_relays(&self) -> Vec<Ipv6Addr> {
-        self.relay.relays.iter().map(|&r| self.resolve(r)).collect()
+        self.relay
+            .relays
+            .iter()
+            .map(|&r| self.resolve_confirmed(r))
+            .collect()
     }
 
     /// Move the packets waiting for `from` to `to`, one of the peer's
@@ -2324,6 +2390,7 @@ impl<'n, 'a> Control<'n, 'a> {
                 // a tunnel to the peer without this address: it's no
                 // longer the peer's
                 self.aliases.remove(&addr);
+                self.unconfirmed.remove(&addr);
                 peer = addr;
             } else {
                 self.move_pending(addr, peer);
@@ -2390,6 +2457,7 @@ impl<'n, 'a> Control<'n, 'a> {
     /// would otherwise fill the log with every packet sent to it.
     fn unreachable(&mut self, peer: Ipv6Addr, reason: &'static str) {
         drop(self.shared.pending.take(&peer));
+        self.forget_unconfirmed_aliases(peer);
         self.gateway_gone(peer);
         if self.unreachable.len() >= MAX_UNREACHABLE {
             // only bounds memory: local programs can send to any address
@@ -4718,7 +4786,9 @@ impl<'n, 'a> Control<'n, 'a> {
             }
             // we asked for another of the node's addresses: from now on,
             // it's handled by its overlay address
-            self.add_alias(overlay, node);
+            if !self.add_unconfirmed_alias(overlay, node) {
+                return;
+            }
             self.move_pending(overlay, node);
             let lookup = self.lookups.remove(&overlay).unwrap();
             self.lookups

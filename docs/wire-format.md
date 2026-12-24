@@ -1403,12 +1403,17 @@ A lighthouse that names the wrong node in `node` can't redirect traffic: a node 
 packet through a tunnel whose peer's certificate has the packet's destination address (the CA
 binds addresses to keys), and only accepts packets from addresses the peer's certificate has. A
 wrong answer just means a tunnel to the wrong node that carries nothing for the queried address,
-like a wrong underlay address in an Answer. The same goes for the roles the configuration gives
-peers by such an address (lighthouses and relays): the node takes the lighthouse's word for which
-node has the address only until it knows that node's certificate. It ignores an Answer that names
-a node it has a tunnel to whose certificate lacks the address, and forgets what an Answer said
-once a handshake shows the node's certificate lacks it; else a lighthouse could make any node
-stand in for a relay. The node takes the
+like a wrong underlay address in an Answer. The node takes the lighthouse's word for which node
+has the address only for connecting, and only until it knows that node's certificate or fails to
+connect to it. It ignores an Answer that names a node it has a tunnel to whose certificate lacks
+the address, and forgets what an Answer said once a handshake shows the node's certificate lacks
+it, and when the node turns out to be unreachable (no answer to the handshake, or unknown to the
+lighthouses): else a lighthouse that names a node nobody can reach would keep the node from asking
+for the address again, for good. The roles the configuration gives peers by such an address
+(lighthouses and relays) never follow a lighthouse's word at all, only certificates: a node is
+our relay once its certificate has the configured address, and until then the address stands for
+itself (in Reports, and in what the node accepts through relays); else a lighthouse could make
+any node stand in for a relay, or keep the real one from being it. The node takes the
 first non-empty Answer and connects (see Relays, Connecting), and gives up once all lighthouses
 answered with empty lists. Nodes only accept Answers from lighthouses, and only lighthouses
 accept Reports and Queries.

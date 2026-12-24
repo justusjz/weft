@@ -5593,6 +5593,43 @@ fn answers_cant_alias_an_address_a_certificate_lacks() {
     assert!(control.lookups.contains_key(&relay));
 }
 
+/// A lighthouse's word for which node has an address is for connecting
+/// only: it makes no node our relay, and it goes when the node can't be
+/// reached. Else a lighthouse that names a node nobody reaches for our
+/// relay's address would keep us from that relay for good.
+#[test]
+fn an_answers_alias_is_no_role_and_goes_when_connecting_fails() {
+    let mut sim = Sim::pair();
+    let lighthouse: Ipv6Addr = "fd00::99".parse().unwrap();
+    let relay: Ipv6Addr = "fd00::77".parse().unwrap();
+    let nobody: Ipv6Addr = "fd00::66".parse().unwrap();
+    let control = &mut sim.nodes[0].control;
+    let now = sim.now;
+    control.relay.relays = vec![relay];
+    control.lookups.insert(
+        relay,
+        Lookup {
+            deadline: now + Duration::from_secs(5),
+            next_query: now + Duration::from_secs(5),
+            relayed: false,
+            unknown_to: BTreeSet::new(),
+            waiting: false,
+        },
+    );
+    control.handle_answer(lighthouse, relay, nobody, vec![], vec![], now);
+    // where to connect
+    assert_eq!(control.resolve(relay), nobody);
+    assert!(control.lookups.contains_key(&nobody));
+    // but not who our relay is
+    assert!(control.is_relay(relay) && !control.is_relay(nobody));
+    assert_eq!(control.our_relays(), [relay]);
+    // nobody there: the next packet asks for the relay's address again
+    control.lighthouse_timeouts(now + Duration::from_secs(5));
+    assert!(control.lookups.is_empty());
+    assert_eq!(control.resolve(relay), relay);
+    assert!(control.aliases.is_empty() && control.unconfirmed.is_empty());
+}
+
 /// A reload checks existing tunnels as a handshake would: with a new
 /// certificate that has one of the peer's addresses, the peer's tunnel
 /// goes (each address belongs to one node).
