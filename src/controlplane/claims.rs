@@ -5,11 +5,11 @@
 //! node got a new certificate (likely with a new key), or when a CA gave an
 //! address to a new node while the old node's certificate is still valid.
 //! The one issued later wins: the older one is superseded, and not trusted
-//! anymore until it expires, also for its other addresses. Certificates
-//! issued in the same second don't supersede each other: there's no order
-//! between them that every node would agree on and that's also right, and
-//! picking one (e.g. by ID) would lock out a node whose renewal happened to
-//! lose, until its old certificate expires.
+//! anymore until it expires (or the newer one does), also for its other
+//! addresses. Certificates issued in the same second don't supersede each
+//! other: there's no order between them that every node would agree on and
+//! that's also right, and picking one (e.g. by ID) would lock out a node
+//! whose renewal happened to lose, until its old certificate expires.
 //!
 //! Pinned certificates come before all others, whatever their issue times:
 //! a pin is a local, explicit decision, and the issue time of an unsigned
@@ -141,10 +141,15 @@ impl Claims {
         self.superseded.retain(|_, s| trusted(&s.by));
     }
 
-    /// Forget what expired by `now` (Unix seconds).
+    /// Forget what expired by `now` (Unix seconds): also what a certificate
+    /// superseded that has expired itself. It may expire first (a
+    /// short-lived renewal of a long-lived certificate), and then nobody
+    /// holds the addresses anymore: the older one counts again, as after a
+    /// reload that ends the newer one's trust (see `recheck`).
     pub fn expire(&mut self, now: u64) {
         self.by_address.retain(|_, claim| now <= claim.not_after);
-        self.superseded.retain(|_, s| now <= s.not_after);
+        self.superseded
+            .retain(|_, s| now <= s.not_after && now <= s.by.not_after);
     }
 
     #[cfg(test)]
@@ -163,6 +168,15 @@ mod tests {
     }
 
     fn cert(ca: &SigningKey, addresses: &[&str], issued_at: u64) -> Certificate {
+        cert_until(ca, addresses, issued_at, issued_at + 1000)
+    }
+
+    fn cert_until(
+        ca: &SigningKey,
+        addresses: &[&str],
+        issued_at: u64,
+        not_after: u64,
+    ) -> Certificate {
         let key = SigningKey::generate();
         Certificate::issue(
             Tbs {
@@ -172,7 +186,7 @@ mod tests {
                 segments: vec![],
                 hostnames: vec![],
                 issued_at,
-                not_after: issued_at + 1000,
+                not_after,
                 public_key: key.public_key().clone(),
             },
             ca,
@@ -249,6 +263,25 @@ mod tests {
         claims.expire(1101);
         assert_eq!(claims.len(), (1, 0));
         claims.expire(1201);
+        assert_eq!(claims.len(), (0, 0));
+    }
+
+    /// A certificate that expires before the one it superseded (e.g. a
+    /// short-lived renewal of a long-lived one) gives the addresses back,
+    /// and the older one is trusted again.
+    #[test]
+    fn a_superseded_certificate_counts_again_once_the_newer_one_expired() {
+        let ca = SigningKey::generate();
+        let mut claims = Claims::default();
+        let none = TrustAnchors::default();
+        let old = cert_until(&ca, &["fd00::1/64"], 100, 5000);
+        let short = cert_until(&ca, &["fd00::1/64"], 200, 300);
+        claims.claim(&old, &none);
+        assert_eq!(claims.claim(&short, &none), [*old.id()]);
+        claims.expire(300);
+        assert!(!claims.allows(&old, &none));
+        claims.expire(301);
+        assert!(claims.allows(&old, &none));
         assert_eq!(claims.len(), (0, 0));
     }
 

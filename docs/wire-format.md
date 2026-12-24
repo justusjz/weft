@@ -763,11 +763,11 @@ Two valid certificates can have an address in common: after a node got a new cer
 renewal, usually with a new key), or when a CA gave an address to a new node while the old
 node's certificate is still valid. A peer then trusts the certificate issued later (by
 `issued_at`), and stops trusting the older one, for all of
-its addresses, until it expires (pinned certificates come first, though, see below): it closes the tunnels with it (sending Close) and rejects
+its addresses, until it expires, or the newer one does (pinned certificates come first, though, see below): it closes the tunnels with it (sending Close) and rejects
 handshakes with it (reason 3). It only stops trusting a certificate once it established a tunnel
 with a newer one: a certificate in a handshake that didn't complete changes nothing. A peer also
 rejects certificates that have one of its own addresses. A certificate that isn't trusted anymore
-after a reload (blocked, or its CA removed) doesn't take addresses either: the older ones count again.
+after a reload (blocked, or its CA removed), or that expired, doesn't take addresses either: the older ones count again.
 
 Each peer only knows the certificates it has seen since it started; nothing about them goes over
 the wire. So a node that never talks to the new certificate keeps using the old one until it
