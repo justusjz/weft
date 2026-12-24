@@ -229,6 +229,10 @@ pub trait Storage {
     fn begin(&mut self) -> Result<Self::Tx<'_>>;
 }
 
+/// A pending enrollment nobody signed in for yet (see
+/// `Transaction::unsigned_pending`): its ID, `ip` and `started`.
+pub type Unsigned = (Vec<u8>, Option<IpAddr>, u64);
+
 /// One transaction of a `Storage` (see the module). The records are keyed
 /// as noted: putting one with a key that's there replaces it. Lists come
 /// in a fixed order (devices by ID), so that the server's answers don't
@@ -341,6 +345,14 @@ pub trait Transaction {
     /// How many pending enrollments are for new devices (`Kind::New`):
     /// all, and those from `ip`'s client (see `client_network`; 0 if None).
     fn count_new_pending(&self, ip: Option<IpAddr>) -> Result<(usize, usize)>;
+    /// The pending enrollments for new devices (`Kind::New`) that nobody
+    /// signed in for yet (`sign_in` is None): ID, `ip`, `started`. Only
+    /// read when there are as many pending enrollments as the server
+    /// allows: it drops one of these for a new one. With the default,
+    /// none, it answers `busy` then.
+    fn unsigned_pending(&self) -> Result<Vec<Unsigned>> {
+        Ok(Vec::new())
+    }
 
     // nonces, by key and nonce
 
@@ -676,6 +688,16 @@ impl Transaction for MemoryTx<'_> {
         })
     }
 
+    fn unsigned_pending(&self) -> Result<Vec<Unsigned>> {
+        self.with(|c| {
+            c.pending
+                .iter()
+                .filter(|(_, p)| matches!(p.kind, Kind::New { .. }) && p.sign_in.is_none())
+                .map(|(id, p)| (id.clone(), p.ip, p.started))
+                .collect()
+        })
+    }
+
     fn nonces(&self, fingerprint: &Fingerprint) -> Result<Vec<Vec<u8>>> {
         self.with(|c| {
             c.nonces
@@ -976,6 +998,21 @@ pub fn conformance<S: Storage>(mut open: impl FnMut() -> S) {
     ] {
         assert_eq!(tx.count_new_pending(v6(ip)).unwrap(), (3, count), "{ip}");
     }
+    // of those, the ones nobody signed in for
+    let mut signed_in = new(&key2, 106, Some(ip));
+    signed_in.sign_in = reauth.sign_in.clone();
+    tx.put_pending(b"p5", &signed_in).unwrap();
+    let mut unsigned = tx.unsigned_pending().unwrap();
+    unsigned.sort();
+    assert_eq!(
+        unsigned,
+        [
+            (b"p1".to_vec(), Some(ip), 100),
+            (b"p2".to_vec(), None, 105),
+            (b"p4".to_vec(), v6("2001:db8:0:1::1"), 105),
+        ]
+    );
+    tx.delete_pending(b"p5").unwrap();
     assert!(tx.has_pending(&key2).unwrap());
     tx.delete_pending_of(&key1).unwrap();
     assert!(!tx.has_pending(&key1).unwrap());

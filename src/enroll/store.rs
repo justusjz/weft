@@ -20,6 +20,7 @@ use zeroize::Zeroizing;
 
 pub use crate::weft_enroll::storage::{
     Device, Holder, KeyUse, Kind, Pending, Result, SignIn, Storage, StoreError, Transaction,
+    Unsigned,
 };
 use crate::{
     controlplane::{
@@ -1058,6 +1059,27 @@ impl Transaction for Tx<'_> {
             )?,
         };
         Ok((all as usize, from))
+    }
+
+    /// Pending enrollments of new devices nobody signed in for yet: ID,
+    /// where from, when started.
+    fn unsigned_pending(&self) -> Result<Vec<Unsigned>> {
+        let mut statement = self.0.prepare(
+            "SELECT id, ip, started FROM pending WHERE device IS NULL AND sign_in_user IS NULL",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                uint(row, 2)?,
+            ))
+        })?;
+        let mut pending = Vec::new();
+        for row in rows {
+            let (id, ip, started) = row?;
+            pending.push((id, ip.and_then(|ip| ip.parse().ok()), started));
+        }
+        Ok(pending)
     }
 
     /// Forget pending enrollments started before `started`, and nonces

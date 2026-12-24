@@ -45,8 +45,10 @@ const NONCE_LIFETIME: u64 = 2 * MAX_CLOCK_SKEW;
 /// How long a pending enrollment lasts.
 const PENDING_LIFETIME: u64 = 30 * 60;
 /// Pending enrollments of new devices at most (Enroll needs no account,
-/// only a fresh key), and from one client (see `client_network`): beyond,
-/// the answer is `busy`.
+/// only a fresh key), and from one client (see `client_network`). Beyond
+/// the latter, the answer is `busy`; beyond the former, one that nobody
+/// signed in for makes room (see `Op::make_room`), so that whoever fills
+/// the table doesn't keep everyone else out.
 const MAX_PENDING: usize = 4096;
 const MAX_PENDING_PER_IP: usize = 64;
 /// Nonces remembered per key at most (within `NONCE_LIFETIME`): beyond,
@@ -350,6 +352,17 @@ pub struct Grant {
 pub fn client_network(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V6(v6) => Ipv6Addr::from_bits(v6.to_bits() & (u128::MAX << 64)).into(),
+        v4 => v4,
+    }
+}
+
+/// Whose pending enrollments are counted together when one has to make
+/// room (see `Op::make_room`): an IPv4 address's, or those of the /48
+/// network of an IPv6 one. That's wider than `client_network`: a site
+/// often has a /48, and then 65536 clients to fill the table from.
+fn pending_origin(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => Ipv6Addr::from_bits(v6.to_bits() & (u128::MAX << 80)).into(),
         v4 => v4,
     }
 }
@@ -1478,7 +1491,9 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         self.tx.delete_pending_of(&request.key)?;
         // anyone can start one: so many at once, and from one address
         let (new, from_ip) = self.tx.count_new_pending(ctx.ip)?;
-        if (ctx.ip.is_some() && from_ip >= MAX_PENDING_PER_IP) || new >= MAX_PENDING {
+        if (ctx.ip.is_some() && from_ip >= MAX_PENDING_PER_IP)
+            || (new >= MAX_PENDING && !self.make_room(ctx.ip)?)
+        {
             limited!(
                 log::Level::Warn,
                 ip:? = ctx.ip;
@@ -1503,6 +1518,39 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
             enrollment: id,
             url: Some(url),
         })
+    }
+
+    /// Drop a pending enrollment of a new device that nobody signed in for
+    /// yet, for one from `ip`: the oldest of whoever has the most (see
+    /// `pending_origin`), so someone who fills the table loses their own,
+    /// and a few clients can't push out what others started. False if
+    /// there's none: then users signed in for all of them.
+    fn make_room(&mut self, ip: Option<IpAddr>) -> Result<bool> {
+        let unsigned = self.tx.unsigned_pending()?;
+        // per origin: how many, and its oldest (when started, and which)
+        let mut count = HashMap::new();
+        let mut oldest = HashMap::new();
+        for (id, from, started) in &unsigned {
+            let origin = from.map(pending_origin);
+            *count.entry(origin).or_insert(0) += 1;
+            let entry = (*started, id.as_slice());
+            let oldest = oldest.entry(origin).or_insert(entry);
+            *oldest = entry.min(*oldest);
+        }
+        let ours = ip.map(pending_origin);
+        let most = oldest
+            .iter()
+            .max_by_key(|&(origin, oldest)| {
+                (count[origin], *origin == ours, std::cmp::Reverse(*oldest))
+            })
+            .map(|(_, &(_, id))| id.to_vec());
+        match most {
+            Some(id) => {
+                self.tx.delete_pending(&id)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     fn sign_in_url(&self, enrollment: &[u8]) -> String {
@@ -4517,6 +4565,85 @@ mod tests {
             ),
             Answer::Pending { .. }
         ));
+    }
+
+    /// A few clients that fill the table of pending enrollments don't
+    /// keep others out: a new one takes the place of one of theirs, not
+    /// of someone's with fewer, or of one a user signed in for.
+    #[test]
+    fn full_pending_enrollments_make_room() {
+        let (mut server, _) = server();
+        let filler = SigningKey::generate().public_key().clone();
+        let pending = |ip: &str, started| Pending {
+            kind: Kind::New {
+                name: "laptop".into(),
+                platform: "linux".into(),
+            },
+            key: filler.clone(),
+            started,
+            ip: Some(ip.parse().unwrap()),
+            sign_in: None,
+            tries: 0,
+        };
+        let theirs = MAX_PENDING - 2;
+        server.with_tx(|tx| {
+            for i in 0..theirs {
+                let ip = format!("198.51.100.{}", i / MAX_PENDING_PER_IP);
+                tx.put_pending(
+                    format!("their {i}").as_bytes(),
+                    &pending(&ip, 100 + i as u64),
+                )?;
+            }
+            // older than all of theirs
+            tx.put_pending(b"someone's", &pending("203.0.113.1", 50))?;
+            let mut signed_in = pending("198.51.100.0", 10);
+            signed_in.sign_in = Some(SignIn {
+                user: user("alice"),
+                code: "ABCDEF".into(),
+                expires: 1000,
+            });
+            tx.put_pending(b"signed in", &signed_in)
+        });
+        let from = |server: &mut TestServer, ip: &str| {
+            let ctx = Context {
+                now: 5000,
+                ip: Some(ip.parse().unwrap()),
+            };
+            let key = SigningKey::generate();
+            let request = Request::new(URL, 5000, key.public_key(), enroll_body()).sign(&key, None);
+            Answer::decode(&server.handle(&request, &ctx)).unwrap()
+        };
+        let answer = from(&mut server, "203.0.113.2");
+        assert!(matches!(answer, Answer::Pending { .. }), "{answer:?}");
+        // whoever has as many as one client may gets nothing more
+        let answer = from(&mut server, "198.51.100.1");
+        assert!(
+            matches!(
+                answer,
+                Answer::Error {
+                    error: ErrorCode::Busy,
+                    ..
+                }
+            ),
+            "{answer:?}"
+        );
+        server.with_tx(|tx| {
+            assert_eq!(tx.pending_ids()?.len(), MAX_PENDING);
+            assert!(tx.pending(b"someone's")?.is_some());
+            assert!(tx.pending(b"signed in")?.is_some());
+            // the oldest of the first with the most
+            assert!(tx.pending(b"their 0")?.is_none());
+            assert!(tx.pending(b"their 1")?.is_some());
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn pending_enrollments_are_counted_per_site() {
+        let origin = |ip: &str| pending_origin(ip.parse().unwrap()).to_string();
+        assert_eq!(origin("192.0.2.7"), "192.0.2.7");
+        assert_eq!(origin("::ffff:192.0.2.7"), "192.0.2.7");
+        assert_eq!(origin("2001:db8:1:2:3:4:5:6"), "2001:db8:1::");
     }
 
     /// Dec 18 review: a pending enrollment's key (anyone can make one) can

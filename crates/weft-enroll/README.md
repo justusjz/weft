@@ -54,7 +54,8 @@ replicas) work together: give each worker its own.
   body to `Server::handle`, with the time and the client's IP address in a `Context`, and answer
   with status 200, `Content-Type: application/cbor` and what it returns, errors included. Read at
   most `message::MAX_REQUEST` bytes of the body. The IP address limits pending enrollments per
-  address; behind a reverse proxy, take it from the proxy's header.
+  address, and says whose makes room once there are too many; behind a reverse proxy, take it
+  from the proxy's header.
 - `GET <url>/sign-in/<enrollment, in hex>`: the page where a user signs in for a pending
   enrollment (see "Signing In" in docs/enrollment.md). `Server::pending_info` says what's being
   enrolled (and whether it's a device whose user signs in again); after signing the user in, call

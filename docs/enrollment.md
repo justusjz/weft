@@ -556,7 +556,12 @@ also uses locally, e.g. its LAN's.
 
    The device stores the key, the bundle and the server's URL, and starts its node.
 
-A pending enrollment expires after 30 minutes (error `expired` after that).
+A pending enrollment expires after 30 minutes (error `expired` after that). Anyone can start
+one, so a server limits how many it keeps: the reference server keeps 64 per client (an IPv4
+address, or an IPv6 /64) and answers `busy` beyond, and 4096 in all. When those are reached, a new
+one takes the place of one nobody signed in for yet, the oldest of whoever has the most (per IPv4
+address or IPv6 /48): a few clients that fill the table lose their own enrollments, and don't
+keep others from enrolling. From enough addresses, someone still can.
 
 The key that started an enrollment is the only one that can complete it: a hand-back code is
 worthless without it.
