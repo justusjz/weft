@@ -112,6 +112,9 @@ fn shown(id: &str) -> String {
 /// Serve until told to stop, by a signal or `stopped`.
 fn serve(stopped: Option<crossbeam_channel::Receiver<()>>) -> io::Result<()> {
     logging::init();
+    // a joining network's key is made here, and an imported configuration
+    // may have one: none of it in a core dump (a panic aborts)
+    crate::sys::memory::no_dumps()?;
     // before any thread starts
     let mut signals = match stopped {
         Some(_) => None,

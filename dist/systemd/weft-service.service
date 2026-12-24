@@ -24,6 +24,8 @@ RuntimeDirectory=weft-service
 RuntimeDirectoryMode=0755
 StateDirectory=weft
 StateDirectoryMode=0700
+# a joining network's key passes through it (it also says so itself)
+LimitCORE=0
 
 DevicePolicy=closed
 PrivateDevices=yes

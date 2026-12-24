@@ -69,7 +69,9 @@ fn fill(network: &mut Network, named: bool, no_resolver: Option<String>) -> io::
     config.set_system_dns(no_resolver);
     config.no_default_route = crate::sys::default_route::check().err();
     config.finish_renewal();
-    config.read_files(files::read_secret)?;
+    // not the keys: any user asks for this, every few seconds, and
+    // showing a network takes none
+    config.read_without_secrets(files::read_secret)?;
     match &mut network.enrollment {
         Some(enrollment) => {
             enrollment.machine = config.machine;
@@ -78,7 +80,7 @@ fn fill(network: &mut Network, named: bool, no_resolver: Option<String>) -> io::
             enrollment.zones = std::mem::take(&mut config.offered_zones);
         }
         None => {
-            let device = instance::inspect(&config)?;
+            let device = instance::describe(&config)?;
             network.device = device.name;
             network.addresses = device.addresses.iter().map(ToString::to_string).collect();
         }

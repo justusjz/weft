@@ -1090,6 +1090,27 @@ impl Config {
     /// them.
     pub fn read_files(
         &mut self,
+        read: impl FnMut(&Path) -> io::Result<Zeroizing<String>>,
+    ) -> io::Result<()> {
+        self.read_with(true, read)
+    }
+
+    /// What `read_files` makes of an enrollment (the network's routes,
+    /// rules and what it offers), without reading a key or PSK: for who
+    /// only shows the network (the desktop service, asked by any user,
+    /// again and again), and has no business holding its keys. The
+    /// certificate and CAs of a configuration without enrollment stay
+    /// files, and `enrolled` stays empty: no node starts from this.
+    pub fn read_without_secrets(
+        &mut self,
+        read: impl FnMut(&Path) -> io::Result<Zeroizing<String>>,
+    ) -> io::Result<()> {
+        self.read_with(false, read)
+    }
+
+    fn read_with(
+        &mut self,
+        secrets: bool,
         mut read: impl FnMut(&Path) -> io::Result<Zeroizing<String>>,
     ) -> io::Result<()> {
         // the network's are left out instead (see `add_bundle_routes`)
@@ -1102,7 +1123,10 @@ impl Config {
             )));
         }
         if let Some(dir) = self.enrollment.clone() {
-            self.apply_enrollment(&dir, &mut read)?;
+            self.apply_enrollment(&dir, secrets, &mut read)?;
+        }
+        if !secrets {
+            return Ok(());
         }
         let sources = self
             .certificate
@@ -1172,6 +1196,7 @@ impl Config {
     fn apply_enrollment(
         &mut self,
         dir: &Path,
+        secrets: bool,
         read: &mut impl FnMut(&Path) -> io::Result<Zeroizing<String>>,
     ) -> io::Result<()> {
         use crate::enroll::{message::hex, state};
@@ -1190,23 +1215,9 @@ impl Config {
                 dir.display()
             )));
         };
-        let key = optional(read(&dir.join(state::KEY)))?;
-        let new_key = optional(read(&dir.join(state::NEW_KEY)))?;
-        // the key the certificate is for; the other one is a renewal's
-        let certified = &network.certificate.tbs().public_key;
-        let is_certified = |text: &Zeroizing<String>| {
-            crate::node::files::decode_key(crate::node::files::LABEL_PRIVATE_KEY, text)
-                .is_ok_and(|k| k.public_key() == certified)
-        };
-        let (key, new_key) = match (key, new_key) {
-            (Some(key), new_key) if is_certified(&key) => (key, new_key),
-            (_, Some(new_key)) if is_certified(&new_key) => (new_key, None),
-            _ => {
-                return Err(invalid(format!(
-                    "{}: the bundle's certificate isn't for the stored key",
-                    dir.display()
-                )));
-            }
+        let keys = match secrets {
+            true => Some(Self::enrolled_keys(dir, &network, read)?),
+            false => None,
         };
         self.ca = network
             .cas
@@ -1267,13 +1278,47 @@ impl Config {
         }
         self.validate_network()
             .map_err(|e| invalid(format!("{}: {e}", bundle_path.display())))?;
-        self.enrolled = Some(Enrolled {
+        self.enrolled = keys.map(|(key, new_key)| Enrolled {
             dir: dir.to_path_buf(),
             bundle,
             key,
             new_key,
         });
         Ok(())
+    }
+
+    /// The enrollment's key, which the certificate of `network` is for, and
+    /// a renewal's new one, not certified yet.
+    fn enrolled_keys(
+        dir: &Path,
+        network: &crate::enroll::message::Network,
+        read: &mut impl FnMut(&Path) -> io::Result<Zeroizing<String>>,
+    ) -> io::Result<(Zeroizing<String>, Option<Zeroizing<String>>)> {
+        use crate::enroll::state;
+        let optional = |result: io::Result<Zeroizing<String>>| match result {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        };
+        let key = optional(read(&dir.join(state::KEY)))?;
+        let new_key = optional(read(&dir.join(state::NEW_KEY)))?;
+        // the key the certificate is for; the other one is a renewal's
+        let certified = &network.certificate.tbs().public_key;
+        let is_certified = |text: &Zeroizing<String>| {
+            crate::node::files::decode_key(crate::node::files::LABEL_PRIVATE_KEY, text)
+                .is_ok_and(|k| k.public_key() == certified)
+        };
+        match (key, new_key) {
+            (Some(key), new_key) if is_certified(&key) => Ok((key, new_key)),
+            (_, Some(new_key)) if is_certified(&new_key) => Ok((new_key, None)),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{}: the bundle's certificate isn't for the stored key",
+                    dir.display()
+                ),
+            )),
+        }
     }
 
     /// Add the bundle's routes the user accepted to our own, which win

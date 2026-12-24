@@ -90,7 +90,23 @@ pub struct Interface {
 /// PSKs), and say what its TUN device needs.
 pub fn inspect(config: &Config) -> io::Result<Interface> {
     let identity = load_identity(config)?;
-    let tbs = identity.certificate.tbs();
+    interface(config, &identity.certificate)
+}
+
+/// What `inspect` says, for a configuration without enrollment, with the
+/// certificate checked against the CAs but no key or PSK read: for the
+/// desktop service, which shows the network to every user who asks, and
+/// shouldn't hold its key for that. That the key is the certificate's
+/// shows when the network connects.
+pub fn describe(config: &Config) -> io::Result<Interface> {
+    interface(config, &super::load_certificate(config)?)
+}
+
+fn interface(
+    config: &Config,
+    certificate: &crate::controlplane::cert::Certificate,
+) -> io::Result<Interface> {
+    let tbs = certificate.tbs();
     let mut routes: Vec<Prefix> = Vec::new();
     let networks = tbs.addresses.iter().map(|a| a.network());
     for route in networks.chain(config.routes.iter().map(|r| r.prefix)) {
@@ -1448,6 +1464,13 @@ mod tests {
         let mut broken = config(&ca_key, &ca, 2, "");
         broken.key = other.key;
         assert!(inspect(&broken).is_err());
+        // who only shows the device reads no key (not even a broken one),
+        // but still says if the certificate isn't the CA's
+        broken.key = Some(crate::node::config::Source::File("/nonexistent/key".into()));
+        assert!(inspect(&broken).is_err());
+        assert_eq!(describe(&broken).unwrap().name, "node2");
+        let stranger = SigningKey::generate();
+        assert!(describe(&config(&stranger, &ca, 2, "")).is_err());
     }
 
     /// Two nodes in one process, each with a TUN device handed to it (as

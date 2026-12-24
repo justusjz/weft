@@ -711,6 +711,20 @@ mod tests {
             ["fd00::1".parse::<std::net::Ipv6Addr>().unwrap()]
         );
         assert!(crate::node::instance::inspect(&config).is_ok());
+        // who only shows the network gets the same from the bundle and the
+        // decisions, and reads no key
+        let mut shown = Config::parse(&default_profile()).unwrap();
+        let text = Zeroizing::new(state::encode_bundle(&renewed.bundle));
+        shown
+            .read_without_secrets(|path| match path.file_name().and_then(|n| n.to_str()) {
+                Some(state::BUNDLE) => Ok(text.clone()),
+                Some(state::DECISIONS) => Err(io::ErrorKind::NotFound.into()),
+                _ => panic!("read {}", path.display()),
+            })
+            .unwrap();
+        assert_eq!(shown.lighthouses, config.lighthouses);
+        assert_eq!(shown.offered_routes, config.offered_routes);
+        assert!(shown.enrolled.is_none());
 
         // a removal drops the keys
         let removed = renewed.with_bundle(&bundle(&ca, &new_key, true));

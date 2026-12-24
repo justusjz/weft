@@ -89,7 +89,7 @@ use std::{
 
 use crate::{
     controlplane::{
-        cert::{CertError, TrustAnchors},
+        cert::{CertError, Certificate, TrustAnchors},
         control::{Lighthouses, Relays, Server, Settings, Timers, WebSocketSettings},
         handshake::Identity,
         psk::{Psk, PskConfig},
@@ -134,25 +134,7 @@ fn load_identity(config: &Config) -> io::Result<Identity> {
             )
         }
     };
-    let anchors = config
-        .ca
-        .iter()
-        .map(|source| decode_ca(&source.read()?))
-        .collect::<io::Result<Vec<_>>>()?;
-    let anchors = TrustAnchors::new(anchors)
-        .with_pinned(config.trusted.iter().copied())
-        .with_blocklist(config.blocklist());
-    for entry in config.expired_blocks(now()) {
-        log::warn!(
-            entry = entry.describe();
-            "a blocked certificate or key has expired, and could be removed from the configuration"
-        );
-    }
-    // an unsigned certificate is for our peers to pin, not us
-    match certificate.verify(&anchors, now()) {
-        Ok(_) | Err(CertError::NotPinned) => {}
-        Err(e) => return Err(invalid(format!("our own certificate is not valid: {e:?}"))),
-    }
+    let anchors = verify_own(config, &certificate)?;
     if certificate.tbs().public_key != *key.public_key() {
         return Err(invalid("the key doesn't belong to the certificate"));
     }
@@ -181,6 +163,44 @@ fn load_identity(config: &Config) -> io::Result<Identity> {
             require: config.require_psk(),
         },
     })
+}
+
+/// The certificate of a configuration without enrollment, checked against
+/// its CAs as `load_identity` does, without reading its key or PSKs: for
+/// who only shows whose it is (see `instance::describe`).
+fn load_certificate(config: &Config) -> io::Result<Certificate> {
+    let source = config
+        .certificate
+        .as_ref()
+        .ok_or_else(|| invalid("the configuration has no certificate"))?;
+    let certificate = decode_certificate(&source.read()?)?;
+    verify_own(config, &certificate)?;
+    Ok(certificate)
+}
+
+/// The CAs, pins and blocklist, and whether our own `certificate` is valid
+/// with them.
+fn verify_own(config: &Config, certificate: &Certificate) -> io::Result<TrustAnchors> {
+    let anchors = config
+        .ca
+        .iter()
+        .map(|source| decode_ca(&source.read()?))
+        .collect::<io::Result<Vec<_>>>()?;
+    let anchors = TrustAnchors::new(anchors)
+        .with_pinned(config.trusted.iter().copied())
+        .with_blocklist(config.blocklist());
+    for entry in config.expired_blocks(now()) {
+        log::warn!(
+            entry = entry.describe();
+            "a blocked certificate or key has expired, and could be removed from the configuration"
+        );
+    }
+    // an unsigned certificate is for our peers to pin, not us
+    match certificate.verify(&anchors, now()) {
+        Ok(_) | Err(CertError::NotPinned) => {}
+        Err(e) => return Err(invalid(format!("our own certificate is not valid: {e:?}"))),
+    }
+    Ok(anchors)
 }
 
 /// Warn about routes over part of our overlay networks: they're kept for
