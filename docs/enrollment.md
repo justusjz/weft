@@ -169,7 +169,9 @@ for it (see Answers).
 
 - **`name`** is how the device would like to be called, e.g. the host name; the server decides
   the name in the certificate. **`platform`** is one of `linux`, `macos`, `windows`, `freebsd`,
-  `android` and `ios`, or another lowercase word; servers use it only for display.
+  `android` and `ios`, or another lowercase word; servers use it only for display, and only
+  if they know the word: it's shown to users and admins as something the server says, and anyone
+  can send anything (the reference server makes `other` of everything else).
 - **`code` in Enroll** is the invite's enrollment code; **`code` in Collect** is the hand-back
   code the user typed in (see Signing In).
 - **`machine`** says that whoever enrolls the device agreed to it being a machine (see Machines).

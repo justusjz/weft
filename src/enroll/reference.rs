@@ -1094,17 +1094,27 @@ fn code_page(code: &str, info: &PendingInfo) -> Response {
     let ip = info
         .ip
         .map_or_else(|| "an unknown address".into(), |ip| ip.to_string());
+    // one of the platforms there are clients for, or nothing: the device
+    // says what it runs on, and this sentence is ours
+    let device = match info.platform.as_str() {
+        "linux" => "a <strong>Linux</strong> device",
+        "macos" => "a <strong>Mac</strong>",
+        "windows" => "a <strong>Windows</strong> device",
+        "freebsd" => "a <strong>FreeBSD</strong> device",
+        "android" => "an <strong>Android</strong> device",
+        "ios" => "an <strong>iPhone or iPad</strong>",
+        _ => "a device",
+    };
     page(
         200,
         "Your code",
         &format!(
             "<p>Enter this code on your device:</p><p class=\"code\">{code}</p>\
-             <p><strong>Only enter it if you just started {what} yourself</strong>, on a \
-             <strong>{platform}</strong> device, at {time} from {ip}. If you didn't, close \
+             <p><strong>Only enter it if you just started {what} yourself</strong>, on \
+             {device}, at {time} from {ip}. If you didn't, close \
              this page: someone may be trying to get into the network as you.</p>\
              <p>The code is valid for 10 minutes.</p>",
             code = escape(code),
-            platform = escape(&info.platform),
             time = escape(&files::format_time(info.started)),
             ip = escape(&ip),
         ),

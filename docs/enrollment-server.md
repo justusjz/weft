@@ -167,11 +167,13 @@ weft-server invite
 
 prints the invite without a code, the same for everyone. `weft enroll` with it shows a link; the
 user signs in with the identity provider in a browser, and gets a code on the server's page to type
-into `weft enroll`. The page names the device's platform and address, and the time: so that
+into `weft enroll`. The page names the device's platform (if it's one Weft runs on: the device
+says so itself) and address, and the time: so that
 nobody signs in for someone else's device. The device belongs to the user (in `weft-server
 devices` and the audit log), and gets the user's groups from the provider (only those in
 `groups`). The server names it `<user>-<platform>-<n>`, e.g. `alice-android-2` for
-`alice@example.com` (the first `n` from 1 that no device has): the name the device asks for is
+`alice@example.com` (the first `n` from 1 that no device has; `alice-device-2` if the platform
+isn't one Weft runs on): the name the device asks for is
 left out, since it would end up in the certificate. Devices enrolled with a code get the code's
 name.
 

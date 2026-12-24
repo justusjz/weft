@@ -356,6 +356,20 @@ pub fn client_network(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// What a device says it runs on, if that's a platform there are clients
+/// for, and `other` if not: a device can say anything, and what the
+/// server takes from it is shown to users and admins, and is in the names
+/// of devices that sign in (see `Op::device_name`).
+pub fn known_platform(platform: &str) -> &'static str {
+    const KNOWN: [&str; 6] = ["linux", "macos", "windows", "freebsd", "android", "ios"];
+    KNOWN
+        .into_iter()
+        .find(|known| *known == platform)
+        .unwrap_or(OTHER_PLATFORM)
+}
+
+const OTHER_PLATFORM: &str = "other";
+
 /// Whose pending enrollments are counted together when one has to make
 /// room (see `Op::make_room`): an IPv4 address's, or those of the /48
 /// network of an IPv6 one. That's wider than `client_network`: a site
@@ -766,7 +780,9 @@ where
             };
             Ok(Some(PendingInfo {
                 name,
-                platform,
+                // (devices from before platforms were checked have what
+                // they sent)
+                platform: known_platform(&platform).into(),
                 started: pending.started,
                 ip: pending.ip,
                 reauth_of,
@@ -1392,7 +1408,9 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
                 .take(MAX_NAME)
                 .collect()
         };
-        let (name, platform) = (printable(name), printable(platform));
+        // the platform ends up in names, notices and on the page where
+        // users sign in, as if the server said it: only what's known
+        let (name, platform) = (printable(name), known_platform(platform).to_owned());
         if let Some(code) = code {
             let (stored, grant) = match self.grant(code)? {
                 Some((stored, grant)) if ctx.now <= grant.expires => (stored, grant),
@@ -1607,6 +1625,9 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
             Kind::New { .. } if self.key_use.is_some() => Ok(Answer::error(ErrorCode::Malformed)),
             // the name the device asked for is left out: the server names it
             Kind::New { platform, .. } => {
+                // (started before platforms were checked, it has what the
+                // device sent)
+                let platform = known_platform(&platform).to_owned();
                 let user_id = user.id.clone();
                 let name = self.device_name(&user, &platform)?;
                 // one user can't take all of the network's addresses
@@ -2069,9 +2090,10 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
 
     /// A name for a new device of `user`: `<user>-<platform>-<n>`, with
     /// the user's part from their display name (an email address's local
-    /// part), and the first `n` from 1 no device has. Devices that sign in
-    /// don't choose their names: they'd end up in certificates, and
-    /// another user's device could claim one.
+    /// part), `device` for a platform that isn't known (see
+    /// `known_platform`), and the first `n` from 1 no device has. Devices
+    /// that sign in don't choose their names: they'd end up in
+    /// certificates, and another user's device could claim one.
     fn device_name(&self, user: &User, platform: &str) -> Result<String> {
         fn part(text: &str, fallback: &str) -> String {
             let words: Vec<String> = text
@@ -2089,7 +2111,10 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
             }
         }
         let who = part(user.display.split('@').next().unwrap_or_default(), "user");
-        let platform = part(platform, "device");
+        let platform = match known_platform(platform) {
+            OTHER_PLATFORM => "device",
+            known => known,
+        };
         let taken = self.taken_names(false)?;
         Ok((1..)
             .map(|n| format!("{who}-{platform}-{n}"))
@@ -3260,6 +3285,15 @@ mod tests {
             "alice-smith-android-1"
         );
         assert_eq!(name(&mut server, "@", "\u{202e}"), "user-device-1");
+        // a platform isn't a way to another user's names
+        assert_eq!(
+            name(&mut server, "john@example.com", "smith-android"),
+            "john-device-1"
+        );
+        assert_eq!(
+            name(&mut server, "john@example.com", "Linux"),
+            "john-device-1"
+        );
         assert_eq!(
             name(&mut server, &"a".repeat(100), "linux"),
             format!("{}-linux-1", "a".repeat(24))
@@ -4493,7 +4527,52 @@ mod tests {
         let Kind::New { name, platform } = &pending.unwrap().kind else {
             panic!()
         };
-        assert_eq!((name.as_str(), platform.as_str()), ("laptop[2J", "linux"));
+        assert_eq!((name.as_str(), platform.as_str()), ("laptop[2J", "other"));
+    }
+
+    /// A device says what it runs on, and users read it where they sign
+    /// in, and in notices: the server passes on a platform it knows, and
+    /// no other text. Also from an enrollment stored before it checked.
+    #[test]
+    fn platforms_are_known_ones() {
+        assert_eq!(known_platform("android"), "android");
+        assert_eq!(known_platform("Android"), "other");
+        assert_eq!(known_platform("trusted company"), "other");
+        let (mut server, _) = server();
+        let key = SigningKey::generate();
+        let body = Body::Enroll {
+            name: "laptop".into(),
+            platform: "trusted company".into(),
+            code: None,
+            machine: false,
+        };
+        let Answer::Pending { enrollment, .. } = send(&mut server, &key, None, body, 100) else {
+            panic!()
+        };
+        let info = server.pending_info(&enrollment, 101).unwrap().unwrap();
+        assert_eq!(info.platform, "other");
+        server.with_tx(|tx| {
+            let mut pending = tx.pending(&enrollment)?.unwrap();
+            pending.kind = Kind::New {
+                name: "laptop".into(),
+                platform: "trusted company".into(),
+            };
+            tx.put_pending(&enrollment, &pending)
+        });
+        let info = server.pending_info(&enrollment, 102).unwrap().unwrap();
+        assert_eq!(info.platform, "other");
+        let code = server.signed_in(&enrollment, user("alice"), 103).unwrap();
+        let collect = Body::Collect {
+            enrollment,
+            code: Some(code),
+        };
+        let Answer::Ok { bundle } = send(&mut server, &key, None, collect, 104) else {
+            panic!()
+        };
+        let bundle = SignedBundle::decode(&bundle).unwrap();
+        let network = bundle.bundle().network.as_ref().unwrap();
+        assert_eq!(network.certificate.tbs().name, "alice-device-1");
+        assert_eq!(server.devices().unwrap()[0].platform, "other");
     }
 
     /// Dec 14 review #5: anyone can start enrollments, but not unboundedly
