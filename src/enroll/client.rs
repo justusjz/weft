@@ -175,6 +175,12 @@ impl<T: Transport> Client<T> {
         }
     }
 
+    /// Seconds the server's clock is ahead of ours, as far as its answers
+    /// said so (see `offset`).
+    pub fn offset(&self) -> i64 {
+        self.offset
+    }
+
     /// What the first certificate's networks may be.
     fn networks(&self) -> Networks<'static> {
         if self.public_networks {

@@ -210,8 +210,19 @@ pub struct Agent {
     new_key: Option<SigningKey>,
     bundle: SignedBundle,
     /// When to poll next, and to renew (Unix seconds, with random delay).
+    /// By our clock; the renewal for when the server's says it's time (see
+    /// `offset`).
     poll_at: u64,
     renew_at: u64,
+    /// Seconds the server's clock is ahead of ours, as the client learned
+    /// (see `Client::offset`). The server says when to renew, by its
+    /// clock, and refuses earlier renewals: with a clock ahead of it we'd
+    /// make a new key too soon, and then ask for nothing but its
+    /// certificate (see `step`), so no new configuration either.
+    offset: i64,
+    /// The server answered since we started, so `offset` is what it is,
+    /// and not just unknown yet.
+    answered: bool,
     /// After an error: seconds until the next try, doubled each time.
     retry: Option<u64>,
     /// Notices up to this ID were shown.
@@ -287,6 +298,8 @@ impl Agent {
             bundle: enrolled.bundle.clone(),
             poll_at: 0,
             renew_at: 0,
+            offset: 0,
+            answered: false,
             retry: None,
             shown: enrolled
                 .bundle
@@ -335,7 +348,17 @@ impl Agent {
         });
         let issued_at = self.bundle.bundle().issued_at;
         let spread = renew_spread(renew_after, issued_at, now, interval, lifetime);
-        self.renew_at = renew_after.saturating_add(jitter(spread));
+        self.renew_at = renew_after
+            .saturating_add(jitter(spread))
+            .saturating_add_signed(self.offset.saturating_neg());
+    }
+
+    /// The server's clock is `offset` seconds ahead of ours (see
+    /// `offset`): the renewal moves with it.
+    fn set_offset(&mut self, offset: i64) {
+        let moved = self.offset.saturating_sub(offset);
+        self.renew_at = self.renew_at.saturating_add_signed(moved);
+        self.offset = offset;
     }
 
     fn device(&self) -> Device<'_> {
@@ -602,7 +625,11 @@ impl Agent {
         // would then count as a stolen key and remove the device; the
         // renewal again gets the new certificate, or the same answer as
         // before if the server didn't renew.
-        let result = if self.new_key.is_some() || (now >= self.renew_at && !self.reauth) {
+        //
+        // A renewal starts once the server answered something: until then
+        // we don't know how far its clock is from ours, and a poll tells.
+        let renew = now >= self.renew_at && !self.reauth && self.answered;
+        let result = if self.new_key.is_some() || renew {
             if self.new_key.is_none() {
                 let algorithm = self.key.public_key().algorithm();
                 let key = SigningKey::generate_for(algorithm).expect("a known algorithm");
@@ -617,6 +644,8 @@ impl Agent {
         } else {
             client.poll(&self.device(), now)
         };
+        self.answered |= !matches!(result, Err(Error::Transport(_) | Error::Malformed));
+        self.set_offset(client.offset());
         match result {
             Ok(Update::Unchanged) => {
                 self.retry = None;
@@ -892,6 +921,43 @@ mod tests {
         );
     }
 
+    /// A device whose clock is ahead of the server's renews when the
+    /// server says it's time, not hours before: the server would refuse,
+    /// and the device, with a new key that waits for its certificate,
+    /// would ask for nothing else until then, new configuration included.
+    #[test]
+    fn renews_by_the_servers_clock() {
+        let start = 1_000_000;
+        let (shared, invite) = setup(start);
+        let enrolled = enroll(&shared, &invite, start);
+        let renew_after = enrolled
+            .bundle
+            .bundle()
+            .network
+            .as_ref()
+            .unwrap()
+            .renew_after;
+        // three hours ahead: more than the renewal's random delay
+        let ahead = 3 * 3600;
+        let mut state = Agent::new_at(&enrolled, start + ahead).unwrap();
+        let mut client = Client::new(Direct(shared.clone()));
+        let mut store = Memory::default();
+        let mut started = None;
+        for server_now in (start..start + 86400).step_by(60) {
+            shared.borrow_mut().1 = server_now;
+            let now = server_now + ahead;
+            assert!(state.step(&mut client, &mut &mut store, now).unwrap());
+            if started.is_none() && !store.new_keys.is_empty() {
+                started = Some(server_now);
+            }
+        }
+        assert_eq!(client.offset(), -(ahead as i64));
+        assert!(started.unwrap() >= renew_after);
+        // and it did
+        assert_eq!(Some(state.key.public_key()), store.new_keys.last());
+        assert!(state.new_key.is_none());
+    }
+
     /// Dec 18 review: someone who intercepts TLS during a renewal passes
     /// the Renew on (the server renews) and replaces the answer with a
     /// "reauth". The device must not fall back to its old key, which the
@@ -977,14 +1043,19 @@ mod tests {
         let (shared, invite) = setup(start);
         let enrolled = enroll(&shared, &invite, start);
         let mut state = Agent::new_at(&enrolled, start).unwrap();
-        struct Down(u32);
+        // (after the first poll: a renewal waits for an answer, which
+        // tells how the server's clock goes)
+        struct Down(u32, Direct);
         impl Transport for &mut Down {
-            fn post(&mut self, _: &str, _: &[u8]) -> Result<Vec<u8>, String> {
+            fn post(&mut self, url: &str, body: &[u8]) -> Result<Vec<u8>, String> {
                 self.0 += 1;
+                if self.0 == 1 {
+                    return self.1.post(url, body);
+                }
                 Err("down".into())
             }
         }
-        let mut down = Down(0);
+        let mut down = Down(0, Direct(shared.clone()));
         let mut client = Client::new(&mut down);
         let mut store = Memory::default();
         for now in (start..start + 4 * 86400).step_by(60) {

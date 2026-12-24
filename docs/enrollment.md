@@ -623,6 +623,11 @@ in wire-format.md).
    the device's clock may be behind the server's), the device generates a new key pair
    and **stores it** (next to the current
    key, which it keeps), then sends Renew with the new public key, signed with both keys.
+   `renew_after` is by the server's clock: a device that knows how far its own is from it (a
+   `time` error said so) renews by the server's, and one that just started asks for its
+   configuration first, to find out. Until its renewal is answered, a device asks for nothing else (see
+   below), so one that starts hours early, by a clock that's ahead, gets no new configuration
+   in that time.
 2. The server checks that the device isn't removed, that `key` is its current key, that it's
    time (`renew_after` of the current certificate, less the 5 minutes of clock difference
    allowed; otherwise the answer is `busy`, with `retry_after` until then), and, for devices
