@@ -414,8 +414,11 @@ fn seccomp(log_only: bool, tcp: bool) -> io::Result<()> {
 /// the result, and the socket options the HTTP client, the WebSocket thread
 /// and the gateway proxy set. Only IPv4 and IPv6 sockets, for TCP, UDP and
 /// pings: the node is still root to whoever listens on a Unix socket, and
-/// `connect` can't be limited by address. (The Unix sockets it has are
-/// connected stream sockets, or listen: none can be connected elsewhere.)
+/// `connect` can't be limited by address, nor can `sendto`. (The Unix
+/// sockets it has are connected stream sockets, or listen: none can be
+/// connected elsewhere, or send to an address. A datagram socket could,
+/// even one of a pair, which is why the doorbells aren't: see
+/// `dataplane::stream`.)
 fn tcp_rules(
     rules: &mut BTreeMap<i64, Vec<SeccompRule>>,
     sockopt: impl Fn(libc::c_int, libc::c_int) -> SeccompRule,
@@ -755,12 +758,17 @@ mod tests {
         use std::net::{TcpListener, TcpStream};
 
         use crate::{dataplane::stream::Doorbell, sys::stream as sys_stream};
-        if std::env::var_os(CHILD).is_none() {
+        let Some(dir) = std::env::var_os(CHILD) else {
             return;
-        }
+        };
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let doorbell = Doorbell::new().unwrap();
+        // what trusts root by its user ID, with datagrams (e.g.
+        // wpa_supplicant's control socket)
+        let path = PathBuf::from(dir).join("datagrams");
+        let trusting = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+        trusting.set_nonblocking(true).unwrap();
         let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         enter(false, false, true, true).unwrap();
         let timeout = std::time::Duration::from_secs(5);
@@ -789,6 +797,13 @@ mod tests {
         sys_stream::wait(&mut entries, timeout).unwrap();
         assert!(sys_stream::readable(&entries[0]));
         doorbell.awake();
+        // and reaches no other Unix socket: `sendto` and `connect` are
+        // allowed, so it's on the socket's kind
+        let bell = socket2::SockRef::from(doorbell.socket());
+        let addr = socket2::SockAddr::unix(&path).unwrap();
+        bell.send_to(b"as root", &addr).unwrap_err();
+        bell.connect(&addr).unwrap_err();
+        assert!(trusting.recv(&mut [0; 8]).is_err());
         eprintln!("checks passed");
         // binding a socket is outside the allowlist: killed
         let _ = std::net::UdpSocket::bind("127.0.0.1:0");

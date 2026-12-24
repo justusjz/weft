@@ -21,9 +21,13 @@
 //! A sender pushes its output, then rings the doorbell if the thread
 //! sleeps. A `SeqCst` fence on both sides makes sure that at least one of
 //! them sees the other (as in `util::work_queue`). The doorbell is a pair
-//! of connected Unix datagram sockets, which the thread waits for with its
+//! of connected Unix stream sockets, which the thread waits for with its
 //! other sockets; it only costs a system call when the thread actually
-//! sleeps. Not UDP over loopback: a firewall that blocks UDP may block that
+//! sleeps. Not datagram sockets: a pair of those is connected too, but
+//! `sendto` with an address (or another `connect`) still reaches any Unix
+//! datagram socket by its path, as root in the sandbox (see
+//! `node::sandbox`), which a connected stream socket can't. Not UDP over
+//! loopback: a firewall that blocks UDP may block that
 //! too, and such networks are where WebSocket connections are used.
 //! On Windows, which has no such pairs that `WSAPoll` takes, it is a
 //! loopback UDP socket connected to itself, as the stop event's socket
@@ -81,7 +85,7 @@ impl CommandSender {
 }
 
 #[cfg(unix)]
-type BellSocket = std::os::unix::net::UnixDatagram;
+type BellSocket = std::os::unix::net::UnixStream;
 #[cfg(not(unix))]
 type BellSocket = std::net::UdpSocket;
 
@@ -127,7 +131,15 @@ impl Doorbell {
     pub fn awake(&self) {
         self.sleeping.store(false, Ordering::Relaxed);
         let mut buf = [0u8; 8];
-        while self.socket.recv(&mut buf).is_ok() {}
+        while self.rung(&mut buf).is_ok_and(|n| n > 0) {}
+    }
+
+    /// What's in the socket.
+    fn rung(&self, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(unix)]
+        return io::Read::read(&mut &self.socket, buf);
+        #[cfg(not(unix))]
+        return self.socket.recv(buf);
     }
 
     /// Wake the thread if it sleeps. Never blocks: if the socket's buffer
@@ -135,6 +147,9 @@ impl Doorbell {
     pub fn ring(&self) {
         fence(Ordering::SeqCst);
         if self.sleeping.load(Ordering::Relaxed) && self.sleeping.swap(false, Ordering::Relaxed) {
+            #[cfg(unix)]
+            let _ = io::Write::write(&mut &self.ring, &[0]);
+            #[cfg(not(unix))]
             let _ = self.ring.send(&[0]);
         }
     }
@@ -274,16 +289,16 @@ mod tests {
         let doorbell = Doorbell::new().unwrap();
         let mut buf = [0u8; 8];
         doorbell.ring();
-        assert!(doorbell.socket().recv(&mut buf).is_err());
+        assert!(doorbell.rung(&mut buf).is_err());
         doorbell.sleep();
         doorbell.ring();
         // once per sleep
         doorbell.ring();
-        assert_eq!(doorbell.socket().recv(&mut buf).unwrap(), 1);
-        assert!(doorbell.socket().recv(&mut buf).is_err());
+        assert_eq!(doorbell.rung(&mut buf).unwrap(), 1);
+        assert!(doorbell.rung(&mut buf).is_err());
         doorbell.sleep();
         doorbell.ring();
         doorbell.awake();
-        assert!(doorbell.socket().recv(&mut buf).is_err());
+        assert!(doorbell.rung(&mut buf).is_err());
     }
 }
