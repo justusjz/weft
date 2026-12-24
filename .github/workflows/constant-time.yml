@@ -39,9 +39,15 @@ permissions:
   contents: read
 
 jobs:
+  # on both architectures the Linux binary is built for: what is checked is
+  # the compiler's output, and arm64 only has the portable code
   memcheck:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

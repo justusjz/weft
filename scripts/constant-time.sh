@@ -11,7 +11,9 @@ set -eu
 export WEFT_VALGRIND=1
 # a target directory of its own, so that normal builds aren't rebuilt
 export CARGO_TARGET_DIR=target/valgrind
-export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="valgrind --error-exitcode=1 --exit-on-first-error=yes --track-origins=yes"
+# cargo's runner for this machine's target: CARGO_TARGET_<TRIPLE>_RUNNER
+host=$(rustc -vV | sed -n 's/^host: //p' | tr 'a-z-' 'A-Z_')
+export "CARGO_TARGET_${host}_RUNNER=valgrind --error-exitcode=1 --exit-on-first-error=yes --track-origins=yes"
 check() {
     cargo test --release --locked --lib "$1" -- --exact --test-threads=1
 }
