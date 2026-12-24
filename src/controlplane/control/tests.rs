@@ -1964,6 +1964,48 @@ fn members_that_stop_reporting_are_forgotten() {
     assert!(members(&sim, 1).is_empty());
 }
 
+/// A lighthouse that lists made-up members can't keep the others' out of a
+/// segment: it keeps about its share of the room, and never the place of a
+/// member whose certificate we know.
+#[test]
+fn one_lighthouse_cant_fill_a_segment() {
+    let mut sim = segment_net("friends", "friends");
+    sim.advance(Duration::from_secs(11));
+    // a tunnel to B: its certificate lists the segment
+    let announce = udp_v4(Ipv4Addr::new(10, 42, 0, 2), LOCALSEND, 53317, b"hello");
+    sim.send_packet(1, announce);
+    sim.advance(Duration::from_secs(1));
+    assert_eq!(sim.tunnels(1, 2), 1);
+    let b = sim.nodes[2].overlay;
+    let now = sim.now;
+    let [liar, honest]: [Ipv6Addr; 2] = ["fd00::98", "fd00::99"].map(|a| a.parse().unwrap());
+    let made_up = |n: u16| -> Vec<Ipv6Addr> {
+        let member = |i| Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, n, i);
+        (0..32).map(member).collect()
+    };
+    let real: Vec<Ipv6Addr> = made_up(1)[..20].to_vec();
+    let listed = |sim: &Sim| {
+        let members = members(sim, 1);
+        assert!(members.contains(&b));
+        real.iter().filter(|r| members.contains(r)).count()
+    };
+    let control = &mut sim.nodes[1].control;
+    // the liar is first, and takes all the room there is
+    control.segment_answer(liar, "friends".into(), made_up(2), now);
+    assert_eq!(members(&sim, 1).len(), 31);
+    assert_eq!(listed(&sim), 0);
+    // the other lighthouse's members get half of it
+    let control = &mut sim.nodes[1].control;
+    control.segment_answer(honest, "friends".into(), real.clone(), now);
+    assert_eq!(members(&sim, 1).len(), 31);
+    assert_eq!(listed(&sim), 15);
+    // and keep it, whatever the liar lists next
+    let control = &mut sim.nodes[1].control;
+    control.segment_answer(liar, "friends".into(), made_up(3), now);
+    control.segment_answer(liar, "friends".into(), real.clone(), now);
+    assert_eq!(listed(&sim), 15);
+}
+
 #[test]
 fn lighthouse_publishes_the_hostnames_of_who_reports() {
     let mut sim = lighthouse_net(|i, spec| {

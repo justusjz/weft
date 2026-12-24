@@ -4162,7 +4162,7 @@ impl<'n, 'a> Control<'n, 'a> {
                 self.answer_segment_query(from, segment, now);
             }
             Message::SegmentAnswer { segment, members } if self.is_lighthouse(from) => {
-                self.segment_answer(segment, members, now);
+                self.segment_answer(from, segment, members, now);
             }
             Message::ReportAck { addr } if self.is_lighthouse(from) => {
                 self.report_acks.insert(from, ReportAck { at: now, addr });

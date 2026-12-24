@@ -1539,9 +1539,16 @@ multicast packet to 31 copies per segment.
 
 The node merges the answers of all its lighthouses: a node that one lighthouse lists is a member
 until no lighthouse listed it for three Report intervals. It keeps at most 31 members per
-segment; members it already has keep their place. A lighthouse that lists wrong members can make
-the node build tunnels to them (as a wrong Answer can), but can't make it send them anything
-unless their certificates list the segment.
+segment. When they are that many, another one that a lighthouse lists takes the place of a member
+the node has a tunnel to whose certificate doesn't list the segment, or else of a member of the
+lighthouse with the most members in the segment, if those are at least two more than the listing
+lighthouse's own. For this, a member the node has a tunnel to whose certificate lists the segment
+counts for no lighthouse, and is never replaced; one that several lighthouses list counts for the
+one of them with the fewest. So the room in a segment that certificates don't settle is shared
+evenly among the lighthouses: one that lists nodes nobody else knows can't keep out the members
+the others list, and loses the places it took as the tunnels to the real members come up. A
+lighthouse that lists wrong members can make the node build tunnels to them (as a wrong Answer
+can), but can't make it send them anything unless their certificates list the segment.
 
 ## Relays
 

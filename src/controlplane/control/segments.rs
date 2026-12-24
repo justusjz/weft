@@ -3,7 +3,7 @@
 //! and as a lighthouse, who is in which segment.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     net::Ipv6Addr,
     time::{Duration, Instant},
 };
@@ -19,13 +19,25 @@ use super::{Control, REPORTS_UNTIL_EXPIRY};
 /// often.
 const OVERFLOW_WARNING_INTERVAL: Duration = Duration::from_secs(600);
 
-/// One of our segments: what it forwards, and its other members with when
-/// a lighthouse last listed them.
+/// One of our segments: what it forwards, and its other members with the
+/// lighthouses that list them, and when each last did.
 #[derive(Debug, Default)]
 pub(super) struct OurSegment {
     forward: Vec<Forward>,
     open: bool,
-    members: BTreeMap<Ipv6Addr, Instant>,
+    members: BTreeMap<Ipv6Addr, BTreeMap<Ipv6Addr, Instant>>,
+}
+
+impl OurSegment {
+    /// How many of the members only `lighthouse`'s word (or other
+    /// lighthouses') stands for: those it lists, without the ones in
+    /// `confirmed`.
+    fn share(&self, lighthouse: Ipv6Addr, confirmed: &BTreeSet<Ipv6Addr>) -> usize {
+        let members = self.members.iter();
+        let listed =
+            members.filter(|(m, by)| by.contains_key(&lighthouse) && !confirmed.contains(m));
+        listed.count()
+    }
 }
 
 /// The segment state of the control thread.
@@ -136,26 +148,74 @@ impl Control<'_, '_> {
         }
     }
 
-    /// A lighthouse's answer: members it knows are added, as long as the
-    /// segment has room (those we know keep their place).
-    pub(super) fn segment_answer(&mut self, segment: String, members: Vec<Ipv6Addr>, now: Instant) {
+    /// The answer of `lighthouse`: members it knows are added. Without
+    /// room, a new one replaces a member whose certificate (of a tunnel to
+    /// it) doesn't list the segment, or else one of the lighthouse that
+    /// lists the most members we have no certificate for, if those are at
+    /// least two more than this lighthouse's (so that two lighthouses don't
+    /// keep replacing each other's). Never a member whose certificate lists
+    /// the segment: a lighthouse that makes members up can't keep out those
+    /// the others list, and loses the places it took as tunnels to the real
+    /// members come up.
+    pub(super) fn segment_answer(
+        &mut self,
+        lighthouse: Ipv6Addr,
+        segment: String,
+        members: Vec<Ipv6Addr>,
+        now: Instant,
+    ) {
         let us = self.shared.our_overlay;
+        let Some(ours) = self.segments.ours.get(&segment) else {
+            return;
+        };
+        let has_segment = |member: &Ipv6Addr| {
+            let tbs = self.peer_tbs(*member)?;
+            Some(tbs.segments.contains(&segment))
+        };
+        let known = |listed: bool| -> BTreeSet<Ipv6Addr> {
+            let members = ours.members.keys().copied();
+            members.filter(|m| has_segment(m) == Some(listed)).collect()
+        };
+        let (confirmed, refuted) = (known(true), known(false));
         let Some(ours) = self.segments.ours.get_mut(&segment) else {
             return;
         };
-        let mut added = false;
+        let mut changed = false;
         for member in members {
             if member == us {
                 continue;
             }
-            if let Some(seen) = ours.members.get_mut(&member) {
-                *seen = now;
-            } else if ours.members.len() < MAX_MEMBERS {
-                ours.members.insert(member, now);
-                added = true;
+            if let Some(by) = ours.members.get_mut(&member) {
+                by.insert(lighthouse, now);
+                continue;
             }
+            if ours.members.len() >= MAX_MEMBERS {
+                // a member counts for the lighthouse with the fewest
+                // among those that list it: the one that has the least to
+                // gain from making it up
+                let share = ours.share(lighthouse, &confirmed);
+                let weight = |by: &BTreeMap<Ipv6Addr, Instant>| {
+                    let shares = by.keys().map(|&l| ours.share(l, &confirmed));
+                    shares.min().unwrap_or(usize::MAX)
+                };
+                let others = ours
+                    .members
+                    .iter()
+                    .filter(|&(m, by)| !confirmed.contains(m) && !by.contains_key(&lighthouse));
+                let evict = others
+                    .map(|(&m, by)| (refuted.contains(&m), weight(by), m))
+                    .max()
+                    .filter(|&(refuted, weight, _)| refuted || weight > share + 1);
+                let Some((_, _, evicted)) = evict else {
+                    continue;
+                };
+                ours.members.remove(&evicted);
+            }
+            ours.members
+                .insert(member, BTreeMap::from([(lighthouse, now)]));
+            changed = true;
         }
-        if added {
+        if changed {
             self.publish_segments();
         }
     }
@@ -169,7 +229,10 @@ impl Control<'_, '_> {
         let mut removed = false;
         for s in self.segments.ours.values_mut() {
             let before = s.members.len();
-            s.members.retain(|_, &mut seen| now < seen + lasts);
+            s.members.retain(|_, by| {
+                by.retain(|_, &mut seen| now < seen + lasts);
+                !by.is_empty()
+            });
             removed |= s.members.len() != before;
         }
         if removed {
