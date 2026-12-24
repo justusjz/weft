@@ -4166,6 +4166,50 @@ fn relayed_tunnels_move_to_the_direct_path() {
     assert!(sim.nodes[1].control.peers[&b].probing.is_none());
 }
 
+/// One pass over the peers being probed starts over for a tunnel that was
+/// probed for a local path and isn't direct anymore, and ends the probing of
+/// another that is direct now: in whichever order it comes to them (it used
+/// to start over by calling itself, and then found the other peer's probing
+/// gone, which stopped the node).
+#[test]
+fn probing_starts_over_for_one_peer_and_ends_for_another() {
+    let mut sim = lighthouse_net(|_, _| {});
+    sim.advance(Duration::from_secs(1));
+    let now = sim.now;
+    let overlays = [sim.nodes[1].overlay, sim.nodes[2].overlay];
+    let direct = overlays.map(|o| sim.nodes[0].shared.table.with_overlay(&o, |t| t.endpoint()));
+    let probing = |local_rounds| Probing {
+        addrs: Vec::new(),
+        left: 0,
+        next_probe: now,
+        next_round: now + Duration::from_secs(10),
+        interval: Duration::from_secs(30),
+        local_rounds,
+    };
+    // the same peers, so the same order: each in either role
+    for (moved, other) in [(0, 1), (1, 0)] {
+        let (a, b) = (overlays[moved], overlays[other]);
+        let node = &mut sim.nodes[0];
+        // A's tunnel moved to a relay while its local addresses were probed
+        let relayed = Endpoint::Relay { relay: b, peer: a };
+        node.shared
+            .table
+            .with_overlay(&a, |t| t.set_endpoint(relayed));
+        node.control.peers.get_mut(&a).unwrap().probing = Some(probing(Some(0)));
+        // B's was relayed, and is direct now, with nothing local to probe
+        let there = direct[other].unwrap();
+        node.shared
+            .table
+            .with_overlay(&b, |t| t.set_endpoint(there));
+        node.control.peers.get_mut(&b).unwrap().probing = Some(probing(None));
+        node.control.probe_timeouts(now);
+        let peers = &node.control.peers;
+        let looking = peers[&a].probing.as_ref().map(|p| p.local_rounds);
+        assert_eq!(looking, Some(None));
+        assert!(peers[&b].probing.is_none());
+    }
+}
+
 #[test]
 fn hole_punching_moves_a_relayed_tunnel_right_away() {
     // the handshake's answer comes through the relay first (the direct one

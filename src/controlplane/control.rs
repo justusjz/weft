@@ -3465,8 +3465,12 @@ impl<'n, 'a> Control<'n, 'a> {
         for peer in peers {
             let path = self.path_to(peer);
             let interval = self.timers.probe_interval;
-            let p = self.peers.get_mut(&peer).unwrap();
-            let probing = p.probing.as_mut().unwrap();
+            let Some(p) = self.peers.get_mut(&peer) else {
+                continue;
+            };
+            let Some(probing) = p.probing.as_mut() else {
+                continue;
+            };
             match (path, probing.local_rounds) {
                 (Some(Path::Indirect), None) | (Some(Path::Direct), Some(_)) => {}
                 (Some(Path::Direct), None) => {
@@ -3480,15 +3484,26 @@ impl<'n, 'a> Control<'n, 'a> {
                     probing.local_rounds = Some(0);
                     probing.next_round = now + interval * (probing.left + 1);
                 }
-                (_, local) => {
+                (Some(Path::Indirect), Some(_)) => {
+                    // no longer direct: look for any direct path, with a
+                    // round right away (below). Not through `start_probing`,
+                    // which would come back here in the middle of this loop
+                    // and end the probing of peers it has yet to get to
+                    log::debug!(peer:% = peer.to_canonical(); "tunnel isn't over UDP directly, looking for a direct path");
+                    *probing = Probing {
+                        addrs: Vec::new(),
+                        left: 0,
+                        next_probe: now,
+                        next_round: now,
+                        interval: self.timers.probe_round,
+                        local_rounds: None,
+                    };
+                }
+                _ => {
                     if path == Some(Path::Local) {
                         log::debug!(peer:% = peer.to_canonical(); "tunnel moved to a local path");
                     }
                     p.probing = None;
-                    // no longer direct: look for any direct path
-                    if local.is_some() && path == Some(Path::Indirect) {
-                        self.start_probing(peer, now, now);
-                    }
                     continue;
                 }
             }
