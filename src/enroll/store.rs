@@ -1503,6 +1503,27 @@ impl Tx<'_> {
         )?)
     }
 
+    /// The sign-ins whose IDs end with `client` (after 16 other bytes, see
+    /// `passkeys`).
+    pub fn count_passkey_sign_ins(&self, client: &[u8]) -> Result<u64> {
+        Ok(self.0.query_row(
+            "SELECT count(*) FROM passkey_ceremonies WHERE name IS NULL AND substr(id, 17) = ?1",
+            [client],
+            |row| uint(row, 0),
+        )?)
+    }
+
+    /// Forget the sign-in that started first.
+    pub fn drop_oldest_passkey_sign_in(&self) -> Result<()> {
+        self.0.execute(
+            "DELETE FROM passkey_ceremonies WHERE rowid =
+                (SELECT rowid FROM passkey_ceremonies WHERE name IS NULL
+                 ORDER BY started, rowid LIMIT 1)",
+            [],
+        )?;
+        Ok(())
+    }
+
     /// The ceremony `id` (its admin, for a registration, and its state),
     /// gone afterwards; None if there's none, or it started before
     /// `after`.

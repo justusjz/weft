@@ -269,7 +269,9 @@ Signing in asks for user verification (a PIN or biometrics), and doesn't ask who
 gets every admin's credential IDs, and the passkey chosen says who it is. Every admin sees and
 can remove every passkey (a lost key, say); links keep working, so losing all passkeys locks no
 one out. The database keeps the passkeys' public keys, and each ceremony's state between its two
-requests, for 5 minutes (so any replica can take the second one), with at most 64 at a time. The
+requests, for 5 minutes (so any replica can take the second one): at most 64 at a time for
+adding passkeys, and for signing in, which anyone can start, 8 of one address (an IPv6 /64 counts
+as one) and 256 in all, the oldest one making way for a new one. The
 audit log records added and removed passkeys and each sign-in with one.
 
 ## Signing In With OIDC

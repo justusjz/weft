@@ -681,7 +681,9 @@ fn api(db: &mut impl Db, site: &Site, request: &Request, path: &str, now: u64) -
     }
     match (path, post) {
         ("login", true) => return login(db, site, request, now),
-        ("passkey-login/begin", true) => return passkeys::login_begin(db, site, now),
+        ("passkey-login/begin", true) => {
+            return passkeys::login_begin(db, site, request, now);
+        }
         ("passkey-login/finish", true) => return passkeys::login_finish(db, site, request, now),
         _ => {}
     }

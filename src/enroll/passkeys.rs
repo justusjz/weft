@@ -5,7 +5,9 @@
 //! Each ceremony takes two requests: the first one's state (webauthn-rs's,
 //! with the challenge) goes into the database, under a random ID the page
 //! sends back with the second, so that any replica can take it; it's
-//! valid for `CEREMONY_LIFETIME`, and used once. The relying party is the
+//! valid for `CEREMONY_LIFETIME`, and used once. Anyone can start a
+//! sign-in: each client only a few at a time, and when there are too many,
+//! the oldest one makes way (see `put_ceremony`). The relying party is the
 //! server's URL: its host is the RP ID, its origin the only one allowed
 //! (so passkeys need a domain name; browsers refuse IP addresses).
 //!
@@ -19,7 +21,9 @@ use webauthn_rs::prelude::{
     RegisterPublicKeyCredential, Url, Uuid, Webauthn, WebauthnBuilder,
 };
 
-use crate::enroll::{http::Request, http::Response};
+use std::net::IpAddr;
+
+use crate::enroll::{http::Request, http::Response, server::client_network};
 use crate::enroll::{
     message::{hex, parse_hex_bytes},
     store::{AdminPasskey, AdminSession, Result, StoreError},
@@ -28,10 +32,13 @@ use crate::enroll::{
 
 /// How long a ceremony may take, between its two requests.
 const CEREMONY_LIFETIME: u64 = 300;
-/// Ceremonies of each kind started within `CEREMONY_LIFETIME` at most:
-/// signing in starts them without a session (counted apart, so that those
-/// don't keep admins from adding passkeys).
+/// Registrations started within `CEREMONY_LIFETIME` at most: signing in
+/// starts ceremonies without a session (counted apart, so that those don't
+/// keep admins from adding passkeys).
 const MAX_CEREMONIES: u64 = 64;
+/// Sign-ins in progress at most, and of one client (see `client_network`).
+const MAX_SIGN_INS: u64 = 256;
+const MAX_SIGN_INS_PER_CLIENT: u64 = 8;
 /// Passkeys per admin at most, and the longest label.
 const MAX_PASSKEYS: usize = 16;
 const MAX_LABEL: usize = 64;
@@ -75,24 +82,64 @@ fn failed(e: impl std::fmt::Display) -> StoreError {
     StoreError::new(e.to_string())
 }
 
+/// Who starts a ceremony: an admin a registration, anyone a sign-in.
+enum By<'a> {
+    Admin(&'a str),
+    Client(IpAddr),
+}
+
+/// A client in a sign-in's ID, after its 16 random bytes: what counts the
+/// client's sign-ins, with the table as it is.
+fn client_id(ip: IpAddr) -> [u8; 16] {
+    match client_network(ip) {
+        IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
+        IpAddr::V6(v6) => v6.octets(),
+    }
+}
+
 /// Start a ceremony: Err (an answer) if too many are going on.
+///
+/// Sign-ins aren't refused for those of other clients: anyone can start
+/// them, and could keep the admins from signing in that way, with a
+/// request every few seconds. One client only has a few at a time, and
+/// when all clients' are too many, the oldest one is dropped: to push out
+/// an admin's, in the seconds it takes, takes many requests from many
+/// addresses, all the time.
 fn put_ceremony(
     db: &mut impl Db,
-    name: Option<&str>,
+    by: &By,
     state: &str,
     now: u64,
 ) -> Result<std::result::Result<Vec<u8>, Response>> {
-    let id = ceremony_id();
+    let mut id = ceremony_id();
+    if let By::Client(ip) = by {
+        id.extend_from_slice(&client_id(*ip));
+    }
     db.tx(|tx| {
         let started = now.saturating_sub(CEREMONY_LIFETIME);
         // anyone can start one: only those of the last minutes are kept
         tx.clean_passkey_ceremonies(started)?;
-        if tx.count_passkey_ceremonies(started, name.is_some())? >= MAX_CEREMONIES {
+        let too_many = match by {
+            By::Admin(_) => tx.count_passkey_ceremonies(started, true)? >= MAX_CEREMONIES,
+            By::Client(ip) => {
+                tx.count_passkey_sign_ins(&client_id(*ip))? >= MAX_SIGN_INS_PER_CLIENT
+            }
+        };
+        if too_many {
             return Ok(Err(api_error(
                 429,
                 "too many passkey requests: try again in a while",
             )));
         }
+        let name = match by {
+            By::Admin(name) => Some(*name),
+            By::Client(_) => {
+                while tx.count_passkey_ceremonies(started, false)? >= MAX_SIGN_INS {
+                    tx.drop_oldest_passkey_sign_in()?;
+                }
+                None
+            }
+        };
         tx.put_passkey_ceremony(&id, name, state, now)?;
         Ok(Ok(id.clone()))
     })
@@ -186,7 +233,7 @@ pub fn register_begin(
         "label": label,
         "state": serde_json::to_value(&state).map_err(failed)?,
     });
-    let id = match put_ceremony(db, Some(&session.name), &state.to_string(), now)? {
+    let id = match put_ceremony(db, &By::Admin(&session.name), &state.to_string(), now)? {
         Ok(id) => id,
         Err(response) => return Ok(response),
     };
@@ -302,7 +349,7 @@ pub fn remove(
 /// `passkey-login/begin`, without a session: the options for
 /// `navigator.credentials.get` with every admin's passkeys, and the
 /// ceremony's ID.
-pub fn login_begin(db: &mut impl Db, site: &Site, now: u64) -> Result<Response> {
+pub fn login_begin(db: &mut impl Db, site: &Site, request: &Request, now: u64) -> Result<Response> {
     let Some(rp) = relying_party(site) else {
         return Ok(unavailable());
     };
@@ -319,7 +366,7 @@ pub fn login_begin(db: &mut impl Db, site: &Site, now: u64) -> Result<Response> 
     }
     let (options, state) = rp.start_passkey_authentication(&passkeys).map_err(failed)?;
     let state = serde_json::to_string(&state).map_err(failed)?;
-    let id = match put_ceremony(db, None, &state, now)? {
+    let id = match put_ceremony(db, &By::Client(request.ip), &state, now)? {
         Ok(id) => id,
         Err(response) => return Ok(response),
     };
@@ -386,4 +433,75 @@ pub fn login_finish(
         &format!("a passkey ({:?}, from {})", stored.label, request.ip),
         now,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::enroll::store::Store;
+
+    /// Review of Dec 23: 64 requests every five minutes, from anyone, kept
+    /// every admin from signing in with a passkey.
+    #[test]
+    fn sign_ins_of_others_dont_keep_one_out() {
+        let mut store = Store::memory();
+        let mut begin = |ip: &str, now: u64| {
+            put_ceremony(&mut store, &By::Client(ip.parse().unwrap()), "{}", now)
+                .unwrap()
+                .map_err(|response| response.status)
+        };
+        // one client has a few at a time, in all of its /64
+        let mine: Vec<Vec<u8>> = (0..MAX_SIGN_INS_PER_CLIENT)
+            .map(|i| begin(&format!("2001:db8::{i:x}"), 1000).unwrap())
+            .collect();
+        assert_eq!(begin("2001:db8::ffff", 1000), Err(429));
+        assert!(begin("2001:db8:0:1::1", 1000).is_ok());
+        let admin = begin("192.0.2.1", 1001).unwrap();
+        assert_eq!(begin("2001:db8::ffff", 1001), Err(429));
+        // and again once they're over
+        assert!(begin("2001:db8::ffff", 1001 + CEREMONY_LIFETIME).is_ok());
+        // many clients: the oldest one makes way for the newest
+        let oldest = begin("192.0.2.1", 2000).unwrap();
+        let second = begin("192.0.2.2", 2000).unwrap();
+        for i in 0..MAX_SIGN_INS - 2 {
+            assert!(begin(&format!("2001:db8:1:{i:x}::1"), 2001).is_ok(), "{i}");
+        }
+        let newest = begin("192.0.2.3", 2002).unwrap();
+        let mut take = |id: &[u8], now| take_ceremony(&mut store, &hex(id), now).unwrap();
+        assert!(take(&oldest, 2003).is_none());
+        assert!(take(&second, 2003).is_some());
+        assert!(take(&second, 2003).is_none());
+        assert!(take(&newest, 2003).is_some());
+        assert!(take(&admin, 2003).is_none());
+        assert!(take(&mine[0], 2003).is_none());
+    }
+
+    /// Sign-ins don't keep admins from adding passkeys, nor do an admin's
+    /// registrations make way for them.
+    #[test]
+    fn registrations_count_apart() {
+        let mut store = Store::memory();
+        let registration = put_ceremony(&mut store, &By::Admin("alice"), "{}", 1000)
+            .unwrap()
+            .unwrap();
+        for i in 0..MAX_SIGN_INS + 1 {
+            let ip = format!("2001:db8:1:{i:x}::1").parse().unwrap();
+            assert!(
+                put_ceremony(&mut store, &By::Client(ip), "{}", 1001)
+                    .unwrap()
+                    .is_ok()
+            );
+        }
+        let taken = take_ceremony(&mut store, &hex(&registration), 1002).unwrap();
+        assert_eq!(taken, Some((Some("alice".into()), "{}".into())));
+        for _ in 0..MAX_CEREMONIES {
+            assert!(
+                put_ceremony(&mut store, &By::Admin("alice"), "{}", 1003)
+                    .unwrap()
+                    .is_ok()
+            );
+        }
+        let refused = put_ceremony(&mut store, &By::Admin("alice"), "{}", 1003).unwrap();
+        assert_eq!(refused.map_err(|response| response.status), Err(429));
+    }
 }
