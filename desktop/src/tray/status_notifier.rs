@@ -161,7 +161,23 @@ pub fn prepare(command: &mut Command) {
     }
 }
 
+/// `text` for a notification's body, which is markup to the servers that
+/// say so (KDE's, with links): what the network says (a new device's name)
+/// stays the text it is.
+fn plain(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 pub fn show(mut notification: Notification) {
+    // a server without markup would show the escapes; one that doesn't say
+    // is taken to have it
+    let markup =
+        notify_rust::get_capabilities().map_or(true, |all| all.iter().any(|c| c == "body-markup"));
+    if markup {
+        notification.body = plain(&notification.body);
+    }
     notification
         .icon("dev.nefario.weft")
         .hint(notify_rust::Hint::DesktopEntry("dev.nefario.weft".into()))
@@ -173,5 +189,19 @@ pub fn show(mut notification: Notification) {
                 super::open_window();
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plain;
+
+    #[test]
+    fn a_body_is_no_markup() {
+        assert_eq!(
+            plain(r#"New device tv (<a href="https://evil.example/">x</a> &amp;) joined"#),
+            "New device tv (&lt;a href=\"https://evil.example/\"&gt;x&lt;/a&gt; &amp;amp;) joined"
+        );
+        assert_eq!(plain("Can't connect to Home"), "Can't connect to Home");
     }
 }
