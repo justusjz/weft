@@ -97,7 +97,9 @@ fragments that don't match it, as well as a first such fragment that is smaller 
 that arrived before; as with fragments that differ in content, the first copy counts (see
 Injection). Implementations may limit the size of messages they accept (by default 128 KiB; the
 largest messages today are about 50 to 60 KB, message 2 with the conservative algorithms), and drop
-fragments whose count and size imply a larger message.
+fragments whose count and size imply a larger message. A handshake packet is never longer than a
+full fragment (1232 bytes), so receivers should drop longer datagrams of this type before spending
+anything on them.
 
 ### Acknowledgements
 

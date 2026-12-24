@@ -15,6 +15,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::controlplane::message::{is_probe_ack, probe_seq, relay_too_big};
+use crate::controlplane::packet::MAX_PACKET_LEN;
 
 use crate::dataplane::addressing::Addressing;
 use crate::dataplane::firewall::PeerRules;
@@ -308,6 +309,14 @@ pub(crate) fn handle_datagram(
     match datagram.first() {
         Some(&OUTER_PACKET_TYPE_DATA) => {}
         Some(&OUTER_PACKET_TYPE_HANDSHAKE) => {
+            // nothing vouches for these yet, and each one is copied and
+            // queued: not more than a handshake packet can be (a full
+            // fragment; an ACK would only get longer for a message of
+            // thousands of fragments, far above what anyone accepts)
+            if datagram.len() > MAX_PACKET_LEN {
+                ctx.stats.malformed += 1;
+                return;
+            }
             let event = ControlEvent::Handshake {
                 src,
                 packet: datagram.to_vec(),
@@ -1722,6 +1731,26 @@ mod tests {
         assert!(s.control_rx.try_recv().is_err());
         assert!(s.handshakes_rx.try_recv().is_err());
         assert_eq!(s.stats.unsupported, 1);
+    }
+
+    /// Handshake packets are unauthenticated and copied for the control
+    /// thread: nothing longer than the largest one gets that far.
+    #[test]
+    fn drops_oversized_handshake_packets() {
+        let mut s = setup();
+        let largest = vec![1; MAX_PACKET_LEN];
+        let d = [vec![1; MAX_PACKET_LEN + 1], largest.clone(), vec![1; 9000]];
+        run(&mut s, endpoint(), &d, None);
+        assert_eq!(
+            s.handshakes_rx.try_recv().unwrap(),
+            ControlEvent::Handshake {
+                src: endpoint(),
+                packet: largest
+            }
+        );
+        assert!(s.handshakes_rx.try_recv().is_err());
+        assert_eq!(s.stats.malformed, 2);
+        assert_eq!(s.stats.control_dropped, 0);
     }
 
     #[test]
