@@ -45,6 +45,19 @@ const TCP_RX: usize = 4096;
 const TCP_TX: usize = 16 * 1024;
 /// The length prefix of DNS messages over TCP.
 const PREFIX: usize = 2;
+/// Replies waiting for a connection's socket at most, in bytes, before we
+/// stop reading its queries: a client that sends queries but doesn't take
+/// the replies would otherwise have us keep them all. (Those in flight
+/// still come on top.)
+const MAX_OUTPUT: usize = TCP_TX;
+/// How long a connection's replies may wait without any of them going into
+/// the socket before we reset it: the client doesn't take them, though it
+/// may well go on sending (which keeps the socket's own timeout away).
+pub const STALLED: Duration = Duration::from_secs(30);
+/// TCP connections from one address at most, in a stack for peers (see
+/// `Stack::for_peers`): more get a reset, so that one peer can't have them
+/// all.
+pub const MAX_PER_SOURCE: usize = 8;
 
 /// The smallest MTU IPv6 allows.
 const MIN_MTU: u16 = 1280;
@@ -81,8 +94,12 @@ struct Connection {
     in_flight: usize,
     /// When it last had something to do.
     active: Instant,
+    /// When `output` was last empty, or some of it went into the socket.
+    drained: Instant,
     /// Whether a client has connected (it's no longer listening).
     connected: bool,
+    /// The client's address, once it has connected.
+    source: Option<IpAddress>,
 }
 
 impl Connection {
@@ -108,6 +125,8 @@ pub struct Stack {
     tcp: Vec<Connection>,
     next_id: u64,
     device: Packets,
+    /// TCP connections from one address at most, if there's a limit.
+    per_source: Option<usize>,
 }
 
 impl Stack {
@@ -126,6 +145,7 @@ impl Stack {
             seed,
         );
         stack.iface.set_any_ip(true);
+        stack.per_source = Some(MAX_PER_SOURCE);
         stack
     }
 
@@ -167,6 +187,7 @@ impl Stack {
             tcp: Vec::new(),
             next_id: 0,
             device,
+            per_source: None,
         }
     }
 
@@ -202,13 +223,21 @@ impl Stack {
                 from: From::Udp(meta),
             });
         }
-        self.tcp(now, &mut queries);
+        self.tcp_queries(now, &mut queries);
+        self.flush(now);
+        queries
+    }
+
+    /// Send what's ready to go out (see `output`), e.g. the replies given
+    /// since `poll`, without taking anything in: queries nobody asked for
+    /// here would be lost.
+    pub fn flush(&mut self, now: Instant) {
+        self.tcp_replies(now);
         while self
             .iface
             .poll_egress(now, &mut self.device, &mut self.sockets)
             != PollResult::None
         {}
-        queries
     }
 
     /// Keep a socket listening, within the limit.
@@ -241,27 +270,38 @@ impl Stack {
             output: VecDeque::new(),
             in_flight: 0,
             active: now,
+            drained: now,
             connected: false,
+            source: None,
         });
         self.next_id += 1;
     }
 
-    /// The TCP connections' queries (into `queries`) and replies, and the
-    /// end of those that are done.
-    fn tcp(&mut self, now: Instant, queries: &mut Vec<Incoming>) {
-        let sockets = &mut self.sockets;
-        self.tcp.retain_mut(|c| {
-            let socket = sockets.get_mut::<tcp::Socket>(c.handle);
+    /// The TCP connections' queries, into `queries`.
+    fn tcp_queries(&mut self, now: Instant, queries: &mut Vec<Incoming>) {
+        for i in 0..self.tcp.len() {
+            let socket = self.sockets.get_mut::<tcp::Socket>(self.tcp[i].handle);
             if socket.is_listening() {
-                return true;
+                continue;
             }
-            // idle from now on, not since it started listening
-            if !c.connected {
-                c.connected = true;
-                c.active = now;
+            if !self.tcp[i].connected {
+                let source = socket.remote_endpoint().map(|e| e.addr);
+                let others = self
+                    .tcp
+                    .iter()
+                    .filter(|c| c.connected && c.source == source);
+                if self.per_source.is_some_and(|max| others.count() >= max) {
+                    socket.abort();
+                }
+                let c = &mut self.tcp[i];
+                // idle from now on, not since it started listening
+                (c.connected, c.source) = (true, source);
+                (c.active, c.drained) = (now, now);
             }
-            // complete messages, while there's room for their replies
-            while c.in_flight < MAX_IN_FLIGHT {
+            let c = &mut self.tcp[i];
+            // complete messages, while there's room for their replies: not
+            // while the client leaves the earlier ones with us
+            while c.in_flight < MAX_IN_FLIGHT && c.output.len() < MAX_OUTPUT {
                 if let Some(msg) = c.message() {
                     c.in_flight += 1;
                     queries.push(Incoming {
@@ -279,7 +319,20 @@ impl Stack {
                     _ => break,
                 }
             }
-            if !c.output.is_empty() && socket.can_send() {
+        }
+    }
+
+    /// The TCP connections' replies, and the end of those that are done.
+    fn tcp_replies(&mut self, now: Instant) {
+        let sockets = &mut self.sockets;
+        self.tcp.retain_mut(|c| {
+            let socket = sockets.get_mut::<tcp::Socket>(c.handle);
+            if socket.is_listening() || !c.connected {
+                return true;
+            }
+            if c.output.is_empty() {
+                c.drained = now;
+            } else if socket.can_send() {
                 let (front, back) = c.output.as_slices();
                 let sent = socket.send_slice(front).unwrap_or(0);
                 let sent = match sent == front.len() {
@@ -287,7 +340,14 @@ impl Stack {
                     false => sent,
                 };
                 c.output.drain(..sent);
-                c.active = now;
+                if sent > 0 {
+                    c.active = now;
+                    c.drained = now;
+                }
+            }
+            // the client doesn't take its replies
+            if !c.output.is_empty() && now >= c.drained + STALLED {
+                socket.abort();
             }
             // closed by the client, or idle for too long: close our side
             // once everything is answered
@@ -295,7 +355,12 @@ impl Stack {
             if c.idle() && done {
                 socket.close();
             }
-            let closed = matches!(socket.state(), tcp::State::Closed | tcp::State::TimeWait);
+            // one we reset stays until the reset went (the stack sends it
+            // after this, and forgets the client then)
+            let closed = match socket.state() {
+                tcp::State::Closed => socket.remote_endpoint().is_none(),
+                state => state == tcp::State::TimeWait,
+            };
             if closed {
                 sockets.remove(c.handle);
             }
@@ -351,10 +416,13 @@ impl Stack {
             .filter(|c| c.idle() && !self.sockets.get::<tcp::Socket>(c.handle).is_listening())
             .map(|c| (c.active + IDLE) - now.min(c.active + IDLE))
             .min();
-        match (stack, idle) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let stalled = self
+            .tcp
+            .iter()
+            .filter(|c| !c.output.is_empty())
+            .map(|c| (c.drained + STALLED) - now.min(c.drained + STALLED))
+            .min();
+        [stack, idle, stalled].into_iter().flatten().min()
     }
 }
 
@@ -655,6 +723,95 @@ pub(super) mod tests {
         let out = s.output();
         let resets = out.iter().filter(|p| parse_segment(p).0 & RST != 0).count();
         assert_eq!((out.len(), resets), (MAX_CONNECTIONS + 1, 1));
+    }
+
+    #[test]
+    fn a_flush_takes_no_queries() {
+        let mut s = stack();
+        let ours = connect(&mut s, 5000);
+        // one more than may wait at once
+        let queries: Vec<Vec<u8>> = (0..=MAX_IN_FLIGHT).map(|i| vec![i as u8; 12]).collect();
+        let refs: Vec<&[u8]> = queries.iter().map(|q| &q[..]).collect();
+        s.input(segment(5000, ACK, 1001, ours, &framed(&refs)));
+        let now = Instant::now();
+        let first = s.poll(now);
+        assert_eq!(first.len(), MAX_IN_FLIGHT);
+        for query in &first {
+            s.reply(b"r", query.from);
+        }
+        // sending the replies leaves the last query for whoever asks
+        s.flush(now);
+        assert!(!s.output().is_empty());
+        let next = s.poll(now);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].msg, queries[MAX_IN_FLIGHT]);
+    }
+
+    /// A segment like `segment`, from a client with no room for replies.
+    fn segment_without_room(port: u16, seq: u32, ack: u32, payload: &[u8]) -> Vec<u8> {
+        let mut header = tcp_header(ACK, seq, ack);
+        header[10..12].fill(0);
+        ip_packet(6, port, 53, &header, payload)
+    }
+
+    #[test]
+    fn a_client_that_takes_no_replies() {
+        let mut s = stack();
+        let ours = connect(&mut s, 5000);
+        let start = Instant::now();
+        let reply = [0; 1000];
+        let (mut seq, mut taken, mut from) = (1001, 0, None);
+        for i in 0..200 {
+            let query = framed(&[&[i as u8; 100]]);
+            s.input(segment_without_room(5000, seq, ours, &query));
+            seq += query.len() as u32;
+            for query in s.poll(start) {
+                taken += 1;
+                from = Some(query.from);
+                assert!(s.reply(&reply, query.from));
+            }
+            s.flush(start);
+            s.output();
+        }
+        // only as many as the socket's buffer and ours hold replies for
+        assert!(taken > 0);
+        assert!(taken * reply.len() <= 2 * TCP_TX + reply.len());
+        // it goes on sending, so the socket doesn't give up on it: we do
+        assert!(s.poll_delay(start).unwrap() <= STALLED);
+        let later = start + STALLED - Duration::from_secs(1);
+        s.input(segment_without_room(5000, seq, ours, b""));
+        s.poll(later);
+        s.output();
+        assert!(s.reply(b"still there", from.unwrap()));
+        s.poll(start + STALLED);
+        let out = s.output();
+        assert!(out.iter().any(|p| parse_segment(p).0 & RST != 0));
+        s.poll(start + STALLED);
+        assert!(!s.reply(b"gone", from.unwrap()));
+    }
+
+    #[test]
+    fn peers_have_a_limit_each() {
+        let mut s = Stack::for_peers(1);
+        let resets = |s: &mut Stack| {
+            let out = s.output();
+            out.iter().filter(|p| parse_segment(p).0 & RST != 0).count()
+        };
+        for port in 0..MAX_PER_SOURCE as u16 {
+            s.input(segment(6000 + port, SYN, 1000, 0, b""));
+            s.poll(Instant::now());
+        }
+        assert_eq!(resets(&mut s), 0);
+        s.input(segment(7000, SYN, 1000, 0, b""));
+        s.poll(Instant::now());
+        assert_eq!(resets(&mut s), 1);
+        // the resolver's applications all come from our own address
+        let mut s = stack();
+        for port in 0..=MAX_PER_SOURCE as u16 {
+            s.input(segment(6000 + port, SYN, 1000, 0, b""));
+            s.poll(Instant::now());
+        }
+        assert_eq!(resets(&mut s), 0);
     }
 
     #[test]

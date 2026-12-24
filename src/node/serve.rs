@@ -60,7 +60,7 @@ pub fn run(
             }
         }
         // send the replies
-        stack.poll(smoltcp::time::Instant::now());
+        stack.flush(smoltcp::time::Instant::now());
         let mut replies = stack.output();
         for packet in &mut replies {
             allow_fragments(packet);

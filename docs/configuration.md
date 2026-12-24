@@ -597,7 +597,8 @@ answer goes back as it came (others differ, see below). Queries come over UDP or
 the application (512 bytes, or what it offers with EDNS, up to 1232) comes back truncated,
 without records, for it to ask again over TCP. The resolver takes up to 64 TCP connections at
 once, with up to 16 queries each waiting for answers, and closes a connection after 10 seconds
-with nothing to do; at most 256 queries wait for upstream at once, each for 10 seconds at most,
+with nothing to do. From a client that doesn't take its answers, it reads no further queries once
+16 KiB of them wait, and resets the connection if none of them goes for 30 seconds. At most 256 queries wait for upstream at once, each for 10 seconds at most,
 and more fail (SERVFAIL). With Private DNS set to a host name in Android's settings, applications ask
 that server over TLS directly, and the resolver gets nothing.
 
@@ -780,7 +781,8 @@ servers = ["fd00::1"]
 ```
 
 `[dns.serve]` allows DNS from every peer, as `[[inbound]]` rules for port 53 after the configured
-ones (like `allow_icmp`). Weft takes these packets out before they reach the TUN device: it opens
+ones (like `allow_icmp`). Over TCP, it takes up to 64 connections at once, 8 from any one address
+(more get a reset), with the same limits per connection as the resolver's (see "DNS Resolver"). Weft takes these packets out before they reach the TUN device: it opens
 no socket for them, and a DNS server of the system on the lighthouse's overlay addresses gets no
 queries from peers any more. Programs on the lighthouse itself can't ask it.
 

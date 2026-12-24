@@ -460,7 +460,7 @@ pub fn run(
             o.inject();
         }
         // send the replies
-        stack.poll(smol);
+        stack.flush(smol);
         for packet in stack.output() {
             // e.g. the system's queue is full: the application asks again
             device.write_packet(&packet);
