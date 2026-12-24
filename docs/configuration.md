@@ -379,7 +379,9 @@ Start it with:
 `weft run --network home`), after a look at the configuration, perhaps. The configuration is
 the device's own from then on, to edit like any other (`weft reload` applies changes). The node
 stores renewed certificates and new bundles in the directory too, so it must stay writable:
-Weft refuses to start otherwise (the systemd unit has `StateDirectory=weft`).
+Weft refuses to start otherwise (the systemd unit has `StateDirectory=weft`). What it stores
+there is readable by the user Weft runs as only: the keys, and also the bundle and what the user
+accepted, which say who's in the network and where its routes go.
 
 With `--state <dir>`, `weft enroll` stores only the key and the bundle, in that directory, for a
 configuration of one's own, which names it:

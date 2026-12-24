@@ -195,7 +195,7 @@ impl Decisions {
              # write this file. machine: weft enroll wrote it, enroll again to change it.\n{}",
             self.text()
         );
-        write(dir, DECISIONS, text.as_bytes(), false)
+        write(dir, DECISIONS, text.as_bytes(), OWNER_ONLY)
     }
 
     /// The file's text (without the comment), as `parse` reads it.
@@ -307,6 +307,14 @@ fn invalid(msg: String) -> io::Error {
 fn path(dir: &Path, name: &str) -> PathBuf {
     dir.join(name)
 }
+
+/// Whether the files that hold no keys (the bundle, and what the user
+/// decided) are for their owner alone as well. On Unix: anyone on the
+/// machine could read them otherwise, and with them who's in the network,
+/// where its routes go, and a machine's firewall rules. Only Weft reads
+/// them, as the user it runs as. On Windows the directory's access rights
+/// keep others out (see `secure`).
+const OWNER_ONLY: bool = cfg!(unix);
 
 /// Write `contents` to `dir/name` atomically.
 fn write(dir: &Path, name: &str, contents: &[u8], secret: bool) -> io::Result<()> {
@@ -547,7 +555,7 @@ pub fn store_checked(dir: &Path, bytes: &[u8], now: u64) -> io::Result<SignedBun
 /// key, the renewal is finished: the new key becomes the key. If it's a
 /// removal, the keys are deleted.
 pub fn store_bundle(dir: &Path, bundle: &SignedBundle) -> io::Result<()> {
-    write(dir, BUNDLE, encode_bundle(bundle).as_bytes(), false)?;
+    write(dir, BUNDLE, encode_bundle(bundle).as_bytes(), OWNER_ONLY)?;
     match &bundle.bundle().network {
         None => {
             for name in [KEY, NEW_KEY] {
@@ -708,6 +716,44 @@ mod tests {
             let e = check_writable(&dir).unwrap_err();
             assert!(e.to_string().contains("must be writable"), "{e}");
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Dec 24 review: the bundle and the decisions say what the network
+    /// looks like, and were readable by everyone on the machine.
+    #[cfg(unix)]
+    #[test]
+    fn stored_files_are_the_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = dir();
+        let (shared, invite) = crate::enroll::client::tests::setup(1_000_000);
+        let mut client = crate::enroll::client::Client::new(crate::enroll::client::tests::Direct(
+            shared.clone(),
+        ));
+        let key = SigningKey::generate();
+        let enrollment = client
+            .enroll(&invite, key, "laptop", "linux", 1_000_000)
+            .unwrap();
+        let crate::enroll::client::Enrollment::Pending(pending) = enrollment else {
+            panic!()
+        };
+        let code = {
+            let (server, _) = &mut *shared.borrow_mut();
+            let user = crate::enroll::client::tests::user();
+            server
+                .signed_in(&pending.enrollment, user, 1_000_000)
+                .unwrap()
+        };
+        let bundle = client
+            .collect(&pending, Some(&code), 1_000_000)
+            .unwrap()
+            .unwrap();
+        store_bundle(&dir, &bundle).unwrap();
+        Decisions::default().store(&dir).unwrap();
+        for name in [BUNDLE, DECISIONS] {
+            let mode = fs::metadata(dir.join(name)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{name}");
         }
         fs::remove_dir_all(&dir).unwrap();
     }
