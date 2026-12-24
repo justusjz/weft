@@ -96,13 +96,18 @@ sudo dnf install ./weft-vpn-1.2.3-1.x86_64.rpm     # arm64: weft-vpn-1.2.3-1.aar
 On Arch Linux, the AUR has it as `weft-vpn`. There's no package repository for the others (yet):
 updates are installed the same way. Releases
 are immutable: once published, their files can't change. `SHA512SUMS` lists every file's
-checksum, each file has a signed build provenance, and each build an SBOM (`.spdx.json`) listing
-the crates in it:
+checksum, each file (`SHA512SUMS` too) has a signed build provenance, and each build an SBOM
+(`.spdx.json`) listing the crates in it. To check that the release workflow built what you
+downloaded, from this version's tag:
 
 ```
+gh attestation verify SHA512SUMS --repo justusjz/weft \
+  --signer-workflow justusjz/weft/.github/workflows/release.yml --source-ref refs/tags/v1.2.3
 sha512sum -c --ignore-missing SHA512SUMS
-gh attestation verify weft-1.2.3-x86_64-linux-musl.tar.gz --owner justusjz
 ```
+
+Older releases have no provenance for `SHA512SUMS`: check the file itself there, with the same
+options (`gh attestation verify weft-1.2.3-x86_64-linux-musl.tar.gz --repo ...`).
 
 ## Manual Setup
 

@@ -40,16 +40,22 @@
 #   weft-server-1.2.3-image.txt            the enrollment server's image (only
 #                                           an image: Linux, amd64 and arm64)
 #
+#   by="--repo <owner>/weft --signer-workflow <owner>/weft/.github/workflows/release.yml --source-ref refs/tags/v<version>"
+#   gh attestation verify SHA512SUMS $by
 #   sha512sum -c --ignore-missing SHA512SUMS
-#   gh attestation verify weft-<version>-x86_64-linux-musl.tar.gz --owner <owner>
-#   gh attestation verify oci://ghcr.io/<owner>/weft:<version> --owner <owner>
-#   gh attestation verify oci://ghcr.io/<owner>/weft-server:<version> --owner <owner>
+#   gh attestation verify weft-<version>-x86_64-linux-musl.tar.gz $by
+#   gh attestation verify oci://ghcr.io/<owner>/weft:<version> $by
+#   gh attestation verify oci://ghcr.io/<owner>/weft-server:<version> $by
 #
-# Every file and the image get a build provenance (SLSA), and the SBOMs an
-# attestation of their own, signed through Sigstore with this workflow's
-# identity: that they were built here, and from which commit. (Sigstore
-# signs with ECDSA P-256 so far.) The image also carries BuildKit's own,
-# unsigned, provenance and SBOM, which scanners read.
+# Every file (SHA512SUMS too) and the image get a build provenance (SLSA),
+# and the SBOMs an attestation of their own, signed through Sigstore with
+# this workflow's identity: that they were built here, and from which
+# commit. (Sigstore signs with ECDSA P-256 so far.) With --repo,
+# --signer-workflow and --source-ref, the check is that this workflow built
+# the file, for this version's tag; --owner alone would take a file any
+# workflow in any of the owner's repositories has attested. The image also
+# carries BuildKit's own, unsigned, provenance and SBOM, which scanners
+# read.
 #
 # The macOS binary isn't signed with an Apple Developer ID nor notarized:
 # macOS refuses to open it from a browser download until its quarantine
@@ -345,11 +351,13 @@ jobs:
           .github/scripts/package-linux.sh "$version" out/weft "$ARCH"
           sha512sum assets/*
           echo "name=$name" >> "$GITHUB_OUTPUT"
-      # the packages contain the same binary, so the same SBOM
+      # the packages contain the same binary, so the same SBOM; its file
+      # gets a provenance too, since the checksums job checks every file
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: |
             assets/${{ steps.package.outputs.name }}.tar.gz
+            assets/${{ steps.package.outputs.name }}.spdx.json
             assets/*.deb
             assets/*.rpm
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
@@ -389,7 +397,9 @@ jobs:
         run: echo "name=$(.github/scripts/package-macos.sh "${TAG#v}" | tail -1)" >> "$GITHUB_OUTPUT"
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: assets/${{ steps.package.outputs.name }}.tar.gz
+          subject-path: |
+            assets/${{ steps.package.outputs.name }}.tar.gz
+            assets/${{ steps.package.outputs.name }}.spdx.json
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: assets/${{ steps.package.outputs.name }}.tar.gz
@@ -428,7 +438,9 @@ jobs:
         run: echo "name=$(.github/scripts/package-windows.sh "${TAG#v}" | tail -1)" >> "$GITHUB_OUTPUT"
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: assets/${{ steps.package.outputs.name }}.zip
+          subject-path: |
+            assets/${{ steps.package.outputs.name }}.zip
+            assets/${{ steps.package.outputs.name }}.spdx.json
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: assets/${{ steps.package.outputs.name }}.zip
@@ -467,7 +479,9 @@ jobs:
         run: echo "name=$(.github/scripts/package-freebsd.sh "${TAG#v}" | tail -1)" >> "$GITHUB_OUTPUT"
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: assets/${{ steps.package.outputs.name }}.tar.gz
+          subject-path: |
+            assets/${{ steps.package.outputs.name }}.tar.gz
+            assets/${{ steps.package.outputs.name }}.spdx.json
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: assets/${{ steps.package.outputs.name }}.tar.gz
@@ -605,7 +619,9 @@ jobs:
           echo "name=$name" >> "$GITHUB_OUTPUT"
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: assets/${{ steps.package.outputs.name }}.apk
+          subject-path: |
+            assets/${{ steps.package.outputs.name }}.apk
+            assets/${{ steps.package.outputs.name }}.spdx.json
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: assets/${{ steps.package.outputs.name }}.apk
@@ -617,12 +633,19 @@ jobs:
         run: gh release upload "$TAG" --clobber assets/*
 
   # The images' digests (weft-1.2.3-image.txt, weft-server-1.2.3-image.txt),
-  # and SHA512SUMS, over all the draft's files, once they're all there.
+  # and SHA512SUMS, over all the draft's files, once they're all there. Any
+  # job above could have changed the draft's files (they all write to it),
+  # so each file is first checked against its build provenance: this
+  # workflow built it, in a run for this tag and commit. SHA512SUMS gets a
+  # provenance of its own, so that checking it and the sums checks them
+  # all. Nothing is built here, and nothing of the repository runs.
   checksums:
     needs: [image-index, binary, macos, windows, freebsd, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -636,6 +659,15 @@ jobs:
         run: |
           set -eu
           version="${TAG#v}"
+          mkdir assets
+          gh release download "$TAG" --dir assets
+          # written below (again, in a re-run)
+          rm -f assets/SHA512SUMS "assets/weft-$version-image.txt" "assets/weft-server-$version-image.txt"
+          for file in assets/*; do
+            gh attestation verify "$file" --repo "$GH_REPO" \
+              --signer-workflow "$GH_REPO/.github/workflows/release.yml" \
+              --source-ref "refs/tags/$TAG" --source-digest "$GITHUB_SHA"
+          done
           for target in client server; do
             case $target in
               client) name=weft repo="$GH_REPO" ;;
@@ -646,13 +678,17 @@ jobs:
               echo "no image digest for $target: $image" >&2
               exit 1
             fi
-            echo "$image" > "$name-$version-image.txt"
-            gh release upload "$TAG" --clobber "$name-$version-image.txt"
+            echo "$image" > "assets/$name-$version-image.txt"
+            gh release upload "$TAG" --clobber "assets/$name-$version-image.txt"
           done
-          mkdir assets
-          gh release download "$TAG" --dir assets
           cd assets
-          rm -f SHA512SUMS
           sha512sum -- * > ../SHA512SUMS
           cat ../SHA512SUMS
-          gh release upload "$TAG" --clobber ../SHA512SUMS
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: SHA512SUMS
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh release upload "$TAG" --clobber SHA512SUMS
