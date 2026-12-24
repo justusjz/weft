@@ -1490,9 +1490,15 @@ requester accepts it through its own relays, so neither rule changes (see Relays
 reaches a relay as it reaches any relay, directly, which includes a WebSocket path if the peer
 has the relay's URL and can't send UDP either: so even two such nodes need only one relay
 between them. A requester can only make a peer connect to the requester itself (the lighthouse
-attributes the Query to the tunnel it arrived on), through relays of the network, which forward
-only to nodes registered with them; and only as often as the lighthouse's limit on Punches allows
-(see Hole Punching). Lighthouses that don't know `connect` drop the
+attributes the Query to the tunnel it arrived on), and only as often as the lighthouse's limit on
+Punches allows (see Hole Punching). But the relays are whatever the requester's Report named, and
+neither the lighthouse nor the peer checks that those nodes are relays, or the requester's: a
+peer without a tunnel to one of them asks its lighthouses for it and starts a handshake to it, as
+for any relay (see Connecting). So a requester can make a peer connect to up to 8 nodes of the
+network of the requester's choosing per Punch, and not to anything else: they are found through
+the lighthouses, the handshakes authenticate them, the firewalls of both ends apply as ever, and
+a node that isn't a relay, or that the requester isn't registered with, forwards nothing (see
+Registration). Lighthouses that don't know `connect` drop the
 field (unknown keys are ignored), and so do nodes: the peer then only punches, and the requester
 can't reach it, as before.
 
