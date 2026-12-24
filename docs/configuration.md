@@ -47,7 +47,7 @@ TOML.
 | `ca` | none | Trusted CAs |
 | `trusted` | none | IDs of certificates trusted without a CA (see "Without a CA") |
 | `enrollment` | none | The directory `weft enroll` stored the enrollment in (e.g. `"/var/lib/weft/home"`): the node's certificate, key, CAs, blocklist, lighthouses and relays come from there, and from the enrollment server (see "Enrollment") |
-| `tun_name` | chosen by the kernel | Name of the TUN device |
+| `tun_name` | chosen by the kernel | Name of the TUN device, as the system takes them (on Linux, at most 15 bytes); not starting with `-`, and without `/`, `\` or control characters |
 | `mtu` | `1420` | MTU of the TUN device: the largest packet sent through any tunnel. 1420 fills a 1500-byte underlay MTU over IPv6 (40 bytes IPv6, 8 UDP, 32 Weft). Paths that take less (e.g. mobile networks) are detected, and get smaller packets automatically (see "Path MTU" in [wire-format.md](wire-format.md)): there's no need to lower it for them |
 | `tunnel_lifetime` | `900` | Seconds a tunnel lives before it's replaced by a new handshake (at least 10) |
 | `suite` | `"mlkem1024-p384"` | KEM suite for handshakes this node starts: `"mlkem768-x25519"`, `"mlkem1024-p384"`, `"efrodo976-p384"`, `"efrodo976-hqc192-p384"`, `"sntrup1277-hqc192-p384"`, or one of the last four with `-v2` appended (the same suite with the XOR key schedule) or `-v3` appended (the XOR key schedule over the messages themselves rather than their hash; see "Key Schedule" in [wire-format.md](wire-format.md)) |

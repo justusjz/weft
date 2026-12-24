@@ -853,6 +853,23 @@ impl Config {
         } else if self.certificate.is_none() || self.key.is_none() {
             return Err("certificate and key are required (or an enrollment)".into());
         }
+        // the system has the last word on a device's name (its length,
+        // above all); this is what no system takes, and what Weft's own
+        // use of it needs: it's an argument of ifconfig, route and
+        // resolvectl, and goes into messages
+        if let Some(name) = &self.tun_name
+            && (name.is_empty()
+                || name.len() > 255
+                || name.starts_with('-')
+                || name
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '/' | '\\')))
+        {
+            return Err(format!(
+                "tun_name {name:?} is not a device's name: not empty, not starting with -, and \
+                 without / or \\"
+            ));
+        }
         if !self.dns.forward.is_empty() && !self.dns.resolver {
             return Err(
                 "[[dns.forward]] needs Weft's resolver: set resolver = true in [dns]".into(),
@@ -2195,6 +2212,22 @@ ca = ["ca.crt"]
         assert!(parse("am_relay = true").is_ok());
         let e = parse("am_relay = true\nrelays = [\"fd00::5\"]").unwrap_err();
         assert!(e.contains("can't have relays"), "{e}");
+    }
+
+    #[test]
+    fn tun_names_that_no_system_takes_are_refused() {
+        let parse = |extra: &str| {
+            Config::parse(&format!(
+                "listen = \"0.0.0.0:4242\"\ncertificate = \"a.crt\"\nkey = \"a.key\"\n\
+                 ca = [\"ca.crt\"]\n{extra}\n"
+            ))
+        };
+        parse("tun_name = \"weft0\"").unwrap();
+        parse("tun_name = \"Weft VPN\"").unwrap();
+        for name in ["", "-weft", "a/b", "a\\\\b", "a\\nb"] {
+            let e = parse(&format!("tun_name = \"{name}\"")).unwrap_err();
+            assert!(e.contains("is not a device's name"), "{e}");
+        }
     }
 
     #[test]
