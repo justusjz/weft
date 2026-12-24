@@ -267,7 +267,8 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
         (None, None) => None,
         _ => return Err(invalid("--tls-certificate and --tls-key go together")),
     };
-    // browsers come over HTTPS: to us, or to the reverse proxy
+    // browsers come over HTTPS: to us, or to the reverse proxy (while
+    // there's no URL that says so, see `web::secure`)
     let secure = tls.is_some() || config.forwarded;
     let listener = TcpListener::bind(config.listen)
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", config.listen)))?;
@@ -325,6 +326,7 @@ pub fn run(mut config: RunOptions) -> io::Result<()> {
     let settings = network.settings(ca)?;
     let ca_fingerprint = key.public_key().fingerprint();
     let url = settings.url.clone();
+    let secure = web::secure(Some(&url), secure);
     let check_interval = network.check_interval()?;
     let issuer = network.oidc.as_ref().map(|oidc| oidc.issuer.clone());
     let mut server = Server::new(settings, key, Users::new(check_interval), store)?;
@@ -731,7 +733,7 @@ impl Waiting<'_> {
         }
         let site = web::Site {
             url: self.url,
-            secure: self.secure,
+            secure: web::secure(self.url, self.secure),
             status: None,
             sign_in: None,
         };

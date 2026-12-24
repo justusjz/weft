@@ -108,7 +108,7 @@ done
 c "$ORIGIN/admin/" | grep -q '<div id="root">' || fail "no web interface through Caddy"
 c -D login.head -o /dev/null -H "Origin: $ORIGIN" -H "Content-Type: application/json" \
   --data "{\"token\": \"${LINK#*#}\"}" "$ORIGIN/admin/api/login"
-# behind Caddy (--forwarded), the cookie is a secure one
+# with an https URL, the cookie is a secure one
 COOKIE=$(sed -n 's/^[Ss]et-[Cc]ookie: \([^;]*\);.*/\1/p' login.head | tr -d '\r')
 case $COOKIE in __Host-weft-admin=?*) ;; *) fail "no session cookie: $(cat login.head)" ;; esac
 CSRF=$(c -H "Cookie: $COOKIE" "$ORIGIN/admin/api/session" | sed 's/.*"csrf":"\([^"]*\)".*/\1/')

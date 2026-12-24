@@ -252,8 +252,9 @@ it up. The name is for
 the audit log, which records each link, sign-in and sign-out. With the quick start's compose
 file, `docker compose exec weft /weft-server login --name alice`.
 
-A sign-in starts a session: a cookie (`HttpOnly`, `SameSite=Strict`, and with TLS or behind a
-reverse proxy (`--forwarded`) `Secure`, named `__Host-weft-admin`), which ends after 2 hours
+A sign-in starts a session: a cookie (`HttpOnly`, `SameSite=Strict`, and with an `https` URL
+`Secure`, named `__Host-weft-admin`; before the server has a URL, with TLS or `--forwarded`),
+which ends after 2 hours
 unused, or 12 hours at most, or when signing out. The database only keeps SHA-256 hashes of the
 links' and sessions' secrets, so a copy of it signs no one in. Requests that change something
 carry a token of their session (`X-CSRF-Token`), and the server refuses a POST that doesn't come

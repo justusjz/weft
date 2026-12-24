@@ -426,8 +426,8 @@ fn cookie_name(secure: bool) -> &'static str {
 pub struct Site<'a> {
     /// The network's URL; None before it's set up.
     pub url: Option<&'a str>,
-    /// Whether browsers reach it over HTTPS (TLS here, or at a reverse
-    /// proxy): for the cookie's `Secure` and `__Host-`.
+    /// Whether browsers reach it over HTTPS (see `secure`): for the
+    /// cookie's `Secure` and `__Host-`.
     pub secure: bool,
     /// The server's and its lighthouse's state, for the status page (only
     /// made for its requests).
@@ -435,6 +435,15 @@ pub struct Site<'a> {
     /// Whether the OIDC provider is ready, for the sign-in page (see
     /// `reference::SignIn::state`).
     pub sign_in: Option<&'a serde_json::Value>,
+}
+
+/// Whether browsers reach the web interface over HTTPS: as the server's
+/// URL says, which they open. Before there is one, `otherwise`: with TLS
+/// here, or behind a reverse proxy, which does it. (Not that alone: a
+/// server behind a proxy that isn't told so would send its cookie without
+/// `Secure`, for anyone on the way to take over plain HTTP.)
+pub fn secure(url: Option<&str>, otherwise: bool) -> bool {
+    url.map_or(otherwise, |url| url.starts_with("https://"))
 }
 
 /// The scheme, host and port of `url`, as browsers send in `Origin`.
@@ -1437,6 +1446,31 @@ mod tests {
             ("http://127.0.0.1:8080", "http://127.0.0.1:8080"),
         ] {
             assert_eq!(super::origin(url), origin);
+        }
+    }
+
+    /// Review of Dec 23: behind a reverse proxy without --forwarded, the
+    /// session's cookie had no `Secure`, and not the `__Host-` name.
+    #[test]
+    fn cookies_are_secure_as_the_url_says() {
+        for (url, otherwise, secure) in [
+            (Some("https://weft.example.com"), false, true),
+            (Some("https://weft.example.com"), true, true),
+            // (for tests: browsers send no `Secure` cookie there)
+            (Some("http://127.0.0.1:8080"), true, false),
+            (None, true, true),
+            (None, false, false),
+        ] {
+            assert_eq!(super::secure(url, otherwise), secure, "{url:?}");
+            let site = Site {
+                url,
+                secure: super::secure(url, otherwise),
+                status: None,
+                sign_in: None,
+            };
+            let cookie = site.session_cookie("t");
+            assert_eq!(cookie.contains("; Secure"), secure, "{cookie}");
+            assert_eq!(cookie.starts_with("__Host-weft-admin=t;"), secure);
         }
     }
 
