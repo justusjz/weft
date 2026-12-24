@@ -645,7 +645,8 @@ Renewing only from `renew_after` on keeps the keys a device had few: when a devi
 each of its keys whose certificate hasn't expired goes on everyone's blocklist, and a device
 renewing in a loop (then removing itself, by using an old key) would otherwise grow every
 bundle beyond what devices accept. The server keeps a device's 4 newest keys; older ones'
-certificates have long expired.
+certificates have mostly long expired. Where one hasn't (after renewals the server asked for,
+see "Changing Groups"), that key goes on the blocklist when the server drops it.
 
 ### Changing Groups
 

@@ -1904,10 +1904,17 @@ impl<D: Directory<T>, T: Transaction> Op<'_, D, T> {
         device
             .keys
             .push((new_key.fingerprint(), certificate.tbs().not_after));
-        // renewals are half a lifetime apart: older keys' certificates have
-        // expired long ago, and need no blocklist entries anymore
+        // renewals are half a lifetime apart, so older keys' certificates
+        // have mostly expired long ago, and need no blocklist entries
+        // anymore. Not after renewals the server asked for, which can
+        // follow each other closely: those are blocked now (the device is
+        // several keys on), or they'd be forgotten when it's removed
         let excess = device.keys.len().saturating_sub(MAX_KEYS_PER_DEVICE);
-        device.keys.drain(..excess);
+        for (fingerprint, not_after) in device.keys.drain(..excess) {
+            if not_after >= now {
+                self.tx.revoke_key(&fingerprint, &id, now, not_after)?;
+            }
+        }
         device.key = new_key.clone();
         device.certificate = certificate;
         device.renewal = Some((old, new_key.fingerprint()));
@@ -4566,28 +4573,47 @@ mod tests {
         assert!(matches!(answer, Answer::Ok { .. }), "{answer:?}");
     }
 
-    /// A device's record keeps its newest keys only, so a removed device
-    /// adds at most that many entries to the blocklist.
+    /// A device's record keeps its newest keys only. Older ones whose
+    /// certificates are still valid are blocked when they're dropped, so
+    /// removing the device leaves none of its certificates usable.
     #[test]
-    fn removed_devices_block_their_newest_keys() {
+    fn dropped_keys_stay_blocked_while_valid() {
         let (mut server, _) = server();
-        let mut key = SigningKey::generate();
-        enroll(&mut server, &key, "alice");
+        let mut keys = vec![SigningKey::generate()];
+        enroll(&mut server, &keys[0], "alice");
         for i in 0..6 {
             let new_key = SigningKey::generate();
             let renew = Body::Renew {
                 new_key: new_key.public_key().clone(),
             };
-            let answer = send(&mut server, &key, Some(&new_key), renew, 200 + i);
+            let key = keys.last().unwrap();
+            let answer = send(&mut server, key, Some(&new_key), renew, 200 + i);
             assert!(matches!(answer, Answer::Ok { .. }), "{answer:?}");
-            key = new_key;
+            keys.push(new_key);
         }
-        let id = server.devices().unwrap()[0].id;
+        let blocked = |server: &mut TestServer, now| -> Vec<Blocked> {
+            let list = server.blocklist(now).unwrap();
+            list.into_iter().map(|b| b.what).collect()
+        };
+        let fingerprint = |key: &SigningKey| Blocked::Key(key.public_key().fingerprint());
+        // the keys that fell out of the record
+        let dropped = keys.len() - MAX_KEYS_PER_DEVICE;
+        let list = blocked(&mut server, 210);
+        assert_eq!(list.len(), dropped);
+        assert!(
+            keys[..dropped]
+                .iter()
+                .all(|k| list.contains(&fingerprint(k)))
+        );
+
+        let (id, device) = server.with_tx(|tx| Ok(tx.user_devices("alice")?.remove(0)));
+        assert_eq!(device.keys.len(), MAX_KEYS_PER_DEVICE);
         server.remove(id, 210).unwrap();
-        let blocked = server.blocklist(210).unwrap();
-        assert_eq!(blocked.len(), MAX_KEYS_PER_DEVICE);
-        let newest = Blocked::Key(key.public_key().fingerprint());
-        assert!(blocked.iter().any(|b| b.what == newest));
+        let list = blocked(&mut server, 210);
+        assert_eq!(list.len(), keys.len());
+        assert!(keys.iter().all(|k| list.contains(&fingerprint(k))));
+        // until their certificates expire (they live 400 s here)
+        assert!(blocked(&mut server, 2000).is_empty());
     }
 
     #[test]
