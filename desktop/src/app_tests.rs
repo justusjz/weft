@@ -185,6 +185,21 @@ fn refuses_bad_invites() {
     assert!(dialog(&window));
 }
 
+/// Another start's invite, while the user signs in for this one's.
+#[test]
+fn another_invite_cancels_the_join() {
+    let invite = "weft://enroll?server=https://friends.example.net";
+    let mut window = Window::new(Demo::new(true), Some(invite));
+    window.button("Join");
+    window.wait("Code");
+    assert!(window.demo.cancelled().is_empty());
+    let other = "weft://enroll?server=https://others.example.net";
+    window.harness.state().inbox().raise(Some(other.into()));
+    window.until(|d| *d.cancelled() == ["1"]);
+    window.wait("Join this network?");
+    window.wait("https://others.example.net");
+}
+
 #[test]
 fn rules_come_and_go() {
     let mut window = Window::new(Demo::new(true), None);

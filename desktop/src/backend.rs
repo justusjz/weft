@@ -27,7 +27,11 @@ impl Backend for Service {
 }
 
 /// The imitation: a few networks, whose buttons work.
-pub struct Demo(Mutex<Networks>);
+pub struct Demo(
+    Mutex<Networks>,
+    /// The joins that were cancelled.
+    Mutex<Vec<String>>,
+);
 
 impl Demo {
     /// As someone who may manage them, or not.
@@ -123,18 +127,23 @@ impl Demo {
             device: "thinkpad".into(),
             ..Network::default()
         };
-        Demo(Mutex::new(Networks {
+        let networks = Networks {
             version: env!("CARGO_PKG_VERSION").into(),
             manage,
             unlock: true,
             user: "1000".into(),
             networks: vec![work, home, lab],
-        }))
+        };
+        Demo(Mutex::new(networks), Mutex::default())
     }
 
     /// For tests: what a request changed.
     pub fn networks(&self) -> MutexGuard<'_, Networks> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn cancelled(&self) -> MutexGuard<'_, Vec<String>> {
+        self.1.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn peers() -> Status {
@@ -229,7 +238,8 @@ impl Demo {
                     ..Response::ok()
                 });
             }
-            Request::Unlock | Request::JoinCancel { .. } => {}
+            Request::Unlock => {}
+            Request::JoinCancel { join } => self.cancelled().push(join.clone()),
             Request::Status { network } => {
                 let network = get(network)?;
                 if network.state != State::Connected {

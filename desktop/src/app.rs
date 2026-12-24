@@ -174,7 +174,11 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     if let Some(invite) = invite {
-                        self.dialog = Some(Dialog::join(invite));
+                        // a join it was in the middle of ends at the service too
+                        let before = self.dialog.replace(Dialog::join(invite));
+                        if let Some(request) = before.and_then(|d| d.abandoned()) {
+                            self.ask(Purpose::Say(""), request);
+                        }
                     }
                 }
                 Event::Elevated(result) => {
