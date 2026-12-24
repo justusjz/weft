@@ -114,20 +114,30 @@ The portable build runs everywhere; on x86-64 an AVX2 build is added, which
 Weft uses if the CPU has AVX2, BMI1 and PCLMULQDQ (about 70 times faster).
 
 `scripts/constant-time.sh` checks HQC like sntrup1277 and eFrodoKEM (see
-"libntruprime" below), in both builds, with all its randomness secret and
-nothing declassified. It doesn't pass yet. Memcheck reports:
+"libntruprime" below), in both builds, with all its randomness secret. Two
+things are there for it to pass:
 
-- `vect_generate_random_support1` (`vector.c`, both builds), which samples
-  the secret key's vectors `x` and `y` by rejection: how often it loops, and
-  where it stores, depends on which candidates it rejected (too large, or
-  there already). The specification samples so in key generation only; this
-  code also derives the key again from its seed in every decapsulation.
-  Which candidates were taken doesn't show: the comparisons are masked.
-- `reed_muller_decode` (`pqc-hqc_hqc_avx256_common/reed_muller.c`, the AVX2
-  build), in decapsulation: GCC 13 with `-O3` compiles the masked selection
-  in `find_peaks` (the row with the peak, bits 4 to 6 of each decoded byte of
-  the message) into conditional jumps. The source has no branch there, and
-  the portable build's decoder passes.
+- `vect_generate_random_support1` (`vector.c`, both builds) samples the
+  secret key's vectors `x` and `y` by rejection: how often it loops, and
+  where it stores, depends on which candidates it turned down (too large, or
+  there already). That is HQC's design for these two vectors (what an
+  encapsulation samples goes through `vect_generate_random_support2`, which
+  doesn't reject): the loop depends on the key's seed alone, never on a
+  ciphertext, also when decapsulation derives the key from the seed again,
+  and it shows how many candidates were turned down, not which positions
+  were taken. So for the check only, `build.rs` compiles a copy of `vector.c`
+  with one added line, which tells memcheck that whether a candidate was
+  taken is public; the candidates stay secret, so a comparison that
+  branched on one would still be reported. Normal builds compile the
+  vendored file.
+- `pqc-hqc_hqc_avx256_common/reed_muller.c` (the AVX2 build) is compiled
+  with `-O2`, the rest of HQC with `-O3`: with `-O3`, GCC 13 compiles the
+  masked selection in `find_peaks` (the row with the peak, bits 4 to 6 of
+  each decoded byte of the message) into conditional jumps, in
+  decapsulation. The source has no branch there, and with `-O2` neither has
+  the code, which is what the check is for: another compiler or version may
+  decide differently. The check runs with the compiler of the machine it
+  runs on, not with each one that builds a release.
 
 To update: copy the same directories from a newer liboqs, check
 `git diff` against this copy, and run the known-answer tests in

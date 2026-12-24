@@ -271,8 +271,9 @@ mod tests {
     /// encapsulation and decapsulation, in each build, with secret
     /// randomness and a secret key; only their outputs that are public
     /// anyway are declassified before they're used. HQC's code declassifies
-    /// nothing itself, and nothing is declassified for it here: so far the
-    /// check fails (see "HQC" in `vendor/README.md`).
+    /// nothing itself; for this check, `build.rs` adds the one thing that
+    /// is public by HQC's design, whether the rejection sampling of the
+    /// key's vectors took a candidate (see "HQC" in `vendor/README.md`).
     #[cfg(weft_valgrind)]
     #[test]
     fn constant_time() {

@@ -2,7 +2,7 @@
 //! `server` the enrollment server's web interface (see `web/`).
 
 use std::{
-    env,
+    env, fs,
     path::{Path, PathBuf},
 };
 
@@ -301,6 +301,7 @@ fn hqc() {
         &["pqc-hqc_hqc-3_ref", "pqc-hqc_hqc_ref_common"],
         &ref_sources,
         &[],
+        &[],
     );
     if env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "x86_64" {
         let avx2_sources = [
@@ -317,11 +318,23 @@ fn hqc() {
             &["pqc-hqc_hqc-3_x86_64", "pqc-hqc_hqc_avx256_common"],
             &avx2_sources,
             &["-mavx", "-mavx2", "-mbmi", "-mpclmul"],
+            // with -O3, GCC 13 turns the masked selection in `find_peaks`
+            // (which row has the peak: bits of the secret message) into
+            // conditional jumps; with -O2 it stays a selection, which
+            // scripts/constant-time.sh checks (see vendor/README.md)
+            &["pqc-hqc_hqc_avx256_common/reed_muller.c"],
         );
     }
 }
 
-fn hqc_build(variant: &str, include_dirs: &[&str], sources: &[&str], flags: &[&str]) {
+/// `at_o2`: those of `sources` that are compiled with `-O2`, not `-O3`.
+fn hqc_build(
+    variant: &str,
+    include_dirs: &[&str],
+    sources: &[&str],
+    flags: &[&str],
+    at_o2: &[&str],
+) {
     let dir = Path::new("vendor/hqc");
     let common = [
         "pqc-hqc_hqc_common/code.c",
@@ -355,10 +368,54 @@ fn hqc_build(variant: &str, include_dirs: &[&str], sources: &[&str], flags: &[&s
     for flag in flags {
         gnu_flag(&mut build, flag);
     }
+    let valgrind = env::var_os("WEFT_VALGRIND").is_some();
+    let mut careful = build.clone();
+    careful.opt_level(2);
     for source in sources.iter().chain(&common) {
-        build.file(dir.join(source));
+        let mut path = dir.join(source);
+        if valgrind && source.ends_with("/vector.c") {
+            path = hqc_declassified(&path, variant);
+        }
+        if at_o2.contains(source) {
+            careful.file(path);
+        } else {
+            build.file(path);
+        }
+    }
+    if !at_o2.is_empty() {
+        build.objects(careful.compile_intermediates());
     }
     build.compile(&format!("weft_hqc3_{variant}"));
+}
+
+/// For the constant-time check (`WEFT_VALGRIND=1`, see "HQC" in
+/// vendor/README.md): a copy of HQC's `vector.c` in which the rejection
+/// sampling of the secret key's vectors says that whether it took a
+/// candidate is public. HQC samples them so by design: how often the loop
+/// runs depends on the key's seed alone, never on a ciphertext, and says
+/// how many candidates were turned down, not which positions were taken
+/// (the candidates themselves stay secret to memcheck). The vendored file
+/// itself stays as it is, and normal builds compile that.
+fn hqc_declassified(source: &Path, variant: &str) -> PathBuf {
+    const LOOP_END: &str = "        support[i] = candidate;\n        i += accept;\n";
+    let text = fs::read_to_string(source).unwrap();
+    assert_eq!(
+        text.matches(LOOP_END).count(),
+        1,
+        "{}: the rejection sampling isn't what it was",
+        source.display()
+    );
+    let text = format!(
+        "#include <valgrind/memcheck.h>\n{}",
+        text.replace(
+            LOOP_END,
+            &format!("        VALGRIND_MAKE_MEM_DEFINED(&accept, sizeof accept);\n{LOOP_END}"),
+        )
+    );
+    let path = PathBuf::from(env::var_os("OUT_DIR").unwrap())
+        .join(format!("hqc_{variant}_declassified_vector.c"));
+    fs::write(&path, text).unwrap();
+    path
 }
 
 /// sntrup1277 from libntruprime: each primitive in the implementation
