@@ -299,7 +299,13 @@ pub mod processes {
             let processes = Processes {
                 running: Mutex::default(),
             };
-            for network in store::connected()? {
+            // a list we can't trust (e.g. not ours, see `store`) connects
+            // nothing; the service still starts, so that it can be put right
+            let connected = store::connected().unwrap_or_else(|e| {
+                log::error!(error:% = e; "can't tell which networks were connected");
+                Vec::new()
+            });
+            for network in connected {
                 if crate::node::networks::exists(&network)
                     && let Err(e) = processes.start(&network)
                 {
