@@ -1147,6 +1147,9 @@ one in the configuration is an error.
 - **While the gateway can't be reached,** nothing goes to the Internet: the traffic isn't sent
   past the network. That ends when Weft stops, however it does (a crash too): its routes go with
   it, and everything goes to the Internet directly again.
+- **On Android,** the app sets the VPN up anew when its addresses or routes change, and for a moment
+  there is none: only Android's "Always-on VPN" with "Block connections without VPN" keeps traffic
+  from going past the network then (see android/README.md).
 - **One network per machine** can have a default route. If another one has it already, Weft logs
   an error, and the network works without.
 - **Machines** (enrolled with a code, see [enrollment.md](enrollment.md)) don't use a default route

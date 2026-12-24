@@ -78,6 +78,14 @@ that doesn't go through the VPN: with a profile that only routes some
 networks, the phone has no other internet access. Use it only with a full
 tunnel (routes for `0.0.0.0/0` and `::/0` through a gateway).
 
+With a full tunnel, turn it on (with "Always-on VPN") if nothing may go past
+the network: the app connects again by itself, with a new VPN, when the
+network changes what the VPN needs (addresses or routes from the server, a
+route or zone accepted or rejected, a firewall rule, another profile), and
+when Weft ends by a fault, the VPN is off. Between the old VPN and the new
+one, and after such an end, Android sends everything through the underlying
+network, unless that setting blocks it.
+
 ## Building
 
 Needs the Android SDK (with the NDK), a JDK 17 and Rust with the targets
