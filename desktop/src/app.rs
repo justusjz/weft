@@ -33,6 +33,10 @@ use crate::{
 
 const REFRESH: Duration = Duration::from_secs(2);
 const TOAST: Duration = Duration::from_secs(6);
+/// How much further than the fingers on a touchpad the content moves on
+/// Linux, as in GTK's apps.
+#[cfg(target_os = "linux")]
+const TOUCHPAD_SPEED: f32 = 2.5;
 
 /// What an answer from the service is for.
 pub enum Purpose {
@@ -311,7 +315,32 @@ impl App {
     }
 }
 
+/// On Wayland, egui gets how far the fingers moved, and moves the content just
+/// as far, which is slow; the other systems speed it up themselves. A mouse
+/// wheel comes in lines, not points, also with X11.
+#[cfg(target_os = "linux")]
+fn speed_up_touchpad(events: &mut [egui::Event]) {
+    for event in events {
+        if let egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta,
+            modifiers,
+            ..
+        } = event
+            // that zooms
+            && !modifiers.command
+        {
+            *delta *= TOUCHPAD_SPEED;
+        }
+    }
+}
+
 impl eframe::App for App {
+    #[cfg(target_os = "linux")]
+    fn raw_input_hook(&mut self, _ctx: &Context, input: &mut egui::RawInput) {
+        speed_up_touchpad(&mut input.events);
+    }
+
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.events(ctx);
         // no new questions while the service still thinks about the last ones
