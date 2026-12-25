@@ -4,7 +4,7 @@
 # ends up in Weft.
 [package]
 name = "weft-ios"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -20,7 +20,7 @@ nix = { version = "0.32", default-features = false, features = ["poll", "uio"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 socket2 = { version = "0.6.7", features = ["all"] }
-weft = { path = "../..", version = "0.3.2" }
+weft = { path = "../..", version = "0.3.3" }
 
 # not part of a workspace with the main project
 [workspace]
