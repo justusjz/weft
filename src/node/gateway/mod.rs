@@ -493,7 +493,7 @@ pub(super) mod tests {
             }
             wait_and_ready(&mut proxy, &mut udp, &mut output);
             proxy.poll(Instant::now(), &mut output);
-            device.input.extend(output.drain(..));
+            device.input.append(&mut output);
         }
         assert_eq!(received, b"hello through the proxy");
         echo.join().unwrap();
@@ -507,7 +507,7 @@ pub(super) mod tests {
                 proxy.input(packet, syn, NODE, &unchecked, Instant::now());
             }
             proxy.poll(Instant::now(), &mut output);
-            device.input.extend(output.drain(..));
+            device.input.append(&mut output);
             if proxy.connections() == 0 {
                 break;
             }
